@@ -477,17 +477,10 @@ impl Daemon for OverTailnet {
         Daemon::waiting(&*self.0, request).await
     }
 
-    async fn watch(
-        &self,
-        request: Request<api::WatchRequest>,
-    ) -> Result<Response<api::Host>, Status> {
-        if request.get_ref().kept.is_some() {
-            return Err(unserved("Watch as a daemon").into());
-        }
-        if request.get_ref().after.is_none() {
-            self.0.talk.phone_opened(SystemTime::now());
-        }
-        Daemon::watch(&*self.0, request).await
+    async fn watch(&self, _: Request<api::WatchRequest>) -> Result<Response<api::Host>, Status> {
+        Err(Status::unimplemented(
+            "Watch is retired; use WatchChanges instead",
+        ))
     }
 
     async fn watch_changes(
@@ -1265,17 +1258,6 @@ mod tests {
                         .await
                         .map(drop),
                 ),
-                (
-                    "Watch as a daemon",
-                    device
-                        .watch(api::WatchRequest {
-                            after: None,
-                            kept: Some(true),
-                            shown: false,
-                        })
-                        .await
-                        .map(drop),
-                ),
             ];
             let changed = |change| api::ChangeProjectsRequest {
                 on: None,
@@ -1402,11 +1384,23 @@ mod tests {
                 (Code::InvalidArgument, "the first word is no hello")
             );
             let stopped = (Code::Unavailable, "the daemon's core has stopped");
-            let watched = device
-                .watch(api::WatchRequest::default())
-                .await
-                .unwrap_err();
-            assert_eq!((watched.code(), watched.message()), stopped);
+            for request in [
+                api::WatchRequest::default(),
+                api::WatchRequest {
+                    after: None,
+                    kept: Some(true),
+                    shown: false,
+                },
+            ] {
+                #[expect(deprecated, reason = "tests the retired Watch RPC")]
+                let watched = device.watch(request).await.unwrap_err();
+                assert_eq!(watched.code(), Code::Unimplemented);
+                assert!(
+                    watched.message().contains("WatchChanges"),
+                    "unexpected message: {}",
+                    watched.message()
+                );
+            }
             let watched_changes = device
                 .watch_changes(api::WatchChangesRequest {
                     after: None,

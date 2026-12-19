@@ -849,21 +849,6 @@ enum Waiter {
     Daemon(Standing),
 }
 
-impl Waiter {
-    fn parse_legacy(request: &api::WatchRequest) -> Result<Self, InvalidRequest> {
-        match (request.kept, request.shown) {
-            (None, false) => Ok(Waiter::Client(ClientWaiter::Client)),
-            (None, true) => Ok(Waiter::Client(ClientWaiter::Window)),
-            (Some(false), false) => Ok(Waiter::Daemon(Standing::Idle)),
-            (Some(false), true) => Err(InvalidRequest::new(
-                "a daemon cannot be both idle and showing a window",
-            )),
-            (Some(true), false) => Ok(Waiter::Daemon(Standing::Kept)),
-            (Some(true), true) => Ok(Waiter::Daemon(Standing::Window)),
-        }
-    }
-}
-
 struct Host {
     started: SystemTime,
     machine: Option<MachineId>,
@@ -981,37 +966,10 @@ impl Daemon for Host {
         Ok(Response::new(self.ask(Command::List).await?))
     }
 
-    async fn watch(
-        &self,
-        request: Request<api::WatchRequest>,
-    ) -> Result<Response<api::Host>, Status> {
-        let request = request.into_inner();
-        let waiter = Waiter::parse_legacy(&request)?;
-        let host = match waiter {
-            Waiter::Client(waiter) => {
-                let after = request
-                    .after
-                    .map(HostVersion::of_api)
-                    .transpose()
-                    .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
-                self.watch_all(waiter, after)
-                    .await?
-                    .into_snapshot()
-                    .to_api(self.machine)
-            }
-            Waiter::Daemon(standing) => {
-                let after = request
-                    .after
-                    .map(LocalVersion::of_legacy_api)
-                    .transpose()
-                    .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
-                self.watch_local(standing, after)
-                    .await?
-                    .into_snapshot()
-                    .to_legacy_api(self.machine)
-            }
-        };
-        Ok(Response::new(host))
+    async fn watch(&self, _: Request<api::WatchRequest>) -> Result<Response<api::Host>, Status> {
+        Err(Status::unimplemented(
+            "Watch is retired; use WatchChanges instead",
+        ))
     }
 
     async fn watch_changes(
@@ -4405,14 +4363,6 @@ enum WatchAnswer<S> {
     Unchanged(S),
 }
 
-impl<S> WatchAnswer<S> {
-    fn into_snapshot(self) -> S {
-        match self {
-            WatchAnswer::Changed(snapshot) | WatchAnswer::Unchanged(snapshot) => snapshot,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -4437,37 +4387,6 @@ mod tests {
 
     #[test]
     fn a_watch_request_says_who_waits() {
-        let asked = |kept, shown| {
-            Waiter::parse_legacy(&WatchRequest {
-                after: None,
-                kept,
-                shown,
-            })
-        };
-        assert_eq!(
-            asked(None, false).unwrap(),
-            Waiter::Client(ClientWaiter::Client)
-        );
-        assert_eq!(
-            asked(None, true).unwrap(),
-            Waiter::Client(ClientWaiter::Window)
-        );
-        assert_eq!(
-            asked(Some(false), false).unwrap(),
-            Waiter::Daemon(Standing::Idle)
-        );
-        assert_eq!(
-            Status::from(asked(Some(false), true).unwrap_err()).code(),
-            Code::InvalidArgument
-        );
-        assert_eq!(
-            asked(Some(true), false).unwrap(),
-            Waiter::Daemon(Standing::Kept)
-        );
-        assert_eq!(
-            asked(Some(true), true).unwrap(),
-            Waiter::Daemon(Standing::Window)
-        );
         assert_eq!(
             ClientWaiter::parse(api::ClientWaiter::Client.into()).unwrap(),
             ClientWaiter::Client
@@ -4672,15 +4591,6 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(zero_local.code(), Code::InvalidArgument);
-            let zero_legacy = host
-                .watch(Request::new(WatchRequest {
-                    after: Some(Version { pid: 0, seq: 0 }),
-                    kept: None,
-                    shown: true,
-                }))
-                .await
-                .unwrap_err();
-            assert_eq!(zero_legacy.code(), Code::InvalidArgument);
             let unspecified_waiter = host
                 .watch_changes(Request::new(WatchChangesRequest {
                     after: None,
@@ -4703,14 +4613,7 @@ mod tests {
             let asked = Version { pid: 1, seq: 0 };
             let asked_local = LocalVersion { pid: 1, seq: 0 };
 
-            let (
-                timed_out,
-                stalled,
-                local_timed_out,
-                local_stalled,
-                legacy_timed_out,
-                legacy_stalled,
-            ) = tokio::join!(
+            let (timed_out, stalled, local_timed_out, local_stalled) = tokio::join!(
                 host.watch_changes(Request::new(WatchChangesRequest {
                     after: Some(version.to_api()),
                     waiter: api::ClientWaiter::Window.into(),
@@ -4727,16 +4630,6 @@ mod tests {
                     after: Some(asked_local),
                     standing: api::DaemonStanding::Kept.into(),
                 })),
-                host.watch(Request::new(WatchRequest {
-                    after: Some(version.to_api()),
-                    kept: None,
-                    shown: true,
-                })),
-                wedged.watch(Request::new(WatchRequest {
-                    after: Some(asked),
-                    kept: None,
-                    shown: true,
-                })),
             );
             assert_eq!(
                 timed_out.unwrap().into_inner().answer,
@@ -4748,11 +4641,17 @@ mod tests {
                 Some(LocalAnswer::Unchanged(local_version.to_api()))
             );
             assert_eq!(local_stalled.unwrap_err().code(), Code::DeadlineExceeded);
-            assert_eq!(
-                legacy_timed_out.unwrap().into_inner().version,
-                Some(version.to_api())
+
+            let retired = host
+                .watch(Request::new(WatchRequest::default()))
+                .await
+                .unwrap_err();
+            assert_eq!(retired.code(), Code::Unimplemented);
+            assert!(
+                retired.message().contains("WatchChanges"),
+                "unexpected message: {}",
+                retired.message()
             );
-            assert_eq!(legacy_stalled.unwrap_err().code(), Code::DeadlineExceeded);
         });
     }
 

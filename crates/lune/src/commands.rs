@@ -12,7 +12,7 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::PullPage;
 use lune_protocol::level::{Levels, Speaks};
 use lune_protocol::unread::Unread;
-use lune_protocol::watch::HostVersion;
+use lune_protocol::watch::{HostVersion, WatchedAfter};
 use luned::api::projects::Held;
 use luned::api::remote::Reached;
 use luned::api::say::Does;
@@ -1282,17 +1282,17 @@ async fn watch(
     let encoded = match output {
         WatchOutput::Host => {
             let host = match after {
-                None => {
-                    daemon
-                        .snapshot_legacy(luned::ANSWER, LocalWatch::Client)
-                        .await?
-                }
-                Some(seen) => {
-                    daemon
-                        .watching(luned::ANSWER, LocalWatch::Client)?
-                        .once(seen)
-                        .await?
-                }
+                None => daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?,
+                Some(seen) => match daemon
+                    .watching(luned::ANSWER, LocalWatch::Client)?
+                    .once_changes(seen)
+                    .await?
+                {
+                    WatchedAfter::Host(host) => host,
+                    WatchedAfter::Unchanged => {
+                        daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?
+                    }
+                },
             };
             host.into_host().encode_to_vec()
         }

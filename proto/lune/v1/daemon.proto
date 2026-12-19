@@ -10,7 +10,9 @@ import "lune/mux/v1/mux.proto";
 service Daemon {
   rpc Info(google.protobuf.Empty) returns (InfoResponse);
   rpc ListAgents(google.protobuf.Empty) returns (ListAgentsResponse);
-  rpc Watch(WatchRequest) returns (Host);
+  rpc Watch(WatchRequest) returns (Host) {
+    option deprecated = true;
+  }
   rpc WatchChanges(WatchChangesRequest) returns (WatchResponse);
   rpc WatchLocalChanges(WatchLocalChangesRequest) returns (WatchLocalResponse);
   rpc ListSkills(ListSkillsRequest) returns (ListSkillsResponse);

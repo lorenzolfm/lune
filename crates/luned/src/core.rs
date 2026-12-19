@@ -568,17 +568,6 @@ impl LocalSnapshot {
         self.local.to_remote_api(machine)
     }
 
-    #[must_use]
-    pub fn to_legacy_api(&self, machine: Option<MachineId>) -> api::Host {
-        self.local.to_api(
-            self.version.to_legacy_api(),
-            Vec::new(),
-            None,
-            machine,
-            Vec::new(),
-        )
-    }
-
     #[cfg(test)]
     #[must_use]
     pub(crate) fn for_test_projects(projects: api::projects::Held) -> LocalSnapshot {
@@ -4670,9 +4659,6 @@ osc_7501_app = "opencode"
 
         let all_before = ask(&core, Command::HostAll).unwrap();
         let local_before = ask(&core, Command::HostLocal).unwrap();
-        let local_api = local_before.to_legacy_api(None);
-        assert_eq!(local_api.remotes, []);
-        assert_eq!(local_api.unread_hosts, None);
 
         let (all_tx, all_rx) = oneshot::channel();
         core.send(Command::WatchAll {
@@ -4734,9 +4720,7 @@ osc_7501_app = "opencode"
 
         let local_after = local_watch_rx.blocking_recv().unwrap();
         assert!(local_after.version.seq() > local_before.version.seq());
-        let local_after_api = local_after.to_legacy_api(None);
-        assert_eq!(local_after_api.remotes, []);
-        assert_eq!(local_after_api.unread_hosts, None);
+        let local_after_api = local_after.to_remote_api(None);
         assert_eq!(local_after_api.sayings.len(), 1);
     }
 

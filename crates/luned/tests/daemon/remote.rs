@@ -4423,14 +4423,16 @@ fn port_forwarding_proxies_tcp_over_the_bridge_and_updates_host_forwards() {
         assert_eq!(listed.forwards[0].id, forward.id);
 
         let host = daemon
-            .watch(api::WatchRequest {
+            .watch_changes(api::WatchChangesRequest {
                 after: None,
-                kept: None,
-                shown: false,
+                waiter: api::ClientWaiter::Client.into(),
             })
             .await
             .unwrap()
-            .into_inner();
+            .into_inner()
+            .read_host()
+            .unwrap()
+            .into_host();
         assert_eq!(host.forwards.len(), 1);
         assert_eq!(host.forwards[0].local_port, u32::from(local_port));
 
