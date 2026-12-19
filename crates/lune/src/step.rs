@@ -2785,8 +2785,12 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         for harness in [StepHarness::Claude, StepHarness::Agy, StepHarness::Pi] {
             let guard = ReviewGuard::prepare(harness, worktree.path()).unwrap();
-            let command =
-                build_command(StepTargetRef::ReviewOnly(&guard), &prompt("audit PR"), None);
+            let command = build_command(
+                StepTargetRef::ReviewOnly(&guard),
+                &prompt("audit PR"),
+                None,
+                None,
+            );
             assert_eq!(
                 command.get_program(),
                 OsStr::new(harness.into_harness().program()),
