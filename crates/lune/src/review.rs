@@ -37,9 +37,10 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::moonlight;
 use crate::review_findings::{
-    CommentDialog, CommentOutcome, DraftEditor, DraftPurpose, EditorOutcome,
-    FindingsUnavailableReason, LoadOutcome, LoadedFindings, LocalDraft, ReviewMutation,
-    ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin, sanitize_display, short_sha,
+    COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, DraftEditor,
+    DraftPurpose, EditorOutcome, FindingsUnavailableReason, LoadOutcome, LoadedFindings,
+    LocalDraft, ReviewMutation, ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin,
+    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display, short_sha,
     tag_color, wrap_box_text,
 };
 use crate::sidebar::{self, ACCENT};
@@ -907,9 +908,13 @@ impl ReviewPane {
                     }
                     return self.open_edit_for_current();
                 }
-                KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
-                    self.delete_local_comment_at_cursor(body);
-                    return ReviewAction::None;
+                KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                    if bare && key.kind == KeyEventKind::Press =>
+                {
+                    return self.delete_local_comment_at_cursor(body);
+                }
+                KeyCode::Char('u') if bare && key.kind == KeyEventKind::Press => {
+                    return self.undo_delete_local_comment(body, has_capacity);
                 }
                 KeyCode::Char('x') if bare => {
                     return self.toggle_pick_for_current();
@@ -1082,18 +1087,37 @@ impl ReviewPane {
 
     fn modal_key(&mut self, key: &KeyEvent, body: Rect, has_capacity: bool) -> ReviewAction {
         if let Some(local) = &mut self.local_editor {
-            match local.key(key, &mut self.local_comments, has_capacity) {
-                CommentOutcome::Continue => {}
-                CommentOutcome::Cancel => self.local_editor = None,
+            return match local.key(key, &mut self.local_comments, has_capacity) {
+                CommentOutcome::Continue => ReviewAction::None,
+                CommentOutcome::Cancel => {
+                    self.local_editor = None;
+                    ReviewAction::None
+                }
                 CommentOutcome::Changed => {
                     self.local_editor = None;
                     self.invalidate_local_comments();
                     if !body.is_empty() {
                         self.keep_display_visible(body, None);
                     }
+                    ReviewAction::None
                 }
-            }
-            return ReviewAction::None;
+                CommentOutcome::Deleted => {
+                    self.local_editor = None;
+                    self.invalidate_local_comments();
+                    if !body.is_empty() {
+                        self.keep_display_visible(body, None);
+                    }
+                    ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+                }
+                CommentOutcome::Restored => {
+                    self.invalidate_local_comments();
+                    if !body.is_empty() {
+                        self.keep_display_visible(body, None);
+                    }
+                    ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+                }
+                CommentOutcome::Notice(message) => ReviewAction::Notice(message),
+            };
         }
         let mut editor = {
             let FindingsState::Loaded(state) = &mut self.findings else {
@@ -1275,9 +1299,7 @@ impl ReviewPane {
 
     fn open_new_local_comment_editor(&mut self) -> ReviewAction {
         if self.local_comments.len() >= LOCAL_COMMENTS_MAX {
-            return ReviewAction::Notice(format!(
-                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or Delete to delete"
-            ));
+            return ReviewAction::Notice(comment_buffer_full_notice());
         }
         let PaneState::Loaded { viewer, .. } = &mut self.state else {
             return ReviewAction::None;
@@ -1344,18 +1366,38 @@ impl ReviewPane {
         true
     }
 
-    fn delete_local_comment_at_cursor(&mut self, body: Rect) -> bool {
+    fn delete_local_comment_at_cursor(&mut self, body: Rect) -> ReviewAction {
         let Some(id) = self.current_local_comment_id() else {
-            return false;
+            return ReviewAction::None;
         };
         if !self.local_comments.delete(id) {
-            return false;
+            return ReviewAction::None;
         }
         self.invalidate_local_comments();
         if !body.is_empty() {
             self.keep_display_visible(body, None);
         }
-        true
+        ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+    }
+
+    fn undo_delete_local_comment(&mut self, body: Rect, has_capacity: bool) -> ReviewAction {
+        if !self.local_comments.can_undo() {
+            return ReviewAction::None;
+        }
+        if self.local_comments.is_empty() && !has_capacity {
+            return ReviewAction::Notice(WORKTREE_COMMENTS_LIMIT_NOTICE.to_owned());
+        }
+        match self.local_comments.undo_delete() {
+            Ok(Some(_)) => {
+                self.invalidate_local_comments();
+                if !body.is_empty() {
+                    self.keep_display_visible(body, None);
+                }
+                ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+            }
+            Ok(None) => ReviewAction::None,
+            Err(err) => ReviewAction::Notice(err.to_string()),
+        }
     }
 
     fn send_local_comments(&self) -> ReviewAction {
@@ -5162,9 +5204,29 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(batch.prompt().contains("src/lib.rs"));
         assert!(batch.prompt().contains("Handle error path here please"));
 
-        pane.key(&press(KeyCode::Char('d')));
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('d'))),
+            ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+        );
+        assert!(pane.local_comments().is_empty());
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('u'))),
+            ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+        );
         assert_eq!(pane.local_comments().len(), 1);
-        pane.key(&press(KeyCode::Delete));
+        assert_eq!(
+            pane.key(&press(KeyCode::Backspace)),
+            ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+        );
+        assert!(pane.local_comments().is_empty());
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('u'))),
+            ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+        );
+        assert_eq!(
+            pane.key(&press(KeyCode::Delete)),
+            ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+        );
         assert!(pane.local_comments().is_empty());
     }
 

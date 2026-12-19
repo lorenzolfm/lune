@@ -29,6 +29,8 @@ pub const EXCERPT_BYTES_MAX: usize = 16 * 1024;
 
 pub const LOCAL_COMMENTS_MAX: usize = 64;
 
+pub const LOCAL_COMMENT_UNDO_MAX: usize = LOCAL_COMMENTS_MAX;
+
 pub const LOCAL_COMMENT_BODY_BYTES_MAX: usize = 4 * 1024;
 
 pub const COMMENT_BATCH_BYTES_MAX: usize = 64 * 1024;
@@ -47,6 +49,7 @@ const _: () = assert!(SEARCH_HISTORY_MATCHES_MAX >= SEARCH_MATCHES_MAX);
 const _: () = assert!(EXCERPT_LINES_MAX > 0);
 const _: () = assert!(EXCERPT_BYTES_MAX >= EXCERPT_TRUNCATED_MARKER.len() + 64);
 const _: () = assert!(LOCAL_COMMENTS_MAX > 0);
+const _: () = assert!(LOCAL_COMMENT_UNDO_MAX > 0);
 const _: () = assert!(LOCAL_COMMENT_BODY_BYTES_MAX > 0);
 const _: () = assert!(COMMENT_BATCH_BYTES_MAX >= LOCAL_COMMENT_BODY_BYTES_MAX);
 const _: () = assert!(
@@ -554,11 +557,18 @@ impl CommentBatch {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeletedComment {
+    index: usize,
+    comment: InlineComment,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommentBuffer {
     next_id: u64,
     revision: u64,
     comments: Arc<Vec<InlineComment>>,
+    undo: Arc<Vec<DeletedComment>>,
 }
 
 fn validate_comment_body(body: &str) -> Result<String, CommentError> {
@@ -648,13 +658,46 @@ impl CommentBuffer {
     }
 
     pub fn delete(&mut self, id: CommentId) -> bool {
-        let before = self.comments.len();
-        Arc::make_mut(&mut self.comments).retain(|comment| comment.id != id);
-        let removed = self.comments.len() != before;
-        if removed {
-            self.revision = self.revision.wrapping_add(1);
+        let Some(index) = self.comments.iter().position(|comment| comment.id == id) else {
+            return false;
+        };
+        let removed = Arc::make_mut(&mut self.comments).remove(index);
+        let undo = Arc::make_mut(&mut self.undo);
+        undo.push(DeletedComment {
+            index,
+            comment: removed,
+        });
+        if undo.len() > LOCAL_COMMENT_UNDO_MAX {
+            undo.remove(0);
         }
-        removed
+        assert!(self.undo.len() <= LOCAL_COMMENT_UNDO_MAX);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn undo_delete(&mut self) -> Result<Option<CommentId>, CommentError> {
+        if self.undo.is_empty() {
+            return Ok(None);
+        }
+        if self.comments.len() >= LOCAL_COMMENTS_MAX {
+            return Err(CommentError::BufferFull);
+        }
+        let restored = Arc::make_mut(&mut self.undo)
+            .pop()
+            .expect("non-empty undo stack has a top entry");
+        let id = restored.comment.id;
+        let comments = Arc::make_mut(&mut self.comments);
+        let insert_at = restored.index.min(comments.len());
+        comments.insert(insert_at, restored.comment);
+        self.next_id = self.next_id.max(id.get());
+        self.revision = self.revision.wrapping_add(1);
+        assert!(self.comments.len() <= LOCAL_COMMENTS_MAX);
+        Ok(Some(id))
     }
 
     #[must_use]
@@ -676,8 +719,9 @@ impl CommentBuffer {
     }
 
     pub fn clear(&mut self) {
-        if !self.comments.is_empty() {
+        if !self.comments.is_empty() || !self.undo.is_empty() {
             self.comments = Arc::default();
+            self.undo = Arc::default();
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -3175,5 +3219,73 @@ diff --git a/src/search.rs b/src/search.rs
         }
         assert_eq!(viewer.active_search_query(), None);
         assert_eq!(viewer.search_history.match_count, 0);
+    }
+
+    #[test]
+    fn comment_buffer_undo_restores_in_order_respects_bounds_and_preserves_snapshots() {
+        let anchor_at = |line: u32| {
+            CommentAnchor::new(
+                FilePath::parse("src/lib.rs").unwrap(),
+                LineRange::single(line),
+                CommentSide::Right,
+                ExcerptText::new(format!("line {line}")).unwrap(),
+            )
+        };
+
+        let mut buf = CommentBuffer::new();
+        assert!(!buf.can_undo());
+        assert_eq!(buf.undo_delete(), Ok(None));
+
+        let first = buf.add(anchor_at(1), "first").unwrap();
+        let second = buf.add(anchor_at(2), "second").unwrap();
+        let third = buf.add(anchor_at(3), "third").unwrap();
+        let before_delete = buf.clone();
+        assert!(buf.same_snapshot(&before_delete));
+
+        assert!(buf.delete(second));
+        assert!(buf.can_undo());
+        assert!(!buf.same_snapshot(&before_delete));
+        assert_eq!(buf.len(), 2);
+
+        let restored = buf.undo_delete().unwrap();
+        assert_eq!(restored, Some(second));
+        assert!(!buf.can_undo());
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf.comments()[0].id(), first);
+        assert_eq!(buf.comments()[1].id(), second);
+        assert_eq!(buf.comments()[1].anchor().lines(), LineRange::single(2));
+        assert_eq!(buf.comments()[2].id(), third);
+
+        let mut capped = CommentBuffer::new();
+        for index in 0..LOCAL_COMMENTS_MAX {
+            let line = u32::try_from(index + 1).unwrap();
+            capped
+                .add(anchor_at(line), &format!("note {index}"))
+                .unwrap();
+        }
+        let dropped = capped.comments()[0].id();
+        assert!(capped.delete(dropped));
+        capped.add(anchor_at(999), "replacement").unwrap();
+        assert_eq!(capped.undo_delete(), Err(CommentError::BufferFull));
+        assert!(capped.can_undo());
+        assert_eq!(capped.len(), LOCAL_COMMENTS_MAX);
+
+        let mut bounded = CommentBuffer::new();
+        let mut deleted_ids = Vec::new();
+        for index in 0..(LOCAL_COMMENT_UNDO_MAX + 5) {
+            let line = u32::try_from(index + 1).unwrap();
+            let id = bounded
+                .add(anchor_at(line), &format!("item {index}"))
+                .unwrap();
+            assert!(bounded.delete(id));
+            deleted_ids.push(id);
+        }
+        let mut restored_count = 0;
+        while let Ok(Some(id)) = bounded.undo_delete() {
+            assert_eq!(id, deleted_ids.pop().unwrap());
+            restored_count += 1;
+        }
+        assert_eq!(restored_count, LOCAL_COMMENT_UNDO_MAX);
+        assert!(!bounded.can_undo());
     }
 }

@@ -77,6 +77,7 @@ use crate::cadence::Cadence;
 use crate::checks;
 use crate::clock::Moment;
 use crate::close::Act;
+use crate::comments;
 use crate::copied::{self, Clip, Copies, Excerpt};
 use crate::dashboard;
 use crate::desktop::{self, Desktop, Reader, Told};
@@ -1232,6 +1233,7 @@ mod pane {
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
                         | Over::CommentTargets(_)
+                        | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Update(_)
@@ -1253,6 +1255,7 @@ mod pane {
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
                         | Over::CommentTargets(_)
+                        | Over::QuitConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Update(_)
@@ -1277,6 +1280,7 @@ enum Over {
     ReviewPost(ReviewPost),
     PastReviews(PastReviewsPicker),
     CommentTargets(CommentTargetPicker),
+    QuitConfirm(QuitConfirm),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
     Update(update::Modal),
@@ -1310,6 +1314,96 @@ enum CommentTargetOutcome {
         target: WorktreeAgent,
         batch: CommentBatch,
     },
+}
+
+fn target_display_labels(targets: &[WorktreeAgent]) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for target in targets {
+        *counts.entry(target.label.as_str()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    targets
+        .iter()
+        .map(|target| {
+            let label = target.label.as_str();
+            if counts.get(label).copied().unwrap_or(0) > 1 {
+                let ordinal = seen.entry(label).or_insert(0);
+                *ordinal += 1;
+                format!("{label} ({ordinal})")
+            } else {
+                label.to_owned()
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct QuitConfirm {
+    sending: bool,
+    save_failed: bool,
+}
+
+enum QuitConfirmOutcome {
+    Continue,
+    Cancel,
+    Confirm,
+}
+
+impl QuitConfirm {
+    fn new(sending: bool, save_failed: bool) -> Self {
+        assert!(sending || save_failed);
+        Self {
+            sending,
+            save_failed,
+        }
+    }
+
+    fn key(key: &KeyEvent) -> QuitConfirmOutcome {
+        if key.kind == KeyEventKind::Release || !key.modifiers.is_empty() {
+            return QuitConfirmOutcome::Continue;
+        }
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => QuitConfirmOutcome::Confirm,
+            KeyCode::Char('n' | 'q') | KeyCode::Esc => QuitConfirmOutcome::Cancel,
+            _ => QuitConfirmOutcome::Continue,
+        }
+    }
+
+    fn draw(&self, buffer: &mut Buffer, area: Rect) {
+        let Some(box_room) = brief::BoxRoom::of(area) else {
+            return;
+        };
+        let inner = box_room.inner();
+        let room = box_room.room();
+        if inner < 10 || room < 4 {
+            return;
+        }
+        let message = match (self.sending, self.save_failed) {
+            (true, true) => {
+                "A comment send is still in flight and draft comments failed to save to disk."
+            }
+            (true, false) => {
+                "A comment send is still in flight. Quitting now may interrupt delivery."
+            }
+            (false, true) => "Draft comments failed to save to disk and will be lost on quit.",
+            (false, false) => unreachable!("quit confirmation requires a guard reason"),
+        };
+        let lines = vec![
+            Line::styled(
+                sidebar::cut(message, inner),
+                Style::new().fg(moonlight::YELLOW),
+            ),
+            Line::default(),
+            menu::keys_line(
+                inner,
+                &[
+                    (menu::Hint::Char('y'), "Quit anyway"),
+                    (menu::Hint::Esc, "Cancel"),
+                ],
+            ),
+        ];
+        let _ = box_room.draw(buffer, "Quit lune?", "", &lines);
+    }
 }
 
 impl CommentTargetPicker {
@@ -1388,13 +1482,25 @@ impl CommentTargetPicker {
         if inner < 10 || room < 5 {
             return;
         }
-        let footer = [
-            Line::default(),
-            menu::keys_line(
-                inner,
-                &[(menu::Hint::Enter, "Send"), (menu::Hint::Esc, "Cancel")],
-            ),
-        ];
+        let selected_busy = self
+            .targets
+            .get(self.cursor)
+            .is_some_and(|target| target.status == "busy");
+        let mut footer = Vec::new();
+        if selected_busy {
+            footer.push(Line::styled(
+                sidebar::cut(
+                    " Selected agent is busy — sending will write to its active terminal.",
+                    inner,
+                ),
+                Style::new().fg(moonlight::YELLOW),
+            ));
+        }
+        footer.push(Line::default());
+        footer.push(menu::keys_line(
+            inner,
+            &[(menu::Hint::Enter, "Send"), (menu::Hint::Esc, "Cancel")],
+        ));
         let body_room = room.saturating_sub(footer.len()).max(1);
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.targets.is_empty() {
@@ -1403,6 +1509,7 @@ impl CommentTargetPicker {
                 Style::new().fg(moonlight::MUTE),
             ));
         } else {
+            let labels = target_display_labels(&self.targets);
             self.cursor = self.cursor.min(self.targets.len() - 1);
             if self.cursor < self.scroll {
                 self.scroll = self.cursor;
@@ -1437,11 +1544,18 @@ impl CommentTargetPicker {
                     } else {
                         Modifier::empty()
                     });
+                let status_style = Style::new()
+                    .fg(if target.status == "busy" {
+                        moonlight::YELLOW
+                    } else {
+                        moonlight::MUTE
+                    })
+                    .bg(bg);
                 let status_text = format!("  {}", target.status);
                 lines.push(Line::from(vec![
                     Span::styled(marker, Style::new().fg(moonlight::CYAN).bg(bg)),
-                    Span::styled(format!("#{} {}", target.key.id, target.label), label_style),
-                    Span::styled(status_text, Style::new().fg(moonlight::MUTE).bg(bg)),
+                    Span::styled(labels[idx].clone(), label_style),
+                    Span::styled(status_text, status_style),
                 ]));
             }
         }
@@ -3090,6 +3204,7 @@ pub struct App {
     review_sync: ReviewSyncState,
     past_reviews_token: Option<NonZeroU64>,
     review_mutations: ReviewMutationQueues,
+    comments_store: comments::Kept,
     worktree_comments: HashMap<(Machine, WorktreeId), WorktreeComments>,
     quit_asked: bool,
     unheard_goes: Option<peers::Goes>,
@@ -5279,6 +5394,26 @@ impl App {
         if let Some(why) = section_unread {
             sidebar.notify(Level::Warn, format!("the sidebar opens on Work: {why}"));
         }
+        let (comments_store, loaded_comments, comments_unread) = state_folder.as_ref().map_or_else(
+            || (comments::Kept::unpersisted(), HashMap::new(), None),
+            |folder| comments::Kept::of_state(folder, WORKTREE_COMMENTS_MAX),
+        );
+        if let Some(why) = comments_unread {
+            sidebar.notify(Level::Warn, format!("saved comments were ignored: {why}"));
+        }
+        let worktree_comments: HashMap<(Machine, WorktreeId), WorktreeComments> = loaded_comments
+            .into_iter()
+            .map(|(key, current)| {
+                (
+                    key,
+                    WorktreeComments {
+                        current,
+                        sending: None,
+                    },
+                )
+            })
+            .collect();
+        assert!(worktree_comments.len() <= WORKTREE_COMMENTS_MAX);
         let pane = Pane::sidebar_only();
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
@@ -5377,7 +5512,8 @@ impl App {
             review_sync: ReviewSyncState::new(),
             past_reviews_token: None,
             review_mutations: ReviewMutationQueues::default(),
-            worktree_comments: HashMap::new(),
+            comments_store,
+            worktree_comments,
             quit_asked: false,
             unheard_goes: None,
             last_moment: now,
@@ -7453,6 +7589,7 @@ impl App {
                 | Over::ReviewPost(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -8092,6 +8229,7 @@ impl App {
                     | Over::ReviewPost(_)
                     | Over::PastReviews(_)
                     | Over::CommentTargets(_)
+                    | Over::QuitConfirm(_)
                     | Over::Forwards(_)
                     | Over::Update(_)
                     | Over::Dictation(..),
@@ -8305,6 +8443,19 @@ impl App {
                                     "selected agent left this worktree — comments kept".to_owned(),
                                 );
                             }
+                        }
+                    }
+                    return true;
+                }
+                Some(Over::QuitConfirm(_)) => {
+                    match QuitConfirm::key(key) {
+                        QuitConfirmOutcome::Continue => {}
+                        QuitConfirmOutcome::Cancel => {
+                            self.give(self.pane.side(), None, now.system);
+                        }
+                        QuitConfirmOutcome::Confirm => {
+                            self.give(self.pane.side(), None, now.system);
+                            self.quit_asked = true;
                         }
                     }
                     return true;
@@ -9922,6 +10073,7 @@ impl App {
                 Over::Ack(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::QuitConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -10662,7 +10814,17 @@ impl App {
             }
             Asked::Quit => {
                 assert!(!self.quit_asked, "lune follows nothing once asked to quit");
-                self.quit_asked = true;
+                let sending = self
+                    .worktree_comments
+                    .values()
+                    .any(|state| state.sending.is_some());
+                let save_failed = self.comments_store.save_failed();
+                if sending || save_failed {
+                    let confirm = QuitConfirm::new(sending, save_failed);
+                    self.give(self.pane.side(), Some(Over::QuitConfirm(confirm)), wall);
+                } else {
+                    self.quit_asked = true;
+                }
             }
         }
     }
@@ -11111,6 +11273,20 @@ impl App {
                 right.set_review_comments(comments);
             }
         });
+        self.persist_worktree_comments();
+    }
+
+    fn persist_worktree_comments(&mut self) {
+        let result = self.comments_store.save(
+            self.worktree_comments
+                .iter()
+                .map(|(key, state)| (key, &state.current)),
+        );
+        if let Err(why) = result {
+            log::say(&format!("comments were not saved: {why}"));
+            self.sidebar
+                .notify(Level::Warn, format!("comments could not be saved: {why}"));
+        }
     }
 
     fn finish_comment_send(&mut self, on: &Machine, worktree: WorktreeId, success: bool) -> usize {
@@ -11191,11 +11367,16 @@ impl App {
                 );
             }
             1 => {
-                let target = targets
-                    .into_iter()
-                    .next()
-                    .expect("single target guaranteed by len == 1");
-                self.queue_comment_send(on, worktree, target, batch);
+                if targets[0].status == "busy" {
+                    let picker = CommentTargetPicker::new(on, worktree, targets, batch);
+                    self.give(self.pane.side(), Some(Over::CommentTargets(picker)), now);
+                } else {
+                    let target = targets
+                        .into_iter()
+                        .next()
+                        .expect("single target guaranteed by len == 1");
+                    self.queue_comment_send(on, worktree, target, batch);
+                }
             }
             _ => {
                 let picker = CommentTargetPicker::new(on, worktree, targets, batch);
@@ -14090,6 +14271,7 @@ impl App {
                 Over::Brief(_)
                 | Over::PastReviews(_)
                 | Over::CommentTargets(_)
+                | Over::QuitConfirm(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
                 | Over::Dictation(..),
@@ -14615,6 +14797,10 @@ impl App {
             }
             Some(Over::CommentTargets(picker)) => {
                 picker.draw(buffer, right);
+                Drawn::Nothing
+            }
+            Some(Over::QuitConfirm(confirm)) => {
+                confirm.draw(buffer, right);
                 Drawn::Nothing
             }
             Some(Over::Picker(picker)) => {
@@ -30412,8 +30598,12 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(app.sidebar.notices().toasts().len(), 2);
     }
 
-    fn host_with_worktree_agents(agent_count: u32) -> Host {
-        use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
+    fn host_with_worktree_agents_status(
+        agent_count: u32,
+        status: luned::api::Status,
+        duplicate_topics: bool,
+    ) -> Host {
+        use luned::api::{self, Harness, agent::Status as Reported, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
             .map(|id| api::Terminal {
@@ -30452,10 +30642,14 @@ diff --git a/src/lib.rs b/src/lib.rs
                 pid: id,
                 harness: Some(Harness::ClaudeCode.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(Status::Busy.into())),
+                status: Some(Reported::KnownStatus(status.into())),
                 status_since: None,
                 terminal: Some(api::TerminalKey { id, made_at }),
-                topic: Some(format!("task-{id}")),
+                topic: Some(if duplicate_topics {
+                    "shared-task".to_owned()
+                } else {
+                    format!("task-{id}")
+                }),
                 ..api::Agent::default()
             })
             .collect();
@@ -30468,8 +30662,12 @@ diff --git a/src/lib.rs b/src/lib.rs
         }
     }
 
+    fn host_with_worktree_agents(agent_count: u32) -> Host {
+        host_with_worktree_agents_status(agent_count, luned::api::Status::Idle, false)
+    }
+
     #[test]
-    fn review_restores_pending_comments_before_loading_and_dd_preserves_them() {
+    fn review_restores_pending_comments_before_loading_and_undo_recovers_delete() {
         use luned::api::{show_request, show_response};
         let (mut app, _inbox, _state, _) = app_on_a_review(
             "0123456789abcdef0123456789abcdef01234567",
@@ -30496,12 +30694,15 @@ diff --git a/src/lib.rs b/src/lib.rs
             .clone();
         assert_eq!(saved.comments()[0].body(), "pending");
         press(&mut app, KeyCode::Char('d'));
-        press(&mut app, KeyCode::Char('d'));
         assert!(
-            app.worktree_comments[&(Machine::Local, worktree)]
-                .current
-                .same_snapshot(&saved)
+            !app.worktree_comments
+                .contains_key(&(Machine::Local, worktree))
         );
+        press(&mut app, KeyCode::Char('u'));
+        let saved = app.worktree_comments[&(Machine::Local, worktree)]
+            .current
+            .clone();
+        assert_eq!(saved.comments()[0].body(), "pending");
 
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.go_worktree(&Machine::Local, worktree, None, now.system);
@@ -30802,6 +31003,292 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .contains_key(&(Machine::Local, worktree)),
             "confirmed delivery must clear worktree comment buffer"
         );
+    }
+
+    #[test]
+    fn busy_single_agent_opens_picker_without_raw_ids_and_ordinals_duplicate_labels() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let worktree = WorktreeId::of(100).unwrap();
+
+        app.handle_at(
+            Event::Daemon(Ok(host_with_worktree_agents_status(
+                1,
+                luned::api::Status::Busy,
+                false,
+            ))),
+            now,
+        );
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        let revision = app.diff_panel_revision.unwrap();
+        let raw = b"diff --git a/src/lib.rs b/src/lib.rs\n\
+--- a/src/lib.rs\n\
++++ b/src/lib.rs\n\
+@@ -1,1 +1,2 @@\n\
+ fn a() {}\n\
++fn b() {}\n";
+        let read = lune_protocol::diff::ReadDiff::new(
+            Said::new("main".to_owned()).unwrap(),
+            Said::new("feat".to_owned()).unwrap(),
+            raw.to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&read))),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+        ] {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        }
+        app.handle_at(
+            Event::Input(Input::Paste("Busy guard note".to_owned())),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::CommentTargets(_))),
+            "sole busy agent must open picker instead of auto-sending"
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. })),
+            "sole busy agent must not dispatch before confirmation"
+        );
+        let screen = painted_text(&painted_buffer(&mut app, 120, 30, now)).join("\n");
+        assert!(
+            screen.contains("busy"),
+            "busy status should render:\n{screen}"
+        );
+        assert!(
+            screen.contains("Selected agent is busy"),
+            "busy warning should render:\n{screen}"
+        );
+        assert!(
+            !screen.contains("#1 "),
+            "raw terminal id must not render in picker:\n{screen}"
+        );
+
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert!(app.over.is_none());
+
+        app.handle_at(
+            Event::Daemon(Ok(host_with_worktree_agents_status(
+                2,
+                luned::api::Status::Idle,
+                true,
+            ))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        let dup_screen = painted_text(&painted_buffer(&mut app, 120, 30, now)).join("\n");
+        assert!(
+            dup_screen.contains("(1)") && dup_screen.contains("(2)"),
+            "duplicate labels should show 1-based ordinal suffixes:\n{dup_screen}"
+        );
+        assert!(
+            !dup_screen.contains("#1 ") && !dup_screen.contains("#2 "),
+            "raw terminal ids must not render:\n{dup_screen}"
+        );
+    }
+
+    #[test]
+    fn worktree_comments_persist_across_restarts_and_guard_quit_when_unsafe() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let worktree = WorktreeId::of(100).unwrap();
+
+        app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(1))), now);
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        let revision = app.diff_panel_revision.unwrap();
+        let raw = b"diff --git a/src/lib.rs b/src/lib.rs\n\
+--- a/src/lib.rs\n\
++++ b/src/lib.rs\n\
+@@ -1,1 +1,2 @@\n\
+ fn a() {}\n\
++fn b() {}\n";
+        let read = lune_protocol::diff::ReadDiff::new(
+            Said::new("main".to_owned()).unwrap(),
+            Said::new("feat".to_owned()).unwrap(),
+            raw.to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&read))),
+            },
+            now,
+        );
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+        ] {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        }
+        app.handle_at(
+            Event::Input(Input::Paste("Survives restart".to_owned())),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+
+        let launch = Launch {
+            folder: Err(Said::new("none".to_owned()).unwrap()),
+            dir: state.path().to_owned(),
+            columns: 120,
+            rows: 30,
+        };
+        let (mut restarted, _inbox2) = App::open(launch, state.path());
+        restarted.handle_at(Event::Daemon(Ok(host_with_worktree_agents(1))), now);
+        restarted.open_diff_panel(Machine::Local, worktree, now.system);
+        let panel_comments = restarted.diff_panel.as_ref().unwrap().panel.comments();
+        assert_eq!(panel_comments.len(), 1);
+        assert_eq!(panel_comments.comments()[0].body(), "Survives restart");
+        assert_eq!(
+            panel_comments.comments()[0].anchor().path().as_str(),
+            "src/lib.rs"
+        );
+
+        restarted.follow(Asked::Quit, now);
+        assert!(
+            restarted.quit_asked,
+            "quit proceeds immediately when drafts are persisted and no send is in flight"
+        );
+
+        let launch_guard = Launch {
+            folder: Err(Said::new("none".to_owned()).unwrap()),
+            dir: state.path().to_owned(),
+            columns: 120,
+            rows: 30,
+        };
+        let (mut guarded, _inbox3) = App::open(launch_guard, state.path());
+        guarded.handle_at(Event::Daemon(Ok(host_with_worktree_agents(1))), now);
+        guarded.open_diff_panel(Machine::Local, worktree, now.system);
+        guarded.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(
+            guarded
+                .worktree_comments
+                .get(&(Machine::Local, worktree))
+                .is_some_and(|entry| entry.sending.is_some())
+        );
+        guarded.follow(Asked::Quit, now);
+        assert!(!guarded.quit_asked);
+        assert!(matches!(guarded.over, Some(Over::QuitConfirm(_))));
+        guarded.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert!(guarded.over.is_none());
+        assert!(!guarded.quit_asked);
+
+        guarded.follow(Asked::Quit, now);
+        assert!(matches!(guarded.over, Some(Over::QuitConfirm(_))));
+        guarded.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('y')))),
+            now,
+        );
+        assert!(guarded.quit_asked);
+
+        let (mut failed_app, _inbox4, failed_state) = test_app(120, 30);
+        let failed_now = Moment::now();
+        std::fs::create_dir(failed_state.path().join("comments.json")).unwrap();
+        failed_app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(1))), failed_now);
+        failed_app.open_diff_panel(Machine::Local, worktree, failed_now.system);
+        let rev = failed_app.diff_panel_revision.unwrap();
+        failed_app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: rev,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&read))),
+            },
+            failed_now,
+        );
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+        ] {
+            failed_app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), failed_now);
+        }
+        failed_app.handle_at(
+            Event::Input(Input::Paste("Unsaved draft".to_owned())),
+            failed_now,
+        );
+        failed_app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            failed_now,
+        );
+        assert!(failed_app.comments_store.save_failed());
+        failed_app.follow(Asked::Quit, failed_now);
+        assert!(!failed_app.quit_asked);
+        assert!(matches!(failed_app.over, Some(Over::QuitConfirm(_))));
+        let screen = painted_text(&painted_buffer(&mut failed_app, 120, 30, failed_now)).join("\n");
+        assert!(screen.contains("Quit lune?"), "{screen}");
+        assert!(
+            screen.contains("failed to save"),
+            "quit confirmation must explain save failure:\n{screen}"
+        );
+        failed_app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            failed_now,
+        );
+        assert!(failed_app.quit_asked);
     }
 
     #[test]
