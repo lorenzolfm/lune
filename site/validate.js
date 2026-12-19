@@ -483,6 +483,203 @@ function validateCopy(context, document) {
   click("Copied", 3);
 }
 
+const MIN_NON_TEXT_CONTRAST = 3;
+const CONTROL_BORDER_THEMES = [
+  { name: "default dark", media: null },
+  { name: "light", media: "@media (prefers-color-scheme: light)" },
+  { name: "dark prefers-contrast: more", media: "@media (prefers-contrast: more)" },
+  { name: "light prefers-contrast: more", media: "@media (prefers-color-scheme: light) and (prefers-contrast: more)" }
+];
+const CONTROL_BORDER_SELECTORS = [".install-bar", ".chapter-dot", ".mode-tab"];
+
+function normalizeCssPrelude(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function parseCssBlocks(css) {
+  const blocks = [];
+  const stack = [];
+  let cursor = 0;
+  let tokenStart = 0;
+
+  while (cursor < css.length) {
+    const ch = css[cursor];
+    if (ch === "/" && css[cursor + 1] === "*") {
+      const end = css.indexOf("*/", cursor + 2);
+      assert(end >= 0, "unclosed comment in styles.css");
+      cursor = end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      cursor += 1;
+      while (cursor < css.length && css[cursor] !== ch) {
+        if (css[cursor] === "\\") cursor += 1;
+        cursor += 1;
+      }
+      assert(cursor < css.length, "unclosed string in styles.css");
+      cursor += 1;
+      continue;
+    }
+    if (ch === "{") {
+      const prelude = normalizeCssPrelude(css.slice(tokenStart, cursor));
+      const media = stack.length > 0 && stack[stack.length - 1].prelude.startsWith("@media")
+        ? stack[stack.length - 1].prelude
+        : null;
+      stack.push({ prelude, media, bodyStart: cursor + 1 });
+      cursor += 1;
+      tokenStart = cursor;
+      continue;
+    }
+    if (ch === "}") {
+      assert(stack.length > 0, "unexpected closing brace in styles.css");
+      const frame = stack.pop();
+      blocks.push({
+        prelude: frame.prelude,
+        media: frame.media,
+        body: css.slice(frame.bodyStart, cursor)
+      });
+      cursor += 1;
+      tokenStart = cursor;
+      continue;
+    }
+    cursor += 1;
+  }
+  assert.equal(stack.length, 0, "unclosed brace in styles.css");
+  return blocks;
+}
+
+function parseCssDeclarations(body) {
+  const declarations = [];
+  for (const entry of body.split(";")) {
+    const colon = entry.indexOf(":");
+    if (colon < 0) continue;
+    const property = entry.slice(0, colon).trim().toLowerCase();
+    const value = entry.slice(colon + 1).trim();
+    if (property && value) {
+      declarations.push({ property, value });
+    }
+  }
+  return declarations;
+}
+
+function parseCssColor(rawValue) {
+  const value = rawValue.trim();
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    if (hex.length === 3) {
+      return {
+        r: parseInt(hex[0] + hex[0], 16),
+        g: parseInt(hex[1] + hex[1], 16),
+        b: parseInt(hex[2] + hex[2], 16),
+        a: 1
+      };
+    }
+    return {
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      a: 1
+    };
+  }
+  const rgbaMatch = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(value);
+  if (rgbaMatch) {
+    const r = Number(rgbaMatch[1]);
+    const g = Number(rgbaMatch[2]);
+    const b = Number(rgbaMatch[3]);
+    const a = rgbaMatch[4] === undefined ? 1 : Number(rgbaMatch[4]);
+    assert(
+      Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a) &&
+      r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a >= 0 && a <= 1,
+      "out-of-range CSS color: " + rawValue
+    );
+    return { r, g, b, a };
+  }
+  assert.fail("unsupported CSS color format: " + rawValue);
+}
+
+function compositeOver(foreground, background) {
+  assert.equal(background.a, 1, "expected opaque background surface color");
+  const alpha = foreground.a;
+  return {
+    r: foreground.r * alpha + background.r * (1 - alpha),
+    g: foreground.g * alpha + background.g * (1 - alpha),
+    b: foreground.b * alpha + background.b * (1 - alpha),
+    a: 1
+  };
+}
+
+function relativeLuminance(color) {
+  const channels = [color.r, color.g, color.b].map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(first, second) {
+  const l1 = relativeLuminance(first);
+  const l2 = relativeLuminance(second);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function resolveThemeColor(vars, name, themeName) {
+  let current = name;
+  const seen = new Set();
+  while (true) {
+    assert(!seen.has(current), "cyclic CSS custom property " + current + " in " + themeName);
+    seen.add(current);
+    const raw = vars.get(current);
+    assert(raw, "missing " + current + " in " + themeName + " theme");
+    const ref = /^var\(\s*(--[a-z0-9-]+)\s*\)$/i.exec(raw);
+    if (!ref) return parseCssColor(raw);
+    current = ref[1].toLowerCase();
+  }
+}
+
+function validateControlBorderContrast(css) {
+  const blocks = parseCssBlocks(css);
+
+  for (const theme of CONTROL_BORDER_THEMES) {
+    const rootBlocks = blocks.filter((block) => block.media === theme.media && block.prelude === ":root");
+    assert(rootBlocks.length > 0, "missing :root block for " + theme.name + " theme");
+    const vars = new Map();
+    for (const block of rootBlocks) {
+      for (const { property, value } of parseCssDeclarations(block.body)) {
+        if (property.startsWith("--")) {
+          vars.set(property, value);
+        }
+      }
+    }
+    const controlBorder = resolveThemeColor(vars, "--control-border", theme.name);
+    for (const surfaceName of ["--ink", "--ink-elevated"]) {
+      const surface = resolveThemeColor(vars, surfaceName, theme.name);
+      const rendered = compositeOver(controlBorder, surface);
+      const ratio = contrastRatio(rendered, surface);
+      assert(
+        ratio >= MIN_NON_TEXT_CONTRAST,
+        theme.name + " --control-border on " + surfaceName + " contrast " +
+          ratio.toFixed(2) + ":1 is below " + MIN_NON_TEXT_CONTRAST + ":1"
+      );
+    }
+  }
+
+  for (const selector of CONTROL_BORDER_SELECTORS) {
+    const matching = blocks.filter((block) =>
+      block.media === null &&
+      block.prelude.split(",").map((part) => part.trim()).includes(selector)
+    );
+    assert(matching.length > 0, "missing CSS rule for " + selector);
+    const usesControlBorder = matching.some((block) =>
+      parseCssDeclarations(block.body).some(({ property, value }) =>
+        (property === "border" || property === "border-color") &&
+        /\bvar\(\s*--control-border\s*\)/.test(value)
+      )
+    );
+    assert(usesControlBorder, selector + " must use var(--control-border)");
+  }
+}
+
 function validateCss(root) {
   const css = fs.readFileSync(siteFile(root, "/styles.css"), "utf8");
   assert(css.trim(), "empty styles.css");
@@ -521,6 +718,7 @@ function validateCss(root) {
     }
   }
   assert.equal(depth, 0, "unclosed brace in styles.css");
+  validateControlBorderContrast(css);
 }
 
 function siteFile(root, pathname) {
