@@ -128,7 +128,9 @@ struct MachineView: View {
             refused = nil
             sensory.fire(.success)
         } catch {
-            refused = reason(error)
+            let why = reason(error)
+            refused = why
+            Spoken.error(why).post()
             sensory.fire(.error)
         }
     }

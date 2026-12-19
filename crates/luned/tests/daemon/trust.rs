@@ -421,11 +421,16 @@ fn removing_a_worktree_removes_its_trust_entries_from_both_harnesses() {
     });
     said(&lune(host, &drop_wt, &["flow", "abort"]));
 
-    eventually(
-        "the aborted flow leaves only the original drop-me terminals",
-        || (drop_terminals()? == original).then_some(()),
+    let left = eventually(
+        "the aborted flow leaves the original drop-me terminals beside its log",
+        || {
+            drop_terminals().filter(|worktree| {
+                worktree.seen.len() == original.seen.len() + 1
+                    && original.seen.iter().all(|id| worktree.seen.contains(id))
+            })
+        },
     );
-    assert_eq!(asked(host, Change::CloseWorktree(original)).unwrap(), None);
+    assert_eq!(asked(host, Change::CloseWorktree(left)).unwrap(), None);
 
     eventually("drop-me is removed from agy trustedWorkspaces", || {
         let json: Value = serde_json::from_str(&fs::read_to_string(&agy_settings).ok()?).ok()?;

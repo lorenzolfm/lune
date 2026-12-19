@@ -143,6 +143,9 @@ struct TerminalScreen: View {
                 }
             }
             .overlay(alignment: .top) { scrolledBack }
+            .announceScrollback(
+                isActive ? Scrollback(back: grid.scrolledBack, total: grid.scrollback) : nil
+            )
             .toolbar {
                 if isActive {
                     TerminalControls(

@@ -571,16 +571,22 @@ fn a_default_ship_opens_only_its_step_and_keeps_the_worktree_between_runs() {
         assert_eq!(row.listed_views[0].id, active);
         assert_eq!(row.terminals.len(), 1);
         assert_eq!(row.terminals[0].id, active);
-        row.id
+        (row.id, active)
     };
-    let id = start();
+    let (id, log) = start();
     said(&started_args(host, &issue, &["flow", "abort"]));
-    eventually("the ship worktree stays open without a step", || {
+    eventually("the ship's log stays without a step", || {
         let kept = projects(host);
         let row = kept.first()?.worktrees()?.first()?;
-        (row.id == id && row.terminals.is_empty() && row.listed_views.len() == 1).then_some(())
+        let views: Vec<u64> = row.listed_views.iter().map(|view| view.id).collect();
+        let [terminal] = row.terminals.as_slice() else {
+            return None;
+        };
+        let runs = terminal.command.as_deref();
+        (row.id == id && row.flow.is_none() && views == [log] && runs == Some("Ship log"))
+            .then_some(())
     });
-    assert_eq!(start(), id);
+    assert_eq!(start(), (id, log));
 }
 
 #[test]

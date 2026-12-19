@@ -474,6 +474,7 @@ pub struct HeldView {
     pub worktree: WorktreeId,
     pub terminal: Option<TerminalKey>,
     pub folder: Cwd,
+    pub ship_log: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2235,7 +2236,7 @@ impl Known {
         for project in projects.all() {
             for worktree in project.worktrees() {
                 for terminal in worktree.layout().terminals() {
-                    let (terminal, folder) = match self.terminals.get(&terminal.id().view()) {
+                    let (key, folder) = match self.terminals.get(&terminal.id().view()) {
                         Some(Located::Shown(Shown::Listed { key, cwd, .. })) => (
                             Some(*key),
                             cwd.clone()
@@ -2249,8 +2250,9 @@ impl Known {
                     };
                     held.push(HeldView {
                         worktree: worktree.id(),
-                        terminal,
+                        terminal: key,
                         folder,
+                        ship_log: terminal.is_ship_log(),
                     });
                 }
             }
@@ -2429,7 +2431,11 @@ impl Known {
                 let titled = titled.as_ref().map(Titled::to_api);
                 match program {
                     Program::Running { command, doing } => {
-                        let command = command.as_ref().map(|it| it.as_str().to_owned());
+                        let command = if terminal.is_ship_log() {
+                            terminal.name().map(|name| name.as_str().to_owned())
+                        } else {
+                            command.as_ref().map(|it| it.as_str().to_owned())
+                        };
                         let shell = doing.as_ref().map(Doing::to_api);
                         let state = State::Running(Running {
                             key: Some(api_key),

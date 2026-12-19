@@ -6,6 +6,57 @@ struct ProjectSeat: Hashable {
     let project: UInt64
 }
 
+struct WorktreeKey: Hashable {
+    let machine: String
+    let id: UInt64
+}
+
+struct IndexedModel {
+    let model: Model
+    private let agents: [TerminalID: Agent]
+    private let worktrees: [WorktreeKey: Worktree]
+
+    init(_ model: Model) {
+        self.model = model
+        agents = IndexedModel.agents(in: model.inbox)
+        worktrees = IndexedModel.worktrees(in: model.machines)
+    }
+
+    func agent(at terminal: TerminalKey) -> Agent? {
+        agents[terminal.terminalID]
+    }
+
+    func worktree(_ id: UInt64, on machine: String) -> Worktree? {
+        worktrees[WorktreeKey(machine: machine, id: id)]
+    }
+
+    private static func agents(in inbox: [Agent]) -> [TerminalID: Agent] {
+        var agents: [TerminalID: Agent] = [:]
+        agents.reserveCapacity(inbox.count)
+        for agent in inbox {
+            guard let id = agent.seatedTerminal?.terminalID, agents[id] == nil else { continue }
+            agents[id] = agent
+        }
+        return agents
+    }
+
+    private static func worktrees(in machines: [Machine]) -> [WorktreeKey: Worktree] {
+        var machinesSeen: Set<String> = []
+        var worktrees: [WorktreeKey: Worktree] = [:]
+        for machine in machines {
+            guard machinesSeen.insert(machine.name).inserted,
+                case .kept(let projects) = machine.held
+            else { continue }
+            for worktree in projects.lazy.flatMap(\.holds.worktrees) {
+                let key = WorktreeKey(machine: machine.name, id: worktree.id)
+                guard worktrees[key] == nil else { continue }
+                worktrees[key] = worktree
+            }
+        }
+        return worktrees
+    }
+}
+
 enum Heard {
     case reaching(Telling?)
     case told(Telling)
@@ -68,8 +119,43 @@ nonisolated struct TerminalID: Hashable, Sendable {
     }
 }
 
+private final class TerminalIDBox {
+    let value: TerminalID
+
+    init(_ value: TerminalID) {
+        self.value = value
+    }
+}
+
+private final class TerminalIDCache {
+    static let shared = TerminalIDCache()
+
+    private let boxes = NSMapTable<TerminalKey, TerminalIDBox>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: [.strongMemory])
+
+    func id(for terminal: TerminalKey) -> TerminalID {
+        if let box = boxes.object(forKey: terminal) {
+            return box.value
+        }
+        let box = TerminalIDBox(TerminalID(terminal))
+        boxes.setObject(box, forKey: terminal)
+        return box.value
+    }
+}
+
 extension TerminalKey {
-    var terminalID: TerminalID { TerminalID(self) }
+    @MainActor var terminalID: TerminalID { TerminalIDCache.shared.id(for: self) }
+}
+
+private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) -> Bool {
+    if lhs === rhs {
+        return true
+    }
+    guard let lhs, let rhs else {
+        return false
+    }
+    return lhs.terminalID == rhs.terminalID
 }
 
 func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
@@ -99,7 +185,7 @@ private func sameNeed(_ lhs: Need, _ rhs: Need) -> Bool {
         && lhs.what == rhs.what
         && lhs.action == rhs.action
         && lhs.since == rhs.since
-        && lhs.terminal?.terminalID == rhs.terminal?.terminalID
+        && sameTerminal(lhs.terminal, rhs.terminal)
 }
 
 private func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
@@ -113,7 +199,7 @@ private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
         && lhs.worktree == rhs.worktree
         && lhs.worktreeName == rhs.worktreeName
         && lhs.flow == rhs.flow
-        && lhs.terminal?.terminalID == rhs.terminal?.terminalID
+        && sameTerminal(lhs.terminal, rhs.terminal)
 }
 
 private func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
@@ -127,7 +213,7 @@ private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
         && lhs.startedAt == rhs.startedAt
         && lhs.harness == rhs.harness
         && lhs.sessionCostMicroUsd == rhs.sessionCostMicroUsd
-        && lhs.terminal?.terminalID == rhs.terminal?.terminalID
+        && sameTerminal(lhs.terminal, rhs.terminal)
         && lhs.name == rhs.name
         && lhs.placed == rhs.placed
         && lhs.status == rhs.status
