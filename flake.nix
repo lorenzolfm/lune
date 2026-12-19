@@ -10,6 +10,10 @@
       url = "github:ghostty-org/ghostty/108cacb17ed8990840cd14abfce43d8ed8503ca1";
       flake = false;
     };
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
+    };
   };
 
   outputs =
@@ -19,6 +23,7 @@
       rust-overlay,
       crane,
       ghostty,
+      advisory-db,
       ...
     }:
     let
@@ -79,9 +84,9 @@
           hash = "sha256-VkLyG0Y3V8ugEl2emA7Zpe0StQnwqu8Ay2xMQWr8Kn8=";
           ghosttyRev = "108cacb17ed8990840cd14abfce43d8ed8503ca1";
         };
-        "git+https://github.com/lorenzolfm/wt?rev=b73f7d36d8f6f6c9301da9568de82ec8bd917cce#b73f7d36d8f6f6c9301da9568de82ec8bd917cce" =
+        "git+https://github.com/lorenzolfm/wt?rev=fe96448fa53bedc3d46fe804318a66dbba5461df#fe96448fa53bedc3d46fe804318a66dbba5461df" =
           {
-            hash = "sha256-KYTyp97dAhus2mzuvsvX4JbRilIbucNIBe7xR2xf+BE=";
+            hash = "sha256-zacix0HnmL5zm+NSgonpFEaKAQU9A+JYshLjGTb53vE=";
           };
       };
       gitHashes = builtins.mapAttrs (_: dep: dep.hash) gitDeps;
@@ -122,7 +127,7 @@
         gitDeps.${ghosttySys.source}.ghosttyRev
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
-      cachedPathsMax = 32;
+      cachedPathsMax = 64;
 
       build =
         system:
@@ -213,6 +218,9 @@
             ./proto
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
+            ./skills/lune-orchestrator/SKILL.md
+            ./skills/correctness-review/SKILL.md
+            ./skills/state-invariants-review/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];
@@ -719,6 +727,23 @@
             allowedReferences = [ ];
           };
 
+          advisoryDbDir = "advisory-db-3157b0e258782691";
+
+          advisories = craneLib.cargoDeny {
+            inherit (daemon) version cargoVendorDir;
+            pname = "luned-advisories";
+            src = denySrc;
+            cargoDenyChecks = "advisories --allow index-failure";
+            cargoDenyExtraArgs = "--offline --locked";
+            allowedReferences = [ ];
+            preBuild = ''
+              db="$CARGO_HOME/advisory-dbs/${advisoryDbDir}"
+              mkdir -p "$db/.git"
+              cp -r --no-preserve=mode ${advisory-db}/crates "$db/crates"
+              touch "$db/.git/FETCH_HEAD"
+            '';
+          };
+
           markerCheck =
             name: attrs: command:
             pkgs.runCommand name ({ allowedReferences = [ ]; } // attrs) command;
@@ -741,18 +766,11 @@
           '';
 
           ciCacheHelper = import ./nix/ci-cache.nix {
-            inherit
-              pkgs
-              system
-              cachedArtifactPaths
-              atticPush
-              flakeInputPaths
-              ;
+            inherit pkgs system cachedArtifactPaths;
             root = ./.;
             groupsBySystem = ciCacheGroupsBySystem;
             allSystemsCiCache = allCiCache;
-            atticExemptGroups = [ "ios" ];
-            atticScopes = builtins.attrNames atticScopeDrvs;
+            extraGroups = [ "ios" ];
             rawSharedGroups = {
               inputs = flakeInputPaths;
             };
@@ -894,6 +912,26 @@
                     exit 1
                   ''
               );
+            code-markdown =
+              let
+                rootPrefix = "${toString ./.}/";
+                evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
+                  builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
+                );
+                failures = import ./nix/code-markdown.nix {
+                  root = ./.;
+                  inherit evaluatedCargoMarkdown;
+                };
+              in
+              markerCheck "lune-code-markdown" { } (
+                if failures == [ ] then
+                  ''touch "$out"''
+                else
+                  ''
+                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
+                    exit 1
+                  ''
+              );
             comments =
               let
                 comments = import ./nix/comments.nix { inherit pkgs; };
@@ -923,6 +961,37 @@
                   find . -name '*.ts' -print0 | ${pkgs.findutils}/bin/xargs -0 -r ${pkgs.lib.getExe typescript}
                   touch "$out"
                 '';
+            workflows =
+              let
+                workflows = import ./nix/workflows.nix { inherit pkgs; };
+              in
+              markerCheck "lune-workflows"
+                {
+                  nativeBuildInputs = [ pkgs.git ];
+                  src = pkgs.lib.fileset.toSource {
+                    root = ./.;
+                    fileset = pkgs.lib.fileset.unions [
+                      ./.github/workflows
+                      ./.github/actionlint.yaml
+                      (pkgs.lib.fileset.fileFilter (file: file.name == "action.yml" || file.name == "action.yaml") ./.)
+                    ];
+                  };
+                }
+                ''
+                  cp -R "$src/." .
+                  git init --quiet
+                  git add --force .
+                  ${pkgs.lib.getExe workflows}
+                  touch "$out"
+                '';
+            site =
+              let
+                site = import ./nix/site.nix { inherit pkgs; };
+              in
+              markerCheck "lune-site" { } ''
+                ${pkgs.lib.getExe site} ${./site}
+                touch "$out"
+              '';
           };
 
           crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (
@@ -934,57 +1003,9 @@
               "flake.nix: crossLintChecks overlaps linuxLintChecks: ${pkgs.lib.concatStringsSep ", " crossLintOverlap}"
               (linuxLintChecks // crossLintChecks);
 
-          atticPush = pkgs.writeShellApplication {
-            name = "attic-push";
-            runtimeInputs = [ pkgs.attic-client ];
-            text = ''
-              if (( $# == 0 || $# > ${toString cachedPathsMax} )); then
-                echo "attic-push: expected 1..${toString cachedPathsMax} store paths, got $#" >&2
-                exit 2
-              fi
-              forbidden_inputs=(${pkgs.lib.escapeShellArgs (map builtins.unsafeDiscardStringContext flakeInputPaths)})
-              seen=()
-              built=()
-              for path in "$@"; do
-                if [[ ! $path =~ ^/nix/store/[0-9a-df-np-sv-z]{32}-[^/[:space:]]+$ || $path == *.drv ]]; then
-                  echo "attic-push: invalid store output path: $path" >&2
-                  exit 2
-                fi
-                for forbidden in "''${forbidden_inputs[@]}"; do
-                  if [[ $path == "$forbidden" ]]; then
-                    echo "attic-push: refusing to push flake input source path: $path" >&2
-                    exit 2
-                  fi
-                done
-                for prev in ''${seen[@]+"''${seen[@]}"}; do
-                  if [[ $path == "$prev" ]]; then
-                    echo "attic-push: duplicate store path: $path" >&2
-                    exit 2
-                  fi
-                done
-                seen+=("$path")
-                if [[ -e "$path" ]]; then
-                  built+=("$path")
-                fi
-              done
-              if [[ -z "''${ATTIC_TOKEN:-}" ]]; then
-                echo "No ATTIC_TOKEN secret, so nothing is pushed."
-                exit 0
-              fi
-              if (( ''${#built[@]} == 0 )); then
-                echo "This job built nothing the cache keeps."
-                exit 0
-              fi
-              attic login homelab https://attic.tail174781.ts.net "$ATTIC_TOKEN"
-              printf '%s\n' "''${built[@]}"
-              attic push homelab:main "''${built[@]}"
-            '';
-          };
-
           outputsOf = artifact: map (output: artifact.${output}.outPath) artifact.outputs;
 
           cachedArtifacts = [
-            atticPush
             cargoVendorDir
             checksDeps
             releaseDeps
@@ -1004,81 +1025,9 @@
             luned = tested;
           };
 
-          atticScopeDrvs = {
-            daemon = [
-              atticPush
-              cargoVendorDir
-              checksDeps
-              libghosttyVt
-              toolchain
-              tested
-            ];
-            release = [
-              atticPush
-              cargoVendorDir
-              releaseDeps
-              luned
-              libghosttyVt
-              toolchain
-            ];
-            lint-linux = [
-              atticPush
-              cargoVendorDir
-              checksDeps
-              clippyReleaseDeps
-              libghosttyVt
-              toolchain
-              tla.everystate
-            ]
-            ++ builtins.attrValues linuxLintChecks;
-            lint-cross = [
-              atticPush
-              cargoVendorDir
-              cross.toolchain
-              clippyCrossDeps
-              clippyCrossReleaseDeps
-            ]
-            ++ builtins.attrValues crossLintChecks;
-          };
-
-          atticTargets = nixpkgs.lib.mapAttrs (
-            scopeName: drvs:
-            let
-              paths = nixpkgs.lib.concatMap outputsOf drvs;
-              checks = [
-                {
-                  ok = builtins.all nixpkgs.lib.isDerivation drvs;
-                  message = "atticTargets.${system}.${scopeName} contains a non-derivation";
-                }
-                {
-                  ok = paths != [ ];
-                  message = "atticTargets.${system}.${scopeName} is empty";
-                }
-                {
-                  ok = builtins.length paths <= cachedPathsMax;
-                  message = "atticTargets.${system}.${scopeName} has ${toString (builtins.length paths)} paths, exceeding ${toString cachedPathsMax}";
-                }
-                {
-                  ok = builtins.length paths == builtins.length (nixpkgs.lib.unique paths);
-                  message = "atticTargets.${system}.${scopeName} contains duplicate store paths";
-                }
-                {
-                  ok = builtins.all isStoreOutputPath paths;
-                  message = "atticTargets.${system}.${scopeName} contains a non-output store path";
-                }
-                {
-                  ok = builtins.all (path: !(builtins.elem path flakeInputPaths)) paths;
-                  message = "atticTargets.${system}.${scopeName} must not include flake input source paths";
-                }
-              ];
-            in
-            nixpkgs.lib.foldr (check: next: nixpkgs.lib.throwIfNot check.ok check.message next) paths checks
-          ) atticScopeDrvs;
-
           cachedDerivations = cachedArtifacts ++ builtins.attrValues cachedChecks;
           rawCachedPaths =
             cachedArtifactPaths ++ nixpkgs.lib.concatMap outputsOf (builtins.attrValues cachedChecks);
-          atticUnion = nixpkgs.lib.unique (nixpkgs.lib.concatLists (builtins.attrValues atticTargets));
           cachedChecksList = [
             {
               ok = builtins.all nixpkgs.lib.isDerivation cachedDerivations;
@@ -1103,11 +1052,6 @@
             {
               ok = builtins.all (path: !(builtins.elem path rawCachedPaths)) flakeInputPaths;
               message = "cached.${system} must not include flake input source paths";
-            }
-            {
-              ok =
-                nixpkgs.lib.sort builtins.lessThan atticUnion == nixpkgs.lib.sort builtins.lessThan rawCachedPaths;
-              message = "atticTargets.${system} union does not match cached.${system}";
             }
           ];
           cachedPaths = nixpkgs.lib.foldr (
@@ -1136,10 +1080,26 @@
             )
           );
 
-          checks = cachedChecks // {
+          releaseEval = markerCheck "lune-release-eval" { } (
+            builtins.deepSeq (map (built: built.luned.drvPath) (builtins.attrValues bySystem)) ''touch "$out"''
+          );
+
+          gateChecks = {
+            inherit advisories dev;
+            release-eval = releaseEval;
+          };
+
+          workflowChecks = cachedChecks // {
             cached = cachedCheck;
             inherit lints lints-linux lints-cross;
           };
+
+          gateOverlap = builtins.filter (name: workflowChecks ? ${name}) (builtins.attrNames gateChecks);
+
+          checks =
+            pkgs.lib.throwIfNot (gateOverlap == [ ])
+              "flake.nix: gateChecks overlaps the checks the workflow builds: ${pkgs.lib.concatStringsSep ", " gateOverlap}"
+              (workflowChecks // gateChecks);
 
           dev = import ./nix/dev {
             inherit
@@ -1154,7 +1114,6 @@
               devPackages
               nextest
               testTools
-              atticPush
               ciCacheExport
               rustfmtWrapper
               ;
@@ -1174,7 +1133,6 @@
             luned
             checks
             cachedPaths
-            atticTargets
             ciCache
             ;
           shell = pkgs.mkShell (
@@ -1191,6 +1149,9 @@
               LUNE_TEST_RUN = devPackages;
 
               shellHook = ''
+                if [ -f "$(${pkgs.lib.getExe pkgs.git} rev-parse --show-toplevel 2>/dev/null)/crates/luned/Cargo.toml" ]; then
+                  dev hooks install || true
+                fi
                 echo "lune — rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"
               '';
             }
@@ -1223,8 +1184,6 @@
       }) ciRunners;
 
       cached = nixpkgs.lib.mapAttrs (_: built: built.cachedPaths) bySystem;
-
-      atticTargets = nixpkgs.lib.mapAttrs (_: built: built.atticTargets) bySystem;
 
       ciCache = allCiCache;
     };

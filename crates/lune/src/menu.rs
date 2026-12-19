@@ -9,13 +9,14 @@ use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
-    self, Access, Argv, Arranged, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
+    self, Access, Argv, Arranged, CloseTarget, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::{FlowRow, NonTerminalKind};
 use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::Destination;
+use luned::keys::SingleKeyShortcuts;
 use luned::links::Branch;
 use luned::prunes;
 use luned::rebases::{self, Came, Rebased, Unrebased};
@@ -48,7 +49,7 @@ use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
-    self, ACCENT, LIT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey,
+    self, ACCENT, Listed, Mark, NAME, Place, ProjectRow, Rest, SpinnerFrame, TAG, ViewKey,
     WorktreePlace,
 };
 use crate::skills::{self, Listing, Name, NameRef, Search};
@@ -232,11 +233,16 @@ pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
-pub(crate) const SECTION_KEYS: [(Label, &str); 6] = [
+pub(crate) const SECTION_KEYS: [(Label, &str); 8] = [
+    (
+        Label::char(FILTER_PROJECT),
+        "Filter by project or clear filter",
+    ),
     (Label::char(Section::Work.key()), "Work"),
     (Label::char(Section::Flows.key()), "Flows"),
     (Label::char(Section::Reviews.key()), "Reviews"),
     (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::char(Section::Orchestrators.key()), "Orchestrators"),
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
 ];
@@ -292,7 +298,7 @@ pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::char('?'), "Ask about selected lines"),
 ];
 
-pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
+pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
     (Label::two('j', 'k'), "Next row, row before"),
@@ -300,6 +306,7 @@ pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
     (Label::code(KeyCode::PageUp), "Scroll section up"),
     (Label::code(KeyCode::PageDown), "Scroll section down"),
     (Label::code(KeyCode::Enter), "Open item or unfold"),
+    (Label::char('r'), "Resolve open need"),
 ];
 
 pub const TITLE: &str = "lune";
@@ -334,6 +341,8 @@ const TACKLE: &str = "Tackle";
 
 pub const NO_LINK: &str = "no pull request or issue on this row";
 
+const FILTER_PROJECT: char = 'p';
+
 const GO_LEAD: char = SidebarChord::Go.lead().get();
 const FOLD_LEAD: char = SidebarChord::Fold.lead().get();
 const CLOSE_LEAD: char = SidebarChord::Close.lead().get();
@@ -350,6 +359,7 @@ pub enum Top {
     Insert,
     Menu,
     AllKeys,
+    FilterProject,
     Section(Section),
     Command(Command),
 }
@@ -360,6 +370,7 @@ impl Top {
             return Some(Top::Section(section));
         }
         match key {
+            FILTER_PROJECT => Some(Top::FilterProject),
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
             GO_LEAD => Some(Top::Chord(SidebarChord::Go)),
@@ -614,7 +625,7 @@ fn domain_tree(context: &Context) -> Vec<RootEntry> {
                     .expect("every non-leaf domain action has a sub-key");
                 SubEntry {
                     key,
-                    label: action.name(),
+                    label: context.action_label(action),
                     action,
                 }
             })
@@ -736,7 +747,53 @@ pub(crate) struct BareKey {
     kind: KeyEventKind,
 }
 
+pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifiers> {
+    match mode {
+        SingleKeyShortcuts::Enabled => Some(KeyModifiers::NONE),
+        SingleKeyShortcuts::Disabled => None,
+        SingleKeyShortcuts::Alt => Some(KeyModifiers::ALT),
+    }
+}
+
+const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
+
 impl BareKey {
+    pub(crate) fn shortcut(key: &KeyEvent, mode: SingleKeyShortcuts) -> Option<Self> {
+        if matches!(key.code, KeyCode::Modifier(_)) || key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let KeyCode::Char(mut character) = key.code else {
+            return Self::parse(key);
+        };
+        if character == SIDEBAR_MENU {
+            return Self::parse(key);
+        }
+        let modifiers = key.modifiers.difference(KeyModifiers::SHIFT);
+        if modifiers != shortcut_modifiers(mode)? {
+            return None;
+        }
+        if mode == SingleKeyShortcuts::Alt {
+            for (plain, alternate) in ALT_REMAPS {
+                if character == plain {
+                    return None;
+                }
+                if character == alternate {
+                    character = plain;
+                    break;
+                }
+            }
+            Top::of(character)?;
+        }
+        Some(Self {
+            code: KeyCode::Char(character),
+            kind: key.kind,
+        })
+    }
+
+    pub(crate) fn is_repeat(self) -> bool {
+        self.kind == KeyEventKind::Repeat
+    }
+
     #[must_use]
     pub(crate) const fn parse(key: &KeyEvent) -> Option<Self> {
         if bare(key) {
@@ -752,11 +809,6 @@ impl BareKey {
     #[must_use]
     pub(crate) const fn code(self) -> KeyCode {
         self.code
-    }
-
-    #[must_use]
-    pub(crate) fn is_repeat(self) -> bool {
-        self.kind == KeyEventKind::Repeat
     }
 }
 
@@ -1807,14 +1859,11 @@ impl Chain {
                 on: on.clone(),
                 aimed: ChainTarget::Palette,
             })),
-            Offer::CloseView(target) => {
-                let (listed, scope) = target.into_scope();
-                ChainOffer::Close {
-                    on: on.clone(),
-                    session: listed.clone(),
-                    scope,
-                }
-            }
+            Offer::CloseView(listed, target) => ChainOffer::Close {
+                on: on.clone(),
+                session: (*listed).clone(),
+                scope: Scope::from(*target),
+            },
             Offer::CloseWorktree(row) => ChainOffer::Close {
                 on: on.clone(),
                 session: row.place.project.listed().clone(),
@@ -1880,6 +1929,7 @@ impl Chain {
             | Offer::Talk(_)
             | Offer::TalkSpeaks
             | Offer::TalkHandsFree
+            | Offer::TalkInterrupt
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -2074,6 +2124,7 @@ pub struct Context {
     origin: Origin,
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
+    hands_free: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2093,6 +2144,7 @@ pub enum Focus {
         project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
+        rest: Rest,
     },
     NonTerminal {
         project_dir: Dir,
@@ -2100,6 +2152,26 @@ pub enum Focus {
         view: ViewId,
         kind: NonTerminalKind,
     },
+}
+
+impl Focus {
+    pub(crate) fn close_target(&self) -> Option<CloseTarget> {
+        match self {
+            Focus::View { view, .. } => Some(CloseTarget::Terminal(view.key)),
+            Focus::Sleeping {
+                view,
+                rest: Rest::Asleep,
+                ..
+            }
+            | Focus::NonTerminal { view, .. } => Some(CloseTarget::ViewById(*view)),
+            Focus::Machine
+            | Focus::Project(_)
+            | Focus::Worktree { .. }
+            | Focus::Sleeping {
+                rest: Rest::Waking, ..
+            } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2209,21 +2281,6 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
     }
 }
 
-#[derive(Clone, Copy)]
-enum CloseViewOffer<'t> {
-    Terminal(ViewAt<'t>),
-    NonTerminal(&'t Listed, ViewId),
-}
-
-impl<'t> CloseViewOffer<'t> {
-    fn into_scope(self) -> (&'t Listed, Scope) {
-        match self {
-            CloseViewOffer::Terminal(at) => (at.listed(), Scope::View(at.view_key())),
-            CloseViewOffer::NonTerminal(listed, view) => (listed, Scope::NonTerminal(view)),
-        }
-    }
-}
-
 enum Offer<'t> {
     SearchSkills(SkillsIn<'t>),
     Skill(OpenPlace<'t>, NameRef<'static>),
@@ -2244,6 +2301,7 @@ enum Offer<'t> {
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
+    TalkInterrupt,
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2251,7 +2309,7 @@ enum Offer<'t> {
     RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
     Typed(Typing),
-    CloseView(CloseViewOffer<'t>),
+    CloseView(&'t Listed, CloseTarget),
     CloseWorktree(&'t WorktreeRow),
     CloseProject(&'t Listed),
     ForgetMachine(&'t Destination),
@@ -2347,6 +2405,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2358,6 +2417,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2377,6 +2437,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2398,6 +2459,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2407,6 +2469,7 @@ impl Context {
         project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
+        rest: Rest,
         origin: Origin,
     ) -> Context {
         Context {
@@ -2415,10 +2478,12 @@ impl Context {
                 project_dir,
                 worktree,
                 view,
+                rest,
             },
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2442,6 +2507,28 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_hands_free(mut self, hands_free: bool) -> Context {
+        self.hands_free = hands_free;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn hands_free(&self) -> bool {
+        self.hands_free
+    }
+
+    #[must_use]
+    pub fn action_label(&self, action: Action) -> &'static str {
+        match action {
+            Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
+            Action::TalkHandsFree => "Hands-free (off)",
+            _ => action.name(),
         }
     }
 
@@ -2614,18 +2701,9 @@ impl Context {
         let offer = match action {
             Action::SplitTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Split),
             Action::TabTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Tab),
-            Action::CloseTerminal => match &self.focus {
-                Focus::View { worktree, view, .. } => {
-                    Offer::CloseView(CloseViewOffer::Terminal(ViewAt { worktree, view }))
-                }
-                Focus::NonTerminal { worktree, view, .. } => Offer::CloseView(
-                    CloseViewOffer::NonTerminal(worktree.place.project.listed(), *view),
-                ),
-                Focus::Machine
-                | Focus::Project(_)
-                | Focus::Worktree { .. }
-                | Focus::Sleeping { .. } => return None,
-            },
+            Action::CloseTerminal => {
+                Offer::CloseView(self.project_row()?.listed(), self.focus.close_target()?)
+            }
             Action::RenameTerminal => match &self.focus {
                 Focus::View { view, .. }
                     if let ViewRow {
@@ -2921,8 +2999,14 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud => Offer::Shortcut(Shortcut::ReadAloud),
-            Action::StopAloud => Offer::Shortcut(Shortcut::StopAloud),
+            Action::ReadAloud
+            | Action::PauseAloud
+            | Action::StopAloud
+            | Action::ReadFaster
+            | Action::ReadSlower
+            | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
             Action::ShowTabs => {
                 if self.arranged().is_none_or(|it| it.is(Arranged::Tabs)) {
                     return None;
@@ -2943,14 +3027,18 @@ impl Context {
             Action::Swap => Offer::Shortcut(Shortcut::Swap),
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
+            Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
+            Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
+            Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
             Action::TalkSpeaks => Offer::TalkSpeaks,
             Action::TalkHandsFree => Offer::TalkHandsFree,
+            Action::TalkInterrupt => Offer::TalkInterrupt,
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3387,6 +3475,7 @@ pub enum InteractiveDid {
     Plan(PlanningMenu),
     Pulls(Pulling),
     Unread(Machine, ProjectId, ViewId),
+    Section(Showing),
     Closed(Done),
 }
 
@@ -3441,6 +3530,14 @@ impl Pulling {
     #[must_use]
     pub fn of(&self) -> &str {
         &self.of
+    }
+
+    #[must_use]
+    pub fn pulls(&self) -> &Pulls {
+        match &self.making.stage {
+            MakingStage::ResolvingIssue { pulls, .. } | MakingStage::Pulling { pulls, .. } => pulls,
+            MakingStage::OpeningPulled { .. } => unreachable!("a Pulling has not yet opened"),
+        }
     }
 
     #[must_use]
@@ -3571,10 +3668,10 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
-    Section(Showing),
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
+    TalkInterrupt,
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -4107,10 +4204,11 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
             }),
-            Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
+            Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::TalkHandsFree => InteractiveDid::Closed(Done::TalkHandsFree),
+            Offer::TalkInterrupt => InteractiveDid::Closed(Done::TalkInterrupt),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
@@ -4215,10 +4313,7 @@ impl InteractiveMenu {
                 InteractiveWants::Nothing,
                 skills_asked,
             ),
-            Offer::CloseView(target) => {
-                let (listed, scope) = target.into_scope();
-                closing(keys, listed, scope)
-            }
+            Offer::CloseView(listed, target) => closing(keys, listed, Scope::from(target)),
             Offer::CloseWorktree(row) => {
                 let scope = Scope::Worktree(row.place.worktree);
                 closing(keys, row.place.project.listed(), scope)
@@ -5672,7 +5767,7 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
         return;
     };
     let edge = Style::new().fg(BOX_EDGE);
-    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::RAISED);
+    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::LIFTED);
     for row in area.rows() {
         buffer.set_string(row.x, row.y, " ".repeat(usize::from(row.width)), plain);
     }
@@ -5681,10 +5776,21 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
     top.extend(rule.spans.iter().cloned());
     top.push(Span::styled(set.top_right, edge));
     buffer.set_line(area.x, area.y, &Line::from(top), area.width);
+    let right = area.right() - 1;
     for (&line, y) in lines.iter().zip(area.y + 1..last) {
         buffer.set_string(area.x, y, set.vertical_left, edge);
-        buffer.set_line(area.x + 1, y, line, inner);
-        buffer.set_string(area.right() - 1, y, set.vertical_right, edge);
+        let mut x = area.x + 1;
+        for span in line {
+            if x == right {
+                break;
+            }
+            let style = line.style.patch(span.style);
+            let ground = style.bg.unwrap_or(moonlight::LIFTED);
+            let foreground = style.fg.unwrap_or(moonlight::TEXT);
+            let safe = style.patch(moonlight::on(foreground, ground));
+            (x, _) = buffer.set_stringn(x, y, &span.content, usize::from(right - x), safe);
+        }
+        buffer.set_string(right, y, set.vertical_right, edge);
     }
     buffer.set_string(
         area.x,
@@ -5920,11 +6026,31 @@ fn title(keys: &Keys) -> String {
         .map_or_else(|| TITLE.to_owned(), |(_, name, _)| name.to_owned())
 }
 
-pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
-    const ITEMS: [(char, &str, &str, &str); 3] = [
-        (SIDEBAR_MENU, "Space", " commands", " cmd"),
-        (Command::Search.key(), "/", " search", " find"),
-        (ALL_KEYS, "?", " keys", " keys"),
+pub fn sidebar_hint(
+    width: usize,
+    showing: Showing,
+    mode: SingleKeyShortcuts,
+) -> (Line<'static>, Spots<KeyEvent>) {
+    let (search, help) = match mode {
+        SingleKeyShortcuts::Enabled => (("/", " search", " find"), ("?", " keys", " keys")),
+        SingleKeyShortcuts::Alt => (("Alt /", " search", " find"), ("Alt ?", " keys", " keys")),
+        SingleKeyShortcuts::Disabled => (("Find", "", ""), ("Keys", "", "")),
+    };
+    let navigate = match showing {
+        Showing::Work => (
+            KeyCode::Char(Command::Search.key()),
+            search.0,
+            search.1,
+            search.2,
+        ),
+        Showing::Flows | Showing::Reviews | Showing::Orchestrators => {
+            (KeyCode::Tab, "Tab", " next", " next")
+        }
+    };
+    let items = [
+        (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd"),
+        navigate,
+        (KeyCode::Char(ALL_KEYS), help.0, help.1, help.2),
     ];
     const {
         assert!(SIDEBAR_MENU == ' ');
@@ -5937,17 +6063,17 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let candidates: [(&str, [Option<&str>; 3]); 3] = [
         (
             " · ",
-            [Some(ITEMS[0].2), Some(ITEMS[1].2), Some(ITEMS[2].2)],
+            [Some(items[0].2), Some(items[1].2), Some(items[2].2)],
         ),
         (
             " · ",
-            [Some(ITEMS[0].3), Some(ITEMS[1].3), Some(ITEMS[2].3)],
+            [Some(items[0].3), Some(items[1].3), Some(items[2].3)],
         ),
         (" · ", [None, None, None]),
     ];
     let measure = |(separator, labels): &(&str, [Option<&str>; 3])| -> usize {
         let mut total = 0;
-        for (at, ((_, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+        for (at, ((_, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
             if at > 0 {
                 total += separator.width();
             }
@@ -5965,7 +6091,7 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let mut spans = vec![Span::raw(" ")];
     let mut spots = Spots::default();
     let mut column = 1usize;
-    for (at, ((key, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+    for (at, ((key, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
         if at > 0 {
             spans.push(Span::styled(separator, dim));
             column += separator.width();
@@ -5978,7 +6104,7 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
             spans.push(Span::styled(label, dim));
         }
         if column <= width {
-            spots.add(0, start..column, KeyEvent::from(KeyCode::Char(*key)));
+            spots.add(0, start..column, KeyEvent::from(*key));
         }
     }
     if measure(&(separator, labels)) <= room {
@@ -5995,9 +6121,20 @@ pub fn shortcuts(
     keys: &[(Label, &str)],
     width: usize,
     room: usize,
+    mode: SingleKeyShortcuts,
+    chord_pending: bool,
 ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
     let inner = width.saturating_sub(1);
-    let spelled: Vec<String> = keys.iter().map(|(label, _)| label.to_string()).collect();
+    let spelled: Vec<String> = keys
+        .iter()
+        .map(|(label, _)| {
+            if chord_pending {
+                label.to_string()
+            } else {
+                single_key_label(*label, mode)
+            }
+        })
+        .collect();
     let column = spelled
         .iter()
         .map(|spelled| spelled.width())
@@ -6006,7 +6143,7 @@ pub fn shortcuts(
     let rows = keys.iter().zip(&spelled).map(|((label, does), spelled)| {
         (keys_line_of(spelled, column, does, inner), label.pressed())
     });
-    fitted(title, rows.collect(), width, room)
+    fitted(title, rows.collect(), width, room, mode)
 }
 
 fn fitted(
@@ -6014,6 +6151,7 @@ fn fitted(
     rows: Vec<(Line<'static>, Option<KeyEvent>)>,
     width: usize,
     room: usize,
+    mode: SingleKeyShortcuts,
 ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
     let mut lines = Vec::with_capacity(room);
     let mut spots = Spots::default();
@@ -6041,7 +6179,13 @@ fn fitted(
             0..width,
             KeyEvent::from(KeyCode::Char(ALL_KEYS)),
         );
-        lines.push(all_keys_line(width.saturating_sub(1)));
+        let help = single_key_label(Label::char(ALL_KEYS), mode);
+        lines.push(keys_line_of(
+            &help,
+            help.width(),
+            ALL_KEYS_DOES,
+            width.saturating_sub(1),
+        ));
     }
     (lines, spots)
 }
@@ -6079,6 +6223,7 @@ const fn mode_chord_covered(action: Action) -> bool {
             | Action::Grow
             | Action::Shrink
             | Action::ReadAloud
+            | Action::PauseAloud
             | Action::StopAloud
             | Action::Dictate
     )
@@ -6127,18 +6272,56 @@ const _: () = {
     }
 };
 
+fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    match (label, keys) {
+        (Label::Key(KeyCode::Char(' '), KeyModifiers::NONE), _) => label.to_string(),
+        (
+            Label::Key(KeyCode::Char(_), KeyModifiers::NONE)
+            | Label::Two(_, _)
+            | Label::Chord(_, _),
+            SingleKeyShortcuts::Disabled,
+        ) => "off".to_owned(),
+        (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
+            let key = ALT_REMAPS
+                .into_iter()
+                .find_map(|(plain, alternate)| (c == plain).then_some(alternate))
+                .unwrap_or(c);
+            format!("Alt {key}")
+        }
+        (Label::Two(first, second), SingleKeyShortcuts::Alt) => {
+            format!("Alt {first} / Alt {second}")
+        }
+        (Label::Chord(first, second), SingleKeyShortcuts::Alt) => {
+            format!("Alt {first} {second}")
+        }
+        _ => label.to_string(),
+    }
+}
+
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 10] {
-        let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 10] {
+        let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
                 does: (*does).to_owned(),
             };
-            keys.iter().map(row).collect()
+            entries.iter().map(row).collect()
+        };
+        let named_normal = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
+            let row = |(label, does): &(Label, &str)| KeysRow {
+                keys: single_key_label(*label, keys),
+                does: (*does).to_owned(),
+            };
+            entries.iter().map(row).collect()
         };
         let chord_row = |(code, modifiers): actions::Chord, does: &str| KeysRow {
             keys: Label::Key(code, modifiers).to_string(),
             does: does.to_owned(),
+        };
+        let insert_keys = match keys {
+            SingleKeyShortcuts::Enabled => "i / a / Enter",
+            SingleKeyShortcuts::Disabled => "Enter",
+            SingleKeyShortcuts::Alt => "Alt i / Alt a / Enter",
         };
         let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
         let modes = vec![
@@ -6149,11 +6332,11 @@ impl AllKeys {
             },
             chord_row(actions::LOCK, "Insert / Locked (per view)"),
             KeysRow {
-                keys: "i / a / Enter".to_owned(),
+                keys: insert_keys.to_owned(),
                 does: "Normal on view to Insert (snaps to bottom)".to_owned(),
             },
             KeysRow {
-                keys: "i / a / Enter".to_owned(),
+                keys: insert_keys.to_owned(),
                 does: "Sidebar row to Insert (or Locked)".to_owned(),
             },
             KeysRow {
@@ -6168,6 +6351,7 @@ impl AllKeys {
             chord_row(actions::GROW, "Layout: Grow (Normal)"),
             chord_row(actions::SHRINK, "Layout: Shrink (Normal)"),
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
+            chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
             chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
@@ -6176,7 +6360,7 @@ impl AllKeys {
         let review = named(&REVIEW_KEYS);
         let dashboard = named(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
-            keys: command.key().to_string(),
+            keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
         });
         let mut commands = Vec::new();
@@ -6207,8 +6391,8 @@ impl AllKeys {
         });
         [
             ("Modes", modes),
-            ("Move", named(&MOVES)),
-            ("Sections", named(&SECTION_KEYS)),
+            ("Move", named_normal(&MOVES)),
+            ("Sections", named_normal(&SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -6219,11 +6403,11 @@ impl AllKeys {
         ]
     }
 
-    fn rows(width: usize) -> Vec<Line<'static>> {
+    fn rows(width: usize, keys: SingleKeyShortcuts) -> Vec<Line<'static>> {
         let inner = width.saturating_sub(1);
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let mut rows = Vec::new();
-        for (name, keys) in AllKeys::groups() {
+        for (name, keys) in AllKeys::groups(keys) {
             rows.push(Line::from(vec![Span::raw(" "), Span::styled(name, bold)]));
             let column = keys.iter().map(|row| row.keys.width()).max().unwrap_or(0);
             rows.extend(
@@ -6234,14 +6418,19 @@ impl AllKeys {
         rows
     }
 
-    pub fn scroll(&mut self, by: isize, room: usize) {
+    pub fn scroll(&mut self, by: isize, room: usize, keys: SingleKeyShortcuts) {
         let body = room.saturating_sub(2);
-        let last = AllKeys::rows(0).len().saturating_sub(body);
+        let last = AllKeys::rows(0, keys).len().saturating_sub(body);
         self.first = self.first.min(last).saturating_add_signed(by).min(last);
     }
 
-    pub fn lines(&self, width: usize, room: usize) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
-        let rows = AllKeys::rows(width);
+    pub fn lines(
+        &self,
+        width: usize,
+        room: usize,
+        keys: SingleKeyShortcuts,
+    ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
+        let rows = AllKeys::rows(width, keys);
         let body = room.saturating_sub(2);
         let first = self.first.min(rows.len().saturating_sub(body));
         let shown = rows.len().min(first + body);
@@ -6288,6 +6477,7 @@ pub fn rule_fits(title: &str, right: &str, width: usize) -> bool {
     !right.is_empty() && head + title.width() + tail <= width
 }
 
+pub const BOX_HIGHLIGHT: Color = moonlight::SURFACE;
 pub const BOX_EDGE: Color = moonlight::MUTE;
 
 pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
@@ -6611,7 +6801,7 @@ fn skill_check_line(
     }
     let line = Line::from(spans);
     if selected {
-        line.patch_style(Style::new().bg(LIT))
+        moonlight::line_on(line, BOX_HIGHLIGHT)
     } else {
         line
     }
@@ -6662,7 +6852,7 @@ fn skill_line(
     }
     let line = Line::from(spans);
     if selected {
-        line.patch_style(Style::new().bg(LIT))
+        moonlight::line_on(line, BOX_HIGHLIGHT)
     } else {
         line
     }
@@ -6881,6 +7071,9 @@ mod tests {
             InteractiveDid::Unread(on, project, view) => {
                 panic!("the menu toggled unread on ({on:?}, {project}, {view})")
             }
+            InteractiveDid::Section(showing) => {
+                panic!("the menu switched to section {showing:?}")
+            }
             InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -6928,6 +7121,7 @@ mod tests {
             InteractiveDid::Plan(_) => "Plan",
             InteractiveDid::Pulls(_) => "Pulls",
             InteractiveDid::Unread(..) => "Unread",
+            InteractiveDid::Section(_) => "Section",
             InteractiveDid::Closed(_) => "Closed",
         }
     }
@@ -7227,16 +7421,29 @@ mod tests {
 
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
+        let sidebar_hint =
+            |width, showing| sidebar_hint(width, showing, SingleKeyShortcuts::Enabled);
+        let (hint, spots) = sidebar_hint(40, Showing::Orchestrators);
+        let hint = hint.to_string();
+        let tab = hint.find("Tab next").unwrap();
+        let column = hint[..tab].width().try_into().unwrap();
         assert_eq!(
-            sidebar_hint(35).0.to_string(),
+            spots.at(ratatui::layout::Position::new(column, 0)),
+            Some(&KeyEvent::from(KeyCode::Tab))
+        );
+        assert_eq!(
+            sidebar_hint(35, Showing::Work).0.to_string(),
             " Space commands · / search · ? keys"
         );
         assert_eq!(
-            sidebar_hint(31).0.to_string(),
+            sidebar_hint(31, Showing::Work).0.to_string(),
             " Space cmd · / find · ? keys"
         );
-        assert_eq!(sidebar_hint(16).0.to_string(), " Space · / · ?");
-        let (_, narrow_spots) = sidebar_hint(4);
+        assert_eq!(
+            sidebar_hint(16, Showing::Work).0.to_string(),
+            " Space · / · ?"
+        );
+        let (_, narrow_spots) = sidebar_hint(4, Showing::Work);
         assert!(
             narrow_spots
                 .at(ratatui::layout::Position::new(4, 0))
@@ -7303,6 +7510,7 @@ mod tests {
         let mut flowing = worktree_row_data();
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Interactive,
             step: StepAt::of(1, 4).unwrap(),
@@ -7354,6 +7562,7 @@ mod tests {
             directory("/w/lune"),
             worktree_row_data(),
             terminal(),
+            Rest::Asleep,
             Origin::Sidebar,
         );
         let mut with_open_pr = worktree_row_data();
@@ -8695,7 +8904,7 @@ mod tests {
             .iter()
             .map(|line| line.style.bg)
             .collect();
-        assert_eq!(lit, [Some(LIT), None]);
+        assert_eq!(lit, [Some(BOX_HIGHLIGHT), None]);
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[4],
             " \u{ec82} claude  <TAB> another agent"
@@ -8938,7 +9147,7 @@ mod tests {
             .iter()
             .map(|line| line.style.bg)
             .collect();
-        assert_eq!(lit, [None, Some(LIT)]);
+        assert_eq!(lit, [None, Some(BOX_HIGHLIGHT)]);
         let (menu, _) = stays(menu.key(&char('g')));
         let (menu, wants) = stays(menu.pick(&skill("code-review")));
         assert_eq!(wants, InteractiveWants::Nothing);
@@ -9793,13 +10002,9 @@ mod tests {
             "a worktree open behind another view ships through luned: {wants:?}"
         );
 
-        let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         for flow_key in ['s', 'r'] {
-            assert_eq!(
-                closed(shipping(Harness::Codex).key(&char(flow_key))),
-                Done::Wrong(format!("menu: {}: {unrun}", link())),
-                "nothing is pulled for a flow that cannot start on Codex ({flow_key})"
-            );
+            let (menu, _) = pulls(shipping(Harness::Codex).key(&char(flow_key)));
+            assert!(menu.pulling(), "Codex pulls and starts flow ({flow_key})");
         }
         let (menu, _) = pulls(shipping(Harness::Codex).key(&char('w')));
         assert!(menu.pulling(), "w asks no flow of Codex");
@@ -10073,15 +10278,25 @@ mod tests {
         );
         let on_codex = Picked::ByYou(Harness::Codex);
         let (menu, _) = stays(open_menu(worktree_on(Machine::Local), Some('s'), on_codex));
-        let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         assert_eq!(
             closed(menu.key(&char('a'))),
-            Done::Wrong(format!("ship: {unrun}")),
-            "a ship is asked of no agent that runs none"
+            Done::StartFlow {
+                on: Machine::Local,
+                worktree: worktree(),
+                harness: FlowHarness::Codex,
+                start: FlowStart::Ship {
+                    mode: FlowMode::Unattended,
+                    prompt: None,
+                    skills: ShipReviewSkills::Default,
+                },
+                go: None,
+            },
+            "Codex starts a ship flow directly from the menu"
         );
 
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
@@ -10251,9 +10466,8 @@ mod tests {
     }
 
     #[test]
-    fn review_from_link_rejects_codex_inline_and_recovers_on_tab_while_r_t_stays_lone_skill() {
+    fn review_from_link_runs_on_codex_and_r_t_stays_lone_skill() {
         let enter = KeyEvent::from(KeyCode::Enter);
-        let tab = KeyEvent::from(KeyCode::Tab);
         let (menu, _) = stays(open_menu(
             view_row(),
             Some('r'),
@@ -10261,23 +10475,12 @@ mod tests {
         ));
         let (mut menu, _) = stays(menu.key(&char('l')));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, _) = stays(menu.key(&enter));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
-            ),
-            "Review => From link with Codex rejects inline and keeps the prompt open"
-        );
-        let (menu, wants) = stays(menu.key(&tab));
-        assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::review(FlowHarness::ClaudeCode, None),
+                pulls: Pulls::review(FlowHarness::Codex, None),
             }
         );
 
@@ -10307,7 +10510,7 @@ mod tests {
     }
 
     #[test]
-    fn ship_from_link_rejects_unsupported_harness_inline_and_recovers_on_tab() {
+    fn ship_from_link_runs_on_codex_and_tab_switches_harness() {
         let enter = KeyEvent::from(KeyCode::Enter);
         let tab = KeyEvent::from(KeyCode::Tab);
         let (menu, _) = stays(open_menu(
@@ -10317,25 +10520,24 @@ mod tests {
         ));
         let (mut menu, _) = stays(menu.key(&char('l')));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, _) = stays(menu.key(&enter));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
-            ),
-            "Ship => From link with Codex rejects inline and keeps the prompt open"
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Work(link()),
+                pulls: Pulls::ship(FlowHarness::Codex, ShipReviewSkills::Default),
+            }
         );
+
+        let (menu, _) = stays(open_menu(
+            view_row(),
+            Some('s'),
+            Picked::ByYou(Harness::Codex),
+        ));
+        let (mut menu, _) = stays(menu.key(&char('l')));
+        menu.paste("https://github.com/cashubtc/cdk/pull/2736");
         let (menu, wants) = stays(menu.key(&tab));
         assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Hint(_))
-            ),
-            "Tab clears the stale Codex error inline"
-        );
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {
@@ -10629,6 +10831,7 @@ mod tests {
             project_dir,
             worktree,
             terminal(),
+            Rest::Asleep,
             Origin::Sidebar,
         );
         assert!(!sleeping_ctx.fits(Action::SleepAgent));
@@ -10697,6 +10900,7 @@ mod tests {
                 project_dir,
                 worktree,
                 terminal(),
+                Rest::Asleep,
                 Origin::Sidebar,
             ),
         ];
@@ -10721,7 +10925,12 @@ mod tests {
                     Begun::Menu,
                 );
                 assert!(
-                    matches!(did, InteractiveDid::Closed(_) | InteractiveDid::Unread(..)),
+                    matches!(
+                        did,
+                        InteractiveDid::Closed(_)
+                            | InteractiveDid::Unread(..)
+                            | InteractiveDid::Section(_)
+                    ),
                     "palette action {action:?} in {:?} escaped into a menu box",
                     context.focus()
                 );
@@ -10840,7 +11049,7 @@ mod tests {
 
     #[test]
     fn review_findings_keys_appear_in_space_r_and_all_keys() {
-        let rows = AllKeys::rows(80);
+        let rows = AllKeys::rows(80, SingleKeyShortcuts::Enabled);
         let text: String = rows
             .iter()
             .map(std::string::ToString::to_string)
@@ -10915,7 +11124,7 @@ mod tests {
 
     #[test]
     fn dashboard_keys_appear_in_all_keys() {
-        let text: String = AllKeys::rows(80)
+        let text: String = AllKeys::rows(80, SingleKeyShortcuts::Enabled)
             .iter()
             .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
@@ -10933,5 +11142,109 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Open item or unfold"), "{text}");
+        assert!(text.contains("Resolve open need"), "{text}");
+    }
+
+    #[test]
+    fn boxed_skill_selection_stays_distinct_with_and_without_colour() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buffer = Buffer::empty(area);
+        let lines = [
+            skill_line("review", "", &[], true, 28),
+            skill_line("other", "", &[], false, 28),
+            skill_check_line("review", "", &[], true, true, 28),
+            skill_check_line("other", "", &[], true, false, 28),
+        ];
+        boxed(&mut buffer, area, &rule("Skills", "", 28), &lines);
+        for y in [1, 3] {
+            assert_ne!(buffer[(7, y)].bg, buffer[(7, y + 1)].bg);
+        }
+        moonlight::assert_buffer_contrast(&buffer, "skill selection");
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        for y in [1, 3] {
+            assert_ne!(
+                buffer[(7, y)].modifier.contains(Modifier::REVERSED),
+                buffer[(7, y + 1)].modifier.contains(Modifier::REVERSED)
+            );
+        }
+    }
+
+    #[test]
+    fn boxed_lines_keeps_readable_contrast_in_every_theme() {
+        let area = Rect::new(0, 0, 44, 7);
+        let mut buffer = Buffer::empty(area);
+        let title = rule("Commands", "Space", 42);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(" r ", Style::new().fg(ACCENT)),
+                Span::styled("Review ", Style::new().fg(NAME)),
+                Span::styled("secondary", Style::new().fg(moonlight::MUTE)),
+            ]),
+            Line::from(vec![
+                Span::styled(" err ", Style::new().fg(moonlight::RED)),
+                Span::styled("link ", Style::new().fg(moonlight::BLUE)),
+                Span::styled("tag", Style::new().fg(TAG)),
+            ]),
+        ];
+        boxed(&mut buffer, area, &title, &lines);
+        moonlight::assert_buffer_contrast(&buffer, "menu boxed_lines");
+    }
+
+    #[test]
+    fn talk_hands_free_menu_label_shows_toggle_state() {
+        for (on, expected) in [(false, "Hands-free (off)"), (true, "Hands-free (on)")] {
+            let context = Context::of_machine(Machine::Local, Origin::Views).with_hands_free(on);
+            assert_eq!(context.hands_free(), on);
+            let tree = domain_tree(&context);
+            let entries = tree
+                .iter()
+                .find_map(|entry| match entry {
+                    RootEntry::Group {
+                        domain: Domain::Talk,
+                        entries,
+                        ..
+                    } => Some(entries),
+                    _ => None,
+                })
+                .expect("Talk domain group present");
+            let entry = entries
+                .iter()
+                .find(|entry| entry.action == Action::TalkHandsFree)
+                .expect("TalkHandsFree entry present");
+            assert_eq!(entry.label, expected);
+        }
+    }
+
+    #[test]
+    fn all_keys_reflects_single_key_shortcuts_mode() {
+        let rendered = |mode: SingleKeyShortcuts| -> String {
+            AllKeys::rows(80, mode)
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let enabled = rendered(SingleKeyShortcuts::Enabled);
+        assert!(enabled.contains("i / a / Enter"), "{enabled}");
+        assert!(enabled.contains("Flash jump"), "{enabled}");
+
+        let disabled = rendered(SingleKeyShortcuts::Disabled);
+        assert!(!disabled.contains("i / a / Enter"), "{disabled}");
+        assert!(disabled.contains("Enter"), "{disabled}");
+        assert!(disabled.contains("Space"), "{disabled}");
+        assert!(disabled.contains("Tab"), "{disabled}");
+        assert!(disabled.contains("off"), "{disabled}");
+
+        let alt = rendered(SingleKeyShortcuts::Alt);
+        assert!(alt.contains("Alt i / Alt a / Enter"), "{alt}");
+        assert!(alt.contains("Alt q"), "{alt}");
+        assert!(alt.contains("Alt x"), "{alt}");
+        assert!(alt.contains("Alt D"), "{alt}");
+        assert!(alt.contains("Alt s"), "{alt}");
+        assert!(alt.contains("Alt f"), "{alt}");
+        assert!(alt.contains("Alt m"), "{alt}");
+        assert!(alt.contains("Alt 1"), "{alt}");
+        assert!(alt.contains("Alt ?"), "{alt}");
     }
 }

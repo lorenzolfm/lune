@@ -2,12 +2,26 @@ import GameController
 import LunePhone
 import SwiftUI
 
+enum AskTarget: Hashable {
+    case talk
+    case folder(String)
+}
+
 struct AskPlace: Identifiable, Hashable {
     let machine: String?
-    let cwd: String?
+    let target: AskTarget
     let title: String
 
     var id: Self { self }
+
+    var isTalk: Bool { target == .talk }
+
+    var cwd: String? {
+        switch target {
+        case .talk: nil
+        case .folder(let path): path
+        }
+    }
 }
 
 enum Opening {
@@ -16,17 +30,23 @@ enum Opening {
 
 nonisolated private final class Listener {
     var listening: Task<Void, Never>?
+    var sending: Task<Void, Never>?
+
+    func cancelAll() {
+        listening?.cancel()
+        listening = nil
+        sending?.cancel()
+        sending = nil
+    }
 
     deinit {
-        listening?.cancel()
+        cancelAll()
     }
 }
 
-private struct Turn: Identifiable {
-    let id = UUID()
-    let words: String
-    var steps: [Step] = []
-    var failed: String?
+private enum TalkPollKey: Equatable {
+    case inactive
+    case active(machine: String?, epoch: UInt64, reached: Bool, retryCount: UInt64)
 }
 
 struct AskView: View {
@@ -34,8 +54,14 @@ struct AskView: View {
     let opening: Opening?
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
-    @State private var turns: [Turn] = []
-    @State private var words = ""
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var turns: [AskTurn] = []
+    @State private var briefStatus: BriefStatus = .empty
+    @State private var briefRetryCount: UInt64 = 0
+    @State private var selectedHost: String?
+    @State private var hostEpoch: UInt64 = 0
+    @State private var outbox = Outbox()
+    @State private var dictation = VoiceDictation()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
     @State private var listener = Listener()
@@ -43,27 +69,26 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
-            if turns.isEmpty {
+            if place.isTalk {
+                TalkBriefContent(
+                    status: briefStatus,
+                    retry: retryBrief
+                )
+            }
+            if showEmptyHint {
                 Text(
-                    place.cwd.map { "Claude answers in \($0)" }
-                        ?? "Claude answers in your home folder"
+                    place.isTalk
+                        ? "Talk to lune"
+                        : (place.cwd.map { "Claude answers in \($0)" }
+                            ?? "Claude answers in your home folder")
                 )
                 .foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
-                Section {
-                    ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                        StepRow(step: step)
-                    }
-                    if let failed = turn.failed {
-                        Text(failed).foregroundStyle(Palette.red)
-                    }
-                } header: {
-                    Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
-                }
+                TurnSection(turn: turn)
             }
             if asking != nil {
-                ProgressView()
+                LabeledProgressView("Waiting for Claude")
             }
         }
         .defaultScrollAnchor(.bottom)
@@ -75,102 +100,286 @@ struct AskView: View {
         .navigationTitle(place.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if place.cwd != nil || opening != nil {
-                Button("Done") { dismiss() }
+            if place.isTalk, talkMachines.count > 1, let current = activeMachine {
+                ToolbarItem(placement: .topBarTrailing) {
+                    TalkHostMenu(
+                        machines: talkMachines,
+                        current: current,
+                        select: { selectedHost = $0 }
+                    )
+                }
+            }
+            if !place.isTalk || opening != nil {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
         .safeAreaInset(edge: .bottom) {
-            HStack(alignment: .bottom) {
-                if typing {
-                    Button("Hide the keyboard", systemImage: "keyboard.chevron.compact.down") {
-                        typing = false
-                    }
-                    .labelStyle(.iconOnly)
-                    .font(.title3)
-                }
-                TextField(
-                    conversation?.resumes() == true ? "Answer" : "Ask", text: $words,
-                    axis: .vertical
-                )
-                .focused($typing)
-                .lineLimit(1...6)
-                .textFieldStyle(.roundedBorder)
-                Button("Send", systemImage: "arrow.up.circle.fill", action: send)
-                    .labelStyle(.iconOnly)
-                    .font(.title2)
-                    .disabled(
-                        asking != nil
-                            || words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding()
-            .background {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(TapGesture())
-                    .accessibilityHidden(true)
-            }
-            .background(Palette.surface)
+            AskComposer(
+                outbox: outbox,
+                dictation: dictation,
+                prompt: conversation?.resumes() == true ? "Answer" : "Ask",
+                enabled: asking == nil,
+                typing: $typing,
+                send: send,
+                toggleDictation: toggleDictation
+            )
         }
-        .onDisappear { typing = false }
-        .task {
-            guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
+        .onDisappear {
+            typing = false
+            dictation.stop()
+        }
+        .onChange(of: typing) { _, focused in
+            if focused {
+                dictation.stop()
+            }
+        }
+        .onChange(of: scenePhase) { _, now in
+            switch now {
+            case .active:
+                break
+            case .inactive:
+                if dictation.isListening {
+                    dictation.stop()
+                }
+            case .background:
+                dictation.stop()
+            @unknown default:
+                dictation.stop()
+            }
+        }
+        .onChange(of: outbox.locked) { _, locked in
+            if locked {
+                dictation.stop()
+            }
+        }
+        .onChange(of: asking != nil) { _, busy in
+            if busy {
+                dictation.stop()
+            }
+        }
+        .onChange(of: activeMachine) { _, _ in
+            resetForHostChange()
+        }
+        .refreshable {
+            if place.isTalk {
+                await loadBrief()
+                if briefStatus.isPreparing {
+                    briefRetryCount &+= 1
+                }
+            }
+        }
+        .task(id: talkPollKey) {
+            guard case .active = talkPollKey else {
                 return
             }
-            start(asked) { try $0.tackle(marked: marked) }
+            await loadBriefUntilReady()
         }
-    }
-
-    private func send() {
-        let asked = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !asked.isEmpty else { return }
-        words = ""
-        if GCKeyboard.coalesced == nil {
-            typing = false
-        }
-        start(asked) { try $0.ask(words: asked) }
-    }
-
-    private func start(_ asked: String, _ ask: (Conversation) throws -> Asking) {
-        turns.append(Turn(words: asked))
-        let index = turns.count - 1
-        let talk: Asking
-        do {
-            let conversation =
-                try self.conversation ?? luned.converse(on: place.machine, in: place.cwd)
-            self.conversation = conversation
-            talk = try ask(conversation)
-        } catch {
-            turns[index].failed = reason(error)
-            return
-        }
-        asking = talk
-        listener.listening = Task {
-            do {
-                while !Task.isCancelled, let step = try await talk.next() {
-                    turns[index].steps.append(step)
-                }
-            } catch {
-                turns[index].failed = reason(error)
+        .task {
+            guard !place.isTalk, case .tackle(let marked, let asked)? = opening, turns.isEmpty
+            else {
+                return
             }
-            precondition(asking === talk)
-            asking = nil
+            do {
+                let talk = try conversed().tackle(marked: marked)
+                listen(to: talk, asked: asked, epoch: hostEpoch, outbox: outbox)
+            } catch {
+                turns.append(AskTurn(words: asked, failed: reason(error)))
+            }
         }
     }
 }
 
-private struct StepRow: View {
-    let step: Step
+extension AskView {
+    private var talkMachines: [String] {
+        luned.model?.machines.map(\.name) ?? []
+    }
 
-    var body: some View {
-        switch step {
-        case .said(let text):
-            Text(LocalizedStringKey(text)).textSelection(.enabled)
-        case .ran(_, let command):
-            Text("$ \(command)")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(Palette.mute)
-        case .denied:
-            Text("A command was denied").font(.caption).foregroundStyle(Palette.red)
+    private var activeMachine: String? {
+        guard place.isTalk else { return place.machine }
+        let machines = talkMachines
+        if let selectedHost, machines.contains(selectedHost) {
+            return selectedHost
+        }
+        if let machine = place.machine, machines.contains(machine) {
+            return machine
+        }
+        return machines.first
+    }
+
+    private var showEmptyHint: Bool {
+        turns.isEmpty && (!place.isTalk || briefStatus.isEmpty)
+    }
+
+    private var talkPollKey: TalkPollKey {
+        guard place.isTalk, scenePhase == .active else { return .inactive }
+        let machine = activeMachine
+        let reached = luned.model?.machines.first { $0.name == machine }?.reached.isReached == true
+        return .active(
+            machine: machine, epoch: hostEpoch, reached: reached, retryCount: briefRetryCount)
+    }
+
+    private func retryBrief() {
+        precondition(place.isTalk, "brief retry only applies to talk")
+        guard case .failed(let existing, _, let retry) = briefStatus else { return }
+        briefStatus = .loading(existing: existing, request: retry, machine: activeMachine)
+        briefRetryCount &+= 1
+    }
+
+    private func resetForHostChange() {
+        guard place.isTalk else { return }
+        hostEpoch &+= 1
+        if selectedHost != activeMachine {
+            selectedHost = nil
+        }
+        dictation.stop()
+        dictation.clearNotice()
+        listener.cancelAll()
+        asking = nil
+        let draft = outbox.outgoing == .typing ? outbox.typed : ""
+        let nextOutbox = Outbox()
+        nextOutbox.typed = draft
+        outbox = nextOutbox
+        briefStatus = .empty
+        conversation = nil
+        turns = []
+        assert(turns.isEmpty, "turns must be cleared on host change")
+        assert(asking == nil, "asking must be cleared on host change")
+        assert(!outbox.locked, "new outbox must start unlocked")
+    }
+
+    private func toggleDictation() {
+        if dictation.isActive {
+            dictation.stop()
+            return
+        }
+        guard !outbox.locked, asking == nil else { return }
+        typing = false
+        dictation.toggle(into: outbox)
+    }
+
+    private func loadBrief(_ request: BriefRequest = .fetch) async {
+        let target = activeMachine
+        let epoch = hostEpoch
+        let retryCount = briefRetryCount
+        do {
+            let loaded = try await luned.talkBrief(on: target, request: request)
+            guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target,
+                briefRetryCount == retryCount
+            else { return }
+            briefStatus = BriefStatus.loaded(from: loaded, existing: briefStatus.loaded)
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError), hostEpoch == epoch,
+                activeMachine == target, briefRetryCount == retryCount
+            else {
+                return
+            }
+            briefStatus = .failed(existing: briefStatus.loaded, message: reason(error))
+        }
+    }
+
+    private func loadBriefUntilReady() async {
+        precondition(place.isTalk, "brief polling only applies to talk")
+        let briefPollInterval = Duration.seconds(2)
+        let briefPollAttemptsMax = 180
+        let target = activeMachine
+        let epoch = hostEpoch
+        guard !Task.isCancelled else { return }
+        if case .loading(let existing, .retryFailed, let machine) = briefStatus, machine == target {
+            briefStatus = .preparing(existing: existing)
+            await loadBrief(.retryFailed)
+        } else {
+            await loadBrief()
+        }
+        for _ in 0..<briefPollAttemptsMax {
+            guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target,
+                briefStatus.isPreparing
+            else {
+                return
+            }
+            do {
+                try await Task.sleep(for: briefPollInterval)
+            } catch {
+                return
+            }
+            await loadBrief()
+        }
+        if !Task.isCancelled, hostEpoch == epoch, activeMachine == target, briefStatus.isPreparing {
+            briefStatus = .failed(
+                existing: briefStatus.loaded,
+                message: "Brief is still preparing. Pull to refresh or retry."
+            )
+        }
+    }
+
+    private func conversed() throws -> Conversation {
+        if let conversation {
+            return conversation
+        }
+        let started: Conversation =
+            switch place.target {
+            case .talk:
+                try luned.talk(on: activeMachine)
+            case .folder(let cwd):
+                try luned.converse(on: place.machine, in: cwd)
+            }
+        self.conversation = started
+        return started
+    }
+
+    private func send() {
+        guard asking == nil, !outbox.locked else { return }
+        dictation.stop()
+        dictation.clearNotice()
+        let keyboard = GCKeyboard.coalesced != nil
+        let epoch = hostEpoch
+        let currentOutbox = outbox
+        let going: (String) async throws -> Void = { asked in
+            let talk = try conversed().ask(words: asked)
+            if !keyboard {
+                typing = false
+            }
+            try await talk.arrived()
+            guard !Task.isCancelled, hostEpoch == epoch else { return }
+            listen(to: talk, asked: asked, epoch: epoch, outbox: currentOutbox)
+        }
+        listener.sending = Task {
+            await currentOutbox.send(going)
+            guard !Task.isCancelled, hostEpoch == epoch else { return }
+            listener.sending = nil
+            if keyboard {
+                typing = true
+            }
+        }
+    }
+
+    private func listen(to talk: Asking, asked: String, epoch: UInt64, outbox currentOutbox: Outbox)
+    {
+        precondition(asking == nil, "cannot listen to two turns at once")
+        dictation.stop()
+        assert(!dictation.isActive, "dictation must stop when listening begins")
+        turns.append(AskTurn(words: asked))
+        let index = turns.count - 1
+        asking = talk
+        listener.listening = Task {
+            do {
+                while !Task.isCancelled, let step = try await talk.next() {
+                    guard hostEpoch == epoch, turns.indices.contains(index) else { break }
+                    currentOutbox.movedOn()
+                    turns[index].steps.append(step)
+                }
+            } catch {
+                if !Task.isCancelled, hostEpoch == epoch, turns.indices.contains(index) {
+                    turns[index].failed = reason(error)
+                }
+            }
+            if hostEpoch == epoch {
+                currentOutbox.movedOn()
+                if asking === talk {
+                    asking = nil
+                }
+            }
         }
     }
 }

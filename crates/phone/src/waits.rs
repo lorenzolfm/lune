@@ -39,14 +39,6 @@ pub const MAKING: Duration = Duration::from_mins(4);
 
 pub const LISTING: Duration = Duration::from_mins(1);
 
-pub const PLANNING: Duration = Duration::from_mins(5);
-
-pub const DELETING: Duration = Duration::from_mins(35);
-
-pub const REBASING: Duration = Duration::from_mins(21);
-
-pub const FILING: Duration = Duration::from_secs(510);
-
 const _: () = assert!(AGAIN.as_millis() < ANSWER.as_millis());
 
 const _: () = assert!(AGAIN.as_millis() <= AGAIN_MOST.as_millis() / 2);
@@ -56,9 +48,7 @@ const _: () = assert!(PACE.as_millis() < AGAIN.as_millis());
 pub(crate) mod positive {
     use std::time::Duration;
 
-    use super::{
-        ANSWER, DELETING, FILING, LISTING, MAKING, NonZeroDuration, PLANNING, REBASING, TURN,
-    };
+    use super::{ANSWER, LISTING, MAKING, NonZeroDuration, TURN};
 
     const fn of(duration: Duration) -> NonZeroDuration {
         assert!(!duration.is_zero(), "wait constant must be positive");
@@ -69,10 +59,6 @@ pub(crate) mod positive {
     pub(crate) const TURN_WAIT: NonZeroDuration = of(TURN);
     pub(crate) const MAKING_WAIT: NonZeroDuration = of(MAKING);
     pub(crate) const LISTING_WAIT: NonZeroDuration = of(LISTING);
-    pub(crate) const PLANNING_WAIT: NonZeroDuration = of(PLANNING);
-    pub(crate) const DELETING_WAIT: NonZeroDuration = of(DELETING);
-    pub(crate) const REBASING_WAIT: NonZeroDuration = of(REBASING);
-    pub(crate) const FILING_WAIT: NonZeroDuration = of(FILING);
 }
 
 #[must_use]

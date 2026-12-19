@@ -38,7 +38,9 @@ the root of the repository.
 - **The phone** is an iPhone app (`ios/`) on a Rust core (`phone/`). It is a
   client of luned over the tailnet, as lune is over the socket, with fewer
   verbs. It watches the luned of each machine named in it, and shows them as
-  one inbox and one tree.
+  one inbox, work tree, flow list and usage dashboard. It resolves each
+  flow’s active view on the displayed machine and combines subscription
+  windows by harness across machines. Session costs stay with each agent.
 
 ### Builds that differ
 
@@ -93,7 +95,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `<tailnet address>:7473` | luned | `lune.v1.Daemon`, narrowed (`luned/src/daemon/over_tailnet.rs`) | the phone |
 | `mux.sock` | lune-mux | `lune.mux.v1.Mux` (`proto/lune/mux/v1/mux.proto`) | luned; lune, for the frames of a terminal on this machine |
 | `alerts.sock` | the lune holding `alerts.lock` | none: lines of text | the other lunes open on this machine, and `lune tray`, to say where to go (`lune/src/peers.rs`) |
-| `voice.sock` | the voiced lune holding `voice.lock` | none: lines of text | the other voiced lunes open on this machine, to read aloud and hold playback while dictating (`lune/src/peers.rs`) |
+| `voice.sock` | the voiced lune holding `voice.lock` | none: lines of text | the other voiced lunes open on this machine, to request readings, control playback and hold it while dictating (`lune/src/peers.rs`) |
 
 ## The crates
 
@@ -107,7 +109,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `lune-protocol` | `protocol/` | The code generated from `proto/`, and what every side reads the same way: agent and program statuses, git's status, the ask box's turns, the limits on the wire. |
 | `lune-phone` | `phone/` | The phone's core: a luned client that keeps a model of the hosts it watches, called from Swift through UniFFI. |
 | `lune-phone-bindgen` | `phone-bindgen/` | UniFFI's Swift generator, pinned to the version lune-phone builds with. |
-| `lune-voice` | `voice/` | Dictation and reading aloud: the microphone and the speakers through cpal, words made out by a speech model through transcribe-cpp, and words read by a voice model through ptts, from the model files lune fetches. lune links it under its `voice` feature, on by default; a lune built without it says so on the keys that dictate or read aloud. |
+| `lune-voice` | `voice/` | Dictation and reading aloud: the microphone and the speakers through cpal (and macOS VoiceProcessingIO for echo-cancelled duplex barge-in), words made out by a speech model through transcribe-cpp, and words read by a voice model through ptts, from the model files lune fetches. lune links it under its `voice` feature, on by default; a lune built without it says so on the keys that dictate or read aloud. |
 | `lune-waits` | `waits/` | The one way the tests wait: on an event, never on the clock. |
 
 `skills/lune/SKILL.md` is built into luned, as what an agent in lune's ask box
@@ -116,16 +118,34 @@ reads about the `lune` commands.
 skill, into the Talk folder under its state directory (`talk.rs`), for the
 Claude Code session of the Talk view to load. The folder's settings give that
 session a Stop hook, `lune talk --answered`, which hands the first part of
-each finished answer (about 55 seconds aloud, then "the rest is on screen") to
+each finished answer (about 55 seconds at 1×, then "the rest is on screen") to
 luned as a saying (as `lune say` does) while the folder holds `speaks`; the
 lune that holds the voice reads it. A UserPromptSubmit hook, `lune talk
 --asked`, adds a line to every turn while the folder holds `speaks`, telling
 the agent its answer will be heard, so it answers as the skill's "When heard"
-says. While the folder holds `hands-free`, the lune that holds the voice also
-runs the listen loop (`hands_free.rs`): it listens until the words pause, types
-what it heard into Talk's terminal through luned's Answer, keeps the mic closed
-while Talk's agent works, listens only for "stop" while it reads, and listens
-again once the reading ends.
+says. When hands-free is toggled on for the current session (`Space k h`), the
+lune that holds the voice also runs the listen loop (`hands_free.rs`): it
+listens until the words pause, types what it heard into Talk's terminal through
+luned's Answer, keeps the mic closed while Talk's agent works, listens for
+trailing "stop", "quiet", "stop listening", or "hands-free off" controls (or,
+when `interrupt` is on, by default on macOS with echo cancellation, your voice
+cutting over the reading to stop it and take the next turn), and listens again
+once the reading ends. Hands-free stays in memory for that lune session and
+turns off if Talk closes or voice leadership is lost.
+A manual pause drops the hands-free listener immediately, so events from
+that listener cannot interrupt a resumed reading. Playback keeps the queued
+samples until both the pause and any dictation have ended. On macOS the
+speaker releases its share of VoiceProcessingIO during the hold so the
+shared audio unit can shut down when the listener closes.
+
+The window holding `voice.lock` keeps the reading speed as a percentage in
+`reading-speed` under the state directory. It replaces the file atomically
+and tells the requesting window if the change could only be applied for
+this session. The file and socket readers accept the same six percentages,
+75 through 200 in steps of 25. The voice worker checks the speed every
+20 ms of synthesized audio. Sonic adjusts the duration before the speaker
+converts to the device sample rate, so the interruption detector measures
+the sound that actually plays.
 
 ## Inside luned
 
@@ -163,6 +183,62 @@ polled as before: a check suite sends its event only once all its checks end,
 none as it starts after a push, and a commit status and mergeability send none.
 So is every pull request whose gh is reconnecting, until it listens again. A gh with no `event` command, or an account GitHub
 refuses, leaves every pull request polled as before.
+
+### Overnight shipping
+
+Ask Talk to “ship #1154 and #1155 tonight” and name the repository. Talk
+runs `lune talk queue add --repo /absolute/path/to/main 1154 1155` against a
+GitHub clone managed by wt. The queue belongs to the local machine. Inspect
+it with `lune talk queue` or cancel a pending order with
+`lune talk queue remove https://github.com/owner/repo/issues/1154`.
+
+To change when Talk starts work or how much capacity it reserves, override
+these defaults in `config.toml`.
+
+```toml
+[talk]
+queue_from = "20:00"
+queue_until = "08:00"
+queue_free_gib = 20
+queue_min_percent = 10
+```
+
+Times are local and the interval crosses midnight. An order before the
+morning cutoff belongs to the night in progress. Later orders wait for
+the evening. At the cutoff Talk leaves unstarted orders for review and
+lets started flows finish. Set `brief_at = "08:00"` under `[talk]` for a
+scheduled morning brief, or ask for one when you return.
+
+While orders are pending or overnight flows can still make progress, luned
+stays up. The private `Talk/ship-queue.json` file under its state directory
+holds up to 128 distinct issues. The CLI and worker lock updates and
+replace the file atomically. The worker claims an order before creating a
+worktree and saves the flow before launching the agent. An interrupted
+claim needs inspection, so a crash cannot silently replay an order.
+
+Talk reserves 20 GiB per running overnight build plus the proposed build,
+above the free-space floor. It compares the smaller of the five-hour and
+weekly balances for each idle harness. Gemini comes from `agy usage --json`
+and Claude Code from local agent telemetry. Both windows must be current
+and meet the minimum. The higher balance wins, with agy winning ties.
+These estimates govern admission. Token costs and disk usage can change
+while a flow runs. Talk never stops a flow to enforce a limit.
+
+The worker checks flow capacity before preparing a fresh issue branch and
+worktree. An existing local branch, pushed branch or pull request needs
+review. If preparation succeeds but the start is held, Talk saves the
+worktree ID and starting commit. A missing or changed commit needs review,
+even if the working tree is clean. Talk rechecks the issue, origin, branch,
+disk, quota expiry, time window and flow limits before starting the normal
+unattended ship flow.
+
+For an unreadable checks result or unknown GitHub state, Talk can retry
+the GitHub read once against the saved checkout head. The retry survives
+restarts and never pushes local changes. A missing head or a stacked batch
+requires normal flow recovery. Standard recovery also handles idle steps,
+missing pull requests and GitHub waits.
+`lune journal --kind talk_queue --json` lists queue decisions.
+The full journal also includes each flow's pauses and recoveries.
 
 ### How a request flows
 
@@ -220,6 +296,37 @@ luned (`UpdateMux`): luned starts the next lune-mux from the one installed, and
 the terminals it restores resume their agents. luned itself is restarted by the
 lune that asks, from the installed `luned`.
 
+When a restart of luned or lune-mux interrupts running work, luned brings it
+back on its own:
+
+- **Flows** (`luned/src/flows/mod.rs`, `domain/src/flows.rs`): on startup or
+  when lune-mux drops active step views, luned marks interrupted steps with
+  `PauseReason::DaemonRestarted` while keeping each captured agent session so
+  resuming continues that session where the harness supports it. Flows paused
+  by the user or for any other reason stay paused. Once worktrees are known and
+  lune-mux answers, luned closes any orphaned step view still running on a
+  surviving lune-mux and resumes interrupted flows a few at a time (at most 2
+  every 2s) through the same `Resume` path as `lune flow resume` (journaling
+  `flow_resumed`), so a concurrent manual Resume can never start the same step
+  twice. If restarts interrupt the same step more than 3 times in a row, luned
+  stops auto-resuming it and pauses with `PauseReason::DaemonRestartAttemptsExhausted`.
+- **Interactive agents** (`luned/src/layouts.rs`, `luned/src/answers.rs`,
+  `luned/src/resume/store.rs`): `layouts` records in `resume/records.json`
+  whether each resumable foreground agent is working (refreshed on sweeps and
+  synchronously right before `UpdateMux` stops lune-mux). Agents that were idle
+  or waiting on the user's answer or permission are not marked. After a
+  replacement lune-mux restores a terminal that was working, once the resumed
+  agent is running in the foreground and ready at its prompt, luned sends one
+  short message noting that lune restarted, background commands may have
+  stopped, and the agent should continue. It never sends into a plain shell, a
+  choice/permission prompt, or a terminal where the user has already started
+  typing (`last_input_at`).
+- **Summary** (`luned/src/restart.rs`, `luned/src/core.rs`, `lune/src/host.rs`):
+  once both flow and agent recovery settle, `core` formats one line with how
+  many flows and agents resumed and names each one that did not with its reason,
+  journals it as `restart_resumed`, and carries it on `Host.restart_notice` for
+  `lune` to show as a notice.
+
 ### Other machines
 
 `lune ssh <destination>` adds a line to the `hosts` file. luned runs
@@ -247,8 +354,13 @@ as not served:
 - `Frames`: a terminal's frames, with keys, pastes and scrolls typed into it,
   but no mouse or focus.
 - `HoldSize`: take over one terminal's size while the phone shows it.
-- `Ask`, `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and
-  `Rebase`.
+- `Ask`, in a registered project or with no folder. Its agent runs fewer
+  commands than at the ask box: no `lune start`, `luned worktree` or
+  `git worktree add`, and Talk gets no `lune start` or `lune ask`. A session
+  started at the ask box can't be resumed from the phone, nor the other way
+  round; Talk is one session for both. Only Chat, which runs no tools, reaches a
+  bridged machine.
+- `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
   worktree or a terminal, reorder projects or worktrees, or reorder a
@@ -304,5 +416,9 @@ model:
 | Folder | Holds |
 | --- | --- |
 | `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.lock`, `alerts.sock`, `voice.lock`, `voice.sock`, ssh's control sockets |
-| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, `journal.jsonl` (luned's events, read by `lune journal`; each kept to 1 MiB with the one before it as `.1`), and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
-| `~/lune` | clones lune made, always listed beside what zoxide knows |
+| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, `journal.jsonl` (luned's events, read by `lune journal`; each kept to 1 MiB with the one before it as `.1`), `needs.json` (the needs `lune needs` opened and has yet to see done), and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
+| `~/lune` | clones lune made and projects `wt new` made from the Projects list, always listed beside what zoxide knows |
+
+The `projects` file (`domain/src/projects/kept.rs`) retains only the active
+layout schema family (`V15` to `V17`) and prunes prior schemas after a release
+cut.

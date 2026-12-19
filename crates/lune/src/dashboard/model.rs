@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::num::NonZeroU32;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, StepAt};
@@ -35,6 +36,12 @@ pub enum Jump {
         worktree: WorktreeId,
     },
     Machine(Machine),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeedTarget {
+    pub on: Machine,
+    pub id: NonZeroU32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +111,7 @@ pub struct Spot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowLine {
+    pub harness: Option<Harness>,
     pub name: String,
     pub place: Place,
     pub step: StepAt,
@@ -154,6 +162,40 @@ pub struct ReviewLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskLine {
+    pub id: NonZeroU32,
+    pub project: String,
+    pub what: String,
+    pub action: String,
+    pub since: Option<SystemTime>,
+    pub jump: Jump,
+}
+
+impl AskLine {
+    fn of(on: &Machine, id: NonZeroU32, need: &api::Need, projects: &[rows::Project]) -> AskLine {
+        assert_eq!(id.get(), need.id);
+        let jump = match crate::projected::orchestrator(projects, &need.project) {
+            Some((_, worktree, view)) => Jump::View {
+                on: on.clone(),
+                worktree: worktree.id,
+                view,
+            },
+            None => Jump::Machine(on.clone()),
+        };
+        AskLine {
+            id,
+            project: sanitize_inline(&need.project),
+            what: sanitize_inline(&need.what),
+            action: sanitize_inline(&need.action),
+            since: need
+                .since
+                .and_then(|since| SystemTime::try_from(since).ok()),
+            jump,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reach {
     Here,
     Reached,
@@ -170,6 +212,7 @@ pub struct MachineWork {
     pub flows: Vec<FlowLine>,
     pub pulls: Vec<PullLine>,
     pub reviews: Vec<ReviewLine>,
+    pub asks: Vec<AskLine>,
 }
 
 impl MachineWork {
@@ -182,15 +225,79 @@ impl MachineWork {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitHubQuotaView {
+    pub limit: u32,
+    pub remaining: u32,
+    pub resets_at: SystemTime,
+}
+
+impl GitHubQuotaView {
+    fn of(quota: &api::GitHubQuota) -> Option<GitHubQuotaView> {
+        if quota.limit == 0 {
+            return None;
+        }
+        let resets_at = UNIX_EPOCH.checked_add(Duration::from_secs(quota.reset_secs))?;
+        Some(GitHubQuotaView {
+            limit: quota.limit,
+            remaining: quota.remaining.min(quota.limit),
+            resets_at,
+        })
+    }
+
+    #[must_use]
+    pub fn used_permille(self) -> UsedPermille {
+        let used = self.limit.saturating_sub(self.remaining);
+        let permille = u64::from(used)
+            .saturating_mul(1000)
+            .div_euclid(u64::from(self.limit.max(1)))
+            .min(1000) as u16;
+        UsedPermille::try_new(permille).expect("github used permille is bounded to 0..=1000")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubBudgetView {
+    pub rest: Option<GitHubQuotaView>,
+    pub graphql: Option<GitHubQuotaView>,
+    pub backoff_until: Option<SystemTime>,
+    pub rate_limit_hits: u64,
+}
+
+impl GitHubBudgetView {
+    fn of(budget: &api::GitHubBudget) -> Option<GitHubBudgetView> {
+        let rest = budget.rest.as_ref().and_then(GitHubQuotaView::of);
+        let graphql = budget.graphql.as_ref().and_then(GitHubQuotaView::of);
+        let backoff_until = budget
+            .backoff_until_secs
+            .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+        if rest.is_none()
+            && graphql.is_none()
+            && backoff_until.is_none()
+            && budget.rate_limit_hits == 0
+        {
+            return None;
+        }
+        Some(GitHubBudgetView {
+            rest,
+            graphql,
+            backoff_until,
+            rate_limit_hits: budget.rate_limit_hits,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     pub machines: Vec<MachineWork>,
+    pub github_budget: Option<GitHubBudgetView>,
 }
 
 struct Held<'a> {
     agents: &'a [api::Agent],
     pulls: &'a [api::PullRequest],
     watched: &'a [api::WatchedReview],
+    needs: &'a [api::Need],
 }
 
 impl Work {
@@ -222,6 +329,7 @@ impl Work {
                 agents: &host.agents,
                 pulls: &host.pull_requests,
                 watched: &host.watched_reviews,
+                needs: &host.needs,
             },
             projected,
         )];
@@ -239,6 +347,7 @@ impl Work {
                 agents: &[],
                 pulls: &[],
                 watched: &[],
+                needs: &[],
             };
             let work = match &remote.reached {
                 Some(api::remote::Reached::Here(())) => continue,
@@ -247,6 +356,7 @@ impl Work {
                         agents: &far.agents,
                         pulls: &far.pull_requests,
                         watched: &far.watched_reviews,
+                        needs: &far.needs,
                     };
                     machine_work(&on, name, Reach::Reached, &held, projected)
                 }
@@ -276,7 +386,11 @@ impl Work {
             machines.len() <= hardware::MACHINES_MAX,
             "machines stay within hardware polling bound"
         );
-        Work { machines }
+        let github_budget = host.github_budget.as_ref().and_then(GitHubBudgetView::of);
+        Work {
+            machines,
+            github_budget,
+        }
     }
 
     #[must_use]
@@ -351,6 +465,9 @@ fn machine_work(
             spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),
         })
         .collect();
+    let asks = lune_protocol::needs::open(held.needs)
+        .map(|(id, need)| AskLine::of(on, id, need, projects))
+        .collect();
     MachineWork {
         on: on.clone(),
         name,
@@ -359,6 +476,7 @@ fn machine_work(
         flows,
         pulls,
         reviews,
+        asks,
     }
 }
 
@@ -448,7 +566,10 @@ fn agent_name(agent: &api::Agent, harness: Option<Harness>) -> String {
     let given = named.and_then(|name| name.given());
     let auto = named.and_then(|name| name.auto());
     let topic = agent.live_topic();
-    let program = harness.map_or("agent", Harness::program);
+    let program = harness
+        .map(Harness::program)
+        .or_else(|| agent.custom_harness_name())
+        .unwrap_or("agent");
     let raw = given.or(topic).or(auto).unwrap_or(program);
     let clean = sanitize_inline(raw);
     let trimmed = clean.trim();
@@ -488,6 +609,7 @@ fn flow_line(
         },
     };
     FlowLine {
+        harness: flow.harness,
         name: sanitize_inline(flow.flow_name.as_ref()),
         place: place(project, worktree),
         step: flow.step,
@@ -552,14 +674,18 @@ pub struct Gauges {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
     pub(super) machines: Vec<(MachineWork, Gauges)>,
+    pub(super) github_budget: Option<GitHubBudgetView>,
     pub(super) wall: SystemTime,
 }
 
 impl Board {
     #[must_use]
     pub fn new(work: Work, poll: &hardware::Poll, wall: SystemTime) -> Board {
-        let machines = work
-            .machines
+        let Work {
+            machines,
+            github_budget,
+        } = work;
+        let machines = machines
             .into_iter()
             .map(|machine| {
                 let gauges = Gauges {
@@ -569,7 +695,11 @@ impl Board {
                 (machine, gauges)
             })
             .collect();
-        Board { machines, wall }
+        Board {
+            machines,
+            github_budget,
+            wall,
+        }
     }
 
     #[must_use]
@@ -582,7 +712,7 @@ impl Board {
     pub fn jumps(&self) -> Vec<Jump> {
         let view = self.view();
         let mut jumps = Vec::new();
-        jumps.extend(view.needs.iter().filter_map(|it| it.jump.clone()));
+        jumps.extend(view.needs.iter().filter_map(|it| it.kind.jump().cloned()));
         jumps.extend(view.flows.iter().map(|it| it.flow.jump.clone()));
         jumps.extend(
             view.agents
@@ -640,54 +770,67 @@ pub(super) struct UsageView {
     pub total_spend: Spend,
     pub project_spend: Vec<ProjectSpend>,
     pub has_agents: bool,
+    pub github_budget: Option<GitHubBudgetView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NeedsKind {
-    AgentError,
-    Pull,
-    Flow,
-    AgentBlocked,
-    Review,
+pub(super) enum NeedsKind<'a> {
+    Asked(&'a AskLine),
+    AgentError(Option<&'a Spot>),
+    Pull(Option<&'a Spot>),
+    Flow(&'a FlowLine),
+    AgentBlocked(Option<&'a Spot>),
+    Review(Option<&'a Spot>),
 }
 
-impl NeedsKind {
+impl<'a> NeedsKind<'a> {
+    pub fn jump(self) -> Option<&'a Jump> {
+        match self {
+            Self::Asked(ask) => Some(&ask.jump),
+            Self::Flow(flow) => Some(&flow.jump),
+            Self::AgentError(spot)
+            | Self::Pull(spot)
+            | Self::AgentBlocked(spot)
+            | Self::Review(spot) => spot.map(|spot| &spot.jump),
+        }
+    }
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            NeedsKind::AgentError | NeedsKind::AgentBlocked => "agent",
-            NeedsKind::Pull => "PR",
-            NeedsKind::Flow => "flow",
-            NeedsKind::Review => "review",
+            NeedsKind::AgentError(_) | NeedsKind::AgentBlocked(_) => "agent",
+            NeedsKind::Pull(_) => "PR",
+            NeedsKind::Flow(_) => "flow",
+            NeedsKind::Review(_) => "review",
+            NeedsKind::Asked(_) => "asked",
         }
     }
 
     #[must_use]
     pub const fn is_failed(self) -> bool {
-        matches!(self, NeedsKind::AgentError | NeedsKind::Pull)
+        matches!(self, NeedsKind::AgentError(_) | NeedsKind::Pull(_))
     }
 
     #[must_use]
     const fn sort_rank(self) -> u8 {
         match self {
-            NeedsKind::AgentError | NeedsKind::Pull => 0,
-            NeedsKind::Flow => 1,
-            NeedsKind::AgentBlocked => 2,
-            NeedsKind::Review => 3,
+            NeedsKind::Asked(_) | NeedsKind::AgentError(_) | NeedsKind::Pull(_) => 0,
+            NeedsKind::Flow(_) => 1,
+            NeedsKind::AgentBlocked(_) => 2,
+            NeedsKind::Review(_) => 3,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NeedsItem<'a> {
-    pub kind: NeedsKind,
+    pub kind: NeedsKind<'a>,
     pub name: &'a str,
     pub place: String,
     pub why_wide: String,
     pub why_narrow: String,
     pub since: Option<SystemTime>,
     pub machine: &'a str,
-    pub jump: Option<Jump>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -814,7 +957,7 @@ impl<'a> BoardView<'a> {
                             .clone()
                             .unwrap_or_else(|| "waits for input".to_owned());
                         needs.push(NeedsItem {
-                            kind: NeedsKind::AgentBlocked,
+                            kind: NeedsKind::AgentBlocked(agent.spot.as_ref()),
                             name: agent.name.as_str(),
                             place: agent
                                 .spot
@@ -824,14 +967,13 @@ impl<'a> BoardView<'a> {
                             why_wide: why,
                             since: agent.since,
                             machine: machine_name,
-                            jump: agent.spot.as_ref().map(|spot| spot.jump.clone()),
                         });
                     }
                     State::Error => {
                         needs_agents += 1;
                         let why = agent.reason.clone().unwrap_or_else(|| "errored".to_owned());
                         needs.push(NeedsItem {
-                            kind: NeedsKind::AgentError,
+                            kind: NeedsKind::AgentError(agent.spot.as_ref()),
                             name: agent.name.as_str(),
                             place: agent
                                 .spot
@@ -841,7 +983,6 @@ impl<'a> BoardView<'a> {
                             why_wide: why,
                             since: agent.since,
                             machine: machine_name,
-                            jump: agent.spot.as_ref().map(|spot| spot.jump.clone()),
                         });
                     }
                     State::Working => agents.push(AgentItem {
@@ -889,7 +1030,7 @@ impl<'a> BoardView<'a> {
                         };
                         let wide_reason = detail.unwrap_or(short);
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!(
@@ -899,7 +1040,6 @@ impl<'a> BoardView<'a> {
                             why_narrow: format!("paused {} {}: {short}", flow.step, flow.stage),
                             since: flow.since,
                             machine: machine_name,
-                            jump: Some(flow.jump.clone()),
                         });
                     }
                     FlowStatus::WaitingInteractive => {
@@ -911,27 +1051,25 @@ impl<'a> BoardView<'a> {
                             None => format!("waiting at {} {}", flow.step, flow.stage),
                         };
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: wide,
                             why_narrow: format!("waiting {} {}", flow.step, flow.stage),
                             since: flow.since,
                             machine: machine_name,
-                            jump: Some(flow.jump.clone()),
                         });
                     }
                     FlowStatus::ConfirmMerge => {
                         needs_flows += 1;
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!("confirm merge at {} {}", flow.step, flow.stage),
                             why_narrow: format!("confirm merge {} {}", flow.step, flow.stage),
                             since: flow.since,
                             machine: machine_name,
-                            jump: Some(flow.jump.clone()),
                         });
                     }
                     FlowStatus::Running | FlowStatus::StoppingForTakeOver => flows.push(FlowItem {
@@ -968,7 +1106,7 @@ impl<'a> BoardView<'a> {
                     needs_pulls += 1;
                     let why = pull_wait_why(pull);
                     needs.push(NeedsItem {
-                        kind: NeedsKind::Pull,
+                        kind: NeedsKind::Pull(pull.spot.as_ref()),
                         name: pull.number.as_str(),
                         place: pull
                             .spot
@@ -978,7 +1116,6 @@ impl<'a> BoardView<'a> {
                         why_wide: why,
                         since: None,
                         machine: machine_name,
-                        jump: pull.spot.as_ref().map(|spot| spot.jump.clone()),
                     });
                 } else {
                     pulls.push(PullItem {
@@ -991,7 +1128,7 @@ impl<'a> BoardView<'a> {
             for review in &machine.reviews {
                 let why = "findings to act on".to_owned();
                 needs.push(NeedsItem {
-                    kind: NeedsKind::Review,
+                    kind: NeedsKind::Review(review.spot.as_ref()),
                     name: review.number.as_str(),
                     place: review
                         .spot
@@ -1001,7 +1138,19 @@ impl<'a> BoardView<'a> {
                     why_wide: why,
                     since: None,
                     machine: machine_name,
-                    jump: review.spot.as_ref().map(|spot| spot.jump.clone()),
+                });
+            }
+
+            for ask in &machine.asks {
+                let why = format!("{} — do: {}", ask.what, ask.action);
+                needs.push(NeedsItem {
+                    kind: NeedsKind::Asked(ask),
+                    name: ask.project.as_str(),
+                    place: format!("need {}", ask.id),
+                    why_wide: why.clone(),
+                    why_narrow: why,
+                    since: ask.since,
+                    machine: if many_machines { machine_name } else { "" },
                 });
             }
         }
@@ -1060,7 +1209,8 @@ impl<'a> BoardView<'a> {
                 .then_with(|| left.machine.cmp(right.machine))
         });
 
-        let usage = build_usage(&all_agents, board.wall);
+        let mut usage = build_usage(&all_agents, board.wall);
+        usage.github_budget.clone_from(&board.github_budget);
         let header_windows = usage
             .quotas
             .iter()
@@ -1224,5 +1374,6 @@ fn build_usage(agents: &[&AgentLine], wall: SystemTime) -> UsageView {
         total_spend,
         project_spend: ranked,
         has_agents: !agents.is_empty(),
+        github_budget: None,
     }
 }

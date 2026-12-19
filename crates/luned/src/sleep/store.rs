@@ -1,18 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use lune_domain::agent::Harness;
 use lune_domain::projects::{Id, VIEWS_MAX, ViewId};
 use lune_protocol::program_resume::ReportedAt;
 use lune_protocol::said::Said;
-use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::{log, state};
+use crate::log;
+use crate::state::{self, PrivateFileError, PrivateFileSpec};
 
 const DIR_NAME: &str = "sleep";
 
@@ -22,9 +19,8 @@ const STORE_VERSION: u32 = 1;
 
 const STORE_BYTES_MAX: usize = 1024 * 1024;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-const _: () = assert!(STORE_BYTES_MAX > 0);
+const PRIVATE_FILE: PrivateFileSpec =
+    PrivateFileSpec::new("sleep store", ".views", STORE_BYTES_MAX);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asleep {
@@ -41,7 +37,7 @@ pub fn clean_topic(raw: &str) -> Option<Said> {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum DiskHarness {
+pub(crate) enum DiskHarness {
     ClaudeCode,
     Pi,
     Antigravity,
@@ -107,19 +103,6 @@ pub enum Removed {
     InMemoryOnly(String),
 }
 
-enum PersistError {
-    Changed(String),
-    Io(String),
-}
-
-impl PersistError {
-    fn into_string(self) -> String {
-        match self {
-            PersistError::Changed(why) | PersistError::Io(why) => why,
-        }
-    }
-}
-
 pub struct SleepStore {
     state: StoreState,
 }
@@ -152,8 +135,7 @@ impl SleepStore {
 
     #[must_use]
     pub fn open_at(path: PathBuf) -> (Self, Option<String>) {
-        let uid = rustix::process::getuid().as_raw();
-        match load_file(&path, uid) {
+        match load_file(&path) {
             Ok((views, warning, written)) => (
                 Self {
                     state: StoreState::Kept {
@@ -210,7 +192,7 @@ impl SleepStore {
         }
     }
 
-    fn persist(&mut self, next: BTreeMap<ViewId, Asleep>) -> Result<(), PersistError> {
+    fn persist(&mut self, next: BTreeMap<ViewId, Asleep>) -> Result<(), PrivateFileError> {
         assert!(next.len() <= VIEWS_MAX);
         let StoreState::Kept {
             file,
@@ -221,21 +203,21 @@ impl SleepStore {
             unreachable!("only kept sleep stores persist");
         };
         assert!(views.len() <= VIEWS_MAX);
-        match check_unchanged(file, written.as_deref()) {
+        match state::check_unchanged(file, written.as_deref(), PRIVATE_FILE) {
             Ok(()) => {}
-            Err(PersistError::Changed(why)) => {
+            Err(PrivateFileError::Changed(why)) => {
                 log::say(&why);
                 let kept_views = std::mem::take(views);
                 self.state = StoreState::ReadOnly {
                     views: kept_views,
                     why: why.clone(),
                 };
-                return Err(PersistError::Changed(why));
+                return Err(PrivateFileError::Changed(why));
             }
-            Err(PersistError::Io(why)) => return Err(PersistError::Io(why)),
+            Err(PrivateFileError::Io(why)) => return Err(PrivateFileError::Io(why)),
         }
         let payload = write_file(file, &next)
-            .map_err(|error| PersistError::Io(format!("{}: {error}", file.display())))?;
+            .map_err(|error| PrivateFileError::Io(format!("{}: {error}", file.display())))?;
         assert!(payload.len() <= STORE_BYTES_MAX);
         *views = next;
         *written = Some(payload);
@@ -266,7 +248,7 @@ impl SleepStore {
                 next
             }
         };
-        self.persist(next).map_err(PersistError::into_string)
+        self.persist(next).map_err(PrivateFileError::into_string)
     }
 
     pub fn remove(&mut self, view: ViewId) -> Result<Removed, String> {
@@ -298,14 +280,14 @@ impl SleepStore {
         };
         match self.persist(next) {
             Ok(()) => Ok(Removed::Persisted),
-            Err(PersistError::Changed(why)) => {
+            Err(PrivateFileError::Changed(why)) => {
                 if let StoreState::ReadOnly { views, .. } = &mut self.state {
                     let removed = views.remove(&view);
                     assert!(removed.is_some());
                 }
                 Ok(Removed::InMemoryOnly(why))
             }
-            Err(PersistError::Io(why)) => Err(why),
+            Err(PrivateFileError::Io(why)) => Err(why),
         }
     }
 
@@ -350,7 +332,7 @@ impl SleepStore {
         };
         match self.persist(next) {
             Ok(()) => Ok(Removed::Persisted),
-            Err(PersistError::Changed(why)) => {
+            Err(PrivateFileError::Changed(why)) => {
                 if let StoreState::ReadOnly { views, .. } = &mut self.state {
                     for view in target {
                         views.remove(view);
@@ -358,7 +340,7 @@ impl SleepStore {
                 }
                 Ok(Removed::InMemoryOnly(why))
             }
-            Err(PersistError::Io(why)) => Err(why),
+            Err(PrivateFileError::Io(why)) => Err(why),
         }
     }
 
@@ -389,7 +371,7 @@ impl SleepStore {
                 (next, removed)
             }
         };
-        self.persist(next).map_err(PersistError::into_string)?;
+        self.persist(next).map_err(PrivateFileError::into_string)?;
         Ok(removed)
     }
 }
@@ -409,159 +391,15 @@ fn insert_checked(
 }
 
 pub fn forget_in(state_dir: &Path) -> Result<(), String> {
-    let file = state_dir.join(DIR_NAME).join(FILE_NAME);
-    match fs::remove_file(&file) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("{}: {error}", file.display())),
-    }
-}
-
-fn left(file: &Path, why: &str) -> String {
-    format!("{}: {why}, and so it is left as it is", file.display())
-}
-
-fn check_unchanged(path: &Path, written: Option<&[u8]>) -> Result<(), PersistError> {
-    let our_uid = rustix::process::getuid().as_raw();
-    let dir = path
-        .parent()
-        .ok_or_else(|| PersistError::Io("sleep store has no parent".to_owned()))?;
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.uid() != our_uid || meta.mode() & 0o077 != 0 {
-                return Err(PersistError::Io(format!(
-                    "{}: {} is not a private 0700 directory owned by this user",
-                    path.display(),
-                    dir.display()
-                )));
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return match written {
-                None => Ok(()),
-                Some(_) => Err(PersistError::Changed(left(
-                    path,
-                    "it changed since luned read it",
-                ))),
-            };
-        }
-        Err(error) => {
-            return Err(PersistError::Io(format!("{}: {error}", dir.display())));
-        }
-    }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => {
-            return match written {
-                None => Ok(()),
-                Some(_) => Err(PersistError::Changed(left(
-                    path,
-                    "it changed since luned read it",
-                ))),
-            };
-        }
-        Err(rustix::io::Errno::LOOP) => {
-            return Err(PersistError::Changed(left(
-                path,
-                "it is not a regular file",
-            )));
-        }
-        Err(error) => {
-            return Err(PersistError::Io(format!("{}: {error}", path.display())));
-        }
-    };
-    let Some(expected) = written else {
-        return Err(PersistError::Changed(left(
-            path,
-            "it changed since luned read it",
-        )));
-    };
-    assert!(expected.len() <= STORE_BYTES_MAX);
-    let stat = rustix::fs::fstat(&fd)
-        .map_err(|error| PersistError::Io(format!("{}: {error}", path.display())))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(PersistError::Changed(left(
-            path,
-            "it is not a regular file",
-        )));
-    }
-    if stat.st_uid != our_uid {
-        return Err(PersistError::Changed(left(
-            path,
-            "it is owned by another user",
-        )));
-    }
-    if stat.st_mode & 0o077 != 0 {
-        return Err(PersistError::Changed(left(
-            path,
-            "it is accessible to other users",
-        )));
-    }
-    let limit = u64::try_from(STORE_BYTES_MAX).expect("store limit fits u64");
-    let mut raw = Vec::new();
-    File::from(fd)
-        .take(limit + 1)
-        .read_to_end(&mut raw)
-        .map_err(|error| PersistError::Io(format!("{}: {error}", path.display())))?;
-    if raw != expected {
-        return Err(PersistError::Changed(left(
-            path,
-            "it changed since luned read it",
-        )));
-    }
-    Ok(())
+    state::remove_private(&state_dir.join(DIR_NAME).join(FILE_NAME))
 }
 
 type LoadedFile = (BTreeMap<ViewId, Asleep>, Option<String>, Option<Vec<u8>>);
 
-fn load_file(path: &Path, our_uid: u32) -> Result<LoadedFile, String> {
-    let Some(dir) = path.parent() else {
-        return Err("sleep store path has no parent directory".to_owned());
+fn load_file(path: &Path) -> Result<LoadedFile, String> {
+    let Some(raw) = state::read_private(path, PRIVATE_FILE)? else {
+        return Ok((BTreeMap::new(), None, None));
     };
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.uid() != our_uid || meta.mode() & 0o077 != 0 {
-                return Err(format!(
-                    "{} is not a private 0700 directory owned by this user",
-                    dir.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok((BTreeMap::new(), None, None));
-        }
-        Err(error) => return Err(format!("{}: {error}", dir.display())),
-    }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok((BTreeMap::new(), None, None)),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    let stat = rustix::fs::fstat(&fd).map_err(|error| format!("{}: {error}", path.display()))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if stat.st_uid != our_uid {
-        return Err(format!("{} is owned by another user", path.display()));
-    }
-    if stat.st_mode & 0o077 != 0 {
-        return Err(format!("{} is accessible to other users", path.display()));
-    }
-    let limit = u64::try_from(STORE_BYTES_MAX).expect("store limit fits u64");
-    let mut raw = Vec::new();
-    File::from(fd)
-        .take(limit + 1)
-        .read_to_end(&mut raw)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if raw.len() > STORE_BYTES_MAX {
-        return Err(format!(
-            "{} exceeds {STORE_BYTES_MAX} bytes",
-            path.display()
-        ));
-    }
-    assert!(raw.len() <= STORE_BYTES_MAX);
     let disk: DiskFile =
         serde_json::from_slice(&raw).map_err(|error| format!("{}: {error}", path.display()))?;
     if disk.version != STORE_VERSION {
@@ -608,29 +446,6 @@ fn parse_disk_entry(entry: DiskEntry) -> Option<Asleep> {
 
 fn write_file(path: &Path, views: &BTreeMap<ViewId, Asleep>) -> io::Result<Vec<u8>> {
     assert!(views.len() <= VIEWS_MAX);
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("sleep store has no parent"))?;
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let our_uid = rustix::process::getuid().as_raw();
-    let dir_meta = fs::symlink_metadata(dir)?;
-    if !dir_meta.is_dir() || dir_meta.uid() != our_uid || dir_meta.mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "{} is not a private 0700 directory owned by this user",
-                dir.display()
-            ),
-        ));
-    }
-
     let mut disk_views = BTreeMap::new();
     for (&view, asleep) in views {
         disk_views.insert(
@@ -648,49 +463,14 @@ fn write_file(path: &Path, views: &BTreeMap<ViewId, Asleep>) -> io::Result<Vec<u
         views: disk_views,
     })
     .map_err(io::Error::other)?;
-    if payload.len() > STORE_BYTES_MAX {
-        return Err(io::Error::other(format!(
-            "sleep store payload is {} bytes, over {STORE_BYTES_MAX}",
-            payload.len()
-        )));
-    }
-    assert!(payload.len() <= STORE_BYTES_MAX);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".views.{}.{seq}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let wrote = file.write_all(&payload).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(error) = wrote {
-        remove_temp_file(&tmp);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
-        remove_temp_file(&tmp);
-        return Err(error);
-    }
-    if let Err(error) = File::open(dir).and_then(|d| d.sync_all()) {
-        log::say(&format!(
-            "{}: {error}, and so a crash may take back the change kept",
-            dir.display()
-        ));
-    }
+    state::write_private(path, &payload, PRIVATE_FILE)?;
     Ok(payload)
-}
-
-fn remove_temp_file(path: &Path) {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => log::say(&format!("{}: cleanup failed: {error}", path.display())),
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn view_id(raw: u64) -> ViewId {

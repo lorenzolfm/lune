@@ -8,13 +8,19 @@ publish = false
 description = "lune's voice: what the microphone hears made into words by a speech model, and words read aloud through the speakers by a voice model, from model files lune keeps"
 
 [dependencies]
+arc-swap = "1.9.5"
 cpal = "0.18.2"
+libsonic = "0.1.1"
 ptts = { version = "=0.6.0", features = ["hf"] }
 transcribe-cpp = "=0.4.1"
 xn = "=0.2.13"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 alsa = "0.11.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 
 [lints]
 workspace = true

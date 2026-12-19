@@ -23,6 +23,7 @@ const _: () = assert!(MACHINES_MAX >= 1);
 #[derive(Debug, Default)]
 pub struct Poll {
     gauges: HashMap<Machine, Gauge>,
+    revision: u64,
 }
 
 #[derive(Debug, Default)]
@@ -85,7 +86,17 @@ impl Poll {
             }
             self.gauges.entry(on.clone()).or_default().wanted = true;
         }
-        self.gauges.retain(|_, gauge| gauge.wanted || gauge.asking);
+        let mut dropped = false;
+        self.gauges.retain(|_, gauge| {
+            let keep = gauge.wanted || gauge.asking;
+            if !keep && (gauge.heard.used().is_some() || !gauge.samples.is_empty()) {
+                dropped = true;
+            }
+            keep
+        });
+        if dropped {
+            self.revision = self.revision.wrapping_add(1);
+        }
         assert!(self.gauges.len() <= MACHINES_MAX);
         let mut asked = Vec::new();
         for (on, gauge) in &mut self.gauges {
@@ -106,19 +117,23 @@ impl Poll {
         assert!(gauge.asking, "a reading is heard only once it was asked");
         gauge.asking = false;
         if !gauge.wanted {
+            let had_data = gauge.heard.used().is_some() || !gauge.samples.is_empty();
             self.gauges.remove(on);
+            if had_data {
+                self.revision = self.revision.wrapping_add(1);
+            }
             return false;
         }
         let before = gauge.heard.used();
         let next = now + EVERY;
-        gauge.heard = match read {
+        let (heard, observable_changed) = match read {
             Ok(used) => {
                 gauge.logged = None;
                 if gauge.samples.len() == SAMPLES_MAX {
                     gauge.samples.pop_front();
                 }
                 gauge.samples.push_back(used);
-                Heard::Read { used, next }
+                (Heard::Read { used, next }, true)
             }
             Err(why) => {
                 if gauge.logged.as_ref() != Some(&why) {
@@ -130,11 +145,20 @@ impl Poll {
                     ));
                 }
                 gauge.logged = Some(why);
-                Heard::Unread { next }
+                (Heard::Unread { next }, before.is_some())
             }
         };
+        gauge.heard = heard;
+        if observable_changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
         assert!(gauge.samples.len() <= SAMPLES_MAX);
         before != gauge.heard.used()
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[must_use]
@@ -267,5 +291,48 @@ mod tests {
             [],
             "a machine let go forgets its samples"
         );
+    }
+
+    #[test]
+    fn revision_advances_on_samples_lost_readings_and_evictions() {
+        let start = Instant::now();
+        let mut poll = Poll::default();
+        let rev0 = poll.revision();
+
+        assert_eq!(asked(&mut poll, &[Machine::Local], start), [Machine::Local]);
+        assert_eq!(poll.revision(), rev0);
+
+        assert!(poll.heard(&Machine::Local, Ok(used(100, 200)), start));
+        let rev1 = poll.revision();
+        assert_ne!(rev1, rev0);
+
+        assert_eq!(
+            asked(&mut poll, &[Machine::Local], start + EVERY),
+            [Machine::Local]
+        );
+        assert!(!poll.heard(&Machine::Local, Ok(used(100, 200)), start + EVERY));
+        let rev2 = poll.revision();
+        assert_ne!(rev2, rev1, "a repeated sample still extends the sparkline");
+
+        assert_eq!(asked(&mut poll, &[far()], start + EVERY), [far()]);
+        let rev3 = poll.revision();
+        assert_ne!(rev3, rev2, "evicting a read machine invalidates caches");
+
+        assert!(!poll.heard(&far(), Err("unreachable".to_owned()), start + EVERY));
+        assert_eq!(
+            poll.revision(),
+            rev3,
+            "an error on an unread machine leaves readings unchanged"
+        );
+
+        assert_eq!(asked(&mut poll, &[far()], start + EVERY * 2), [far()]);
+        assert!(poll.heard(&far(), Ok(used(400, 500)), start + EVERY * 2));
+        let rev4 = poll.revision();
+        assert_ne!(rev4, rev3);
+
+        assert_eq!(asked(&mut poll, &[far()], start + EVERY * 3), [far()]);
+        assert!(poll.heard(&far(), Err("lost".to_owned()), start + EVERY * 3));
+        let rev5 = poll.revision();
+        assert_ne!(rev5, rev4, "losing a previous reading invalidates caches");
     }
 }

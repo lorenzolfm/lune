@@ -1,6 +1,29 @@
+import Foundation
 import LunePhone
 
+struct AgentID: Hashable {
+    let machine: String
+    let pid: UInt32
+    let startedAt: Date?
+}
+
+struct AgentScreenRequest: Equatable {
+    let identity: AgentID
+    let status: Status
+    let since: Date?
+
+    init(_ agent: Agent) {
+        identity = agent.identity
+        status = agent.status
+        since = agent.since
+    }
+}
+
 extension Agent {
+    var identity: AgentID { AgentID(machine: machine, pid: pid, startedAt: startedAt) }
+
+    var seatedTerminal: TerminalKey? { seated ? terminal : nil }
+
     var waits: Bool {
         if case .waiting = status { true } else { false }
     }
@@ -93,7 +116,13 @@ extension Mergeability {
 
 extension LuneView {
     var title: String {
-        name ?? topic ?? command ?? "shell"
+        if let orchestrator {
+            switch orchestrator.role {
+            case .main: return "Main orchestrator"
+            case .project: return "Orchestrator"
+            }
+        }
+        return name ?? topic ?? command ?? "shell"
     }
 
     var key: TerminalKey? {
@@ -156,15 +185,17 @@ extension Flow {
     var canStartNew: Bool {
         switch state {
         case .merged, .readyToMerge, .reviewed: true
-        case .queued, .running, .waitingInteractive, .confirmMerge, .paused: false
+        case .queued, .running, .landing, .waitingForGithub, .waitingInteractive, .confirmMerge,
+            .paused:
+            false
         }
     }
 
     var showsDetail: Bool {
         switch state {
         case .paused(let noticeDismissed): !noticeDismissed
-        case .confirmMerge: true
-        case .queued, .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
+        case .confirmMerge, .queued, .waitingForGithub: true
+        case .running, .landing, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
 }

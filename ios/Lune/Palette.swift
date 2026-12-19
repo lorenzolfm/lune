@@ -20,6 +20,7 @@ enum Palette {
     static let text = adapting(\.text)
     static let surface = adapting(\.surface)
     static let lifted = adapting(\.lifted)
+    static let textOnLifted = adapting(\.text)
     static let red = adapting(\.red)
     static let green = adapting(\.green)
     static let yellow = adapting(\.yellow)
@@ -58,7 +59,9 @@ struct MoonList<Content: View>: View {
 
     var body: some View {
         List {
-            Group { content }.listRowBackground(Palette.surface)
+            Group { content }
+                .listRowBackground(Palette.surface)
+                .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
         }
         .moonlit()
     }
@@ -69,6 +72,10 @@ extension View {
         frame(maxWidth: .infinity, maxHeight: .infinity)
             .scrollContentBackground(.hidden)
             .background(Palette.ink.ignoresSafeArea())
+    }
+
+    func touchTarget() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
     }
 }
 

@@ -17,7 +17,6 @@ use std::time::{Duration, SystemTime};
 use lune_protocol::git::ParsedGitStatuses;
 use lune_protocol::github::{ParsedIssues, ParsedPullRequests};
 use lune_protocol::watch::{LocalVersion, WatchedLocalAfter};
-use notify::RecursiveMode;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc as wakes;
 use tokio::sync::oneshot;
@@ -702,7 +701,8 @@ pub fn follow(
     let read = move || {
         let named = named(&file, &mut troubles);
         troubles.done();
-        named
+        let retry = named.is_none();
+        (named, retry)
     };
     let mut told = Named::default();
     let mut watched: Vec<(Destination, tasks::AbortOnDrop<()>)> = Vec::new();
@@ -735,14 +735,16 @@ pub fn follow(
         assert!(watched.len() <= HOSTS_MAX);
         true
     };
-    let wanted = |path: &Path| path.file_name() == Some(OsStr::new(FILE));
-    watch::watch(
+    watch::watch_ending(
         "hosts",
-        dir,
-        RecursiveMode::NonRecursive,
-        wanted,
+        watch::Target::Files {
+            dir,
+            names: &[FILE],
+        },
+        None,
         sweep,
         read,
+        |_| Vec::new(),
         tell,
     )
 }

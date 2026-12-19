@@ -1,14 +1,14 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::api::{
-    self, ask_response, list_work_response, make_worktree_response, prune_request, prune_response,
-    prunes_response, rebase_response, waiting_response,
+    self, ask_response, list_work_response, make_worktree_response, waiting_response,
 };
-use lune_protocol::CONFLICTED_NAMED_MAX;
 use lune_protocol::github::{
     IssueNumber as WireIssueNumber, Mergeability as WireMergeability, PullNumber as WirePullNumber,
 };
+use lune_protocol::talk::BriefError;
 use lune_protocol::work::{LABELS_MAX, LISTED_MAX, WorkField, check_full, check_name, check_title};
 
 use crate::model::TerminalKey;
@@ -345,12 +345,6 @@ impl Marked {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Order {
-    pub seen: Vec<u64>,
-    pub wanted: Vec<u64>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Step {
     Ran { id: String, command: String },
@@ -379,348 +373,34 @@ impl Heard {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
-#[uniffi::export(Eq, Hash)]
-pub struct Plan {
-    pub repository: String,
-    pub goes: Vec<Goes>,
-    pub kept: Vec<Kept>,
-    pub unasked: Vec<Unasked>,
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct TalkBrief {
+    pub session: Option<String>,
+    pub briefed_at: Option<SystemTime>,
+    pub brief: Option<String>,
+    pub preparing: bool,
+    pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
-#[uniffi::export(Eq, Hash)]
-pub struct Goes {
-    pub folder: String,
-    pub branch: String,
-    pub head: String,
-    pub number: Arc<PullNumber>,
-    pub pushed: Pushed,
-    pub bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum Pushed {
-    Nowhere,
-    Goes { remote: String, branch: String },
-    Stays { why: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
-#[uniffi::export(Eq, Hash)]
-pub struct Kept {
-    pub folder: String,
-    pub number: Arc<PullNumber>,
-    pub why: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
-pub struct Unasked {
-    pub folder: String,
-    pub why: String,
-}
-
-fn pruned_number(number: u32) -> Result<Arc<PullNumber>, Unanswered> {
-    PullNumber::of(number).ok_or_else(|| Unanswered::unread("a pruned pull request of number 0"))
-}
-
-impl Plan {
-    pub(crate) fn of(said: api::PrunesResponse) -> Result<Plan, Unanswered> {
-        let api::PrunesResponse {
-            repository,
-            goes,
-            kept,
-            unasked,
-        } = said;
-        let goes = goes
-            .into_iter()
-            .map(Goes::of)
-            .collect::<Result<Vec<_>, _>>()?;
-        let kept = kept
-            .into_iter()
-            .map(|it| {
-                Ok(Kept {
-                    folder: it.folder,
-                    number: pruned_number(it.number)?,
-                    why: it.why,
-                })
-            })
-            .collect::<Result<Vec<_>, Unanswered>>()?;
-        let unasked = unasked
-            .into_iter()
-            .map(|it| Unasked {
-                folder: it.folder,
-                why: it.why,
-            })
-            .collect();
-        Ok(Plan {
-            repository,
-            goes,
-            kept,
-            unasked,
-        })
-    }
-}
-
-impl Goes {
-    fn of(said: prunes_response::Goes) -> Result<Goes, Unanswered> {
-        let pushed = match said.pushed {
-            Some(prunes_response::goes::Pushed::Remote(far)) => Pushed::Goes {
-                remote: far.remote,
-                branch: far.branch,
-            },
-            Some(prunes_response::goes::Pushed::Stays(why)) => Pushed::Stays { why },
-            None => Pushed::Nowhere,
-        };
-        let prunes_response::Goes {
-            folder,
-            branch,
-            head,
-            number,
-            bytes,
-            ..
-        } = said;
-        Ok(Goes {
-            folder,
-            branch,
-            head,
-            number: pruned_number(number)?,
-            pushed,
-            bytes,
-        })
-    }
-
-    pub(crate) fn deleting(self) -> prune_request::Deleting {
-        let remote = match self.pushed {
-            Pushed::Goes { remote, branch } => {
-                Some(prunes_response::RemoteBranch { remote, branch })
-            }
-            Pushed::Nowhere | Pushed::Stays { .. } => None,
-        };
-        let Goes {
-            folder,
-            branch,
-            head,
-            number,
-            ..
-        } = self;
-        prune_request::Deleting {
-            folder,
-            branch,
-            head,
-            number: number.raw(),
-            remote,
+impl TalkBrief {
+    pub(crate) fn of(said: api::TalkBriefResponse) -> TalkBrief {
+        TalkBrief {
+            session: said.session,
+            briefed_at: said.briefed_at.and_then(|ts| SystemTime::try_from(ts).ok()),
+            brief: said.brief,
+            preparing: said.preparing,
+            error: said
+                .error
+                .as_deref()
+                .and_then(BriefError::from_message)
+                .map(String::from),
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-#[uniffi::export(Eq, Hash)]
-pub enum Pruned {
-    Changed { plan: Plan },
-    Went { outcomes: Vec<Outcome> },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
-pub struct Outcome {
-    pub folder: String,
-    pub came: Came,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum Came {
-    Gone,
-    WentBut { why: String },
-    Stays { why: String },
-}
-
-impl Pruned {
-    pub(crate) fn of(said: Option<api::PruneResponse>) -> Result<Pruned, Unanswered> {
-        let answer = said.and_then(|said| said.answer);
-        match answer.ok_or_else(|| Unanswered::unread("it says nothing of how it went"))? {
-            prune_response::Answer::Changed(plan) => Ok(Pruned::Changed {
-                plan: Plan::of(plan)?,
-            }),
-            prune_response::Answer::Deleted(deleted) => {
-                let outcomes = deleted.outcomes.into_iter().map(Outcome::of);
-                Ok(Pruned::Went {
-                    outcomes: outcomes.collect::<Result<_, _>>()?,
-                })
-            }
-        }
-    }
-}
-
-impl Outcome {
-    fn of(said: prune_response::Outcome) -> Result<Outcome, Unanswered> {
-        use prune_response::outcome::Came as Said;
-        let folder = said.folder;
-        let came = match said.came {
-            Some(Said::Gone(())) => Came::Gone,
-            Some(Said::WentBut(why)) => Came::WentBut { why },
-            Some(Said::Stays(why)) => Came::Stays { why },
-            None => {
-                return Err(Unanswered::unread(format!(
-                    "it says nothing of how {folder} went"
-                )));
-            }
-        };
-        Ok(Outcome { folder, came })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Rebased {
-    pub branch: String,
-    pub onto: String,
-    pub came: Rebase,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum Rebase {
-    Already,
-    Clean {
-        ahead: u32,
-    },
-    Stopped {
-        at: Option<String>,
-        named: Vec<String>,
-        unnamed: u32,
-    },
-}
-
-impl Rebased {
-    pub(crate) fn of(said: Option<api::RebaseResponse>) -> Result<Rebased, Unanswered> {
-        let said = said.ok_or_else(|| Unanswered::unread("it ended with no rebase"))?;
-        let came = match said
-            .came
-            .ok_or_else(|| Unanswered::unread("it says nothing of how it came out"))?
-        {
-            rebase_response::Came::Already(()) => Rebase::Already,
-            rebase_response::Came::Clean(rebase_response::Clean { ahead }) => {
-                Rebase::Clean { ahead }
-            }
-            rebase_response::Came::Stopped(stopped) => {
-                let rebase_response::Stopped {
-                    at,
-                    conflicted,
-                    conflicted_count,
-                } = stopped;
-                let wanted = usize::try_from(conflicted_count).unwrap_or(usize::MAX);
-                let wanted = wanted.min(CONFLICTED_NAMED_MAX);
-                if conflicted.len() != wanted {
-                    let (named, count) = (conflicted.len(), conflicted_count);
-                    let why =
-                        format!("it names {named} files of the {count} in conflict, not {wanted}");
-                    return Err(Unanswered::unread(why));
-                }
-                let named = u32::try_from(conflicted.len());
-                let named = named.expect("at most CONFLICTED_NAMED_MAX files are named");
-                assert!(named <= conflicted_count);
-                Rebase::Stopped {
-                    at,
-                    named: conflicted,
-                    unnamed: conflicted_count - named,
-                }
-            }
-        };
-        if let Some(rebase_response::StatusRefresh::RefreshedAt(version)) = said.status_refresh
-            && let Err(why) = lune_protocol::watch::LocalVersion::of_api(version)
-        {
-            return Err(Unanswered::unread(format!(
-                "it sent an invalid refresh version: {why}"
-            )));
-        }
-        Ok(Rebased {
-            branch: said.branch,
-            onto: said.onto,
-            came,
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct IssueRepository {
-    pub remote: String,
-    pub repository: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Filed {
-    pub url: String,
-    pub title: String,
-}
-
-impl Filed {
-    pub(crate) fn of(said: Option<api::FileIssueResponse>) -> Result<Filed, Unanswered> {
-        let said = said.ok_or_else(|| Unanswered::unread("it ended with no issue"))?;
-        Ok(Filed {
-            url: said.url,
-            title: said.title,
-        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_branch_that_goes_is_deleted_with_what_was_pushed_of_it_and_nothing_else() {
-        let far = prunes_response::RemoteBranch {
-            remote: "origin".to_owned(),
-            branch: "fix".to_owned(),
-        };
-        let said = |pushed| prunes_response::Goes {
-            folder: "/w/lune/fix".to_owned(),
-            branch: "fix".to_owned(),
-            head: "abc".to_owned(),
-            number: 7,
-            pushed,
-            bytes: Some(4096),
-        };
-        let pushed = Goes::of(said(Some(prunes_response::goes::Pushed::Remote(
-            far.clone(),
-        ))))
-        .unwrap();
-        assert_eq!(
-            pushed.pushed,
-            Pushed::Goes {
-                remote: "origin".to_owned(),
-                branch: "fix".to_owned()
-            }
-        );
-        assert_eq!(pushed.deleting().remote, Some(far));
-        let stays = Goes::of(said(Some(prunes_response::goes::Pushed::Stays(
-            "forked".to_owned(),
-        ))))
-        .unwrap();
-        assert_eq!(stays.deleting().remote, None);
-        let local = Goes::of(said(None)).unwrap().deleting();
-        assert_eq!(
-            (local.folder.as_str(), local.number, local.remote),
-            ("/w/lune/fix", 7, None)
-        );
-        let zero = prunes_response::Goes {
-            number: 0,
-            ..said(None)
-        };
-        assert!(matches!(Goes::of(zero), Err(Unanswered::InDoubt { .. })));
-        let zero_kept = api::PrunesResponse {
-            repository: "/w".to_owned(),
-            goes: Vec::new(),
-            kept: vec![prunes_response::Kept {
-                folder: "/w/lune/fix".to_owned(),
-                number: 0,
-                why: "view".to_owned(),
-            }],
-            unasked: Vec::new(),
-        };
-        assert!(matches!(
-            Plan::of(zero_kept),
-            Err(Unanswered::InDoubt { .. })
-        ));
-    }
 
     #[test]
     fn a_worktree_made_by_a_luned_too_old_to_read_what_it_opens_runs_a_shell() {
@@ -745,50 +425,8 @@ mod tests {
     }
 
     #[test]
-    fn a_rebase_stopped_names_its_conflicts_up_to_the_most_and_counts_the_rest() {
-        let stopped = |named: usize, count| {
-            let conflicted = (0..named).map(|file| format!("f{file}")).collect();
-            let stopped = rebase_response::Stopped {
-                at: None,
-                conflicted,
-                conflicted_count: count,
-            };
-            let came = Some(rebase_response::Came::Stopped(stopped));
-            Rebased::of(Some(api::RebaseResponse {
-                came,
-                ..api::RebaseResponse::default()
-            }))
-        };
-        let unnamed = |rebased: Result<Rebased, Unanswered>| match rebased.unwrap().came {
-            Rebase::Stopped { named, unnamed, .. } => (named.len(), unnamed),
-            came => panic!("the rebase stopped: {came:?}"),
-        };
-        assert_eq!(unnamed(stopped(3, 3)), (3, 0));
-        assert_eq!(
-            unnamed(stopped(CONFLICTED_NAMED_MAX, 30)),
-            (CONFLICTED_NAMED_MAX, 10)
-        );
-        for (named, count) in [(3, 2), (2, 3), (CONFLICTED_NAMED_MAX + 1, 30)] {
-            let unread = matches!(stopped(named, count), Err(Unanswered::InDoubt { .. }));
-            assert!(unread, "{named} of {count}");
-        }
-    }
-
-    #[test]
     fn an_answer_that_says_nothing_is_in_doubt() {
         assert!(matches!(Landed::of(None), Err(Unanswered::InDoubt { .. })));
-        assert!(matches!(
-            Pruned::of(Some(api::PruneResponse::default())),
-            Err(Unanswered::InDoubt { .. })
-        ));
-        let unsaid = api::RebaseResponse {
-            branch: "fix".to_owned(),
-            ..api::RebaseResponse::default()
-        };
-        assert!(matches!(
-            Rebased::of(Some(unsaid)),
-            Err(Unanswered::InDoubt { .. })
-        ));
     }
 
     #[test]
@@ -889,5 +527,32 @@ mod tests {
             pulls: Vec::new(),
         };
         assert!(matches!(dup.validate(), Err(Unanswered::Refused { .. })));
+    }
+
+    #[test]
+    fn talk_brief_preserves_text_and_forwards_only_the_error_summary() {
+        let ok = TalkBrief::of(api::TalkBriefResponse {
+            session: Some("s1".to_owned()),
+            briefed_at: None,
+            brief: Some("All clear".to_owned()),
+            preparing: false,
+            error: None,
+        });
+        assert_eq!(ok.error, None);
+        assert_eq!(ok.brief.as_deref(), Some("All clear"));
+
+        let blank = TalkBrief::of(api::TalkBriefResponse {
+            error: Some("   \n\t ".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(blank.error, None);
+
+        let failed = TalkBrief::of(api::TalkBriefResponse {
+            error: Some("failure\rdetails".to_owned()),
+            brief: Some("previous brief".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(failed.error.as_deref(), Some("failure"));
+        assert_eq!(failed.brief.as_deref(), Some("previous brief"));
     }
 }

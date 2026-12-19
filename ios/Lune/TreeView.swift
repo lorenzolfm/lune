@@ -2,60 +2,82 @@ import LunePhone
 import SwiftUI
 
 struct TreeView: View {
+    let model: Model
     @Environment(Luned.self) private var luned
+    @State private var failed: String?
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let model = luned.model {
-                    MoonList {
-                        ForEach(model.machines, id: \.name) { MachineSection(machine: $0) }
-                    }
-                } else {
-                    ContentUnavailableView(
-                        "No tree yet", systemImage: "folder",
-                        description: Text("The phone watches no machine yet"))
-                }
+        MoonList {
+            ForEach(model.machines, id: \.name) {
+                MachineSection(machine: $0, failed: $failed)
             }
-            .moonlit()
-            .navigationTitle("Tree")
-            .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-            .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
-            .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
         }
+        .refreshable { await luned.refresh() }
+        .toolbar {
+            NavigationLink {
+                MachineView()
+            } label: {
+                Label("Machines", systemImage: "desktopcomputer")
+            }
+        }
+        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
+            Button("OK") {}
+        } message: { why in
+            Text(why)
+        }
+    }
+
+    private var failedShown: Binding<Bool> {
+        Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
     }
 }
 
 private struct MachineSection: View {
     let machine: Machine
+    @Binding var failed: String?
 
     var body: some View {
         Section {
             if !machine.reached.isReached {
-                ReachWords(reached: machine.reached)
+                ReachWords(reached: machine.reached, via: machine.at.via)
+            }
+            if let orchestrator = machine.mainOrchestrator {
+                ViewRow(view: orchestrator.view, failed: $failed)
             }
             switch machine.held {
             case .kept(let projects):
-                ForEach(projects, id: \.tag.id) { project in
-                    NavigationLink(
-                        value: ProjectSeat(machine: machine.name, project: project.tag.id)
-                    ) {
-                        HStack {
-                            Label {
-                                VStack(alignment: .leading) {
-                                    Text(project.tag.name)
-                                    Text(project.missing ? "missing" : project.dir)
-                                        .font(.caption)
-                                        .foregroundStyle(Palette.mute)
-                                        .lineLimit(1)
-                                        .truncationMode(.head)
+                if projects.isEmpty && machine.reached.isReached {
+                    ContentUnavailableView(
+                        "No projects yet",
+                        systemImage: "folder",
+                        description: Text(
+                            "Open a project in Lune on \(machine.name) to see it here.")
+                    )
+                } else {
+                    ForEach(projects, id: \.tag.id) { project in
+                        NavigationLink(
+                            value: ProjectSeat(machine: machine.name, project: project.tag.id)
+                        ) {
+                            AdaptiveRowHeader(alignment: .center) {
+                                Label {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(project.tag.name).font(.headline)
+                                        Text(project.missing ? "missing" : project.dir)
+                                            .font(.caption)
+                                            .foregroundStyle(Palette.mute)
+                                    }
+                                } icon: {
+                                    Image(
+                                        systemName: project.missing
+                                            ? "folder.badge.questionmark" : "folder.fill"
+                                    )
+                                    .foregroundStyle(Palette.hue(project.tag.colour))
+                                    .accessibilityHidden(true)
                                 }
-                            } icon: {
-                                ProjectDot(colour: project.tag.colour)
-                            }
-                            Spacer()
-                            if let badge = badgeOf(tally: project.tally, folded: true) {
-                                BadgeMark(badge: badge)
+                            } trailing: {
+                                if let badge = badgeOf(tally: project.tally, folded: true) {
+                                    BadgeMark(badge: badge)
+                                }
                             }
                         }
                     }
@@ -64,13 +86,17 @@ private struct MachineSection: View {
                 Text(why).foregroundStyle(Palette.mute)
             case .untold:
                 if machine.reached.isReached {
-                    Text("No projects told").foregroundStyle(Palette.mute)
+                    ContentUnavailableView(
+                        "Project list unavailable",
+                        systemImage: "folder.badge.questionmark",
+                        description: Text("\(machine.name) didn’t send a project list.")
+                    )
                 }
             }
         } header: {
-            HStack {
+            AdaptiveRowHeader(alignment: .center) {
                 Label(machine.name, systemImage: "desktopcomputer")
-                Spacer()
+            } trailing: {
                 if let badge = badgeOf(tally: machine.tally, folded: false) {
                     BadgeMark(badge: badge)
                 }

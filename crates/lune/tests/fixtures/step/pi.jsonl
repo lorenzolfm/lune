@@ -1,0 +1,8 @@
+{"type":"session","id":"session"}
+{"type":"tool_execution_start","toolCallId":"call_1","toolName":"read","args":{"path":"README.md"}}
+{"type":"tool_execution_end","toolCallId":"call_1","toolName":"read","result":{"content":[{"type":"text","text":"# Sunrise\nThe morning build opens at 08:00 UTC.\n"}],"structuredContent":"# Sunrise\nThe morning build opens at 08:00 UTC.\n"},"isError":false,"durationMs":2}
+{"type":"tool_execution_start","toolCallId":"call_3","toolName":"bash","args":{"command":"cat schedule.txt"}}
+{"type":"tool_execution_end","toolCallId":"call_3","toolName":"bash","result":{"content":[{"type":"text","text":"cat: schedule.txt: No such file or directory\n\n\nCommand exited with code 1"}],"structuredContent":{"output":"cat: schedule.txt: No such file or directory\n","truncated":false,"exit_code":1,"wall_time_seconds":0},"isError":true},"isError":true,"durationMs":7}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"- **Build time:** the morning build opens at 08:00 UTC, according to `README.md`.\n- **Separate schedule:** `schedule.txt` does not exist (`cat` returned \"No such file or directory\")."}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"- **Build time:** the morning build opens at 08:00 UTC, according to `README.md`.\n- **Separate schedule:** `schedule.txt` does not exist (`cat` returned \"No such file or directory\")."}],"stopReason":"stop"}}
+{"type":"agent_settled","aborted":false}

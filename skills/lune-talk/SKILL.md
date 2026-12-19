@@ -35,8 +35,8 @@ about the first 55 seconds of your answer, then says "the rest is on screen".
 - Links may still follow, at the very end, after all that is said: the screen
   shows them, and lune leaves them out aloud.
 
-When `lune talk` says `hands-free: yes`, the user talks to you with no keys:
-each message is what they said, sent when they stopped, and they hear your
+When the user enables hands-free Talk (`Space k h`), they talk to you with no
+keys: each message is what they said, sent when they stopped, and they hear your
 answer rather than read it. Answer each turn in a few short sentences, and ask
 before a long list.
 
@@ -56,7 +56,13 @@ Run these freely. Run the independent ones in parallel.
   keep the `flow <worktree>:` lines since then that start, pause (with the
   reason), resume, retry, take over, report, abort, open a pull request, merge
   or finish.
+- Overnight orders on this machine come from `lune talk queue`. Match the
+  journal's `talk_queue`, `flow_started`, `flow_resumed` and `flow_paused` events
+  by issue URL and worktree. Check the current flow before reporting a pause.
 - Flows now: `lune flow list`. One flow: `lune flow status --dir <worktree>`.
+- What the orchestrators asked the user for and is still open: `lune needs`
+  (each with its project, what is wrong and the exact action), and what they
+  did: the `orchestrator_note` events of the journal.
 - Agents now: `lune agents`.
 - Pull requests: `gh pr list`, `gh pr view <link>`, `gh pr checks <link>`, and
   `gh search prs --author @me --merged-at '>=<since>'` for what merged.
@@ -78,15 +84,22 @@ the brief before you answer.
    ("9 pull requests merged across 3 repositories"), then one line each: what
    it does in plain words, and the link. Collapse more than six in one
    repository into the top three and "N more". GitHub's search lags: take the
-   union of the journal (or the log) and `gh`, without repeats.
-2. **Needs you**: ranked by what unblocks the most work. For each, the project
+   union of the journal (or the log) and `gh`, without repeats. Include which
+   overnight orders started, on which harness, and any pauses healed. Count
+   a start once even if both the queue and the flow recorded it.
+2. **Needs you**: every open need `lune needs` lists, then what else you find,
+   ranked by what unblocks the most work. For each, the project
    and issue, what is wrong in one sentence, and the exact action, e.g. "gh's
    token lacks the `workflow` scope: run `gh auth refresh -s workflow`, then
    say resume". A flow that pauses again with the same detail after a resume
-   won't be fixed by another resume: say what will.
+   won't be fixed by another resume: say what will. Include overnight orders
+   marked `needs you`, including those whose window ended. Give the reason
+   and the next action. Check for an existing flow before suggesting requeue.
 3. **Next**: what runs and where it is (implementing, reviewing, CI, landing),
    what lands soon, and what you'd start next given the quota left and the
-   free disk. Propose it; don't start it.
+   free disk. Include queued or held orders, what they wait for and when
+   the window closes. During a brief only read the queue. Propose new work
+   and wait for the user's order.
 
 Then stamp the time of the brief: `lune talk --briefed`.
 
@@ -98,6 +111,14 @@ On the user's word:
   lune to that worktree.
 - "Resume / retry / skip / take over / abort X": `lune flow <control> --dir
   <worktree>`. Abort only when they say so; it keeps the worktree.
+- For "ship #1154 and #1155 tonight", use
+  `lune talk queue add --repo /absolute/path/to/main 1154 1155`. Use the
+  main worktree of the requested GitHub repository. Ask which repository
+  if unclear. Confirm the issue URLs and local window it prints. The queue
+  chooses the harness when it starts each flow. Never also start it by hand.
+  Orders expire in the morning. Requeue only on a new request.
+- To cancel a queued order, use `lune talk queue remove <issue-url>`.
+  This leaves running work alone.
 - "Ship #N in <repository>": from that repository's folder, `lune start '#N'
   --ship --harness <claude|agy|pi>`. Pick by the quota left, and say which you
   picked and why.

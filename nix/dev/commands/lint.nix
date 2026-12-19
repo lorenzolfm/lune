@@ -1,13 +1,15 @@
 { pkgs, ... }:
 let
   comments = import ../../comments.nix { inherit pkgs; };
+  site = import ../../site.nix { inherit pkgs; };
   swift = import ../../swift.nix { inherit pkgs; };
   typescript = import ../../typescript.nix { inherit pkgs; };
+  workflows = import ../../workflows.nix { inherit pkgs; };
 in
 {
   name = "lint";
-  usage = "[--breaking]";
-  help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, swift-format and swiftlint over the app, typescript over extensions, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
+  usage = "[--breaking [BASE]]";
+  help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, embedded Markdown CI parity, swift-format and swiftlint over the app, typescript over extensions, site checks, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
   tools = [
     pkgs.buf
     pkgs.coreutils
@@ -17,8 +19,10 @@ in
     pkgs.nix
     pkgs.statix
     comments
+    site
     swift.check
     typescript
+    workflows
   ];
   text = ''
     levels=crates/protocol/src/level.rs
@@ -62,6 +66,18 @@ in
       }
     }
 
+    code_markdown() {
+      local failures
+      failures="$(
+        nix eval --impure --raw --expr \
+          'builtins.concatStringsSep "\n" (import ${../../code-markdown.nix} { root = /. + builtins.getEnv "PWD"; })'
+      )" || return 1
+      [ -z "$failures" ] || {
+        printf '%s\n' "$failures" >&2
+        return 1
+      }
+    }
+
     protocol_min() {
       local said
       said="$(cat)" || return 1
@@ -71,10 +87,18 @@ in
 
     breaking() {
       local base was now status=0
-      base="$(git merge-base HEAD origin/main)" || {
-        echo "dev lint: HEAD has no merge base with origin/main" >&2
-        return 1
-      }
+      if (( $# )); then
+        base="$(git rev-parse --verify --end-of-options "$1^{commit}")" || return 1
+      else
+        if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+          echo "dev lint: origin/main ref is missing; fetch origin/main to run buf breaking" >&2
+          return 1
+        fi
+        base="$(git merge-base HEAD origin/main)" || {
+          echo "dev lint: HEAD has no merge base with origin/main (shallow clone? fetch history for origin/main)" >&2
+          return 1
+        }
+      fi
       (
         cd proto &&
           buf breaking \
@@ -95,7 +119,7 @@ in
       return 1
     }
 
-    case "$#:$*" in
+    case "$#:''${1:-}" in
       0:)
         status=0
         statix check . || status=1
@@ -104,18 +128,22 @@ in
         comments || status=1
         profiles || status=1
         ios_inputs || status=1
+        code_markdown || status=1
         git ls-files -z --cached --others --exclude-standard '*.swift' |
           xargs -0 -r swift-check || status=1
         git ls-files -z --cached --others --exclude-standard 'crates/*.ts' |
           xargs -0 -r lune-typescript || status=1
+        lune-workflows || status=1
+        lune-site site || status=1
         breaking || status=1
         exit "$status"
         ;;
-      1:--breaking)
-        breaking
+      1:--breaking | 2:--breaking)
+        shift
+        breaking "$@"
         ;;
       *)
-        echo "usage: dev lint [--breaking]" >&2
+        echo "usage: dev lint [--breaking [BASE]]" >&2
         exit 2
         ;;
     esac

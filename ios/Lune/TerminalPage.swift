@@ -12,6 +12,14 @@ private enum Seeing {
     case paused(TerminalGrid)
     case closed
     case ended(String)
+
+    mutating func apply(_ delta: GridDelta, from view: TerminalView) {
+        guard case .shown(var grid, let shownBy) = self, shownBy === view else {
+            preconditionFailure("terminal delta arrived before a shown grid from this view")
+        }
+        grid.apply(delta)
+        self = .shown(grid, through: view)
+    }
 }
 
 private struct Viewing: Equatable {
@@ -66,29 +74,72 @@ private struct SizeHolding: Equatable {
     let ready: Bool
 }
 
+private struct SizeNotice: View {
+    let notice: String
+    let fitPhone: () -> Void
+
+    init(_ notice: String, fitPhone: @escaping () -> Void) {
+        self.notice = notice
+        self.fitPhone = fitPhone
+    }
+
+    var body: some View {
+        HStack {
+            Text(notice)
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+            Spacer()
+            Button(action: fitPhone) {
+                Text("Fit phone")
+                    .font(.caption.bold())
+                    .touchTarget()
+            }
+        }
+        .padding(.horizontal)
+        .background(Palette.surface)
+    }
+}
+
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
+
+    var body: some View {
+        TerminalContent(terminal: place.terminal, isActive: true)
+            .navigationTitle(place.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { luned.saw(place.terminal) }
+            .onDisappear { luned.saw(place.terminal) }
+    }
+}
+
+struct TerminalContent: View {
+    let terminal: TerminalKey
+    let isActive: Bool
+    @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var seeing = Seeing.opening
     @State private var opens: UInt64 = 0
     @State private var typing = false
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
-    @State private var size = TerminalFont.readable
+    @State private var textSize = TerminalTextSize.automatic
     @State private var viewport: TerminalSize?
     @State private var sizeMode = SizeMode.wantPhone
     @State private var failed: String?
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
+    private var font: TerminalFont {
+        TerminalFont(dynamicTypeSize: dynamicTypeSize)
+    }
+
     var body: some View {
         content
             .moonlit()
-            .navigationTitle(place.title)
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if isShown, let next = sizeMode.toggled {
+                if isActive, isShown, let next = sizeMode.toggled {
                     Button {
                         sizeMode = next
                     } label: {
@@ -101,25 +152,12 @@ struct TerminalPage: View {
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 0) {
                     if let failed {
-                        Label(failed, systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(Palette.red)
-                            .padding(.horizontal)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Palette.surface)
+                        ErrorBanner(failed) {
+                            self.failed = nil
+                        }
                     }
                     if let notice = sizeMode.notice {
-                        HStack {
-                            Text(notice)
-                                .font(.caption)
-                                .foregroundStyle(Palette.mute)
-                            Spacer()
-                            Button("Fit phone") { sizeMode = .wantPhone }
-                                .font(.caption.bold())
-                        }
-                        .padding(.horizontal)
-                        .padding(.vertical, 6)
-                        .background(Palette.surface)
+                        SizeNotice(notice) { sizeMode = .wantPhone }
                     }
                 }
             }
@@ -131,8 +169,16 @@ struct TerminalPage: View {
                         type: { type($0, into: view) })
                 }
             }
-            .onAppear { luned.saw(place.terminal) }
-            .onDisappear { luned.saw(place.terminal) }
+            .onChange(of: isActive) { _, active in
+                if !active {
+                    typing = false
+                    ctrl = false
+                }
+            }
+            .onChange(of: phase) { _, now in
+                if now != .active { forgetHiddenViewport() }
+            }
+            .onDisappear { forgetHiddenViewport() }
             .onChange(of: viewport) { _, updated in
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
@@ -149,15 +195,17 @@ struct TerminalPage: View {
     private var content: some View {
         switch seeing {
         case .opening:
-            ProgressView("Opening the terminal")
+            LabeledProgressView("Opening the terminal")
         case .shown(let grid, let view):
             TerminalScreen(
-                grid: grid, size: $size, typing: $typing, viewport: $viewport,
-                holdingSize: sizeMode.isHolding, input: input(into: view))
+                grid: grid, font: font, textSize: $textSize,
+                typing: $typing, viewport: $viewport,
+                holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view))
         case .paused(let grid):
             TerminalScreen(
-                grid: grid, size: $size, typing: $typing, viewport: $viewport,
-                holdingSize: false, input: nil)
+                grid: grid, font: font, textSize: $textSize,
+                typing: $typing, viewport: $viewport,
+                holdingSize: false, isActive: isActive, input: nil)
         case .closed:
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",
@@ -174,6 +222,10 @@ struct TerminalPage: View {
                 }
             }
         }
+    }
+
+    private func forgetHiddenViewport() {
+        if !isActive { viewport = nil }
     }
 
     private func holdSize() async {
@@ -214,7 +266,7 @@ struct TerminalPage: View {
 
     private func openSizeHold(_ cells: TerminalSize) -> SizeHold? {
         do {
-            return try luned.holdSize(place.terminal, size: cells)
+            return try luned.holdSize(terminal, size: cells)
         } catch {
             sizeMode = .dropped
             failed = reason(error)
@@ -248,7 +300,7 @@ struct TerminalPage: View {
         if case .closed = seeing { return }
         let view: TerminalView
         do {
-            view = try luned.terminal(place.terminal)
+            view = try luned.terminal(terminal)
         } catch {
             seeing = .ended(reason(error))
             return
@@ -268,8 +320,8 @@ struct TerminalPage: View {
             }
             guard !Task.isCancelled else { return }
             switch framed {
-            case .shown(let grid):
-                seeing = .shown(grid, through: view)
+            case .shown(let grid): seeing = .shown(grid, through: view)
+            case .changed(let delta): seeing.apply(delta, from: view)
             case .closed:
                 seeing = .closed
                 return
@@ -313,81 +365,5 @@ struct TerminalPage: View {
             failed = reason(error)
             return false
         }
-    }
-}
-
-private struct KeyBar: View {
-    @Binding var ctrl: Bool
-    @Binding var typing: Bool
-    let press: (KeyName) -> Void
-    let type: (String) -> Void
-
-    private static let symbols = ["/", "-", "|", "~"]
-    private static let keyHeight: CGFloat = 36
-    private static let keyWidthMin: CGFloat = 40
-    private static let keyPadding: CGFloat = 10
-    private static let keyboardWidthMin: CGFloat = 48
-    private static let dividerHeight = keyHeight * 0.6
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 0) {
-                    key("esc") { press(.escape) }
-                    key("tab") { press(.tab) }
-                    Button {
-                        ctrl.toggle()
-                    } label: {
-                        keyFace("ctrl")
-                            .foregroundStyle(ctrl ? Palette.ink : Palette.accent)
-                            .background(
-                                ctrl ? Palette.accent : .clear,
-                                in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .accessibilityAddTraits(ctrl ? .isSelected : [])
-                    arrow("Left", "arrow.left", .left)
-                    arrow("Up", "arrow.up", .up)
-                    arrow("Down", "arrow.down", .down)
-                    arrow("Right", "arrow.right", .right)
-                    ForEach(KeyBar.symbols, id: \.self) { symbol in
-                        key(symbol) { type(symbol) }
-                    }
-                }
-                .padding(.horizontal, 4)
-            }
-            .scrollIndicators(.hidden)
-            Divider()
-                .frame(height: KeyBar.dividerHeight)
-            Button(
-                typing ? "Hide the keyboard" : "Show the keyboard",
-                systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard"
-            ) {
-                typing.toggle()
-            }
-            .labelStyle(.iconOnly)
-            .frame(minWidth: KeyBar.keyboardWidthMin, minHeight: KeyBar.keyHeight)
-        }
-        .buttonStyle(.borderless)
-        .font(.system(.body, design: .monospaced))
-        .dynamicTypeSize(...DynamicTypeSize.xLarge)
-        .padding(.vertical, 4)
-        .background(Palette.surface)
-    }
-
-    private func key(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { keyFace(label) }
-    }
-
-    private func arrow(_ label: String, _ systemImage: String, _ key: KeyName) -> some View {
-        Button(label, systemImage: systemImage) { press(key) }
-            .labelStyle(.iconOnly)
-            .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
-    }
-
-    private func keyFace(_ label: String) -> some View {
-        Text(label)
-            .fixedSize()
-            .padding(.horizontal, KeyBar.keyPadding)
-            .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
     }
 }

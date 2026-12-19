@@ -1,0 +1,63 @@
+# Agent and Contributor Guide
+
+All local development and CI-parity checks run through the flake-pinned `dev` CLI (`nix develop` or `direnv`).
+
+## Local CI-Parity Commands
+
+Enter the Nix shell (`nix develop`) or invoke `dev` recipes directly:
+
+| Command | What it checks |
+| --- | --- |
+| `dev fmt --check` | Rust (`cargo fmt --all --check`), Nix (`nixfmt --check`), and Proto (`buf format --diff --exit-code proto`). Run `dev fmt` to apply formatting. |
+| `dev lint` | `statix`, `deadnix`, `lune-comments`, Cargo profile parity, iOS CI input filter parity, embedded Markdown CI parity, Swift (`swift-format` / `swiftlint`), TypeScript extensions, workflows (`actionlint` / `shellcheck`), site checks, and `buf breaking` against `origin/main` (`dev lint --breaking` runs `buf breaking` alone). |
+| `dev clippy` | `cargo clippy --locked` across Linux and macOS targets, default and `--no-default-features`, dev and release daemon profiles, with `-D warnings`. |
+| `dev deny` | `cargo deny --locked check` over `Cargo.lock` (advisories, bans, licenses, sources). |
+| `dev test` | Workspace tests on `cargo-nextest` (with leak checks for `lune-mux`) followed by doctests. Use `dev test -P quick` to skip slow tests while iterating. |
+| `dev verify` | Model-checks the TLA+ specifications in `tla/` with `everystate`. |
+| `dev hooks run` | Runs the Nix-built `pre-commit` hook on demand (`dev fmt --check` and `dev lint`). |
+
+## Pre-Commit Hooks vs. Pre-Push Verification
+
+Entering `nix develop` (or `direnv` via `.envrc`) automatically runs `dev hooks install`, setting local Git `core.hooksPath` to the Nix-built hooks directory so commits work across `wt` worktrees and outside `nix develop`.
+
+- If a custom `core.hooksPath` is already configured, `shellHook` warns and leaves it untouched. Run `dev hooks install --force` to replace it.
+- Client-side hooks already in the checkout's own `.git/hooks`, such as the `post-checkout` hook of `wt`, still run. An existing `pre-commit` hook there runs after lune's checks pass.
+- All worktrees share one hook, built from the checkout whose shell was entered last. `dev hooks status` says `outdated` where that is not this checkout's build.
+- `dev hooks uninstall` removes lune's local `core.hooksPath`. The next `nix develop` installs it again unless a custom `core.hooksPath` is set.
+- The `pre-commit` hook runs fast checks only (`dev fmt --check` and `dev lint`) to keep commits quick.
+- Before pushing or opening a pull request, run the full Rust and TLA+ checks as well:
+  - `dev clippy`
+  - `dev deny`
+  - `dev test`
+  - `dev verify`
+
+## Static Site Validation
+
+When modifying files under `site/` or `.github/workflows/site.yml`, run the local site checks. The `validate` job in `.github/workflows/site.yml` also checks the packaged ARM64 site.
+
+```sh
+node --check site/app.js
+node site/validate.js
+docker build site
+```
+
+- `node --check site/app.js` verifies JavaScript syntax in `site/app.js`.
+- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks local asset URLs, runs the app’s startup assertions, and clicks each mode tab.
+- To check a document root you already have, pass its path. For example, `node site/validate.js site` checks the working tree without building an image.
+- `docker build site` validates the static site container image build without pushing.
+
+## Repository Lint Rules
+
+- Run `nix build .#checks.x86_64-linux.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
+- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`.
+- Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
+
+## `lune-comments` Guardrails
+
+`dev lint` and CI (`nix build .#checks.x86_64-linux.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:
+
+- **No comments in source files**: Comments are forbidden in Rust (including `#[doc = ...]`), Nix (including `#` comments inside indented `'' ... ''` bash strings), Swift, TypeScript, JavaScript, Proto, TOML, YAML (including workflow `run:` blocks), Dockerfile, Fish, TLA+, CSS, HTML, JSON, and VHS tapes. Express intent through names, types, and tests.
+- **No standalone shell scripts**: Standalone `*.sh` and `*.bash` files are rejected. Shell scripts must live inline in `.nix` files via `pkgs.writeShellApplication`.
+- **No rule suppressions**: `ast-grep-ignore` directives anywhere in checked files fail the check.
+- **Every tracked non-skipped file must have a matching rule**: Only `LICENSE`, `*.lock`, `*.md`, `*.png`, `*.svg`, and `*.webp` are skipped.
+- **Flake input parity**: Do not add new inputs to `flake.nix` without keeping exact 1:1 parity between `flake.lock` nodes and direct `flake.nix` inputs.
