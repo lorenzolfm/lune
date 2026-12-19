@@ -206,6 +206,18 @@ impl Git {
         self
     }
 
+    pub fn create_branch(&mut self, branch: &NamedBranch) -> &mut Git {
+        self.words.push("-b".into());
+        self.words.push(branch.as_str().into());
+        self
+    }
+
+    pub fn upstream(&mut self, tracked: &str) -> &mut Git {
+        self.words
+            .push(format!("--set-upstream-to={tracked}").into());
+        self
+    }
+
     pub fn leased(&mut self, branch: &ShortBranch, lease: Lease<'_>) -> &mut Git {
         let expect = match lease {
             Lease::At(oid) => oid.as_str(),

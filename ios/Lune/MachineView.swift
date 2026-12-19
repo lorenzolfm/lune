@@ -34,10 +34,11 @@ struct MachineView: View {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
                                 Text(reach.host)
+                                    .font(Palette.Typography.rowTitle)
                                 ReachWords(reached: reach.reached, via: reach.host)
-                                    .font(.caption)
+                                    .font(Palette.Typography.rowSubtitle)
                             }
                             Spacer()
                             Menu {
@@ -153,7 +154,7 @@ struct ReachWords: View {
             }
             .accessibilityElement(children: .combine)
         case .unreached(let explained, let since):
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                 if let since {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
@@ -168,12 +169,12 @@ struct ReachWords: View {
                 if let detail = explained.detail {
                     DisclosureGroup("Technical details", isExpanded: $showingDetails) {
                         Text(detail)
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(Palette.Typography.monoLog)
                             .foregroundStyle(Palette.mute)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .font(.caption)
+                    .font(Palette.Typography.metadata)
                     .foregroundStyle(Palette.mute)
                 }
             }
@@ -187,11 +188,14 @@ struct MachineChip: View {
     var body: some View {
         Label(name, systemImage: "desktopcomputer")
             .labelStyle(.titleAndIcon)
-            .font(.caption)
+            .font(Palette.Typography.badge)
             .foregroundStyle(Palette.textOnLifted)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, Palette.Spacing.chipHorizontal)
+            .padding(.vertical, Palette.Spacing.chipVertical)
+            .background(
+                Palette.lifted,
+                in: RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
+            )
             .fixedSize(horizontal: false, vertical: true)
     }
 }

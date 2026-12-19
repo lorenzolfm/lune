@@ -795,7 +795,14 @@ impl OrchestratorEntry {
         }
     }
 
+    pub fn is_ended(&self) -> bool {
+        self.orchestrator.is_ended() && !matches!(self.terminal, OrchestratorView::Sleeping(_))
+    }
+
     pub fn mark(&self) -> LiveMark {
+        if self.is_ended() {
+            return LiveMark::Ended;
+        }
         match &self.terminal {
             OrchestratorView::Found { status, .. } => LiveMark::of_status(status),
             OrchestratorView::Sleeping(Rest::Asleep) => LiveMark::Sleeping,
@@ -837,6 +844,7 @@ impl Entry for OrchestratorEntry {
         let mark = self.mark();
         let (_, style) = mark.glyph(SpinnerFrame::REST);
         let status = match &self.terminal {
+            _ if self.is_ended() => sidebar::ENDED.to_owned(),
             OrchestratorView::Found { status, .. } => match status {
                 AgentStatus::Working => "working".to_owned(),
                 AgentStatus::Blocked { .. } => "waits on you".to_owned(),
