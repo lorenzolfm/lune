@@ -55,6 +55,7 @@ pub enum LogCommand {
     Close,
     Yank,
     Dismiss,
+    TogglePause,
 }
 
 #[derive(Debug, PartialEq, Eq)]

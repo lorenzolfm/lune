@@ -1965,6 +1965,7 @@ impl Chain {
             | Offer::DiffPanel(_)
             | Offer::Dashboard(_)
             | Offer::Section(_)
+            | Offer::ToggleMotion
             | Offer::Talk(_)
             | Offer::TalkSpeaks
             | Offer::TalkHandsFree
@@ -2337,6 +2338,7 @@ enum Offer<'t> {
     DiffPanel(WorktreeId),
     Dashboard(Option<WorktreeId>),
     Section(Showing),
+    ToggleMotion,
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -3078,6 +3080,7 @@ impl Context {
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
             Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
+            Action::ToggleMotion => Offer::ToggleMotion,
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
             Action::TalkSpeaks => Offer::TalkSpeaks,
@@ -3085,6 +3088,7 @@ impl Context {
             Action::TalkInterrupt => Offer::TalkInterrupt,
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
+            Action::PauseToasts => Offer::Log(LogCommand::TogglePause),
             Action::LogOpen => Offer::Log(LogCommand::Open),
             Action::LogClose => Offer::Log(LogCommand::Close),
             Action::LogYank => Offer::Log(LogCommand::Yank),
@@ -3713,6 +3717,7 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    ToggleMotion,
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -4250,6 +4255,7 @@ impl InteractiveMenu {
                 worktree,
             }),
             Offer::Section(showing) => InteractiveDid::Section(showing),
+            Offer::ToggleMotion => InteractiveDid::Closed(Done::ToggleMotion),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::TalkHandsFree => InteractiveDid::Closed(Done::TalkHandsFree),

@@ -33,6 +33,9 @@ use lune_domain::flows::{self, FlowControl};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
+use lune_protocol::copy::{
+    ActionKind, CatalogEntry, ReviewPostState, ServiceState, format as copy_format,
+};
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{GitHubPullPage, IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
@@ -105,7 +108,7 @@ use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
-use crate::notices::{Level, NOTHING_TO_YANK, Standing};
+use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
 use crate::orchestrate;
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
@@ -193,29 +196,28 @@ const NAMING: &str = "lune names a session already: try again once it has made i
 
 const LOG_NO_ROOM: &str = "log: the views have too little room to show it";
 
-const MAKE_PANICKED: &str = "lune could not ask luned for the worktree: asking panicked";
+const MAKE_PANICKED: ActionKind = ActionKind::CreateWorktree;
 
-const PULL_PANICKED: &str = "lune could not ask luned for the pull: asking panicked";
+const PULL_PANICKED: ActionKind = ActionKind::PullBranch;
 
-const RENAME_PANICKED: &str = "lune could not ask luned for the rename: asking panicked";
+const RENAME_PANICKED: ActionKind = ActionKind::Rename;
 
-const CLOSE_PANICKED: &str = "lune could not ask luned for the close: asking panicked";
+const CLOSE_PANICKED: ActionKind = ActionKind::Close;
 
-const REVIVE_PANICKED: &str = "lune could not ask luned to revive the view: asking panicked";
+const REVIVE_PANICKED: ActionKind = ActionKind::RestoreView;
 
-const WORK_PANICKED: &str = "lune could not ask luned for the work: asking panicked";
+const WORK_PANICKED: ActionKind = ActionKind::ListWork;
 
-const REVIEWS_PANICKED: &str = "lune could not list the reviews: listing panicked";
+const REVIEWS_PANICKED: ActionKind = ActionKind::ListReviews;
 
 const REVIEWS_EVERY: Duration = Duration::from_secs(10);
 
-const DIFF_PANICKED: &str = "lune could not ask luned for the changes: asking panicked";
+const DIFF_PANICKED: ActionKind = ActionKind::LoadChanges;
 
-const FLOW_PANICKED: &str = "lune could not ask luned for the flow: asking panicked";
-const SLEEP_PANICKED: &str = "lune could not ask luned to sleep the view: asking panicked";
-const ORCHESTRATOR_PANICKED: &str =
-    "lune could not ask luned to start the orchestrator: asking panicked";
-const WAKE_PANICKED: &str = "lune could not ask luned to wake the view: asking panicked";
+const FLOW_PANICKED: ActionKind = ActionKind::RunFlow;
+const SLEEP_PANICKED: ActionKind = ActionKind::SleepView;
+const ORCHESTRATOR_PANICKED: ActionKind = ActionKind::StartOrchestrator;
+const WAKE_PANICKED: ActionKind = ActionKind::WakeView;
 
 const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
@@ -244,7 +246,11 @@ const _: () = assert!(RENAMERS_MAX > 0);
 const _: () = assert!(CHANGES_MAX >= jobs::JOBS_MAX);
 const _: () = assert!(SENT_CHANGES_MAX == CHANGES_MAX + MOVERS_MAX + RENAMERS_MAX);
 
-pub(crate) const NO_LUNED: &str = "luned has made no folder yet";
+pub(crate) fn no_service() -> String {
+    copy_format(CatalogEntry::Service(ServiceState::NotRunning))
+        .summary()
+        .to_owned()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeFolder(PathBuf);
@@ -507,11 +513,6 @@ const UNSENT_TO_TALK: &str = "talk: hands-free heard you, but Talk has no Claude
     to send it to: open Talk with Space k o";
 
 const TICK: Duration = Duration::from_secs(1);
-
-const ESC_AGAIN: Duration = Duration::from_millis(300);
-
-const _: () = assert!(ESC_AGAIN.as_millis() > 0);
-const _: () = assert!(ESC_AGAIN.as_millis() < 1000);
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -3215,6 +3216,8 @@ pub struct App {
     aloud_repeats: dictation::Repeats,
     toggle_repeats: dictation::Repeats,
     left_insert: Option<LeftInsert>,
+    esc_again: luned::accessibility::EscAgainPolicy,
+    motion: Motion,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -3327,6 +3330,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             unkept,
             colours: answers.colours,
             theme: luned::theme::load(),
+            accessibility: luned::accessibility::load(),
             keys: luned::keys::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
@@ -3540,10 +3544,36 @@ struct Arriving {
     unkept: Option<String>,
     colours: Colours,
     theme: luned::theme::Setting,
+    accessibility: luned::accessibility::Setting,
     keys: luned::keys::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Motion {
+    #[default]
+    Full,
+    Reduced,
+}
+
+impl Motion {
+    const fn of_reduced(reduced: bool) -> Self {
+        if reduced { Self::Reduced } else { Self::Full }
+    }
+
+    const fn is_reduced(self) -> bool {
+        matches!(self, Self::Reduced)
+    }
+
+    fn toggle(&mut self) -> bool {
+        *self = match *self {
+            Self::Full => Self::Reduced,
+            Self::Reduced => Self::Full,
+        };
+        self.is_reduced()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3638,7 +3668,7 @@ impl Runner {
         self.luned
             .as_ref()
             .map(RuntimeFolder::as_path)
-            .ok_or_else(|| NO_LUNED.to_owned())
+            .ok_or_else(no_service)
     }
 
     fn on_event(&mut self, event: &Event) {
@@ -4268,7 +4298,7 @@ impl Runner {
                 };
                 let events = self.events.to_loop();
                 self.keep_change(slot.run(move || {
-                    let result = caught("unwatching review panicked", || {
+                    let result = caught(ActionKind::UnwatchReview, || {
                         Luned::at(&luned, &on, reach::ANSWER)?.unwatch_review(&page)
                     });
                     let target = format!("{}#{}", page.repository(), page.number().get());
@@ -4308,7 +4338,7 @@ impl Runner {
                 };
                 let events = self.events.to_loop();
                 self.keep_change(slot.run(move || {
-                    let result = caught("marking need done panicked", || {
+                    let result = caught(ActionKind::ResolveNeed, || {
                         Luned::at(&luned, &target.on, reach::ANSWER)?.need_done(target.id)
                     });
                     if let Err(why) = result {
@@ -5405,7 +5435,7 @@ impl App {
         let (luned, lost) = match folder {
             Ok(folder) => match RuntimeFolder::new(folder) {
                 Some(folder) => (Some(folder), None),
-                None => (None, Some(NO_LUNED.to_owned())),
+                None => (None, Some(no_service())),
             },
             Err(why) => (None, Some(String::from(why))),
         };
@@ -5578,6 +5608,8 @@ impl App {
             aloud_repeats: dictation::Repeats::of(aloud::KEY),
             toggle_repeats: dictation::Repeats::of(aloud::TOGGLE),
             left_insert: None,
+            esc_again: luned::accessibility::EscAgainPolicy::DEFAULT,
+            motion: Motion::Full,
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -5638,6 +5670,7 @@ impl App {
             unkept,
             colours,
             theme,
+            accessibility,
             keys,
             releases,
             graphics,
@@ -5659,7 +5692,7 @@ impl App {
         let (luned, lost) = match folder {
             Ok(folder) => match RuntimeFolder::new(folder) {
                 Some(folder) => (Some(folder), None),
-                None => (None, Some(NO_LUNED.to_owned())),
+                None => (None, Some(no_service())),
             },
             Err(why) => (None, Some(String::from(why))),
         };
@@ -5691,6 +5724,7 @@ impl App {
         if let Some(why) = theme.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
+        app.apply_accessibility(&accessibility);
         app.sidebar.set_single_key_shortcuts(keys.mode());
         if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
@@ -6102,25 +6136,35 @@ fn layout_size(area: Rect) -> lune_domain::projects::Size {
     viewed::layout_size(size.columns, size.lines)
 }
 
-fn caught<T>(panicked: &str, asked: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| Err(panicked.to_owned()))
+fn caught<T>(action: ActionKind, asked: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| {
+        Err(copy_format(CatalogEntry::Service(ServiceState::RequestFailed(action))).render())
+    })
 }
 
 fn unmade_caught<T>(
-    panicked: &str,
+    action: ActionKind,
     said: impl FnOnce(Unchanged) -> String,
     asked: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let in_doubt = || said(Unchanged::InDoubt(panicked.to_owned()));
+    let in_doubt = || said(unconfirmed(action));
     panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| Err(in_doubt()))
 }
 
 fn doubted<T>(
-    panicked: &str,
+    action: ActionKind,
     asked: impl FnOnce() -> Result<T, Unchanged>,
 ) -> Result<T, Unchanged> {
-    panic::catch_unwind(AssertUnwindSafe(asked))
-        .unwrap_or_else(|_| Err(Unchanged::InDoubt(panicked.to_owned())))
+    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| Err(unconfirmed(action)))
+}
+
+fn unconfirmed(action: ActionKind) -> Unchanged {
+    let state = ServiceState::RequestUnconfirmed(action);
+    Unchanged::InDoubt(
+        copy_format(CatalogEntry::Service(state))
+            .summary()
+            .to_owned(),
+    )
 }
 
 fn unstarted(why: &str) -> String {
@@ -6133,7 +6177,7 @@ fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
 }
 
 fn lost_layout(why: &str) -> String {
-    format!("luned's layout: {why}")
+    format!("Layout: {why}")
 }
 
 fn gone(projected: &Projected, home: &Home) -> bool {
@@ -6372,7 +6416,7 @@ struct Move {
     order: Reorder,
 }
 
-const MOVE_PANICKED: &str = "lune could not ask luned for the move: asking panicked";
+const MOVE_PANICKED: ActionKind = ActionKind::Move;
 
 struct Mover {
     moves: SyncSender<Move>,
@@ -7437,7 +7481,11 @@ impl App {
                             self.sidebar.notify(
                                 Level::Warn,
                                 format!(
-                                    "Post comments on {target} stopped: review.json changed since inspection; nothing posted"
+                                    "Post comments on {target} stopped: {}; nothing posted",
+                                    copy_format(CatalogEntry::ReviewPost(
+                                        ReviewPostState::ReviewChanged
+                                    ))
+                                    .summary()
                                 ),
                             );
                         }
@@ -10048,6 +10096,24 @@ impl App {
                 self.yank(text);
             }
             LogCommand::Dismiss => self.sidebar.dismiss_notice(),
+            LogCommand::TogglePause => {
+                let text = match self.sidebar.toggle_toasts_paused() {
+                    Fading::Never => "toasts: auto-fade is off in config.toml",
+                    Fading::After(_) => "toasts: auto-fade resumed",
+                    Fading::Paused(_) => "toasts: auto-fade paused",
+                };
+                self.sidebar.notify(Level::Info, text.to_owned());
+            }
+        }
+    }
+
+    fn apply_accessibility(&mut self, setting: &luned::accessibility::Setting) {
+        let config = setting.config();
+        self.esc_again = config.esc_again;
+        self.motion = Motion::of_reduced(config.reduced_motion);
+        self.sidebar.set_toast_timing(config.toast_timing);
+        if let Some(why) = setting.warning() {
+            self.sidebar.notify(Level::Warn, why.to_owned());
         }
     }
 
@@ -10755,6 +10821,16 @@ impl App {
             }
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
+            }
+            Asked::ToggleMotion => {
+                let reduced = self.motion.toggle();
+                self.pacing.mark_dirty();
+                let text = if reduced {
+                    "reduced motion: on"
+                } else {
+                    "reduced motion: off"
+                };
+                self.sidebar.notify(Level::Info, text.to_owned());
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
             Asked::TalkHandsFree => self.toggle_hands_free(now),
@@ -13199,7 +13275,7 @@ impl App {
             return Skills::Found(Vec::new());
         };
         let Some(luned) = self.luned.as_ref() else {
-            return Skills::Failed(NO_LUNED.to_owned());
+            return Skills::Failed(no_service());
         };
         let said = move |skills| Event::Nameable { number, skills };
         match skills::find(
@@ -13917,7 +13993,7 @@ impl App {
         let Some(since) = now.steady.checked_duration_since(left.at) else {
             return false;
         };
-        if since > ESC_AGAIN {
+        if !self.esc_again.allows(since) {
             return false;
         }
         if !matches!(self.holder(), Holder::Sidebar(Holding::Nothing)) {
@@ -14242,8 +14318,7 @@ impl App {
             }
             Heeded::Forgotten(why) => {
                 self.leave_view(now);
-                self.sidebar
-                    .notify(Level::Error, format!("luned's layout: {why}"));
+                self.sidebar.notify(Level::Error, lost_layout(&why));
                 true
             }
             Heeded::Lost(why) => {
@@ -14954,6 +15029,14 @@ impl App {
         frame: &mut Frame<'_>,
         now: Moment,
     ) -> (Painted, Option<Position>, Spots<aloud::Button>) {
+        sidebar::with_reduced_motion(self.motion.is_reduced(), || self.paint_at_inner(frame, now))
+    }
+
+    fn paint_at_inner(
+        &mut self,
+        frame: &mut Frame<'_>,
+        now: Moment,
+    ) -> (Painted, Option<Position>, Spots<aloud::Button>) {
         let mut cadence = Cadence::default();
         let frame_area = frame.area();
         assert_eq!(
@@ -15527,13 +15610,17 @@ mod tests {
 
     #[test]
     fn a_rename_that_panics_says_the_rename_may_be_made_and_never_that_naming_failed() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
         let view = Rename::Terminal(ViewId::of(4).unwrap(), None);
         let panicked = doubted(RENAME_PANICKED, || -> Result<(), Unchanged> {
             panic!("dropped")
         });
         let said = unrenamed(&view, panicked.unwrap_err());
-        let maybe = "menu: lune could not ask luned for the rename: asking panicked, so the terminal may be renamed";
+        let maybe = "menu: Could not confirm the request to rename the item, so the terminal may be renamed";
         assert_eq!(said, maybe);
+        assert_eq!(has_banned_term(&said), None, "{said}");
+        assert!(!has_debug_braces(&said), "{said}");
         assert!(!said.contains("name the session"), "{said}");
         let refused = doubted(RENAME_PANICKED, || {
             Err::<(), _>(Unchanged::Refused("taken".to_owned()))
@@ -15547,16 +15634,23 @@ mod tests {
 
     #[test]
     fn a_make_that_panics_says_it_may_be_made_and_never_that_naming_failed() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
         let panics = || -> Result<(), String> { panic!("dropped") };
         let worktree = |unchanged| worktrees::said_unmade(unchanged, "worktree");
         let said = unmade_caught(MAKE_PANICKED, worktree, panics).unwrap_err();
-        let maybe = "lune could not ask luned for the worktree: asking panicked, so the worktree may be made";
+        let maybe =
+            "Could not confirm the request to create the worktree, so the worktree may be made";
         assert_eq!(said, maybe);
+        assert_eq!(has_banned_term(&said), None, "{said}");
+        assert!(!has_debug_braces(&said), "{said}");
         let folder = Dir::parse("/w/cdk/issue-5").unwrap();
         let pull = |unchanged| worktrees::said_unopened(unchanged, &folder, "#5");
         let said = unmade_caught(PULL_PANICKED, pull, panics).unwrap_err();
-        let maybe = "lune could not ask luned for the pull: asking panicked, so /w/cdk/issue-5, #5's worktree, may be opened";
+        let maybe = "Could not confirm the request to pull the branch, so /w/cdk/issue-5, #5's worktree, may be opened";
         assert_eq!(said, maybe);
+        assert_eq!(has_banned_term(&said), None, "{said}");
+        assert!(!has_debug_braces(&said), "{said}");
         let refused = || Err::<(), _>("no worktree made: taken".to_owned());
         assert_eq!(unmade_caught(MAKE_PANICKED, worktree, refused), refused());
         assert_eq!(unmade_caught(MAKE_PANICKED, worktree, || Ok(7)), Ok(7));
@@ -15792,6 +15886,9 @@ mod tests {
             unkept: None,
             colours: Colours::default(),
             theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            accessibility: luned::accessibility::Setting::Read(
+                luned::accessibility::AccessibilityConfig::default(),
+            ),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             releases: false,
             graphics: Graphics::Plain,
@@ -16004,7 +16101,7 @@ mod tests {
         written.borrow_mut().clear();
         assert_eq!(
             app.sidebar.notices().newest(),
-            Some(lost_layout("luned has made no folder yet").as_str()),
+            Some(lost_layout(&no_service()).as_str()),
             "a view no luned serves says why at once"
         );
         app.sidebar.dismiss_notice();
@@ -18657,7 +18754,7 @@ mod tests {
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
         assert_eq!(
             app.sidebar.notices().newest(),
-            Some(lost_layout("luned has made no folder yet").as_str()),
+            Some(lost_layout(&no_service()).as_str()),
             "a view no luned serves says why at once"
         );
         app.sidebar.dismiss_notice();
@@ -23699,8 +23796,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
         };
         let _ = app.shown().take_unsent_keys();
         let esc = crate::attached::key_said(&KeyEvent::new(NORMAL.0, NORMAL.1)).unwrap();
-        let soon = start + ESC_AGAIN / 2;
-        let late = start + ESC_AGAIN + Duration::from_millis(1);
+        let window = luned::accessibility::EscAgainPolicy::DEFAULT_WINDOW;
+        let soon = start + window / 2;
+        let late = start + window + Duration::from_millis(1);
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
@@ -31260,6 +31358,118 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn esc_again_respects_extended_and_unlimited_accessibility_policies() {
+        let (mut terminal, _writes) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let start = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), start);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, start.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11), (2, 12)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            start,
+        );
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                esc_again: luned::accessibility::EscAgainPolicy::Window(Duration::from_millis(
+                    3_000,
+                )),
+                toast_timing: luned::accessibility::ToastTiming::DEFAULT,
+                reduced_motion: false,
+            },
+        ));
+        app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
+        let _ = app.shown().take_unsent_keys();
+        let esc = crate::attached::key_said(&KeyEvent::new(NORMAL.0, NORMAL.1)).unwrap();
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        let extended = start + Duration::from_millis(2_500);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, extended);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            vec![esc.clone()],
+            "second Esc within 3000 ms forwards Escape"
+        );
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, extended);
+        let too_late = extended + Duration::from_millis(3_001);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, too_late);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.shown().take_unsent_keys(), []);
+
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                esc_again: luned::accessibility::EscAgainPolicy::Unlimited,
+                toast_timing: luned::accessibility::ToastTiming::DEFAULT,
+                reduced_motion: false,
+            },
+        ));
+        app.give(SplitSide::Session(ViewMode::Insert), None, too_late.system);
+        let _ = app.shown().take_unsent_keys();
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, too_late);
+        let much_later = too_late + Duration::from_secs(30);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, much_later);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            vec![esc],
+            "unlimited esc_again forwards Escape after 30 s"
+        );
+    }
+
+    #[test]
+    fn runtime_toggles_control_reduced_motion_and_toast_pausing() {
+        let (mut terminal, written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let start = Moment {
+            steady: Moment::now().steady,
+            system: SystemTime::UNIX_EPOCH + Duration::from_millis(160_300),
+        };
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), start);
+        app.tick(start);
+        assert!(drew(&mut app, &mut terminal, &written, start));
+        assert_eq!(app.wait(start), sidebar::SPIN);
+
+        let toggled = start + FRAME_INTERVAL;
+        app.follow(Asked::ToggleMotion, toggled);
+        assert!(app.motion.is_reduced());
+        app.tick(toggled);
+        assert!(drew(&mut app, &mut terminal, &written, toggled));
+        let after_motion_notice = toggled + Duration::from_secs(5);
+        app.tick(after_motion_notice);
+        assert!(drew(&mut app, &mut terminal, &written, after_motion_notice));
+        assert_eq!(
+            app.wait(after_motion_notice),
+            TICK,
+            "reduced motion suppresses 100 ms spinner wakeups"
+        );
+
+        app.follow(Asked::Log(LogCommand::TogglePause), after_motion_notice);
+        assert_eq!(app.sidebar.notices().due(), None);
+        let much_later = after_motion_notice + Duration::from_secs(60);
+        app.tick(much_later);
+        assert!(
+            app.sidebar
+                .notices()
+                .toasts()
+                .any(|toast| toast.text() == "toasts: auto-fade paused"),
+            "paused toasts remain visible without auto-fading"
+        );
+
+        app.follow(Asked::Log(LogCommand::TogglePause), much_later);
+        assert!(app.sidebar.notices().due().is_some());
+    }
+
+    #[test]
     fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
         let mut app = App::new(120, 30);
         let now = Moment::now();
@@ -32675,6 +32885,9 @@ diff --git a/src/lib.rs b/src/lib.rs
             unkept: None,
             colours: Colours::default(),
             theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            accessibility: luned::accessibility::Setting::Read(
+                luned::accessibility::AccessibilityConfig::default(),
+            ),
             keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
             releases: false,
             graphics: Graphics::Plain,

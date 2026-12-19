@@ -76,7 +76,7 @@ extension Holds {
     var unlisted: String? {
         switch self {
         case .clone(_, .unlisted(let why)): why
-        case .untold: "luned says nothing of this project's worktrees"
+        case .untold: copyText(key: .worktreesUnavailable).message
         case .folder, .clone(_, .listed), .clone(_, .untold): nil
         }
     }
@@ -145,8 +145,8 @@ extension Found {
     var words: String? {
         switch self {
         case .key, .untold: nil
-        case .lost: "lost: lune-mux no longer holds it"
-        case .looking: "looking for it in lune-mux"
+        case .lost: copyText(key: .terminalEnded).summary
+        case .looking: copyText(key: .terminalReconnecting).summary
         case .sleeping(let harness): "sleeping (\(harness.program))"
         case .unread(let why): why
         }
@@ -173,7 +173,7 @@ extension Landed {
         case .started: "The agent starts in a new worktree."
         case .found:
             "The branch already has a worktree, so no agent started. Use another branch name, or open that worktree from the project."
-        case .shell: "Created the worktree with a shell instead of an agent."
+        case .shell: copyText(key: .worktreeShellOpened).summary
         }
     }
 }

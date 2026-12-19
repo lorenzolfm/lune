@@ -238,10 +238,7 @@ fn the_menu_opens_a_view_beside_the_one_lune_shows_and_closes_it() {
             (gone && projects.len() == 1 && window.shows(UNSHOWN)).then_some(())
         },
     );
-    assert!(
-        !window.shows("luned's layout"),
-        "lune leaves it with no note"
-    );
+    assert!(!window.shows("Layout: "), "lune leaves it with no note");
 }
 
 #[test]
@@ -1147,10 +1144,7 @@ fn a_worktree_s_last_view_closed_takes_lune_to_the_one_used_before_with_no_note(
     lune_waits::never("lune leaves main", || {
         (!window.shows(PRINTED)).then(|| window.screen())
     });
-    assert!(
-        !window.shows("luned's layout"),
-        "lune leaves docs with no note"
-    );
+    assert!(!window.shows("Layout: "), "lune leaves docs with no note");
 }
 
 fn used(owned: &Owned, worktree: u64) -> Option<(i64, i32)> {

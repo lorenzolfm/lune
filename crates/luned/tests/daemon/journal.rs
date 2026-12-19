@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
+use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_waits::eventually;
 use luned::api::{AckKind, JournalRequest, On, PostPullAckRequest};
 use serde_json::{Value, json};
@@ -61,7 +62,8 @@ fn lune_journal_says_so_and_exits_5_where_no_luned_runs() {
     let none = lune(host.vars(), Path::new("/"), &["journal"]);
     assert_eq!(none.status.code(), Some(5), "{none:?}");
     let stderr = String::from_utf8_lossy(&none.stderr);
-    assert!(stderr.contains("no luned runs"), "{stderr}");
+    let expected = copy_format(CatalogEntry::Service(ServiceState::NotRunning)).render();
+    assert!(stderr.contains(&expected), "{stderr}");
     let unknown = lune(host.vars(), Path::new("/"), &["journal", "--kind", "flow"]);
     assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
     let unread = lune(

@@ -187,9 +187,7 @@ impl End {
     }
 
     fn unread(why: impl std::fmt::Display) -> End {
-        End::Lost {
-            why: Unanswered::unread(why).why().to_owned(),
-        }
+        End::unanswered(Unanswered::unread(why))
     }
 
     fn framed(&self) -> Framed {
@@ -1050,9 +1048,7 @@ impl HoldEnd {
     }
 
     fn unread(why: impl std::fmt::Display) -> HoldEnd {
-        HoldEnd::Lost {
-            why: Unanswered::unread(why).why().to_owned(),
-        }
+        HoldEnd::unanswered(Unanswered::unread(why))
     }
 }
 

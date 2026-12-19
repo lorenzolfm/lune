@@ -267,7 +267,11 @@ fn run_inspected(
         Ok(PostOutcome::Changed) => {
             let _ = writeln!(
                 prompt,
-                "lune: review.json changed while waiting for confirmation; re-run to review the updated comments (every finding remains unposted)"
+                "lune: {}",
+                lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::ReviewPost(
+                    lune_protocol::copy::ReviewPostState::ReviewChangedCli,
+                ))
+                .render()
             );
             ExitCode::FAILURE
         }
@@ -600,7 +604,12 @@ mod tests {
         assert_eq!(changed_code, ExitCode::FAILURE);
         let changed_text = String::from_utf8(prompt_changed).unwrap();
         assert!(
-            changed_text.contains("review.json changed"),
+            changed_text.contains("Review findings changed"),
+            "{changed_text}"
+        );
+        assert_eq!(
+            lune_protocol::copy::has_banned_term(&changed_text),
+            None,
             "{changed_text}"
         );
 

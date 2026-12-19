@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use lune_protocol::said::Said;
+use luned::accessibility::{ToastScale, ToastTiming};
 use luned::log;
 use ratatui::style::Color;
 
@@ -215,9 +216,26 @@ impl Notice {
         format!("{at} {level} {}", self.text())
     }
 
-    fn fades_at(&self) -> Instant {
-        let fades = self.at.steady.checked_add(self.level().shows());
+    fn fades_at(&self, scale: ToastScale) -> Instant {
+        let shows = scale.duration(self.level().shows());
+        let fades = self.at.steady.checked_add(shows);
         fades.expect("a toast fades within the clock's range")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fading {
+    Never,
+    After(ToastScale),
+    Paused(ToastScale),
+}
+
+impl From<ToastTiming> for Fading {
+    fn from(timing: ToastTiming) -> Self {
+        match timing {
+            ToastTiming::Auto(scale) => Self::After(scale),
+            ToastTiming::Off => Self::Never,
+        }
     }
 }
 
@@ -227,6 +245,7 @@ pub struct Notices {
     log: VecDeque<Notice>,
     said: u64,
     now: Moment,
+    fading: Fading,
 }
 
 impl Notices {
@@ -237,7 +256,22 @@ impl Notices {
             log: VecDeque::new(),
             said: 0,
             now,
+            fading: Fading::from(ToastTiming::DEFAULT),
         }
+    }
+
+    pub fn set_timing(&mut self, timing: ToastTiming) {
+        self.fading = Fading::from(timing);
+    }
+
+    #[must_use]
+    pub fn toggle_pause(&mut self) -> Fading {
+        self.fading = match self.fading {
+            Fading::Never => Fading::Never,
+            Fading::After(scale) => Fading::Paused(scale),
+            Fading::Paused(scale) => Fading::After(scale),
+        };
+        self.fading
     }
 
     pub fn clock(&mut self, now: Moment) {
@@ -318,7 +352,9 @@ impl Notices {
         let now = self.now.steady;
         let before = self.toasts.len();
         let due = self.due();
-        self.toasts.retain(|toast| now < toast.fades_at());
+        if let Fading::After(scale) = self.fading {
+            self.toasts.retain(|toast| now < toast.fades_at(scale));
+        }
         let faded = self.toasts.len() != before;
         assert_eq!(
             faded,
@@ -334,7 +370,10 @@ impl Notices {
 
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
-        self.toasts.iter().map(Notice::fades_at).min()
+        let Fading::After(scale) = self.fading else {
+            return None;
+        };
+        self.toasts.iter().map(|toast| toast.fades_at(scale)).min()
     }
 
     #[must_use]
@@ -647,5 +686,57 @@ mod tests {
                  2023-11-14T22:13:20.000Z warn folds: unread"
             )
         );
+    }
+
+    #[test]
+    fn scaled_toast_timing_multiplies_fade_durations() {
+        let mut notices = Notices::new(moment(0));
+        notices.set_timing(ToastTiming::Auto(ToastScale::from_factor(10.0).unwrap()));
+        notices.push(Level::Info, said("scaled info"));
+        let expected = millis(INFO_SHOWS) * 10;
+        assert_eq!(notices.due(), Some(moment(expected).steady));
+        notices.clock(moment(expected - 1));
+        assert!(!notices.fade());
+        assert_eq!(texts(notices.toasts()), ["scaled info"]);
+        notices.clock(moment(expected));
+        assert!(notices.fade());
+        assert_eq!(notices.toasts().len(), 0);
+        assert_eq!(notices.due(), None);
+    }
+
+    #[test]
+    fn auto_fade_off_retains_toasts_until_dismissed() {
+        let mut notices = Notices::new(moment(0));
+        notices.set_timing(ToastTiming::Off);
+        notices.push(Level::Info, said("stays"));
+        notices.push(Level::Error, said("also stays"));
+        assert_eq!(notices.due(), None);
+        assert_eq!(notices.toggle_pause(), Fading::Never);
+        assert_eq!(notices.due(), None);
+        notices.clock(moment(1_000_000));
+        assert!(!notices.fade());
+        assert_eq!(texts(notices.toasts()), ["also stays", "stays"]);
+        assert!(notices.dismiss());
+        assert_eq!(texts(notices.toasts()), ["stays"]);
+    }
+
+    #[test]
+    fn pausing_toasts_halts_fading_until_resumed_or_dismissed() {
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Info, said("info"));
+        notices.push(Level::Error, said("error"));
+        assert_eq!(notices.toggle_pause(), Fading::Paused(ToastScale::DEFAULT));
+        assert_eq!(notices.due(), None);
+
+        let after_info = millis(INFO_SHOWS) + 1_000;
+        notices.clock(moment(after_info));
+        assert!(!notices.fade());
+        assert_eq!(texts(notices.toasts()), ["error", "info"]);
+
+        assert_eq!(notices.toggle_pause(), Fading::After(ToastScale::DEFAULT));
+        assert_eq!(notices.due(), Some(moment(millis(INFO_SHOWS)).steady));
+        assert!(notices.fade());
+        assert_eq!(texts(notices.toasts()), ["error"]);
+        assert_eq!(notices.due(), Some(moment(millis(ERROR_SHOWS)).steady));
     }
 }
