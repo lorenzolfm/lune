@@ -172,13 +172,35 @@ impl ControlRequest {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlRefused {
+    StepRunning(ViewId),
+    Said(String),
+}
+
+impl fmt::Display for ControlRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ControlRefused::StepRunning(view) => write!(
+                f,
+                "the step in view {view} is still running; wait for it to end, or abort the flow"
+            ),
+            ControlRefused::Said(why) => f.write_str(why),
+        }
+    }
+}
+
 pub enum ControlOutcome {
-    Done(Box<Result<Option<api::FlowSummary>, String>>),
+    Done(Box<Result<Option<api::FlowSummary>, ControlRefused>>),
     NeedsAgyAuth,
 }
 
 impl ControlOutcome {
-    fn done(result: Result<Option<api::FlowSummary>, String>) -> ControlOutcome {
+    fn refused(why: String) -> ControlOutcome {
+        ControlOutcome::done(Err(ControlRefused::Said(why)))
+    }
+
+    fn done(result: Result<Option<api::FlowSummary>, ControlRefused>) -> ControlOutcome {
         ControlOutcome::Done(Box::new(result))
     }
 }
@@ -477,7 +499,9 @@ pub fn control(
             request,
             answer,
         })? {
-            ControlOutcome::Done(result) => return Ok(*result),
+            ControlOutcome::Done(result) => {
+                return Ok(result.map_err(|refused| refused.to_string()));
+            }
             ControlOutcome::NeedsAgyAuth => {
                 assert_eq!(control, FlowControl::TakeOver);
                 assert_eq!(
@@ -713,10 +737,6 @@ fn log_config_warnings(warnings: &[String]) {
     for warning in warnings {
         log::say(&format!("flows config: {warning}"));
     }
-}
-
-fn step_running_refusal(view: ViewId) -> String {
-    format!("the step in view {view} is still running; wait for it to end, or abort the flow")
 }
 
 fn close_flow_view(layouts: &SyncSender<layouts::Command>, view: ViewId) {
@@ -1975,7 +1995,7 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<Option<api::FlowSummary>, String> {
         match self.control_request(worktree, ControlRequest::from_control(control), worker_tx) {
-            ControlOutcome::Done(result) => *result,
+            ControlOutcome::Done(result) => result.map_err(|refused| refused.to_string()),
             ControlOutcome::NeedsAgyAuth => {
                 panic!("paused Antigravity takeover requires pre-resolved auth")
             }
@@ -1993,15 +2013,15 @@ impl Actor {
             ControlOutcome::NeedsAgyAuth => return ControlOutcome::NeedsAgyAuth,
             ControlOutcome::Done(result) => match *result {
                 Ok(summary) => summary,
-                Err(why) => {
-                    self.say(worktree, &format!("{} refused: {why}", control.label()));
-                    return ControlOutcome::done(Err(why));
+                Err(refused) => {
+                    self.say(worktree, &format!("{} refused: {refused}", control.label()));
+                    return ControlOutcome::done(Err(refused));
                 }
             },
         };
         if let Some(why) = self.control_failure.take() {
             self.say(worktree, &format!("{}: {why}", control.label()));
-            return ControlOutcome::done(Err(why));
+            return ControlOutcome::refused(why);
         }
         ControlOutcome::done(Ok(summary))
     }
@@ -2164,7 +2184,7 @@ impl Actor {
             && let Some(view) = run.active_view()
             && self.step_running(view)
         {
-            return Err(step_running_refusal(view));
+            return Err(ControlRefused::StepRunning(view).to_string());
         }
         let before = run.phase().clone();
         let noted_switch = self.noted(worktree, Kind::FlowSwitched);
@@ -2238,7 +2258,7 @@ impl Actor {
     ) -> ControlOutcome {
         self.read_session_file_for(worktree);
         let Some(run) = self.registry.get(worktree) else {
-            return ControlOutcome::done(Err("worktree has no active flow".to_owned()));
+            return ControlOutcome::refused("worktree has no active flow".to_owned());
         };
         let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
         let touches_execution = control != FlowControl::DismissNotice;
@@ -2254,16 +2274,16 @@ impl Actor {
             _ => None,
         };
         if awaits_idle && self.opens_a_step(worktree) {
-            return ControlOutcome::done(Err(STEP_OPENING_REFUSAL.to_owned()));
+            return ControlOutcome::refused(STEP_OPENING_REFUSAL.to_owned());
         }
         if awaits_idle && self.network_retry_in_flight.contains_key(&worktree) {
-            return ControlOutcome::done(Err(NETWORK_RETRY_REFUSAL.to_owned()));
+            return ControlOutcome::refused(NETWORK_RETRY_REFUSAL.to_owned());
         }
         let network_retry = control == FlowControl::RetryStep && run.is_waiting_for_network();
         if let Some(view) = held_view
             && self.step_running(view)
         {
-            return ControlOutcome::done(Err(step_running_refusal(view)));
+            return ControlOutcome::done(Err(ControlRefused::StepRunning(view)));
         }
         if control == FlowControl::TakeOver
             && agy_auth.is_none()
@@ -2277,7 +2297,7 @@ impl Actor {
         let noted = control_kind(control).map(|kind| self.noted(worktree, kind));
         let effects = match self.registry.control(worktree, control, unix_now_secs()) {
             Ok(effects) => effects,
-            Err(why) => return ControlOutcome::done(Err(why)),
+            Err(why) => return ControlOutcome::refused(why),
         };
         if !touches_execution {
             assert!(
@@ -2313,7 +2333,7 @@ impl Actor {
             if let Some(why) = persist_error {
                 self.registry.revert_dismiss_notice(worktree);
                 self.dirty = was_dirty;
-                return ControlOutcome::done(Err(why));
+                return ControlOutcome::refused(why);
             }
         }
         let after = self.registry.get(worktree);
@@ -2665,7 +2685,7 @@ impl Actor {
                         let (control, _) = request.split();
                         let why = unknown_worktree(worktree);
                         self.say(worktree, &format!("{} refused: {why}", control.label()));
-                        ControlOutcome::done(Err(why))
+                        ControlOutcome::refused(why)
                     }
                     Some(Seen::Known) | None => self.control_request(worktree, request, worker_tx),
                 };
@@ -4664,11 +4684,16 @@ impl Actor {
 
     fn close_restart_orphan(&mut self, worktree: WorktreeId, view: ViewId, now: Instant) {
         close_flow_view(&self.layouts, view);
-        self.restart_recovery
+        let already_closing = self
+            .restart_recovery
             .as_mut()
             .expect("only a restart recovery closes the steps left from before it")
             .closing_orphans
             .insert(worktree, (view, now));
+        assert!(
+            already_closing.is_none(),
+            "a flow leaves the queue before its old view closes"
+        );
     }
 
     fn advance_restart_recovery(&mut self, now: Instant, worker_tx: &SyncSender<WorkerDone>) {
@@ -4764,22 +4789,14 @@ impl Actor {
                         unreachable!("Resume never asks for Antigravity auth")
                     }
                 };
-                let appeared_late = match &result {
-                    Ok(_) => None,
-                    Err(why) => self
-                        .registry
-                        .get(worktree)
-                        .and_then(FlowRun::active_view)
-                        .filter(|&view| *why == step_running_refusal(view)),
-                };
-                if let Some(view) = appeared_late {
-                    self.close_restart_orphan(worktree, view, now);
-                } else {
-                    let recovery = self.restart_recovery.as_mut().expect("checked above");
-                    match result {
-                        Ok(_) => recovery.resumed += 1,
-                        Err(why) => recovery.record_failure(worktree, why),
+                let recovery = self.restart_recovery.as_mut().expect("checked above");
+                match result {
+                    Ok(_) => recovery.resumed += 1,
+                    Err(ControlRefused::StepRunning(view)) => {
+                        self.close_restart_orphan(worktree, view, now);
+                        continue;
                     }
+                    Err(ControlRefused::Said(why)) => recovery.record_failure(worktree, why),
                 }
                 started_in_batch += 1;
             }
@@ -6058,7 +6075,7 @@ mod tests {
                 &self.worker_tx,
             );
             match answered.try_recv().expect("a control is answered at once") {
-                ControlOutcome::Done(result) => *result,
+                ControlOutcome::Done(result) => result.map_err(|refused| refused.to_string()),
                 ControlOutcome::NeedsAgyAuth => {
                     panic!("control_at does not pre-resolve Antigravity auth")
                 }
@@ -6489,6 +6506,7 @@ mod tests {
         h.start(&spec, FlowMode::Unattended);
         let done = h.worker_rx.recv().unwrap();
         h.actor.handle_worker_done(done, &h.worker_tx);
+        let old_view = h.actor.registry.get(wt(1)).unwrap().active_view().unwrap();
         let restart = h.actor.registry.on_daemon_restarted_detailed();
         assert_eq!(restart.to_resume, [wt(1)]);
         h.actor
@@ -6517,7 +6535,12 @@ mod tests {
         h.actor.advance_restart_recovery(t0, &h.worker_tx);
         let recovery = h.actor.restart_recovery.as_ref().unwrap();
         assert_eq!(recovery.failed, []);
-        assert!(recovery.closing_orphans.contains_key(&wt(1)));
+        assert_eq!(recovery.closing_orphans.get(&wt(1)), Some(&(old_view, t0)));
+        assert_eq!(recovery.resumed, 0);
+        assert_eq!(
+            lune_waits::heard("the late view closes", &h.closed),
+            old_view
+        );
 
         h.actor
             .advance_restart_recovery(t0 + h.actor.restart_resume_pace, &h.worker_tx);
