@@ -7,9 +7,9 @@ description: Drive lune for the user with the `lune` CLI - hand a task to Claude
 
 lune shows a sidebar of the user's projects, on this machine and on the others
 it watches, beside the terminals of the worktree they are on. A project is a
-folder: the root of a clone `wt clone` made, which holds each of its worktrees,
-or a plain folder, whose one worktree is the folder itself. A worktree has a row
-in the sidebar once it is opened. Its terminals are terminals of lune-mux,
+folder: the root of a clone `wt clone` or `git clone` made, which holds each of
+its worktrees, or a plain folder, whose one worktree is the folder itself. A
+worktree has a row in the sidebar once it is opened. Its terminals are terminals of lune-mux,
 lune's own multiplexer, each running a shell or an agent (a worktree can also
 hold diff review views). luned, lune's daemon, keeps the projects, their
 worktrees and their terminals, and the commands below ask it.
@@ -263,7 +263,7 @@ lune update [--mux]
   Talk's agent to answer for listening. Don't run either yourself.
 - `talk queue` lists overnight ship orders on this machine and the local
   window for starting them. On the user's request, `add` queues GitHub
-  issue numbers in a wt clone for tonight. It needs a running luned.
+  issue numbers in a clone for tonight. It needs a running luned.
   Talk checks both quota windows and free disk before starting a flow.
   `remove` cancels a pending order or clears one left for review. It leaves
   running flows alone. Read `lune journal --kind talk_queue --json` for
@@ -318,7 +318,7 @@ locks or unlocks a terminal view so every key (including `Esc`) except `Alt l`
 and Super chords reaches the program, and `Space l c` collapses the sidebar. In
 Normal on a terminal view, `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/`
 (`n`/`N`) and `S` (text flash) move through scrollback, `v`/`V` enter Visual to
-select by character or line, `y` copies the selection over OSC52 back to Normal, `Esc` leaves Visual,
+select by character or line, `y` copies the selection over OSC52 and to the system clipboard (OSC52 alone over ssh) back to Normal, `Esc` leaves Visual,
 and `i`/`a`/`Enter` return to Insert at the bottom. In the sidebar, a click
 shows the row on the right and keeps the focus in the sidebar in Normal, while
 `Enter`, `i` or `a` shows it and enters Insert (or Locked). `s` opens flash
@@ -422,13 +422,13 @@ lune start https://github.com/o/app/pull/7   # a pull request, checked out in a 
 - A folder inside a worktree starts that worktree. A clone's root starts the
   worktree used last there. Where it has no worktree, it opens nothing, prints
   the root, and says on stderr to start a branch in it.
-- A branch needs a clone `wt clone` made, and you in it: in a plain clone it
-  makes nothing and says why. Tell the user.
+- A branch needs you in a clone. In one `git clone` made, its worktree is under
+  `~/.local/share/lune/worktrees` (or `$XDG_DATA_HOME/lune/worktrees`).
 - `'#42'` asks gh in the directory you run in, so run it in the issue's
   repository. A GitHub link of an issue or a pull request goes to a clone
-  `wt clone` made of its repository: the one you run in, else one of lune's
-  projects, else one zoxide knows. A Linear issue link makes branch `<key>`
-  (lowercase, e.g. `eng-123`) in the `wt clone` repository you run in. Where
+  of its repository: the one you run in, else one of lune's projects, else
+  one zoxide knows. A Linear issue link makes branch `<key>`
+  (lowercase, e.g. `eng-123`) in the repository you run in. Where
   none is, it makes nothing and says why.
 - An issue's agent (or a `--ship` flow) defaults to the harness the user picked
   last in lune's menu (`Tab` there picks another). Pass `--harness

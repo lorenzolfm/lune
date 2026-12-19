@@ -483,80 +483,224 @@ function validateCopy(context, document) {
   click("Copied", 3);
 }
 
-function stripCssComments(css) {
-  let result = "";
-  for (let index = 0; index < css.length; index += 1) {
-    const ch = css[index];
-    if (ch === "/" && css[index + 1] === "*") {
-      const end = css.indexOf("*/", index + 2);
-      result += " ";
-      index = end + 1;
-    } else if (ch === "'" || ch === '"') {
-      const quote = ch;
-      result += ch;
-      index += 1;
-      for (; index < css.length; index += 1) {
-        result += css[index];
-        if (css[index] === "\\") {
-          index += 1;
-          if (index < css.length) result += css[index];
-        } else if (css[index] === quote) {
-          break;
-        }
-      }
-    } else {
-      result += ch;
-    }
-  }
-  return result;
+const MIN_NON_TEXT_CONTRAST = 3;
+const LIGHT_MEDIA = "@media (prefers-color-scheme: light)";
+const MORE_CONTRAST_MEDIA = "@media (prefers-contrast: more)";
+const LIGHT_MORE_CONTRAST_MEDIA = "@media (prefers-color-scheme: light) and (prefers-contrast: more)";
+const THEME_MEDIA = [LIGHT_MEDIA, MORE_CONTRAST_MEDIA, LIGHT_MORE_CONTRAST_MEDIA];
+const THEMES = [
+  { name: "default dark", media: [] },
+  { name: "light", media: [LIGHT_MEDIA] },
+  { name: "dark prefers-contrast: more", media: [MORE_CONTRAST_MEDIA] },
+  { name: "light prefers-contrast: more", media: THEME_MEDIA }
+];
+const CONTROL_BORDER_SURFACES = ["--ink", "--ink-elevated"];
+const CONTROL_BORDER_TOKENS = ["--control-border", ...CONTROL_BORDER_SURFACES];
+const CONTROL_BORDER_SELECTORS = [".install-bar", ".chapter-dot", ".mode-tab"];
+const BORDER_COLOR_PROPERTY = /^border(?:-(?:top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?))?(?:-color)?$/;
+const CONTROL_BORDER_VALUE = /^(?:[\w.]+\s+)*var\(\s*--control-border\s*\)$/;
+const KEYFRAME_PRELUDE = /^@(?:-webkit-)?keyframes\s+(?:"([^"]+)"|'([^']+)'|([^\s{]+))$/i;
+const FALLBACK_CHAPTER_SELECTOR =
+  /body\s*\[\s*data-scroll-fallback\s*=\s*(?:"true"|'true'|true)\s*\][^,]*(?:\.story-chapter|\.chapter-copy|\.chapter-stage)/i;
+
+function parseCssDeclaration(statement) {
+  const colon = statement.indexOf(":");
+  if (colon < 0) return null;
+  const property = statement.slice(0, colon).trim();
+  return {
+    property: property.startsWith("--") ? property : property.toLowerCase(),
+    value: statement.slice(colon + 1).trim()
+  };
 }
 
-function parseCssBlocks(source) {
+function parseCss(css) {
+  const tokens = /\/\*|["'{};]|\burl\(/gi;
+  const urlArgument = /\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/y;
   const blocks = [];
-  let start = 0;
-  for (let index = 0; index < source.length; index += 1) {
-    const ch = source[index];
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      index += 1;
-      for (; index < source.length && source[index] !== quote; index += 1) {
-        if (source[index] === "\\") index += 1;
+  const open = [];
+  const urls = [];
+  let statement = "";
+  let statementStart = 0;
+  let match;
+
+  function endStatement(end) {
+    const text = (statement + css.slice(statementStart, end)).replace(/\s+/g, " ").trim();
+    statement = "";
+    statementStart = end + 1;
+    return text;
+  }
+
+  function declare(text) {
+    const declaration = parseCssDeclaration(text);
+    if (declaration && open.length > 0) open[open.length - 1].declarations.push(declaration);
+  }
+
+  while ((match = tokens.exec(css)) !== null) {
+    const token = match[0];
+    if (token === "/*") {
+      const end = css.indexOf("*/", tokens.lastIndex);
+      assert(end >= 0, "unclosed comment in styles.css");
+      tokens.lastIndex = end + 2;
+      statement += css.slice(statementStart, match.index) + " ";
+      statementStart = tokens.lastIndex;
+    } else if (token === "'" || token === '"') {
+      let end = tokens.lastIndex;
+      for (; end < css.length && css[end] !== token; end += 1) {
+        if (css[end] === "\\") end += 1;
       }
-    } else if (ch === ";") {
-      start = index + 1;
-    } else if (ch === "{") {
-      const prelude = source.slice(start, index).trim();
-      const bodyStart = index + 1;
-      let depth = 1;
-      for (index += 1; index < source.length && depth > 0; index += 1) {
-        const inner = source[index];
-        if (inner === "'" || inner === '"') {
-          const quote = inner;
-          index += 1;
-          for (; index < source.length && source[index] !== quote; index += 1) {
-            if (source[index] === "\\") index += 1;
-          }
-        } else if (inner === "{") {
-          depth += 1;
-        } else if (inner === "}") {
-          depth -= 1;
-          if (depth === 0) {
-            blocks.push({ prelude, body: source.slice(bodyStart, index) });
-            start = index + 1;
-            break;
-          }
-        }
-      }
+      assert(end < css.length, "unclosed string in styles.css");
+      tokens.lastIndex = end + 1;
+    } else if (token === "{") {
+      const block = {
+        prelude: endStatement(match.index),
+        ancestors: open.map((ancestor) => ancestor.prelude),
+        declarations: []
+      };
+      blocks.push(block);
+      open.push(block);
+    } else if (token === ";") {
+      declare(endStatement(match.index));
+    } else if (token === "}") {
+      assert(open.length > 0, "unexpected closing brace in styles.css");
+      declare(endStatement(match.index));
+      open.pop();
+    } else {
+      urlArgument.lastIndex = tokens.lastIndex;
+      const argument = urlArgument.exec(css);
+      assert(argument, "invalid CSS url()");
+      tokens.lastIndex = urlArgument.lastIndex;
+      const target = (argument[1] ?? argument[2] ?? argument[3]).trim();
+      assert(target, "empty CSS url()");
+      urls.push(target);
     }
   }
-  return blocks;
+  assert.equal(open.length, 0, "unclosed brace in styles.css");
+  return { blocks, urls };
 }
 
-function assertFullOpacity(body, context) {
-  const opacityPattern = /(?:^|[;{])\s*opacity\s*:\s*([^;!}]+)/gi;
-  let match;
-  while ((match = opacityPattern.exec(body)) !== null) {
-    const raw = match[1].trim();
+function parseCssColor(rawValue) {
+  const value = rawValue.trim();
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    if (hex.length === 3) {
+      return {
+        r: parseInt(hex[0] + hex[0], 16),
+        g: parseInt(hex[1] + hex[1], 16),
+        b: parseInt(hex[2] + hex[2], 16),
+        a: 1
+      };
+    }
+    return {
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      a: 1
+    };
+  }
+  const rgbaMatch = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(value);
+  if (rgbaMatch) {
+    const r = Number(rgbaMatch[1]);
+    const g = Number(rgbaMatch[2]);
+    const b = Number(rgbaMatch[3]);
+    const a = rgbaMatch[4] === undefined ? 1 : Number(rgbaMatch[4]);
+    assert(
+      Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a) &&
+      r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a >= 0 && a <= 1,
+      "out-of-range CSS color: " + rawValue
+    );
+    return { r, g, b, a };
+  }
+  assert.fail("unsupported CSS color format: " + rawValue);
+}
+
+function compositeOver(foreground, background) {
+  assert.equal(background.a, 1, "expected opaque background surface color");
+  const alpha = foreground.a;
+  return {
+    r: foreground.r * alpha + background.r * (1 - alpha),
+    g: foreground.g * alpha + background.g * (1 - alpha),
+    b: foreground.b * alpha + background.b * (1 - alpha),
+    a: 1
+  };
+}
+
+function relativeLuminance(color) {
+  const channels = [color.r, color.g, color.b].map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(first, second) {
+  const l1 = relativeLuminance(first);
+  const l2 = relativeLuminance(second);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function controlBorderTokenRules(blocks) {
+  const rules = [];
+  for (const { prelude, ancestors, declarations } of blocks) {
+    for (const { property, value } of declarations) {
+      if (!CONTROL_BORDER_TOKENS.includes(property)) continue;
+      const isTheme = prelude === ":root" &&
+        (ancestors.length === 0 || (ancestors.length === 1 && THEME_MEDIA.includes(ancestors[0])));
+      assert(isTheme, property + " is set outside the checked themes: " + [...ancestors, prelude].join(" "));
+      rules.push({ media: ancestors[0] ?? null, property, color: parseCssColor(value) });
+    }
+  }
+  return rules;
+}
+
+function validateControlBorderContrast(blocks) {
+  const rules = controlBorderTokenRules(blocks);
+  for (const theme of THEMES) {
+    const colors = new Map();
+    for (const { media, property, color } of rules) {
+      if (media === null || theme.media.includes(media)) colors.set(property, color);
+    }
+    for (const token of CONTROL_BORDER_TOKENS) {
+      assert(colors.has(token), "missing " + token + " in " + theme.name + " theme");
+    }
+    for (const surfaceName of CONTROL_BORDER_SURFACES) {
+      const surface = colors.get(surfaceName);
+      const rendered = compositeOver(colors.get("--control-border"), surface);
+      const ratio = contrastRatio(rendered, surface);
+      assert(
+        ratio >= MIN_NON_TEXT_CONTRAST,
+        theme.name + " --control-border on " + surfaceName + " contrast " +
+          ratio.toFixed(2) + ":1 is below " + MIN_NON_TEXT_CONTRAST + ":1"
+      );
+    }
+  }
+}
+
+function validateControlBorderUse(blocks) {
+  const authorColorBlocks = blocks.filter(({ ancestors }) =>
+    !ancestors.some((ancestor) => ancestor.includes("(forced-colors: active)"))
+  );
+  for (const selector of CONTROL_BORDER_SELECTORS) {
+    let hasBorder = false;
+    for (const { prelude, ancestors, declarations } of authorColorBlocks) {
+      if (!prelude.split(",").some((part) => part.trim() === selector)) continue;
+      for (const { property, value } of declarations) {
+        if (!BORDER_COLOR_PROPERTY.test(property)) continue;
+        assert(
+          CONTROL_BORDER_VALUE.test(value),
+          selector + " must use var(--control-border), found " + property + ": " + value
+        );
+        if (property === "border" && ancestors.length === 0) hasBorder = true;
+      }
+    }
+    assert(hasBorder, selector + " must set a border with var(--control-border)");
+  }
+}
+
+function assertFullOpacity(declarations, context) {
+  for (const { property, value } of declarations) {
+    if (property !== "opacity") continue;
+    const raw = value.replace(/\s*!important\s*$/i, "").trim();
     let numeric = Number.NaN;
     if (/^[+-]?(?:\d+\.?\d*|\.\d+)%$/.test(raw)) {
       numeric = Number(raw.slice(0, -1)) / 100;
@@ -570,55 +714,58 @@ function assertFullOpacity(body, context) {
   }
 }
 
-function collectCssRules(source, keyframes, styleRules) {
-  for (const block of parseCssBlocks(source)) {
-    const keyframeMatch = /^@(?:-webkit-)?keyframes\s+(?:"([^"]+)"|'([^']+)'|([^\s{]+))$/i.exec(block.prelude);
-    if (keyframeMatch) {
-      const name = keyframeMatch[1] ?? keyframeMatch[2] ?? keyframeMatch[3];
-      keyframes.set(name, block.body);
-    } else if (/^@(?:media|supports|layer|container|document)\b/i.test(block.prelude)) {
-      collectCssRules(block.body, keyframes, styleRules);
+function keyframeNameFromPrelude(prelude) {
+  const match = KEYFRAME_PRELUDE.exec(prelude);
+  return match ? (match[1] ?? match[2] ?? match[3]) : null;
+}
+
+function validateChapterRevealOpacity(blocks) {
+  const keyframes = new Map();
+  const styleRules = [];
+  for (const block of blocks) {
+    const selfKeyframe = keyframeNameFromPrelude(block.prelude);
+    if (selfKeyframe) {
+      if (!keyframes.has(selfKeyframe)) keyframes.set(selfKeyframe, []);
+      continue;
+    }
+    const parentKeyframe = block.ancestors.length > 0
+      ? keyframeNameFromPrelude(block.ancestors[block.ancestors.length - 1])
+      : null;
+    if (parentKeyframe) {
+      if (!keyframes.has(parentKeyframe)) keyframes.set(parentKeyframe, []);
+      keyframes.get(parentKeyframe).push(block);
     } else if (!block.prelude.startsWith("@")) {
       styleRules.push(block);
     }
   }
-}
-
-function validateChapterRevealOpacity(css) {
-  const stripped = stripCssComments(css);
-  const keyframes = new Map();
-  const styleRules = [];
-  collectCssRules(stripped, keyframes, styleRules);
 
   const checkedKeyframes = new Set(["chapter-copy-enter", "chapter-stage-enter"]);
-  const fallbackChapterPattern =
-    /body\s*\[\s*data-scroll-fallback\s*=\s*(?:"true"|'true'|true)\s*\][^,]*(?:\.story-chapter|\.chapter-copy|\.chapter-stage)/i;
-
   for (const rule of styleRules) {
-    if (fallbackChapterPattern.test(rule.prelude)) {
-      assertFullOpacity(rule.body, rule.prelude);
+    if (FALLBACK_CHAPTER_SELECTOR.test(rule.prelude)) {
+      assertFullOpacity(rule.declarations, rule.prelude);
     }
-    const hasViewTimeline = /(?:^|;)\s*animation-timeline\s*:\s*[^;]*\bview\s*\(/i.test(rule.body);
-    const hasBothFillMode =
-      /(?:^|;)\s*animation-fill-mode\s*:\s*[^;]*\bboth\b/i.test(rule.body) ||
-      /(?:^|;)\s*animation\s*:\s*[^;]*\bboth\b/i.test(rule.body);
+    const hasViewTimeline = rule.declarations.some(({ property, value }) =>
+      property === "animation-timeline" && /\bview\s*\(/i.test(value)
+    );
+    const hasBothFillMode = rule.declarations.some(({ property, value }) =>
+      (property === "animation-fill-mode" || property === "animation") && /\bboth\b/i.test(value)
+    );
     if (hasViewTimeline && hasBothFillMode) {
-      const animationPattern = /(?:^|;)\s*animation(?:-name)?\s*:\s*([^;!]+)/gi;
-      let match;
-      while ((match = animationPattern.exec(rule.body)) !== null) {
-        for (const token of match[1].split(/[\s,]+/)) {
+      for (const { property, value } of rule.declarations) {
+        if (property !== "animation" && property !== "animation-name") continue;
+        const cleanValue = value.replace(/\s*!important\s*$/i, "");
+        for (const token of cleanValue.split(/[\s,]+/)) {
           const clean = token.replace(/^["']|["']$/g, "");
-          if (keyframes.has(clean)) {
-            checkedKeyframes.add(clean);
-          }
+          if (keyframes.has(clean)) checkedKeyframes.add(clean);
         }
       }
     }
   }
 
   for (const name of checkedKeyframes) {
-    if (keyframes.has(name)) {
-      assertFullOpacity(keyframes.get(name), "@keyframes " + name);
+    if (!keyframes.has(name)) continue;
+    for (const frame of keyframes.get(name)) {
+      assertFullOpacity(frame.declarations, "@keyframes " + name);
     }
   }
 }
@@ -626,42 +773,15 @@ function validateChapterRevealOpacity(css) {
 function validateCss(root) {
   const css = fs.readFileSync(siteFile(root, "/styles.css"), "utf8");
   assert(css.trim(), "empty styles.css");
-  const tokens = /\/\*|["'{}]|\burl\(/gi;
-  const urlArgument = /\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/y;
-  let depth = 0;
-  let match;
-  while ((match = tokens.exec(css)) !== null) {
-    const token = match[0];
-    if (token === "/*") {
-      const end = css.indexOf("*/", tokens.lastIndex);
-      assert(end >= 0, "unclosed comment in styles.css");
-      tokens.lastIndex = end + 2;
-    } else if (token === "'" || token === '"') {
-      let end = tokens.lastIndex;
-      for (; end < css.length && css[end] !== token; end += 1) {
-        if (css[end] === "\\") end += 1;
-      }
-      assert(end < css.length, "unclosed string in styles.css");
-      tokens.lastIndex = end + 1;
-    } else if (token === "{") {
-      depth += 1;
-    } else if (token === "}") {
-      assert(depth > 0, "unexpected closing brace in styles.css");
-      depth -= 1;
-    } else {
-      urlArgument.lastIndex = tokens.lastIndex;
-      const argument = urlArgument.exec(css);
-      assert(argument, "invalid CSS url()");
-      tokens.lastIndex = urlArgument.lastIndex;
-      const target = (argument[1] ?? argument[2] ?? argument[3]).trim();
-      assert(target, "empty CSS url()");
-      if (target.startsWith("#")) continue;
-      const url = new URL(target, PAGE_URL);
-      if (url.origin === PAGE_URL.origin) siteFile(root, url.pathname);
-    }
+  const { blocks, urls } = parseCss(css);
+  for (const target of urls) {
+    if (target.startsWith("#")) continue;
+    const url = new URL(target, PAGE_URL);
+    if (url.origin === PAGE_URL.origin) siteFile(root, url.pathname);
   }
-  assert.equal(depth, 0, "unclosed brace in styles.css");
-  validateChapterRevealOpacity(css);
+  validateControlBorderContrast(blocks);
+  validateControlBorderUse(blocks);
+  validateChapterRevealOpacity(blocks);
 }
 
 function siteFile(root, pathname) {
