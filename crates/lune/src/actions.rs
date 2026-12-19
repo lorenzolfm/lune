@@ -1,6 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::FlowControl;
 use luned::skills::NameRef;
+use luned::{Direction, Growth};
 
 use crate::aloud;
 use crate::dictation;
@@ -293,6 +294,9 @@ pub enum Shortcut {
     Swap,
     Grow,
     Shrink,
+    ZoomPane,
+    SwapPane(Direction),
+    ResizePane { side: Direction, growth: Growth },
     WidenSidebar,
     NarrowSidebar,
     FilterProject,
@@ -351,6 +355,8 @@ macro_rules! actions {
 
 actions! {
     SplitTerminal,
+    SplitRight,
+    SplitDown,
     TabTerminal,
     CloseTerminal,
     RenameTerminal,
@@ -435,6 +441,19 @@ actions! {
     Swap,
     Grow,
     Shrink,
+    ZoomPane,
+    SwapLeft,
+    SwapDown,
+    SwapUp,
+    SwapRight,
+    GrowLeft,
+    GrowDown,
+    GrowUp,
+    GrowRight,
+    ShrinkLeft,
+    ShrinkDown,
+    ShrinkUp,
+    ShrinkRight,
     WidenSidebar,
     NarrowSidebar,
     Dashboard,
@@ -653,6 +672,18 @@ impl Action {
                 's',
                 "Split",
                 &["new", "shell", "pane", "open"],
+            ),
+            Action::SplitRight => sub(
+                Domain::Terminal,
+                'v',
+                "Split right",
+                &["new", "shell", "pane", "open", "vertical", "beside"],
+            ),
+            Action::SplitDown => sub(
+                Domain::Terminal,
+                'x',
+                "Split down",
+                &["new", "shell", "pane", "open", "horizontal", "below"],
             ),
             Action::TabTerminal => sub(Domain::Terminal, 't', "Tab", &["new", "shell", "open"]),
             Action::CloseTerminal => sub(
@@ -1091,6 +1122,84 @@ impl Action {
                 "Shrink",
                 &["resize", "smaller"],
             ),
+            Action::ZoomPane => sub(
+                Domain::Layout,
+                'z',
+                "Zoom pane",
+                &["fullscreen", "maximize", "expand", "focus"],
+            ),
+            Action::SwapLeft => sub(
+                Domain::Layout,
+                'H',
+                "Swap pane left",
+                &["move", "exchange", "trade"],
+            ),
+            Action::SwapDown => sub(
+                Domain::Layout,
+                'J',
+                "Swap pane down",
+                &["move", "exchange", "trade"],
+            ),
+            Action::SwapUp => sub(
+                Domain::Layout,
+                'K',
+                "Swap pane up",
+                &["move", "exchange", "trade"],
+            ),
+            Action::SwapRight => sub(
+                Domain::Layout,
+                'L',
+                "Swap pane right",
+                &["move", "exchange", "trade"],
+            ),
+            Action::GrowLeft => sub(
+                Domain::Layout,
+                'h',
+                "Grow left border",
+                &["resize", "widen", "expand", "pane"],
+            ),
+            Action::GrowDown => sub(
+                Domain::Layout,
+                'j',
+                "Grow down border",
+                &["resize", "taller", "expand", "pane"],
+            ),
+            Action::GrowUp => sub(
+                Domain::Layout,
+                'k',
+                "Grow up border",
+                &["resize", "taller", "expand", "pane"],
+            ),
+            Action::GrowRight => sub(
+                Domain::Layout,
+                'l',
+                "Grow right border",
+                &["resize", "widen", "expand", "pane"],
+            ),
+            Action::ShrinkLeft => sub(
+                Domain::Layout,
+                '<',
+                "Shrink left border",
+                &["resize", "narrow", "pane"],
+            ),
+            Action::ShrinkDown => sub(
+                Domain::Layout,
+                'v',
+                "Shrink down border",
+                &["resize", "shorter", "pane"],
+            ),
+            Action::ShrinkUp => sub(
+                Domain::Layout,
+                '^',
+                "Shrink up border",
+                &["resize", "shorter", "pane"],
+            ),
+            Action::ShrinkRight => sub(
+                Domain::Layout,
+                '>',
+                "Shrink right border",
+                &["resize", "narrow", "pane"],
+            ),
             Action::WidenSidebar => sub(
                 Domain::Layout,
                 ']',
@@ -1386,6 +1495,43 @@ impl Action {
             Action::Swap => Some(Shortcut::Swap),
             Action::Grow => Some(Shortcut::Grow),
             Action::Shrink => Some(Shortcut::Shrink),
+            Action::ZoomPane => Some(Shortcut::ZoomPane),
+            Action::SwapLeft => Some(Shortcut::SwapPane(Direction::Left)),
+            Action::SwapDown => Some(Shortcut::SwapPane(Direction::Down)),
+            Action::SwapUp => Some(Shortcut::SwapPane(Direction::Up)),
+            Action::SwapRight => Some(Shortcut::SwapPane(Direction::Right)),
+            Action::GrowLeft => Some(Shortcut::ResizePane {
+                side: Direction::Left,
+                growth: Growth::Grow,
+            }),
+            Action::GrowDown => Some(Shortcut::ResizePane {
+                side: Direction::Down,
+                growth: Growth::Grow,
+            }),
+            Action::GrowUp => Some(Shortcut::ResizePane {
+                side: Direction::Up,
+                growth: Growth::Grow,
+            }),
+            Action::GrowRight => Some(Shortcut::ResizePane {
+                side: Direction::Right,
+                growth: Growth::Grow,
+            }),
+            Action::ShrinkLeft => Some(Shortcut::ResizePane {
+                side: Direction::Left,
+                growth: Growth::Shrink,
+            }),
+            Action::ShrinkDown => Some(Shortcut::ResizePane {
+                side: Direction::Down,
+                growth: Growth::Shrink,
+            }),
+            Action::ShrinkUp => Some(Shortcut::ResizePane {
+                side: Direction::Up,
+                growth: Growth::Shrink,
+            }),
+            Action::ShrinkRight => Some(Shortcut::ResizePane {
+                side: Direction::Right,
+                growth: Growth::Shrink,
+            }),
             Action::WidenSidebar => Some(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Some(Shortcut::NarrowSidebar),
             Action::FilterProject => Some(Shortcut::FilterProject),

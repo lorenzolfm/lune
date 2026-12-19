@@ -327,7 +327,8 @@ jump directly to worktrees and projects, and `Space c s` switches agents.
 
 A worktree's views sit in tabs, and each tab holds its own split of panes.
 `Terminal` › `Split` (`Space t s`) opens a shell in a pane beside the focused
-view, and `Terminal` › `Tab` (`Space t t`) opens one in a new tab after the
+view, `Split right` (`Space t v`) and `Split down` (`Space t x`) pick the side,
+and `Terminal` › `Tab` (`Space t t`) opens one in a new tab after the
 current one. A split with no room left says so in a notice; it never opens a
 tab instead. `Agent` › `New`, briefs, flow steps and `lune start` open a new
 tab, and a brief or a flow step leaves the tab you are on in front.
@@ -339,6 +340,20 @@ the panes of the tab shown. Closing a tab's last view closes the tab and shows
 the next one (the one before when it was last). `Layout` › `Show as tabs` puts
 each view in a tab of its own, and `Show as panes` gathers them all into one
 tab.
+
+In Normal, `Ctrl w` also works on the focused pane:
+
+| Keys | What it does |
+| --- | --- |
+| `Ctrl w z` | Zoom the pane to fill the tab, or go back; a `ZOOM` badge shows on its border |
+| `Ctrl w v`, `Ctrl w s` | Open a shell to the right, or below |
+| `Ctrl w H/J/K/L` | Swap the pane with the one to the left, below, above or to the right |
+| `Ctrl w >`, `Ctrl w <` | Make the pane wider, or narrower |
+| `Ctrl w +`, `Ctrl w -` | Make the pane taller, or shorter |
+| `Ctrl w Shift` and an arrow | Grow the pane on that side |
+
+`Layout` (`Space l`) also zooms and swaps panes, and grows or shrinks the
+focused one on the side you pick.
 
 The status bar shows the newest notice and counts other active notices.
 Info fades after 3 seconds, warnings after 10 and errors after 15. Press `x`
