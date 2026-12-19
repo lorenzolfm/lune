@@ -9,7 +9,7 @@ in
 {
   name = "lint";
   usage = "[--breaking [BASE]]";
-  help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, embedded Markdown CI parity, swift-format and swiftlint over the app, typescript over extensions, site checks, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
+  help = "statix, deadnix, no comments, matching dev and release crate profiles, that the iOS input filter names files that exist, embedded Markdown CI parity, swift-format and swiftlint over the app, typescript over extensions, site checks, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
   tools = [
     pkgs.buf
     pkgs.coreutils
@@ -58,7 +58,7 @@ in
       local failures
       failures="$(
         nix eval --impure --raw --expr \
-          'builtins.concatStringsSep "\n" (import ${../../ios-inputs.nix} { root = /. + builtins.getEnv "PWD"; })'
+          'builtins.concatStringsSep "\n" (import ${../../ios-inputs.nix} { root = /. + builtins.getEnv "PWD"; }).errors'
       )" || return 1
       [ -z "$failures" ] || {
         printf '%s\n' "$failures" >&2

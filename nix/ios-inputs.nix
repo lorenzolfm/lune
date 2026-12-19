@@ -1,8 +1,5 @@
 { root }:
 let
-  ciPath = ".github/workflows/ci.yml";
-  ci = builtins.readFile (root + "/${ciPath}");
-
   isCanonicalDir = rel: builtins.match "[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*" rel != null;
 
   isCanonicalFile =
@@ -17,124 +14,6 @@ let
       dir = if parent == "." then root else root + "/${parent}";
     in
     if builtins.pathExists (root + "/${rel}") then (builtins.readDir dir).${base} or null else null;
-
-  extractUnique =
-    pattern: label:
-    let
-      matches = builtins.filter builtins.isList (builtins.split pattern ci);
-    in
-    if matches == [ ] then
-      {
-        raw = null;
-        errors = [ "${ciPath}: missing ${label}" ];
-      }
-    else if builtins.length matches > 1 then
-      {
-        raw = null;
-        errors = [ "${ciPath}: multiple ${label} blocks found" ];
-      }
-    else
-      {
-        raw = builtins.head (builtins.head matches);
-        errors = [ ];
-      };
-
-  extractArray =
-    name:
-    let
-      found = extractUnique "\n[ ]*${name}=\\(\n([^)]*)\\)" "${name} array";
-      nonBlank =
-        if found.raw == null then
-          [ ]
-        else
-          builtins.filter (line: builtins.match "[ \t\r]*" line == null) (
-            builtins.filter builtins.isString (builtins.split "\n" found.raw)
-          );
-      parsed = map (
-        line:
-        let
-          m = builtins.match "[ \t]*([^ \t\r]+)[ \t\r]*" line;
-        in
-        if m == null then
-          {
-            item = null;
-            error = "${ciPath}: ${name} line must hold one path: ${line}";
-          }
-        else
-          {
-            item = builtins.head m;
-            error = null;
-          }
-      ) nonBlank;
-      items = map (p: p.item) (builtins.filter (p: p.item != null) parsed);
-    in
-    {
-      inherit items;
-      errors =
-        found.errors
-        ++ map (p: p.error) (builtins.filter (p: p.error != null) parsed)
-        ++ (if found.raw != null && items == [ ] then [ "${ciPath}: empty ${name} array" ] else [ ]);
-    };
-
-  extractCacheKey =
-    prefix:
-    let
-      lineFound = extractUnique "\n[ ]*key: (${prefix}[^\n]*)" "${prefix} cargo cache key";
-      hashCalls =
-        if lineFound.raw == null then
-          [ ]
-        else
-          builtins.filter builtins.isList (builtins.split "hashFiles\\(" lineFound.raw);
-      hashMatches =
-        if lineFound.raw == null then
-          [ ]
-        else
-          builtins.filter builtins.isList (builtins.split "hashFiles\\(([^)]*)\\)" lineFound.raw);
-      hashErrors =
-        if lineFound.raw == null then
-          [ ]
-        else if hashMatches == [ ] then
-          [ "${ciPath}: missing ${prefix} cargo cache hashFiles(...)" ]
-        else if builtins.length hashCalls > 1 || builtins.length hashMatches > 1 then
-          [ "${ciPath}: multiple ${prefix} cargo cache hashFiles(...) calls found" ]
-        else
-          [ ];
-      raw =
-        if hashErrors == [ ] && hashMatches != [ ] then builtins.head (builtins.head hashMatches) else null;
-      isEmpty = raw != null && builtins.match "[ \t]*" raw != null;
-      tokens =
-        if raw == null || isEmpty then [ ] else builtins.filter builtins.isString (builtins.split "," raw);
-      parsed = map (
-        token:
-        let
-          m = builtins.match "[ ]*'([^']+)'[ ]*" token;
-        in
-        if m == null then
-          {
-            item = null;
-            error = "${ciPath}: unparseable ${prefix} hashFiles(...) entry: ${token}";
-          }
-        else
-          {
-            item = builtins.head m;
-            error = null;
-          }
-      ) tokens;
-      items = map (p: p.item) (builtins.filter (p: p.item != null) parsed);
-    in
-    {
-      inherit items;
-      errors =
-        lineFound.errors
-        ++ hashErrors
-        ++ (if isEmpty then [ "${ciPath}: empty ${prefix} cargo cache hashFiles(...)" ] else [ ])
-        ++ map (p: p.error) (builtins.filter (p: p.error != null) parsed);
-    };
-
-  iosDirs = extractArray "ios_dirs";
-  iosFiles = extractArray "ios_files";
-  registryCache = extractCacheKey "cargo-registry-";
-  targetCache = extractCacheKey "cargo-target-";
 
   crateEntries = builtins.readDir (root + "/crates");
   allCrateDirs = builtins.filter (name: crateEntries.${name} == "directory") (
@@ -253,65 +132,37 @@ let
     errors = [ ];
   } allCrateDirs;
 
-  cargoBuildFiles = [
+  dirs = [
+    "ios"
+    "proto"
+  ]
+  ++ map (dir: "crates/${dir}") closure.dirs;
+
+  files = [
     "Cargo.toml"
     "Cargo.lock"
     "clippy.toml"
     "rust-toolchain.toml"
     "flake.nix"
     "flake.lock"
+    "ci.toml"
+    "nix/ios.nix"
+    "nix/ios-changed.nix"
+    "nix/ios-inputs.nix"
     "nix/dev/default.nix"
     "nix/dev/commands/ios.nix"
-    ciPath
+    "skills/correctness-review/SKILL.md"
+    "skills/state-invariants-review/SKILL.md"
   ];
-
-  requiredDirs = [
-    "ios"
-    "proto"
-  ]
-  ++ map (dir: "crates/${dir}") closure.dirs;
-
-  requiredFiles = cargoBuildFiles ++ [
-    "nix/ci-cache.nix"
-    "nix/ios.nix"
-  ];
-
-  requiredRegistryCacheFiles = [ "Cargo.lock" ];
-
-  requiredTargetCacheFiles = cargoBuildFiles ++ map (dir: "crates/${dir}/Cargo.toml") closure.dirs;
-
-  validateFileEntries =
-    label: items:
-    map (file: "${ciPath}: ${label} entry ${file} is not a canonical relative path") (
-      builtins.filter (file: !(isCanonicalFile file)) items
-    )
-    ++ map (file: "${ciPath}: ${label} entry ${file} is not a regular file") (
-      builtins.filter (file: isCanonicalFile file && entryKind file != "regular") items
-    );
 in
-closure.errors
-++ iosDirs.errors
-++ iosFiles.errors
-++ registryCache.errors
-++ targetCache.errors
-++ map (dir: "${ciPath}: ios_dirs entry ${dir} is not a canonical relative path") (
-  builtins.filter (dir: !(isCanonicalDir dir)) iosDirs.items
-)
-++ map (dir: "${ciPath}: ios_dirs entry ${dir} is not a directory") (
-  builtins.filter (dir: isCanonicalDir dir && entryKind dir != "directory") iosDirs.items
-)
-++ validateFileEntries "ios_files" iosFiles.items
-++ validateFileEntries "cargo-registry- hashFiles(...)" registryCache.items
-++ validateFileEntries "cargo-target- hashFiles(...)" targetCache.items
-++ map (dir: "${ciPath}: ios_dirs is missing ${dir}") (
-  builtins.filter (dir: !(builtins.elem dir iosDirs.items)) requiredDirs
-)
-++ map (file: "${ciPath}: ios_files is missing ${file}") (
-  builtins.filter (file: !(builtins.elem file iosFiles.items)) requiredFiles
-)
-++ map (file: "${ciPath}: cargo-registry- hashFiles(...) is missing ${file}") (
-  builtins.filter (file: !(builtins.elem file registryCache.items)) requiredRegistryCacheFiles
-)
-++ map (file: "${ciPath}: cargo-target- hashFiles(...) is missing ${file}") (
-  builtins.filter (file: !(builtins.elem file targetCache.items)) requiredTargetCacheFiles
-)
+{
+  inherit dirs files;
+  errors =
+    closure.errors
+    ++ map (dir: "nix/ios-inputs.nix: ${dir} is not a canonical relative path to a directory") (
+      builtins.filter (dir: !(isCanonicalDir dir && entryKind dir == "directory")) dirs
+    )
+    ++ map (file: "nix/ios-inputs.nix: ${file} is not a canonical relative path to a regular file") (
+      builtins.filter (file: !(isCanonicalFile file && entryKind file == "regular")) files
+    );
+}

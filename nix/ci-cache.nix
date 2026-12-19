@@ -7,7 +7,6 @@
   cachedArtifactPaths,
   groupsBySystem,
   allSystemsCiCache,
-  extraGroups ? [ ],
 }:
 let
   inherit (pkgs) lib;
@@ -26,7 +25,6 @@ let
     groupName: drvs:
     let
       paths = map (drv: drv.outPath) drvs;
-      requiresArtifact = !(builtins.elem groupName extraGroups);
       missingArtifacts = builtins.filter (path: !(builtins.elem path cachedArtifactPaths)) paths;
       checks = [
         {
@@ -54,7 +52,7 @@ let
           message = "ciCache.${system}.${groupName}: contains a non-output store path";
         }
         {
-          ok = !requiresArtifact || missingArtifacts == [ ];
+          ok = missingArtifacts == [ ];
           message = "ciCache.${system}.${groupName}: paths missing from cachedArtifacts: ${lib.concatStringsSep ", " missingArtifacts}";
         }
       ];
@@ -107,15 +105,12 @@ let
     {
       name,
       exportGroups,
-      localOnlyGroups ? [ ],
-      nixBin ? "nix",
     }:
     let
       groupCases = lib.concatStringsSep "\n" (
         lib.mapAttrsToList (groupName: paths: ''
           ${lib.escapeShellArg groupName})
             paths=(${lib.escapeShellArgs (map builtins.unsafeDiscardStringContext paths)})
-            local_only=${if builtins.elem groupName localOnlyGroups then "true" else "false"}
             ;;
         '') exportGroups
       );
@@ -124,57 +119,11 @@ let
       inherit name;
       runtimeInputs = [ pkgs.coreutils ];
       text = ''
-        group=""
-        mode="local"
-
-        if (( $# > 3 )); then
-          echo "${name}: too many arguments ($#), expected at most 3" >&2
+        if (( $# != 2 )) || [[ $1 != --group || -z $2 ]]; then
+          echo "usage: ${name} --group <group>" >&2
           exit 2
         fi
-
-        args_steps=0
-        while (( $# > 0 )); do
-          args_steps=$((args_steps + 1))
-          if (( args_steps > 2 )); then
-            echo "${name}: argument parsing exceeded bound" >&2
-            exit 2
-          fi
-          case "$1" in
-            --group)
-              if (( $# < 2 )); then
-                echo "${name}: --group requires a value" >&2
-                exit 2
-              fi
-              if [[ -n $group ]]; then
-                echo "${name}: duplicate --group flag" >&2
-                exit 2
-              fi
-              if [[ -z $2 ]]; then
-                echo "${name}: --group must not be empty" >&2
-                exit 2
-              fi
-              group="$2"
-              shift 2
-              ;;
-            --substitute)
-              if [[ $mode != local ]]; then
-                echo "${name}: duplicate --substitute flag" >&2
-                exit 2
-              fi
-              mode="substitute"
-              shift
-              ;;
-            *)
-              echo "${name}: unexpected argument $1" >&2
-              exit 2
-              ;;
-          esac
-        done
-
-        if [[ -z $group ]]; then
-          echo "usage: ${name} --group <group> [--substitute]" >&2
-          exit 2
-        fi
+        group="$2"
         if [[ -z ''${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
           echo "${name}: RUNNER_TEMP must name an existing directory" >&2
           exit 1
@@ -189,7 +138,6 @@ let
         fi
 
         paths=()
-        local_only=false
         case "$group" in
           ${groupCases}
           *)
@@ -197,11 +145,6 @@ let
             exit 2
             ;;
         esac
-
-        if [[ $mode == substitute && $local_only == true ]]; then
-          echo "${name}: --substitute is not allowed for local-only group $group" >&2
-          exit 2
-        fi
 
         if (( ''${#paths[@]} == 0 || ''${#paths[@]} > ${toString groupPathsMax} )); then
           echo "${name}: group $group has ''${#paths[@]} paths, expected 1..${toString groupPathsMax}" >&2
@@ -226,38 +169,11 @@ let
           fi
         done
 
-        case "$mode" in
-          local)
-            if (( ''${#missing[@]} > 0 )); then
-              printf '%s: skipping %s (%d of %d store paths not realized on this runner: %s)\n' \
-                "${name}" "$group" "''${#missing[@]}" "''${#paths[@]}" "''${missing[*]}"
-              exit 0
-            fi
-            ;;
-          substitute)
-            if (( ''${#missing[@]} > 0 )); then
-              if ! ${nixBin} build --no-link --max-jobs 0 "''${missing[@]}"; then
-                echo "::warning::${name}: could not substitute missing paths for $group"
-                exit 0
-              fi
-              still_missing=()
-              for path in "''${paths[@]}"; do
-                if [[ ! -e $path ]]; then
-                  still_missing+=("$path")
-                fi
-              done
-              if (( ''${#still_missing[@]} > 0 )); then
-                printf '%s: %s paths still missing after substituting: %s\n' \
-                  "${name}" "$group" "''${still_missing[*]}" >&2
-                exit 1
-              fi
-            fi
-            ;;
-          *)
-            echo "${name}: unexpected export mode: $mode" >&2
-            exit 1
-            ;;
-        esac
+        if (( ''${#missing[@]} > 0 )); then
+          printf '%s: skipping %s (%d of %d store paths not realized on this runner: %s)\n' \
+            "${name}" "$group" "''${#missing[@]}" "''${#paths[@]}" "''${missing[*]}"
+          exit 0
+        fi
 
         stage="$(mktemp -d "$runner_temp/.nix-cache-stage.XXXXXX")"
         cleanup_stage() {
@@ -267,7 +183,7 @@ let
         }
         trap cleanup_stage EXIT
 
-        ${nixBin} copy --no-check-sigs --to "file://$stage?compression=none" "''${paths[@]}"
+        nix copy --no-check-sigs --to "file://$stage?compression=none" "''${paths[@]}"
         if [[ ! -f $stage/nix-cache-info ]]; then
           echo "${name}: export did not create $stage/nix-cache-info" >&2
           exit 1
@@ -292,15 +208,12 @@ let
   export = mkExportScript {
     name = "ci-cache-export";
     exportGroups = groups;
-    localOnlyGroups = sharedGroupNames;
   };
 
   sampleExport = mkExportScript {
     name = "ci-cache-export-test";
-    localOnlyGroups = [ "local-only" ];
     exportGroups = {
       sample = [ pkgs.coreutils.outPath ];
-      local-only = [ pkgs.coreutils.outPath ];
       missing = [ "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing" ];
       partial = [
         pkgs.coreutils.outPath
@@ -536,8 +449,8 @@ let
             $export_calls[]
             | . as $c
             | (
-                if ($c.cmd | test("--target-dir|--output-key|--from-substituter")) then
-                  ["${ciPath}: job \($c.job): ci-cache-export must derive target-dir and output-key from --group and use --substitute"]
+                if ($c.cmd | test("--target-dir|--output-key|--from-substituter|--substitute")) then
+                  ["${ciPath}: job \($c.job): ci-cache-export must derive target-dir and output-key from --group"]
                 else
                   []
                 end
@@ -558,13 +471,6 @@ let
                       + (
                         if ([$valid_steps[] | select(.job == $c.job and .action == "save" and .group == $g)] | length) == 0 then
                           ["${ciPath}: job \($c.job): exports group \($g) without a matching save step"]
-                        else
-                          []
-                        end
-                      )
-                      + (
-                        if is_shared($g) and ($c.cmd | test("--substitute|export_args")) then
-                          ["${ciPath}: job \($c.job): shared/local-only group \($g) must not pass --substitute"]
                         else
                           []
                         end
@@ -793,15 +699,22 @@ let
             done
 
             invalid_writes="$(jq '
-              (.jobs.ios.steps[] | select(.id == "export-caches").if) += " || true"
-              | (.jobs.ios.steps[] | select(.with.path == "target") | select(.uses | startswith("actions/cache/save")).if) += " || true"
-              | (.jobs.tested.steps[] | select(.uses // "" | startswith("actions/cache/save")).if) |= sub(" == "; " != ")
-              | (.jobs.daemon.steps[] | select(.id == "cache-checks").with."restore-keys") = "nix-checks-v1-"
-              | (.jobs."lint-linux".steps[] | select(.id == "tailscale").with.ping) = "garimpo-cache.tail174781.ts.net"
-              | (.jobs."lint-linux".steps[] | select(.id == "nix-caches").run) += "\nurls+=(\"https://garimpo-cache.tail174781.ts.net/cache/main\")\n"
-              | (.jobs."lint-linux".steps[] | select((.uses // "") | startswith("cachix/install-nix-action@")).with.extra_nix_config) += "\nextra-substituters = https://garimpo-cache.tail174781.ts.net/cache/main\n"
-              | .jobs."lint-cross".steps |= map(select(.id != "garimpo-probe"))
-              | .jobs.daemon.steps |= (map(select(.id == "garimpo-probe")) + map(select(.id != "garimpo-probe")))
+              (.jobs.release.steps[] | select(.id == "export-caches").if) += " || true"
+              | (.jobs.release.steps[] | select(.uses // "" | startswith("actions/cache/save")).if) |= sub(" == "; " != ")
+              | (.jobs.release.steps[] | select(.id == "cache-release").with."restore-keys") = "nix-release-v1-"
+              | (.jobs.release.steps[] | select(.id == "tailscale").with.ping) = "garimpo-cache.tail174781.ts.net"
+              | (.jobs.release.steps[] | select(.id == "nix-caches").run) += "\nurls+=(\"https://garimpo-cache.tail174781.ts.net/cache/main\")\n"
+              | (.jobs.release.steps[] | select((.uses // "") | startswith("cachix/install-nix-action@")).with.extra_nix_config) += "\nextra-substituters = https://garimpo-cache.tail174781.ts.net/cache/main\n"
+              | (.jobs.release.steps[] | select(.id == "cache-write-window").env.MAX_SAVES) += 1
+              | .jobs.release.steps += [{
+                  name: "Save cargo target",
+                  uses: "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+                  if: "steps.cache-write-window.outputs.open == \u0027true\u0027",
+                  "continue-on-error": true,
+                  "timeout-minutes": 1,
+                  with: {key: "cargo-target", path: "target"}
+                }]
+              | .jobs.release.steps |= (map(select(.id == "garimpo-probe")) + map(select(.id != "garimpo-probe")))
             ' <<<"$ci_json" | audit_workflow)"
             jq -e '
               any(.errors[]; endswith("cache export must require an open window")) and
@@ -811,9 +724,15 @@ let
               any(.errors[]; endswith("tailscale/github-action must not set ping")) and
               any(.errors[]; endswith("collect-nix-caches must not inject private cache URLs before readiness verification")) and
               any(.errors[]; endswith("install-nix must not inject private cache URLs before readiness verification")) and
-              any(.errors[]; endswith("job lint-cross must probe Garimpo exactly once after joining the tailnet")) and
-              any(.errors[]; endswith("job daemon must probe Garimpo after the Tailscale and macOS DNS steps"))
+              any(.errors[]; endswith("job release must probe Garimpo after the Tailscale and macOS DNS steps"))
             ' <<<"$invalid_writes" >/dev/null
+
+            unprobed="$(jq '
+              .jobs.release.steps |= map(select(.id != "garimpo-probe"))
+            ' <<<"$ci_json" | audit_workflow)"
+            jq -e '
+              any(.errors[]; endswith("job release must probe Garimpo exactly once after joining the tailnet"))
+            ' <<<"$unprobed" >/dev/null
 
             site_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/.github/workflows/site.yml"})"
             invalid_site_writes="$(jq '
@@ -920,19 +839,19 @@ let
             if ${lib.getExe export} 2>/dev/null; then
               exit 1
             fi
-            if ${lib.getExe export} --group checks --target-dir "$RUNNER_TEMP/nix-cache-checks" 2>/dev/null; then
+            if ${lib.getExe export} --group release --target-dir "$RUNNER_TEMP/nix-cache-release" 2>/dev/null; then
               exit 1
             fi
-            if ${lib.getExe export} --group checks --output-key save_checks 2>/dev/null; then
+            if ${lib.getExe export} --group release --output-key save_release 2>/dev/null; then
               exit 1
             fi
-            if ${lib.getExe export} --group checks --group checks 2>/dev/null; then
+            if ${lib.getExe export} --group release --group release 2>/dev/null; then
               exit 1
             fi
-            if ${lib.getExe export} --group checks --from-substituter https://cache.example/cache/main 2>/dev/null; then
+            if ${lib.getExe export} --group release --from-substituter https://cache.example/cache/main 2>/dev/null; then
               exit 1
             fi
-            if ${lib.getExe export} --group checks --substitute --substitute 2>/dev/null; then
+            if ${lib.getExe export} --group release --substitute 2>/dev/null; then
               exit 1
             fi
 
@@ -945,18 +864,6 @@ let
             #!${lib.getExe pkgs.bash}
             set -euo pipefail
             case "''${1:-}" in
-              build)
-                shift
-                if [[ ''${1:-} != --no-link || ''${2:-} != --max-jobs || ''${3:-} != 0 ]]; then
-                  exit 1
-                fi
-                shift 3
-                if [[ ''${FAKE_NIX_SUB_FAIL:-0} == 1 ]]; then
-                  exit 1
-                fi
-                printf '%s\n' "$*" > "$FAKE_NIX_LOG"
-                exit 0
-                ;;
               copy)
                 shift
                 if [[ ''${1:-} == --no-check-sigs && ''${2:-} == --to ]]; then
@@ -987,7 +894,6 @@ let
             chmod 0700 "$fake_bin/nix"
 
             export PATH="$fake_bin:$PATH"
-            export FAKE_NIX_LOG="$runner_temp/nix.log"
             sample_base="${pkgs.coreutils.outPath}"
             sample_base="''${sample_base#/nix/store/}"
             sample_hash="''${sample_base%%-*}"
@@ -1001,37 +907,8 @@ let
             (( ''${#leftovers[@]} == 0 ))
 
             : > "$GITHUB_OUTPUT"
-            rm -f -- "$FAKE_NIX_LOG"
-            if ${lib.getExe sampleExport} --group local-only --substitute 2>/dev/null; then
-              exit 1
-            fi
-            [[ ! -e $FAKE_NIX_LOG ]]
-            [[ ! -s $GITHUB_OUTPUT ]]
-
-            : > "$GITHUB_OUTPUT"
-            rm -f -- "$FAKE_NIX_LOG"
-            ${lib.getExe sampleExport} --group local-only
-            [[ "$(cat "$GITHUB_OUTPUT")" == "save_local_only=true" ]]
-            [[ -f $RUNNER_TEMP/nix-cache-local-only/nix-cache-info ]]
-
-            : > "$GITHUB_OUTPUT"
-            rm -f -- "$FAKE_NIX_LOG"
-            ${lib.getExe sampleExport} --group sample --substitute
-            [[ ! -e $FAKE_NIX_LOG ]]
-            [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
-
-            : > "$GITHUB_OUTPUT"
-            rm -f -- "$FAKE_NIX_LOG"
-            warn_out="$(FAKE_NIX_SUB_FAIL=1 ${lib.getExe sampleExport} --group partial --substitute)"
-            [[ $warn_out == ::warning::* ]]
-            [[ ! -s $GITHUB_OUTPUT ]]
-
-            : > "$GITHUB_OUTPUT"
-            rm -f -- "$FAKE_NIX_LOG"
-            if ${lib.getExe sampleExport} --group partial --substitute 2>/dev/null; then
-              exit 1
-            fi
-            [[ "$(cat "$FAKE_NIX_LOG")" == "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing" ]]
+            partial_out="$(${lib.getExe sampleExport} --group partial)"
+            [[ $partial_out == *"skipping partial (1 of 2 "* ]]
             [[ ! -s $GITHUB_OUTPUT ]]
 
             rm -rf -- "$RUNNER_TEMP/nix-cache-sample"
