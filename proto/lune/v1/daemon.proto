@@ -2362,9 +2362,19 @@ enum TerminalRole {
   TERMINAL_ROLE_MAIN_ORCHESTRATOR = 2;
 }
 
+enum OrchestratorState {
+  ORCHESTRATOR_STATE_UNSPECIFIED = 0;
+  ORCHESTRATOR_STATE_LOOKING = 1;
+  ORCHESTRATOR_STATE_RUNNING = 2;
+  ORCHESTRATOR_STATE_ASLEEP = 3;
+  ORCHESTRATOR_STATE_ENDED = 4;
+}
+
 message OrchestratorStatus {
   bool pacing = 1;
   optional google.protobuf.Timestamp last_pass = 2;
+  OrchestratorState state = 3;
+  optional google.protobuf.Timestamp end_noted_at = 4;
 }
 
 message OrchestratorTarget {
@@ -2420,6 +2430,7 @@ message OrchestratorEntry {
   optional google.protobuf.Timestamp last_pass = 7;
   optional Harness harness = 8;
   optional Status agent_status = 9;
+  OrchestratorState state = 10;
 }
 
 message NoteJournalRequest {

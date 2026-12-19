@@ -9,9 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::agent::{Harness, LaunchOptions};
-use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Dir, ProjectId, Role, VIEWS_MAX, ViewId, WorktreeId};
-use lune_protocol::agent_status::AgentStatus;
+use lune_domain::rows::OrchestratorState;
 use tokio::sync::oneshot;
 
 use crate::answers;
@@ -20,11 +19,12 @@ use crate::core;
 use crate::journal::{self, Noted};
 use crate::layouts;
 use crate::log;
+use crate::needs;
 use crate::tasks;
 use crate::watch::Troubles;
 
 use config::{BriefTarget, CachedConfig, PASS_PROMPT};
-use pacer::{DuePass, Observed, Pacer, PassKind, PublicStatus, TickTime};
+use pacer::{Act, DuePass, End, Observed, Pacer, PassKind, PublicStatus, Standing, TickTime};
 use store::OrchestratorStore;
 
 const CHANNEL_CAP: usize = 128;
@@ -73,7 +73,7 @@ impl Target {
 
     fn label(&self) -> String {
         match self {
-            Target::Main => "main".to_owned(),
+            Target::Main => needs::MAIN.to_owned(),
             Target::Project(name) => name.clone(),
         }
     }
@@ -87,9 +87,7 @@ pub struct OrchestratorFact {
     pub worktree_id: WorktreeId,
     pub view_id: ViewId,
     pub role: Role,
-    pub key: Option<TerminalKey>,
-    pub harness: Option<Harness>,
-    pub status: Option<AgentStatus>,
+    pub standing: Standing,
     pub api_status: Option<api::Status>,
 }
 
@@ -113,7 +111,7 @@ pub struct OpenedOrchestrator {
 pub enum Command {
     Start {
         target: Target,
-        harness: Harness,
+        harness: Option<Harness>,
         launch_options: LaunchOptions,
         answer: oneshot::Sender<Result<api::StartOrchestratorResponse, String>>,
     },
@@ -227,7 +225,7 @@ impl Actor {
                 launch_options,
                 answer,
             } => {
-                let result = self.start_orchestrator(target, harness, launch_options);
+                let result = self.start_orchestrator(target, harness, &launch_options);
                 let _ = answer.send(result);
             }
             Command::Stop { target, answer } => {
@@ -265,13 +263,30 @@ impl Actor {
     fn start_orchestrator(
         &mut self,
         target: Target,
-        harness: Harness,
-        launch_options: LaunchOptions,
+        harness: Option<Harness>,
+        launch_options: &LaunchOptions,
     ) -> Result<api::StartOrchestratorResponse, String> {
+        let facts = self.facts()?;
+        let held = find_target(&facts.views, &target);
+        let harness = harness
+            .or_else(|| held.and_then(|fact| self.harness_of(fact)))
+            .unwrap_or(Harness::ClaudeCode);
+        launch_options
+            .validate(harness)
+            .map_err(|why| format!("launch_options: {why}"))?;
+        let defaults = crate::agent_defaults::load().for_harness(harness);
+        let merged_launch = launch_options.with_defaults(&defaults);
+        merged_launch
+            .validate(harness)
+            .map_err(|why| format!("launch_options: {why}"))?;
+        let ended = held
+            .filter(|fact| fact.standing == Standing::Ended)
+            .map(|fact| fact.view_id);
         let opened = layouts::ask(&self.layouts, |answer| layouts::Command::OpenOrchestrator {
             target,
             harness,
-            launch_options,
+            launch_options: merged_launch,
+            ended,
             answer,
         })
         .ok_or_else(|| "luned's layouts actor stopped".to_owned())??;
@@ -283,13 +298,13 @@ impl Actor {
             opened.view,
             opened.role,
             opened.project_name.clone(),
-            opened.created,
+            opened.created.then_some(harness),
         );
         self.persist_and_push();
-        let status = self.pacer.status(opened.view).unwrap_or(PublicStatus {
-            pacing: true,
-            last_pass: None,
-        });
+        let status = self
+            .pacer
+            .status(opened.view)
+            .unwrap_or(PublicStatus::UNSEEN);
         Ok(api::StartOrchestratorResponse {
             project: opened.project.get(),
             worktree: opened.worktree.get(),
@@ -329,10 +344,12 @@ impl Actor {
         let entries = views
             .into_iter()
             .map(|fact| {
-                let status = self.pacer.status(fact.view_id).unwrap_or(PublicStatus {
-                    pacing: true,
-                    last_pass: None,
-                });
+                let status = self
+                    .pacer
+                    .status(fact.view_id)
+                    .unwrap_or(PublicStatus::UNSEEN);
+                let harness = self.harness_of(&fact);
+                let state = state_of(&fact.standing);
                 let project = match fact.role {
                     Role::MainOrchestrator => None,
                     Role::ProjectOrchestrator => Some(fact.project_name),
@@ -345,8 +362,9 @@ impl Actor {
                     view_id: fact.view_id.get(),
                     pacing: status.pacing,
                     last_pass: status.last_pass.map(prost_types::Timestamp::from),
-                    harness: fact.harness.map(|harness| harness.to_api().into()),
+                    harness: harness.map(|harness| harness.to_api().into()),
                     agent_status: fact.api_status.map(Into::into),
+                    state: state.to_api().into(),
                 }
             })
             .collect();
@@ -373,21 +391,26 @@ impl Actor {
                 view: fact.view_id,
                 role: fact.role,
                 project: fact.project_name,
-                key: fact.key,
-                harness: fact.harness,
-                status: fact.status,
+                standing: fact.standing,
             })
             .collect();
         assert!(observed.len() <= VIEWS_MAX);
         let now = TickTime::now();
-        let due = self
+        let acts = self
             .pacer
             .step(now, config.pass_interval(), &observed, facts.kept);
-        assert!(due.len() <= observed.len());
-        for pass in due {
-            self.spawn_delivery(pass);
-        }
+        assert!(acts.len() <= observed.len());
         self.persist_and_push();
+        for act in acts {
+            match act {
+                Act::Send(pass) => self.spawn_delivery(pass),
+                Act::Wake(view) => {
+                    log::say(&format!("orchestrator view {view}: waking it for a pass"));
+                    let _ = self.layouts.send(layouts::Command::WakeSleeping { view });
+                }
+                Act::NoteEnd(end) => note_end(&end),
+            }
+        }
         self.troubles.done();
     }
 
@@ -417,6 +440,12 @@ impl Actor {
         });
     }
 
+    fn harness_of(&self, fact: &OrchestratorFact) -> Option<Harness> {
+        fact.standing
+            .harness()
+            .or_else(|| self.pacer.harness(fact.view_id))
+    }
+
     fn facts(&self) -> Result<OrchestratorFacts, String> {
         core::ask(&self.core, core::Command::OrchestratorFacts)
             .ok_or_else(|| "luned's core actor stopped".to_owned())
@@ -440,6 +469,34 @@ impl Actor {
             .core
             .send(core::Command::OrchestratorStatuses(statuses));
     }
+}
+
+const fn state_of(standing: &Standing) -> OrchestratorState {
+    match standing {
+        Standing::Looking => OrchestratorState::Looking,
+        Standing::Running { .. } => OrchestratorState::Running,
+        Standing::Asleep { .. } => OrchestratorState::Asleep,
+        Standing::Ended => OrchestratorState::Ended { noted_at: None },
+    }
+}
+
+fn note_end(end: &End) {
+    let project = match end.role {
+        Role::MainOrchestrator => needs::MAIN,
+        Role::ProjectOrchestrator => &end.project,
+    };
+    let noted = Noted::of(journal::Kind::OrchestratorEnded).project(project);
+    let noted = match end.harness {
+        Some(harness) => noted.agent(harness.program()),
+        None => noted,
+    };
+    journal::say(
+        &format!(
+            "orchestrator {project} ended (view {}), and gets no pass until it is started again",
+            end.view
+        ),
+        noted,
+    );
 }
 
 fn find_target<'a>(views: &'a [OrchestratorFact], target: &Target) -> Option<&'a OrchestratorFact> {

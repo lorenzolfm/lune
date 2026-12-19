@@ -15,6 +15,7 @@ mod claude_status;
 mod client;
 mod codex;
 mod codex_rollout;
+mod config_file;
 mod core;
 pub mod custom_agents;
 mod daemon;

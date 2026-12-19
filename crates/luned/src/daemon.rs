@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem;
 use std::num::NonZeroU32;
@@ -22,10 +22,11 @@ use lune_domain::projects::{
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_protocol::folder::Claimant;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
-use lune_protocol::socket::{self, Bound, Found};
+use lune_protocol::socket::{Bound, Found};
 use lune_protocol::watch::{HostVersion, LocalVersion};
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
@@ -83,7 +84,7 @@ use crate::api::{
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
-use crate::folder::{self, Folder, LOCK, Refusal};
+use crate::folder::{self, Refusal};
 use crate::forwards::{self, CloseTarget, Forwards, OpenError, OpenSpec};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
@@ -210,54 +211,26 @@ const _: () = assert!(
     "a fresh luned waits out the last one's projects lock within the time it has to listen"
 );
 
-pub struct Claim {
-    folder: Folder,
-    socket: PathBuf,
-    _lock: File,
-}
+pub struct Claim(lune_protocol::folder::Claim);
 
 impl Claim {
     pub fn take(folder: &Path) -> Result<Claim, Refusal> {
-        let folder = folder::make(folder)?;
-        let path = folder.path().join(LOCK);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|error| Refusal::Io(path.clone(), error))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(Refusal::Running(folder.path().to_owned()));
-            }
-            Err(TryLockError::Error(error)) => return Err(Refusal::Io(path, error)),
-        }
-        let socket = folder.socket();
-        match fs::remove_file(&socket) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(Refusal::Io(socket, error)),
-        }
-        Ok(Claim {
-            folder,
-            socket,
-            _lock: lock,
-        })
+        let uid = rustix::process::getuid().as_raw();
+        lune_protocol::folder::claim(folder, uid, Claimant::Luned).map(Claim)
     }
 
     #[must_use]
     pub fn folder(&self) -> &Path {
-        self.folder.path()
+        self.0.folder()
     }
 
     #[must_use]
     pub fn socket(&self) -> &Path {
-        &self.socket
+        self.0.socket()
     }
 
     fn bind(&self) -> io::Result<(UnixListener, Bound)> {
-        let (listener, bound) = socket::bind(&self.socket)?;
+        let (listener, bound) = self.0.bind()?;
         listener.set_nonblocking(true)?;
         Ok((UnixListener::from_std(listener)?, bound))
     }
@@ -442,7 +415,7 @@ pub async fn serve(
     )?;
     publish_needs(&core);
     let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
-    log::say(&format!("listening on {}", claim.socket.display()));
+    log::say(&format!("listening on {}", claim.socket().display()));
     if let Some(why) = unkept {
         log::say(&format!("what goes wrong is kept in no log: {why}"));
     }
@@ -1878,12 +1851,17 @@ impl Daemon for Host {
         } = request.into_inner();
         let parsed_target =
             orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
-        let parsed_harness = Harness::said(harness).map_err(InvalidRequest::new)?;
+        let parsed_harness = harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
         let parsed_launch = lune_domain::agent::LaunchOptions::of_api(launch_options.clone())
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
-        parsed_launch
-            .validate(parsed_harness)
-            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        if let Some(parsed_harness) = parsed_harness {
+            parsed_launch
+                .validate(parsed_harness)
+                .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        }
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_orchestrator(StartOrchestratorRequest {
@@ -1894,18 +1872,13 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let defaults = crate::agent_defaults::load().for_harness(parsed_harness);
-        let merged_launch = parsed_launch.with_defaults(&defaults);
-        merged_launch
-            .validate(parsed_harness)
-            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
         let orchestrators = self.orchestrators.clone();
         let response = blocking(move || -> Result<StartOrchestratorResponse, DaemonError> {
             let reply =
                 orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Start {
                     target: parsed_target,
                     harness: parsed_harness,
-                    launch_options: merged_launch,
+                    launch_options: parsed_launch,
                     answer,
                 })
                 .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;

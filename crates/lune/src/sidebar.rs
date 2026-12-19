@@ -47,6 +47,7 @@ use luned::hardware::Use;
 use luned::issues::{Filed, Unfiled};
 use luned::keys::SingleKeyShortcuts;
 use luned::links::{self, Branch};
+use luned::orchestrators::Target;
 use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
 use luned::seats::{self, Unread, seated};
@@ -162,6 +163,10 @@ pub const COLLAPSED: u16 = COLLAPSED_ROWS + 1;
 
 const HERE_MARK: &str = "▌";
 pub const STATUS_DOT: &str = "●";
+
+const ENDED_DOT: &str = "○";
+
+pub const ENDED: &str = "ended";
 const NEW: &str = "•";
 const UNFOLDED: &str = "▾";
 const FOLDED: &str = "▸";
@@ -828,6 +833,7 @@ pub enum LiveMark {
     Error,
     Shell,
     Sleeping,
+    Ended,
     Other(char),
     Unreported,
 }
@@ -866,6 +872,7 @@ impl From<LiveMark> for Mark {
             LiveMark::Error => Mark::Error,
             LiveMark::Shell => Mark::Shell,
             LiveMark::Sleeping => Mark::Sleeping,
+            LiveMark::Ended => Mark::Ended,
             LiveMark::Other(letter) => Mark::Other(letter),
             LiveMark::Unreported => Mark::Unreported,
         }
@@ -881,6 +888,7 @@ pub enum Mark {
     Error,
     Shell,
     Sleeping,
+    Ended,
     Other(char),
     Unreported,
     Passed,
@@ -914,6 +922,7 @@ impl Mark {
             Mark::Error | Mark::Failed => (STATUS_DOT.to_owned(), Look::Failed.label()),
             Mark::Shell => ("$".to_owned(), style.add_modifier(Modifier::DIM)),
             Mark::Sleeping => ("☾".to_owned(), Look::Seen.label()),
+            Mark::Ended => (ENDED_DOT.to_owned(), style.fg(SECONDARY)),
             Mark::Other(letter) => (letter.to_string(), style.fg(TAG)),
             Mark::Unreported => ("?".to_owned(), style.add_modifier(Modifier::DIM)),
             Mark::Ran => ("$".to_owned(), style),
@@ -928,6 +937,7 @@ impl Mark {
             | Mark::Busy
             | Mark::Shell
             | Mark::Sleeping
+            | Mark::Ended
             | Mark::Other(_)
             | Mark::Unreported
             | Mark::Ran => self.glyph(SpinnerFrame::REST).0,
@@ -956,12 +966,15 @@ impl Look {
             Some(Mark::Ran) => Look::News,
             Some(Mark::Idle) if unread => Look::Done,
             Some(Mark::Error) if unread => Look::Failed,
-            Some(Mark::Busy | Mark::Shell | Mark::Other(_) | Mark::Unreported) | None if unread => {
+            Some(Mark::Busy | Mark::Shell | Mark::Other(_) | Mark::Unreported | Mark::Ended)
+            | None
+                if unread =>
+            {
                 Look::News
             }
             Some(Mark::Busy) => Look::Working,
             Some(Mark::Shell | Mark::Other(_) | Mark::Unreported) => Look::Plain,
-            Some(Mark::Idle | Mark::Error | Mark::Sleeping) | None => Look::Seen,
+            Some(Mark::Idle | Mark::Error | Mark::Sleeping | Mark::Ended) | None => Look::Seen,
         }
     }
 
@@ -1820,6 +1833,29 @@ impl Row {
         self.orchestrator_role().is_some()
     }
 
+    fn ended_orchestrator(&self) -> Option<Role> {
+        match self {
+            Row::View {
+                orchestrator: Some(orch),
+                ..
+            } if orch.is_ended() => Some(orch.role),
+            Row::View { .. }
+            | Row::Sleeping { .. }
+            | Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::NonTerminal { .. }
+            | Row::Making { .. } => None,
+        }
+    }
+
+    fn aside(&self, now: SystemTime) -> Option<String> {
+        if self.ended_orchestrator().is_some() {
+            return Some(ENDED.to_owned());
+        }
+        self.since().map(|since| age(since, now))
+    }
+
     fn since(&self) -> Option<SystemTime> {
         match self {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
@@ -1828,6 +1864,7 @@ impl Row {
                 orchestrator,
                 ..
             } => match orchestrator {
+                Some(orch) if orch.is_ended() => None,
                 Some(orch) => orch.status.and_then(|status| status.last_pass),
                 None => marked.as_ref().and_then(|marked| marked.since),
             },
@@ -2076,7 +2113,7 @@ impl KnownWorktree {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KnownTerminal {
-    Found(FoundTerminal),
+    Found(Box<FoundTerminal>),
     Sleeping(SleepingTerminal),
     Unfound {
         id: ViewId,
@@ -2096,7 +2133,7 @@ impl KnownTerminal {
                 command,
                 titled,
                 told,
-            } => KnownTerminal::Found(FoundTerminal {
+            } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
                 cwd: terminal.cwd.clone(),
@@ -2108,8 +2145,8 @@ impl KnownTerminal {
                 told: told.clone(),
                 ended: false,
                 orchestrator,
-            }),
-            rows::Found::Ended { key, titled } => KnownTerminal::Found(FoundTerminal {
+            })),
+            rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
                 cwd: terminal.cwd.clone(),
@@ -2121,8 +2158,8 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: true,
                 orchestrator,
-            }),
-            rows::Found::Unlisted(key) => KnownTerminal::Found(FoundTerminal {
+            })),
+            rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
                 cwd: terminal.cwd.clone(),
@@ -2131,7 +2168,7 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: false,
                 orchestrator,
-            }),
+            })),
             rows::Found::Sleeping {
                 harness,
                 topic,
@@ -2905,6 +2942,10 @@ pub enum Asked {
     Go {
         on: Machine,
         place: Place,
+    },
+    StartOrchestrator {
+        on: Machine,
+        target: Target,
     },
     Flash,
     FocusTile {
@@ -6063,7 +6104,7 @@ impl SidebarState {
                             mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                             new: dotted(*unread, marked.as_ref()),
                             label,
-                            age: row.since().map(|since| age(since, wall)),
+                            age: row.aside(wall),
                         },
                         waiting,
                         folder: self.folder_of(machine, worktree),
@@ -7355,6 +7396,19 @@ impl SidebarState {
     }
 
     fn enter_section(&mut self) -> Asked {
+        if self.showing == Showing::Orchestrators
+            && let Some(entry) = self.orchestrators.lit()
+            && entry.is_ended()
+        {
+            let (on, role) = (entry.on.clone(), entry.orchestrator.role);
+            return self
+                .starting(on, role, entry.worktree.project.listed())
+                .unwrap_or(Asked::Nothing);
+        }
+        self.go_section()
+    }
+
+    fn go_section(&mut self) -> Asked {
         match self.showing {
             Showing::Work => Asked::Nothing,
             Showing::Flows => match self.flows.lit() {
@@ -7673,6 +7727,15 @@ impl SidebarState {
                                 .is_none()
                                 .then(|| label(None, terminal));
                             (None, default_label)
+                        };
+                        let ended = terminal.orchestrator.is_some_and(|orch| orch.is_ended());
+                        let marked = if ended {
+                            Some(Marked {
+                                mark: Mark::Ended,
+                                since: None,
+                            })
+                        } else {
+                            marked
                         };
                         let label = match terminal.orchestrator {
                             Some(orchestrator) => orchestrator_label(orchestrator.role).to_owned(),
@@ -9046,7 +9109,7 @@ impl SidebarState {
             KeyCode::End => self.end(true),
             KeyCode::Left => self.fold(true, wall),
             KeyCode::Right => self.fold(false, wall),
-            KeyCode::Enter => return self.enter_lit(wall),
+            KeyCode::Enter => return self.enter_lit(key.is_repeat(), wall),
             KeyCode::Esc => return Asked::Nothing,
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
@@ -9161,7 +9224,7 @@ impl SidebarState {
                     self.pend(Pending::Chord(Lead::Yank, wait));
                     Asked::Nothing
                 }
-                Some(Top::Insert) => self.enter_section(),
+                Some(Top::Insert) => self.go_section(),
                 Some(Top::AllKeys) => {
                     self.pend(Pending::AllKeys(AllKeys::default()));
                     Asked::Nothing
@@ -11482,7 +11545,7 @@ impl SidebarState {
             KeyCode::Up => self.step(-1),
             KeyCode::Home => self.end(false),
             KeyCode::End => self.end(true),
-            KeyCode::Enter => return self.enter_lit(wall),
+            KeyCode::Enter => return self.enter_lit(key.is_repeat(), wall),
             KeyCode::Esc => self.close_search(wall),
             KeyCode::Backspace => match self.modes.search_mut().map(Search::pop) {
                 Some(SearchPop::WasEmpty) => self.close_search(wall),
@@ -11778,7 +11841,7 @@ impl SidebarState {
         }
     }
 
-    fn enter_lit(&mut self, now: SystemTime) -> Asked {
+    fn enter_lit(&mut self, repeated: bool, now: SystemTime) -> Asked {
         let Some(spot) = self.lit_spot().cloned() else {
             return Asked::Nothing;
         };
@@ -11793,16 +11856,36 @@ impl SidebarState {
                 focus: MakingFocus::TakeRight,
             };
         }
+        let ended = self
+            .row_of(&spot)
+            .and_then(|at| self.rows[at].ended_orchestrator());
         let Some((on, place)) = spot.placed() else {
             self.toggle(now);
             return Asked::Nothing;
         };
+        if let Some(role) = ended
+            && let Some(starting) = self.starting(on.clone(), role, place.listed())
+        {
+            self.close_search(now);
+            return if repeated { Asked::Nothing } else { starting };
+        }
         let asked = self.go_to(on, place, now);
         assert!(
             !matches!(self.modes.mode(), Mode::Search(_)),
             "Enter closes search before leaving sidebar"
         );
         asked
+    }
+
+    fn starting(&self, on: Machine, role: Role, listed: &Listed) -> Option<Asked> {
+        let target = match role {
+            Role::MainOrchestrator => Target::Main,
+            Role::ProjectOrchestrator => {
+                let project = self.project_target_of(&on, listed)?;
+                Target::Project(project.dir.as_str().to_owned())
+            }
+        };
+        Some(Asked::StartOrchestrator { on, target })
     }
 
     fn go_lit(&mut self, now: SystemTime) -> Asked {
@@ -14270,8 +14353,7 @@ fn row_lines(
             ..
         } => {
             let mark = marked.as_ref().map(|marked| &marked.mark);
-            let since = row.since();
-            let age = shed_age(since.map_or_default(|since| age(since, now)), label, width);
+            let age = shed_age(row.aside(now).unwrap_or_default(), label, width);
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let dotted = dotted(*unread, marked.as_ref());
             let look = Look::of(mark, *unread);
@@ -17820,6 +17902,7 @@ mod tests {
             (Mark::Shell, Look::Plain, Look::News),
             (Mark::Other('C'), Look::Plain, Look::News),
             (Mark::Unreported, Look::Plain, Look::News),
+            (Mark::Ended, Look::Seen, Look::News),
             (Mark::Passed, Look::Done, Look::Done),
             (Mark::Failed, Look::Failed, Look::Failed),
             (Mark::Ran, Look::News, Look::News),
@@ -31111,6 +31194,7 @@ mod tests {
             orchestrator: Some(api::OrchestratorStatus {
                 pacing: true,
                 last_pass: last_pass_secs.map(|seconds| Timestamp { seconds, nanos: 0 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         }
@@ -31483,6 +31567,108 @@ mod tests {
             }
         );
         assert!(sidebar.lit_closable().is_none());
+    }
+
+    fn each_orchestrator_ended(mut projects: api::Projects) -> api::Projects {
+        let Some(api::projects::Held::Kept(kept)) = projects.held.as_mut() else {
+            panic!("kept projects");
+        };
+        let terminals = kept.projects.iter_mut().flat_map(|project| {
+            let worktrees = match project.holds.as_mut().unwrap() {
+                api::project::Holds::Clone(clone) => clone.worktrees.as_mut_slice(),
+                api::project::Holds::Folder(folder) => std::slice::from_mut(folder),
+            };
+            worktrees
+                .iter_mut()
+                .flat_map(|worktree| &mut worktree.terminals)
+        });
+        for terminal in terminals {
+            if let Some(status) = terminal.orchestrator.as_mut() {
+                status.state = api::OrchestratorState::Ended.into();
+            }
+        }
+        projects
+    }
+
+    #[test]
+    fn an_ended_orchestrator_says_so_and_enter_starts_it_again() {
+        let mut host = orchestrator_host();
+        host.projects = host.projects.map(each_orchestrator_ended);
+        host.agents.clear();
+        let there = remote::Host {
+            projects: host.projects.clone(),
+            ..remote::Host::default()
+        };
+        host.remotes.push(remote("nixos", Reached::Host(there)));
+        let starts = |on: &Machine, target: Target| Asked::StartOrchestrator {
+            on: on.clone(),
+            target,
+        };
+        let here = Machine::Local;
+        let nixos = Machine::Remote(nixos());
+        let lune = Target::Project("/w/lune".to_owned());
+
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let rows = rows_shown(&mut sidebar);
+        let pinned: Vec<_> = rows
+            .iter()
+            .filter(|row| row.contains(icons::ORCHESTRATOR))
+            .collect();
+        assert!(!pinned.is_empty(), "{rows:#?}");
+        for row in pinned {
+            assert!(row.contains(ENDED_DOT) && row.ends_with(ENDED), "{row:?}");
+        }
+        for on in [&here, &nixos] {
+            let place = tab_view_of("lune", 20, 1, 13);
+            sidebar.light(Spot::on(on, place.clone()));
+            let typed = pressed(&mut sidebar, KeyCode::Char('i'));
+            assert_eq!(
+                typed,
+                Asked::Go {
+                    on: on.clone(),
+                    place
+                }
+            );
+            let entered = pressed(&mut sidebar, KeyCode::Enter);
+            assert_eq!(entered, starts(on, lune.clone()));
+            let held =
+                KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+            assert_eq!(sidebar.key(&held, moment(160_000)), Asked::Nothing);
+            assert!(sidebar.lit_closable().is_some());
+        }
+        sidebar.light(Spot::on(&nixos, tab_view_of("Orchestrator", 40, 0, 31)));
+        let entered = pressed(&mut sidebar, KeyCode::Enter);
+        assert_eq!(entered, starts(&nixos, Target::Main));
+
+        pressed(&mut sidebar, KeyCode::Char('5'));
+        let shown = drawn_whole(&mut sidebar, 100, 24);
+        assert_eq!(shown.matches("ended · ").count(), 6, "{shown}");
+        pressed(&mut sidebar, KeyCode::Home);
+        let mut started = Vec::new();
+        for _ in 0..6 {
+            started.push(pressed(&mut sidebar, KeyCode::Enter));
+            for key in ['i', 'a'] {
+                let went = pressed(&mut sidebar, KeyCode::Char(key));
+                assert!(
+                    matches!(went, Asked::Go { .. }),
+                    "{key} goes to the dead view"
+                );
+            }
+            assert!(sidebar.lit_closable().is_some());
+            pressed(&mut sidebar, KeyCode::Char('j'));
+        }
+        let garimpo = Target::Project("/w/garimpo".to_owned());
+        let expected = [
+            starts(&here, Target::Main),
+            starts(&nixos, Target::Main),
+            starts(&here, lune.clone()),
+            starts(&here, garimpo.clone()),
+            starts(&nixos, lune),
+            starts(&nixos, garimpo),
+        ];
+        assert_eq!(started, expected);
     }
 
     #[test]

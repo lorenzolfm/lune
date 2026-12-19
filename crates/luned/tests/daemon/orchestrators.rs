@@ -1,15 +1,23 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use lune_waits::eventually;
+use luned::api::change_projects_request::{Change, SleepView};
 use luned::api::projects::Held;
 use luned::api::{self, TerminalRole};
 
 use crate::agents::file_of_pid;
 use crate::host::{Host, LUNE, answered, script};
+use crate::idle_sleep::{
+    CLAUDE_UUID, claude_project_slug, enable_esm, installed_node, is_saved, list_resume,
+    sleeping_terminal_in_host, trusted_rule,
+};
 use crate::own::Owned;
+use crate::projects::asked;
+use crate::starts::{NORMAL, Window, work_in};
 use crate::worktree::cloned_as_wt;
 
 fn fake_orchestrator_claude(home: &Path) -> String {
@@ -435,4 +443,234 @@ fn orchestrator_wakes_early_when_project_flow_pauses() {
                 .then_some(())
         },
     );
+}
+
+const SLEEPING_VIEWS: &str = ".local/state/lune/sleep/views.json";
+
+const PROJECT_BRIEF: &str = "You are the lune orchestrator.";
+
+fn claude_pids(home: &Path) -> Vec<u32> {
+    let text = fs::read_to_string(home.join("claude-pids")).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+fn prompted(home: &Path, words: &str) -> usize {
+    let prompts = fs::read_to_string(home.join("prompts.log")).unwrap_or_default();
+    prompts.matches(words).count()
+}
+
+fn end_claude(home: &Path, nth: usize) {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(claude_pids(home)[nth]).unwrap());
+    rustix::process::kill_process(pid.unwrap(), rustix::process::Signal::KILL).unwrap();
+}
+
+fn listed_as(host: &Host, starts: &str) {
+    eventually(&format!("the orchestrator is listed as {starts:?}"), || {
+        let listed = lune_ok(host, &["orchestrate", "--list"]);
+        listed
+            .lines()
+            .any(|line| line.starts_with(starts))
+            .then_some(())
+    });
+}
+
+fn ends_noted(host: &Host) -> Vec<serde_json::Value> {
+    lune_ok(host, &["journal", "--kind", "orchestrator_ended", "--json"])
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let home = owned.host.home.path().to_owned();
+    script(
+        &owned.host.bin().join("claude"),
+        &fake_orchestrator_claude(&home),
+    );
+    let dir = work_in(&owned, "lune");
+
+    lune_ok(&owned.host, &["orchestrate", "lune"]);
+    register_fake_claudes(&home, 1);
+    eventually("the first agent gets the brief", || {
+        (prompted(&home, PROJECT_BRIEF) == 1).then_some(())
+    });
+    let first = orchestrator_terminals(&owned.host)[0].2.id;
+    let mut window = Window::open(&owned.host, &dir, &[]);
+
+    end_claude(&home, 0);
+    eventually("a toast says that it ended", || {
+        window
+            .shows("lune's orchestrator ended: Enter on its row starts it again")
+            .then_some(())
+    });
+    listed_as(&owned.host, "lune  ended  claude  ");
+    let noted = eventually("the end is noted in the journal", || {
+        let noted = ends_noted(&owned.host);
+        (!noted.is_empty()).then_some(noted)
+    });
+    assert_eq!(noted.len(), 1);
+    assert_eq!(noted[0]["project"], "lune");
+    assert_eq!(noted[0]["agent"], "claude");
+
+    owned.stop_daemon();
+    owned.start_daemon();
+    listed_as(&owned.host, "lune  ended  claude  ");
+
+    window.send(&format!("{NORMAL} lo"));
+    eventually("the Orchestrators section says that it ended", || {
+        window.shows("ended · 0 flows").then_some(())
+    });
+    window.send("\r");
+
+    eventually("Enter starts a second agent in its place", || {
+        (claude_pids(&home).len() == 2).then_some(())
+    });
+    let second = eventually("one orchestrator view stands, a new one", || {
+        let found = orchestrator_terminals(&owned.host);
+        let [(project, _, terminal)] = found.as_slice() else {
+            return None;
+        };
+        assert_eq!(project, "lune");
+        assert_eq!(
+            terminal.role,
+            Some(TerminalRole::ProjectOrchestrator as i32)
+        );
+        (terminal.id != first).then_some(terminal.id)
+    });
+    register_fake_claudes(&home, 2);
+    eventually("the second agent gets the brief", || {
+        (prompted(&home, PROJECT_BRIEF) == 2).then_some(())
+    });
+    listed_as(&owned.host, "lune  pacing  claude  ");
+    assert_eq!(
+        ends_noted(&owned.host).len(),
+        1,
+        "a luned started again notes the same end no more"
+    );
+
+    end_claude(&home, 1);
+    listed_as(&owned.host, "lune  ended  claude  ");
+    window.send(&format!("{NORMAL} lo"));
+    eventually("the section says that the second ended", || {
+        window.shows("ended · 0 flows").then_some(())
+    });
+    window.send("dd");
+    eventually("d d closes the ended view", || {
+        orchestrator_terminals(&owned.host)
+            .iter()
+            .all(|(_, _, terminal)| terminal.id != second)
+            .then_some(())
+    });
+    assert_eq!(claude_pids(&home).len(), 2, "d d starts nothing");
+}
+
+#[test]
+fn a_due_pass_wakes_a_paced_orchestrator_and_leaves_a_stopped_one_asleep() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let home = owned.host.home.path().to_owned();
+    let node = installed_node();
+    enable_esm(owned.host.bin());
+    let claude = owned.host.bin().join("claude");
+    let text = format!(
+        "#!{node}\n\
+         import fs from 'node:fs';\n\
+         fs.appendFileSync('{home}/claude-args', process.argv.slice(2).join(' ') + '\\n');\n\
+         fs.appendFileSync('{home}/claude-pids', process.pid + '\\n');\n\
+         process.stdin.on('data', (said) => fs.appendFileSync('{home}/prompts.log', said));\n\
+         setInterval(() => {{}}, 1000);\n",
+        node = node.display(),
+        home = home.display(),
+    );
+    fs::write(&claude, text).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dir = work_in(&owned, "lune");
+    let folder = fs::canonicalize(&dir.path).unwrap();
+    let transcripts = home
+        .join(".claude/projects")
+        .join(claude_project_slug(&folder));
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(
+        transcripts.join(format!("{CLAUDE_UUID}.jsonl")),
+        "{\"type\":\"user\"}\n",
+    )
+    .unwrap();
+    let sessions = home.join(".claude/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let idles = |nth: usize| {
+        let pid = eventually("a fake claude starts", || {
+            claude_pids(&home).get(nth).copied()
+        });
+        let mut session = file_of_pid(CLAUDE_UUID, pid, "idle");
+        session["cwd"] = serde_json::json!(folder.to_str().unwrap());
+        session["entrypoint"] = serde_json::json!("cli");
+        fs::write(sessions.join(format!("{pid}.json")), session.to_string()).unwrap();
+    };
+
+    lune_ok(&owned.host, &["orchestrate", "lune"]);
+    idles(0);
+    eventually("the agent gets the brief", || {
+        (prompted(&home, PROJECT_BRIEF) == 1).then_some(())
+    });
+    let view = orchestrator_terminals(&owned.host)[0].2.id;
+    lune_ok(&owned.host, &["orchestrate", "--stop", "lune"]);
+    eventually("claude's resume record is saved", || {
+        let listed = list_resume(&owned, None);
+        let mut records = listed.terminals.iter().flat_map(|it| &it.records);
+        records
+            .any(|record| trusted_rule(record) == Some("claude") && is_saved(record))
+            .then_some(())
+    });
+    eventually("the stopped orchestrator is put to sleep", || {
+        asked(&owned.host, Change::SleepView(SleepView { view })).ok()
+    });
+    eventually("it sleeps", || sleeping_terminal_in_host(&owned, view));
+    eventually("its sleep is saved", || {
+        let text = fs::read_to_string(home.join(SLEEPING_VIEWS)).ok()?;
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let views = saved["views"].as_object().unwrap();
+        views.contains_key(&format!("{view:016x}")).then_some(())
+    });
+    listed_as(&owned.host, "lune  stopped  claude  asleep");
+
+    let kept = home.join(".local/state/lune/orchestrators.json");
+    let due = |owned: &mut Owned, pacing: bool| {
+        owned.stop_daemon();
+        let text = fs::read_to_string(&kept).unwrap();
+        let mut stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for entry in stored["views"].as_object_mut().unwrap().values_mut() {
+            entry["pacing"] = serde_json::json!(pacing);
+            entry["last_pass_millis"] = serde_json::json!(1_000);
+        }
+        fs::write(&kept, stored.to_string()).unwrap();
+        owned.start_daemon();
+    };
+
+    due(&mut owned, false);
+    listed_as(&owned.host, "lune  stopped  claude  asleep");
+    assert_eq!(claude_pids(&home).len(), 1, "a stopped one is not woken");
+
+    due(&mut owned, true);
+    idles(1);
+    let args = fs::read_to_string(home.join("claude-args")).unwrap();
+    assert!(
+        args.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with(&format!("--resume {CLAUDE_UUID}")),
+        "the pass due wakes the session that slept: {args}"
+    );
+    eventually("the pass due reaches the agent woken", || {
+        (prompted(&home, "run one pass") == 1).then_some(())
+    });
+    listed_as(&owned.host, "lune  pacing  claude  idle");
+    assert_eq!(prompted(&home, "run one pass"), 1);
+    assert_eq!(prompted(&home, PROJECT_BRIEF), 1, "no second brief is sent");
+    assert_eq!(orchestrator_terminals(&owned.host)[0].2.id, view);
 }

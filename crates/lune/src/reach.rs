@@ -22,7 +22,8 @@ use luned::api::{
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
     ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest, On,
-    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
+    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
     UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
     answer_request, waiting_response,
 };
@@ -33,6 +34,7 @@ use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::{self, Creation, DraftIssue, Filed, Filing, ListedRemotes, Unfiled};
 use luned::links::{Pasted, Progress, Ready, Unready};
+use luned::orchestrators::Target;
 use luned::ports::ListeningPort;
 use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
@@ -680,6 +682,21 @@ impl Luned {
         let reply = self
             .ask(|daemon, patience| async move { daemon.control_flow(patience, request).await })?;
         Ok(reply.flow)
+    }
+
+    pub fn start_orchestrator(
+        &mut self,
+        target: &Target,
+    ) -> Result<StartOrchestratorResponse, String> {
+        let request = StartOrchestratorRequest {
+            on: self.asked_on(),
+            target: Some(target.to_api()),
+            harness: None,
+            launch_options: None,
+        };
+        self.ask(
+            |daemon, patience| async move { daemon.start_orchestrator(patience, request).await },
+        )
     }
 
     pub fn list_flows(&mut self) -> Result<ListFlowsResponse, String> {

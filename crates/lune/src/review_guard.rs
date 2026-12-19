@@ -24,7 +24,6 @@ const GUARD_DIR_ENV: &str = "LUNE_REVIEW_GUARD_DIR";
 const GUARD_DIR_ATTEMPTS_MAX: u64 = 64;
 const WORKTREE_ROOTS_MAX: usize = 2;
 const PATH_ENTRIES_MAX: usize = 256;
-const ENV_VARS_MAX: usize = 4096;
 const SHIM_ARGS_MAX: usize = 4096;
 const EXIT_CODE_REFUSED: u8 = 126;
 const EXIT_CODE_NOT_FOUND: u8 = 127;
@@ -36,7 +35,6 @@ const _: () = {
     assert!(GUARD_DIR_ATTEMPTS_MAX > 0);
     assert!(WORKTREE_ROOTS_MAX == 2);
     assert!(PATH_ENTRIES_MAX > 0);
-    assert!(ENV_VARS_MAX > 0);
     assert!(SHIM_ARGS_MAX > 0);
     assert!(EXIT_CODE_REFUSED != 0);
     assert!(EXIT_CODE_NOT_FOUND != 0);
@@ -187,6 +185,19 @@ const AGY_DENIED_COMMANDS: [&str; 59] = [
     "command(gh api graphql)",
 ];
 
+const REVIEW_SCRUBBED_ENV_VARS: [&str; 10] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+];
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReviewGuardPolicy {
@@ -209,6 +220,7 @@ struct ReviewGuardPolicy {
     gh_readonly_subcommands: BTreeMap<String, BTreeSet<String>>,
     gh_api_readonly_bool_flags: BTreeSet<String>,
     gh_api_readonly_value_flags: BTreeSet<String>,
+    shell_readonly_commands: BTreeSet<String>,
 }
 
 fn policy() -> &'static ReviewGuardPolicy {
@@ -242,6 +254,7 @@ fn policy() -> &'static ReviewGuardPolicy {
         assert!(!parsed.gh_readonly_subcommands.is_empty());
         assert!(!parsed.gh_api_readonly_bool_flags.is_empty());
         assert!(!parsed.gh_api_readonly_value_flags.is_empty());
+        assert!(!parsed.shell_readonly_commands.is_empty());
         parsed
     })
 }
@@ -479,6 +492,11 @@ impl ReviewGuard {
         assert!(!self.shim_path.is_empty());
         command.env("PATH", &self.shim_path);
         command.env(GUARD_DIR_ENV, self.guard_dir.as_path());
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        for var in REVIEW_SCRUBBED_ENV_VARS {
+            command.env_remove(var);
+        }
+        scrub_dangerous_env(command, policy());
     }
 
     pub fn verify_worktree_unchanged(&self) -> Result<(), String> {
@@ -720,10 +738,7 @@ pub fn run_shim(tool: GuardedTool, args: &[OsString], shim_dir: &GuardDir) -> Ex
     assert!(!real_program.as_os_str().is_empty());
     let mut command = Command::new(&real_program);
     command.args(args);
-    if let Err(why) = scrub_dangerous_env(&mut command, policy()) {
-        eprintln!("{why}");
-        return ExitCode::from(EXIT_CODE_REFUSED);
-    }
+    scrub_dangerous_env(&mut command, policy());
     let error = command.exec();
     eprintln!("review-only guard: {}: {error}", real_program.display());
     ExitCode::from(EXIT_CODE_NOT_FOUND)
@@ -737,16 +752,11 @@ fn is_dangerous_env_name(name: &str, rules: &ReviewGuardPolicy) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
-fn scrub_dangerous_env(command: &mut Command, rules: &ReviewGuardPolicy) -> Result<(), String> {
+fn scrub_dangerous_env(command: &mut Command, rules: &ReviewGuardPolicy) {
     for var in &rules.git_dangerous_env_vars {
         command.env_remove(var);
     }
-    for (count, (key, _)) in std::env::vars_os().enumerate() {
-        if count >= ENV_VARS_MAX {
-            return Err(format!(
-                "review-only guard: environment exceeds {ENV_VARS_MAX} variables"
-            ));
-        }
+    for (key, _) in std::env::vars_os() {
         let Some(name) = key.to_str() else {
             command.env_remove(&key);
             continue;
@@ -755,7 +765,6 @@ fn scrub_dangerous_env(command: &mut Command, rules: &ReviewGuardPolicy) -> Resu
             command.env_remove(&key);
         }
     }
-    Ok(())
 }
 
 fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, String> {
@@ -1731,5 +1740,33 @@ mod tests {
         assert!(agy_review_settings(Path::new("/")).is_err());
         assert!(pi_review_extension_source(Path::new("/")).is_err());
         assert!(ReviewGuard::prepare(StepHarness::Claude, &dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn apply_env_scrubs_credentials_and_sets_non_interactive_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ReviewGuard::prepare(StepHarness::Pi, dir.path()).unwrap();
+        let mut command = Command::new("pi");
+        guard.apply_env(&mut command);
+
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("GIT_TERMINAL_PROMPT")),
+            Some(&Some(OsStr::new("0")))
+        );
+        for scrubbed in REVIEW_SCRUBBED_ENV_VARS {
+            assert_eq!(
+                envs.get(OsStr::new(scrubbed)),
+                Some(&None),
+                "{scrubbed} must be removed by ReviewGuard::apply_env"
+            );
+        }
+        for dangerous in &policy().git_dangerous_env_vars {
+            assert_eq!(
+                envs.get(OsStr::new(dangerous)),
+                Some(&None),
+                "{dangerous} must be removed by ReviewGuard::apply_env"
+            );
+        }
     }
 }

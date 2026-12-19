@@ -630,7 +630,8 @@ pub enum Command {
     #[command(
         about = "Start, show, list, or stop project orchestrators and the main orchestrator. \
                  lune paces each orchestrator's passes on orchestrators.pass_secs (600s by \
-                 default) and sooner when a flow of its project pauses, lands, or fails"
+                 default) and sooner when a flow of its project pauses, lands, or fails. One \
+                 whose agent exited is started again in its place"
     )]
     Orchestrate {
         #[arg(
@@ -648,7 +649,8 @@ pub enum Command {
         #[arg(
             long,
             conflicts_with_all = ["project", "main", "stop", "harness"],
-            help = "List orchestrators and each one's last pass"
+            help = "List orchestrators, whether each one is paced, stopped or ended, and its \
+                    last pass"
         )]
         list: bool,
         #[arg(
@@ -661,7 +663,8 @@ pub enum Command {
             long,
             value_enum,
             conflicts_with_all = ["list", "stop"],
-            help = "Agent harness: claude (default), pi, agy, or codex"
+            help = "Agent harness: claude, pi, agy, or codex. Without it, the one the \
+                    orchestrator ran before, or claude"
         )]
         harness: Option<start::StartHarness>,
     },

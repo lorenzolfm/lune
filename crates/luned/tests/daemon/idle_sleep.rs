@@ -22,7 +22,7 @@ use crate::own::Owned;
 use crate::projects::asked;
 use crate::starts::{NORMAL, UNSHOWN, Window, in_sidebar, mode, projects_of, shown, work_in};
 
-const CLAUDE_UUID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
+pub const CLAUDE_UUID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
 const AGY_UUID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
 const CODEX_UUID: &str = "01a222f4-cde9-75d3-9267-061cca269c80";
 
@@ -167,7 +167,7 @@ fn open_worktree(owned: &Owned, dir: &Path) -> u64 {
     }
 }
 
-fn list_resume(owned: &Owned, terminal_id: Option<u32>) -> ListResumeResponse {
+pub fn list_resume(owned: &Owned, terminal_id: Option<u32>) -> ListResumeResponse {
     let folder = folder_in(owned.host.runtime.path()).unwrap();
     owned.block_on(async move {
         let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
@@ -252,11 +252,11 @@ fn run_in_shell(owned: &Owned, key: TerminalKey, line: &str) {
     });
 }
 
-fn enable_esm(bin: &Path) {
+pub fn enable_esm(bin: &Path) {
     fs::write(bin.join("package.json"), r#"{"type":"module"}"#).unwrap();
 }
 
-fn installed_node() -> PathBuf {
+pub fn installed_node() -> PathBuf {
     let path = std::env::var_os("PATH").expect("tests run with PATH");
     std::env::split_paths(&path)
         .map(|dir| dir.join("node"))
@@ -264,14 +264,14 @@ fn installed_node() -> PathBuf {
         .expect("node must be on PATH")
 }
 
-fn trusted_rule(record: &api::ResumeRecordInfo) -> Option<&str> {
+pub fn trusted_rule(record: &api::ResumeRecordInfo) -> Option<&str> {
     match &record.verdict {
         Some(api::resume_record_info::Verdict::TrustedRule(rule)) => Some(rule.as_str()),
         _ => None,
     }
 }
 
-fn is_saved(record: &api::ResumeRecordInfo) -> bool {
+pub fn is_saved(record: &api::ResumeRecordInfo) -> bool {
     matches!(
         record.persistence(),
         ResumePersistence::Saved | ResumePersistence::Tried
@@ -301,7 +301,7 @@ fn mux_has_no_terminals(owned: &Owned) -> bool {
     })
 }
 
-fn sleeping_terminal_in_host(owned: &Owned, view_id: u64) -> Option<terminal::Sleeping> {
+pub fn sleeping_terminal_in_host(owned: &Owned, view_id: u64) -> Option<terminal::Sleeping> {
     let host = owned.host.host();
     let Some(api::projects::Held::Kept(kept)) = host.projects.and_then(|p| p.held) else {
         return None;
@@ -325,7 +325,7 @@ fn sleeping_terminal_in_host(owned: &Owned, view_id: u64) -> Option<terminal::Sl
     None
 }
 
-fn claude_project_slug(dir: &Path) -> String {
+pub fn claude_project_slug(dir: &Path) -> String {
     dir.to_str()
         .unwrap()
         .chars()
