@@ -1216,39 +1216,33 @@ fn build_update(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'stat
     if !policy.tier().show_forwards() || count == 0 {
         return None;
     }
-    let colour = if incompatible {
-        moonlight::RED
-    } else {
-        moonlight::YELLOW
-    };
-    Some(vec![Span::styled(
-        format!("⇡ update {count}"),
-        Style::new().fg(colour).add_modifier(Modifier::BOLD),
-    )])
+    Some(vec![indicators::update_badge_span(count, incompatible)])
 }
 
 fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
     if !policy.tier().show_forwards() || snapshot.forwards.is_empty() {
         return None;
     }
+    let worst = snapshot
+        .forwards
+        .iter()
+        .find(|forward| matches!(forward.health, ForwardHealth::Error(_)))
+        .or_else(|| {
+            snapshot
+                .forwards
+                .iter()
+                .find(|forward| matches!(forward.health, ForwardHealth::Disconnected(_)))
+        })
+        .map_or(&ForwardHealth::Healthy, |forward| &forward.health);
+    let glyph = indicators::forward_health_glyph(worst);
     let label = match snapshot.forwards.as_slice() {
-        [only] => format!("⇄ :{}", only.port),
-        many => format!("⇄ {}", many.len()),
+        [only] => format!("{glyph} :{}", only.port),
+        many => format!("{glyph} {}", many.len()),
     };
-    let colour = if snapshot
-        .forwards
-        .iter()
-        .any(|forward| matches!(forward.health, ForwardHealth::Error(_)))
-    {
-        ERROR
-    } else if snapshot
-        .forwards
-        .iter()
-        .any(|forward| matches!(forward.health, ForwardHealth::Disconnected(_)))
-    {
-        sidebar::WAITING
-    } else {
-        ACCENT
+    let colour = match worst {
+        ForwardHealth::Error(_) => ERROR,
+        ForwardHealth::Disconnected(_) => sidebar::WAITING,
+        ForwardHealth::Healthy => ACCENT,
     };
     Some(vec![Span::styled(
         label,
@@ -2691,7 +2685,10 @@ mod tests {
             }),
             ..Snapshot::default()
         };
-        for (incompatible, colour) in [(false, moonlight::YELLOW), (true, moonlight::RED)] {
+        for (incompatible, expected, colour) in [
+            (false, "⇡ update 2", moonlight::YELLOW),
+            (true, "✕ update 2", moonlight::RED),
+        ] {
             let mut buffer = Buffer::empty(area);
             draw(
                 &mut buffer,
@@ -2701,9 +2698,12 @@ mod tests {
                 wall,
             );
             let row = row_text(&buffer, area);
-            let start = row.find("⇡ update 2").unwrap_or_else(|| panic!("{row}"));
+            let start = row.find(expected).unwrap_or_else(|| panic!("{row}"));
             let col = u16::try_from(row[..start].width()).unwrap();
             assert_eq!(buffer[(col, 0)].style().fg, Some(colour), "{row}");
+            assert!(buffer[(col, 0)].modifier.contains(Modifier::BOLD), "{row}");
+            moonlight::Look::Colourless.recolour(&mut buffer);
+            assert!(row_text(&buffer, area).contains(expected), "{row}");
         }
         let mut buffer = Buffer::empty(area);
         draw(
@@ -2714,6 +2714,7 @@ mod tests {
             wall,
         );
         assert!(!row_text(&buffer, area).contains('⇡'));
+        assert!(!row_text(&buffer, area).contains('✕'));
     }
 
     #[test]
@@ -2758,9 +2759,11 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &disconnected, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
-        let start = row.find("⇄ :3000").expect("disconnected badge rendered");
+        let start = row.find("⚠ :3000").expect("disconnected badge rendered");
         let col = u16::try_from(row[..start].width()).unwrap();
         assert_eq!(buffer[(col, 0)].style().fg, Some(sidebar::WAITING), "{row}");
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        assert!(row_text(&buffer, area).contains("⚠ :3000"));
 
         let errored = Snapshot {
             machine: Some("vps".to_owned()),
@@ -2773,9 +2776,11 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &errored, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
-        let start = row.find("⇄ 2").expect("errored badge rendered");
+        let start = row.find("✕ 2").expect("errored badge rendered");
         let col = u16::try_from(row[..start].width()).unwrap();
         assert_eq!(buffer[(col, 0)].style().fg, Some(ERROR), "{row}");
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        assert!(row_text(&buffer, area).contains("✕ 2"));
     }
 
     #[test]
