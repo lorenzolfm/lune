@@ -2,69 +2,95 @@ import Foundation
 import LunePhone
 import SwiftUI
 
+enum TurnStop: Equatable {
+    case failed(String)
+    case cancelled
+
+    static func current(_ error: Error) -> TurnStop {
+        Task.isCancelled ? .cancelled : .failed(reason(error))
+    }
+}
+
 struct AskTurn: Identifiable {
     let id = UUID()
     let words: String
+    var tackles: Marked?
     var steps: [Step] = []
-    var failed: String?
-    var cancelled = false
+    var stopped: TurnStop?
+
+    var failed: String? {
+        guard case .failed(let why)? = stopped else { return nil }
+        return why
+    }
 }
 
-extension Array where Element == AskTurn {
-    mutating func prepareRetry(of turn: AskTurn) -> Int? {
-        guard let existing = firstIndex(where: { $0.id == turn.id }) else { return nil }
-        if existing == count - 1 {
-            self[existing].steps = []
-            self[existing].failed = nil
-            self[existing].cancelled = false
-            return existing
-        }
-        self[existing].failed = nil
-        append(AskTurn(words: turn.words))
+extension [AskTurn] {
+    mutating func restart(_ turn: AskTurn) -> Int? {
+        guard let stale = firstIndex(where: { $0.id == turn.id }), self[stale].failed != nil
+        else { return nil }
+        remove(at: stale)
+        append(AskTurn(words: turn.words, tackles: turn.tackles))
         return count - 1
     }
+}
 
-    mutating func recordStop(at index: Int, error: Error? = nil) {
-        guard indices.contains(index) else { return }
-        if let error, !Task.isCancelled, !(error is CancellationError) {
-            self[index].failed = reason(error)
-        } else {
-            self[index].cancelled = true
+extension Asking {
+    func arrivedUnlessCancelled() async throws {
+        try await withTaskCancellationHandler {
+            try await arrived()
+        } onCancel: {
+            stop()
+        }
+        try Task.checkCancellation()
+    }
+
+    func nextUnlessCancelled() async throws -> Step? {
+        try await withTaskCancellationHandler {
+            try await next()
+        } onCancel: {
+            stop()
         }
     }
 }
 
-struct TurnFailureNotice: View {
-    let message: String
+struct TurnStopNotice: View {
+    let stopped: TurnStop
     let retry: (() -> Void)?
     let edit: (() -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ErrorNotice(message)
-            if retry != nil || edit != nil {
-                HStack(spacing: 12) {
-                    if let retry {
-                        Button(action: retry) {
-                            Label("Retry", systemImage: "arrow.clockwise")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Palette.accent)
-                                .touchTarget()
+        switch stopped {
+        case .failed(let why):
+            VStack(alignment: .leading, spacing: 6) {
+                ErrorNotice(why)
+                if retry != nil || edit != nil {
+                    HStack(spacing: 12) {
+                        if let retry {
+                            button("Retry", "arrow.clockwise", Palette.accent, retry)
                         }
-                        .buttonStyle(.borderless)
-                    }
-                    if let edit {
-                        Button(action: edit) {
-                            Label("Edit", systemImage: "pencil")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Palette.text)
-                                .touchTarget()
+                        if let edit {
+                            button("Edit", "pencil", Palette.text, edit)
                         }
-                        .buttonStyle(.borderless)
                     }
                 }
             }
+        case .cancelled:
+            Label("Cancelled", systemImage: "stop.circle")
+                .font(.footnote)
+                .foregroundStyle(Palette.mute)
         }
+    }
+
+    private func button(
+        _ title: String, _ systemImage: String, _ color: Color, _ action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(color)
+                .touchTarget()
+        }
+        .buttonStyle(.borderless)
     }
 }
 
@@ -78,12 +104,8 @@ struct TurnSection: View {
             ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
                 StepRow(step: step)
             }
-            if let failed = turn.failed {
-                TurnFailureNotice(message: failed, retry: retry, edit: edit)
-            } else if turn.cancelled {
-                Label("Cancelled", systemImage: "stop.circle")
-                    .font(.footnote)
-                    .foregroundStyle(Palette.mute)
+            if let stopped = turn.stopped {
+                TurnStopNotice(stopped: stopped, retry: retry, edit: edit)
             }
         } header: {
             Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)

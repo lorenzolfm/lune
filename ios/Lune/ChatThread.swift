@@ -24,6 +24,7 @@ final class ChatThread: Identifiable {
     }
 
     var canDiscard: Bool { !busy && outbox.typed.isEmpty }
+    var unsent: Bool { turns.isEmpty && !busy }
     var empty: Bool { turns.isEmpty && canDiscard }
 
     func send(using luned: Luned) {
@@ -37,8 +38,7 @@ final class ChatThread: Identifiable {
     }
 
     func retry(_ turn: AskTurn, using luned: Luned) {
-        guard !busy, !outbox.locked, turn.failed != nil else { return }
-        guard let index = turns.prepareRetry(of: turn) else { return }
+        guard !busy, let index = turns.restart(turn) else { return }
         busy = true
         delivery = Task { await redeliver(words: turn.words, into: index, using: luned) }
     }
@@ -52,19 +52,14 @@ final class ChatThread: Identifiable {
         var accepted: Asking?
         await outbox.send { [self] words in
             let turn = try luned.send(words, to: chat, on: machine)
-            try await turn.arrived()
-            if Task.isCancelled {
-                throw CancellationError()
-            }
+            try await turn.arrivedUnlessCancelled()
             turns.append(AskTurn(words: words))
             accepted = turn
         }
-        if let turn = accepted {
-            accepted = nil
-            outbox.movedOn()
-            precondition(!turns.isEmpty)
-            await stream(turn, into: turns.count - 1)
-        }
+        guard let accepted else { return }
+        outbox.movedOn()
+        precondition(!turns.isEmpty)
+        await stream(accepted, into: turns.count - 1)
     }
 
     private func redeliver(words: String, into index: Int, using luned: Luned) async {
@@ -75,27 +70,20 @@ final class ChatThread: Identifiable {
         }
         do {
             let turn = try luned.send(words, to: chat, on: machine)
-            try await turn.arrived()
-            if Task.isCancelled {
-                turns.recordStop(at: index)
-                return
-            }
+            try await turn.arrivedUnlessCancelled()
             await stream(turn, into: index)
         } catch {
-            turns.recordStop(at: index, error: error)
+            turns[index].stopped = .current(error)
         }
     }
 
     private func stream(_ accepted: Asking, into index: Int) async {
         do {
-            while !Task.isCancelled, let step = try await accepted.next() {
+            while let step = try await accepted.nextUnlessCancelled() {
                 turns[index].steps.append(step)
             }
-            if Task.isCancelled {
-                turns.recordStop(at: index)
-            }
         } catch {
-            turns.recordStop(at: index, error: error)
+            turns[index].stopped = .current(error)
         }
         trimTranscript()
     }
@@ -134,7 +122,7 @@ struct ChatHistory {
         if current?.machine == machine && current?.harness == harness { return }
         let freshOnly = current?.turns.isEmpty == true
         let existing = recent.first {
-            $0.machine == machine && $0.harness == harness && (!freshOnly || $0.turns.isEmpty)
+            $0.machine == machine && $0.harness == harness && (!freshOnly || $0.unsent)
         }
         show(existing ?? ChatThread(machine: machine, harness: harness))
     }

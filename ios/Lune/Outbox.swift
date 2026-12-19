@@ -19,14 +19,8 @@ final class Outbox {
         do {
             try await going(words)
             outgoing = outgoing.arrived()
-        } catch is CancellationError {
-            outgoing = .typing
         } catch {
-            if Task.isCancelled {
-                outgoing = .typing
-            } else {
-                outgoing = outgoing.unsent(why: reason(error))
-            }
+            outgoing = Task.isCancelled ? .typing : outgoing.unsent(why: reason(error))
         }
         if outgoing.clears() {
             typed = ""
@@ -127,22 +121,16 @@ extension View {
             isPresented: Binding(
                 get: { pending.wrappedValue != nil },
                 set: { if !$0 { pending.wrappedValue = nil } }
-            )
-        ) {
+            ),
+            presenting: pending.wrappedValue
+        ) { words in
             Button("Replace", role: .destructive) {
-                if let words = pending.wrappedValue {
-                    outbox.typed = words
-                    typing.wrappedValue = true
-                }
-                pending.wrappedValue = nil
+                outbox.typed = words
+                typing.wrappedValue = true
             }
-            Button("Cancel", role: .cancel) {
-                pending.wrappedValue = nil
-            }
-        } message: {
-            Text(
-                "Replacing your draft will discard the unsent text in the composer."
-            )
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Replacing your draft will discard the unsent text in the composer.")
         }
     }
 }

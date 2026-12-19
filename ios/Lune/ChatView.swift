@@ -337,12 +337,8 @@ private struct ChatExchange: View {
                     StepRow(step: step).lineSpacing(4)
                 }
             }
-            if let failed = turn.failed {
-                TurnFailureNotice(message: failed, retry: retry, edit: edit)
-            } else if turn.cancelled {
-                Label("Cancelled", systemImage: "stop.circle")
-                    .font(.footnote)
-                    .foregroundStyle(Palette.mute)
+            if let stopped = turn.stopped {
+                TurnStopNotice(stopped: stopped, retry: retry, edit: edit)
             }
         }
     }

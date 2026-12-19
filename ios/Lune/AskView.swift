@@ -38,7 +38,7 @@ struct AskView: View {
     @State private var dictation = VoiceDictation()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
-    @State private var retrying = false
+    @State private var resending = false
     @State private var pendingEdit: String?
     @State private var listener = Listener()
     @FocusState private var typing: Bool
@@ -61,13 +61,9 @@ struct AskView: View {
                 .foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
-                TurnSection(
-                    turn: turn,
-                    retry: busy ? nil : { retry(turn) },
-                    edit: busy ? nil : { edit(turn.words) }
-                )
+                TurnSection(turn: turn, retry: retrying(turn), edit: editing(turn))
             }
-            if asking != nil || retrying {
+            if asking != nil || resending {
                 LabeledProgressView("Waiting for Claude")
             }
         }
@@ -104,7 +100,7 @@ struct AskView: View {
                 typing: $typing,
                 send: send,
                 toggleDictation: toggleDictation,
-                stop: busy ? cancelTurn : nil
+                stop: busy ? { cancelTurn() } : nil
             )
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: outbox, typing: $typing)
@@ -138,16 +134,7 @@ struct AskView: View {
             guard case .active = talkPollKey else { return }
             await loadBriefUntilReady()
         }
-        .task {
-            guard !place.isTalk, case .tackle(let marked, let asked)? = opening, turns.isEmpty
-            else { return }
-            do {
-                let talk = try conversed().tackle(marked: marked)
-                listen(to: talk, asked: asked, epoch: hostEpoch, outbox: outbox)
-            } catch {
-                turns.append(AskTurn(words: asked, failed: reason(error)))
-            }
-        }
+        .task { tackle() }
     }
 }
 
@@ -169,7 +156,7 @@ extension AskView {
     }
 
     private var busy: Bool {
-        asking != nil || retrying || outbox.locked
+        asking != nil || resending || outbox.locked
     }
 
     private var showEmptyHint: Bool {
@@ -199,7 +186,7 @@ extension AskView {
         dictation.clearNotice()
         listener.cancelAll()
         asking = nil
-        retrying = false
+        resending = false
         pendingEdit = nil
         let draft = outbox.outgoing == .typing ? outbox.typed : ""
         let nextOutbox = Outbox()
@@ -226,6 +213,26 @@ extension AskView {
     private func cancelTurn() {
         listener.sending?.cancel()
         listener.listening?.cancel()
+    }
+
+    private func tackle() {
+        guard !place.isTalk, case .tackle(let marked, let asked)? = opening, turns.isEmpty
+        else { return }
+        turns.append(AskTurn(words: asked, tackles: marked))
+        do {
+            let talk = try conversed().tackle(marked: marked)
+            listen(to: talk, into: 0, epoch: hostEpoch, outbox: outbox)
+        } catch {
+            turns[0].stopped = .current(error)
+        }
+    }
+
+    private func retrying(_ turn: AskTurn) -> (() -> Void)? {
+        busy ? nil : { retry(turn) }
+    }
+
+    private func editing(_ turn: AskTurn) -> (() -> Void)? {
+        busy || turn.tackles != nil ? nil : { edit(turn.words) }
     }
 
     private func edit(_ words: String) {
@@ -307,7 +314,7 @@ extension AskView {
     }
 
     private func send() {
-        guard !busy else { return }
+        guard !busy, listener.sending == nil else { return }
         dictation.stop()
         dictation.clearNotice()
         let keyboard = GCKeyboard.coalesced != nil
@@ -316,10 +323,10 @@ extension AskView {
         let going: (String) async throws -> Void = { asked in
             let talk = try conversed().ask(words: asked)
             if !keyboard { typing = false }
-            try await talk.arrived()
-            if Task.isCancelled { throw CancellationError() }
+            try await talk.arrivedUnlessCancelled()
             guard hostEpoch == epoch else { return }
-            listen(to: talk, asked: asked, epoch: epoch, outbox: currentOutbox)
+            turns.append(AskTurn(words: asked))
+            listen(to: talk, into: turns.count - 1, epoch: epoch, outbox: currentOutbox)
         }
         listener.sending = Task {
             defer { if hostEpoch == epoch { listener.sending = nil } }
@@ -330,40 +337,34 @@ extension AskView {
     }
 
     private func retry(_ turn: AskTurn) {
-        guard !busy, turn.failed != nil else { return }
-        guard let index = turns.prepareRetry(of: turn) else { return }
+        guard !busy, listener.sending == nil, let index = turns.restart(turn) else { return }
         dictation.stop()
         dictation.clearNotice()
         if GCKeyboard.coalesced == nil { typing = false }
         let epoch = hostEpoch
         let currentOutbox = outbox
-        retrying = true
+        resending = true
         listener.sending = Task {
             defer {
                 if hostEpoch == epoch {
-                    retrying = false
+                    resending = false
                     listener.sending = nil
                 }
             }
             do {
-                let talk = try conversed().ask(words: turn.words)
-                try await talk.arrived()
-                if Task.isCancelled {
-                    if hostEpoch == epoch { turns.recordStop(at: index) }
-                    return
-                }
+                let talk =
+                    if let marked = turn.tackles {
+                        try conversed().tackle(marked: marked)
+                    } else {
+                        try conversed().ask(words: turn.words)
+                    }
+                try await talk.arrivedUnlessCancelled()
                 guard hostEpoch == epoch else { return }
                 listen(to: talk, into: index, epoch: epoch, outbox: currentOutbox)
             } catch {
-                if hostEpoch == epoch { turns.recordStop(at: index, error: error) }
+                if hostEpoch == epoch { turns[index].stopped = .current(error) }
             }
         }
-    }
-
-    private func listen(to talk: Asking, asked: String, epoch: UInt64, outbox currentOutbox: Outbox)
-    {
-        turns.append(AskTurn(words: asked))
-        listen(to: talk, into: turns.count - 1, epoch: epoch, outbox: currentOutbox)
     }
 
     private func listen(
@@ -375,14 +376,13 @@ extension AskView {
         asking = talk
         listener.listening = Task {
             do {
-                while !Task.isCancelled, let step = try await talk.next() {
+                while let step = try await talk.nextUnlessCancelled() {
                     guard hostEpoch == epoch, turns.indices.contains(index) else { break }
                     currentOutbox.movedOn()
                     turns[index].steps.append(step)
                 }
-                if Task.isCancelled, hostEpoch == epoch { turns.recordStop(at: index) }
             } catch {
-                if hostEpoch == epoch { turns.recordStop(at: index, error: error) }
+                if hostEpoch == epoch { turns[index].stopped = .current(error) }
             }
             if hostEpoch == epoch {
                 currentOutbox.movedOn()
