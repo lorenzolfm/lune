@@ -54,7 +54,7 @@ docker build site
 
 ## Platform Validation
 
-Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux` only. Garimpo skips drafts. Pushes to `main` also run the `macos` step (`checks.aarch64-darwin.luned`) and the `ios` step in `ci.toml`, on a Mac that takes work only while it is idle. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
+Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux` only. Garimpo skips drafts. Pushes to `main` also build `packages.x86_64-linux.luned` in `package-linux`. They run the `macos` step (`checks.aarch64-darwin.luned` and `packages.aarch64-darwin.luned`) and the `ios` step in `ci.toml`, on a Mac that takes work only while it is idle. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
 
 No pull request check builds for macOS or iOS, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
 
