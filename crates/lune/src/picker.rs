@@ -2077,19 +2077,7 @@ impl Picker {
         ) {
             picker.ask_github_repositories();
         }
-        picker.dirty.mark_all(true);
-        if matches!(
-            picker.mode,
-            Mode::Commands {
-                stage: CommandStage::PickProject { .. },
-                ..
-            }
-        ) {
-            picker.rebuild_pick_project(true);
-        } else {
-            picker.rebuild_active_if_dirty();
-        }
-        picker.follow();
+        picker.rebuild(true);
         picker
     }
 
@@ -2116,19 +2104,7 @@ impl Picker {
         ) {
             self.ask_github_repositories();
         }
-        self.dirty.mark_all(false);
-        if matches!(
-            self.mode,
-            Mode::Commands {
-                stage: CommandStage::PickProject { .. },
-                ..
-            }
-        ) {
-            self.rebuild_pick_project(false);
-        } else {
-            self.rebuild_active_if_dirty();
-        }
-        self.follow();
+        self.rebuild(false);
     }
 
     fn machines(&self) -> Vec<Machine> {
@@ -4291,9 +4267,7 @@ impl Picker {
                 stage: CommandStage::search(),
             };
             self.term.clear();
-            self.dirty.mark_all(true);
-            self.rebuild_active_if_dirty();
-            self.follow();
+            self.rebuild(true);
             return Picked::Nothing;
         }
         match key.code {
@@ -4540,9 +4514,7 @@ impl Picker {
                         stage: BrowseStage::search(),
                     };
                     self.term.clear();
-                    self.dirty.mark_all(true);
-                    self.rebuild_active_if_dirty();
-                    self.follow();
+                    self.rebuild(true);
                     let listed = self.worktrees.rows.len();
                     assert!(
                         listed > 0,
@@ -5074,31 +5046,22 @@ impl Picker {
 
     fn edit_term(&mut self, edit: impl FnOnce(&mut SingleLine<TYPED_BYTES_MAX>) -> bool) {
         if edit(&mut self.term) {
-            self.dirty.mark_all(true);
-            self.rebuild_active_if_dirty();
-            self.follow();
+            self.rebuild(true);
         }
+    }
+
+    fn rebuild(&mut self, snap: bool) {
+        self.dirty.mark_all(snap);
+        self.rebuild_pick_project(snap);
+        self.rebuild_active_if_dirty();
+        self.follow();
     }
 
     fn refresh_projects_after_lookup(&mut self) {
         self.dirty.mark_projects(false);
-        match &self.mode {
-            Mode::Browse {
-                browse: Browse::Projects,
-                ..
-            } => {
-                self.rebuild_active_if_dirty();
-                self.follow();
-            }
-            Mode::Commands {
-                stage: CommandStage::PickProject { .. },
-                ..
-            } => {
-                self.rebuild_pick_project(false);
-                self.follow();
-            }
-            _ => {}
-        }
+        self.rebuild_pick_project(false);
+        self.rebuild_active_if_dirty();
+        self.follow();
     }
 
     fn rebuild_active_if_dirty(&mut self) {
