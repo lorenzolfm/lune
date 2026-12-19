@@ -145,7 +145,7 @@ extension Found {
     var words: String? {
         switch self {
         case .key, .untold: nil
-        case .lost: copyText(key: .terminalEnded).message
+        case .lost: copyText(key: .terminalEnded).summary
         case .looking: copyText(key: .terminalReconnecting).summary
         case .sleeping(let harness): "sleeping (\(harness.program))"
         case .unread(let why): why

@@ -736,15 +736,20 @@ fn lune_watch_refuses_a_daemon_of_a_newer_protocol_and_leaves_it_be() {
 
 #[test]
 fn the_cli_asks_no_incompatible_daemon_and_info_says_it_is_one() {
-    let mismatch = copy_format(CatalogEntry::Service(ServiceState::VersionMismatch)).render();
-    for says in [OLDER.to_owned(), ahead(NEWER)] {
+    for (says, state) in [
+        (OLDER.to_owned(), ServiceState::VersionMismatch),
+        (ahead(NEWER), ServiceState::VersionAhead),
+    ] {
+        let incompatible = copy_format(CatalogEntry::Service(state)).render();
         let host = Host::new();
         let mut other = stand_in(&host, &says, None);
         let build = says.split('/').next().unwrap();
         let output = answered(host.vars().command(&LUNE).arg("agents"));
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{said}");
-        assert!(said.contains(&mismatch), "{said}");
+        assert!(said.contains(&incompatible), "{said}");
+        let log = fs::read_to_string(host.home.path().join(".local/state/lune/lune.log")).unwrap();
+        assert!(log.contains(&build), "{log}");
         let theirs = format!("luned {build} (pid {}", other.pid());
         let verbose = answered(host.vars().command(&LUNE).args(["--verbose", "agents"]));
         let verbose_said = String::from_utf8_lossy(&verbose.stderr);

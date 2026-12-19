@@ -1835,7 +1835,7 @@ impl Layout {
                 continue;
             }
             let said = match &view_found {
-                Found::Key { key, .. } if Some(*key) == self.runs_in => HERE,
+                Found::Key { key, .. } if Some(*key) == self.runs_in => Cow::Borrowed(HERE),
                 Found::Key { key, phone_size } => {
                     let mut overlay_drawn = false;
                     if let Some(screen) = self.screens.get(key) {
@@ -1881,19 +1881,13 @@ impl Layout {
                     continue;
                 }
                 Found::Lost => {
-                    let message = copy_format(CatalogEntry::Pane(PaneState::SessionEnded)).render();
-                    let style = Style::new().fg(moonlight::MUTE);
-                    buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
-                    continue;
+                    Cow::Owned(copy_format(CatalogEntry::Pane(PaneState::SessionEnded)).render())
                 }
-                Found::Looking => {
-                    let message = copy_format(CatalogEntry::Pane(PaneState::Reconnecting))
+                Found::Looking => Cow::Owned(
+                    copy_format(CatalogEntry::Pane(PaneState::Reconnecting))
                         .summary()
-                        .to_owned();
-                    let style = Style::new().fg(moonlight::MUTE);
-                    buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
-                    continue;
-                }
+                        .to_owned(),
+                ),
                 Found::Sleeping { harness } => {
                     let message = format!(
                         "sleeping ({}) — Enter to wake · d d to close",
@@ -1939,7 +1933,7 @@ impl Layout {
                 }
             };
             let style = Style::new().fg(moonlight::MUTE);
-            buffer.set_stringn(seen.x, seen.y, said, usize::from(seen.width), style);
+            buffer.set_stringn(seen.x, seen.y, &said, usize::from(seen.width), style);
             if mine && self.go_prefix == GoPrefix::Pending {
                 draw_pending_go_border(buffer, views, outer);
             }
@@ -4437,6 +4431,15 @@ mod tests {
         );
         assert_eq!(row(&buffer, 2, 1, 9), "Terminal");
         assert_eq!(row(&buffer, 2, 11, 19), "lune run");
+        here.go_prefix = GoPrefix::Pending;
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 5));
+        here.draw(
+            Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
+            None,
+            None,
+        );
+        let shows = (0..5).any(|line| row(&buffer, line, 0, 10).contains("g…"));
+        assert!(shows, "a lost view says that a g waits for its next key");
     }
 
     #[test]

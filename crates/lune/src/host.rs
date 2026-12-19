@@ -33,7 +33,9 @@ use lune_domain::flows::{self, FlowControl};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
-use lune_protocol::copy::{ActionKind, CatalogEntry, ServiceState, format as copy_format};
+use lune_protocol::copy::{
+    ActionKind, CatalogEntry, ReviewPostState, ServiceState, format as copy_format,
+};
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{GitHubPullPage, IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
@@ -6117,11 +6119,7 @@ fn unmade_caught<T>(
     said: impl FnOnce(Unchanged) -> String,
     asked: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let in_doubt = || {
-        said(Unchanged::InDoubt(
-            copy_format(CatalogEntry::Service(ServiceState::RequestFailed(action))).render(),
-        ))
-    };
+    let in_doubt = || said(unconfirmed(action));
     panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| Err(in_doubt()))
 }
 
@@ -6129,11 +6127,16 @@ fn doubted<T>(
     action: ActionKind,
     asked: impl FnOnce() -> Result<T, Unchanged>,
 ) -> Result<T, Unchanged> {
-    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| {
-        Err(Unchanged::InDoubt(
-            copy_format(CatalogEntry::Service(ServiceState::RequestFailed(action))).render(),
-        ))
-    })
+    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| Err(unconfirmed(action)))
+}
+
+fn unconfirmed(action: ActionKind) -> Unchanged {
+    let state = ServiceState::RequestUnconfirmed(action);
+    Unchanged::InDoubt(
+        copy_format(CatalogEntry::Service(state))
+            .summary()
+            .to_owned(),
+    )
 }
 
 fn unstarted(why: &str) -> String {
@@ -6146,7 +6149,6 @@ fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
 }
 
 fn lost_layout(why: &str) -> String {
-    log::say(&format!("layout stream lost: {why}"));
     format!("Layout: {why}")
 }
 
@@ -7451,7 +7453,11 @@ impl App {
                             self.sidebar.notify(
                                 Level::Warn,
                                 format!(
-                                    "Post comments on {target} stopped: review.json changed since inspection; nothing posted"
+                                    "Post comments on {target} stopped: {}; nothing posted",
+                                    copy_format(CatalogEntry::ReviewPost(
+                                        ReviewPostState::ReviewChanged
+                                    ))
+                                    .summary()
                                 ),
                             );
                         }
@@ -14256,8 +14262,7 @@ impl App {
             }
             Heeded::Forgotten(why) => {
                 self.leave_view(now);
-                self.sidebar
-                    .notify(Level::Error, format!("luned's layout: {why}"));
+                self.sidebar.notify(Level::Error, lost_layout(&why));
                 true
             }
             Heeded::Lost(why) => {
@@ -15548,11 +15553,7 @@ mod tests {
             panic!("dropped")
         });
         let said = unrenamed(&view, panicked.unwrap_err());
-        let expected_reason = copy_format(CatalogEntry::Service(ServiceState::RequestFailed(
-            RENAME_PANICKED,
-        )))
-        .render();
-        let maybe = format!("menu: {expected_reason}, so the terminal may be renamed");
+        let maybe = "menu: Could not confirm the request to rename the item, so the terminal may be renamed";
         assert_eq!(said, maybe);
         assert_eq!(has_banned_term(&said), None, "{said}");
         assert!(!has_debug_braces(&said), "{said}");
@@ -15574,22 +15575,15 @@ mod tests {
         let panics = || -> Result<(), String> { panic!("dropped") };
         let worktree = |unchanged| worktrees::said_unmade(unchanged, "worktree");
         let said = unmade_caught(MAKE_PANICKED, worktree, panics).unwrap_err();
-        let make_reason = copy_format(CatalogEntry::Service(ServiceState::RequestFailed(
-            MAKE_PANICKED,
-        )))
-        .render();
-        let maybe = format!("{make_reason}, so the worktree may be made");
+        let maybe =
+            "Could not confirm the request to create the worktree, so the worktree may be made";
         assert_eq!(said, maybe);
         assert_eq!(has_banned_term(&said), None, "{said}");
         assert!(!has_debug_braces(&said), "{said}");
         let folder = Dir::parse("/w/cdk/issue-5").unwrap();
         let pull = |unchanged| worktrees::said_unopened(unchanged, &folder, "#5");
         let said = unmade_caught(PULL_PANICKED, pull, panics).unwrap_err();
-        let pull_reason = copy_format(CatalogEntry::Service(ServiceState::RequestFailed(
-            PULL_PANICKED,
-        )))
-        .render();
-        let maybe = format!("{pull_reason}, so /w/cdk/issue-5, #5's worktree, may be opened");
+        let maybe = "Could not confirm the request to pull the branch, so /w/cdk/issue-5, #5's worktree, may be opened";
         assert_eq!(said, maybe);
         assert_eq!(has_banned_term(&said), None, "{said}");
         assert!(!has_debug_braces(&said), "{said}");

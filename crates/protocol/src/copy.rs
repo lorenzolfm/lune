@@ -72,6 +72,7 @@ pub enum ServiceState {
     RequestRefused,
     UnexpectedResponse,
     RequestFailed(ActionKind),
+    RequestUnconfirmed(ActionKind),
     ProjectUnavailable,
     AgentUnavailable,
     WorktreesUnavailable,
@@ -238,7 +239,7 @@ fn format_service(state: ServiceState) -> CopyMessage {
         ),
         ServiceState::VersionAhead => CopyMessage::borrowed(
             "A newer background service is already running",
-            "Update Lune or stop the running service before retrying.",
+            "Update Lune, or run with `--verbose` to see how to stop the running service.",
         ),
         ServiceState::ConnectionLost => CopyMessage::borrowed(
             "Connection to the background service was lost",
@@ -259,6 +260,10 @@ fn format_service(state: ServiceState) -> CopyMessage {
         ServiceState::RequestFailed(action) => CopyMessage::owned(
             format!("Could not {}", action.phrase()),
             "Try again, or check the logs for details.",
+        ),
+        ServiceState::RequestUnconfirmed(action) => CopyMessage::owned(
+            format!("Could not confirm the request to {}", action.phrase()),
+            "Check whether it was done before trying again.",
         ),
         ServiceState::ProjectUnavailable => CopyMessage::borrowed(
             "Project unavailable",
@@ -303,14 +308,14 @@ fn format_worktree(op: WorktreeOp) -> CopyMessage {
         ),
         WorktreeOp::ProjectsUnavailable => CopyMessage::borrowed(
             "Projects are currently unavailable",
-            "Try again, or run `lune update` if versions are out of sync.",
+            "Check the logs for details, or run `lune update` if versions are out of sync.",
         ),
         WorktreeOp::MissingResult => CopyMessage::borrowed(
             "Worktree operation returned no result",
             "Try again, or check the logs for details.",
         ),
         WorktreeOp::ShellOpened => CopyMessage::borrowed(
-            "Created the worktree with a shell open",
+            "Created the worktree with a shell instead of an agent",
             "Open the terminal to start working.",
         ),
     }
@@ -405,6 +410,7 @@ mod tests {
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::WakeView)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ResolveNeed)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::StartOrchestrator)),
+            CatalogEntry::Service(ServiceState::RequestUnconfirmed(ActionKind::Rename)),
             CatalogEntry::Service(ServiceState::ProjectUnavailable),
             CatalogEntry::Service(ServiceState::AgentUnavailable),
             CatalogEntry::Service(ServiceState::WorktreesUnavailable),

@@ -81,8 +81,32 @@ pub fn is_verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
 }
 
+static DIAGNOSED: Mutex<Option<String>> = Mutex::new(None);
+
+fn is_news(diagnosed: &mut Option<String>, diagnostic: &str) -> bool {
+    if diagnosed.as_deref() == Some(diagnostic) {
+        return false;
+    }
+    *diagnosed = Some(diagnostic.to_owned());
+    true
+}
+
+fn log_diagnostic(diagnostic: &str) {
+    let mut diagnosed = DIAGNOSED.lock().unwrap_or_else(PoisonError::into_inner);
+    if is_news(&mut diagnosed, diagnostic) {
+        log::say(diagnostic);
+    }
+}
+
+fn incompatible_state(incompatible: &luned::Incompatible) -> ServiceState {
+    match incompatible.build().side() {
+        Side::Behind => ServiceState::VersionMismatch,
+        Side::Ahead => ServiceState::VersionAhead,
+    }
+}
+
 fn format_daemon_error(state: ServiceState, diagnostic: &str) -> String {
-    log::say(diagnostic);
+    log_diagnostic(diagnostic);
     format_daemon_error_with_verbosity(state, diagnostic, is_verbose())
 }
 
@@ -153,7 +177,7 @@ pub async fn running(path: &Path) -> Result<Shared, Unreached> {
     match luned::reach(&folder).await {
         Ok(luned::Reached::Matched(daemon)) => Ok(daemon),
         Ok(luned::Reached::Incompatible(incompatible)) => Err(Unreached::Failed(
-            format_daemon_error(ServiceState::VersionMismatch, &incompatible.to_string()),
+            format_daemon_error(incompatible_state(&incompatible), &incompatible.to_string()),
         )),
         Err(luned::Unreached::Busy) => Err(Unreached::Failed(format_daemon_error(
             ServiceState::Unreachable,
@@ -354,7 +378,12 @@ async fn probe(
                 ));
             }
         }
-        Err(luned::Unreached::Busy) => return Err(luned::Unreached::Busy.to_string()),
+        Err(luned::Unreached::Busy) => {
+            return Err(format_daemon_error(
+                ServiceState::Unreachable,
+                &luned::Unreached::Busy.to_string(),
+            ));
+        }
         Err(luned::Unreached::Changed) => luned::Unreached::Changed.to_string(),
         Err(luned::Unreached::Asked(status)) => {
             format!("{}: {}", socket.display(), causes(&status))
@@ -600,7 +629,7 @@ fn kept_with_verbosity(
             |pid| format!("end it (`kill {pid}`)"),
         );
         let diagnostic = format!("{incompatible}, or {end} for this one to start its own");
-        log::say(&diagnostic);
+        log_diagnostic(&diagnostic);
         return format_daemon_error_with_verbosity(
             ServiceState::VersionAhead,
             &diagnostic,
@@ -614,7 +643,7 @@ fn kept_with_verbosity(
         incompatible.said(),
         program.display()
     );
-    log::say(&diagnostic);
+    log_diagnostic(&diagnostic);
     format_daemon_error_with_verbosity(ServiceState::VersionMismatch, &diagnostic, verbose)
 }
 
@@ -946,6 +975,15 @@ mod tests {
             verbose_with_pid.contains("`kill 4242`"),
             "{verbose_with_pid}"
         );
+    }
+
+    #[test]
+    fn a_diagnostic_that_repeats_is_news_once_so_a_retrying_window_does_not_fill_the_log() {
+        let mut diagnosed = None;
+        assert!(is_news(&mut diagnosed, "connection refused"));
+        assert!(!is_news(&mut diagnosed, "connection refused"));
+        assert!(is_news(&mut diagnosed, "no answer in 5s"));
+        assert!(is_news(&mut diagnosed, "connection refused"));
     }
 
     #[test]

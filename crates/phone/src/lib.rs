@@ -13,7 +13,7 @@ mod unanswered;
 mod verbs;
 pub mod waits;
 
-pub use crate::copy::{CopyKey, FormattedCopy, copy_text, unanswered_message};
+pub use crate::copy::{CopyKey, FormattedCopy, copy_text};
 pub use crate::core::{Asking, Backoff, Chat, Conversation, Core, Observer, TACKLE, tailnet_name};
 pub use crate::gather::{MACHINES_MAX, Watched, admitted, gathered, watchable};
 pub use crate::marks::{

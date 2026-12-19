@@ -1,7 +1,5 @@
 use lune_protocol::copy::{CatalogEntry, CopyMessage, PaneState, ServiceState, WorktreeOp, format};
 
-use crate::unanswered::Unanswered;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum CopyKey {
     TerminalEnded,
@@ -11,7 +9,6 @@ pub enum CopyKey {
     WorktreesUnavailable,
     ActionFailedTitle,
     WorktreeShellOpened,
-    ServiceUnavailable,
 }
 
 impl CopyKey {
@@ -27,7 +24,6 @@ impl CopyKey {
             }
             CopyKey::ActionFailedTitle => CatalogEntry::Service(ServiceState::ActionFailedTitle),
             CopyKey::WorktreeShellOpened => CatalogEntry::Worktree(WorktreeOp::ShellOpened),
-            CopyKey::ServiceUnavailable => CatalogEntry::Service(ServiceState::Unreachable),
         }
     }
 }
@@ -56,14 +52,6 @@ pub fn copy_text(key: CopyKey) -> FormattedCopy {
     FormattedCopy::from(format(key.entry()))
 }
 
-#[uniffi::export]
-#[must_use]
-pub fn unanswered_message(error: Unanswered) -> String {
-    match error {
-        Unanswered::Refused { why } | Unanswered::InDoubt { why } => why.summary,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use lune_protocol::copy::{has_banned_term, has_debug_braces};
@@ -80,7 +68,6 @@ mod tests {
             CopyKey::WorktreesUnavailable,
             CopyKey::ActionFailedTitle,
             CopyKey::WorktreeShellOpened,
-            CopyKey::ServiceUnavailable,
         ];
         for key in keys {
             let formatted = copy_text(key);

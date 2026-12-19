@@ -71,10 +71,19 @@ impl Explained {
         }
     }
 
+    pub(crate) fn service(state: ServiceState) -> Self {
+        Self::plain(copy_format(CatalogEntry::Service(state)).summary())
+    }
+
+    pub(crate) fn unread(why: impl fmt::Display) -> Self {
+        let copy = copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse));
+        Self::guided(copy.summary(), format!("unreadable answer: {why}"))
+    }
+
     pub(crate) fn of(status: &Status) -> Self {
         let said = status.message();
         let mut raw = if said.is_empty() {
-            copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse)).render()
+            format!("no message came with {}", status.code())
         } else {
             said.to_owned()
         };
@@ -98,6 +107,9 @@ impl Explained {
             && let Some(summary) = transport_summary(&raw)
         {
             return Self::guided(summary, raw);
+        }
+        if said.is_empty() {
+            return Self::unread(raw);
         }
         Self::plain(raw)
     }
@@ -199,20 +211,15 @@ impl Unanswered {
     #[must_use]
     pub fn late(within: Duration) -> Unanswered {
         Unanswered::InDoubt {
-            why: Explained::plain(
-                copy_format(CatalogEntry::Service(ServiceState::TimedOut {
-                    secs: within.as_secs(),
-                }))
-                .render(),
-            ),
+            why: Explained::service(ServiceState::TimedOut {
+                secs: within.as_secs(),
+            }),
         }
     }
 
-    pub(crate) fn unread(_why: impl fmt::Display) -> Unanswered {
+    pub(crate) fn unread(why: impl fmt::Display) -> Unanswered {
         Unanswered::InDoubt {
-            why: Explained::plain(
-                copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse)).render(),
-            ),
+            why: Explained::unread(why),
         }
     }
 
@@ -267,9 +274,11 @@ mod tests {
             }
         );
         let unsaid = Unanswered::of(&Status::new(Code::Internal, ""), Refusals::Others);
+        let unexpected = copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse));
+        assert_eq!(unsaid.explanation().summary, unexpected.summary());
         assert_eq!(
             unsaid.why(),
-            copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse)).render()
+            "unreadable answer: no message came with Internal error"
         );
     }
 
@@ -283,9 +292,16 @@ mod tests {
             Unanswered::unread("unexpected field"),
         ];
         for sample in samples {
-            assert_eq!(has_banned_term(sample.why()), None, "{sample:?}");
-            assert!(!has_debug_braces(sample.why()), "{sample:?}");
+            let summary = &sample.explanation().summary;
+            assert_eq!(has_banned_term(summary), None, "{sample:?}");
+            assert!(!has_debug_braces(summary), "{sample:?}");
+            assert!(!sample.to_string().contains("., "), "{sample}");
         }
+        assert_eq!(
+            Unanswered::unread("unexpected field").why(),
+            "unreadable answer: unexpected field",
+            "the phone keeps no log, so the cause stays in the detail"
+        );
     }
 
     #[derive(Debug)]

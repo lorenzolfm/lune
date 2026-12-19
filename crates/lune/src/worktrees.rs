@@ -216,9 +216,7 @@ fn changed_on(path: &Path, on: Option<On>, change: Change) -> Result<Option<Made
         luned::log::say(&format!(
             "worktree RPC unexpected opened payload when nothing should be opened: {opened:?}"
         ));
-        return Err(Unchanged::InDoubt(
-            copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedOpen)).render(),
-        ));
+        return Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedOpen)));
     }
     Ok(answered.made)
 }
@@ -239,16 +237,20 @@ fn project_of(made: Option<Made>) -> Result<ProjectId, Unchanged> {
     }
 }
 
+fn plain(op: WorktreeOp) -> String {
+    copy_format(CatalogEntry::Worktree(op)).summary().to_owned()
+}
+
 fn zero(made: &str) -> String {
     luned::log::say(&format!("worktree RPC returned invalid {made} id 0"));
-    copy_format(CatalogEntry::Worktree(WorktreeOp::InvalidId)).render()
+    plain(WorktreeOp::InvalidId)
 }
 
 fn unread(answer: Option<Made>, wanted: &str) -> Unchanged {
     luned::log::say(&format!(
         "worktree RPC unexpected answer {answer:?} while expecting {wanted}"
     ));
-    Unchanged::InDoubt(copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedResponse)).render())
+    Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse))
 }
 
 fn landed(made: Option<Made>) -> Result<Landed, Unchanged> {
@@ -306,11 +308,9 @@ fn branched_target(
         .await?;
         let unsaid = || {
             luned::log::say("make_worktree RPC ended with no worktree");
-            Unready::InDoubt(
-                copy_format(CatalogEntry::Worktree(WorktreeOp::MissingResult)).render(),
-            )
+            late(plain(WorktreeOp::MissingResult))
         };
-        let id = |id| WorktreeId::of(id).ok_or_else(|| Unready::InDoubt(zero("worktree")));
+        let id = |id| WorktreeId::of(id).ok_or_else(|| late(zero("worktree")));
         match answered
             .and_then(|answered| answered.landed)
             .ok_or_else(unsaid)?
@@ -496,9 +496,7 @@ fn revived_of(answered: ChangeProjectsResponse) -> Result<Revived, Unchanged> {
             luned::log::say(&format!(
                 "revive_view RPC for worktree {worktree} returned unexpected payload: {other:?}"
             ));
-            Err(Unchanged::InDoubt(
-                copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedResponse)).render(),
-            ))
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse)))
         }
     }
 }
@@ -789,20 +787,18 @@ pub fn cloned(
         .await?;
         let unsaid = || {
             luned::log::say("clone_repository RPC ended with no cloned project");
-            Unready::InDoubt(
-                copy_format(CatalogEntry::Worktree(WorktreeOp::MissingResult)).render(),
-            )
+            late(plain(WorktreeOp::MissingResult))
         };
         match answered
             .and_then(|answered| answered.landed)
             .ok_or_else(unsaid)?
         {
             ClonedAnswered::Worktree(id) => WorktreeId::of(id)
-                .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+                .ok_or_else(|| late(zero("worktree")))
                 .map(Landed::Made)
                 .map(Landing::Worktree),
             ClonedAnswered::Project(id) => ProjectId::of(id)
-                .ok_or_else(|| Unready::InDoubt(zero("project")))
+                .ok_or_else(|| late(zero("project")))
                 .map(Landing::Unopened),
         }
     };
@@ -839,10 +835,13 @@ pub fn made_new(
             late,
         )
         .await?;
-        let unsaid = || Unready::InDoubt("luned ended its answer with no new project".to_owned());
+        let unsaid = || {
+            luned::log::say("new_project RPC ended with no new project");
+            late(plain(WorktreeOp::MissingResult))
+        };
         let worktree = answered.ok_or_else(unsaid)?.worktree;
         WorktreeId::of(worktree)
-            .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+            .ok_or_else(|| late(zero("worktree")))
             .map(Landed::Made)
             .map(Landing::Worktree)
     };
@@ -902,9 +901,7 @@ fn pulled_of(answered: ChangeProjectsResponse) -> Result<Pulled, Unchanged> {
             luned::log::say(&format!(
                 "pull RPC created worktree {worktree} and also returned unexpected opened payload: {opened:?}"
             ));
-            Err(Unchanged::InDoubt(
-                copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedResponse)).render(),
-            ))
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse)))
         }
     }
 }
@@ -924,17 +921,13 @@ fn unmade(answered: ChangeProjectsResponse) -> Result<(), Unchanged> {
             luned::log::say(&format!(
                 "worktree RPC returned unexpected made payload when nothing should be made: {made:?}"
             ));
-            Err(Unchanged::InDoubt(
-                copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedCreate)).render(),
-            ))
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedCreate)))
         }
         (None, Some(opened)) => {
             luned::log::say(&format!(
                 "worktree RPC returned unexpected opened payload when nothing should be opened: {opened:?}"
             ));
-            Err(Unchanged::InDoubt(
-                copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedOpen)).render(),
-            ))
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedOpen)))
         }
     }
 }
@@ -1225,9 +1218,8 @@ mod tests {
     fn an_answer_that_names_no_such_thing_says_it_cannot_be_read() {
         use lune_protocol::copy::{has_banned_term, has_debug_braces};
 
-        let unexpected =
-            copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedResponse)).render();
-        let invalid_id = copy_format(CatalogEntry::Worktree(WorktreeOp::InvalidId)).render();
+        let unexpected = plain(WorktreeOp::UnexpectedResponse);
+        let invalid_id = plain(WorktreeOp::InvalidId);
         let said = |unchanged| said_unmade(unchanged, "worktree");
         let missing = landed(None).map_err(said).unwrap_err();
         assert_eq!(
@@ -1317,9 +1309,7 @@ mod tests {
         let both = pulled_of(both).unwrap_err();
         assert_eq!(
             both,
-            Unchanged::InDoubt(
-                copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedResponse)).render()
-            )
+            Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse))
         );
     }
 
@@ -1337,19 +1327,12 @@ mod tests {
             let error = unmade(answer(Some(reply), None)).unwrap_err();
             assert_eq!(
                 error,
-                Unchanged::InDoubt(
-                    copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedCreate)).render()
-                )
+                Unchanged::InDoubt(plain(WorktreeOp::UnexpectedCreate))
             );
         }
         for opened in [Said::View(9), Said::Unopened("no terminal".to_owned())] {
             let error = unmade(answer(None, Some(opened))).unwrap_err();
-            assert_eq!(
-                error,
-                Unchanged::InDoubt(
-                    copy_format(CatalogEntry::Worktree(WorktreeOp::UnexpectedOpen)).render()
-                )
-            );
+            assert_eq!(error, Unchanged::InDoubt(plain(WorktreeOp::UnexpectedOpen)));
         }
     }
 }
