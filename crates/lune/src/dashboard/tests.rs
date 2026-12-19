@@ -922,6 +922,7 @@ fn drawn_buffer_uses_only_scope_9_colors_and_never_colors_numbers_with_status() 
 
     for (w, h) in [(120u16, 40u16), (80u16, 24u16)] {
         let buf = screen_buffer(&mut pane, w, h, true);
+        moonlight::assert_buffer_contrast(&buf, "dashboard");
         for y in 0..h {
             for x in 0..w {
                 let cell = &buf[(x, y)];

@@ -4407,6 +4407,11 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         let row1: String = (0..28).map(|x| buf[(x, 1)].symbol()).collect();
         assert!(row1.contains('▾'), "{row1}");
         assert!(row1.contains("+2 -1"), "{row1}");
+        assert_eq!(
+            (buf[(28, 1)].symbol(), buf[(28, 1)].fg),
+            ("│", moonlight::RULE)
+        );
+        moonlight::assert_buffer_contrast(&buf, "review tree and diff");
         let split_row: String = (29..120).map(|x| buf[(x, 3)].symbol()).collect();
         assert!(split_row.contains("10000"), "{split_row}");
 

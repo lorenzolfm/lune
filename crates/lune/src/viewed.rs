@@ -4336,6 +4336,7 @@ mod tests {
             (buffer[(2, 1)].fg, buffer[(12, 1)].fg),
             (moonlight::MUTE, moonlight::RULE)
         );
+        moonlight::assert_buffer_contrast(&buffer, "split views");
         assert_eq!(row(&buffer, 5, 2, 24), " ".repeat(22));
         assert_eq!(cursor, Some(Position::new(5, 3)));
         let mut small = Buffer::empty(Rect::new(0, 0, 14, 3));

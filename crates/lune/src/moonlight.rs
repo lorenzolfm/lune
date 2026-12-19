@@ -160,7 +160,7 @@ const HIGH_CONTRAST_LIGHT_TINTS: Tints = Tints {
     header: rgb(0xf6, 0xf5, 0xfb),
 };
 
-const TOKENS_LEN: usize = 23;
+const TOKENS_LEN: usize = moonlight::ALL.len() + DARK_TINTS.all().len();
 
 const fn tokens(theme: Theme, tints: Tints) -> [Rgb; TOKENS_LEN] {
     let colours = theme.all();
@@ -387,12 +387,19 @@ pub fn all() -> [Color; 15] {
 }
 
 #[cfg(test)]
-fn is_box_drawing_only(symbol: &str) -> bool {
-    let trimmed = symbol.trim();
-    !trimmed.is_empty()
-        && trimmed
-            .chars()
-            .all(|ch| matches!(ch, '\u{2500}'..='\u{259F}'))
+fn contrast_min_of(symbol: &str) -> Option<f64> {
+    let drawn = symbol.trim();
+    let is_stroke = |ch| matches!(ch, '\u{2500}'..='\u{257F}' | '░' | '▏' | '▕');
+    let is_block = |ch| matches!(ch, '\u{2580}'..='\u{259F}');
+    if drawn.is_empty() {
+        None
+    } else if drawn.chars().all(is_stroke) {
+        Some(moonlight::NON_TEXT_CONTRAST_MIN)
+    } else if drawn.chars().all(is_block) {
+        None
+    } else {
+        Some(moonlight::READABLE_CONTRAST_MIN)
+    }
 }
 
 #[cfg(test)]
@@ -410,9 +417,9 @@ pub fn assert_buffer_contrast(buffer: &Buffer, context: &str) {
         for pos in painted.area.positions() {
             let cell = &painted[pos];
             let symbol = cell.symbol();
-            if symbol.trim().is_empty() || is_box_drawing_only(symbol) {
+            let Some(floor) = contrast_min_of(symbol) else {
                 continue;
-            }
+            };
             let fg = match cell.fg {
                 Color::Rgb(red, green, blue) => rgb(red, green, blue),
                 Color::Reset => theme.text,
@@ -425,13 +432,12 @@ pub fn assert_buffer_contrast(buffer: &Buffer, context: &str) {
             };
             let ratio = fg.contrast(bg);
             assert!(
-                ratio >= moonlight::READABLE_CONTRAST_MIN,
+                ratio >= floor,
                 "{context}: cell ({}, {}) {:?} in {scheme:?} {contrast:?} has contrast \
-                 {ratio:.2}:1 (fg={fg:?}, bg={bg:?}), below {}:1",
+                 {ratio:.2}:1 (fg={fg:?}, bg={bg:?}), below {floor}:1",
                 pos.x,
                 pos.y,
                 symbol,
-                moonlight::READABLE_CONTRAST_MIN,
             );
         }
     }
@@ -737,5 +743,31 @@ mod tests {
             .set_symbol("x")
             .set_style(Style::new().fg(MUTE).bg(LIFTED));
         assert_buffer_contrast(&buffer, "unpromoted mute on lifted");
+    }
+
+    #[test]
+    fn assert_buffer_contrast_holds_strokes_to_the_non_text_floor() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
+        for (x, symbol, foreground, ground) in [
+            (0, "│", RULE, INK),
+            (1, "░", RULE, SURFACE),
+            (2, "─", EDGE, LIFTED),
+            (3, "╭", EDGE, RAISED),
+        ] {
+            buffer[(x, 0)]
+                .set_symbol(symbol)
+                .set_style(Style::new().fg(foreground).bg(ground));
+        }
+        assert_buffer_contrast(&buffer, "strokes");
+    }
+
+    #[test]
+    #[should_panic(expected = "below 3:1")]
+    fn assert_buffer_contrast_catches_a_stroke_in_a_ground_colour() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+        buffer[(0, 0)]
+            .set_symbol("│")
+            .set_style(Style::new().fg(LIFTED).bg(INK));
+        assert_buffer_contrast(&buffer, "lifted stroke on ink");
     }
 }

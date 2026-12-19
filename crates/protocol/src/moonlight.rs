@@ -296,10 +296,10 @@ mod tests {
     const MUTE_UNDER_TEXT_MIN: f64 = 2.0;
 
     #[test]
-    fn dark_moonlight_keeps_the_values_1157_set() {
+    fn dark_moonlight_keeps_its_set_values() {
         assert_eq!(
-            &DARK.all()[..13],
-            &[
+            DARK.all(),
+            [
                 rgb(0x1c, 0x1b, 0x29),
                 rgb(0xe2, 0xe0, 0xef),
                 rgb(0x2d, 0x2b, 0x3d),
@@ -313,6 +313,8 @@ mod tests {
                 rgb(0x86, 0xe1, 0xfc),
                 rgb(0xf8, 0xb4, 0x8c),
                 rgb(0x96, 0x92, 0xb0),
+                rgb(0x7b, 0x77, 0x96),
+                rgb(0xa2, 0x9e, 0xbd),
             ]
         );
         assert_eq!(ACCENT, MAUVE);
@@ -398,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn every_colour_of_a_theme_is_a_ground_or_a_foreground_once() {
+    fn every_colour_of_a_theme_is_a_ground_a_foreground_or_a_stroke_once() {
         for theme in THEMES {
             let named: Vec<Rgb> = grounds(theme)
                 .into_iter()

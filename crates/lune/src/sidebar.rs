@@ -16827,6 +16827,7 @@ mod tests {
         sidebar.place_rows(area);
         sidebar.draw_rows(&mut lent, area, test_wall());
         assert_eq!(edge(&lent), vec![dim.clone(); 10]);
+        moonlight::assert_buffer_contrast(&lent, "sidebar without the keys");
         assert_eq!(
             edge(&drawn(&mut sidebar, false, COLUMNS, 10)),
             vec![dim.clone(); 10]
