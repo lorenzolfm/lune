@@ -1,11 +1,6 @@
 import LunePhone
 import SwiftUI
 
-private struct WorktreeSeat: Hashable {
-    let machine: String
-    let worktree: UInt64
-}
-
 private enum FlowGroup: String, CaseIterable {
     case needsYou = "Needs you"
     case running = "Running"
@@ -15,10 +10,6 @@ private enum FlowGroup: String, CaseIterable {
 }
 
 extension FlowEntry {
-    fileprivate var seat: WorktreeSeat {
-        WorktreeSeat(machine: machine, worktree: worktree)
-    }
-
     fileprivate var group: FlowGroup {
         switch flow.state {
         case .paused, .waitingForGithub, .waitingInteractive, .confirmMerge: .needsYou
@@ -33,8 +24,7 @@ extension FlowEntry {
 struct FlowsView: View {
     let entries: [FlowEntry]
     @Environment(Luned.self) private var luned
-    @State private var busy: Set<WorktreeSeat> = []
-    @State private var confirmation: DestructiveConfirmation?
+    @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
 
@@ -51,9 +41,19 @@ struct FlowsView: View {
                         Section {
                             ForEach(rows, id: \.seat) { entry in
                                 FlowRow(
-                                    entry: entry, now: clock.date, busy: busy.contains(entry.seat)
-                                ) {
-                                    perform($0, on: entry)
+                                    entry: entry, now: clock.date,
+                                    busy: flowCoordinator.isBusy(entry.seat)
+                                ) { control in
+                                    flowCoordinator.request(
+                                        control,
+                                        on: FlowControlTarget(entry: entry),
+                                        in: luned,
+                                        onSensory: { sensory.fire($0) },
+                                        onFailure: {
+                                            failed = ActionFailure(
+                                                "Couldn’t update flow", detail: $0)
+                                        }
+                                    )
                                 }
                             }
                         } header: {
@@ -72,52 +72,13 @@ struct FlowsView: View {
                 }
             }
         }
-        .destructiveConfirmation($confirmation)
+        .flowAbortConfirmation(
+            flowCoordinator,
+            onSensory: { sensory.fire($0) },
+            onFailure: { failed = ActionFailure("Couldn’t abort flow", detail: $0) }
+        )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
-    }
-
-    private func perform(_ control: FlowControl, on entry: FlowEntry) {
-        guard !busy.contains(entry.seat) else { return }
-        sensory.fire(.impact(weight: .light))
-        if control.isDestructive {
-            confirmation = DestructiveConfirmation.abortFlow(on: entry.worktreeName) {
-                run(control, on: entry)
-            }
-        } else {
-            run(control, on: entry)
-        }
-    }
-
-    private func run(_ control: FlowControl, on entry: FlowEntry) {
-        precondition(entry.flow.controls.contains(control))
-        guard busy.insert(entry.seat).inserted else { return }
-        Task {
-            defer {
-                let removed = busy.remove(entry.seat)
-                assert(removed != nil)
-            }
-            guard let current = luned.model?.flows.first(where: { $0.seat == entry.seat }),
-                current.project.id == entry.project.id, current.flow == entry.flow,
-                current.terminal == entry.terminal
-            else {
-                failed = ActionFailure(
-                    "Couldn’t update flow",
-                    detail: "The flow changed. Check its current state and try again.")
-                sensory.fire(.error)
-                return
-            }
-            do {
-                try await luned.controlFlow(
-                    on: entry.machine, worktree: entry.worktree, control: control)
-                sensory.fire(.success)
-            } catch {
-                failed = ActionFailure(
-                    control.isDestructive ? "Couldn’t abort flow" : "Couldn’t update flow",
-                    detail: reason(error))
-                sensory.fire(.error)
-            }
-        }
     }
 }
 
@@ -126,18 +87,29 @@ private struct FlowRow: View {
     let now: Date
     let busy: Bool
     let perform: (FlowControl) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        Group {
-            if let terminal = entry.terminal {
-                NavigationLink(value: terminal) { row }
-            } else {
-                NavigationLink(
-                    value: ProjectSeat(machine: entry.machine, project: entry.project.id)
-                ) {
-                    row
+        HStack {
+            Group {
+                if let terminal = entry.terminal {
+                    NavigationLink(value: terminal) { row }
+                } else {
+                    NavigationLink(
+                        value: ProjectSeat(machine: entry.machine, project: entry.project.id)
+                    ) {
+                        row
+                    }
+                    .accessibilityHint("Opens the project. This flow has no active terminal.")
                 }
-                .accessibilityHint("Opens the project. This flow has no active terminal.")
+            }
+            if !entry.flow.controls.isEmpty {
+                FlowControlMenu(
+                    controls: entry.flow.controls,
+                    label: "Flow actions for \(entry.worktreeName)",
+                    disabled: busy,
+                    perform: perform
+                )
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -148,13 +120,7 @@ private struct FlowRow: View {
             }
         }
         .contextMenu {
-            ForEach(entry.flow.controls, id: \.self) { control in
-                Button(
-                    control.title, systemImage: control.systemImage,
-                    role: control.isDestructive ? .destructive : nil
-                ) { perform(control) }
-                .disabled(busy)
-            }
+            FlowControlButtons(controls: entry.flow.controls, disabled: busy, perform: perform)
         }
     }
 
@@ -173,7 +139,7 @@ private struct FlowRow: View {
         return VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
                 Label(entry.worktreeName, systemImage: "arrow.triangle.branch")
-                    .font(.headline)
+                    .font(Palette.Typography.rowTitle)
             } trailing: {
                 if busy {
                     InlineBusyLabel("Updating…")
@@ -185,21 +151,31 @@ private struct FlowRow: View {
                             allowed: [.days, .hours, .minutes], width: .abbreviated,
                             maximumUnitCount: 2, fractionalPart: .hide(rounded: .down))
                     )
-                    .font(.caption).foregroundStyle(Palette.mute).monospacedDigit()
+                    .font(Palette.Typography.metadata)
+                    .foregroundStyle(Palette.mute)
+                    .monospacedDigit()
                 }
             }
             HStack(spacing: 7) {
                 StatusDot(tint: Palette.flow(flow.state), status: entry.group.rawValue)
-                Text(flow.progress).font(.subheadline)
-                if let harness = flow.harness {
-                    Text(harness.title).font(.caption).foregroundStyle(Palette.mute)
+                AdaptiveStack(spacing: 7) {
+                    Text(flow.progress).font(Palette.Typography.rowSubtitle)
+                    if let harness = flow.harness {
+                        Text(harness.title)
+                            .font(Palette.Typography.metadata)
+                            .foregroundStyle(Palette.mute)
+                    }
                 }
             }
             if flow.state != .paused(noticeDismissed: true), let detail = flow.detail {
-                Text(detail).font(.subheadline).foregroundStyle(Palette.mute).lineLimit(2)
+                Text(detail)
+                    .font(Palette.Typography.rowSubtitle)
+                    .foregroundStyle(Palette.mute)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             }
             Text("\(entry.project.name) · \(entry.machine)")
-                .font(.caption).foregroundStyle(Palette.mute)
+                .font(Palette.Typography.metadata)
+                .foregroundStyle(Palette.mute)
         }
     }
 }

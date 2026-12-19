@@ -15,15 +15,6 @@ struct DestructiveConfirmation {
         )
     }
 
-    static func abortFlow(on worktree: String, action: @escaping () -> Void) -> Self {
-        Self(
-            title: "Abort flow on \(worktree)?",
-            actionTitle: "Abort flow",
-            message: "This stops the active flow on \(worktree).",
-            action: action
-        )
-    }
-
     static func closeView(_ title: String, action: @escaping () -> Void) -> Self {
         Self(
             title: "Close \(title)?",
@@ -61,12 +52,12 @@ struct InlineBusyLabel: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Palette.Spacing.inline) {
             ProgressView()
                 .controlSize(.mini)
                 .tint(Palette.mute)
             Text(title)
-                .font(.caption)
+                .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)
         }
         .accessibilityElement(children: .combine)

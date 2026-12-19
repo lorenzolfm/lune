@@ -32,6 +32,7 @@ private struct MachineSection: View {
         Section {
             if !machine.reached.isReached {
                 ReachWords(reached: machine.reached, via: machine.at.via)
+                    .font(Palette.Typography.rowSubtitle)
             }
             if let orchestrator = machine.mainOrchestrator {
                 ViewRow(view: orchestrator.view, failed: $failed)
@@ -52,10 +53,11 @@ private struct MachineSection: View {
                         ) {
                             AdaptiveRowHeader(alignment: .center) {
                                 Label {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(project.tag.name).font(.headline)
+                                    VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
+                                        Text(project.tag.name)
+                                            .font(Palette.Typography.rowTitle)
                                         Text(project.missing ? "missing" : project.dir)
-                                            .font(.caption)
+                                            .font(Palette.Typography.metadata)
                                             .foregroundStyle(Palette.mute)
                                     }
                                 } icon: {
