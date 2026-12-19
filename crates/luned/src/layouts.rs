@@ -835,6 +835,7 @@ pub fn start(
         resume_synth: Synthesizer::default(),
         sleep_config,
         sleep_store,
+        slept: BTreeSet::new(),
         idle_tracker: IdleTracker::default(),
         flows: None,
         ship_steps,
@@ -877,6 +878,7 @@ struct Layouts {
     resume_synth: Synthesizer,
     sleep_config: SleepConfig,
     sleep_store: SleepStore,
+    slept: BTreeSet<TerminalKey>,
     idle_tracker: IdleTracker,
     flows: Option<SyncSender<crate::flows::Command>>,
     ship_steps: BTreeSet<TerminalViewId>,
@@ -6625,11 +6627,15 @@ impl Layouts {
 
     fn heard_listed(&mut self, listed: TerminalsListed) {
         let TerminalsListed {
-            terminals,
+            mut terminals,
             whole,
             since,
         } = listed;
         self.looked |= whole;
+        if whole {
+            self.slept.retain(|key| terminals.contains_key(key));
+        }
+        terminals.retain(|key, _| !self.slept.contains(key));
         for known in self.known.values_mut() {
             if !known.made_since(since) {
                 known.heard = Heard::Seen;
@@ -7234,6 +7240,9 @@ impl Layouts {
             asleep,
             then,
         } = putting;
+        if slept.is_ok() {
+            self.slept.insert(key);
+        }
         let still_active =
             matches!(self.holding(terminal), Holding::Held) && !self.awaiting.closes(terminal);
         if !still_active {
@@ -10118,6 +10127,7 @@ mod tests {
             resume_synth: Synthesizer::default(),
             sleep_config: SleepConfig::default(),
             sleep_store: SleepStore::open(false).0,
+            slept: BTreeSet::new(),
             idle_tracker: IdleTracker::default(),
             flows: None,
             ship_steps: BTreeSet::new(),
@@ -10875,8 +10885,12 @@ mod tests {
         layouts.awaiting.making.clear();
         layouts.restore_round.clear();
         layouts.sleep_store.insert(view, asleep).unwrap();
+        let live = TerminalKey {
+            made: OwnMade::from_nanos(2),
+            ..key
+        };
         layouts.heard_listed(TerminalsListed {
-            terminals: BTreeMap::from([(key, listed_term)]),
+            terminals: BTreeMap::from([(live, listed_term)]),
             whole: true,
             since: Instant::now(),
         });
@@ -10886,6 +10900,69 @@ mod tests {
             "reconciling a live PTY clears the stale sleep record so known and sleep_store stay disjoint"
         );
         layouts.tell_core();
+    }
+
+    #[test]
+    fn a_listing_from_before_a_sleep_neither_wakes_nor_closes_the_sleeping_view() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _, view) = sleeping_worktree(scratch.path());
+        let (dry_calls, _keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        let terminal = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(view)
+            .unwrap()
+            .1
+            .id();
+        let asleep = layouts.sleep_store.get(view).unwrap().clone();
+        layouts.sleep_store.remove(view).unwrap();
+        let key_made = |made| TerminalKey {
+            id: NonZeroU32::new(7).unwrap(),
+            made: OwnMade::from_nanos(made),
+        };
+        let listing = |keys: &[TerminalKey]| {
+            let mut listed = running(None, Some(Doing::Ready));
+            listed.tag = tag(view);
+            TerminalsListed {
+                terminals: keys.iter().map(|key| (*key, listed.clone())).collect(),
+                whole: true,
+                since: Instant::now(),
+            }
+        };
+        let (slept, woken) = (key_made(1), key_made(2));
+        let putting = PuttingToSleep {
+            terminal,
+            key: slept,
+            asleep,
+            then: AfterSleep::StayAsleep,
+        };
+
+        layouts.heard_listed(listing(&[slept]));
+        layouts.remove_known(terminal);
+        layouts.slept_terminal(putting, Ok(()));
+        assert!(layouts.sleep_store.contains(view));
+        layouts.heard_listed(listing(&[slept]));
+        assert!(
+            layouts.sleep_store.contains(view),
+            "a listing from before the terminal stopped leaves its view asleep"
+        );
+        assert!(!layouts.known.contains_key(&terminal));
+        assert!(layouts.listed.is_empty());
+
+        layouts.heard_listed(listing(&[slept, woken]));
+        assert!(!layouts.sleep_store.contains(view));
+        assert_eq!(
+            layouts.known[&terminal].key, woken,
+            "a terminal made after the sleep is the view's, beside the one that stopped"
+        );
+
+        layouts.heard_listed(listing(&[woken]));
+        assert!(
+            layouts.slept.is_empty(),
+            "a whole listing without the stopped terminal ends the wait for it"
+        );
+        assert!(layouts.kept().unwrap().holding_terminal(view).is_some());
     }
 
     #[test]
