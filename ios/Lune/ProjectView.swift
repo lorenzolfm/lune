@@ -128,14 +128,15 @@ struct ProjectView: View {
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
                 onSensory: { sensory.fire($0) },
-                onFailure: { alert = .failed($0) }
-            ) {
-                let flow = try await luned.startFlow(
-                    on: seat.machine, worktree: worktree.id, interactive: interactive)
-                if case .queued = flow.state {
-                    alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                onFailure: { alert = .failed($0) },
+                operation: {
+                    let flow = try await luned.startFlow(
+                        on: seat.machine, worktree: worktree.id, interactive: interactive)
+                    if case .queued = flow.state {
+                        alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                    }
                 }
-            }
+            )
         case .control(let control):
             guard let flow = worktree.flow.active else {
                 assertionFailure("the worktree must have an active flow")
