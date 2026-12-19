@@ -10,3 +10,22 @@ if [ -z "${GARIMPO_BASE_SHA:-}" ]; then
 fi
 exec nix run .#dev.commands.lint -- --breaking "$GARIMPO_BASE_SHA"
 ''']
+
+[[steps]]
+name = "macos"
+when.event = ["push"]
+when.branch = ["main"]
+arch = "aarch64-darwin"
+labels = ["aarch64-darwin"]
+timeout_secs = 3600
+command = ["nix", "build", "-L", "--no-link", ".#checks.aarch64-darwin.luned"]
+
+[[steps]]
+name = "ios"
+when.event = ["push"]
+when.branch = ["main"]
+arch = "aarch64-darwin"
+labels = ["aarch64-darwin"]
+timeout_secs = 2400
+command = ["nix", "run", ".#dev.commands.ios-build"]
+env = { CARGO_HOME = "/private/var/lib/garimpo-worker/cache/lune-ios/cargo", CARGO_TARGET_DIR = "/private/var/lib/garimpo-worker/cache/lune-ios/target", CARGO_INCREMENTAL = "0" }

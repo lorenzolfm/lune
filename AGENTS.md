@@ -9,7 +9,7 @@ Enter the Nix shell (`nix develop`) or invoke `dev` recipes directly:
 | Command | What it checks |
 | --- | --- |
 | `dev fmt --check` | Rust (`cargo fmt --all --check`), Nix (`nixfmt --check`), and Proto (`buf format --diff --exit-code proto`). Run `dev fmt` to apply formatting. |
-| `dev lint` | `statix`, `deadnix`, `lune-comments`, Cargo profile parity, iOS CI input filter parity, embedded Markdown CI parity, Swift (`swift-format` / `swiftlint`), TypeScript extensions, workflows (`actionlint` / `shellcheck`), site checks, and `buf breaking` against `origin/main` (`dev lint --breaking` runs `buf breaking` alone). |
+| `dev lint` | `statix`, `deadnix`, `lune-comments`, Cargo profile parity, iOS input filter paths, embedded Markdown CI parity, Swift (`swift-format` / `swiftlint`), TypeScript extensions, workflows (`actionlint` / `shellcheck`), site checks, and `buf breaking` against `origin/main` (`dev lint --breaking` runs `buf breaking` alone). |
 | `dev clippy` | `cargo clippy --locked` across Linux and macOS targets, default and `--no-default-features`, dev and release daemon profiles, with `-D warnings`. |
 | `dev deny` | `cargo deny --locked check` over `Cargo.lock` (advisories, bans, licenses, sources). |
 | `dev test` | Workspace tests on `cargo-nextest` (with leak checks for `lune-mux`) followed by doctests. Use `dev test -P quick` to skip slow tests while iterating. |
@@ -52,13 +52,16 @@ docker build site
 - Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`. It also checks that `.github/workflows/advisories.yml` extracts the pinned base image from `site/Dockerfile`, so run it or `dev lint` when modifying either file.
 - Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
 
-## Pull Request Platform Validation
+## Platform Validation
 
-Ready-for-review pull requests run `garimpo / all` (`x86_64-linux`) alongside `.github/workflows/ci.yml`, which runs `daemon` on `ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-darwin`), runs `ios` on `xcode-27` for in-repository pull requests touching iOS inputs, and reports the combined `platforms` check. Draft pull requests skip `daemon` and `ios` and report `platforms (draft)` instead of `platforms` until marked ready for review, and docs-only pull requests pass `platforms` immediately.
+Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux` only. Garimpo skips drafts. Pushes to `main` also run the `macos` step (`checks.aarch64-darwin.luned`) and the `ios` step in `ci.toml`, on a Mac that takes work only while it is idle. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
+
+No pull request check builds for macOS or iOS, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
 
 - Run `nix build .#checks.<system>.luned` (for example `nix build .#checks.aarch64-darwin.luned` or `nix build .#checks.aarch64-linux.luned`) to verify daemon builds and tests locally for your platform.
 - Run `dev ios` on macOS to verify the iOS simulator build locally.
-- Run `dev ci` to inspect both `garimpo / all` and the GitHub Actions pull request run.
+- Run `dev ci` to inspect `garimpo / all`, and on `main` the release build too.
+- `nix/ios-inputs.nix` lists what the app is built from, and the `ios` step skips a push that changes none of it. The crates come from the Cargo manifests; add any other new input by hand.
 
 ## `lune-comments` Guardrails
 
