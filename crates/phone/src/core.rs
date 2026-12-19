@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use lune_protocol::turn::{SessionId, Turn};
-use lune_protocol::watch::{HostVersion, VersionedHost, WatchedAfter};
+use lune_protocol::watch::{HostVersion, WatchedAfter};
 use tokio::net::UnixStream;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
@@ -416,42 +416,16 @@ fn unreadable(why: &str) -> Explained {
     Explained::plain(format!("{why}, which the core does not read"))
 }
 
-enum WatchCall<T> {
-    Answered(T),
-    Unimplemented,
-    Failed(Explained),
-}
-
 async fn watch_at<T>(
     deadline: Instant,
     within: NonZeroDuration,
     asked: impl Future<Output = Result<Response<T>, Status>>,
-) -> WatchCall<T> {
+) -> Result<T, Explained> {
     match timeout_at(deadline, asked).await {
-        Ok(Ok(answer)) => WatchCall::Answered(answer.into_inner()),
-        Ok(Err(status)) if status.code() == Code::Unimplemented => WatchCall::Unimplemented,
-        Ok(Err(status)) => WatchCall::Failed(Explained::of(&status)),
-        Err(_) => WatchCall::Failed(Explained::watch_timeout(within.get())),
+        Ok(Ok(answer)) => Ok(answer.into_inner()),
+        Ok(Err(status)) => Err(Explained::of(&status)),
+        Err(_) => Err(Explained::watch_timeout(within.get())),
     }
-}
-
-async fn watch_legacy_at(
-    deadline: Instant,
-    within: NonZeroDuration,
-    daemon: &mut Daemon,
-    after: Option<HostVersion>,
-) -> Result<VersionedHost, Explained> {
-    let asked = api::WatchRequest {
-        after: after.map(HostVersion::to_api),
-        kept: None,
-        shown: true,
-    };
-    let host = match timeout_at(deadline, daemon.watch(asked)).await {
-        Ok(Ok(answer)) => answer.into_inner(),
-        Ok(Err(status)) => return Err(Explained::of(&status)),
-        Err(_) => return Err(Explained::watch_timeout(within.get())),
-    };
-    VersionedHost::of_api(Box::new(host)).map_err(unreadable)
 }
 
 impl Core {
@@ -850,25 +824,9 @@ impl Core {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WatchMode {
-    Changes,
-    Legacy,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Poll {
     Immediate,
-    Long { after: HostVersion, mode: WatchMode },
-}
-
-enum PollOutcome {
-    Host {
-        host: VersionedHost,
-        mode: WatchMode,
-    },
-    Unchanged {
-        mode: WatchMode,
-    },
+    Long { after: HostVersion },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -904,7 +862,6 @@ enum Watch {
     Fresh,
     Heard {
         after: HostVersion,
-        mode: WatchMode,
         shown: Arc<Telling>,
     },
     Lost {
@@ -919,20 +876,12 @@ enum Watch {
 impl Watch {
     fn poll(&self) -> Poll {
         match self {
-            Watch::Heard { after, mode, .. } => Poll::Long {
-                after: *after,
-                mode: *mode,
-            },
+            Watch::Heard { after, .. } => Poll::Long { after: *after },
             Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => Poll::Immediate,
         }
     }
 
-    fn heard(
-        self,
-        after: HostVersion,
-        mode: WatchMode,
-        telling: Telling,
-    ) -> (Watch, Option<Arc<Telling>>) {
+    fn heard(self, after: HostVersion, telling: Telling) -> (Watch, Option<Arc<Telling>>) {
         let (shown, changed) = match self {
             Watch::Heard { shown, .. } if *shown == telling => (shown, false),
             Watch::Heard { .. } | Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => {
@@ -940,16 +889,7 @@ impl Watch {
             }
         };
         let told = changed.then(|| Arc::clone(&shown));
-        (Watch::Heard { after, mode, shown }, told)
-    }
-
-    fn unchanged(self, mode: WatchMode) -> Watch {
-        match self {
-            Watch::Heard { after, shown, .. } => Watch::Heard { after, mode, shown },
-            Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => {
-                unreachable!("an unchanged watch follows a long poll")
-            }
-        }
+        (Watch::Heard { after, shown }, told)
     }
 
     fn lost(self, why: Explained) -> BackedOff {
@@ -971,84 +911,21 @@ async fn poll_watch(
     deadline: Instant,
     patience: NonZeroDuration,
     poll: Poll,
-) -> Result<PollOutcome, Explained> {
-    match poll {
-        Poll::Immediate => {
-            let asked = api::WatchChangesRequest {
-                after: None,
-                waiter: api::ClientWaiter::Window.into(),
-            };
-            match watch_at(deadline, patience, daemon.watch_changes(asked)).await {
-                WatchCall::Answered(response) => {
-                    let host = response.read_host().map_err(unreadable)?;
-                    Ok(PollOutcome::Host {
-                        host,
-                        mode: WatchMode::Changes,
-                    })
-                }
-                WatchCall::Unimplemented => {
-                    let host = watch_legacy_at(deadline, patience, daemon, None).await?;
-                    Ok(PollOutcome::Host {
-                        host,
-                        mode: WatchMode::Legacy,
-                    })
-                }
-                WatchCall::Failed(why) => Err(why),
-            }
-        }
-        Poll::Long {
-            after,
-            mode: WatchMode::Changes,
-        } => {
-            let asked = api::WatchChangesRequest {
-                after: Some(after.to_api()),
-                waiter: api::ClientWaiter::Window.into(),
-            };
-            match watch_at(deadline, patience, daemon.watch_changes(asked)).await {
-                WatchCall::Answered(response) => {
-                    match response.read_after(after).map_err(unreadable)? {
-                        WatchedAfter::Host(host) => Ok(PollOutcome::Host {
-                            host,
-                            mode: WatchMode::Changes,
-                        }),
-                        WatchedAfter::Unchanged => Ok(PollOutcome::Unchanged {
-                            mode: WatchMode::Changes,
-                        }),
-                    }
-                }
-                WatchCall::Unimplemented => {
-                    let host = watch_legacy_at(deadline, patience, daemon, Some(after)).await?;
-                    if host.version() == after {
-                        Ok(PollOutcome::Unchanged {
-                            mode: WatchMode::Legacy,
-                        })
-                    } else {
-                        Ok(PollOutcome::Host {
-                            host,
-                            mode: WatchMode::Legacy,
-                        })
-                    }
-                }
-                WatchCall::Failed(why) => Err(why),
-            }
-        }
-        Poll::Long {
-            after,
-            mode: WatchMode::Legacy,
-        } => {
-            let host = watch_legacy_at(deadline, patience, daemon, Some(after)).await?;
-            if host.version() == after {
-                Ok(PollOutcome::Unchanged {
-                    mode: WatchMode::Legacy,
-                })
-            } else {
-                Ok(PollOutcome::Host {
-                    host,
-                    mode: WatchMode::Legacy,
-                })
-            }
-        }
+) -> Result<WatchedAfter, Explained> {
+    let after = match poll {
+        Poll::Immediate => None,
+        Poll::Long { after } => Some(after),
+    };
+    let asked = api::WatchChangesRequest {
+        after: after.map(HostVersion::to_api),
+        waiter: api::ClientWaiter::Window.into(),
+    };
+    let response = watch_at(deadline, patience, daemon.watch_changes(asked)).await?;
+    match after {
+        None => response.read_host().map(WatchedAfter::Host),
+        Some(after) => response.read_after(after),
     }
+    .map_err(unreadable)
 }
 
 async fn watched(
@@ -1068,9 +945,8 @@ async fn watched(
             woken.mark_unchanged();
         }
         let why = match poll_watch(&mut daemon, deadline, patience, poll).await {
-            Ok(PollOutcome::Host { host, mode }) => {
-                let (next, telling) =
-                    watch.heard(host.version(), mode, Telling::of(&luned, host.host()));
+            Ok(WatchedAfter::Host(host)) => {
+                let (next, telling) = watch.heard(host.version(), Telling::of(&luned, host.host()));
                 watch = next;
                 if let Some(telling) = telling {
                     observer.changed(telling);
@@ -1078,8 +954,7 @@ async fn watched(
                 sleep_until(asked_at + waits::PACE).await;
                 continue;
             }
-            Ok(PollOutcome::Unchanged { mode }) => {
-                watch = watch.unchanged(mode);
+            Ok(WatchedAfter::Unchanged) => {
                 sleep_until(asked_at + waits::PACE).await;
                 continue;
             }
@@ -1218,6 +1093,7 @@ impl Conversation {
         });
         Ok(Arc::new(Asking {
             listening,
+            stopped: watch::Sender::new(false),
             conversation: self,
             turn: turn.key(),
         }))
@@ -1393,6 +1269,7 @@ struct Listening {
 #[derive(uniffi::Object)]
 pub struct Asking {
     listening: tokio::sync::Mutex<Listening>,
+    stopped: watch::Sender<bool>,
     conversation: Arc<Conversation>,
     turn: u64,
 }
@@ -1407,10 +1284,31 @@ impl Asking {
         listening.over = true;
         self.talked().end(self.turn, ending);
     }
+
+    async fn told(&self, listening: &mut Listening, until: &str) -> Told {
+        let mut stopped = self.stopped.subscribe();
+        let why = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => {
+                listening.told.close();
+                format!("the phone stopped the turn before {until}")
+            }
+            told = listening.told.recv() => match told {
+                Some(told) => return told,
+                None => format!("the core's talk ended before {until}"),
+            },
+        };
+        let why = Explained::plain(why);
+        Told::Failed(Unanswered::InDoubt { why })
+    }
 }
 
 #[uniffi::export]
 impl Asking {
+    pub fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
     pub async fn arrived(&self) -> Result<(), Unanswered> {
         let mut listening = self.listening.lock().await;
         if listening.accepted {
@@ -1420,17 +1318,13 @@ impl Asking {
             let why = Explained::plain("the turn ended before luned took the words");
             return Err(Unanswered::InDoubt { why });
         }
-        let failed = match listening.told.recv().await {
-            Some(Told::Accepted) => {
+        let failed = match self.told(&mut listening, "luned took the words").await {
+            Told::Accepted => {
                 listening.accepted = true;
                 return Ok(());
             }
-            Some(Told::Failed(unanswered)) => unanswered,
-            None => {
-                let why = Explained::plain("the core's talk ended before luned took the words");
-                Unanswered::InDoubt { why }
-            }
-            Some(Told::Session(_) | Told::Step(_) | Told::Ended) => {
+            Told::Failed(unanswered) => unanswered,
+            Told::Session(_) | Told::Step(_) | Told::Ended => {
                 unreachable!("the core tells that luned took the words before what it heard")
             }
         };
@@ -1444,25 +1338,21 @@ impl Asking {
             if listening.over {
                 return Ok(None);
             }
-            let ended = match listening.told.recv().await {
-                Some(Told::Accepted) => {
+            let ended = match self.told(&mut listening, "the turn ended").await {
+                Told::Accepted => {
                     listening.accepted = true;
                     continue;
                 }
-                Some(Told::Session(session)) => {
+                Told::Session(session) => {
                     self.talked().heard(self.turn, Some(session));
                     continue;
                 }
-                Some(Told::Step(step)) => {
+                Told::Step(step) => {
                     self.talked().heard(self.turn, None);
                     return Ok(Some(step));
                 }
-                Some(Told::Ended) => Ok(None),
-                Some(Told::Failed(unanswered)) => Err(unanswered),
-                None => {
-                    let why = Explained::plain("the core's talk ended before the turn did");
-                    Err(Unanswered::InDoubt { why })
-                }
+                Told::Ended => Ok(None),
+                Told::Failed(unanswered) => Err(unanswered),
             };
             let ending = ended.as_ref().map_or_else(Ending::of, |_| Ending::Read);
             self.over(&mut listening, ending);
@@ -1601,7 +1491,7 @@ mod tests {
     async fn a_watch_deadline_explains_the_timeout_and_keeps_the_wait_duration() {
         let within = positive::ANSWER_WAIT;
         let pending = std::future::pending::<Result<Response<()>, Status>>();
-        let WatchCall::Failed(why) = watch_at(Instant::now(), within, pending).await else {
+        let Err(why) = watch_at(Instant::now(), within, pending).await else {
             panic!("a watch with no answer must reach its deadline")
         };
         assert!(why.summary.contains("timed out"));
@@ -1702,32 +1592,12 @@ mod tests {
         let telling = || Telling::of("nixos", &api::Host::default());
         let watch = Watch::Fresh;
         assert_eq!(watch.poll(), Poll::Immediate);
-        let (watch, shown) = watch.heard(version(1), WatchMode::Changes, telling());
+        let (watch, shown) = watch.heard(version(1), telling());
         assert_eq!(shown, Some(Arc::new(telling())));
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(1),
-                mode: WatchMode::Changes
-            }
-        );
-        let watch = watch.unchanged(WatchMode::Legacy);
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(1),
-                mode: WatchMode::Legacy
-            }
-        );
-        let (watch, shown) = watch.heard(version(2), WatchMode::Legacy, telling());
+        assert_eq!(watch.poll(), Poll::Long { after: version(1) });
+        let (watch, shown) = watch.heard(version(2), telling());
         assert_eq!(shown, None, "an unchanged model is not told twice");
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(2),
-                mode: WatchMode::Legacy
-            }
-        );
+        assert_eq!(watch.poll(), Poll::Long { after: version(2) });
 
         let first = watch.lost(Explained::plain("down"));
         assert_eq!(
@@ -1757,21 +1627,13 @@ mod tests {
             (other.tell(), other.failed().get()),
             (Some(&Explained::plain("other")), 1)
         );
-        let (watch, shown) = other
-            .wake()
-            .heard(version(3), WatchMode::Changes, telling());
+        let (watch, shown) = other.wake().heard(version(3), telling());
         assert_eq!(
             shown,
             Some(Arc::new(telling())),
             "even the same model as before brings Tree and Inbox back",
         );
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(3),
-                mode: WatchMode::Changes
-            }
-        );
+        assert_eq!(watch.poll(), Poll::Long { after: version(3) });
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::highlight::{SyntaxRole, TokenSpan};
-use lune_diff::layout::{LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
+use lune_diff::layout::{ContextRef, LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
 use lune_diff::patch::{FilePath, PATCH_BYTES_MAX, Patch};
 use lune_diff::ribbon::{
     GUTTER_COLS, Rgb, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
@@ -2845,7 +2845,9 @@ struct SplitColumns {
     left_x: u16,
     left_width: u16,
     old_number_x: u16,
+    old_mark_x: u16,
     gutter_x: u16,
+    new_mark_x: u16,
     new_number_x: u16,
     right_x: u16,
     right_width: u16,
@@ -2863,8 +2865,10 @@ impl SplitColumns {
         let right_width = code_total - left_width;
         let left_x = area.x;
         let old_number_x = left_x + left_width;
-        let gutter_x = old_number_x + LINE_NUMBER_COLS + 1;
-        let new_number_x = gutter_x + GUTTER_COLS + 1;
+        let old_mark_x = old_number_x + LINE_NUMBER_COLS;
+        let gutter_x = old_mark_x + 1;
+        let new_mark_x = gutter_x + GUTTER_COLS;
+        let new_number_x = new_mark_x + 1;
         let right_x = new_number_x + LINE_NUMBER_COLS;
         assert!(
             left_width > 0 && right_width > 0,
@@ -2879,7 +2883,9 @@ impl SplitColumns {
             left_x,
             left_width,
             old_number_x,
+            old_mark_x,
             gutter_x,
+            new_mark_x,
             new_number_x,
             right_x,
             right_width,
@@ -3161,25 +3167,26 @@ fn draw_split_single_row(
             );
         }
         SplitLine::Pair(pair) => {
+            let patch = viewer.patch();
             if let Some(left) = pair.left() {
-                draw_left_row(
+                draw_split_pane_row(
                     buffer,
                     Rect::new(columns.left_x, y, columns.left_width, 1),
                     columns.old_number_x,
-                    left,
-                    viewer,
+                    columns.old_mark_x,
+                    SplitPaneRow::from_left(left, patch),
                     is_cursor,
                     is_selected,
                     search,
                 );
             }
             if let Some(right) = pair.right() {
-                draw_right_row(
+                draw_split_pane_row(
                     buffer,
                     Rect::new(columns.right_x, y, columns.right_width, 1),
                     columns.new_number_x,
-                    right,
-                    viewer,
+                    columns.new_mark_x,
+                    SplitPaneRow::from_right(right, patch),
                     is_cursor,
                     is_selected,
                     search,
@@ -3219,6 +3226,7 @@ fn draw_unified_single_row(
     let Some(row) = viewer.unified().rows.get(row_index) else {
         return;
     };
+    let row_mark = crate::indicators::DiffRowMark::of(is_cursor, is_selected);
     let prefix_width = LINE_NUMBER_COLS + 1 + LINE_NUMBER_COLS + 3;
     let (old_text, new_text, marker, marker_fg, base_bg, emphasis_bg, text, syntax, emphasis) =
         match row {
@@ -3324,7 +3332,13 @@ fn draw_unified_single_row(
     let gutter = moonlight::line_on(
         Line::from(vec![
             Span::styled(old_text, Style::new().fg(moonlight::MUTE).bg(base_bg)),
-            Span::styled(" ", Style::new().bg(base_bg)),
+            Span::styled(
+                row_mark.glyph(),
+                Style::new()
+                    .fg(ACCENT)
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(new_text, Style::new().fg(moonlight::MUTE).bg(base_bg)),
             Span::styled(" ", Style::new().bg(base_bg)),
             Span::styled(
@@ -3728,10 +3742,12 @@ fn draw_line_number_and_bg(
     buffer: &mut Buffer,
     code_rect: Rect,
     number_x: u16,
+    mark_x: u16,
     base_bg: Color,
     number_fg: Color,
     line_number: Option<u32>,
     is_cursor: bool,
+    is_selected: bool,
 ) {
     if base_bg != Color::Reset {
         fill_row(buffer, code_rect, Style::new().bg(base_bg));
@@ -3755,6 +3771,16 @@ fn draw_line_number_and_bg(
             style,
         );
     }
+    let mark = crate::indicators::DiffRowMark::of(is_cursor, is_selected);
+    if mark.is_active() {
+        buffer.set_stringn(
+            mark_x,
+            code_rect.y,
+            mark.glyph(),
+            1,
+            moonlight::on(ACCENT, base_bg).add_modifier(Modifier::BOLD),
+        );
+    }
 }
 
 fn format_line_number(number: u32) -> String {
@@ -3771,157 +3797,123 @@ fn blank_line_number() -> String {
     " ".repeat(usize::from(LINE_NUMBER_COLS))
 }
 
-fn draw_left_row(
-    buffer: &mut Buffer,
-    code_rect: Rect,
-    number_x: u16,
-    row: &LeftRow,
-    viewer: &Viewer,
-    is_cursor: bool,
-    is_selected: bool,
-    search: Option<&SearchMatcher>,
-) {
-    match row {
-        LeftRow::Deleted { line, at } => {
-            let base_bg = row_bg(DEL_BG, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                base_bg,
-                moonlight::RED,
-                Some(*line),
-                is_cursor,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                at.emphasis(patch),
-                base_bg,
-                Some(DEL_EMPH_BG),
-                search,
-            );
+#[derive(Clone, Copy)]
+enum SplitPaneRow<'a> {
+    Code {
+        line: u32,
+        text: &'a str,
+        syntax: &'a [TokenSpan],
+        emphasis: &'a [ByteSpan],
+        base_bg: Color,
+        number_fg: Color,
+        emphasis_bg: Option<Color>,
+    },
+    HunkHeader {
+        text: &'a str,
+    },
+}
+
+impl<'a> SplitPaneRow<'a> {
+    fn from_left(row: &'a LeftRow, patch: &'a Patch) -> Self {
+        match row {
+            LeftRow::Deleted { line, at } => Self::Code {
+                line: *line,
+                text: &at.get(patch).text,
+                syntax: at.syntax(patch),
+                emphasis: at.emphasis(patch),
+                base_bg: DEL_BG,
+                number_fg: moonlight::RED,
+                emphasis_bg: Some(DEL_EMPH_BG),
+            },
+            LeftRow::Context { line, at } => Self::context(*line, *at, patch),
+            LeftRow::HunkHeader { text, .. } => Self::HunkHeader { text },
         }
-        LeftRow::Context { line, at } => {
-            let base_bg = row_bg(Color::Reset, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                base_bg,
-                moonlight::MUTE,
-                Some(*line),
-                is_cursor,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                &[],
-                base_bg,
-                None,
-                search,
-            );
+    }
+
+    fn from_right(row: &'a RightRow, patch: &'a Patch) -> Self {
+        match row {
+            RightRow::Added { line, at } => Self::Code {
+                line: *line,
+                text: &at.get(patch).text,
+                syntax: at.syntax(patch),
+                emphasis: at.emphasis(patch),
+                base_bg: ADD_BG,
+                number_fg: moonlight::GREEN,
+                emphasis_bg: Some(ADD_EMPH_BG),
+            },
+            RightRow::Context { line, at } => Self::context(*line, *at, patch),
+            RightRow::HunkHeader { text, .. } => Self::HunkHeader { text },
         }
-        LeftRow::HunkHeader { text, .. } => {
-            let base_bg = moonlight::SURFACE;
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                base_bg,
-                moonlight::CYAN,
-                None,
-                is_cursor,
-            );
-            let shown = sidebar::cut(text, usize::from(code_rect.width));
-            buffer.set_stringn(
-                code_rect.x,
-                code_rect.y,
-                &shown,
-                usize::from(code_rect.width),
-                Style::new().fg(moonlight::CYAN).bg(base_bg),
-            );
+    }
+
+    fn context(line: u32, at: ContextRef, patch: &'a Patch) -> Self {
+        Self::Code {
+            line,
+            text: &at.get(patch).text,
+            syntax: at.syntax(patch),
+            emphasis: &[],
+            base_bg: Color::Reset,
+            number_fg: moonlight::MUTE,
+            emphasis_bg: None,
         }
     }
 }
 
-fn draw_right_row(
+fn draw_split_pane_row(
     buffer: &mut Buffer,
     code_rect: Rect,
     number_x: u16,
-    row: &RightRow,
-    viewer: &Viewer,
+    mark_x: u16,
+    row: SplitPaneRow<'_>,
     is_cursor: bool,
     is_selected: bool,
     search: Option<&SearchMatcher>,
 ) {
     match row {
-        RightRow::Added { line, at } => {
-            let base_bg = row_bg(ADD_BG, is_cursor, is_selected);
+        SplitPaneRow::Code {
+            line,
+            text,
+            syntax,
+            emphasis,
+            base_bg,
+            number_fg,
+            emphasis_bg,
+        } => {
+            let base_bg = row_bg(base_bg, is_cursor, is_selected);
             draw_line_number_and_bg(
                 buffer,
                 code_rect,
                 number_x,
+                mark_x,
                 base_bg,
-                moonlight::GREEN,
-                Some(*line),
+                number_fg,
+                Some(line),
                 is_cursor,
+                is_selected,
             );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
-                &entry.text,
-                at.syntax(patch),
-                at.emphasis(patch),
+                text,
+                syntax,
+                emphasis,
                 base_bg,
-                Some(ADD_EMPH_BG),
+                emphasis_bg,
                 search,
             );
         }
-        RightRow::Context { line, at } => {
-            let base_bg = row_bg(Color::Reset, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                base_bg,
-                moonlight::MUTE,
-                Some(*line),
-                is_cursor,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                &[],
-                base_bg,
-                None,
-                search,
-            );
-        }
-        RightRow::HunkHeader { text, .. } => {
+        SplitPaneRow::HunkHeader { text } => {
             let base_bg = moonlight::SURFACE;
             draw_line_number_and_bg(
                 buffer,
                 code_rect,
                 number_x,
+                mark_x,
                 base_bg,
                 moonlight::CYAN,
                 None,
                 is_cursor,
+                is_selected,
             );
             let shown = sidebar::cut(text, usize::from(code_rect.width));
             buffer.set_stringn(
@@ -5984,6 +5976,284 @@ diff --git a/src/lib.rs b/src/lib.rs
         let plain_columns = SplitColumns::of(plain_diff_area);
         let plain_y = plain_diff_area.y + u16::try_from(plain_pair_offset).unwrap();
         assert_eq!(plain_buf2[(plain_columns.gutter_x, plain_y)].symbol(), "Y");
+    }
+
+    #[test]
+    fn diff_rows_render_gutter_markers_in_unified_and_split_modes_under_colourless() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " fn demo() {\n",
+            "-    old();\n",
+            "+    new();\n",
+            " }\n",
+        );
+        let viewer = Viewer::new(
+            loaded_diff(patch).patch.clone(),
+            "base".to_owned(),
+            "head".to_owned(),
+        );
+
+        let deleted_idx = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::Deleted { .. }))
+            .expect("deleted unified row");
+        let added_idx = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::Added { .. }))
+            .expect("added unified row");
+        let context_idx = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::Context { .. }))
+            .expect("context unified row");
+
+        let wide = Rect::new(0, 0, 60, 4);
+        let mut unified_buf = Buffer::empty(wide);
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            0,
+            &viewer,
+            deleted_idx,
+            true,
+            false,
+            None,
+        );
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            1,
+            &viewer,
+            added_idx,
+            true,
+            false,
+            None,
+        );
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            2,
+            &viewer,
+            context_idx,
+            false,
+            true,
+            None,
+        );
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            3,
+            &viewer,
+            context_idx,
+            true,
+            true,
+            None,
+        );
+
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 0)].symbol(), "▸");
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 0)].bg, DEL_BG);
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 1)].symbol(), "▸");
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 1)].bg, ADD_BG);
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 2)].symbol(), "│");
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 2)].bg, SELECT_BG);
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 3)].symbol(), "◆");
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 3)].bg, SELECT_BG);
+
+        moonlight::Look::Colourless.recolour(&mut unified_buf);
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 0)].symbol(), "▸");
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 1)].symbol(), "▸");
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 2)].symbol(), "│");
+        assert_eq!(unified_buf[(LINE_NUMBER_COLS, 3)].symbol(), "◆");
+        assert!(
+            unified_buf[(LINE_NUMBER_COLS, 2)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        let narrow = Rect::new(0, 0, 9, 1);
+        let mut narrow_buf = Buffer::empty(narrow);
+        draw_unified_single_row(
+            &mut narrow_buf,
+            narrow,
+            0,
+            &viewer,
+            deleted_idx,
+            true,
+            false,
+            None,
+        );
+        assert_eq!(narrow_buf[(LINE_NUMBER_COLS, 0)].symbol(), "▸");
+
+        let split_area = Rect::new(0, 0, 80, 3);
+        let columns = SplitColumns::of(split_area);
+        let pair_idx = viewer
+            .split()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    SplitLine::Pair(pair)
+                        if matches!(pair.left(), Some(LeftRow::Deleted { .. }))
+                            && matches!(pair.right(), Some(RightRow::Added { .. }))
+                )
+            })
+            .expect("split deleted/added pair row");
+        let mut split_buf = Buffer::empty(split_area);
+        draw_split_single_row(
+            &mut split_buf,
+            split_area,
+            columns,
+            0,
+            &viewer,
+            pair_idx,
+            true,
+            false,
+            None,
+            None,
+        );
+        draw_split_single_row(
+            &mut split_buf,
+            split_area,
+            columns,
+            1,
+            &viewer,
+            pair_idx,
+            false,
+            true,
+            None,
+            None,
+        );
+        draw_split_single_row(
+            &mut split_buf,
+            split_area,
+            columns,
+            2,
+            &viewer,
+            pair_idx,
+            true,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(split_buf[(columns.old_mark_x, 0)].symbol(), "▸");
+        assert_eq!(split_buf[(columns.new_mark_x, 0)].symbol(), "▸");
+        assert_eq!(split_buf[(columns.old_mark_x, 0)].bg, DEL_BG);
+        assert_eq!(split_buf[(columns.new_mark_x, 0)].bg, ADD_BG);
+        assert_eq!(split_buf[(columns.old_mark_x, 1)].symbol(), "│");
+        assert_eq!(split_buf[(columns.new_mark_x, 1)].symbol(), "│");
+        assert_eq!(split_buf[(columns.old_mark_x, 2)].symbol(), "◆");
+        assert_eq!(split_buf[(columns.new_mark_x, 2)].symbol(), "◆");
+
+        moonlight::Look::Colourless.recolour(&mut split_buf);
+        assert_eq!(split_buf[(columns.old_mark_x, 0)].symbol(), "▸");
+        assert_eq!(split_buf[(columns.old_mark_x, 1)].symbol(), "│");
+        assert_eq!(split_buf[(columns.old_mark_x, 2)].symbol(), "◆");
+
+        let tight_split = Rect::new(0, 0, SPLIT_HARD_MIN_WIDTH, 1);
+        let tight_cols = SplitColumns::of(tight_split);
+        let mut tight_buf = Buffer::empty(tight_split);
+        draw_split_single_row(
+            &mut tight_buf,
+            tight_split,
+            tight_cols,
+            0,
+            &viewer,
+            pair_idx,
+            true,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(tight_buf[(tight_cols.old_mark_x, 0)].symbol(), "▸");
+        assert_eq!(tight_buf[(tight_cols.new_mark_x, 0)].symbol(), "▸");
+    }
+
+    #[test]
+    fn marked_rows_keep_every_digit_of_a_five_digit_line_number() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -12345,1 +23456,1 @@\n",
+            " fn demo() {}\n",
+        );
+        let viewer = Viewer::new(
+            loaded_diff(patch).patch.clone(),
+            "base".to_owned(),
+            "head".to_owned(),
+        );
+        let unified_row = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::Context { .. }))
+            .expect("context unified row");
+        let split_row = viewer
+            .split()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    SplitLine::Pair(pair) if matches!(pair.left(), Some(LeftRow::Context { .. }))
+                )
+            })
+            .expect("context split row");
+        let area = Rect::new(0, 0, 60, 1);
+        let columns = SplitColumns::of(area);
+        let text = |buffer: &Buffer, from: u16, to: u16| -> String {
+            (from..to).map(|x| buffer[(x, 0)].symbol()).collect()
+        };
+        for (is_cursor, is_selected, mark) in [
+            (false, false, " "),
+            (true, false, "▸"),
+            (false, true, "│"),
+            (true, true, "◆"),
+        ] {
+            let mut unified = Buffer::empty(area);
+            draw_unified_single_row(
+                &mut unified,
+                area,
+                0,
+                &viewer,
+                unified_row,
+                is_cursor,
+                is_selected,
+                None,
+            );
+            assert_eq!(text(&unified, 0, 11), format!("12345{mark}23456"));
+
+            let mut split = Buffer::empty(area);
+            draw_split_single_row(
+                &mut split,
+                area,
+                columns,
+                0,
+                &viewer,
+                split_row,
+                is_cursor,
+                is_selected,
+                None,
+                None,
+            );
+            assert_eq!(
+                text(&split, columns.old_number_x, columns.gutter_x),
+                format!("12345{mark}")
+            );
+            assert_eq!(
+                text(&split, columns.new_mark_x, columns.right_x),
+                format!("{mark}23456")
+            );
+        }
     }
 
     #[test]

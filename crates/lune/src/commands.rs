@@ -12,7 +12,7 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::PullPage;
 use lune_protocol::level::{Levels, Speaks};
 use lune_protocol::unread::Unread;
-use lune_protocol::watch::HostVersion;
+use lune_protocol::watch::{HostVersion, WatchedAfter};
 use luned::api::projects::Held;
 use luned::api::remote::Reached;
 use luned::api::say::Does;
@@ -26,6 +26,7 @@ use prost::Message as _;
 use crate::agreed::{self, Agreed};
 use crate::bridge;
 use crate::daemon::{self, Unreached};
+use crate::doctor;
 use crate::flow;
 use crate::forward_cli;
 use crate::handoff;
@@ -49,6 +50,12 @@ pub enum Command {
                  says so and exits 5"
     )]
     Info,
+    #[command(
+        about = "Check external tools (git, gh, gh auth status, zoxide, eza, and agent harnesses) \
+                 and report luned and lune-mux socket readiness without starting either daemon. \
+                 Exits 1 only when git or a required socket fails"
+    )]
+    Doctor,
     #[command(
         about = "List the agents that run, and the terminal each is in. Where no luned runs, it \
                  says so and exits 5"
@@ -674,6 +681,7 @@ fn version(spelled: &str) -> Result<HostVersion, String> {
 pub fn run(command: &Command, folder: &Path) -> ExitCode {
     match command {
         Command::Info => ask(folder, daemon::info(folder), |said| info(said, folder)),
+        Command::Doctor => doctor::run(folder),
         Command::Update { mux } => update(folder, *mux),
         Command::Agents => ask(folder, daemon::running(folder), agents),
         Command::Watch { after, changes } => {
@@ -1285,17 +1293,17 @@ async fn watch(
     let encoded = match output {
         WatchOutput::Host => {
             let host = match after {
-                None => {
-                    daemon
-                        .snapshot_legacy(luned::ANSWER, LocalWatch::Client)
-                        .await?
-                }
-                Some(seen) => {
-                    daemon
-                        .watching(luned::ANSWER, LocalWatch::Client)?
-                        .once(seen)
-                        .await?
-                }
+                None => daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?,
+                Some(seen) => match daemon
+                    .watching(luned::ANSWER, LocalWatch::Client)?
+                    .once_changes(seen)
+                    .await?
+                {
+                    WatchedAfter::Host(host) => host,
+                    WatchedAfter::Unchanged => {
+                        daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?
+                    }
+                },
             };
             host.into_host().encode_to_vec()
         }

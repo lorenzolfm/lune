@@ -1,144 +1,10 @@
 import Dispatch
 import Foundation
 import LunePhone
+import Observation
 import Testing
 
 @testable import Lune
-
-nonisolated private final class FakeTerminalKey: TerminalKey, @unchecked Sendable {
-    private let hostName: String
-    private let keyValue: String
-
-    init(machine: String, visitKey: String) {
-        self.hostName = machine
-        self.keyValue = visitKey
-        super.init(noHandle: .init())
-    }
-
-    required init(unsafeFromHandle handle: UInt64) {
-        self.hostName = ""
-        self.keyValue = ""
-        super.init(unsafeFromHandle: handle)
-    }
-
-    override func machine() -> String { hostName }
-    override func visitKey() -> String { keyValue }
-}
-
-nonisolated private final class FakeVisits: Visits, @unchecked Sendable {
-    private let items: [Visit]
-
-    init(items: [Visit] = []) {
-        self.items = items
-        super.init(noHandle: .init())
-    }
-
-    required init(unsafeFromHandle handle: UInt64) {
-        self.items = []
-        super.init(unsafeFromHandle: handle)
-    }
-
-    override func listed() -> [Visit] { items }
-
-    override func noted(terminal: TerminalKey, at seenAt: Date) -> Visits {
-        var next = items.filter {
-            $0.machine != terminal.machine() || $0.terminal != terminal.visitKey()
-        }
-        next.append(Visit(machine: terminal.machine(), terminal: terminal.visitKey(), at: seenAt))
-        return FakeVisits(items: next)
-    }
-}
-
-nonisolated final class LockedBox<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Value
-
-    init(_ value: Value) {
-        self.value = value
-    }
-
-    func withLock<Result>(_ body: (inout Value) -> Result) -> Result {
-        lock.lock()
-        defer { lock.unlock() }
-        return body(&value)
-    }
-}
-
-nonisolated private func sampleProjectTag(id: UInt64 = 1, name: String = "lune") -> ProjectTag {
-    ProjectTag(id: id, name: name, colour: .blue)
-}
-
-nonisolated private func samplePlaced(projectID: UInt64 = 1, worktree: UInt64 = 10) -> Placed {
-    Placed(project: sampleProjectTag(id: projectID), worktree: worktree, worktreeName: "main")
-}
-
-nonisolated private func sampleFlowEntry(
-    machine: String = "mac",
-    projectID: UInt64 = 1,
-    worktree: UInt64 = 10,
-    state: FlowState = .waitingInteractive,
-    detail: String? = "step 1",
-    since: Date? = Date(timeIntervalSince1970: 100),
-    terminal: TerminalKey? = nil
-) -> FlowEntry {
-    FlowEntry(
-        machine: machine,
-        project: sampleProjectTag(id: projectID),
-        worktree: worktree,
-        worktreeName: "feature",
-        flow: Flow(
-            harness: .claudeCode,
-            harnessNext: nil,
-            flowName: "pr",
-            progress: "1/3",
-            activeView: nil,
-            since: since,
-            badge: "running",
-            state: state,
-            detail: detail,
-            controls: [],
-            interactive: false),
-        terminal: terminal)
-}
-
-nonisolated private func sampleNeed(terminal: TerminalKey? = nil) -> Need {
-    Need(
-        id: 1,
-        machine: "mac",
-        project: "lune",
-        what: "approve",
-        action: "run",
-        since: Date(timeIntervalSince1970: 100),
-        terminal: terminal)
-}
-
-nonisolated private func sampleAgent(
-    machine: String = "mac",
-    pid: UInt32 = 42,
-    startedAt: Date? = Date(timeIntervalSince1970: 50),
-    harness: Harness? = .claudeCode,
-    sessionCostMicroUsd: UInt64? = nil,
-    terminal: TerminalKey? = nil,
-    name: String = "claude",
-    placed: Placed? = samplePlaced(),
-    status: Status = .waiting(why: .permission, message: "Approve?"),
-    mark: Mark = .waiting,
-    since: Date? = Date(timeIntervalSince1970: 100)
-) -> Agent {
-    Agent(
-        machine: machine,
-        pid: pid,
-        startedAt: startedAt,
-        harness: harness,
-        sessionCostMicroUsd: sessionCostMicroUsd,
-        terminal: terminal,
-        name: name,
-        placed: placed,
-        status: status,
-        mark: mark,
-        since: since,
-        seated: true)
-}
 
 @MainActor
 struct LunePerformanceTests {
@@ -365,6 +231,114 @@ struct LunePerformanceTests {
             luned.unwatch()
             #expect(writeCount.withLock { $0 } == 1)
             #expect(persistedKeys.withLock { $0 } == ["4-999"])
+        }
+    }
+}
+
+extension LunePerformanceTests {
+    private func gatheredLuned(_ model: Model, defaults: UserDefaults) async -> Luned {
+        let luned = Luned(
+            defaults: defaults,
+            visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
+            gatherWindow: .milliseconds(20),
+            initialVisits: FakeVisits(),
+            gatherCompute: { _ in model })
+        try? luned.add("mac")
+        await luned.waitForGather()
+        return luned
+    }
+
+    @Test func aTerminalIsReadOnceAndNotAtAllAgainstItself() {
+        let terminal = FakeTerminalKey(machine: "mac", visitKey: "1-100")
+        let model = Model(
+            machines: [],
+            inbox: [sampleAgent(terminal: terminal)],
+            flows: [sampleFlowEntry(terminal: terminal)],
+            needs: [sampleNeed(terminal: terminal)],
+            subscriptions: [])
+        #expect(sameModel(model, model))
+        #expect(terminal.machineCalls == 0)
+        #expect(terminal.visitKeyCalls == 0)
+
+        let named = TerminalID(FakeTerminalKey(machine: "mac", visitKey: "1-100"))
+        #expect(terminal.terminalID == named)
+        #expect(terminal.terminalID == named)
+        #expect(terminal.machineCalls == 1)
+        #expect(terminal.visitKeyCalls == 1)
+    }
+
+    @Test func terminalsInDifferentObjectsCompareByWhatTheyName() {
+        func model(_ visitKey: String?) -> Model {
+            let terminal = visitKey.map { FakeTerminalKey(machine: "mac", visitKey: $0) }
+            return Model(
+                machines: [], inbox: [sampleAgent(terminal: terminal)], flows: [], needs: [],
+                subscriptions: [])
+        }
+        #expect(sameModel(model("1-100"), model("1-100")))
+        #expect(!sameModel(model("1-100"), model("1-200")))
+        #expect(!sameModel(model("1-100"), model(nil)))
+        #expect(sameModel(model(nil), model(nil)))
+    }
+
+    @Test func lookupsFindTheFirstMatchAndNothingOnceTheModelIsGone() async {
+        await withIsolatedDefaults { defaults in
+            let fixture = makeLookupParityFixture()
+            let luned = await gatheredLuned(fixture.model, defaults: defaults)
+
+            #expect(luned.agent(at: fixture.dupKeyA)?.name == "first-agent")
+            #expect(luned.agent(at: fixture.dupKeyB)?.name == "first-agent")
+            #expect(luned.agent(at: fixture.unseatedKey) == nil)
+            #expect(luned.agent(at: fixture.otherKey)?.name == "other-agent")
+            #expect(luned.agent(at: fixture.missingKey) == nil)
+            #expect(luned.worktree(10, on: "mac")?.name == "first-10")
+            #expect(luned.worktree(20, on: "mac")?.name == "beta-20")
+            #expect(luned.worktree(10, on: "linux")?.name == "linux-10")
+            #expect(luned.worktree(99, on: "mac") == nil)
+            #expect(luned.worktree(10, on: "missing") == nil)
+
+            luned.remove("mac")
+            #expect(luned.model == nil)
+            #expect(luned.hasModel == false)
+            #expect(luned.machineNames.isEmpty)
+            #expect(luned.agent(at: fixture.dupKeyA) == nil)
+            #expect(luned.worktree(10, on: "mac") == nil)
+        }
+    }
+
+    @Test func lookupsAcrossManyWorktreesReadEachTerminalOnce() async {
+        await withIsolatedDefaults { defaults in
+            let fixture = makeMultiWorktreeFixture()
+            let luned = await gatheredLuned(fixture.model, defaults: defaults)
+
+            for _ in 0..<3 {
+                for (terminal, target) in zip(fixture.terminals, fixture.worktreeTargets) {
+                    #expect(luned.agent(at: terminal)?.name == "agent-\(target.id)")
+                    #expect(luned.worktree(target.id, on: target.machine)?.id == target.id)
+                }
+            }
+            #expect(fixture.terminals.count == 200)
+            #expect(fixture.terminals.allSatisfy { $0.machineCalls == 1 })
+            #expect(fixture.terminals.allSatisfy { $0.visitKeyCalls == 1 })
+        }
+    }
+
+    @Test func aNewModelWakesWhoeverLookedUpAnAgent() async {
+        await withIsolatedDefaults { defaults in
+            let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-999")
+            let luned = makeSawTestLuned(defaults: defaults, terminal: terminal)
+            try? luned.add("mac")
+            await luned.waitForGather()
+
+            let wakes = LockedBox<Int>(0)
+            withObservationTracking {
+                #expect(luned.agent(at: terminal)?.mark == .finished)
+            } onChange: {
+                wakes.withLock { $0 += 1 }
+            }
+            luned.saw(terminal)
+            await luned.waitForGather()
+            #expect(wakes.withLock { $0 } == 1)
+            #expect(luned.agent(at: terminal)?.mark == .idle)
         }
     }
 }

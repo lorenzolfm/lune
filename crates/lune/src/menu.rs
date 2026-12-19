@@ -1107,6 +1107,14 @@ impl Typing {
         }
     }
 
+    fn harness_error(&self, harness: Harness) -> Option<String> {
+        match self {
+            Typing::FlowPrompt { .. } => FlowHarness::of(harness).err(),
+            Typing::Link { kind, .. } => Pulls::of(kind.pull(), harness).err(),
+            Typing::Machine | Typing::Branch(_) | Typing::Rename(_) => None,
+        }
+    }
+
     fn typed(self, typed: &str, on: &Machine, harness: Harness) -> Entered {
         let renamed = |rename: Rename| Entered::Done(Done::Rename(on.clone(), rename));
         match self {
@@ -1642,6 +1650,11 @@ impl Prompt {
     #[must_use]
     pub fn launches_agent(&self) -> bool {
         self.typing.launches_agent()
+    }
+
+    #[must_use]
+    pub fn harness_error(&self, harness: Harness) -> Option<String> {
+        self.typing.harness_error(harness)
     }
 
     #[must_use]
@@ -4807,7 +4820,13 @@ impl InteractiveMenu {
                     Span::raw(" "),
                     Span::styled(typed, Style::new().fg(ACCENT)),
                 ])];
-                body.extend(says_lines(prompt.says(), width));
+                let harness_error = prompt.harness_error(keys.agent.harness());
+                let says = match (prompt.says(), harness_error.as_deref()) {
+                    (Says::Wrong(wrong), _) => Says::Wrong(wrong),
+                    (_, Some(why)) => Says::Wrong(why),
+                    (Says::Hint(hint), None) => Says::Hint(hint),
+                };
+                body.extend(says_lines(says, width));
                 if prompt.launches_agent() {
                     spots.add(
                         body.len(),
@@ -6675,7 +6694,7 @@ fn all_keys_line(inner: usize) -> Line<'static> {
     keys_line_of(&ALL_KEYS.to_string(), 1, ALL_KEYS_DOES, inner)
 }
 
-fn agent_line(agent: Picked, inner: usize) -> Line<'static> {
+pub(crate) fn agent_line(agent: Picked, inner: usize) -> Line<'static> {
     let name = agents::name(agent.harness());
     let view = match agent {
         Picked::ByView(_) => Some(VIEW_S),
@@ -10758,6 +10777,48 @@ mod tests {
                 pulls: Pulls::ship(FlowHarness::ClaudeCode, ShipReviewSkills::Default),
             }
         );
+    }
+
+    #[test]
+    fn ship_prompt_and_review_link_allow_codex_and_tab_preserves_input() {
+        let tab = KeyEvent::from(KeyCode::Tab);
+        let draw_text = |menu: &InteractiveMenu| {
+            let area = Rect::new(0, 0, 72, 16);
+            let mut buffer = Buffer::empty(area);
+            let _ = menu.draw(&mut buffer, area, UNIX_EPOCH);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (lead, key) in [('s', 'p'), ('s', 'l'), ('r', 'l')] {
+            let (menu, _) = stays(open_menu(
+                view_row(),
+                Some(lead),
+                Picked::ByYou(Harness::Codex),
+            ));
+            let (menu, _) = stays(menu.key(&char(key)));
+            let rendered = draw_text(&menu);
+            assert!(
+                !rendered.contains("no flow runs on codex"),
+                "({lead} {key}) should allow Codex upfront:\n{rendered}"
+            );
+            let (mut menu, _) = stays(menu.key(&char('a')));
+            menu.paste("bc");
+            let (menu, wants) = stays(menu.key(&tab));
+            assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
+            assert!(
+                matches!(
+                    &menu.stage,
+                    InteractiveStage::Typing { prompt, .. } if prompt.typed() == "abc"
+                ),
+                "({lead} {key}) Tab preserves typed input"
+            );
+        }
     }
 
     #[test]
