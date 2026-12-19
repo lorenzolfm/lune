@@ -90,6 +90,13 @@ nonisolated final class AudioCapture: @unchecked Sendable {
     private let startSession: StartSession
     private var stage: Stage = .stopped
 
+    private var activeID: UInt64? {
+        switch stage {
+        case .stopped: nil
+        case .recording(let sessionID, _), .finishing(let sessionID, _): sessionID
+        }
+    }
+
     init(
         queue: DispatchQueue = AudioCapture.sharedQueue,
         startSession: @escaping StartSession = AudioCapture.liveStart
@@ -123,38 +130,41 @@ nonisolated final class AudioCapture: @unchecked Sendable {
         }
     }
 
-    func finish(sessionID: UInt64? = nil) {
-        queue.async { self.finishOnQueue(sessionID: sessionID) }
+    func finish(sessionID: UInt64) async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.finishOnQueue(sessionID: sessionID)
+                continuation.resume()
+            }
+        }
     }
 
-    func cancel(sessionID: UInt64? = nil) {
-        queue.async { self.cancelOnQueue(sessionID: sessionID) }
+    func cancel(sessionID: UInt64) {
+        queue.async {
+            guard self.activeID == sessionID else { return }
+            self.tearDownOnQueue()
+        }
     }
 
     private func startOnQueue(sessionID: UInt64, onEvent: @escaping EventHandler) throws {
-        cancelOnQueue(sessionID: nil)
+        tearDownOnQueue()
         let handle = try startSession(onEvent)
         stage = .recording(sessionID: sessionID, handle: handle)
     }
 
-    private func finishOnQueue(sessionID: UInt64?) {
-        guard case .recording(let activeID, let handle) = stage else { return }
-        if let sessionID, activeID != sessionID { return }
-        stage = .finishing(sessionID: activeID, handle: handle)
+    private func finishOnQueue(sessionID: UInt64) {
+        guard case .recording(sessionID, let handle) = stage else { return }
+        stage = .finishing(sessionID: sessionID, handle: handle)
         handle.finish()
     }
 
-    private func cancelOnQueue(sessionID: UInt64?) {
-        switch stage {
+    private func tearDownOnQueue() {
+        let ending = stage
+        stage = .stopped
+        switch ending {
         case .stopped: return
-        case .recording(let activeID, let handle):
-            if let sessionID, activeID != sessionID { return }
-            stage = .stopped
-            handle.cancel()
-        case .finishing(let activeID, let handle):
-            if let sessionID, activeID != sessionID { return }
-            stage = .stopped
-            handle.cancelFinishing()
+        case .recording(_, let handle): handle.cancel()
+        case .finishing(_, let handle): handle.cancelFinishing()
         }
     }
 

@@ -34,45 +34,36 @@ struct VoiceDictationTests {
         }
     }
 
-    @Test func startAndStopRunOffMainThreadAndReturnImmediately() async {
+    @Test func startAndStopReturnWhileAudioWorkIsHeldOffTheMainThread() async {
         let queue = DispatchQueue(
             label: "com.lorenzolfm.lune.tests.voice.offmain", qos: .userInitiated)
-        let startDone = DispatchSemaphore(value: 0)
-        let stopDone = DispatchSemaphore(value: 0)
+        let releaseStart = DispatchSemaphore(value: 0)
+        let releaseStop = DispatchSemaphore(value: 0)
         let offMain = LockedBox<[Bool]>([])
 
         let dictation = makeDictation(queue: queue) { _ in
             offMain.withLock { $0.append(!Thread.isMainThread) }
-            Thread.sleep(forTimeInterval: 0.12)
-            startDone.signal()
+            releaseStart.wait()
             return CaptureHandle(cancel: {
                 offMain.withLock { $0.append(!Thread.isMainThread) }
-                Thread.sleep(forTimeInterval: 0.12)
-                stopDone.signal()
+                releaseStop.wait()
             })
         }
         let outbox = Outbox()
-        let clock = ContinuousClock()
 
-        let toggleElapsed = clock.measure {
-            dictation.toggle(into: outbox)
-        }
-        #expect(toggleElapsed < .milliseconds(50))
-        #expect(dictation.isActive)
-        #expect(!dictation.isListening)
+        dictation.toggle(into: outbox)
+        await waitUntil { !offMain.withLock { $0.isEmpty } }
+        #expect(dictation.state == .starting)
 
-        await signalled(startDone)
+        releaseStart.signal()
         await waitUntil { dictation.isListening }
         #expect(dictation.isListening)
 
-        let stopElapsed = clock.measure {
-            dictation.stop()
-        }
-        #expect(stopElapsed < .milliseconds(50))
-        #expect(!dictation.isActive)
-        #expect(!dictation.isListening)
+        dictation.stop()
+        #expect(dictation.state == .idle)
 
-        await signalled(stopDone)
+        releaseStop.signal()
+        await drain(queue)
         #expect(offMain.withLock { $0 } == [true, true])
     }
 
@@ -263,6 +254,7 @@ extension VoiceDictationTests {
             label: "com.lorenzolfm.lune.tests.voice.finish", qos: .userInitiated)
         let emitter = LockedBox<AudioCapture.EventHandler?>(nil)
         let finishDone = DispatchSemaphore(value: 0)
+        let releaseFinish = DispatchSemaphore(value: 0)
         let events = LockedBox<[String]>([])
 
         let dictation = makeDictation(queue: queue) { onEvent in
@@ -270,8 +262,8 @@ extension VoiceDictationTests {
             return CaptureHandle(
                 finish: {
                     events.withLock { $0.append("finish-\(!Thread.isMainThread)") }
-                    Thread.sleep(forTimeInterval: 0.08)
                     finishDone.signal()
+                    releaseFinish.wait()
                 },
                 cancel: {
                     events.withLock { $0.append("cancel-\(!Thread.isMainThread)") }
@@ -287,14 +279,13 @@ extension VoiceDictationTests {
         dictation.toggle(into: outbox)
         await waitUntil { dictation.isListening }
 
-        let clock = ContinuousClock()
-        let finishElapsed = clock.measure {
-            dictation.toggle(into: outbox)
-        }
-        #expect(finishElapsed < .milliseconds(50))
+        dictation.toggle(into: outbox)
         #expect(dictation.state == .finishing)
 
         await signalled(finishDone)
+        try? await Task.sleep(for: .milliseconds(800))
+        #expect(dictation.state == .finishing)
+        releaseFinish.signal()
         let sendEvent = emitter.withLock { $0 }
         sendEvent?(.transcript("world", isFinal: true))
         #expect(outbox.typed == "hello world")
@@ -340,5 +331,40 @@ extension VoiceDictationTests {
         await waitUntil { failing.notice != nil }
         #expect(!failing.isActive)
         #expect(failing.notice == DictationNotice(message: VoiceStartError.unavailable.message))
+    }
+
+    @Test func captureThatFailsBeforeListeningBeginsShowsWhyAndReleasesTheMicrophone() async {
+        let queue = DispatchQueue(
+            label: "com.lorenzolfm.lune.tests.voice.early-failure", qos: .userInitiated)
+        let emitter = LockedBox<AudioCapture.EventHandler?>(nil)
+        let startEntered = DispatchSemaphore(value: 0)
+        let releaseStart = DispatchSemaphore(value: 0)
+        let stopCount = LockedBox<Int>(0)
+
+        let dictation = makeDictation(queue: queue) { onEvent in
+            emitter.withLock { $0 = onEvent }
+            startEntered.signal()
+            releaseStart.wait()
+            return CaptureHandle(cancel: {
+                stopCount.withLock { $0 += 1 }
+            })
+        }
+        let outbox = Outbox()
+        outbox.typed = "hello"
+
+        dictation.toggle(into: outbox)
+        await signalled(startEntered)
+        let sendEvent = emitter.withLock { $0 }
+        sendEvent?(.transcript("world", isFinal: false))
+        sendEvent?(.failed("gone"))
+        #expect(dictation.state == .starting)
+
+        releaseStart.signal()
+        await waitUntil { !dictation.isActive }
+        await drain(queue)
+
+        #expect(outbox.typed == "hello world")
+        #expect(dictation.notice == DictationNotice(message: "Dictation stopped: gone"))
+        #expect(stopCount.withLock { $0 } == 1)
     }
 }

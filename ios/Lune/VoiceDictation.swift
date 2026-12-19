@@ -17,7 +17,7 @@ nonisolated struct DictationNotice: Equatable, Sendable {
 final class VoiceDictation {
     private enum Phase {
         case idle(notice: DictationNotice?)
-        case starting(id: UInt64, task: Task<Void, Never>)
+        case starting(id: UInt64, task: Task<Void, Never>, early: [VoiceEvent])
         case listening(id: UInt64, baseText: String)
         case finishing(id: UInt64, baseText: String, timeout: Task<Void, Never>)
     }
@@ -72,7 +72,7 @@ final class VoiceDictation {
     }
 
     private func isStarting(_ sessionID: UInt64) -> Bool {
-        if case .starting(let activeID, _) = phase, activeID == sessionID { true } else { false }
+        if case .starting(let activeID, _, _) = phase, activeID == sessionID { true } else { false }
     }
 
     private func start(into outbox: Outbox) {
@@ -99,7 +99,7 @@ final class VoiceDictation {
             }
             await self.beginCapture(sessionID: sessionID, into: outbox)
         }
-        phase = .starting(id: sessionID, task: task)
+        phase = .starting(id: sessionID, task: task, early: [])
     }
 
     private func failStart(_ notice: DictationNotice) {
@@ -117,7 +117,7 @@ final class VoiceDictation {
             try await capture.start(sessionID: sessionID) { [weak self] event in
                 self?.handle(event, sessionID: sessionID, into: outbox)
             }
-            guard !Task.isCancelled, isStarting(sessionID) else {
+            guard !Task.isCancelled, case .starting(sessionID, _, let early) = phase else {
                 capture.cancel(sessionID: sessionID)
                 return
             }
@@ -128,6 +128,7 @@ final class VoiceDictation {
             phase = .listening(id: sessionID, baseText: outbox.typed)
             precondition(isListening)
             AccessibilityNotification.Announcement("Dictation listening").post()
+            for event in early { handle(event, sessionID: sessionID, into: outbox) }
         } catch {
             capture.cancel(sessionID: sessionID)
             guard !Task.isCancelled, isStarting(sessionID) else { return }
@@ -139,8 +140,8 @@ final class VoiceDictation {
     }
 
     private func beginFinish(sessionID: UInt64, baseText: String) {
-        capture.finish(sessionID: sessionID)
-        let timeout = Task { [weak self] in
+        let timeout = Task { [weak self, capture] in
+            await capture.finish(sessionID: sessionID)
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, let self else { return }
             if case .finishing(let activeID, _, _) = self.phase, activeID == sessionID {
@@ -159,6 +160,10 @@ final class VoiceDictation {
     }
 
     private func handle(_ event: VoiceEvent, sessionID: UInt64, into outbox: Outbox) {
+        if case .starting(sessionID, let task, let early) = phase {
+            phase = .starting(id: sessionID, task: task, early: early + [event])
+            return
+        }
         guard let (baseText, isFinishing) = activeSession(sessionID) else { return }
         guard !outbox.locked else {
             endCapture(notice: nil)
@@ -181,7 +186,7 @@ final class VoiceDictation {
     private func endCapture(notice: DictationNotice?) {
         switch phase {
         case .idle: return
-        case .starting(let id, let task):
+        case .starting(let id, let task, _):
             task.cancel()
             capture.cancel(sessionID: id)
         case .listening(let id, _):
