@@ -17,6 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
 use crate::actions::{Chord, PressedKey};
+use crate::agents;
 use crate::brief::{self, Asking, BoxRoom};
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
@@ -38,6 +39,8 @@ const STOPPED: &str = "stopped: the agent was ended where it was";
 
 const RAN_PREFIX_CELLS: usize = 4;
 
+const AGENT_ROOM_MIN: usize = 4;
+
 const TALK_MAX: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +55,7 @@ pub enum Mouse {
 pub enum Keyed {
     Nothing,
     Send,
+    SwitchAgent,
     Copy(Excerpt),
     Dismiss,
 }
@@ -725,6 +729,10 @@ impl Ask {
         }
     }
 
+    fn switches_agent(&self) -> bool {
+        !self.turning() && matches!(&self.mode, AskMode::General { pinned: None, .. })
+    }
+
     pub fn key(&mut self, key: &PressedKey) -> Keyed {
         let bare = key.modifiers().is_empty();
         let control = key.modifiers() == KeyModifiers::CONTROL;
@@ -734,6 +742,10 @@ impl Ask {
         {
             self.clear_selection();
             return Keyed::Dismiss;
+        }
+        if key.is_press() && key.code() == KeyCode::Tab && bare && self.switches_agent() {
+            self.clear_selection();
+            return Keyed::SwitchAgent;
         }
         match self.edit_key(key) {
             Edited::Send => Keyed::Send,
@@ -802,10 +814,17 @@ impl Ask {
                 pinned,
                 turned,
             } => {
-                let harness = pinned.as_ref().map_or_else(
-                    || CommandHarness::from_picked(picked),
-                    |pinned| pinned.harness,
-                );
+                let harness = match pinned.as_ref() {
+                    Some(pinned) => pinned.harness,
+                    None => match CommandHarness::from_picked(picked) {
+                        Ok(harness) => harness,
+                        Err(why) => {
+                            self.typed = words;
+                            self.talk.push(Said::Wrong(format!("ask: {why}")));
+                            return None;
+                        }
+                    },
+                };
                 let turn = Turn::after(*turned);
                 let asked = Asked::general(
                     cwd,
@@ -864,7 +883,15 @@ impl Ask {
                 };
                 match &mut self.mode {
                     AskMode::General { pinned, .. } => {
-                        let harness = CommandHarness::from_picked(runner);
+                        let harness = match CommandHarness::from_picked(runner) {
+                            Ok(harness) => harness,
+                            Err(why) => {
+                                self.talk.push(Said::Wrong(format!(
+                                    "ask: this session is not kept: {why}"
+                                )));
+                                return;
+                            }
+                        };
                         turn.harness = harness.harness();
                         *pinned = Some(GeneralSession {
                             session: id,
@@ -1088,15 +1115,29 @@ impl Ask {
         self.drawn = DrawnAsk::Unshown;
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        over: Rect,
+        picked: Harness,
+        wall: SystemTime,
+    ) -> Cadence {
         let mut cadence = Cadence::default();
         let Some(box_room) = BoxRoom::of(over) else {
             self.unshown();
             return cadence;
         };
         let (inner, room) = (box_room.inner(), box_room.room());
+        let switches = self.switches_agent();
+        let unsupported = switches
+            .then(|| CommandHarness::from_picked(picked).err())
+            .flatten();
+        let mut footer = vec![Line::default()];
         let mut keys = if self.turning() {
             vec![(Hint::Esc, "Close")]
+        } else if let Some(why) = &unsupported {
+            footer.extend(menu::says_lines(menu::Says::Wrong(why), inner));
+            vec![(Hint::Tab, "Switch"), (Hint::Esc, "Close")]
         } else {
             vec![
                 (Hint::Enter, "Send"),
@@ -1107,12 +1148,15 @@ impl Ask {
         if self.has_reply() {
             keys.insert(keys.len() - 1, (Hint::Alt('y'), "Copy"));
         }
+        if switches && (unsupported.is_some() || room >= AGENT_ROOM_MIN) {
+            footer.push(menu::agent_line(agents::Picked::ByYou(picked), inner));
+        }
         let (keys_line, spots) = menu::keyed(inner, &keys);
-        let footer = [Line::default(), keys_line];
+        footer.push(keys_line);
         let body_rows_max = room.saturating_sub(footer.len());
         let mut body = self.body(inner, body_rows_max, true, sidebar::frame(wall));
-        let kept_spinner = inner > 0 && body.truncate(body_rows_max);
-        if room >= 2 {
+        let kept_spinner = body.truncate(body_rows_max) && inner > 0;
+        if room >= footer.len() {
             assert!(
                 body.rows.len() + footer.len() <= room,
                 "ask overlay body and footer fit in room"
@@ -1580,7 +1624,12 @@ mod tests {
         for row in area.rows() {
             buffer.set_string(row.x, row.y, "z".repeat(usize::from(width)), Style::new());
         }
-        ask.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        ask.draw(
+            &mut buffer,
+            area,
+            Harness::ClaudeCode,
+            SystemTime::UNIX_EPOCH,
+        );
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != "z") {
             assert!(
                 moonlight::all().contains(&cell.fg),
@@ -1609,7 +1658,7 @@ mod tests {
 
     fn reversed_cells(ask: &mut Ask, area: Rect, wall: SystemTime) -> Vec<(u16, u16)> {
         let mut buffer = Buffer::empty(area);
-        ask.draw(&mut buffer, area, wall);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, wall);
         let mut cells = Vec::new();
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
@@ -1673,11 +1722,12 @@ mod tests {
         assert_eq!(ask.key(&line_back), Keyed::Nothing);
         typed(&mut ask, "close bipa and elo");
         assert_eq!(
-            shown(&mut ask, 50, 7)[1..6],
+            shown(&mut ask, 50, 6),
             [
                 "╭─ Ask ────────────────────────────── lune/main ─╮",
                 "│ › close bipa and elo_                          │",
                 "│                                                │",
+                "│ \u{ec82} claude  <TAB> another agent                  │",
                 "│ <ENTER> Send  <Alt r> Dictate  <ESC> Close     │",
                 "╰────────────────────────────────────────────────╯",
             ]
@@ -1817,7 +1867,7 @@ mod tests {
         }));
         ask.talk.push(Said::Agent("Opened six tabs.".to_owned()));
         assert_eq!(
-            shown(&mut ask, 40, 9),
+            shown(&mut ask, 40, 10),
             [
                 "╭─ Ask ──────────────────── lune/main ─╮",
                 "│ …                                    │",
@@ -1826,6 +1876,7 @@ mod tests {
                 "│                                      │",
                 "│ › _                                  │",
                 "│                                      │",
+                "│ \u{ec82} claude  <TAB> another agent        │",
                 "│ <ENTER>/<Alt r>/<Alt y>/<ESC>        │",
                 "╰──────────────────────────────────────╯",
             ]
@@ -1840,7 +1891,7 @@ mod tests {
                 AskMode::Review(_) => panic!("expected general ask"),
             }
         }
-        let top = |ask: &mut Ask| shown(ask, 40, 7)[1].clone();
+        let top = |ask: &mut Ask| shown(ask, 40, 6)[0].clone();
         let mut view = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         assert_eq!(view.works, Works::Here(PathBuf::from("/w/lune/main")));
         let row = "is view lune:4, in /w/lune/main, on branch feat/ask: \"this\"";
@@ -2148,7 +2199,7 @@ mod tests {
         let mut paint = |width: u16, height: u16| {
             let area = Rect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(area);
-            ask.draw(&mut buffer, area, drawn.system)
+            ask.draw(&mut buffer, area, Harness::ClaudeCode, drawn.system)
         };
         assert_eq!(
             paint(50, 4).wait(drawn, drawn),
@@ -2191,7 +2242,12 @@ mod tests {
         typed(&mut ask, "follow up");
         let area = Rect::new(0, 0, 36, 16);
         let mut buffer = Buffer::empty(area);
-        ask.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        ask.draw(
+            &mut buffer,
+            area,
+            Harness::ClaudeCode,
+            SystemTime::UNIX_EPOCH,
+        );
         let (hit, text) = (drawn_body(&ask).hit(), drawn_body(&ask).text().rect());
 
         let command_y = text.y + 1;
@@ -2351,7 +2407,12 @@ mod tests {
         });
         let area = Rect::new(0, 0, 36, 9);
         let mut buffer = Buffer::empty(area);
-        ask.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        ask.draw(
+            &mut buffer,
+            area,
+            Harness::ClaudeCode,
+            SystemTime::UNIX_EPOCH,
+        );
         let text = drawn_body(&ask).text().rect();
         assert_eq!(buffer[(text.x, text.y)].symbol(), "…");
         assert_eq!(
@@ -2392,7 +2453,12 @@ mod tests {
         ask.heard(turn, Heard::Ended(Ok(())));
         let area = Rect::new(0, 0, 36, 9);
         let mut buffer = Buffer::empty(area);
-        ask.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        ask.draw(
+            &mut buffer,
+            area,
+            Harness::ClaudeCode,
+            SystemTime::UNIX_EPOCH,
+        );
         let text = drawn_body(&ask).text().rect();
         let denied_y = (text.y..text.bottom())
             .find(|&y| buffer[(text.x + 2, y)].symbol() == "✗")
@@ -2602,6 +2668,133 @@ mod tests {
     }
 
     #[test]
+    fn general_ask_box_warns_upfront_for_unsupported_harnesses_and_switches_on_tab() {
+        for unsupported in [Harness::Codex, Harness::Antigravity] {
+            let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+            let area = Rect::new(0, 0, 72, 12);
+            let mut buffer = Buffer::empty(area);
+            ask.draw(&mut buffer, area, unsupported, SystemTime::UNIX_EPOCH);
+            let text = (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("claude") && text.contains("pi"),
+                "upfront notice names supported harnesses:\n{text}"
+            );
+            assert!(
+                text.contains(unsupported.program()),
+                "upfront notice names active unsupported harness:\n{text}"
+            );
+            assert!(
+                text.contains("<TAB>"),
+                "upfront notice shows Tab harness switcher:\n{text}"
+            );
+
+            typed(&mut ask, "status?");
+            let mut turns = None;
+            assert!(
+                ask.prepare_turn(&mut turns, Marked::default(), unsupported)
+                    .is_none(),
+                "prepare_turn refuses unsupported harness instead of spawning claude"
+            );
+            assert_eq!(ask.typed, "status?", "typed input is preserved on refusal");
+            assert_eq!(
+                ask.key(&key(KeyCode::Tab)),
+                Keyed::SwitchAgent,
+                "Tab requests switching agent in unpinned general ask"
+            );
+            assert_eq!(ask.typed, "status?", "Tab preserves typed input");
+            assert!(
+                ask.prepare_turn(&mut turns, Marked::default(), Harness::Pi)
+                    .is_some(),
+                "sending succeeds after switching to a supported harness"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unstarted_ask_names_the_agent_tab_switches_and_a_started_one_does_not() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let said = |ask: &mut Ask, picked| {
+            let area = Rect::new(0, 0, 72, 12);
+            let mut buffer = Buffer::empty(area);
+            ask.draw(&mut buffer, area, picked, SystemTime::UNIX_EPOCH);
+            buffer
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+        for picked in Harness::ALL {
+            let drawn = said(&mut ask, picked);
+            assert!(drawn.contains(picked.program()), "{drawn}");
+            assert!(drawn.contains("<TAB>"), "{drawn}");
+        }
+
+        typed(&mut ask, "status?");
+        let mut turns = None;
+        let turn = ask
+            .prepare_turn(&mut turns, Marked::default(), Harness::Pi)
+            .expect("pi runs a general ask")
+            .turn;
+        assert_eq!(ask.key(&key(KeyCode::Tab)), Keyed::Nothing);
+        assert!(!said(&mut ask, Harness::Pi).contains("<TAB>"));
+        let id = SessionId::parse("7c221111-2222-4333-8444-555555555555").unwrap();
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id,
+                runner: Harness::Pi,
+            }),
+        );
+        ask.heard(turn, Heard::Ended(Ok(())));
+        assert_eq!(ask.key(&key(KeyCode::Tab)), Keyed::Nothing);
+        assert!(!said(&mut ask, Harness::Codex).contains("<TAB>"));
+    }
+
+    #[test]
+    fn a_session_run_by_an_agent_a_general_ask_cannot_resume_is_said() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        let id = SessionId::parse("7c221111-2222-4333-8444-555555555555").unwrap();
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id,
+                runner: Harness::Codex,
+            }),
+        );
+        assert_eq!(general_pinned(&ask), None);
+        assert!(
+            ask.talk
+                .latest_reply()
+                .is_some_and(|said| said.contains("not kept") && said.contains("codex")),
+            "{:?}",
+            ask.talk
+        );
+    }
+
+    #[test]
+    fn an_ask_box_of_any_size_draws_for_every_agent() {
+        for picked in Harness::ALL {
+            let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+            typed(&mut ask, "what is each agent doing?");
+            for width in 0..70 {
+                for height in 0..14 {
+                    let area = Rect::new(0, 0, width, height);
+                    let mut buffer = Buffer::empty(area);
+                    ask.draw(&mut buffer, area, picked, SystemTime::UNIX_EPOCH);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn latest_reply_prefers_agent_falls_back_to_wrong_and_alt_y_copies() {
         let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         let alt_y = key_event(
@@ -2672,7 +2865,7 @@ mod tests {
                     wall,
                 );
             } else {
-                ask.draw(&mut buffer, area, wall);
+                ask.draw(&mut buffer, area, Harness::ClaudeCode, wall);
             }
             let y = area.bottom() - 2;
             let x = (area.left()..area.right() - 1)
@@ -2694,7 +2887,7 @@ mod tests {
         let area = Rect::new(0, 0, 72, 12);
         let t0 = SystemTime::UNIX_EPOCH;
         let mut before = Buffer::empty(area);
-        ask.draw(&mut before, area, t0);
+        ask.draw(&mut before, area, Harness::ClaudeCode, t0);
         let before_text: String = (area.top()..area.bottom())
             .map(|y| {
                 (area.left()..area.right())
@@ -2708,7 +2901,7 @@ mod tests {
         ask.talk
             .push(Said::Agent("Final answer to copy.".to_owned()));
         let mut after = Buffer::empty(area);
-        ask.draw(&mut after, area, t0);
+        ask.draw(&mut after, area, Harness::ClaudeCode, t0);
         let (copy_x, copy_y) = (area.top()..area.bottom())
             .find_map(|y| {
                 let cells: Vec<&str> = (area.left()..area.right())

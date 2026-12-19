@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, BUILTIN_CORRECTNESS_REVIEW, BatchStackOutcome, CheckoutLocation,
-    FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, LAND_BATCH_MAX,
+    Effort, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, LAND_BATCH_MAX,
     LandingCheckout, MergeMethod, MergeOutcome, MergeStateStatus, Nudge, PROMPT_BYTES_MAX,
     PrOpening, PrSnapshot, PrState, RebaseOutcome, RemoteHeadOutcome, ReviewContext,
     ReviewFixContext, ReviewSkills, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX,
@@ -229,6 +229,8 @@ const TRANSIENT_WAITS: [Duration; 3] = [
     Duration::from_secs(60),
 ];
 
+const MERGE_MOVED_ON: &str = "the flow moved on before the merge was sent";
+
 const MERGE_RACE_MARKERS: [&str; 6] = [
     "base branch was modified",
     "head branch is out of date",
@@ -255,16 +257,6 @@ pub fn spelled_skill(harness: FlowHarness, skill: &str) -> String {
         FlowHarness::ClaudeCode | FlowHarness::Antigravity => format!("/{skill}"),
         FlowHarness::Pi => format!("/skill:{skill}"),
         FlowHarness::Codex => format!("${skill}"),
-    }
-}
-
-pub fn check_stage_post_conditions(
-    dir: &Dir,
-    require_open_pr: bool,
-) -> Result<StageGatePass, StageGateFailure> {
-    match check_stage_post_conditions_checked(dir, require_open_pr) {
-        Ok(result) => result,
-        Err(hit) => Err(StageGateFailure::Failed(hit.to_string())),
     }
 }
 
@@ -2220,16 +2212,6 @@ pub fn check_rebase_post_conditions(dir: &Dir, onto_ref: &str) -> Result<GitOid,
     git::head_oid(dir)
 }
 
-pub fn check_fix_checks_post_conditions(
-    dir: &Dir,
-    previous_head: &GitOid,
-) -> Result<FixedChecks, FixChecksGateFailure> {
-    match check_fix_checks_post_conditions_checked(dir, previous_head) {
-        Ok(result) => result,
-        Err(hit) => Err(FixChecksGateFailure::Failed(hit.to_string())),
-    }
-}
-
 pub fn check_fix_checks_post_conditions_checked(
     dir: &Dir,
     previous_head: &GitOid,
@@ -2380,10 +2362,6 @@ enum PulledBranch {
     },
 }
 
-pub fn poll_pr(dir: &Dir) -> Result<PrPoll, String> {
-    poll_pr_checked(dir, "flows::poll_pr", None).map_err(|error| error.to_string())
-}
-
 pub fn poll_pr_checked(
     dir: &Dir,
     caller: &str,
@@ -2460,14 +2438,6 @@ pub fn snapshot_of_pulled(location: CheckoutLocation, pulled: Pulled) -> PrSnaps
     }
 }
 
-#[must_use]
-pub fn run_rebase(dir: &Dir) -> RebaseOutcome {
-    match run_rebase_checked(dir) {
-        Ok(outcome) => outcome,
-        Err(hit) => RebaseOutcome::Failed(hit.to_string()),
-    }
-}
-
 pub fn run_rebase_checked(dir: &Dir) -> Result<RebaseOutcome, RateLimitHit> {
     match rebases::rebase_naming_onto_checked(dir, None)? {
         Ok(rebases::RebasedOnto { rebased, onto_ref }) => match &rebased.came {
@@ -2491,13 +2461,6 @@ pub fn run_rebase_checked(dir: &Dir) -> Result<RebaseOutcome, RateLimitHit> {
             }
         },
         Err(why) => Ok(RebaseOutcome::Failed(why.to_string())),
-    }
-}
-
-pub fn fetch_checks(page: &PullPage) -> Result<FetchedChecks, String> {
-    match fetch_checks_checked(page) {
-        Ok(result) => result,
-        Err(hit) => Err(hit.to_string()),
     }
 }
 
@@ -2640,25 +2603,13 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
     Said::new(body).expect("a CI fix is asked for in words")
 }
 
-#[must_use]
-pub fn merge_pr(
-    dir: &Dir,
-    page: &PullPage,
-    merge_method: MergeMethod,
-    expected_head: &GitOid,
-) -> MergeOutcome {
-    match merge_pr_checked(dir, page, merge_method, expected_head, false) {
-        Ok(outcome) => outcome,
-        Err(hit) => MergeOutcome::Failed(hit.to_string()),
-    }
-}
-
 pub fn merge_pr_checked(
     dir: &Dir,
     page: &PullPage,
     merge_method: MergeMethod,
     expected_head: &GitOid,
     check_arrived: bool,
+    still_current: impl Fn() -> bool,
 ) -> Result<MergeOutcome, RateLimitHit> {
     if check_arrived {
         match github::confirm_merge(page, expected_head) {
@@ -2673,6 +2624,9 @@ pub fn merge_pr_checked(
             Err(GitHubError::RateLimited(hit)) => return Err(hit),
             Err(GitHubError::Failed(why)) => return Ok(MergeOutcome::Failed(why)),
         }
+    }
+    if !still_current() {
+        return Ok(MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
     }
     let mut gh = Command::new("gh");
     let args = [
@@ -3051,6 +3005,7 @@ pub fn merge_batch_checked(
     expected_head: &GitOid,
     riders: &[StackedMember],
     check_arrived: bool,
+    still_current: impl Fn() -> bool,
 ) -> Result<MergeOutcome, RateLimitHit> {
     assert!(!riders.is_empty(), "a batch merge has at least one rider");
     assert!(
@@ -3067,6 +3022,9 @@ pub fn merge_batch_checked(
             Err(GitHubError::RateLimited(hit)) => return Err(hit),
             Err(GitHubError::Failed(why)) => return Ok(MergeOutcome::Failed(why)),
         }
+    }
+    if !still_current() {
+        return Ok(MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
     }
     let mut gh = Command::new("gh");
     let mut args = vec![
@@ -3141,19 +3099,6 @@ pub fn retried_while_transient_checked<T>(
         match attempt()? {
             Err(why) if is_transient(&why) => wait(pause),
             done => return Ok(done),
-        }
-    }
-    attempt()
-}
-
-pub fn merged_unless_lasting(
-    mut attempt: impl FnMut() -> MergeOutcome,
-    mut wait: impl FnMut(Duration),
-) -> MergeOutcome {
-    for pause in TRANSIENT_WAITS {
-        match attempt() {
-            MergeOutcome::Failed(why) if is_transient(&why) => wait(pause),
-            outcome => return outcome,
         }
     }
     attempt()
@@ -3521,17 +3466,29 @@ pub fn interactive_stage_argv(
     harness: FlowHarness,
     stage: &AgentStage,
     pr_url: Option<&PullPage>,
+    effort: Option<Effort>,
 ) -> Result<Argv, String> {
     match stage {
-        AgentStage::Implement { prompt, .. } => Argv::on_words(
-            harness.harness(),
-            prompt.as_str().to_owned(),
-            Access::Unprompted,
-        ),
+        AgentStage::Implement { prompt, .. } => {
+            let argv = Argv::on_words(
+                harness.harness(),
+                prompt.as_str().to_owned(),
+                Access::Unprompted,
+            )?;
+            let Some(level) = effort else {
+                return Ok(argv);
+            };
+            let mut words = argv.words().to_vec();
+            words.splice(1..1, level.args(harness));
+            Argv::parse(words)
+        }
         AgentStage::ReviewSkill(skills) => {
             let build = |scope: &str, style| {
                 let prompt = ship_review_prompt(harness, skills, scope, style);
                 let mut words = vec![harness.program().to_owned()];
+                if let Some(level) = effort {
+                    words.extend(level.args(harness));
+                }
                 if let Some(flag) = harness.skip_permissions() {
                     words.push(flag.to_owned());
                 }
@@ -3590,6 +3547,7 @@ pub fn unattended_step_argv(
     capture_text: bool,
     limits: StepLimits,
     access: StepAccess,
+    effort: Option<Effort>,
 ) -> Result<Argv, String> {
     assert!(!lune_bin.is_empty(), "lune binary path is non-empty");
     assert!(!stage_label.trim().is_empty(), "stage label is non-empty");
@@ -3618,6 +3576,9 @@ pub fn unattended_step_argv(
         "--idle-secs".to_owned(),
         limits.idle.secs().to_string(),
     ];
+    if let Some(level) = effort {
+        words.extend(["--effort".to_owned(), level.as_str().to_owned()]);
+    }
     if capture_text {
         words.push("--capture-text".to_owned());
     }
@@ -3645,8 +3606,12 @@ pub fn takeover_argv(
     harness: FlowHarness,
     session_id: Option<&SessionId>,
     access: StepAccess,
+    effort: Option<Effort>,
 ) -> Result<Argv, String> {
     let mut words = vec![harness.program().to_owned()];
+    if let Some(level) = effort {
+        words.extend(level.args(harness));
+    }
     match access {
         StepAccess::Standard => {
             if let Some(flag) = harness.skip_permissions() {
@@ -3750,14 +3715,19 @@ mod tests {
             MergeOutcome::Failed("gh pr merge: HTTP 502: Bad Gateway".to_owned()),
         ];
         let mut waited = Vec::new();
-        let merged = merged_unless_lasting(|| outcomes.pop().unwrap(), |pause| waited.push(pause));
+        let merged = merged_unless_lasting_checked(
+            || Ok(outcomes.pop().unwrap()),
+            |pause| waited.push(pause),
+        )
+        .unwrap();
         assert_eq!(merged, MergeOutcome::Merged);
         assert_eq!(waited, TRANSIENT_WAITS[..1]);
 
-        let raced = merged_unless_lasting(
-            || MergeOutcome::BaseUpdatedRace,
+        let raced = merged_unless_lasting_checked(
+            || Ok(MergeOutcome::BaseUpdatedRace),
             |_| unreachable!("a race is not waited on"),
-        );
+        )
+        .unwrap();
         assert_eq!(raced, MergeOutcome::BaseUpdatedRace);
     }
 
@@ -3780,6 +3750,7 @@ mod tests {
             false,
             limits,
             StepAccess::Standard,
+            None,
         )
         .unwrap();
         assert!(
@@ -3808,6 +3779,7 @@ mod tests {
             true,
             limits,
             StepAccess::ReviewOnly,
+            None,
         )
         .unwrap();
         assert!(review_claude.words().iter().any(|w| w == "--capture-text"));
@@ -3822,6 +3794,7 @@ mod tests {
             false,
             limits,
             StepAccess::Standard,
+            None,
         )
         .unwrap();
         assert!(
@@ -3841,6 +3814,7 @@ mod tests {
             false,
             limits,
             StepAccess::Standard,
+            None,
         )
         .unwrap();
         assert!(
@@ -3860,6 +3834,7 @@ mod tests {
             false,
             limits,
             StepAccess::Standard,
+            None,
         )
         .unwrap();
         assert!(
@@ -3894,6 +3869,7 @@ mod tests {
             true,
             limits,
             StepAccess::ReviewOnly,
+            Some("minimal".parse().unwrap()),
         )
         .expect("worst-case unattended step argv fits within LINE_BYTES_MAX");
         assert!(
@@ -3909,69 +3885,94 @@ mod tests {
         let pi_sess = SessionId::parse("/tmp/s.jsonl").unwrap();
 
         assert_eq!(
-            takeover_argv(FlowHarness::ClaudeCode, Some(&s1), StepAccess::Standard)
-                .unwrap()
-                .words(),
+            takeover_argv(
+                FlowHarness::ClaudeCode,
+                Some(&s1),
+                StepAccess::Standard,
+                None
+            )
+            .unwrap()
+            .words(),
             ["claude", "--dangerously-skip-permissions", "--resume", "s1"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::Antigravity, Some(&c1), StepAccess::Standard)
-                .unwrap()
-                .words(),
+            takeover_argv(
+                FlowHarness::Antigravity,
+                Some(&c1),
+                StepAccess::Standard,
+                None
+            )
+            .unwrap()
+            .words(),
             ["agy", "--dangerously-skip-permissions", "--resume", "c1"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::Pi, Some(&pi_sess), StepAccess::Standard)
+            takeover_argv(FlowHarness::Pi, Some(&pi_sess), StepAccess::Standard, None)
                 .unwrap()
                 .words(),
             ["pi", "--session", "/tmp/s.jsonl"]
         );
 
         assert_eq!(
-            takeover_argv(FlowHarness::ClaudeCode, None, StepAccess::Standard)
+            takeover_argv(FlowHarness::ClaudeCode, None, StepAccess::Standard, None)
                 .unwrap()
                 .words(),
             ["claude", "--dangerously-skip-permissions"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::Antigravity, None, StepAccess::Standard)
+            takeover_argv(FlowHarness::Antigravity, None, StepAccess::Standard, None)
                 .unwrap()
                 .words(),
             ["agy", "--dangerously-skip-permissions"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::Pi, None, StepAccess::Standard)
+            takeover_argv(FlowHarness::Pi, None, StepAccess::Standard, None)
                 .unwrap()
                 .words(),
             ["pi"]
         );
 
         assert_eq!(
-            takeover_argv(FlowHarness::ClaudeCode, Some(&s1), StepAccess::ReviewOnly)
-                .unwrap()
-                .words(),
+            takeover_argv(
+                FlowHarness::ClaudeCode,
+                Some(&s1),
+                StepAccess::ReviewOnly,
+                None
+            )
+            .unwrap()
+            .words(),
             ["claude", "--resume", "s1"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::Antigravity, Some(&c1), StepAccess::ReviewOnly)
-                .unwrap()
-                .words(),
+            takeover_argv(
+                FlowHarness::Antigravity,
+                Some(&c1),
+                StepAccess::ReviewOnly,
+                None
+            )
+            .unwrap()
+            .words(),
             ["agy", "--resume", "c1"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::Pi, Some(&pi_sess), StepAccess::ReviewOnly)
-                .unwrap()
-                .words(),
+            takeover_argv(
+                FlowHarness::Pi,
+                Some(&pi_sess),
+                StepAccess::ReviewOnly,
+                None
+            )
+            .unwrap()
+            .words(),
             ["pi", "--session", "/tmp/s.jsonl"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::ClaudeCode, None, StepAccess::ReviewOnly)
+            takeover_argv(FlowHarness::ClaudeCode, None, StepAccess::ReviewOnly, None)
                 .unwrap()
                 .words(),
             ["claude"]
         );
         assert_eq!(
-            takeover_argv(FlowHarness::Antigravity, None, StepAccess::ReviewOnly)
+            takeover_argv(FlowHarness::Antigravity, None, StepAccess::ReviewOnly, None)
                 .unwrap()
                 .words(),
             ["agy"]
@@ -4134,7 +4135,9 @@ mod tests {
                 "a flow started on a branch that has a pull request does not open a draft"
             );
             assert_eq!(
-                check_stage_post_conditions(&work_dir, true).unwrap(),
+                check_stage_post_conditions_checked(&work_dir, true)
+                    .unwrap()
+                    .unwrap(),
                 StageGatePass::Clean
             );
             assert_eq!(
@@ -4143,7 +4146,8 @@ mod tests {
                 "a pull request that is no longer a draft leaves nothing to mark ready"
             );
 
-            let PrPoll::Found(before) = poll_pr(&work_dir).unwrap() else {
+            let PrPoll::Found(before) = poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap()
+            else {
                 panic!("expected PR snapshot while checked out");
             };
             assert_eq!(before.url, expected_url);
@@ -4154,7 +4158,9 @@ mod tests {
             assert_eq!(git::branch(&work_dir).unwrap(), None);
             assert!(git::rebase_in_progress(&work_dir).unwrap());
 
-            let PrPoll::Found(during_merge) = poll_pr(&work_dir).unwrap() else {
+            let PrPoll::Found(during_merge) =
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap()
+            else {
                 panic!("expected PR snapshot during rebase-merge");
             };
             assert_eq!(during_merge.url, expected_url);
@@ -4166,7 +4172,9 @@ mod tests {
             assert_eq!(git::branch(&work_dir).unwrap(), None);
             assert!(git::rebase_in_progress(&work_dir).unwrap());
 
-            let PrPoll::Found(during_apply) = poll_pr(&work_dir).unwrap() else {
+            let PrPoll::Found(during_apply) =
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap()
+            else {
                 panic!("expected PR snapshot during rebase-apply");
             };
             assert_eq!(during_apply.url, expected_url);
@@ -4175,18 +4183,24 @@ mod tests {
 
             git::scratch(work, &["rebase", "--abort"]).unwrap();
             git::scratch(work, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
-            assert_eq!(poll_pr(&work_dir).unwrap(), PrPoll::Detached);
+            assert_eq!(
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap(),
+                PrPoll::Detached
+            );
 
             assert!(git::scratch(work, &["rebase", "main"]).is_err());
             assert!(git::rebase_in_progress(&work_dir).unwrap());
-            assert_eq!(poll_pr(&work_dir).unwrap(), PrPoll::Detached);
+            assert_eq!(
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap(),
+                PrPoll::Detached
+            );
 
             git::scratch(work, &["rebase", "--abort"]).unwrap();
             git::scratch(work, &["switch", "-q", "-c", "123", "feat"]).unwrap();
             assert!(git::scratch(work, &["rebase", "main"]).is_err());
             assert!(git::rebase_in_progress(&work_dir).unwrap());
             assert_eq!(
-                poll_pr(&work_dir).unwrap(),
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap(),
                 PrPoll::UnreadableSelector {
                     branch: Said::new("123".to_owned()).unwrap(),
                 }
@@ -4304,7 +4318,9 @@ mod tests {
             std::fs::write(&mode_file, "fork-parent").unwrap();
             assert!(git::scratch(work, &["rebase", "main"]).is_err());
             assert!(git::rebase_in_progress(&work_dir).unwrap());
-            let PrPoll::Found(fork_parent) = poll_pr(&work_dir).unwrap() else {
+            let PrPoll::Found(fork_parent) =
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap()
+            else {
                 panic!("expected fork PR in parent while mid-rebase");
             };
             assert_eq!(
@@ -4325,7 +4341,9 @@ mod tests {
             .unwrap();
             git::scratch(work, &["config", "remote.upstream.gh-resolved", "base"]).unwrap();
             std::fs::write(&mode_file, "upstream-default").unwrap();
-            let PrPoll::Found(upstream_default) = poll_pr(&work_dir).unwrap() else {
+            let PrPoll::Found(upstream_default) =
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap()
+            else {
                 panic!("expected fork PR when gh default repo is upstream");
             };
             assert_eq!(
@@ -4342,7 +4360,9 @@ mod tests {
             )
             .unwrap();
             assert!(git::scratch(work, &["rebase", "main"]).is_err());
-            let PrPoll::Found(pull_ref) = poll_pr(&work_dir).unwrap() else {
+            let PrPoll::Found(pull_ref) =
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap()
+            else {
                 panic!("expected PR looked up by pull ref number mid-rebase");
             };
             assert_eq!(
@@ -4362,7 +4382,9 @@ mod tests {
             .unwrap();
             std::fs::write(&mode_file, "renamed").unwrap();
             assert!(git::scratch(work, &["rebase", "main"]).is_err());
-            let PrPoll::Found(renamed) = poll_pr(&work_dir).unwrap() else {
+            let PrPoll::Found(renamed) =
+                poll_pr_checked(&work_dir, "flows::poll_pr", None).unwrap()
+            else {
                 panic!("expected PR looked up by remote branch name mid-rebase");
             };
             assert_eq!(
@@ -4375,7 +4397,9 @@ mod tests {
             git::scratch(work, &["commit", "-q", "-m", "resolved without continue"]).unwrap();
             assert!(git::is_clean(&work_dir).unwrap());
             assert!(git::rebase_in_progress(&work_dir).unwrap());
-            let gate = check_stage_post_conditions(&work_dir, true).unwrap_err();
+            let gate = check_stage_post_conditions_checked(&work_dir, true)
+                .unwrap()
+                .unwrap_err();
             assert!(
                 matches!(gate, StageGateFailure::Failed(ref why) if why.contains("rebase state")),
                 "{gate:?}"
@@ -5397,7 +5421,7 @@ mod tests {
             single_prompt.as_str()
         );
         let single_argv =
-            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &single, None).unwrap();
+            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &single, None, None).unwrap();
         assert_eq!(
             &single_argv.words()[..2],
             ["claude", "--dangerously-skip-permissions"]
@@ -5445,7 +5469,7 @@ mod tests {
             three_prompt.as_str()
         );
         let three_argv =
-            interactive_stage_argv(&dir, FlowHarness::Antigravity, &three, None).unwrap();
+            interactive_stage_argv(&dir, FlowHarness::Antigravity, &three, None, None).unwrap();
         assert_eq!(
             &three_argv.words()[..3],
             ["agy", "--dangerously-skip-permissions", "-i"]
@@ -5501,7 +5525,8 @@ mod tests {
             mixed.push(skill(&format!("{index}{}", "x".repeat(NAME_BYTES_MAX - 1))));
         }
         let mixed = AgentStage::ReviewSkill(ReviewSkills::from_list(mixed).unwrap());
-        let argv = interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &mixed, None).unwrap();
+        let argv =
+            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &mixed, None, None).unwrap();
         let prompt = argv.words().last().unwrap();
         assert!(prompt.contains("Audit changes for logic bugs"), "{prompt}");
         assert!(
@@ -5525,11 +5550,45 @@ mod tests {
         ))
         .unwrap();
         let max_argv =
-            interactive_stage_argv(&dir, FlowHarness::Pi, &max_skills, Some(&long_pr)).unwrap();
+            interactive_stage_argv(&dir, FlowHarness::Pi, &max_skills, Some(&long_pr), None)
+                .unwrap();
         assert_eq!(max_argv.words()[0], "pi");
         assert!(
             !max_argv.words()[1].contains(long_pr.url()),
             "falls back to omitting long PR URL when the full command line would exceed LINE_BYTES_MAX"
+        );
+    }
+
+    #[test]
+    fn interactive_steps_and_takeover_apply_effort_before_the_prompt_or_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, _) = init_clean_git_repo(tmp.path());
+        let implement = AgentStage::Implement {
+            prompt: lune_domain::flows::ImplementPrompt::parse("fix it".to_owned()).unwrap(),
+            pr: PrOpening::Ready,
+        };
+        let review =
+            AgentStage::ReviewSkill(ReviewSkills::single(SkillName::parse("style").unwrap()));
+        let effort = Some("medium".parse().unwrap());
+        let session = SessionId::parse("s1").unwrap();
+        for stage in [&implement, &review] {
+            let argv =
+                interactive_stage_argv(&dir, FlowHarness::Codex, stage, None, effort).unwrap();
+            assert_eq!(
+                &argv.words()[..3],
+                ["codex", "-c", "model_reasoning_effort=medium"]
+            );
+        }
+        let takeover = takeover_argv(
+            FlowHarness::Pi,
+            Some(&session),
+            StepAccess::Standard,
+            effort,
+        )
+        .unwrap();
+        assert_eq!(
+            takeover.words(),
+            ["pi", "--thinking", "medium", "--session", "s1"]
         );
     }
 
@@ -5542,7 +5601,7 @@ mod tests {
             pr: PrOpening::Draft,
         };
         assert_eq!(
-            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None)
+            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None, None)
                 .unwrap()
                 .words(),
             [
@@ -5553,7 +5612,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            interactive_stage_argv(&dir, FlowHarness::Antigravity, &implement, None)
+            interactive_stage_argv(&dir, FlowHarness::Antigravity, &implement, None, None)
                 .unwrap()
                 .words(),
             [
@@ -5564,7 +5623,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            interactive_stage_argv(&dir, FlowHarness::Pi, &implement, None)
+            interactive_stage_argv(&dir, FlowHarness::Pi, &implement, None, None)
                 .unwrap()
                 .words(),
             ["pi", "--", "Tackle #1141"]
@@ -5574,7 +5633,7 @@ mod tests {
             SkillName::parse("tigerstyle").unwrap(),
         ));
         let claude_review =
-            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &review, None).unwrap();
+            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &review, None, None).unwrap();
         assert_eq!(
             &claude_review.words()[..2],
             ["claude", "--dangerously-skip-permissions"]
@@ -5583,7 +5642,7 @@ mod tests {
         assert!(claude_review.words()[2].starts_with("/tigerstyle "));
 
         let agy_review =
-            interactive_stage_argv(&dir, FlowHarness::Antigravity, &review, None).unwrap();
+            interactive_stage_argv(&dir, FlowHarness::Antigravity, &review, None, None).unwrap();
         assert_eq!(
             &agy_review.words()[..3],
             ["agy", "--dangerously-skip-permissions", "-i"]
@@ -5591,7 +5650,7 @@ mod tests {
         assert_eq!(agy_review.words().len(), 4);
         assert!(agy_review.words()[3].starts_with("/tigerstyle "));
 
-        let pi_review = interactive_stage_argv(&dir, FlowHarness::Pi, &review, None).unwrap();
+        let pi_review = interactive_stage_argv(&dir, FlowHarness::Pi, &review, None, None).unwrap();
         assert_eq!(pi_review.words().len(), 2);
         assert_eq!(pi_review.words()[0], "pi");
         assert!(pi_review.words()[1].starts_with("/skill:tigerstyle "));
@@ -5809,7 +5868,8 @@ mod tests {
             FlowHarness::Pi,
             FlowHarness::Codex,
         ] {
-            let argv = interactive_stage_argv(&dir, harness, &default_stage, Some(&pr)).unwrap();
+            let argv =
+                interactive_stage_argv(&dir, harness, &default_stage, Some(&pr), None).unwrap();
             let last = argv.words().last().unwrap();
             assert!(last.starts_with("Review "), "{last}");
             assert!(!last.starts_with('-'), "{last}");
@@ -5932,6 +5992,7 @@ mod tests {
         .text(
             FlowHarness::ClaudeCode,
             lune_domain::flows::FlowPolicy::default_policy().step_limits(),
+            None,
             || UNIX_EPOCH,
         )
         .unwrap();
@@ -6170,6 +6231,7 @@ mod tests {
                 &stack_head,
                 &included,
                 false,
+                || true,
             )
             .unwrap();
             assert_eq!(merged, MergeOutcome::Merged);
@@ -6407,6 +6469,36 @@ mod tests {
             let arrived_head = GitOid::parse(&"a".repeat(40)).unwrap();
             let other_head = GitOid::parse(&"b".repeat(40)).unwrap();
 
+            let moved_on = merge_batch_checked(
+                &dir,
+                &leader_pr,
+                MergeMethod::Squash,
+                &other_head,
+                &riders,
+                true,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(moved_on, MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
+            let moved_on_alone = merge_pr_checked(
+                &dir,
+                &leader_pr,
+                MergeMethod::Squash,
+                &other_head,
+                true,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(
+                moved_on_alone,
+                MergeOutcome::Failed(MERGE_MOVED_ON.to_owned())
+            );
+            let log_after_moving_on = std::fs::read_to_string(log_path).unwrap_or_default();
+            assert!(
+                !log_after_moving_on.contains("merge --squash"),
+                "a flow that moved on must not merge:\n{log_after_moving_on}"
+            );
+
             let wrong_head = merge_batch_checked(
                 &dir,
                 &leader_pr,
@@ -6414,6 +6506,7 @@ mod tests {
                 &other_head,
                 &riders,
                 true,
+                || true,
             )
             .unwrap();
             assert!(
@@ -6438,6 +6531,7 @@ mod tests {
                 &arrived_head,
                 &riders,
                 true,
+                || true,
             )
             .unwrap();
             assert_eq!(right_head, MergeOutcome::Merged);

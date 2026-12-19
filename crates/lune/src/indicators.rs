@@ -1,4 +1,5 @@
 use lune_protocol::github::{IssueNumber, IssueState, PullNumber, PullRequest, State, Verdict};
+use luned::forwards::ForwardHealth;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
@@ -85,6 +86,87 @@ pub fn github_issue_span(number: IssueNumber, state: IssueState) -> Span<'static
 #[must_use]
 pub fn linear_issue_span(key: impl Into<String>) -> Span<'static> {
     Span::styled(key.into(), Style::new().fg(LINEAR_ISSUE_COLOUR))
+}
+
+#[must_use]
+pub fn update_badge_span(count: usize, incompatible: bool) -> Span<'static> {
+    let (glyph, colour) = if incompatible {
+        ("✕", moonlight::RED)
+    } else {
+        ("⇡", moonlight::YELLOW)
+    };
+    Span::styled(
+        format!("{glyph} update {count}"),
+        Style::new().fg(colour).add_modifier(Modifier::BOLD),
+    )
+}
+
+#[must_use]
+pub const fn forward_health_glyph(health: &ForwardHealth) -> &'static str {
+    match health {
+        ForwardHealth::Healthy => "⇄",
+        ForwardHealth::Disconnected(_) => "⚠",
+        ForwardHealth::Error(_) => "✕",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommentFocusCue {
+    pub bar: &'static str,
+    pub header_prefix: &'static str,
+    pub header_bold: bool,
+}
+
+#[must_use]
+pub const fn comment_focus_cue(active: bool) -> CommentFocusCue {
+    if active {
+        CommentFocusCue {
+            bar: "┃",
+            header_prefix: "▸ ",
+            header_bold: true,
+        }
+    } else {
+        CommentFocusCue {
+            bar: "▎",
+            header_prefix: "",
+            header_bold: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffRowMark {
+    None,
+    Cursor,
+    Selected,
+    CursorSelected,
+}
+
+impl DiffRowMark {
+    #[must_use]
+    pub const fn of(is_cursor: bool, is_selected: bool) -> Self {
+        match (is_cursor, is_selected) {
+            (true, true) => Self::CursorSelected,
+            (true, false) => Self::Cursor,
+            (false, true) => Self::Selected,
+            (false, false) => Self::None,
+        }
+    }
+
+    #[must_use]
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::None => " ",
+            Self::Cursor => "▸",
+            Self::Selected => "│",
+            Self::CursorSelected => "◆",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
 }
 
 #[must_use]
@@ -196,5 +278,75 @@ mod tests {
         assert_eq!(stale_conflict.style.fg, Some(moonlight::MUTE));
         assert!(stale_conflict.style.add_modifier.contains(Modifier::DIM));
         assert!(stale_conflict.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn update_badge_distinguishes_compatible_and_incompatible_without_color() {
+        use unicode_width::UnicodeWidthStr;
+
+        let compatible = update_badge_span(2, false);
+        let incompatible = update_badge_span(2, true);
+
+        assert_eq!(compatible.content.as_ref(), "⇡ update 2");
+        assert_eq!(compatible.style.fg, Some(moonlight::YELLOW));
+        assert!(compatible.style.add_modifier.contains(Modifier::BOLD));
+
+        assert_eq!(incompatible.content.as_ref(), "✕ update 2");
+        assert_eq!(incompatible.style.fg, Some(moonlight::RED));
+        assert!(incompatible.style.add_modifier.contains(Modifier::BOLD));
+
+        assert_ne!(compatible.content, incompatible.content);
+        assert_eq!(compatible.content.width(), incompatible.content.width());
+    }
+
+    #[test]
+    fn forward_health_glyphs_are_distinct_single_width_without_variation_selectors() {
+        use unicode_width::UnicodeWidthStr;
+
+        let healthy = forward_health_glyph(&ForwardHealth::Healthy);
+        let disconnected = forward_health_glyph(&ForwardHealth::Disconnected(None));
+        let error = forward_health_glyph(&ForwardHealth::Error(None));
+
+        assert_eq!(healthy, "⇄");
+        assert_eq!(disconnected, "⚠");
+        assert_eq!(error, "✕");
+        assert_ne!(healthy, disconnected);
+        assert_ne!(healthy, error);
+        assert_ne!(disconnected, error);
+
+        for glyph in [healthy, disconnected, error] {
+            assert_eq!(glyph.width(), 1, "{glyph:?} must be single-width");
+            assert!(!glyph.contains('\u{fe0f}'));
+            assert!(!glyph.contains('\u{fe0e}'));
+        }
+    }
+
+    #[test]
+    fn comment_focus_and_diff_row_marks_emit_distinct_single_width_cues() {
+        use unicode_width::UnicodeWidthStr;
+
+        let active = comment_focus_cue(true);
+        let inactive = comment_focus_cue(false);
+        assert_eq!(active.bar, "┃");
+        assert_eq!(active.header_prefix, "▸ ");
+        assert!(active.header_bold);
+        assert_eq!(inactive.bar, "▎");
+        assert_eq!(inactive.header_prefix, "");
+        assert!(!inactive.header_bold);
+        assert_eq!(active.bar.width(), 1);
+        assert_eq!(inactive.bar.width(), 1);
+
+        let marks = [
+            (DiffRowMark::of(false, false), " ", false),
+            (DiffRowMark::of(true, false), "▸", true),
+            (DiffRowMark::of(false, true), "│", true),
+            (DiffRowMark::of(true, true), "◆", true),
+        ];
+        for (mark, expected, is_active) in marks {
+            assert_eq!(mark.glyph(), expected);
+            assert_eq!(mark.is_active(), is_active);
+            assert_eq!(mark.glyph().width(), 1);
+            assert!(!mark.glyph().contains('\u{fe0f}'));
+        }
     }
 }

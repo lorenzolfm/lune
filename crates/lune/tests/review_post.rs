@@ -55,6 +55,7 @@ fn run_lune_review_post(
         .current_dir(work_dir)
         .env("PATH", path_with_fake_gh(fake_bin))
         .env("XDG_STATE_HOME", state_home)
+        .env("XDG_RUNTIME_DIR", state_home.join("run"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -333,7 +334,7 @@ fn posts_review_via_file_records_comment_urls_and_never_double_posts() {
 
     let mut updated = after_first;
     updated
-        .set_comment_skipped(&FindingId::parse("f3").unwrap(), false)
+        .set_finding_picked(&FindingId::parse("f3").unwrap(), true)
         .unwrap();
     fs::write(
         &review_path,
@@ -545,6 +546,10 @@ exit 1\n",
     let watched_raw = fs::read_to_string(&watch_file).unwrap();
     assert!(watched_raw.contains(PR_URL), "{watched_raw}");
     assert!(watched_raw.contains(SHA_2), "{watched_raw}");
+    assert!(
+        watched_raw.contains(r#""harness": "claude""#),
+        "the agent lune starts with runs the follow-ups: {watched_raw}"
+    );
 
     let repeat = run_lune_review_post(&fake_bin, &state_home, &work_dir, PR_URL, "y\n");
     assert!(repeat.status.success());

@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::{Ask, BARE, Change, Dir, Id, Listed, PROJECTS_MAX, Spot, WorktreeId};
+use lune_domain::projects::{
+    Ask, BARE, Change, Dir, Id, Listed, Opens, PROJECTS_MAX, Spot, WorktreeId,
+};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
@@ -83,10 +85,13 @@ pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String
     Ask::of_api(change, spot)
 }
 
-pub fn start_ask(folder: &Dir) -> Result<Ask, String> {
-    let dir = found(folder.as_str())?;
-    let spot = spot::of(&dir, SPOT_LOOK)?;
-    Ok(Ask::Change(Change::Start { spot, name: None }))
+pub fn start_ask(folder: &Dir, opens: Opens) -> Result<Ask, String> {
+    let spot = spot(folder.as_str())?;
+    let in_worktree = spot.subfolder().is_some() || spot.worktree_dir().is_some();
+    if !in_worktree || spot.place() != *folder {
+        return Err(format!("{folder} is no longer the worktree that was made"));
+    }
+    Ok(Ask::Change(Change::Join { spot, opens }))
 }
 
 pub fn follow(
@@ -125,10 +130,9 @@ pub fn follow(
                 let Some(plain) = core::ask(&core, Command::Plain) else {
                     return;
                 };
-                for root in plain
-                    .into_iter()
-                    .filter(|it| !missing.contains(it) && spot::holds_bare(it))
-                {
+                for root in plain.into_iter().filter(|it| {
+                    !missing.contains(it) && spot::clone_metadata(it.as_path()).is_some()
+                }) {
                     let spot = match spot::of(&root, SPOT_LOOK) {
                         Ok(spot) => spot,
                         Err(why) => {
@@ -137,7 +141,7 @@ pub fn follow(
                             continue;
                         }
                     };
-                    let held = |it: &&Listed| *spot.dir() == root && !it.subfolders().is_empty();
+                    let held = |it: &&Listed| *spot.dir() == root && !it.is_empty();
                     let Some(listed) = spot.listed().filter(held).cloned() else {
                         continue;
                     };
@@ -379,14 +383,15 @@ impl WorktreeWatches {
                 clones_seen <= PROJECTS_MAX,
                 "clones watched never exceed kept projects"
             );
-            let bare_at = Path::new(root.as_str()).join(BARE);
-            let bare = match fs::canonicalize(&bare_at) {
+            let root_path = Path::new(root.as_str());
+            let git_dir_at = root_path.join(spot::clone_metadata(root_path).unwrap_or(BARE));
+            let bare = match fs::canonicalize(&git_dir_at) {
                 Ok(bare) => bare,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => {
                     troubles.say(format!(
                         "{} is read on the sweep alone: {error}",
-                        bare_at.display()
+                        git_dir_at.display()
                     ));
                     continue;
                 }
@@ -638,6 +643,24 @@ mod tests {
         Dir::parse(text).unwrap()
     }
 
+    fn settled(
+        watches: &mut WorktreeWatches,
+        roots: &[&Dir],
+        wake: &SyncSender<()>,
+        woken: &Receiver<()>,
+        troubles: &mut Troubles,
+    ) {
+        use lune_waits::{QUIET, Span};
+
+        lune_waits::eventually("the watch settles", || {
+            let quiet =
+                lune_waits::seen_within(const { Span::of(QUIET) }, || woken.try_recv().ok())
+                    .is_none();
+            let synced = watches.sync(roots.iter().copied(), wake, troubles);
+            (quiet && !synced.all && synced.dirty.is_empty()).then_some(())
+        });
+    }
+
     #[test]
     fn a_random_id_reads_back_as_it_is_written() {
         let id = random_id().unwrap();
@@ -804,8 +827,6 @@ mod tests {
     fn a_clone_s_worktrees_folder_wakes_as_worktrees_come_and_go() {
         use std::sync::mpsc;
 
-        use lune_waits::{QUIET, Span};
-
         let scratch = tempfile::tempdir().unwrap();
         let clone = fs::canonicalize(scratch.path()).unwrap().join("lune");
         let bare = clone.join(BARE);
@@ -814,13 +835,10 @@ mod tests {
         let (wake, woken) = mpsc::sync_channel(1);
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
-        let quiet = || {
-            lune_waits::seen_within(const { Span::of(QUIET) }, || woken.try_recv().ok()).is_none()
-        };
-        let settles = || lune_waits::eventually("the watch goes quiet", || quiet().then_some(()));
+        let settles = || lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
         let first = watches.sync([&root], &wake, &mut troubles);
         assert!(first.watched.contains(&root));
-        settles();
+        settled(&mut watches, &[&root], &wake, &woken, &mut troubles);
 
         let worktrees = bare.join(WORKTREES_FOLDER);
         fs::create_dir(&worktrees).unwrap();
@@ -829,7 +847,7 @@ mod tests {
         assert!(rebuilt.all);
         assert!(rebuilt.watched.contains(&root));
         assert!(watches.is_watching(&worktrees));
-        settles();
+        settled(&mut watches, &[&root], &wake, &woken, &mut troubles);
 
         let feat = worktrees.join("feat");
         fs::create_dir(&feat).unwrap();
@@ -857,8 +875,6 @@ mod tests {
     fn a_worktree_event_in_one_clone_marks_only_that_clone_dirty() {
         use std::sync::mpsc;
 
-        use lune_waits::{QUIET, Span};
-
         let scratch = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(scratch.path()).unwrap();
         let first = base.join("alpha");
@@ -872,17 +888,14 @@ mod tests {
         let (wake, woken) = mpsc::sync_channel(1);
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
-        let quiet = || {
-            lune_waits::seen_within(const { Span::of(QUIET) }, || woken.try_recv().ok()).is_none()
-        };
-        let settles = || lune_waits::eventually("the watch goes quiet", || quiet().then_some(()));
+        let settles = || lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
 
         let initial = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert_eq!(
             initial.watched,
             BTreeSet::from([alpha.clone(), beta.clone()])
         );
-        settles();
+        settled(&mut watches, &[&alpha, &beta], &wake, &woken, &mut troubles);
 
         let idle = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert!(!idle.all);
@@ -945,11 +958,13 @@ mod tests {
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
         assert!(watches.sync([&alpha, &beta], &wake, &mut troubles).all);
+        settled(&mut watches, &[&alpha, &beta], &wake, &woken, &mut troubles);
         fs::create_dir(worktrees.join("first")).unwrap();
         let () = lune_waits::heard("both roots share a watch", &woken);
         let both = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert_eq!(both.dirty, BTreeSet::from([alpha.clone(), beta]));
         assert!(watches.sync([&alpha], &wake, &mut troubles).all);
+        settled(&mut watches, &[&alpha], &wake, &woken, &mut troubles);
         fs::create_dir(worktrees.join("second")).unwrap();
         lune_waits::eventually("the remaining root hears changes", || {
             let changed = watches.sync([&alpha], &wake, &mut troubles);

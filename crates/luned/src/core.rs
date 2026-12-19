@@ -9,9 +9,8 @@ use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::Leaf as _;
 use lune_domain::projects::{
-    Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen, Stage,
-    Subfolder, Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, Worktree, WorktreeId,
-    WorktreeRef,
+    Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Listed, Name, Project, Projects, Seen, Stage, Subfolder,
+    Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, WorktreeId, WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::agent_status::AgentStatus;
@@ -24,7 +23,7 @@ use lune_protocol::shell::Doing;
 use lune_protocol::telemetry::AgentTelemetry;
 use lune_protocol::watch::{HostVersion, LocalVersion};
 use prost::Message as _;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::agent::{Agent, Scan, SeenAgent};
 use crate::api;
@@ -35,6 +34,7 @@ use crate::git;
 use crate::github::Found;
 use crate::journal::{self, Kind, Noted};
 use crate::mux::own::server::{self, Is};
+use crate::orchestrators::pacer::{PublicStatus, RunningAgent, Standing};
 use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
@@ -215,8 +215,56 @@ impl MuxTerminal {
 pub enum Located {
     Shown(Shown),
     Sleeping(crate::sleep::Asleep),
-    Lost,
+    Lost { restores: bool },
     Looking,
+}
+
+fn orchestrator_standing<'a>(
+    located: &Located,
+    agents: &'a [api::Agent],
+) -> (Standing, Option<&'a api::Agent>) {
+    let (key, at_prompt) = match located {
+        Located::Shown(Shown::Listed {
+            key,
+            program: Program::Running { doing, .. },
+            ..
+        }) => {
+            let at_prompt = matches!(doing, Some(Doing::Ready | Doing::Ended { .. }));
+            (*key, at_prompt)
+        }
+        Located::Shown(Shown::Unlisted(key)) => (*key, false),
+        Located::Shown(Shown::Listed {
+            program: Program::Ended,
+            ..
+        })
+        | Located::Lost { restores: false } => return (Standing::Ended, None),
+        Located::Sleeping(asleep) => {
+            let harness = asleep.harness;
+            return (Standing::Asleep { harness }, None);
+        }
+        Located::Looking | Located::Lost { restores: true } => return (Standing::Looking, None),
+    };
+    let api_key = api::TerminalKey::from(key);
+    let agent = agents
+        .iter()
+        .filter(|agent| agent.terminal.as_ref() == Some(&api_key))
+        .min_by_key(|agent| {
+            let custom = Harness::said(agent.harness).is_err();
+            let started = agent.started_at.map(|at| (at.seconds, at.nanos));
+            (custom, started.is_none(), started, agent.pid)
+        });
+    if agent.is_none() && at_prompt {
+        return (Standing::Ended, None);
+    }
+    let running = agent.map(|agent| RunningAgent {
+        harness: Harness::said(agent.harness).ok(),
+        status: AgentStatus::of_api(agent),
+    });
+    let agent_standing = Standing::Running {
+        key,
+        agent: running,
+    };
+    (agent_standing, agent)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -335,6 +383,7 @@ pub enum Command {
     Branches(oneshot::Sender<BTreeMap<Dir, Said>>),
     Tracking(oneshot::Sender<BTreeMap<Dir, Branch>>),
     AllAgents(oneshot::Sender<Vec<Agent>>),
+    AgentPresence(oneshot::Sender<watch::Receiver<bool>>),
     SleepFacts(oneshot::Sender<SleepFacts>),
     List(oneshot::Sender<api::ListAgentsResponse>),
     HostAll(oneshot::Sender<AllSnapshot>),
@@ -357,7 +406,7 @@ pub enum Command {
     },
     Forwards(ForwardsSnapshot),
     OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
-    OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    OrchestratorStatuses(BTreeMap<ViewId, PublicStatus>),
     Needs {
         needs: Vec<api::Need>,
         said: Option<ToSay>,
@@ -449,7 +498,7 @@ impl Local {
         &self,
         version: api::Version,
         remotes: Vec<api::Remote>,
-        unread_hosts: Option<u32>,
+        unread_hosts: u32,
         machine: Option<MachineId>,
         forwards: Vec<api::ActiveForward>,
     ) -> api::Host {
@@ -463,7 +512,7 @@ impl Local {
             issues: (*self.issues).clone(),
             unread_files: (*self.unread_files).clone(),
             remotes,
-            unread_hosts,
+            unread_hosts: Some(unread_hosts),
             sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
                 held: Some((*self.projects).clone()),
@@ -538,7 +587,7 @@ impl AllSnapshot {
         self.local.to_api(
             self.version.to_api(),
             remotes,
-            Some(unread_hosts),
+            unread_hosts,
             machine,
             forwards,
         )
@@ -567,15 +616,26 @@ impl LocalSnapshot {
         self.local.to_remote_api(machine)
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn to_legacy_api(&self, machine: Option<MachineId>) -> api::Host {
-        self.local.to_api(
-            self.version.to_legacy_api(),
-            Vec::new(),
-            None,
-            machine,
-            Vec::new(),
-        )
+    pub(crate) fn for_test_projects(projects: api::projects::Held) -> LocalSnapshot {
+        LocalSnapshot {
+            version: LocalVersion::new(std::num::NonZeroU32::MIN, 0),
+            local: Arc::new(Local {
+                git_statuses: Arc::new(Vec::new()),
+                agents: Arc::new(Vec::new()),
+                unread: 0,
+                pull_requests: Arc::new(Vec::new()),
+                issues: Arc::new(Vec::new()),
+                unread_files: Arc::new(Vec::new()),
+                sayings: Arc::new(Vec::new()),
+                projects: Arc::new(projects),
+                held_views: Arc::new(Ok(Vec::new())),
+                watched_reviews: Arc::new(Vec::new()),
+                needs: Arc::new(Vec::new()),
+                restart_notice: None,
+            }),
+        }
     }
 }
 
@@ -590,6 +650,17 @@ pub struct Wakes {
     pub git: SyncSender<()>,
     pub github: SyncSender<()>,
     pub projects: SyncSender<()>,
+}
+
+impl Wakes {
+    fn dirs_changed(&self, before: &FollowDirs, after: &FollowDirs) {
+        if !after.is_subset(before) {
+            wake(&self.git);
+        }
+        if !before.is_subset(after) {
+            wake(&self.github);
+        }
+    }
 }
 
 const COMMANDS_MAX: usize = 64;
@@ -927,6 +998,7 @@ struct Known {
     osc_processes: HashMap<(TerminalKey, AgentPid), CachedProcess>,
     osc_troubles: Troubles,
     agent_statuses: Statuses,
+    agent_presence: watch::Sender<bool>,
     terminals: BTreeMap<ViewId, Located>,
     statuses: BTreeMap<Dir, GitStatus>,
     on_github: BTreeMap<Dir, Found>,
@@ -948,7 +1020,7 @@ struct Known {
     forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
-    orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
+    orchestrators: BTreeMap<ViewId, PublicStatus>,
 }
 
 impl Known {
@@ -989,6 +1061,7 @@ impl Known {
             osc_processes: HashMap::new(),
             osc_troubles: Troubles::default(),
             agent_statuses: Statuses::default(),
+            agent_presence: watch::Sender::default(),
             terminals: BTreeMap::new(),
             statuses: BTreeMap::new(),
             on_github: BTreeMap::new(),
@@ -1121,9 +1194,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 assert!(now.len() <= VIEWS_MAX);
                 let before = known.dirs();
                 known.terminals = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 known.update_projects_and_views();
             }
             Command::GitStatus {
@@ -1193,9 +1264,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.projects = projects;
                 known.revision = revision;
                 journal::places(known.places());
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 if known.watched_projects() != before_projects {
                     wake(&wakes.projects);
                 }
@@ -1205,9 +1274,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::Missing(now) => {
                 let before = known.dirs();
                 known.missing = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 known.update_missing();
             }
             Command::Listed(now) if now == known.listed => known.retry_flows_if_owed(),
@@ -1251,7 +1318,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     Some(Located::Shown(Shown::Listed { key, .. } | Shown::Unlisted(key))) => {
                         Some(*key)
                     }
-                    Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
+                    Some(Located::Sleeping(_) | Located::Lost { .. } | Located::Looking) | None => {
+                        None
+                    }
                 };
                 let _ = answer.send(key);
             }
@@ -1284,6 +1353,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::AllAgents(answer) => {
                 let _ = answer.send(known.all_agents());
+            }
+            Command::AgentPresence(answer) => {
+                let _ = answer.send(known.agent_presence.subscribe());
             }
             Command::SleepFacts(answer) => {
                 let _ = answer.send(known.sleep_facts());
@@ -1440,14 +1512,22 @@ impl Known {
                 | Shown::Unlisted(_),
             )
             | Located::Sleeping(_)
-            | Located::Lost
+            | Located::Lost { .. }
             | Located::Looking => None,
         });
         let present = |folder: &Dir| !self.missing.contains(folder);
+        let git_roots = self.projects.iter().flat_map(|projects| {
+            projects
+                .all()
+                .iter()
+                .filter(|project| matches!(project.holds(), Holds::Git(_)))
+                .map(|project| project.dir().clone())
+        });
         let folders = self
             .projects
             .iter()
             .flat_map(Projects::worktree_folders)
+            .chain(git_roots)
             .filter(present);
         FollowDirs::new(listed.chain(folders).collect())
     }
@@ -1880,33 +1960,23 @@ impl Known {
                 views: Vec::new(),
             };
         };
-        let agents = self.agents();
-        let mut views = Vec::new();
-        for (project, worktree_id, terminal, role) in projects.orchestrators() {
-            let view_id = terminal.id().view();
-            let key = match self.terminals.get(&view_id) {
-                Some(Located::Shown(
-                    Shown::Listed {
-                        key,
-                        program: Program::Running { .. },
-                        ..
-                    }
-                    | Shown::Unlisted(key),
-                )) => Some(*key),
-                _ => None,
+        let mut orchestrators = projects.orchestrators().peekable();
+        if orchestrators.peek().is_none() {
+            return crate::orchestrators::OrchestratorFacts {
+                kept: true,
+                views: Vec::new(),
             };
-            let agent = key.and_then(|key| {
-                let api_key = api::TerminalKey::from(key);
-                agents
-                    .iter()
-                    .find(|agent| agent.terminal.as_ref() == Some(&api_key))
-            });
-            let status = agent.map(AgentStatus::of_api);
+        }
+        let agents: &[api::Agent] = &self.local.agents;
+        let mut views = Vec::new();
+        for (project, worktree_id, terminal, role) in orchestrators {
+            let view_id = terminal.id().view();
+            let located = self.terminals.get(&view_id).unwrap_or(&Located::Looking);
+            let (standing, agent) = orchestrator_standing(located, agents);
             let api_status = agent.and_then(|agent| match agent.status {
                 Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
                 _ => None,
             });
-            let harness = agent.and_then(|agent| Harness::said(agent.harness).ok());
             views.push(crate::orchestrators::OrchestratorFact {
                 project_id: project.id(),
                 project_name: project.name().as_str().to_owned(),
@@ -1914,9 +1984,7 @@ impl Known {
                 worktree_id,
                 view_id,
                 role,
-                key,
-                harness,
-                status,
+                standing,
                 api_status,
             });
         }
@@ -2176,9 +2244,8 @@ impl Known {
                         Some(Located::Shown(Shown::Unlisted(key))) => {
                             (Some(*key), Cwd::Folder(terminal.folder().clone()))
                         }
-                        Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => {
-                            (None, Cwd::Folder(terminal.folder().clone()))
-                        }
+                        Some(Located::Sleeping(_) | Located::Lost { .. } | Located::Looking)
+                        | None => (None, Cwd::Folder(terminal.folder().clone())),
                     };
                     held.push(HeldView {
                         worktree: worktree.id(),
@@ -2253,7 +2320,15 @@ impl Known {
                 api::project::Holds::Folder(worktree(dir.clone(), given, own.as_ref()))
             }
             Holds::Clone(rows) => {
-                let listing = Some(self.listing(project.dir(), rows));
+                let listing = self.listing(project.dir(), |listed| {
+                    let opened: BTreeSet<&Subfolder> = rows.iter().map(|(it, _)| it).collect();
+                    let unopened = listed.subfolders()?.iter();
+                    let unopened = unopened.filter(|it| !opened.contains(it));
+                    Some(api::project::Unopened {
+                        subfolders: unopened.map(|it| it.as_str().to_owned()).collect(),
+                        folders: Vec::new(),
+                    })
+                });
                 let rows = rows.iter().map(|(subfolder, it)| {
                     let folder = project
                         .dir()
@@ -2267,7 +2342,26 @@ impl Known {
                 });
                 let clone = api::project::Clone {
                     worktrees: rows.collect(),
-                    listing,
+                    listing: Some(listing),
+                };
+                api::project::Holds::Clone(clone)
+            }
+            Holds::Git(rows) => {
+                let listing = self.listing(project.dir(), |listed| {
+                    let opened: BTreeSet<&Dir> = rows.iter().map(|(it, _)| it).collect();
+                    let unopened = listed.dirs()?.iter().filter(|it| !opened.contains(it));
+                    Some(api::project::Unopened {
+                        subfolders: Vec::new(),
+                        folders: unopened.map(|it| it.as_str().to_owned()).collect(),
+                    })
+                });
+                let rows = rows.iter().map(|(folder, it)| {
+                    let given = self.branch(folder).unwrap_or_else(|| folder.last());
+                    worktree(folder.clone(), given, it.as_ref())
+                });
+                let clone = api::project::Clone {
+                    worktrees: rows.collect(),
+                    listing: Some(listing),
                 };
                 api::project::Holds::Clone(clone)
             }
@@ -2290,18 +2384,17 @@ impl Known {
     fn listing(
         &self,
         dir: &Dir,
-        rows: &[(Subfolder, Worktree<Laid>)],
+        unopened: impl FnOnce(&Listed) -> Option<api::project::Unopened>,
     ) -> api::project::clone::Listing {
         use api::project::clone::Listing as Said;
-        let listed = match self.listed.get(dir) {
-            None => return Said::Unlisted("not listed yet".to_owned()),
-            Some(Listing::Unlisted(why)) => return Said::Unlisted(why.clone()),
-            Some(Listing::Listed(listed)) => listed,
-        };
-        let opened: BTreeSet<&Subfolder> = rows.iter().map(|(subfolder, _)| subfolder).collect();
-        let unopened = listed.subfolders().iter().filter(|it| !opened.contains(it));
-        let subfolders: Vec<String> = unopened.map(|it| it.as_str().to_owned()).collect();
-        Said::Unopened(api::project::Unopened { subfolders })
+        match self.listed.get(dir) {
+            None => Said::Unlisted("not listed yet".to_owned()),
+            Some(Listing::Unlisted(why)) => Said::Unlisted(why.clone()),
+            Some(Listing::Listed(listed)) => unopened(listed).map_or_else(
+                || Said::Unlisted("it is laid out as another kind of clone now".to_owned()),
+                Said::Unopened,
+            ),
+        }
     }
 
     fn built_terminals(&self, worktree: WorktreeRef<'_>) -> Vec<api::Terminal> {
@@ -2389,7 +2482,7 @@ impl Known {
                 None,
                 false,
             ),
-            Located::Lost => (
+            Located::Lost { .. } => (
                 Told::Lost(()),
                 State::StateLost(()),
                 terminal.folder(),
@@ -2410,15 +2503,19 @@ impl Known {
         };
         let role = terminal.role();
         let orchestrator = role.map(|_| {
-            let status = self.orchestrators.get(&id).copied().unwrap_or(
-                crate::orchestrators::pacer::PublicStatus {
-                    pacing: true,
-                    last_pass: None,
-                },
-            );
+            let status = self
+                .orchestrators
+                .get(&id)
+                .copied()
+                .unwrap_or(PublicStatus::UNSEEN);
             api::OrchestratorStatus {
                 pacing: status.pacing,
                 last_pass: status.last_pass.map(prost_types::Timestamp::from),
+                state: status.state.to_api().into(),
+                end_noted_at: status
+                    .state
+                    .end_noted_at()
+                    .map(prost_types::Timestamp::from),
             }
         });
         let built = api::Terminal {
@@ -2595,6 +2692,9 @@ impl Known {
         };
         let mut places = BTreeMap::new();
         for project in projects.all() {
+            if matches!(project.holds(), Holds::Git(_)) {
+                places.insert(project.dir().clone(), project.name().as_str().to_owned());
+            }
             for (folder, _) in project.placed() {
                 places.insert(folder, project.name().as_str().to_owned());
             }
@@ -2693,6 +2793,10 @@ impl Known {
         };
         assert!(self.sayings.matches(&local.sayings));
         assert_eq!(local.unread as usize, local.unread_files.len());
+        if self.local.agents.is_empty() != local.agents.is_empty() {
+            let previous = self.agent_presence.send_replace(!local.agents.is_empty());
+            assert_eq!(previous, !self.local.agents.is_empty());
+        }
         if !Arc::ptr_eq(&self.local.agents, &local.agents) {
             for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
                 journal::say(&said, noted);
@@ -3154,6 +3258,95 @@ mod tests {
     use super::*;
     use crate::agent::Sighting;
     use crate::statuses::{ActiveStatus, RungUpdate};
+
+    #[test]
+    fn an_orchestrator_stands_by_its_terminal_and_its_agent() {
+        let terminal = TerminalKey::of(&api::TerminalKey {
+            id: 1,
+            made_at: Some(prost_types::Timestamp::default()),
+        })
+        .unwrap();
+        let claude = api::Agent {
+            pid: 9,
+            harness: Some(api::Harness::ClaudeCode.into()),
+            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            terminal: Some(terminal.into()),
+            ..api::Agent::default()
+        };
+        let runs = |doing: Option<Doing>| {
+            Located::Shown(Shown::Listed {
+                key: terminal,
+                cwd: None,
+                titled: None,
+                program: Program::Running {
+                    command: None,
+                    doing,
+                },
+            })
+        };
+        let ended = Located::Shown(Shown::Listed {
+            key: terminal,
+            cwd: None,
+            titled: None,
+            program: Program::Ended,
+        });
+        let at_prompt = runs(Some(Doing::Ready));
+        let stands = |located: &Located, agents: &[api::Agent]| {
+            let (standing, agent) = orchestrator_standing(located, agents);
+            assert!(agent.is_none() || standing.harness() == Some(Harness::ClaudeCode));
+            standing
+        };
+        let none = Standing::Running {
+            key: terminal,
+            agent: None,
+        };
+        assert_eq!(stands(&Located::Looking, &[]), Standing::Looking);
+        let lost = |restores| stands(&Located::Lost { restores }, &[]);
+        assert_eq!(lost(false), Standing::Ended);
+        assert_eq!(lost(true), Standing::Looking, "it is being restored");
+        assert_eq!(stands(&ended, &[]), Standing::Ended);
+        assert_eq!(stands(&at_prompt, &[]), Standing::Ended);
+        assert_eq!(stands(&runs(None), &[]), none);
+        assert_eq!(
+            stands(&Located::Shown(Shown::unlisted(terminal)), &[]),
+            none
+        );
+        let agents = [claude];
+        assert!(matches!(
+            stands(&at_prompt, &agents),
+            Standing::Running { agent: Some(_), .. }
+        ));
+    }
+
+    #[test]
+    fn an_orchestrator_is_the_first_started_of_the_agents_in_its_terminal() {
+        let started = |pid: u32, harness: api::Harness, seconds: Option<i64>| api::Agent {
+            pid,
+            harness: Some(harness.into()),
+            started_at: seconds.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            terminal: Some(key(1).into()),
+            ..api::Agent::default()
+        };
+        let custom = started(100, api::Harness::Custom, Some(5));
+        let undated = started(200, api::Harness::Codex, None);
+        let child = started(300, api::Harness::Pi, Some(20));
+        let elsewhere = api::Agent {
+            terminal: Some(key(2).into()),
+            ..started(400, api::Harness::Pi, Some(1))
+        };
+        let orchestrator = started(90_000, api::Harness::ClaudeCode, Some(10));
+        let located = Located::Shown(Shown::unlisted(key(1)));
+
+        let by_pid = [custom, undated, child, elsewhere, orchestrator];
+        let mut reversed = by_pid.clone();
+        reversed.reverse();
+        for agents in [&by_pid, &reversed] {
+            let (standing, agent) = orchestrator_standing(&located, agents);
+            assert_eq!(standing.harness(), Some(Harness::ClaudeCode));
+            assert_eq!(agent.map(|agent| agent.pid), Some(90_000));
+        }
+    }
 
     #[test]
     fn agents_are_journaled_as_they_wait_stop_waiting_and_end() {
@@ -3695,6 +3888,8 @@ osc_7501_app = "opencode"
             )
         };
         let listed = || ask(&core, Command::List).unwrap().agents;
+        let mut presence = ask(&core, Command::AgentPresence).unwrap();
+        assert!(!*presence.borrow());
 
         core.send(Command::MuxTerminals(mux_terminals([make_terminal(
             &["vim", "notes.txt"],
@@ -3732,6 +3927,10 @@ osc_7501_app = "opencode"
         let active = listed();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].status_rung, Some(api::StatusRung::Osc7501.into()));
+        assert!(*presence.borrow_and_update());
+        core.send(Command::MuxTerminals(BTreeMap::new())).unwrap();
+        assert_eq!(listed(), []);
+        assert!(!*presence.borrow());
     }
 
     #[test]
@@ -4627,9 +4826,6 @@ osc_7501_app = "opencode"
 
         let all_before = ask(&core, Command::HostAll).unwrap();
         let local_before = ask(&core, Command::HostLocal).unwrap();
-        let local_api = local_before.to_legacy_api(None);
-        assert_eq!(local_api.remotes, []);
-        assert_eq!(local_api.unread_hosts, None);
 
         let (all_tx, all_rx) = oneshot::channel();
         core.send(Command::WatchAll {
@@ -4691,9 +4887,7 @@ osc_7501_app = "opencode"
 
         let local_after = local_watch_rx.blocking_recv().unwrap();
         assert!(local_after.version.seq() > local_before.version.seq());
-        let local_after_api = local_after.to_legacy_api(None);
-        assert_eq!(local_after_api.remotes, []);
-        assert_eq!(local_after_api.unread_hosts, None);
+        let local_after_api = local_after.to_remote_api(None);
         assert_eq!(local_after_api.sayings.len(), 1);
     }
 
@@ -5000,9 +5194,10 @@ osc_7501_app = "opencode"
         use lune_protocol::git::{Changes, Head, Upstream};
 
         let wake = || mpsc::sync_channel(4).0;
+        let (github, heard_github) = mpsc::sync_channel(4);
         let core = start(Wakes {
             git: wake(),
-            github: wake(),
+            github,
             projects: wake(),
         })
         .unwrap();
@@ -5069,6 +5264,7 @@ osc_7501_app = "opencode"
         assert!(after_first_version.seq() > before.version().seq());
         let after_first = ask(&core, Command::HostLocal).unwrap();
         assert_eq!(after_first.version(), after_first_version);
+        assert_eq!(heard_github.try_iter().count(), 1);
         assert!(!Arc::ptr_eq(
             &before.local.git_statuses,
             &after_first.local.git_statuses
@@ -5181,6 +5377,15 @@ osc_7501_app = "opencode"
             })
             .collect();
         assert_eq!(retried, vec![second_rev]);
+        assert_eq!(heard_github.try_iter().count(), 0);
+
+        core.send(Command::Projects {
+            projects: Ok(Projects::default()),
+            revision: second_rev.next(),
+        })
+        .unwrap();
+        assert!(ask(&core, Command::Branches).unwrap().is_empty());
+        assert_eq!(heard_github.try_iter().count(), 1, "the branch was removed");
     }
 
     #[test]
@@ -5520,5 +5725,128 @@ osc_7501_app = "opencode"
         known.projects = Err("gone".to_owned());
         known.update_projects_and_views();
         check(&known);
+    }
+
+    #[test]
+    fn orchestrator_facts_short_circuits_empty_and_uses_cached_local_agents() {
+        let mut known = Known::new();
+        let mut next_id = 0u64;
+        let mut fresh = || {
+            next_id += 1;
+            Ok(Id::of(next_id).unwrap())
+        };
+        let root = Dir::parse("/w/lune").unwrap();
+        let alpha_sub = Subfolder::parse("wt-a").unwrap();
+        let listed = Listed::of(BTreeSet::from([alpha_sub.clone()])).unwrap();
+        let (projects, made) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_clone(root.clone(), listed.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("project made")
+        };
+        let (projects_without_orchestrators, _) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(root, listed, Some(alpha_sub)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let wt_a = Dir::parse("/w/lune/wt-a").unwrap();
+        let term_view = projects_without_orchestrators
+            .terminals()
+            .next()
+            .unwrap()
+            .1
+            .id()
+            .view();
+        let (projects_with_orchestrator, _) = projects_without_orchestrators
+            .changed(
+                Change::SetRole {
+                    terminal: term_view,
+                    role: Some(lune_domain::projects::Role::ProjectOrchestrator),
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let located = Located::Shown(Shown::Listed {
+            key: key(1),
+            cwd: Some(cwd(wt_a.as_str())),
+            titled: None,
+            program: Program::Running {
+                command: None,
+                doing: None,
+            },
+        });
+        known.terminals = BTreeMap::from([(term_view, located.clone())]);
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        let start_id = process::start(std::process::id()).unwrap();
+        let id = AgentId::new(AgentPid::new(30_001).unwrap(), start_id);
+        let sighting = Sighting {
+            session_id: Said::new("sess-1".to_owned()),
+            cwd: Cwd::Folder(wt_a),
+            started_at: Some(now),
+            name: None,
+            entrypoint: Said::new("cli".to_owned()),
+            terminal: Some(key(1)),
+        };
+        let feed = RungUpdate::Active {
+            status: ActiveStatus::Working,
+            at: Some(now),
+        };
+        known.found = Scan {
+            agents: vec![ReportedAgent::new(
+                claude::READS,
+                id,
+                sighting,
+                feed,
+                Proof::Started { written: now },
+            )],
+            unread: Vec::new(),
+        };
+        known.settle_readers();
+        known.update_agents_and_unread();
+
+        known.projects = Ok(projects_without_orchestrators);
+        known.update_projects_and_views();
+        let empty = known.orchestrator_facts();
+        assert!(empty.kept);
+        assert!(empty.views.is_empty());
+
+        known.projects = Ok(projects_with_orchestrator);
+        known.update_projects_and_views();
+        let expected_agents = known.agents();
+        let (expected_standing, expected_agent) = orchestrator_standing(&located, &expected_agents);
+        let expected_api_status = expected_agent.and_then(|agent| match agent.status {
+            Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
+            _ => None,
+        });
+
+        let active = known.orchestrator_facts();
+        assert!(active.kept);
+        assert_eq!(active.views.len(), 1);
+        assert_eq!(active.views[0].standing, expected_standing);
+        assert_eq!(active.views[0].api_status, expected_api_status);
+
+        known.found.agents.clear();
+        assert_eq!(known.agents(), Vec::new());
+        let from_cache = known.orchestrator_facts();
+        assert!(from_cache.kept);
+        assert_eq!(from_cache.views.len(), 1);
+        assert_eq!(from_cache.views[0].standing, expected_standing);
+        assert_eq!(from_cache.views[0].api_status, expected_api_status);
     }
 }

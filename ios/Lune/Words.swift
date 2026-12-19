@@ -1,6 +1,29 @@
+import Foundation
 import LunePhone
 
+struct AgentID: Hashable {
+    let machine: String
+    let pid: UInt32
+    let startedAt: Date?
+}
+
+struct AgentScreenRequest: Equatable {
+    let identity: AgentID
+    let status: Status
+    let since: Date?
+
+    init(_ agent: Agent) {
+        identity = agent.identity
+        status = agent.status
+        since = agent.since
+    }
+}
+
 extension Agent {
+    var identity: AgentID { AgentID(machine: machine, pid: pid, startedAt: startedAt) }
+
+    var seatedTerminal: TerminalKey? { seated ? terminal : nil }
+
     var waits: Bool {
         if case .waiting = status { true } else { false }
     }
@@ -131,11 +154,26 @@ extension Found {
 }
 
 extension Landed {
+    var worktreeID: UInt64 {
+        switch self {
+        case .started(let worktree), .found(let worktree), .shell(let worktree):
+            worktree
+        }
+    }
+
+    var startedAgent: Bool {
+        switch self {
+        case .started: true
+        case .found, .shell: false
+        }
+    }
+
     var words: String {
         switch self {
         case .started: "The agent starts in a new worktree."
-        case .found: "The branch had a worktree already, and the agent opens there."
-        case .shell: "luned made the worktree with a shell in it."
+        case .found:
+            "The branch already has a worktree, so no agent started. Use another branch name, or open that worktree from the project."
+        case .shell: "Created the worktree with a shell instead of an agent."
         }
     }
 }
@@ -162,15 +200,17 @@ extension Flow {
     var canStartNew: Bool {
         switch state {
         case .merged, .readyToMerge, .reviewed: true
-        case .queued, .running, .waitingInteractive, .confirmMerge, .paused: false
+        case .queued, .running, .landing, .waitingForGithub, .waitingInteractive, .confirmMerge,
+            .paused:
+            false
         }
     }
 
     var showsDetail: Bool {
         switch state {
         case .paused(let noticeDismissed): !noticeDismissed
-        case .confirmMerge, .queued: true
-        case .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
+        case .confirmMerge, .queued, .waitingForGithub: true
+        case .running, .landing, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
 }

@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -19,20 +19,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, FLOW_NAME_DEFAULT,
+    AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort, FLOW_NAME_DEFAULT,
     FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry,
     FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus,
-    FlowSummary, GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
-    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
-    SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
-    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, review_stages_for, step_and_skill,
+    FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LateView, MergeMethod, MergeOutcome,
+    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason,
+    RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
+    ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure,
+    StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed,
+    TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for, step_and_skill,
 };
-use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
+use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
-use lune_protocol::github::{GitHubPullPage, PullPage};
+use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, PullPage};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -41,7 +41,7 @@ use crate::api;
 use crate::core;
 use crate::github::{self, quota};
 use crate::journal::{self, Kind, Noted};
-use crate::layouts::{self, Home, Rooted};
+use crate::layouts::{self, FlowOpen, Home, Rooted};
 use crate::log;
 use crate::panics::{self, Panicked};
 use crate::projects::Revision;
@@ -88,6 +88,9 @@ const RESTART_ORPHAN_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 const MUX_PROBE_ATTEMPTS_MAX: u32 = 15;
 
 const MUX_LOOKED_ATTEMPTS_MAX: u32 = 150;
+
+const NETWORK_RETRY_REFUSAL: &str =
+    "a network retry is already in flight; wait for it to finish, or abort the flow";
 
 const STEP_OPENING_REFUSAL: &str =
     "a step is still opening in this worktree; wait for its view to show, or abort the flow";
@@ -169,18 +172,56 @@ impl ControlRequest {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlRefused {
+    StepRunning(ViewId),
+    Said(String),
+}
+
+impl fmt::Display for ControlRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ControlRefused::StepRunning(view) => write!(
+                f,
+                "the step in view {view} is still running; wait for it to end, or abort the flow"
+            ),
+            ControlRefused::Said(why) => f.write_str(why),
+        }
+    }
+}
+
 pub enum ControlOutcome {
-    Done(Box<Result<Option<api::FlowSummary>, String>>),
+    Done(Box<Result<Option<api::FlowSummary>, ControlRefused>>),
     NeedsAgyAuth,
 }
 
 impl ControlOutcome {
-    fn done(result: Result<Option<api::FlowSummary>, String>) -> ControlOutcome {
+    fn refused(why: String) -> ControlOutcome {
+        ControlOutcome::done(Err(ControlRefused::Said(why)))
+    }
+
+    fn done(result: Result<Option<api::FlowSummary>, ControlRefused>) -> ControlOutcome {
         ControlOutcome::Done(Box::new(result))
     }
 }
 
+pub enum OvernightStart {
+    Started,
+    Held(String),
+}
+
 pub enum Command {
+    OvernightLoad {
+        project: Option<ProjectId>,
+        answer: oneshot::Sender<Result<Vec<FlowHarness>, String>>,
+    },
+    StartOvernight {
+        worktree: WorktreeId,
+        folder: Rooted,
+        admission: crate::talk::queue::Admission,
+        issue: GitHubIssuePage,
+        answer: oneshot::Sender<Result<OvernightStart, String>>,
+    },
     Start {
         worktree: WorktreeId,
         folder: Rooted,
@@ -189,6 +230,7 @@ pub enum Command {
         harness: FlowHarness,
         entry: FlowEntry,
         review_skills: ShipReviewSkills,
+        effort: Option<Effort>,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     StartReview {
@@ -217,6 +259,13 @@ pub enum Command {
         folder: Rooted,
         update: StepLimitsUpdate,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
+    Switch {
+        worktree: WorktreeId,
+        folder: Option<Rooted>,
+        to: FlowHarness,
+        then: FlowControl,
+        answer: oneshot::Sender<Result<Option<api::FlowSummary>, String>>,
     },
     ReportStep {
         worktree: WorktreeId,
@@ -450,7 +499,9 @@ pub fn control(
             request,
             answer,
         })? {
-            ControlOutcome::Done(result) => return Ok(*result),
+            ControlOutcome::Done(result) => {
+                return Ok(result.map_err(|refused| refused.to_string()));
+            }
             ControlOutcome::NeedsAgyAuth => {
                 assert_eq!(control, FlowControl::TakeOver);
                 assert_eq!(
@@ -467,10 +518,43 @@ pub fn control(
     unreachable!("second takeover attempt always carries resolved agy auth")
 }
 
-pub fn start(
+pub fn switch(
+    flows: &SyncSender<Command>,
+    worktree: WorktreeId,
+    folder: Option<&Rooted>,
+    to: FlowHarness,
+    then: FlowControl,
+) -> Result<Result<Option<api::FlowSummary>, String>, Unreached> {
+    if !matches!(then, FlowControl::Resume | FlowControl::RetryStep) {
+        return Ok(Err(format!(
+            "a flow switches harness with Resume or Retry step, not {}",
+            then.label()
+        )));
+    }
+    ask(flows, |answer| Command::Switch {
+        worktree,
+        folder: folder.cloned(),
+        to,
+        then,
+        answer,
+    })
+}
+
+#[must_use]
+pub(crate) fn open() -> Loaded {
+    let (store, warning) = FlowStore::open();
+    if let Some(why) = warning {
+        log::say(&why);
+    }
+    loaded(store)
+}
+
+pub(crate) fn start(
+    saved: Loaded,
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
+    overnight: Arc<AtomicBool>,
 ) -> io::Result<(SyncSender<Command>, Wake)> {
     let (send, commands) = mpsc::sync_channel(COMMANDS_MAX);
     let watched = Arc::new(Mutex::new(Vec::new()));
@@ -478,17 +562,14 @@ pub fn start(
         commands: send.clone(),
         watched: Arc::clone(&watched),
     };
-    let (store, store_warning) = FlowStore::open();
-    if let Some(why) = store_warning {
-        log::say(&why);
-    }
     let stamped_config = config::load_with_stamp();
     log_config_warnings(&stamped_config.loaded.warnings);
     let Loaded {
+        store,
         mut registry,
         warning: load_warning,
         persist_blocked,
-    } = loaded(&store);
+    } = saved;
     match store.clear_run_dir() {
         Ok(0) => {}
         Ok(cleared) => log::say(&format!("flows cleared {cleared} files of earlier steps")),
@@ -514,17 +595,23 @@ pub fn start(
     actor.persist_blocked = persist_blocked;
     thread::Builder::new()
         .name("flows".to_owned())
-        .spawn(move || run(actor, &commands))?;
+        .spawn(move || run(actor, &commands, &overnight))?;
     Ok((send, wake))
 }
 
 fn pi_sessions_kept(registry: &FlowRegistry) -> Vec<PathBuf> {
     registry
         .iter()
-        .filter(|(_, run)| run.harness() == FlowHarness::Pi)
         .flat_map(|(_, run)| {
-            let past = run.past_steps().iter().map(|step| &step.session_id);
-            run.resume_session().into_iter().chain(past)
+            let held = run
+                .resume_session()
+                .filter(|_| run.harness() == FlowHarness::Pi);
+            let past = run
+                .past_steps()
+                .iter()
+                .filter(|step| step.ran_on(run.harness()) == FlowHarness::Pi)
+                .map(|step| &step.session_id);
+            held.into_iter().chain(past)
         })
         .map(|session| PathBuf::from(session.as_str()))
         .collect()
@@ -534,15 +621,29 @@ fn write_stop(stop: &Path) -> Result<(), String> {
     fs::write(stop, b"").map_err(|error| format!("{}: {error}", stop.display()))
 }
 
-struct Loaded {
+pub(crate) struct Loaded {
+    store: FlowStore,
     registry: FlowRegistry,
     warning: Option<String>,
     persist_blocked: bool,
 }
 
-fn loaded(store: &FlowStore) -> Loaded {
+impl Loaded {
+    #[must_use]
+    pub(crate) fn ship_steps(&self) -> BTreeMap<WorktreeId, ViewId> {
+        assert!(self.registry.len() <= FLOWS_MAX);
+        self.registry
+            .iter()
+            .filter(|(_, run)| run.is_ship())
+            .filter_map(|(worktree, run)| Some((worktree, run.active_view()?)))
+            .collect()
+    }
+}
+
+fn loaded(store: FlowStore) -> Loaded {
     match store.load() {
         Ok(registry) => Loaded {
+            store,
             registry,
             warning: None,
             persist_blocked: false,
@@ -560,6 +661,7 @@ fn loaded(store: &FlowStore) -> Loaded {
             let warning = format!("flows state unreadable ({why}); {kept}");
             log::say(&warning);
             Loaded {
+                store,
                 registry: FlowRegistry::default(),
                 warning: Some(warning),
                 persist_blocked,
@@ -983,6 +1085,7 @@ struct UnattendedStep {
     opening: Opening,
     work: StepWork,
     limits: StepLimits,
+    handoff: Option<Handoff>,
 }
 
 enum StepWork {
@@ -1035,8 +1138,13 @@ impl StepPrompt {
         self,
         harness: FlowHarness,
         limits: StepLimits,
+        handoff: Option<&Handoff>,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<StepPromptText, String> {
+        assert!(
+            handoff.is_none() || !matches!(self, StepPrompt::Continue(_)),
+            "a handoff briefs a fresh step, never a resumed session"
+        );
         let (raw, run) = match self {
             StepPrompt::ShipStage { dir, stage, pr_url } => {
                 let prompt = ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref())?;
@@ -1081,6 +1189,12 @@ impl StepPrompt {
                 StepPromptText::parse(prompt)?,
                 ops::StepLimitsRun::Continued,
             ),
+        };
+        let raw = match handoff {
+            Some(handoff) => {
+                StepPromptText::parse(format!("{}\n\n{}", handoff.lead(), raw.as_str()))?
+            }
+            None => raw,
         };
         let with_report = ops::with_report_instruction(raw.as_str())?;
         let window = ops::StepClockWindow::of(now(), limits.timeout);
@@ -1145,19 +1259,24 @@ impl OwnedStepRunner {
     }
 }
 
-fn run(mut actor: Actor, commands: &Receiver<Command>) {
+fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
     let (worker_tx, worker_rx) = mpsc::sync_channel::<WorkerDone>(WORKER_QUEUE_MAX);
     let summaries = actor.summaries();
     actor.tell_core(&summaries);
     let mut last_sweep = Instant::now();
     loop {
         assert!(actor.registry.len() <= FLOWS_MAX);
+        overnight.store(
+            actor.registry.overnight_load().next().is_some(),
+            Ordering::Release,
+        );
         assert!(actor.pr_poll_in_flight.len() <= FLOWS_MAX);
         assert!(actor.trust_check_in_flight.len() <= FLOWS_MAX);
         assert!(actor.selector_check_in_flight.len() <= FLOWS_MAX);
         assert!(actor.network_retry_in_flight.len() <= FLOWS_MAX);
         assert!(actor.step_openings.len() <= WORKERS_MAX);
         drain_workers(&mut actor, &worker_rx, &worker_tx);
+        actor.flush_dirty();
         let mut wait = FLOW_SWEEP.saturating_sub(last_sweep.elapsed());
         if let Some(recovery_wait) = actor.restart_recovery_wait(Instant::now()) {
             wait = wait.min(recovery_wait);
@@ -1220,6 +1339,13 @@ impl Actor {
             noted = noted
                 .flow(summary.flow_name.as_str())
                 .step(summary.stage_label.as_str());
+        }
+        if let Some(issue) = self
+            .registry
+            .get(worktree)
+            .and_then(FlowRun::overnight_issue)
+        {
+            noted = noted.issue(issue);
         }
         if let Some(pr) = self.registry.get(worktree).and_then(FlowRun::last_pr_url) {
             noted = noted.pr(pr.url());
@@ -1345,7 +1471,6 @@ impl Actor {
         self.pr_poll_in_flight.remove(&worktree);
         self.trust_check_in_flight.remove(&worktree);
         self.selector_check_in_flight.remove(&worktree);
-        self.network_retry_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
         minted
     }
@@ -1676,14 +1801,16 @@ impl Actor {
         harness: FlowHarness,
         entry: FlowEntry,
         review_skills: &ShipReviewSkills,
+        effort: Option<Effort>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
-        let Some(base_spec) = self.config.get(name) else {
-            return Err(format!("unknown flow {name:?}"));
-        };
-        let spec = base_spec.with_review_skills(review_skills)?;
+        let mut spec = self
+            .config
+            .for_start(name)?
+            .with_review_skills(review_skills)?;
+        spec.effort_override = effort;
         let stage_labels: Vec<&str> = spec
             .stages
             .iter()
@@ -1806,6 +1933,29 @@ impl Actor {
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
+    fn overnight_load(&self, project: Option<ProjectId>) -> Result<Vec<FlowHarness>, String> {
+        if self.persist_blocked || self.persist_failure.is_some() {
+            return Err("luned cannot save flows".to_owned());
+        }
+        if matches!(self.config.slots, config::LoadedSlots::Fallback) {
+            return Err("waiting for valid flow limits".to_owned());
+        }
+        self.config.for_start(FLOW_NAME_DEFAULT)?;
+        self.worktrees.projects().ok_or("waiting for worktrees")?;
+        self.registry.check_overnight_capacity(project)?;
+        Ok(self.registry.overnight_load().collect())
+    }
+
+    fn commit_overnight(&mut self, next: FlowRegistry) -> Result<(), String> {
+        assert!(!self.persist_blocked);
+        self.store
+            .save(&next)
+            .map_err(|why| format!("cannot save overnight flow: {why}"))?;
+        self.registry = next;
+        self.dirty = false;
+        Ok(())
+    }
+
     fn finish_started(
         &mut self,
         worktree: WorktreeId,
@@ -1845,7 +1995,7 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<Option<api::FlowSummary>, String> {
         match self.control_request(worktree, ControlRequest::from_control(control), worker_tx) {
-            ControlOutcome::Done(result) => *result,
+            ControlOutcome::Done(result) => result.map_err(|refused| refused.to_string()),
             ControlOutcome::NeedsAgyAuth => {
                 panic!("paused Antigravity takeover requires pre-resolved auth")
             }
@@ -1863,15 +2013,15 @@ impl Actor {
             ControlOutcome::NeedsAgyAuth => return ControlOutcome::NeedsAgyAuth,
             ControlOutcome::Done(result) => match *result {
                 Ok(summary) => summary,
-                Err(why) => {
-                    self.say(worktree, &format!("{} refused: {why}", control.label()));
-                    return ControlOutcome::done(Err(why));
+                Err(refused) => {
+                    self.say(worktree, &format!("{} refused: {refused}", control.label()));
+                    return ControlOutcome::done(Err(refused));
                 }
             },
         };
         if let Some(why) = self.control_failure.take() {
             self.say(worktree, &format!("{}: {why}", control.label()));
-            return ControlOutcome::done(Err(why));
+            return ControlOutcome::refused(why);
         }
         ControlOutcome::done(Ok(summary))
     }
@@ -2006,6 +2156,99 @@ impl Actor {
         })
     }
 
+    fn applied_switch(
+        &mut self,
+        worktree: WorktreeId,
+        to: FlowHarness,
+        then: FlowControl,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<Option<api::FlowSummary>, String> {
+        self.read_session_file_for(worktree);
+        let Some(run) = self.registry.get(worktree) else {
+            return Err("worktree has no active flow".to_owned());
+        };
+        let paused = matches!(run.phase(), FlowPhase::Paused(_));
+        let taken_over = match run.phase() {
+            FlowPhase::Paused(paused) if run.is_ship() && paused.holds_paused_view() => {
+                run.active_view()
+            }
+            _ => None,
+        };
+        if paused && self.opens_a_step(worktree) {
+            return Err(STEP_OPENING_REFUSAL.to_owned());
+        }
+        if paused && self.network_retry_in_flight.contains_key(&worktree) {
+            return Err(NETWORK_RETRY_REFUSAL.to_owned());
+        }
+        if paused
+            && let Some(view) = run.active_view()
+            && self.step_running(view)
+        {
+            return Err(ControlRefused::StepRunning(view).to_string());
+        }
+        let before = run.phase().clone();
+        let noted_switch = self.noted(worktree, Kind::FlowSwitched);
+        let noted_control = control_kind(then).map(|kind| self.noted(worktree, kind));
+        let switched = self
+            .registry
+            .switch_harness(worktree, to, then, unix_now_secs())?;
+        self.dirty = true;
+        let after = self.registry.get(worktree);
+        let moved = after.is_none_or(|run| *run.phase() != before);
+        if let Some(view) = taken_over
+            && after.and_then(FlowRun::active_view) != Some(view)
+        {
+            self.layouts
+                .send(layouts::Command::ReleaseFlowView(view))
+                .unwrap_or_else(|_| {
+                    log::say(&format!(
+                        "flow view {view} could not be released: layouts stopped"
+                    ));
+                });
+        }
+        if moved {
+            self.bump_generation(worktree);
+        }
+        let switch_said = match switched.switch {
+            HarnessSwitch::Kept => format!("stays on {}", to.program()),
+            HarnessSwitch::Now { from } => {
+                format!("switched from {} to {}", from.program(), to.program())
+            }
+            HarnessSwitch::AtNextStep { from } => format!(
+                "switches from {} to {} at its next step",
+                from.program(),
+                to.program()
+            ),
+        };
+        self.say_noted(worktree, &switch_said, noted_switch.detail(&switch_said));
+        self.bump_for_cross_worktree_effects(Some(worktree), &switched.effects);
+        self.control_failure = None;
+        self.dispatch_with_take_over_auth(switched.effects, None, worker_tx);
+        if let Some(why) = self.control_failure.take() {
+            self.say(worktree, &format!("{}: {why}", then.label()));
+            self.settle_ended(worktree);
+            self.flush_dirty();
+            return Err(why);
+        }
+        if switched.controlled {
+            let now = match self.registry.summary(worktree) {
+                Some(summary) => summary.badge,
+                None => "the flow is gone".to_owned(),
+            };
+            let said = format!("{} on {} — {now}", then.label(), to.program());
+            match noted_control {
+                Some(noted) => self.say_noted(worktree, &said, noted.detail(&now)),
+                None => self.say(worktree, &said),
+            }
+        }
+        self.settle_ended(worktree);
+        self.flush_dirty();
+        Ok(self
+            .registry
+            .summary(worktree)
+            .map(|summary| summary_to_api(&summary)))
+    }
+
     fn applied_control(
         &mut self,
         worktree: WorktreeId,
@@ -2015,7 +2258,7 @@ impl Actor {
     ) -> ControlOutcome {
         self.read_session_file_for(worktree);
         let Some(run) = self.registry.get(worktree) else {
-            return ControlOutcome::done(Err("worktree has no active flow".to_owned()));
+            return ControlOutcome::refused("worktree has no active flow".to_owned());
         };
         let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
         let touches_execution = control != FlowControl::DismissNotice;
@@ -2024,15 +2267,23 @@ impl Actor {
             FlowPhase::Paused(_) if awaits_idle => run.active_view(),
             _ => None,
         };
+        let taken_over = match run.phase() {
+            FlowPhase::Paused(paused) if run.is_ship() && paused.holds_paused_view() => {
+                run.active_view()
+            }
+            _ => None,
+        };
         if awaits_idle && self.opens_a_step(worktree) {
-            return ControlOutcome::done(Err(STEP_OPENING_REFUSAL.to_owned()));
+            return ControlOutcome::refused(STEP_OPENING_REFUSAL.to_owned());
         }
+        if awaits_idle && self.network_retry_in_flight.contains_key(&worktree) {
+            return ControlOutcome::refused(NETWORK_RETRY_REFUSAL.to_owned());
+        }
+        let network_retry = control == FlowControl::RetryStep && run.is_waiting_for_network();
         if let Some(view) = held_view
             && self.step_running(view)
         {
-            return ControlOutcome::done(Err(format!(
-                "the step in view {view} is still running; wait for it to end, or abort the flow"
-            )));
+            return ControlOutcome::done(Err(ControlRefused::StepRunning(view)));
         }
         if control == FlowControl::TakeOver
             && agy_auth.is_none()
@@ -2046,7 +2297,7 @@ impl Actor {
         let noted = control_kind(control).map(|kind| self.noted(worktree, kind));
         let effects = match self.registry.control(worktree, control, unix_now_secs()) {
             Ok(effects) => effects,
-            Err(why) => return ControlOutcome::done(Err(why)),
+            Err(why) => return ControlOutcome::refused(why),
         };
         if !touches_execution {
             assert!(
@@ -2082,13 +2333,22 @@ impl Actor {
             if let Some(why) = persist_error {
                 self.registry.revert_dismiss_notice(worktree);
                 self.dirty = was_dirty;
-                return ControlOutcome::done(Err(why));
+                return ControlOutcome::refused(why);
             }
         }
-        let moved = self
-            .registry
-            .get(worktree)
-            .is_none_or(|run| *run.phase() != before);
+        let after = self.registry.get(worktree);
+        let moved = after.is_none_or(|run| *run.phase() != before);
+        if let Some(view) = taken_over
+            && after.and_then(FlowRun::active_view) != Some(view)
+        {
+            self.layouts
+                .send(layouts::Command::ReleaseFlowView(view))
+                .unwrap_or_else(|_| {
+                    log::say(&format!(
+                        "flow view {view} could not be released: layouts stopped"
+                    ));
+                });
+        }
         if (touches_execution && moved) || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
@@ -2097,7 +2357,21 @@ impl Actor {
         if stops_the_step {
             self.stop_step_opening(worktree);
         }
-        self.dispatch_with_take_over_auth(effects, agy_auth, worker_tx);
+        if network_retry {
+            assert_eq!(
+                effects.len(),
+                1,
+                "a manual network retry emits a single retry effect"
+            );
+            let effect = effects
+                .into_iter()
+                .next()
+                .expect("a manual network retry emits one effect");
+            self.github_waits.remove(&worktree);
+            self.dispatch_tracked_network_retry(worktree, effect, worker_tx);
+        } else {
+            self.dispatch_with_take_over_auth(effects, agy_auth, worker_tx);
+        }
         if self.control_failure.is_none() {
             let now = match self.registry.summary(worktree) {
                 Some(summary) if control == FlowControl::TakeOver => {
@@ -2274,6 +2548,65 @@ impl Actor {
 
     fn handle_command(&mut self, command: Command, worker_tx: &SyncSender<WorkerDone>) {
         match command {
+            Command::OvernightLoad { project, answer } => {
+                self.load_config();
+                let _ = answer.send(self.overnight_load(project));
+            }
+            Command::StartOvernight {
+                worktree,
+                folder,
+                admission,
+                issue,
+                answer,
+            } => {
+                self.load_config();
+                let result = (|| {
+                    let dir = folder.dir.clone();
+                    self.check_start(worktree, folder)?;
+                    if self.worktree_dir(worktree)? != dir {
+                        return Err(format!("the worktree moved from {dir}"));
+                    }
+                    if self.persist_blocked || self.persist_failure.is_some() {
+                        return Err("luned cannot save flows".to_owned());
+                    }
+                    if !self.worktrees.is_known()
+                        || matches!(self.config.slots, config::LoadedSlots::Fallback)
+                    {
+                        return Ok(OvernightStart::Held(
+                            "waiting for worktrees and valid flow limits".to_owned(),
+                        ));
+                    }
+                    self.admit_queued(worker_tx);
+                    let spec = self.config.for_start(FLOW_NAME_DEFAULT)?.clone();
+                    let Some(harness) =
+                        admission.current(self.registry.overnight_load().count())?
+                    else {
+                        return Ok(OvernightStart::Held(
+                            "checking the overnight window and budget again".to_owned(),
+                        ));
+                    };
+                    let mut next = self.registry.clone();
+                    let Some(effects) =
+                        next.start_overnight(worktree, spec, harness, &issue, unix_now_secs())?
+                    else {
+                        return Ok(OvernightStart::Held(
+                            "waiting for a free flow slot".to_owned(),
+                        ));
+                    };
+                    if answer.is_closed() {
+                        return Err("Talk stopped waiting for the start".to_owned());
+                    }
+                    self.commit_overnight(next)?;
+                    let started = format!(
+                        "Talk starts {} unattended on {}",
+                        issue.url(),
+                        harness.program()
+                    );
+                    self.finish_started(worktree, &started, effects, worker_tx)?;
+                    Ok(OvernightStart::Started)
+                })();
+                let _ = answer.send(result);
+            }
             Command::Start {
                 worktree,
                 folder,
@@ -2282,6 +2615,7 @@ impl Actor {
                 harness,
                 entry,
                 review_skills,
+                effort,
                 answer,
             } => {
                 self.load_config();
@@ -2294,6 +2628,7 @@ impl Actor {
                     harness,
                     entry,
                     &review_skills,
+                    effort,
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -2350,11 +2685,30 @@ impl Actor {
                         let (control, _) = request.split();
                         let why = unknown_worktree(worktree);
                         self.say(worktree, &format!("{} refused: {why}", control.label()));
-                        ControlOutcome::done(Err(why))
+                        ControlOutcome::refused(why)
                     }
                     Some(Seen::Known) | None => self.control_request(worktree, request, worker_tx),
                 };
                 let _ = answer.send(outcome);
+            }
+            Command::Switch {
+                worktree,
+                folder,
+                to,
+                then,
+                answer,
+            } => {
+                let result = match folder.map(|folder| self.saw(worktree, folder)) {
+                    Some(Seen::Gone) => Err(unknown_worktree(worktree)),
+                    Some(Seen::Known) | None => self.applied_switch(worktree, to, then, worker_tx),
+                };
+                if let Err(why) = &result {
+                    self.say(
+                        worktree,
+                        &format!("Switch to {} refused: {why}", to.program()),
+                    );
+                }
+                let _caller_dropped = answer.send(result);
             }
             Command::SetLimits {
                 worktree,
@@ -2982,6 +3336,36 @@ impl Actor {
         let mut due_trust_checks = Vec::new();
         let mut due_selector_checks = Vec::new();
         for worktree in worktrees {
+            if self.worktrees.holds(worktree)
+                && !self.persist_blocked
+                && self.persist_failure.is_none()
+                && let Some(reason) = self
+                    .registry
+                    .get(worktree)
+                    .and_then(FlowRun::overnight_retry)
+            {
+                let mut next = self.registry.clone();
+                let effects = next
+                    .retry_overnight_read(worktree, now_secs)
+                    .expect("the same paused flow can retry its GitHub read");
+                if let Err(why) = self.commit_overnight(next) {
+                    self.say(worktree, &why);
+                    self.persist_failure = Some(why);
+                    self.dirty = true;
+                    continue;
+                }
+                self.bump_generation(worktree);
+                let detail = "Talk retried a GitHub read once";
+                let noted = self
+                    .noted(worktree, Kind::TalkQueue)
+                    .action("resumed")
+                    .reason(reason.label())
+                    .detail(detail);
+                self.say_noted(worktree, detail, noted);
+                journal::note(self.noted(worktree, Kind::FlowResumed).detail(detail));
+                self.dispatch(effects, worker_tx);
+                continue;
+            }
             self.read_session_file_for(worktree);
             if !self.trust_check_in_flight.contains_key(&worktree)
                 && let Some(run) = self.registry.get(worktree)
@@ -3261,8 +3645,10 @@ impl Actor {
                     }
                 };
                 let generation = self.current_generation(worktree);
-                let argv =
-                    move || ops::interactive_stage_argv(&dir, harness, &stage, pr_url.as_ref());
+                let effort = self.current_effort(worktree);
+                let argv = move || {
+                    ops::interactive_stage_argv(&dir, harness, &stage, pr_url.as_ref(), effort)
+                };
                 let reported_name = view_name.clone();
                 let report = move |event| WorkerReport::OpenStep {
                     view_name: reported_name,
@@ -3286,6 +3672,7 @@ impl Actor {
                 stage,
                 limits,
                 resume,
+                handoff,
                 replaces,
             } => {
                 let work = if let Some(resume) = resume {
@@ -3392,6 +3779,7 @@ impl Actor {
                     },
                     work,
                     limits,
+                    handoff,
                 };
                 self.open_unattended_step(worktree, step, worker_tx)
             }
@@ -3424,6 +3812,7 @@ impl Actor {
                         },
                         work,
                         limits,
+                        handoff: None,
                     },
                     worker_tx,
                 )
@@ -3462,7 +3851,12 @@ impl Actor {
                         session_id,
                         after_stopping,
                         access,
-                    } => match ops::takeover_argv(harness, session_id.as_ref(), access) {
+                    } => match ops::takeover_argv(
+                        harness,
+                        session_id.as_ref(),
+                        access,
+                        self.current_effort(worktree),
+                    ) {
                         Ok(argv) => {
                             let terminal = TakeOverTerminal {
                                 view_name,
@@ -3881,6 +4275,7 @@ impl Actor {
                 expected_head,
             } => {
                 let generation = self.current_generation(worktree);
+                let generation_cell = self.generation_cell(worktree, generation);
                 let dir = self.worktree_dir(worktree);
                 let wake_github = self.wake_github.clone();
                 let retry = RetryableGitHub::MergePr {
@@ -3902,6 +4297,7 @@ impl Actor {
                                     merge_method,
                                     &expected_head,
                                     check_arrived,
+                                    || generation_cell.load(Ordering::Acquire) == generation.get(),
                                 )
                             },
                             thread::sleep,
@@ -3923,6 +4319,7 @@ impl Actor {
                 riders,
             } => {
                 let generation = self.current_generation(worktree);
+                let generation_cell = self.generation_cell(worktree, generation);
                 let dir = self.worktree_dir(worktree);
                 let wake_github = self.wake_github.clone();
                 let retry = RetryableGitHub::MergeBatch {
@@ -3946,6 +4343,7 @@ impl Actor {
                                     &expected_head,
                                     &riders,
                                     check_arrived,
+                                    || generation_cell.load(Ordering::Acquire) == generation.get(),
                                 )
                             },
                             thread::sleep,
@@ -4284,6 +4682,20 @@ impl Actor {
         }
     }
 
+    fn close_restart_orphan(&mut self, worktree: WorktreeId, view: ViewId, now: Instant) {
+        close_flow_view(&self.layouts, view);
+        let already_closing = self
+            .restart_recovery
+            .as_mut()
+            .expect("only a restart recovery closes the steps left from before it")
+            .closing_orphans
+            .insert(worktree, (view, now));
+        assert!(
+            already_closing.is_none(),
+            "a flow leaves the queue before its old view closes"
+        );
+    }
+
     fn advance_restart_recovery(&mut self, now: Instant, worker_tx: &SyncSender<WorkerDone>) {
         if self.restart_recovery.is_none() || !self.worktrees.is_known() {
             return;
@@ -4366,12 +4778,7 @@ impl Actor {
                 if let Some(view) = run.active_view()
                     && self.step_running(view)
                 {
-                    close_flow_view(&self.layouts, view);
-                    self.restart_recovery
-                        .as_mut()
-                        .expect("checked above")
-                        .closing_orphans
-                        .insert(worktree, (view, now));
+                    self.close_restart_orphan(worktree, view, now);
                     continue;
                 }
                 self.say(worktree, "luned restarted, so the flow resumes itself");
@@ -4384,12 +4791,12 @@ impl Actor {
                 };
                 let recovery = self.restart_recovery.as_mut().expect("checked above");
                 match result {
-                    Ok(_) => {
-                        recovery.resumed += 1;
+                    Ok(_) => recovery.resumed += 1,
+                    Err(ControlRefused::StepRunning(view)) => {
+                        self.close_restart_orphan(worktree, view, now);
+                        continue;
                     }
-                    Err(why) => {
-                        recovery.record_failure(worktree, why);
-                    }
+                    Err(ControlRefused::Said(why)) => recovery.record_failure(worktree, why),
                 }
                 started_in_batch += 1;
             }
@@ -4586,6 +4993,12 @@ impl Actor {
         }
     }
 
+    fn current_effort(&self, worktree: WorktreeId) -> Option<Effort> {
+        self.registry
+            .get(worktree)
+            .and_then(|run| run.current_stage().effort)
+    }
+
     fn open_unattended_step(
         &mut self,
         worktree: WorktreeId,
@@ -4596,6 +5009,7 @@ impl Actor {
             opening,
             work,
             limits,
+            handoff,
         } = plan;
         let harness = opening.harness;
         let access = match &work {
@@ -4689,12 +5103,16 @@ impl Actor {
             ),
             None => format!(
                 "step {} opens: lune _step runs {} until it prints nothing for {}s, for at \
-                 most {}s; {} keeps what it prints",
+                 most {}s; {} keeps what it prints{}",
                 opening.view_name,
                 harness.program(),
                 limits.idle.secs(),
                 limits.timeout.secs(),
-                files.output.display()
+                files.output.display(),
+                handoff.as_ref().map_or_else(String::new, |handoff| format!(
+                    "; it picks up where a step on {} stopped",
+                    handoff.from().program()
+                ))
             ),
         };
         let noted = self
@@ -4729,9 +5147,10 @@ impl Actor {
         let lune_bin = ops::lune_binary();
         let generation = self.current_generation(worktree);
         let stage_label = opening.view_name.clone();
+        let effort = self.current_effort(worktree);
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let prompt = prompt.text(harness, limits, SystemTime::now)?;
+            let prompt = prompt.text(harness, limits, handoff.as_ref(), SystemTime::now)?;
             ops::write_step_prompt(&files.prompt, &prompt)?;
             ops::unattended_step_argv(
                 &lune_bin,
@@ -4742,6 +5161,7 @@ impl Actor {
                 wants_text_out,
                 limits,
                 access,
+                effort,
             )
         };
         let view_name = opening.view_name.clone();
@@ -4932,7 +5352,7 @@ impl Actor {
                 name: view_name,
                 argv,
                 env,
-                replaces: None,
+                open: FlowOpen::TakeOver,
                 answer,
             }
         })
@@ -4950,12 +5370,26 @@ impl Actor {
         argv: impl FnOnce() -> Result<Argv, String> + Send + 'static,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
-        let pr = self.registry.get(worktree).and_then(|run| {
-            run.last_pr_url()
-                .map(PullPage::number)
-                .or_else(|| run.review().map(|r| r.pr().number()))
-                .or_else(|| run.review_fix().map(|r| r.pr().number()))
-        });
+        let Some(run) = self.registry.get(worktree) else {
+            self.close_step_view(opening.replaces);
+            return Vec::new();
+        };
+        let Opening {
+            view_name,
+            harness,
+            replaces,
+            step_stamp,
+        } = opening;
+        let open = if run.is_ship() {
+            FlowOpen::Ship(replaces)
+        } else {
+            FlowOpen::Review(replaces)
+        };
+        let pr = run
+            .last_pr_url()
+            .map(PullPage::number)
+            .or_else(|| run.review().map(|r| r.pr().number()))
+            .or_else(|| run.review_fix().map(|r| r.pr().number()));
         let dir = self.worktrees.folder(worktree).cloned();
         let layouts = self.layouts.clone();
         self.spawn_tracked_worker(
@@ -4965,12 +5399,7 @@ impl Actor {
             opens_step,
             worker_tx,
             move || {
-                let Opening {
-                    view_name,
-                    harness,
-                    replaces,
-                    step_stamp,
-                } = opening;
+                let replaces = open.replaces();
                 let mut env = match harness {
                     FlowHarness::Antigravity => match crate::agy_auth::resolve_for_step() {
                         Ok(env) => env,
@@ -5022,7 +5451,7 @@ impl Actor {
                     name: view_name,
                     argv,
                     env,
-                    replaces,
+                    open,
                     answer,
                 });
                 match opened {
@@ -5047,14 +5476,15 @@ impl Actor {
         self.spawn_tracked_worker(worktree, generation, report, None, tx, work)
     }
 
-    fn spawn_tracked_worker(
+    fn spawn_flow_worker<T>(
         &mut self,
+        thread_name: &'static str,
         worktree: WorktreeId,
         generation: NonZeroU64,
-        report: impl FnOnce(FlowEvent) -> WorkerReport + Send + 'static,
         opens_step: Option<PathBuf>,
         tx: &SyncSender<WorkerDone>,
-        work: impl FnOnce() -> FlowEvent + Send + 'static,
+        work: impl FnOnce() -> T + Send + 'static,
+        to_report: impl FnOnce(Result<T, FlowEvent>) -> WorkerReport + Send + 'static,
     ) -> Vec<FlowEffect> {
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
             self.dirty = true;
@@ -5069,19 +5499,16 @@ impl Actor {
         let worker_tx = tx.clone();
         let named = self.named(worktree);
         let spawned = thread::Builder::new()
-            .name("flow-op".to_owned())
+            .name(thread_name.to_owned())
             .spawn(move || {
-                let event = match panics::contained(work) {
-                    Ok(event) => event,
-                    Err(Panicked) => FlowEvent::WorkerFailed {
-                        why: "flow operation panicked".to_owned(),
-                    },
-                };
+                let outcome = panics::contained(work).map_err(|Panicked| FlowEvent::WorkerFailed {
+                    why: "flow worker panicked".to_owned(),
+                });
                 if worker_tx
                     .send(WorkerDone {
                         worktree,
                         generation,
-                        report: report(event),
+                        report: to_report(outcome),
                         slot: Some(slot),
                     })
                     .is_err()
@@ -5111,6 +5538,26 @@ impl Actor {
         Vec::new()
     }
 
+    fn spawn_tracked_worker(
+        &mut self,
+        worktree: WorktreeId,
+        generation: NonZeroU64,
+        report: impl FnOnce(FlowEvent) -> WorkerReport + Send + 'static,
+        opens_step: Option<PathBuf>,
+        tx: &SyncSender<WorkerDone>,
+        work: impl FnOnce() -> FlowEvent + Send + 'static,
+    ) -> Vec<FlowEffect> {
+        self.spawn_flow_worker(
+            "flow-op",
+            worktree,
+            generation,
+            opens_step,
+            tx,
+            work,
+            move |outcome| report(outcome.unwrap_or_else(std::convert::identity)),
+        )
+    }
+
     fn spawn_github_worker(
         &mut self,
         worktree: WorktreeId,
@@ -5119,51 +5566,19 @@ impl Actor {
         tx: &SyncSender<WorkerDone>,
         work: impl FnOnce() -> Result<FlowEvent, github::RateLimitHit> + Send + 'static,
     ) -> Vec<FlowEffect> {
-        let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            self.dirty = true;
-            return self.registry.handle(
-                worktree,
-                FlowEvent::WorkerFailed {
-                    why: format!("flow worker limit of {WORKERS_MAX} reached"),
-                },
-                unix_now_secs(),
-            );
-        };
-        let worker_tx = tx.clone();
-        let named = self.named(worktree);
-        let spawned = thread::Builder::new()
-            .name("flow-gh".to_owned())
-            .spawn(move || {
-                let report = match panics::contained(work) {
-                    Ok(Ok(event)) => WorkerReport::Operation(event),
-                    Ok(Err(hit)) => WorkerReport::GitHubRateLimited { effect, hit },
-                    Err(Panicked) => WorkerReport::Operation(FlowEvent::WorkerFailed {
-                        why: "flow worker panicked".to_owned(),
-                    }),
-                };
-                if worker_tx
-                    .send(WorkerDone {
-                        worktree,
-                        generation,
-                        report,
-                        slot: Some(slot),
-                    })
-                    .is_err()
-                {
-                    flow_said(&named, "flows actor stopped before worker finished");
-                }
-            });
-        if let Err(error) = spawned {
-            self.dirty = true;
-            return self.registry.handle(
-                worktree,
-                FlowEvent::WorkerFailed {
-                    why: format!("could not spawn flow worker: {error}"),
-                },
-                unix_now_secs(),
-            );
-        }
-        Vec::new()
+        self.spawn_flow_worker(
+            "flow-gh",
+            worktree,
+            generation,
+            None,
+            tx,
+            work,
+            move |outcome| match outcome {
+                Ok(Ok(event)) => WorkerReport::Operation(event),
+                Ok(Err(hit)) => WorkerReport::GitHubRateLimited { effect, hit },
+                Err(failed) => WorkerReport::Operation(failed),
+            },
+        )
     }
 }
 
@@ -5374,6 +5789,10 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         flow_name: summary.flow_name.as_str().to_owned(),
         mode: summary.mode.to_api().into(),
         harness: summary.harness.harness().to_api().into(),
+        harness_next: summary
+            .harness_next
+            .map(|next| next.harness().to_api().into()),
+        effort: summary.effort.map(|level| level.as_str().to_owned()),
         step_number: summary.step.number(),
         step_total: summary.step.total(),
         stage_label: summary.stage_label.as_str().to_owned(),
@@ -5395,6 +5814,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .map(|step| api::FlowPastStep {
                 name: step.name.as_str().to_owned(),
                 session_id: step.session_id.as_str().to_owned(),
+                harness: Some(step.ran_on(summary.harness).harness().to_api().into()),
             })
             .collect(),
         stage_skill: summary
@@ -5422,7 +5842,6 @@ mod tests {
         FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageGatePass,
         StageKind, StageSpec,
     };
-    use lune_domain::projects::ProjectId;
 
     use super::*;
 
@@ -5484,7 +5903,7 @@ mod tests {
                         name,
                         argv,
                         answer,
-                        replaces,
+                        open,
                         ..
                     } => {
                         if refuse_opens.load(Ordering::SeqCst) {
@@ -5495,7 +5914,7 @@ mod tests {
                         let _ = opened_argv.send(argv);
                         next_view += 1;
                         let _ = answer.send(Ok(view(next_view)));
-                        if let Some(replaced) = replaces {
+                        if let Some(replaced) = open.replaces() {
                             let _ = closed.send(replaced);
                         }
                     }
@@ -5519,7 +5938,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = FlowStore::at(folder.path());
         let mut config = LoadedFlows::default();
-        config.specs.insert(spec.name.clone(), spec);
+        config.specs.insert(spec.name.clone(), Ok(spec));
         let (core, core_rx) = mpsc::sync_channel(1024);
         thread::spawn(move || for _ in core_rx {});
         let (wake_github, _) = mpsc::sync_channel(1);
@@ -5564,6 +5983,7 @@ mod tests {
     fn land_spec() -> FlowSpec {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -5614,6 +6034,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &self.worker_tx,
             )
         }
@@ -5654,7 +6075,7 @@ mod tests {
                 &self.worker_tx,
             );
             match answered.try_recv().expect("a control is answered at once") {
-                ControlOutcome::Done(result) => *result,
+                ControlOutcome::Done(result) => result.map_err(|refused| refused.to_string()),
                 ControlOutcome::NeedsAgyAuth => {
                     panic!("control_at does not pre-resolve Antigravity auth")
                 }
@@ -5757,6 +6178,24 @@ mod tests {
     }
 
     #[test]
+    fn saved_ship_steps_track_the_view_only_while_the_flow_holds_it() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder.path().to_owned();
+        let saved = || loaded(FlowStore::at(&folder)).ship_steps();
+        h.start(&spec, FlowMode::Unattended);
+        assert!(saved().is_empty());
+        let step = h.open_the_step();
+        h.actor.flush_dirty();
+        assert_eq!(saved(), BTreeMap::from([(wt(1), step)]));
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        h.actor.flush_dirty();
+        assert!(saved().is_empty());
+    }
+
+    #[test]
     fn a_step_s_output_belongs_to_the_view_it_opened_in() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
@@ -5851,6 +6290,7 @@ mod tests {
                         pr: lune_domain::flows::PrOpening::Ready,
                     },
                     &ShipReviewSkills::default(),
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -5994,6 +6434,7 @@ mod tests {
                         pr: lune_domain::flows::PrOpening::Ready,
                     },
                     &ShipReviewSkills::default(),
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -6054,6 +6495,58 @@ mod tests {
                 "an aborted flow must not be reported as a timed-out orphan"
             );
         }
+    }
+
+    #[test]
+    fn a_step_s_view_that_comes_back_as_its_flow_resumes_is_closed_and_the_flow_resumes() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let dir = h.folder.path().to_str().unwrap().to_owned();
+        h.known(BTreeMap::from([(wt(1), dir)]), revision(1));
+        h.start(&spec, FlowMode::Unattended);
+        let done = h.worker_rx.recv().unwrap();
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        let old_view = h.actor.registry.get(wt(1)).unwrap().active_view().unwrap();
+        let restart = h.actor.registry.on_daemon_restarted_detailed();
+        assert_eq!(restart.to_resume, [wt(1)]);
+        h.actor
+            .begin_restart_recovery(restart.to_resume, restart.limit_reached);
+        h.actor.mux_probe_override = Some(Ok(()));
+
+        let behind = h.actor.layouts.clone();
+        let (send, commands) = mpsc::sync_channel::<layouts::Command>(16);
+        thread::spawn(move || {
+            let mut asked = 0_u32;
+            for command in commands {
+                match command {
+                    layouts::Command::StepRunning { answer, .. } => {
+                        asked += 1;
+                        let _ = answer.send(asked == 2);
+                    }
+                    other => {
+                        let _ = behind.send(other);
+                    }
+                }
+            }
+        });
+        h.actor.layouts = send;
+
+        let t0 = Instant::now();
+        h.actor.advance_restart_recovery(t0, &h.worker_tx);
+        let recovery = h.actor.restart_recovery.as_ref().unwrap();
+        assert_eq!(recovery.failed, []);
+        assert_eq!(recovery.closing_orphans.get(&wt(1)), Some(&(old_view, t0)));
+        assert_eq!(recovery.resumed, 0);
+        assert_eq!(
+            lune_waits::heard("the late view closes", &h.closed),
+            old_view
+        );
+
+        h.actor
+            .advance_restart_recovery(t0 + h.actor.restart_resume_pace, &h.worker_tx);
+        assert!(h.actor.restart_recovery.is_none());
+        let run = h.actor.registry.get(wt(1)).unwrap();
+        assert!(!matches!(run.phase(), FlowPhase::Paused(_)));
     }
 
     #[test]
@@ -6137,6 +6630,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::PullRequest,
                     &ShipReviewSkills::Default,
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -6589,6 +7083,31 @@ mod tests {
     }
 
     #[test]
+    fn an_overnight_start_is_not_published_when_the_store_refuses_it() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let issue = GitHubIssuePage::parse("https://github.com/owner/repo/issues/42").unwrap();
+        let mut next = h.actor.registry.clone();
+        let effects = next
+            .start_overnight(wt(1), spec, FlowHarness::ClaudeCode, &issue, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(effects.len(), 1);
+        let blocker = h.folder.path().join(store::FILE);
+        fs::create_dir(&blocker).unwrap();
+        assert!(h.actor.commit_overnight(next.clone()).is_err());
+        assert!(h.actor.registry.is_empty());
+        fs::remove_dir(&blocker).unwrap();
+        h.actor.commit_overnight(next).unwrap();
+        let saved = h.actor.store.load().unwrap();
+        assert_eq!(saved.get(wt(1)), h.actor.registry.get(wt(1)));
+        assert_eq!(
+            saved.get(wt(1)).unwrap().overnight_issue(),
+            Some(issue.url())
+        );
+    }
+
+    #[test]
     fn a_failed_save_stays_dirty_and_is_reported() {
         let spec = land_spec();
         let mut h = harnessed(spec.clone());
@@ -6604,6 +7123,43 @@ mod tests {
     }
 
     #[test]
+    fn the_loop_saves_what_a_worker_reported_before_it_answers_a_request() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        assert!(!h.actor.dirty);
+        let done = worker_done(
+            &h,
+            FlowEvent::WorkerFailed {
+                why: "disk full".to_owned(),
+            },
+        );
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert!(h.actor.dirty);
+        let file = h.folder.path().join(store::FILE);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir_all(file.join("in-the-way")).unwrap();
+        assert!(h.actor.warnings().iter().all(|w| !w.contains("not saved")));
+
+        let (send, commands) = mpsc::sync_channel(1);
+        let (answer, mut answered) = oneshot::channel();
+        send.send(Command::List { answer }).unwrap();
+        drop(send);
+        run(h.actor, &commands, &AtomicBool::new(false));
+
+        let listed = answered.try_recv().expect("the loop answers the list");
+        assert_eq!(listed.flows.len(), 1);
+        assert!(
+            listed
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("not saved")),
+            "the save is tried before the answer, so the answer tells that it failed: {:?}",
+            listed.config_warnings
+        );
+    }
+
+    #[test]
     fn an_unreadable_state_file_is_set_aside_not_overwritten() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join(store::FILE);
@@ -6613,7 +7169,8 @@ mod tests {
             registry,
             warning,
             persist_blocked,
-        } = loaded(&store);
+            ..
+        } = loaded(store);
         assert!(registry.is_empty());
         assert!(!persist_blocked);
         assert!(warning.unwrap().contains("unreadable"));
@@ -6658,14 +7215,17 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![
             StageSpec {
+                effort: None,
                 label: "tigerstyle".to_owned(),
                 kind: StageKind::ReviewSkill(skill("tigerstyle")),
             },
             StageSpec {
+                effort: None,
                 label: "illegal-states".to_owned(),
                 kind: StageKind::ReviewSkill(skill("make-illegal-states-unrepresentable")),
             },
             StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             },
@@ -6776,6 +7336,16 @@ mod tests {
             "the take-over shows the stopped step"
         );
         assert_eq!(paused.paused_view(), Some(PausedView::TakenOver(step_view)));
+        let (layouts, commands) = mpsc::sync_channel(4);
+        h.actor.layouts = layouts;
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(layouts::Command::ReleaseFlowView(view)) if view == step_view
+        ));
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
@@ -6974,6 +7544,7 @@ mod tests {
                 FlowHarness::Pi,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -7001,14 +7572,17 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![
             StageSpec {
+                effort: None,
                 label: "tigerstyle".to_owned(),
                 kind: StageKind::ReviewSkill(skill("tigerstyle")),
             },
             StageSpec {
+                effort: None,
                 label: "illegal-states".to_owned(),
                 kind: StageKind::ReviewSkill(skill("make-illegal-states-unrepresentable")),
             },
             StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             },
@@ -7047,6 +7621,183 @@ mod tests {
             WORKERS_MAX - 1
         );
         drop(held);
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn worker_limit_exhaustion_fails_without_spawning_or_tracking_step_opening() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        h.actor.dirty = false;
+        let held: Vec<WorkerSlot> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
+            .collect();
+        let _ = h.actor.spawn_tracked_worker(
+            wt(1),
+            generation,
+            WorkerReport::Operation,
+            Some(h.folder.path().join("stop-at-limit")),
+            &h.worker_tx,
+            || panic!("tracked worker must not run at worker limit"),
+        );
+        assert!(h.actor.dirty);
+        assert!(!h.actor.step_openings.contains_key(&wt(1)));
+        assert!(matches!(h.worker_rx.try_recv(), Err(TryRecvError::Empty)));
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("worker limit failure pauses the flow: {:?}", h.phase());
+        };
+        assert_eq!(
+            paused.detail(),
+            Some(format!("flow worker limit of {WORKERS_MAX} reached").as_str())
+        );
+        drop(held);
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+
+        let mut gh = harnessed(spec.clone());
+        gh.start(&spec, FlowMode::Unattended);
+        let _ = gh.open_the_step();
+        let gh_generation = gh.actor.current_generation(wt(1));
+        gh.actor.dirty = false;
+        let gh_held: Vec<WorkerSlot> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&gh.actor.workers_active).unwrap())
+            .collect();
+        let _ = gh.actor.spawn_github_worker(
+            wt(1),
+            gh_generation,
+            RetryableGitHub::RunRebase,
+            &gh.worker_tx,
+            || panic!("github worker must not run at worker limit"),
+        );
+        assert!(gh.actor.dirty);
+        assert!(matches!(gh.worker_rx.try_recv(), Err(TryRecvError::Empty)));
+        let FlowPhase::Paused(gh_paused) = gh.phase() else {
+            panic!(
+                "github worker limit failure pauses the flow: {:?}",
+                gh.phase()
+            );
+        };
+        assert_eq!(
+            gh_paused.detail(),
+            Some(format!("flow worker limit of {WORKERS_MAX} reached").as_str())
+        );
+        drop(gh_held);
+        assert_eq!(gh.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn panicking_tracked_worker_preserves_open_step_report_and_cleans_up_step_opening() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        let stop = h.folder.path().join("stop-panicked-step");
+        let stop_for_report = stop.clone();
+        let (ran_on, thread_names) = mpsc::channel();
+        let _ = h.actor.spawn_tracked_worker(
+            wt(1),
+            generation,
+            move |event| WorkerReport::OpenStep {
+                view_name: "step".to_owned(),
+                agent: StepAgent::Unattended {
+                    stop: stop_for_report,
+                },
+                event,
+            },
+            Some(stop),
+            &h.worker_tx,
+            move || {
+                ran_on
+                    .send(thread::current().name().map(str::to_owned))
+                    .unwrap();
+                panic!("tracked worker boom");
+            },
+        );
+        assert!(h.actor.step_openings.contains_key(&wt(1)));
+        assert_eq!(
+            lune_waits::heard("the tracked worker names its thread", &thread_names).as_deref(),
+            Some("flow-op")
+        );
+        let done = lune_waits::heard("the panicked tracked worker reports", &h.worker_rx);
+        assert!(matches!(
+            &done.report,
+            WorkerReport::OpenStep {
+                agent: StepAgent::Unattended { .. },
+                event: FlowEvent::WorkerFailed { why },
+                ..
+            } if why == "flow worker panicked"
+        ));
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert!(!h.actor.step_openings.contains_key(&wt(1)));
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn panicking_github_worker_reports_worker_failed_and_releases_slot() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        let _ = h.actor.spawn_github_worker(
+            wt(1),
+            generation,
+            RetryableGitHub::RunRebase,
+            &h.worker_tx,
+            || panic!("github worker boom"),
+        );
+        let done = lune_waits::heard("the panicked github worker reports", &h.worker_rx);
+        assert!(matches!(
+            &done.report,
+            WorkerReport::Operation(FlowEvent::WorkerFailed { why }) if why == "flow worker panicked"
+        ));
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn github_worker_reports_rate_limit_hits_with_effect_and_hit() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        let hit = github::RateLimitHit {
+            resource: github::Resource::GraphQl,
+            retry_after: Duration::from_secs(30),
+            reset_secs: Some(unix_now_secs() + 600),
+            caller: "flows::test".to_owned(),
+            why: "rate limited".to_owned(),
+        };
+        let _ = h.actor.spawn_github_worker(
+            wt(1),
+            generation,
+            RetryableGitHub::CheckStagePostConditions {
+                require_open_pr: true,
+            },
+            &h.worker_tx,
+            move || {
+                assert_eq!(thread::current().name(), Some("flow-gh"));
+                Err(hit)
+            },
+        );
+        let done = lune_waits::heard("the rate-limited github worker reports", &h.worker_rx);
+        let WorkerReport::GitHubRateLimited {
+            effect: RetryableGitHub::CheckStagePostConditions { require_open_pr },
+            hit,
+        } = &done.report
+        else {
+            panic!("expected GitHubRateLimited report");
+        };
+        assert!(*require_open_pr);
+        assert_eq!(hit.resource, github::Resource::GraphQl);
+        assert_eq!(hit.retry_after, Duration::from_secs(30));
+        assert_eq!(hit.caller, "flows::test");
+        assert_eq!(hit.why, "rate limited");
+        drop(done);
         assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
     }
 
@@ -7293,6 +8044,7 @@ mod tests {
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -7323,6 +8075,7 @@ mod tests {
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &paused_h.worker_tx,
             )
             .unwrap();
@@ -7588,6 +8341,80 @@ mod tests {
     }
 
     #[test]
+    fn switching_a_failed_flow_s_harness_reopens_its_step_fresh_there_with_a_brief() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let _first = lune_waits::heard("the first step opens", &h.opened_argv);
+        h.capture_a_session(step_view);
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::Said(StepSaid::folded("Individual quota reached")).encoded(),
+        )
+        .unwrap();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(1),
+            },
+            &h.worker_tx,
+        );
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+
+        let summary = h
+            .actor
+            .applied_switch(wt(1), FlowHarness::Codex, FlowControl::Resume, &h.worker_tx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.harness, i32::from(api::Harness::Codex));
+        assert_eq!(summary.harness_next, None);
+        assert_eq!(
+            summary.past_steps,
+            [api::FlowPastStep {
+                name: "review".to_owned(),
+                session_id: "s1".to_owned(),
+                harness: Some(api::Harness::ClaudeCode.into()),
+            }]
+        );
+        let _switched_view = h.open_the_step();
+        let argv = lune_waits::heard("the switched step opens", &h.opened_argv);
+        let words = argv.words();
+        assert!(words.contains(&"codex".to_owned()), "{words:?}");
+        assert!(!words.contains(&"s1".to_owned()), "{words:?}");
+        let run_dir = words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--run-dir").then_some(pair[1].as_str()))
+            .expect("step argv has --run-dir");
+        let stamp = words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--stamp").then_some(pair[1].as_str()))
+            .expect("step argv has --stamp");
+        let stamp = StepStamp::parse(stamp).unwrap();
+        let prompt_path = ops::StepFiles::in_run_dir(Path::new(run_dir), &stamp, false).prompt;
+        let prompt = fs::read_to_string(prompt_path).unwrap();
+        assert!(
+            prompt.starts_with("You pick up a step that already ran on another agent"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Individual quota reached"), "{prompt}");
+        assert!(
+            prompt.contains("Fix the findings you agree with cleanly"),
+            "the stage's own prompt follows the brief: {prompt}"
+        );
+
+        let reloaded = FlowStore::at(h.folder.path()).load().unwrap();
+        assert_eq!(reloaded.get(wt(1)).unwrap().harness(), FlowHarness::Codex);
+
+        let refused =
+            h.actor
+                .applied_switch(wt(9), FlowHarness::Codex, FlowControl::Resume, &h.worker_tx);
+        assert_eq!(refused, Err("worktree has no active flow".to_owned()));
+    }
+
+    #[test]
     fn resuming_a_flow_after_a_hand_rebase_pushes_with_lease_and_stops_on_stale_lease() {
         use crate::git;
 
@@ -7663,6 +8490,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -7824,6 +8652,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -7948,17 +8777,17 @@ mod tests {
         let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
 
         let empty = StepPrompt::Helper("   \n\t ".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
+            .text(FlowHarness::ClaudeCode, limits, None, || started)
             .unwrap_err();
         assert!(empty.contains("empty"), "{empty}");
 
         let huge = StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX + 1))
-            .text(FlowHarness::ClaudeCode, limits, || started)
+            .text(FlowHarness::ClaudeCode, limits, None, || started)
             .unwrap_err();
         assert!(huge.contains("exceeds"), "{huge}");
 
         let nul = StepPrompt::Helper("hi\0there".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
+            .text(FlowHarness::ClaudeCode, limits, None, || started)
             .unwrap_err();
         assert!(nul.contains("NUL"), "{nul}");
     }
@@ -8005,6 +8834,7 @@ mod tests {
                     pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -8121,7 +8951,7 @@ mod tests {
             stage: ReviewStage::Audit(illegal),
             audits: audits.clone(),
         }
-        .text(FlowHarness::ClaudeCode, non_default, || started)
+        .text(FlowHarness::ClaudeCode, non_default, None, || started)
         .unwrap();
         let triage_prompt = StepPrompt::ReviewStage {
             dir,
@@ -8129,16 +8959,16 @@ mod tests {
             stage: ReviewStage::Triage,
             audits,
         }
-        .text(FlowHarness::ClaudeCode, non_default, || started)
+        .text(FlowHarness::ClaudeCode, non_default, None, || started)
         .unwrap();
         let rebase_prompt = StepPrompt::Helper("Resolve rebase conflicts.".to_owned())
-            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .text(FlowHarness::ClaudeCode, non_default, None, || started)
             .unwrap();
         let fix_checks_prompt = StepPrompt::Helper("Fix failing CI checks.".to_owned())
-            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .text(FlowHarness::ClaudeCode, non_default, None, || started)
             .unwrap();
         let continue_helper_prompt = StepPrompt::Continue("Continue fixing CI.".to_owned())
-            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .text(FlowHarness::ClaudeCode, non_default, None, || started)
             .unwrap();
 
         for prompt in [
@@ -8163,7 +8993,7 @@ mod tests {
         );
 
         let oversized = StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX))
-            .text(FlowHarness::ClaudeCode, non_default, || started);
+            .text(FlowHarness::ClaudeCode, non_default, None, || started);
         let err = oversized.unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
     }
@@ -8201,7 +9031,7 @@ mod tests {
                 StepPrompt::Continue("continue work".to_owned()),
             ];
             for step in steps {
-                let prompt = step.text(harness, limits, || started).unwrap();
+                let prompt = step.text(harness, limits, None, || started).unwrap();
                 for instruction in [
                     "lune flow report",
                     "prevents you from completing this step's work",
@@ -8214,7 +9044,8 @@ mod tests {
         }
 
         let interactive =
-            ops::interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
+            ops::interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None, None)
+                .unwrap();
         assert!(
             !interactive
                 .words()
@@ -8681,6 +9512,7 @@ mod tests {
                     pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -8745,7 +9577,7 @@ mod tests {
         let (wake_tx, _wake_rx) = mpsc::sync_channel(16);
         let (worker_tx, _worker_rx) = mpsc::sync_channel(16);
         let mut restarted_config = LoadedFlows::default();
-        restarted_config.specs.insert(spec.name.clone(), spec);
+        restarted_config.specs.insert(spec.name.clone(), Ok(spec));
         let mut restarted_actor = Actor::new(
             reloaded,
             FlowStore::at(h.folder.path()),
@@ -8839,6 +9671,7 @@ mod tests {
                     pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -9186,6 +10019,56 @@ mod tests {
     }
 
     #[test]
+    fn poll_jobs_batch_linked_worktrees_sharing_one_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let main_path = root.path().join("main");
+        std::fs::create_dir(&main_path).unwrap();
+        crate::git::scratch(&main_path, &["init", "-q", "-b", "main"]).unwrap();
+        crate::git::scratch(&main_path, &["config", "user.email", "test@example.com"]).unwrap();
+        crate::git::scratch(&main_path, &["config", "user.name", "Test User"]).unwrap();
+        crate::git::scratch(
+            &main_path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/linked-worktrees.git",
+            ],
+        )
+        .unwrap();
+        crate::git::scratch(&main_path, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        let wt_path = root.path().join("wt-1");
+        crate::git::scratch(
+            &main_path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature-1",
+                wt_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let task = |id, path: &std::path::Path| BatchPollTask {
+            worktree: wt(id),
+            generation: NonZeroU64::new(id).unwrap(),
+            dir: Dir::parse(path.to_str().unwrap()).unwrap(),
+            max_age: Duration::from_secs(id),
+        };
+        let jobs = pr_poll_jobs(vec![task(1, &main_path), task(2, &wt_path)]);
+        assert_eq!(jobs.len(), 1);
+        match &jobs[0] {
+            PollJob::Batch(repo, tasks) => {
+                assert_eq!(repo.owner(), "example");
+                assert_eq!(repo.name(), "linked-worktrees");
+                assert_eq!(tasks.len(), 2);
+            }
+            PollJob::Individual(_) => panic!("linked worktrees must batch together"),
+        }
+    }
+
+    #[test]
     fn independent_polls_make_progress_within_the_worker_budget() {
         let active = Arc::new(AtomicUsize::new(WORKERS_MAX - 2));
         let slot = try_acquire_worker(&active).unwrap();
@@ -9335,6 +10218,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::PullRequest,
                     &ShipReviewSkills::Default,
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -9440,6 +10324,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::PullRequest,
                     &ShipReviewSkills::Default,
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -9484,5 +10369,224 @@ mod tests {
         h.actor.admit_queued(&h.worker_tx);
         assert_eq!(h.actor.registry.slots(), FlowSlots::of(4, 4).unwrap());
         assert_eq!(h.actor.registry.queued(), Vec::new());
+    }
+
+    #[test]
+    fn manual_retry_step_during_network_wait_dispatches_once_and_refuses_concurrent_retry() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix it".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
+                },
+                &ShipReviewSkills::Default,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
+        drop(initial);
+        let generation = h.actor.current_generation(wt(1));
+        let now_secs = unix_now_secs();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Err(
+                    lune_domain::flows::StageGateFailure::Failed(
+                        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+                            .to_owned(),
+                    ),
+                ))),
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+        assert!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .is_waiting_for_network()
+        );
+        assert!(!h.actor.network_retry_in_flight.contains_key(&wt(1)));
+
+        let summary = h
+            .control_at(FlowControl::RetryStep, Revision::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            summary.controls,
+            vec![
+                api::FlowControl::RetryStep as i32,
+                api::FlowControl::Pause as i32,
+                api::FlowControl::Abort as i32,
+            ]
+        );
+        assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
+
+        let duplicate = h.control_at(FlowControl::RetryStep, Revision::default());
+        let why = duplicate.unwrap_err();
+        assert!(why.contains("already in flight"), "{why}");
+
+        let retried = lune_waits::heard("manual retry worker finishes", &h.worker_rx);
+        assert!(
+            h.worker_rx.try_recv().is_err(),
+            "refused concurrent retry must not spawn a second worker"
+        );
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: retried.generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(
+                    lune_domain::flows::StageGatePass::Clean,
+                ))),
+                slot: retried.slot,
+            },
+            now_secs + 1,
+            &h.worker_tx,
+        );
+        assert!(!h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert!(
+            !h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .is_waiting_for_network()
+        );
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .current_stage()
+                .label
+                .as_str(),
+            "review"
+        );
+    }
+
+    #[test]
+    fn pause_during_network_retry_ignores_its_worker_and_resumes_only_once_it_ends() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix it".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
+                },
+                &ShipReviewSkills::Default,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
+        drop(initial);
+        let gen_before_pause = h.actor.current_generation(wt(1));
+        let now_secs = unix_now_secs();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: gen_before_pause,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Err(
+                    lune_domain::flows::StageGateFailure::Failed(
+                        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+                            .to_owned(),
+                    ),
+                ))),
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+        h.control_at(FlowControl::RetryStep, Revision::default())
+            .unwrap();
+        assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        let stale = lune_waits::heard("in-flight retry worker completes", &h.worker_rx);
+
+        h.control_at(FlowControl::Pause, Revision::default())
+            .unwrap();
+        assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert!(
+            !h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .is_waiting_for_network()
+        );
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+        assert!(h.actor.current_generation(wt(1)) > gen_before_pause);
+        for control in [
+            FlowControl::Resume,
+            FlowControl::RetryStep,
+            FlowControl::TakeOver,
+        ] {
+            let why = h.control_at(control, Revision::default()).unwrap_err();
+            assert!(why.contains("already in flight"), "{control:?}: {why}");
+        }
+        let why = h
+            .actor
+            .applied_switch(wt(1), FlowHarness::Codex, FlowControl::Resume, &h.worker_tx)
+            .unwrap_err();
+        assert!(why.contains("already in flight"), "{why}");
+
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: stale.generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(
+                    lune_domain::flows::StageGatePass::Clean,
+                ))),
+                slot: stale.slot,
+            },
+            now_secs + 2,
+            &h.worker_tx,
+        );
+        assert!(!h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+
+        h.control_at(FlowControl::Resume, Revision::default())
+            .unwrap();
+        assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
+        let resumed = lune_waits::heard("resumed check worker finishes", &h.worker_rx);
+        drop(resumed);
     }
 }

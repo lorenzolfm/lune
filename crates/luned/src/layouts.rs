@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
-use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
+use lune_domain::projects::{Argv, Arranged, BARE, GIT, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
     Ask, Change, CloneTarget, CloseTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name,
     Placed, ReviveWorktree, Role, Spot, Subfolder,
@@ -66,7 +66,7 @@ use calls::{
     TagsCall, Unclosed,
 };
 use errands::{Errands, Unrun};
-use homes::{Homes, LookTimeout, Spotted};
+use homes::{Homes, LookTimeout};
 
 mod calls;
 mod errands;
@@ -84,9 +84,11 @@ const COMMANDS_MAX: usize = 64;
 
 const CLOSED_VIEWS_MAX: usize = 64;
 
-const REVIVE_FOLDER_CACHE_MAX: usize = 3 * CLOSED_VIEWS_MAX;
+const REVIVE_FOLDER_CACHE_MAX: usize = 4 * CLOSED_VIEWS_MAX;
 
 const TAG: &str = "lune terminal ";
+
+const ORCHESTRATOR_TERMINAL_NAME: &str = "orchestrator";
 
 pub const RESTORE_PAUSE: Duration = Duration::from_secs(10);
 
@@ -222,10 +224,11 @@ pub enum Command {
         name: String,
         argv: Argv,
         env: MuxEnv,
-        replaces: Option<ViewId>,
+        open: FlowOpen,
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
     CloseFlowView(ViewId),
+    ReleaseFlowView(ViewId),
     CanRemoveMergedWorktree {
         worktree: WorktreeId,
         folder: Dir,
@@ -258,7 +261,11 @@ pub enum Command {
     OpenOrchestrator {
         target: crate::orchestrators::Target,
         harness: Harness,
+        ended: Option<ViewId>,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
+    },
+    WakeSleeping {
+        view: ViewId,
     },
     OpenTerminal {
         worktree: WorktreeId,
@@ -288,6 +295,22 @@ pub enum MergedRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowOpen {
+    Ship(Option<ViewId>),
+    Review(Option<ViewId>),
+    TakeOver,
+}
+
+impl FlowOpen {
+    pub(crate) fn replaces(self) -> Option<ViewId> {
+        match self {
+            Self::Ship(view) | Self::Review(view) => view,
+            Self::TakeOver => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalPlacement {
     Tab,
     Split {
@@ -314,6 +337,7 @@ pub struct RunningTerminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Root {
     Clone(Dir),
+    Git(Dir),
     Folder { dir: Dir, name: ProjectName },
 }
 
@@ -321,7 +345,7 @@ impl Root {
     #[must_use]
     pub fn dir(&self) -> &Dir {
         match self {
-            Root::Clone(dir) | Root::Folder { dir, .. } => dir,
+            Root::Clone(dir) | Root::Git(dir) | Root::Folder { dir, .. } => dir,
         }
     }
 }
@@ -666,9 +690,26 @@ pub fn ask<T>(
     answered.blocking_recv().ok()
 }
 
+fn held_ship_steps(
+    projects: &Projects,
+    steps: &BTreeMap<WorktreeId, ViewId>,
+) -> BTreeSet<TerminalViewId> {
+    let held: BTreeSet<_> = projects
+        .terminals()
+        .filter(|(worktree, terminal)| {
+            terminal.role().is_none() && steps.get(&worktree.id()) == Some(&terminal.id().view())
+        })
+        .map(|(_, terminal)| terminal.id())
+        .collect();
+    assert!(held.len() <= steps.len());
+    assert!(held.len() <= VIEWS_MAX);
+    held
+}
+
 pub fn start(
     core: SyncSender<Core>,
     store: Store,
+    saved_steps: &BTreeMap<WorktreeId, ViewId>,
     follower: SyncSender<()>,
     sweep: Duration,
 ) -> io::Result<SyncSender<Command>> {
@@ -706,6 +747,7 @@ pub fn start(
         log::say(&format!("sleep records: {why}"));
     }
     let mut homes = Homes::start(FOLDER_LOOK)?;
+    let mut ship_steps = BTreeSet::new();
     let trust = if store.projects().is_some() {
         crate::trust::TrustStore::system()
     } else {
@@ -753,7 +795,11 @@ pub fn start(
                 Err(why) => log::say(&format!("sleep records: {why}")),
             }
         }
+        ship_steps = held_ship_steps(projects, saved_steps);
         homes.seed(projects);
+        for &step in &ship_steps {
+            homes.forget(step);
+        }
     }
     let agent_restart_wave = if resume_store.has_working_pending() {
         if core.send(Core::RestartAgentsPending).is_err() {
@@ -789,8 +835,10 @@ pub fn start(
         resume_synth: Synthesizer::default(),
         sleep_config,
         sleep_store,
+        slept: BTreeSet::new(),
         idle_tracker: IdleTracker::default(),
         flows: None,
+        ship_steps,
         pending_mux_lost: BTreeSet::new(),
         pending_flow_exits: BTreeMap::new(),
         pending_continues: BTreeMap::new(),
@@ -830,8 +878,10 @@ struct Layouts {
     resume_synth: Synthesizer,
     sleep_config: SleepConfig,
     sleep_store: SleepStore,
+    slept: BTreeSet<TerminalKey>,
     idle_tracker: IdleTracker,
     flows: Option<SyncSender<crate::flows::Command>>,
+    ship_steps: BTreeSet<TerminalViewId>,
     pending_mux_lost: BTreeSet<ViewId>,
     pending_flow_exits: BTreeMap<ViewId, lune_domain::flows::TerminalExit>,
     pending_continues: BTreeMap<TerminalViewId, PendingContinue>,
@@ -925,18 +975,28 @@ enum ClosedPlace {
         subfolder: Subfolder,
         worktree_name: Option<Name>,
     },
+    Git {
+        project: ProjectId,
+        worktree: WorktreeId,
+        folder: Dir,
+        worktree_name: Option<Name>,
+    },
 }
 
 impl ClosedPlace {
     fn project(&self) -> ProjectId {
         match self {
-            ClosedPlace::Folder { project, .. } | ClosedPlace::Clone { project, .. } => *project,
+            ClosedPlace::Folder { project, .. }
+            | ClosedPlace::Clone { project, .. }
+            | ClosedPlace::Git { project, .. } => *project,
         }
     }
 
     fn worktree(&self) -> WorktreeId {
         match self {
-            ClosedPlace::Folder { worktree, .. } | ClosedPlace::Clone { worktree, .. } => *worktree,
+            ClosedPlace::Folder { worktree, .. }
+            | ClosedPlace::Clone { worktree, .. }
+            | ClosedPlace::Git { worktree, .. } => *worktree,
         }
     }
 }
@@ -978,6 +1038,12 @@ enum PreparedTarget {
         project: ProjectId,
         listed: Listed,
         subfolder: Subfolder,
+        name: Option<Name>,
+    },
+    ReopenGit {
+        project: ProjectId,
+        listed: Listed,
+        folder: Dir,
         name: Option<Name>,
     },
 }
@@ -1207,6 +1273,11 @@ enum OrchestratorOutcome {
         pending: Pending<MakeCall, Opening>,
         opened: crate::orchestrators::OpenedOrchestrator,
     },
+}
+
+enum ExistingOrchestrator {
+    Reused(crate::orchestrators::OpenedOrchestrator),
+    Replaced(ViewId),
 }
 
 enum MainWorktree {
@@ -1794,16 +1865,26 @@ impl Layouts {
                 name,
                 argv,
                 env,
-                replaces,
+                open,
                 answer,
-            } => match self.open_named_terminal(worktree, &name, &argv, env, replaces) {
+            } => match self.open_named_terminal(worktree, &name, &argv, env, open) {
                 Ok(opening) => {
-                    let opener = Opener::Flow { replaces, answer };
+                    let opener = Opener::Flow {
+                        replaces: open.replaces(),
+                        answer,
+                    };
                     self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
                 }
-                Err(why) => self.replace(replaces, Err(why), answer),
+                Err(why) => self.replace(open.replaces(), Err(why), answer),
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::ReleaseFlowView(view) => {
+                if let Some((_, terminal)) =
+                    self.store.projects().and_then(|p| p.holding_terminal(view))
+                {
+                    self.ship_steps.remove(&terminal.id());
+                }
+            }
             Command::CanRemoveMergedWorktree {
                 worktree,
                 folder,
@@ -1841,8 +1922,9 @@ impl Layouts {
             Command::OpenOrchestrator {
                 target,
                 harness,
+                ended,
                 answer,
-            } => match self.open_orchestrator(target, harness) {
+            } => match self.open_orchestrator(target, harness, ended) {
                 Ok(OrchestratorOutcome::Ready(opened)) => {
                     let _ = answer.send(Ok(opened));
                 }
@@ -1854,6 +1936,7 @@ impl Layouts {
                     let _ = answer.send(Err(why));
                 }
             },
+            Command::WakeSleeping { view } => self.wake_sleeping(view),
             Command::OpenTerminal {
                 worktree,
                 placement,
@@ -1888,7 +1971,9 @@ impl Layouts {
                 let layouts = layouts.map(WorktreeRef::layout);
                 let terminals = layouts.flat_map(LayoutRef::terminals).map(Terminal::id);
                 for terminal in terminals {
-                    self.homes.mark(terminal);
+                    if !self.ship_steps.contains(&terminal) {
+                        self.homes.mark(terminal);
+                    }
                 }
             }
             Command::Crashed { since } | Command::Unreached { since } => {
@@ -2415,7 +2500,7 @@ impl Layouts {
         if shown_anew {
             self.wake_visible_in(worktree, Some(pane));
         } else {
-            self.wake_focused_view(pane);
+            self.wake_sleeping(pane);
         }
         Ok(())
     }
@@ -2933,6 +3018,12 @@ impl Layouts {
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
+        if self.ship_steps.contains(&terminal) {
+            if let Err(why) = self.closed_as(terminal.view(), Recalled::Forgotten) {
+                self.troubles.say(why.said());
+            }
+            return;
+        }
         match self.holding(terminal) {
             Holding::Held => {}
             Holding::Unheld => {
@@ -2979,7 +3070,7 @@ impl Layouts {
             if shown_anew {
                 self.wake_visible_in(worktree, heir);
             } else if let Some(heir) = heir {
-                self.wake_focused_view(heir);
+                self.wake_sleeping(heir);
             }
         }
     }
@@ -3170,7 +3261,7 @@ impl Layouts {
             .map(|terminal| terminal.id().view())
             .collect();
         match project.holds() {
-            Holds::Clone(_) => self.close_worktree(worktree, &seen),
+            Holds::Clone(_) | Holds::Git(_) => self.close_worktree(worktree, &seen),
             Holds::Folder(_) => {
                 self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
             }
@@ -3298,15 +3389,22 @@ impl Layouts {
                 let closing = self.close_terminal(terminal, Recall::Kept)?;
                 Ok(Changing::ClosingView(closing))
             }
-            CloseTarget::NonTerminal(view) => {
+            CloseTarget::ViewById(view) => {
                 let projects = self.kept().map_err(Failed::NotKept)?;
                 let Some((_, held)) = projects.holding_view(view) else {
                     return Err(Failed::Gone(format!("no layout holds the view {view}")));
                 };
-                if held.terminal().is_some() {
-                    return Err(Failed::Refused(format!(
-                        "view {view} is a terminal; close it by its terminal key"
-                    )));
+                if let Some(terminal) = held.terminal().map(Terminal::id) {
+                    if !self.is_asleep(terminal) {
+                        return Err(Failed::Refused(format!(
+                            "view {view} is a terminal; close it by its terminal key"
+                        )));
+                    }
+                    if self.awaiting.closes(terminal) {
+                        return Err(Failed::Stale(format!(
+                            "terminal {terminal} is already closing"
+                        )));
+                    }
                 }
                 self.close_now(view, Recall::Kept)?;
                 Ok(Changing::Done(Outcome::Done))
@@ -3389,6 +3487,7 @@ impl Layouts {
     fn forget_closed(&mut self, terminals: &[TerminalViewId]) {
         let views: Vec<ViewId> = terminals.iter().map(|it| it.view()).collect();
         for &terminal in terminals {
+            self.ship_steps.remove(&terminal);
             self.remove_known(terminal);
             self.resume_synth.remove(terminal);
             self.idle_tracker.remove(terminal);
@@ -3464,6 +3563,7 @@ impl Layouts {
         let dir = held.dir().clone();
         Ok(match held.holds() {
             Holds::Clone(_) => Root::Clone(dir),
+            Holds::Git(_) => Root::Git(dir),
             Holds::Folder(_) => Root::Folder {
                 dir,
                 name: held.name().clone(),
@@ -3531,8 +3631,11 @@ impl Layouts {
         name: &str,
         argv: &Argv,
         env: MuxEnv,
-        replaces: Option<ViewId>,
+        open: FlowOpen,
     ) -> Result<Pending<MakeCall, Opening>, String> {
+        if !self.calls.room() {
+            return Err(calls::UNCALLED.to_owned());
+        }
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
         let projects = self.kept()?;
         let (project, found) = projects
@@ -3543,34 +3646,47 @@ impl Layouts {
             .values()
             .filter(|it| it.showing_worktree(worktree));
         let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let outgoing = replaces.filter(|view| found.layout().holds(*view));
-        let view = terminal.view();
-        let (placed, inner) = match outgoing {
-            Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
-                .or_else(|_| placement(found.layout(), None, BesideLaid::Tab, view, size))?,
-            None => placement(found.layout(), None, BesideLaid::Tab, view, size)?,
+        let outgoing = open.replaces().filter(|view| found.layout().holds(*view));
+        let welcome = match (open, found.layout().views().next()) {
+            (FlowOpen::Ship(_), Some(View::Welcome(id))) if found.layout().len() == 1 => Some(*id),
+            _ => None,
         };
+        let view = terminal.view();
         let folder = project
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
         let cwd = folder.clone();
-        let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs());
-        self.changed(Change::Open {
-            worktree,
-            view: View::Terminal(made),
-            placed,
-            size,
-        })?;
-        if let Some(parsed_name) = stage_view_name(name)
-            && let Err(why) = self.changed(Change::RenameTerminal {
-                terminal: view,
-                to: Some(parsed_name),
-            })
-        {
-            self.troubles
-                .say(format!("flow view {view} could not be renamed: {why}"));
+        let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs())
+            .named(stage_view_name(name));
+        let (change, inner) = if let Some(welcome) = welcome {
+            (
+                Change::OpenStep {
+                    welcome,
+                    step: made,
+                },
+                layout::lone(size),
+            )
+        } else {
+            let tab = || placement(found.layout(), None, BesideLaid::Tab, view, size);
+            let (placed, inner) = match outgoing {
+                Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
+                    .or_else(|_| tab())?,
+                None => tab()?,
+            };
+            let open = Change::Open {
+                worktree,
+                view: View::Terminal(made),
+                placed,
+                size,
+            };
+            (open, inner)
+        };
+        self.changed(change)?;
+        if matches!(open, FlowOpen::Ship(_)) {
+            assert!(self.ship_steps.insert(terminal));
+            assert!(self.ship_steps.len() <= VIEWS_MAX);
         }
-        if outgoing.is_some() {
+        if outgoing.is_some() || welcome.is_some() {
             self.focus_on(None, view);
         }
         let runs = RunsOwned::Command {
@@ -3639,7 +3755,7 @@ impl Layouts {
         self.spawned(terminal, &cwd, opens, inner)
     }
 
-    fn is_orchestrator_live(&self, terminal: TerminalViewId) -> bool {
+    fn is_orchestrator_live(&self, terminal: TerminalViewId, ended: Option<ViewId>) -> bool {
         let view = terminal.view();
         if !self.looked
             || self.sleep_store.contains(view)
@@ -3648,6 +3764,9 @@ impl Layouts {
             || self.restore_round.contains(&terminal)
         {
             return true;
+        }
+        if ended == Some(view) {
+            return false;
         }
         match self.known.get(&terminal) {
             Some(known) => match self.listed.get(&known.key) {
@@ -3662,17 +3781,65 @@ impl Layouts {
         &mut self,
         target: crate::orchestrators::Target,
         harness: Harness,
+        ended: Option<ViewId>,
     ) -> Result<OrchestratorOutcome, String> {
         let argv = Argv::bare(harness);
         match target {
-            crate::orchestrators::Target::Main => self.open_main_orchestrator(&argv),
+            crate::orchestrators::Target::Main => self.open_main_orchestrator(&argv, ended),
             crate::orchestrators::Target::Project(name) => {
-                self.open_project_orchestrator(&name, &argv)
+                self.open_project_orchestrator(&name, &argv, ended)
             }
         }
     }
 
-    fn open_main_orchestrator(&mut self, argv: &Argv) -> Result<OrchestratorOutcome, String> {
+    fn reuse_or_replace_orchestrator(
+        &mut self,
+        project: ProjectId,
+        project_name: &str,
+        worktree: WorktreeId,
+        terminal: TerminalViewId,
+        role: Role,
+        ended: Option<ViewId>,
+    ) -> Result<ExistingOrchestrator, String> {
+        let view = terminal.view();
+        if self.is_orchestrator_live(terminal, ended) {
+            if let Err(why) = self.focus_view(view) {
+                let message = match role {
+                    Role::MainOrchestrator => {
+                        format!("main orchestrator view {view} not focused: {why}")
+                    }
+                    Role::ProjectOrchestrator => {
+                        format!("orchestrator view {view} for {project_name} not focused: {why}")
+                    }
+                };
+                self.troubles.say(message);
+            }
+            self.wake_sleeping(view);
+            return Ok(ExistingOrchestrator::Reused(
+                crate::orchestrators::OpenedOrchestrator {
+                    project,
+                    project_name: project_name.to_owned(),
+                    worktree,
+                    view,
+                    role,
+                    created: false,
+                    replaced: None,
+                },
+            ));
+        }
+        self.changed(Change::SetRole {
+            terminal: view,
+            role: None,
+        })?;
+        self.close_flow_view(view, Asker::Flow);
+        Ok(ExistingOrchestrator::Replaced(view))
+    }
+
+    fn open_main_orchestrator(
+        &mut self,
+        argv: &Argv,
+        ended: Option<ViewId>,
+    ) -> Result<OrchestratorOutcome, String> {
         let role = Role::MainOrchestrator;
         let existing = self.kept()?.main_orchestrator().map(|(project, wt, term)| {
             (
@@ -3684,31 +3851,21 @@ impl Layouts {
         });
         let mut replaced = None;
         if let Some((project, project_name, worktree, terminal)) = existing {
-            let view = terminal.view();
-            if self.is_orchestrator_live(terminal) {
-                if let Err(why) = self.focus_view(view) {
-                    self.troubles
-                        .say(format!("main orchestrator view {view} not focused: {why}"));
+            match self.reuse_or_replace_orchestrator(
+                project,
+                &project_name,
+                worktree,
+                terminal,
+                role,
+                ended,
+            )? {
+                ExistingOrchestrator::Reused(opened) => {
+                    return Ok(OrchestratorOutcome::Ready(opened));
                 }
-                self.wake_focused_view(view);
-                return Ok(OrchestratorOutcome::Ready(
-                    crate::orchestrators::OpenedOrchestrator {
-                        project,
-                        project_name,
-                        worktree,
-                        view,
-                        role,
-                        created: false,
-                        replaced: None,
-                    },
-                ));
+                ExistingOrchestrator::Replaced(view) => {
+                    replaced = Some(view);
+                }
             }
-            self.changed(Change::SetRole {
-                terminal: view,
-                role: None,
-            })?;
-            self.close_flow_view(view, Asker::Flow);
-            replaced = Some(view);
         }
         let dir = crate::orchestrators::config::main_folder()?;
         let (project, project_name, worktree) = if let Some(held) = self.kept()?.project_at(&dir) {
@@ -3745,6 +3902,7 @@ impl Layouts {
         &mut self,
         name: &str,
         argv: &Argv,
+        ended: Option<ViewId>,
     ) -> Result<OrchestratorOutcome, String> {
         let role = Role::ProjectOrchestrator;
         let (project_id, project_name) = {
@@ -3769,32 +3927,21 @@ impl Layouts {
                     "project {project_name} holds the main orchestrator; use `lune orchestrate --main`"
                 ));
             }
-            let view = terminal.view();
-            if self.is_orchestrator_live(terminal) {
-                if let Err(why) = self.focus_view(view) {
-                    self.troubles.say(format!(
-                        "orchestrator view {view} for {project_name} not focused: {why}"
-                    ));
+            match self.reuse_or_replace_orchestrator(
+                project_id,
+                &project_name,
+                worktree,
+                terminal,
+                role,
+                ended,
+            )? {
+                ExistingOrchestrator::Reused(opened) => {
+                    return Ok(OrchestratorOutcome::Ready(opened));
                 }
-                self.wake_focused_view(view);
-                return Ok(OrchestratorOutcome::Ready(
-                    crate::orchestrators::OpenedOrchestrator {
-                        project: project_id,
-                        project_name,
-                        worktree,
-                        view,
-                        role,
-                        created: false,
-                        replaced: None,
-                    },
-                ));
+                ExistingOrchestrator::Replaced(view) => {
+                    replaced = Some(view);
+                }
             }
-            self.changed(Change::SetRole {
-                terminal: view,
-                role: None,
-            })?;
-            self.close_flow_view(view, Asker::Flow);
-            replaced = Some(view);
         }
         match self.resolve_main_worktree(project_id)? {
             MainWorktree::Open(worktree) => self.open_orchestrator_in_worktree(
@@ -3845,7 +3992,50 @@ impl Layouts {
                 }
                 Err(format!("project {} has no main worktree", project.name()))
             }
+            Holds::Git(rows) => {
+                if let Some((_, wt)) = rows.iter().find(|(dir, _)| dir == project.dir()) {
+                    return Ok(MainWorktree::Open(wt.id()));
+                }
+                if Path::new(project.dir().as_str()).is_dir() {
+                    return Ok(MainWorktree::Unopened(project.dir().clone()));
+                }
+                Err(format!("project {} has no main worktree", project.name()))
+            }
         }
+    }
+
+    fn spawn_orchestrator_terminal(
+        &mut self,
+        project: ProjectId,
+        project_name: String,
+        worktree: WorktreeId,
+        terminal: TerminalViewId,
+        cwd: &Dir,
+        inner: Size,
+        role: Role,
+        argv: &Argv,
+        replaced: Option<ViewId>,
+    ) -> Result<OrchestratorOutcome, String> {
+        let view = terminal.view();
+        self.focus_on(None, view);
+        let runs = RunsOwned::Command {
+            program: argv.program().to_owned(),
+            args: argv.args().to_vec(),
+            env: MuxEnv::default(),
+        };
+        let pending = self.spawned_runs(terminal, cwd, runs, inner)?;
+        Ok(OrchestratorOutcome::Opening {
+            pending,
+            opened: crate::orchestrators::OpenedOrchestrator {
+                project,
+                project_name,
+                worktree,
+                view,
+                role,
+                created: true,
+                replaced,
+            },
+        })
     }
 
     fn open_orchestrator_in_worktree(
@@ -3877,7 +4067,7 @@ impl Layouts {
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
         let cwd = folder.clone();
-        let label = Name::parse("orchestrator")?;
+        let label = Name::parse(ORCHESTRATOR_TERMINAL_NAME)?;
         let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs())
             .named(Some(label))
             .roled(Some(role));
@@ -3887,25 +4077,17 @@ impl Layouts {
             placed,
             size,
         })?;
-        self.focus_on(None, view);
-        let runs = RunsOwned::Command {
-            program: argv.program().to_owned(),
-            args: argv.args().to_vec(),
-            env: MuxEnv::default(),
-        };
-        let pending = self.spawned_runs(terminal, &cwd, runs, inner)?;
-        Ok(OrchestratorOutcome::Opening {
-            pending,
-            opened: crate::orchestrators::OpenedOrchestrator {
-                project,
-                project_name,
-                worktree,
-                view,
-                role,
-                created: true,
-                replaced,
-            },
-        })
+        self.spawn_orchestrator_terminal(
+            project,
+            project_name,
+            worktree,
+            terminal,
+            &cwd,
+            inner,
+            role,
+            argv,
+            replaced,
+        )
     }
 
     fn open_orchestrator_in_new_worktree(
@@ -3950,30 +4132,22 @@ impl Layouts {
             terminal: view,
             role: Some(role),
         })?;
-        let label = Name::parse("orchestrator")?;
+        let label = Name::parse(ORCHESTRATOR_TERMINAL_NAME)?;
         self.changed(Change::RenameTerminal {
             terminal: view,
             to: Some(label),
         })?;
-        self.focus_on(None, view);
-        let runs = RunsOwned::Command {
-            program: argv.program().to_owned(),
-            args: argv.args().to_vec(),
-            env: MuxEnv::default(),
-        };
-        let pending = self.spawned_runs(terminal, &cwd, runs, inner)?;
-        Ok(OrchestratorOutcome::Opening {
-            pending,
-            opened: crate::orchestrators::OpenedOrchestrator {
-                project,
-                project_name,
-                worktree,
-                view,
-                role,
-                created: true,
-                replaced,
-            },
-        })
+        self.spawn_orchestrator_terminal(
+            project,
+            project_name,
+            worktree,
+            terminal,
+            &cwd,
+            inner,
+            role,
+            argv,
+            replaced,
+        )
     }
 
     fn running_terminals(&self) -> Vec<RunningTerminal> {
@@ -4153,10 +4327,10 @@ impl Layouts {
         self.store.relaid(relaid).map_err(Failed::said)
     }
 
-    fn followed(&mut self, change: Change) -> Result<(), String> {
+    fn followed(&mut self, change: Change) -> Result<(), Failed> {
         let before = self.worktree_folders();
         let before_clones = self.clone_roots();
-        if let Some(why) = self.store.followed(change).map_err(Failed::said)? {
+        if let Some(why) = self.store.followed(change)? {
             self.unwritten(&why);
         }
         self.untrust_dropped(&before, &before_clones);
@@ -4366,7 +4540,7 @@ impl Layouts {
         if shown_anew {
             self.wake_visible_in(worktree, Some(view));
         } else {
-            self.wake_focused_view(view);
+            self.wake_sleeping(view);
         }
         Ok(())
     }
@@ -5557,16 +5731,18 @@ impl Layouts {
         self.close_as(view, Recall::Kept)
     }
 
+    fn is_asleep(&self, terminal: TerminalViewId) -> bool {
+        self.sleep_store.contains(terminal.view())
+            && !self.known.contains_key(&terminal)
+            && !self.awaiting.sleeps(terminal)
+    }
+
     fn close_as(&mut self, view: ViewId, recall: Recall) -> Result<Closes, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (_, held) = projects.holding_view(view).ok_or_else(unheld)?;
         match held.terminal().map(Terminal::id) {
-            Some(terminal)
-                if self.sleep_store.contains(view)
-                    && !self.known.contains_key(&terminal)
-                    && !self.awaiting.sleeps(terminal) =>
-            {
+            Some(terminal) if self.is_asleep(terminal) => {
                 self.close_now(view, recall).map(|()| Closes::Now)
             }
             Some(terminal) => self.close_terminal(terminal, recall).map(Closes::Later),
@@ -5686,13 +5862,25 @@ impl Layouts {
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
         let forgotten = matches!(recalled, Recalled::Forgotten);
-        if let Some(why) = self.store.followed(Change::Close { view })? {
+        let (change, heir) = if forgotten
+            && heir.is_none()
+            && let Some(step) = terminal.filter(|id| self.ship_steps.contains(id))
+        {
+            let welcome = self.store.fresh()?;
+            (Change::FinishStep { step, welcome }, Some(welcome))
+        } else {
+            (Change::Close { view }, heir)
+        };
+        if heir.is_none() {
+            self.followed(change)?;
+        } else if let Some(why) = self.store.followed(change)? {
             self.unwritten(&why);
         }
         if let Recalled::Kept(snapshot) = recalled {
             self.push_closed(*snapshot);
         }
         if let Some(terminal) = terminal {
+            self.ship_steps.remove(&terminal);
             self.remove_known(terminal);
             self.resume_synth.remove(terminal);
             self.idle_tracker.remove(terminal);
@@ -5744,7 +5932,7 @@ impl Layouts {
             if shown_anew {
                 self.wake_visible_in(worktree, heir);
             } else if let Some(heir) = heir {
-                self.wake_focused_view(heir);
+                self.wake_sleeping(heir);
             }
         }
         Ok(())
@@ -5859,6 +6047,17 @@ impl Layouts {
                     project: project.id(),
                     worktree: worktree.id(),
                     subfolder,
+                    worktree_name: worktree.renamed().cloned(),
+                }
+            }
+            Holds::Git(_) => {
+                let folder = project
+                    .folder(worktree.id())
+                    .expect("a git worktree has a folder");
+                ClosedPlace::Git {
+                    project: project.id(),
+                    worktree: worktree.id(),
+                    folder,
                     worktree_name: worktree.renamed().cloned(),
                 }
             }
@@ -5988,7 +6187,9 @@ impl Layouts {
         why: &str,
     ) -> ReviveFailure {
         let unopened = match self.holding(terminal) {
-            Holding::Held => self.followed(Change::Unopen { terminal }),
+            Holding::Held => self
+                .followed(Change::Unopen { terminal })
+                .map_err(Failed::said),
             Holding::Unheld => Ok(()),
             Holding::Unkept(why) => Err(why),
         };
@@ -6075,7 +6276,10 @@ impl Layouts {
                             else {
                                 return Ok(TargetResolution::Gone);
                             };
-                            if !listed.subfolders().contains(subfolder) {
+                            if !listed
+                                .subfolders()
+                                .is_some_and(|all| all.contains(subfolder))
+                            {
                                 return Ok(TargetResolution::Gone);
                             }
                             (
@@ -6089,8 +6293,50 @@ impl Layouts {
                             )
                         }
                     }
-                    (Holds::Folder(_), ClosedPlace::Clone { .. })
-                    | (Holds::Clone(_), ClosedPlace::Folder { .. }) => {
+                    (
+                        Holds::Git(rows),
+                        ClosedPlace::Git {
+                            folder,
+                            worktree_name,
+                            ..
+                        },
+                    ) => {
+                        if let Some((_, existing)) = rows.iter().find(|(it, _)| it == folder) {
+                            (
+                                folder.clone(),
+                                self.prepared_existing_laid(existing.id(), existing.layout()),
+                            )
+                        } else {
+                            if !is_folder_cached(folder, folder_cache).map_err(Failed::Refused)? {
+                                return Ok(TargetResolution::Gone);
+                            }
+                            let Some(listed) = clone_listed_cached(
+                                project.id(),
+                                project.dir(),
+                                folder_cache,
+                                clone_cache,
+                            )
+                            .map_err(Failed::Refused)?
+                            else {
+                                return Ok(TargetResolution::Gone);
+                            };
+                            if !listed.dirs().is_some_and(|dirs| dirs.contains(folder)) {
+                                return Ok(TargetResolution::Gone);
+                            }
+                            (
+                                folder.clone(),
+                                PreparedTarget::ReopenGit {
+                                    project: project.id(),
+                                    listed,
+                                    folder: folder.clone(),
+                                    name: worktree_name.clone(),
+                                },
+                            )
+                        }
+                    }
+                    (Holds::Folder(_), ClosedPlace::Clone { .. } | ClosedPlace::Git { .. })
+                    | (Holds::Clone(_), ClosedPlace::Folder { .. } | ClosedPlace::Git { .. })
+                    | (Holds::Git(_), ClosedPlace::Folder { .. } | ClosedPlace::Clone { .. }) => {
                         return Ok(TargetResolution::Gone);
                     }
                 }
@@ -6274,6 +6520,28 @@ impl Layouts {
                     layout::lone(UNSHOWN_SIZE),
                 )
             }
+            PreparedTarget::ReopenGit {
+                project,
+                listed,
+                folder,
+                name,
+            } => {
+                let worktree = self
+                    .store
+                    .revive_git_worktree(lune_domain::projects::ReviveGitWorktree {
+                        project,
+                        listed,
+                        folder,
+                        name,
+                        view,
+                    })
+                    .map_err(ReviveFailure::Requeue)?;
+                (
+                    RevivedWorktree::Reopened(worktree),
+                    worktree,
+                    layout::lone(UNSHOWN_SIZE),
+                )
+            }
         };
         let projects = self
             .store
@@ -6359,11 +6627,15 @@ impl Layouts {
 
     fn heard_listed(&mut self, listed: TerminalsListed) {
         let TerminalsListed {
-            terminals,
+            mut terminals,
             whole,
             since,
         } = listed;
         self.looked |= whole;
+        if whole {
+            self.slept.retain(|key| terminals.contains_key(key));
+        }
+        terminals.retain(|key, _| !self.slept.contains(key));
         for known in self.known.values_mut() {
             if !known.made_since(since) {
                 known.heard = Heard::Seen;
@@ -6663,7 +6935,7 @@ impl Layouts {
             if !keeps_restored && let Some(remade) = &mut known.remade {
                 remade.restored = None;
             }
-            if folder != *held.folder() {
+            if folder != *held.folder() && !self.ship_steps.contains(terminal) {
                 elsewhere.push(*terminal);
             }
             if folder != *held.folder() || runs != *held.runs() {
@@ -6968,6 +7240,9 @@ impl Layouts {
             asleep,
             then,
         } = putting;
+        if slept.is_ok() {
+            self.slept.insert(key);
+        }
         let still_active =
             matches!(self.holding(terminal), Holding::Held) && !self.awaiting.closes(terminal);
         if !still_active {
@@ -7078,7 +7353,7 @@ impl Layouts {
         Ok(Changing::Done(Outcome::Done))
     }
 
-    fn wake_focused_view(&mut self, view: ViewId) {
+    fn wake_sleeping(&mut self, view: ViewId) {
         let terminal = self
             .store
             .projects()
@@ -7357,7 +7632,8 @@ impl Layouts {
             let Some(spotted) = self.homes.spotted() else {
                 return;
             };
-            self.rehome(spotted);
+            let (terminal, folder, spot) = spotted.into_parts();
+            self.rehome(terminal, &folder, spot);
         }
         assert!(
             self.homes.is_idle(),
@@ -7365,15 +7641,17 @@ impl Layouts {
         );
     }
 
-    fn rehome(&mut self, spotted: Spotted) {
-        let (terminal, folder, spot) = spotted.into_parts();
+    fn rehome(&mut self, terminal: TerminalViewId, folder: &Dir, spot: Result<Spot, String>) {
+        if self.ship_steps.contains(&terminal) {
+            return;
+        }
         let Some(projects) = self.store.projects() else {
             return;
         };
         let Some((from, held)) = projects.holding_terminal(terminal.view()) else {
             return;
         };
-        if *held.folder() != folder {
+        if held.folder() != folder {
             return;
         }
         let stays = format!("terminal {terminal}, gone to {}, stays", folder.as_str());
@@ -7421,7 +7699,7 @@ impl Layouts {
                     .ok_or_else(|| format!("no worktree {to}"))?;
                 (target.layout(), Some(*to))
             }
-            MoveTo::Made { .. } => (LayoutRef::EMPTY, None),
+            MoveTo::Made { .. } | MoveTo::MadeGit { .. } => (LayoutRef::EMPTY, None),
         };
         let shown = self
             .clients
@@ -7481,6 +7759,7 @@ impl Layouts {
             &self.sleep_store,
             &self.awaiting,
             &self.restore_round,
+            &self.restore_attempts,
             self.looked,
         );
     }
@@ -7848,6 +8127,7 @@ fn tell_core_terminals(
     sleep_store: &SleepStore,
     awaiting: &Awaiting,
     restore_round: &BTreeSet<TerminalViewId>,
+    restore_attempts: &Attempts,
     looked: bool,
 ) {
     let settling = |terminal: TerminalViewId| {
@@ -7871,7 +8151,9 @@ fn tell_core_terminals(
                 .or_else(|| awaiting.going_to_sleep(id))
             {
                 Some(asleep) => Located::Sleeping(asleep.clone()),
-                None if looked && !settling(id) => Located::Lost,
+                None if looked && !settling(id) => Located::Lost {
+                    restores: restore_attempts.wanted(id.view()),
+                },
                 None => Located::Looking,
             },
         };
@@ -8428,12 +8710,12 @@ fn clone_listed_cached(
     if let Some(cached) = clone_cache.get(&project) {
         return Ok(cached.clone());
     }
-    let bare_subfolder = Subfolder::parse(BARE).expect(".bare is a valid subfolder");
-    let Ok(bare_dir) = root.try_at(&bare_subfolder) else {
-        clone_cache.insert(project, None);
-        return Ok(None);
+    let held = |name: &str, folders: &mut BTreeMap<Dir, bool>| {
+        let name = Subfolder::parse(name).expect("git metadata folder is a valid subfolder");
+        root.try_at(&name)
+            .map_or(Ok(false), |dir| is_folder_cached(&dir, folders))
     };
-    if !is_folder_cached(&bare_dir, folder_cache)? {
+    if !held(GIT, folder_cache)? && !held(BARE, folder_cache)? {
         clone_cache.insert(project, None);
         return Ok(None);
     }
@@ -9326,24 +9608,27 @@ mod tests {
         };
         let (core, commands) = mpsc::sync_channel(8);
         let sleep_store = SleepStore::in_memory();
-        let located = |awaiting: &Awaiting, restore_round: &BTreeSet<TerminalViewId>| {
-            tell_core_terminals(
-                &core,
-                &mut None,
-                &mut Troubles::default(),
-                &projects,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &sleep_store,
-                awaiting,
-                restore_round,
-                true,
-            );
-            let Ok(Core::Terminals(told)) = commands.try_recv() else {
-                panic!("the core hears the terminals");
+        let mut attempts = Attempts::default();
+        let located =
+            |awaiting: &Awaiting, restore_round: &BTreeSet<TerminalViewId>, attempts: &Attempts| {
+                tell_core_terminals(
+                    &core,
+                    &mut None,
+                    &mut Troubles::default(),
+                    &projects,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &sleep_store,
+                    awaiting,
+                    restore_round,
+                    attempts,
+                    true,
+                );
+                let Ok(Core::Terminals(told)) = commands.try_recv() else {
+                    panic!("the core hears the terminals");
+                };
+                told[&terminal.view()].clone()
             };
-            told[&terminal.view()].clone()
-        };
         let asleep = Asleep {
             harness: Harness::ClaudeCode,
             topic: None,
@@ -9361,18 +9646,30 @@ mod tests {
             },
         );
         assert_eq!(
-            located(&putting, &BTreeSet::new()),
+            located(&putting, &BTreeSet::new(), &attempts),
             Located::Sleeping(asleep),
             "a view going to sleep reads asleep at once, so no frame drops it"
         );
         assert_eq!(
-            located(&Awaiting::default(), &BTreeSet::from([terminal])),
+            located(&Awaiting::default(), &BTreeSet::from([terminal]), &attempts),
             Located::Looking,
             "a view waiting to wake is looked for, not lost"
         );
+        for failures in 1..=RESTORE_ATTEMPTS_MAX {
+            assert_eq!(
+                located(&Awaiting::default(), &BTreeSet::new(), &attempts),
+                Located::Lost { restores: true },
+                "a view lost is restored until its attempts run out"
+            );
+            let _ = attempts.failed(terminal.view(), "lune-mux is away");
+            assert_eq!(
+                attempts.wanted(terminal.view()),
+                failures < RESTORE_ATTEMPTS_MAX
+            );
+        }
         assert_eq!(
-            located(&Awaiting::default(), &BTreeSet::new()),
-            Located::Lost
+            located(&Awaiting::default(), &BTreeSet::new(), &attempts),
+            Located::Lost { restores: false }
         );
     }
 
@@ -9472,6 +9769,7 @@ mod tests {
                 &sleep_store,
                 &Awaiting::default(),
                 &BTreeSet::new(),
+                &Attempts::default(),
                 true,
             );
             commands.try_recv().ok()
@@ -9829,8 +10127,10 @@ mod tests {
             resume_synth: Synthesizer::default(),
             sleep_config: SleepConfig::default(),
             sleep_store: SleepStore::open(false).0,
+            slept: BTreeSet::new(),
             idle_tracker: IdleTracker::default(),
             flows: None,
+            ship_steps: BTreeSet::new(),
             pending_mux_lost: BTreeSet::new(),
             pending_flow_exits: BTreeMap::new(),
             pending_continues: BTreeMap::new(),
@@ -9899,9 +10199,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
-        let scratch = tempfile::tempdir().unwrap();
+    fn flow_layouts(scratch: &std::path::Path) -> (Layouts, Spot) {
         let wake = || mpsc::sync_channel(1).0;
         let core = core::start(core::Wakes {
             git: wake(),
@@ -9911,13 +10209,174 @@ mod tests {
         .unwrap();
         let (follower, _woken) = mpsc::sync_channel(1);
         let mut layouts = unkept_layouts(core.clone(), follower);
-        let (calls, _mux) = Calls::dry();
-        layouts.calls = calls;
-        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+        layouts.store = projects::store_at(Ok(scratch.join("projects")), core);
         let root = Dir::parse("/w").unwrap();
         let branch = Subfolder::parse("topic").unwrap();
         let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
         let spot = Spot::in_clone(root, listed, Some(branch));
+        (layouts, spot)
+    }
+
+    fn prepare_ship(layouts: &mut Layouts, spot: Spot) -> WorktreeId {
+        let prepare = Change::PrepareShip {
+            spot,
+            target: lune_domain::projects::ShipAt::Join,
+        };
+        let Some(Made::Worktree(worktree)) = layouts.store.change(prepare).unwrap() else {
+            panic!("the ship makes a worktree");
+        };
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 1);
+        assert!(matches!(layout.views().next(), Some(View::Welcome(_))));
+        worktree
+    }
+
+    fn open_flow_view(
+        layouts: &mut Layouts,
+        worktree: WorktreeId,
+        open: FlowOpen,
+    ) -> (TerminalViewId, oneshot::Receiver<Result<ViewId, String>>) {
+        let before = layouts.store.revision();
+        let (answer, result) = oneshot::channel();
+        layouts.heard(Command::OpenNamedTerminal {
+            worktree,
+            name: "implement".to_owned(),
+            argv: Argv::bare(Harness::ClaudeCode),
+            env: MuxEnv::new(),
+            open,
+            answer,
+        });
+        assert_eq!(layouts.store.revision(), before.next());
+        let (&terminal, _) = layouts.awaiting.making.first_key_value().unwrap();
+        let (_, held) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(terminal.view())
+            .unwrap();
+        assert_eq!(held.name().unwrap().as_str(), "implement");
+        (terminal, result)
+    }
+
+    #[test]
+    fn a_failed_first_step_restores_the_welcome_without_undo_history() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let worktree = prepare_ship(&mut layouts, spot);
+        let (terminal, mut result) = open_flow_view(&mut layouts, worktree, FlowOpen::Ship(None));
+        let active = layouts.layout(worktree).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active.last_focus(), Some(terminal.view()));
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&terminal].call,
+            terminal,
+            key: Err("spawn failed".to_owned()),
+            at: Instant::now(),
+        });
+        assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 1);
+        let Some(View::Welcome(welcome)) = layout.views().next() else {
+            panic!("a failed step leaves a welcome view");
+        };
+        assert_eq!(layout.last_focus(), Some(*welcome));
+        assert_ne!(*welcome, terminal.view());
+        assert!(layouts.closed_views.is_empty());
+        assert!(layouts.ship_steps.is_empty());
+    }
+
+    #[test]
+    fn reviews_and_takeovers_leave_a_lone_welcome_in_place() {
+        for open in [FlowOpen::Review(None), FlowOpen::TakeOver] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (mut layouts, spot) = flow_layouts(scratch.path());
+            let (calls, _mux) = Calls::dry();
+            layouts.calls = calls;
+            let worktree = prepare_ship(&mut layouts, spot);
+            let welcome = layouts.layout(worktree).unwrap().last_focus().unwrap();
+            let (terminal, mut result) = open_flow_view(&mut layouts, worktree, open);
+            assert!(layouts.ship_steps.is_empty());
+            let layout = layouts.layout(worktree).unwrap();
+            assert_eq!(layout.len(), 2);
+            assert!(layout.holds(welcome));
+            layouts.heard_answer(Answer::Made {
+                call: layouts.awaiting.making[&terminal].call,
+                terminal,
+                key: Err("spawn failed".to_owned()),
+                at: Instant::now(),
+            });
+            assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
+            assert_eq!(
+                layouts.layout(worktree).unwrap().last_focus(),
+                Some(welcome)
+            );
+        }
+    }
+
+    #[test]
+    fn a_ship_step_stays_in_its_worktree_across_directory_changes_and_restart() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let worktree = prepare_ship(&mut layouts, spot);
+        let (terminal, mut result) = open_flow_view(&mut layouts, worktree, FlowOpen::Ship(None));
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&terminal].call,
+            terminal,
+            key: Ok(TerminalKey {
+                id: 1.try_into().unwrap(),
+                made: OwnMade::from_nanos(5),
+            }),
+            at: Instant::now(),
+        });
+        assert_eq!(result.try_recv().unwrap(), Ok(terminal.view()));
+
+        let other = Subfolder::parse("other").unwrap();
+        let listed = Listed::of(BTreeSet::from([other.clone()])).unwrap();
+        let target = Spot::in_clone(Dir::parse("/w").unwrap(), listed, Some(other));
+        let folder = target.place();
+        layouts
+            .changed(Change::Ran(vec![Ran {
+                terminal,
+                folder: folder.clone(),
+                runs: Runs::Shell,
+            }]))
+            .unwrap();
+        let check = |layouts: &mut Layouts| {
+            assert!(layouts.kept().unwrap().home(terminal, &target).is_some());
+            layouts.rehome(terminal, &folder, Ok(target.clone()));
+            assert_eq!(
+                layouts.layout(worktree).unwrap().last_focus(),
+                Some(terminal.view())
+            );
+        };
+        check(&mut layouts);
+        layouts.store.flush().unwrap();
+        drop(layouts);
+
+        let (mut restarted, _) = flow_layouts(scratch.path());
+        let saved = BTreeMap::from([(worktree, terminal.view())]);
+        restarted.ship_steps = held_ship_steps(restarted.kept().unwrap(), &saved);
+        check(&mut restarted);
+        let (calls, _mux) = Calls::dry();
+        restarted.calls = calls;
+        restarted.heard(Command::CloseFlowView(terminal.view()));
+        let (&call, _) = restarted.awaiting.closing.first_key_value().unwrap();
+        restarted.heard_answer(Answer::Closed(call, Ok(true)));
+        assert!(restarted.ship_steps.is_empty());
+        let layout = restarted.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 1);
+        assert!(matches!(layout.views().next(), Some(View::Welcome(_))));
+    }
+
+    #[test]
+    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
         let folder = spot.place();
         let made = layouts
             .store
@@ -9983,6 +10442,98 @@ mod tests {
             .map(Terminal::id)
             .collect();
         assert_eq!(remaining, [original]);
+    }
+
+    fn sleeping_worktree(scratch: &Path) -> (Layouts, WorktreeId, ViewId) {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = core::start(core::Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(scratch.join("projects")), core);
+        layouts.sleep_store = SleepStore::in_memory();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(Dir::parse("/w").unwrap(), listed, Some(branch));
+        let made = layouts
+            .store
+            .change(Change::Start { spot, name: None })
+            .unwrap();
+        let Some(Made::Worktree(worktree)) = made else {
+            panic!("starting in a clone makes a worktree: {made:?}");
+        };
+        let view = layouts
+            .layout(worktree)
+            .unwrap()
+            .terminals()
+            .next()
+            .unwrap()
+            .id()
+            .view();
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        layouts.sleep_store.insert(view, asleep).unwrap();
+        (layouts, worktree, view)
+    }
+
+    #[test]
+    fn closing_the_last_sleeping_view_removes_only_its_worktree_trust() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        let (mut layouts, worktree, view) = sleeping_worktree(home);
+        let config = home.join(".claude.json");
+        layouts.trust = crate::trust::TrustStore::for_test(
+            home.join("agy"),
+            home.join(".claude"),
+            config.clone(),
+            home.join("marker"),
+            None,
+        );
+        std::fs::write(&config, r#"{"projects":{"/w/topic":{},"/w/other":{}}}"#).unwrap();
+        assert!(matches!(
+            layouts.close_view(CloseTarget::ViewById(view)),
+            Ok(Changing::Done(Outcome::Done))
+        ));
+        assert!(layouts.kept().unwrap().find(worktree).is_none());
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+        assert_eq!(kept["projects"], serde_json::json!({"/w/other": {}}));
+    }
+
+    #[test]
+    fn a_sleeping_view_cannot_leave_a_worktree_that_is_already_closing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, worktree, view) = sleeping_worktree(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let (answer, mut result) = oneshot::channel();
+        layouts.heard(Command::Change {
+            change: Ask::CloseWorktree {
+                worktree,
+                seen: BTreeSet::from([view]),
+            },
+            answer,
+        });
+        let (&call, _) = layouts.awaiting.shutting.first_key_value().unwrap();
+        let revision = layouts.store.revision();
+        assert!(matches!(
+            layouts.close_view(CloseTarget::ViewById(view)),
+            Err(Failed::Stale(_))
+        ));
+        assert_eq!(layouts.store.revision(), revision);
+        assert!(layouts.sleep_store.contains(view));
+        layouts.heard_answer(Answer::Shut(call, Closed::All(vec![false])));
+        result.try_recv().unwrap().unwrap();
+        assert!(!layouts.sleep_store.contains(view));
+        assert!(layouts.kept().unwrap().find(worktree).is_none());
+        assert_eq!(layouts.closed_views.len(), 1);
     }
 
     #[test]
@@ -10334,8 +10885,12 @@ mod tests {
         layouts.awaiting.making.clear();
         layouts.restore_round.clear();
         layouts.sleep_store.insert(view, asleep).unwrap();
+        let live = TerminalKey {
+            made: OwnMade::from_nanos(2),
+            ..key
+        };
         layouts.heard_listed(TerminalsListed {
-            terminals: BTreeMap::from([(key, listed_term)]),
+            terminals: BTreeMap::from([(live, listed_term)]),
             whole: true,
             since: Instant::now(),
         });
@@ -10345,6 +10900,69 @@ mod tests {
             "reconciling a live PTY clears the stale sleep record so known and sleep_store stay disjoint"
         );
         layouts.tell_core();
+    }
+
+    #[test]
+    fn a_listing_from_before_a_sleep_neither_wakes_nor_closes_the_sleeping_view() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _, view) = sleeping_worktree(scratch.path());
+        let (dry_calls, _keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        let terminal = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(view)
+            .unwrap()
+            .1
+            .id();
+        let asleep = layouts.sleep_store.get(view).unwrap().clone();
+        layouts.sleep_store.remove(view).unwrap();
+        let key_made = |made| TerminalKey {
+            id: NonZeroU32::new(7).unwrap(),
+            made: OwnMade::from_nanos(made),
+        };
+        let listing = |keys: &[TerminalKey]| {
+            let mut listed = running(None, Some(Doing::Ready));
+            listed.tag = tag(view);
+            TerminalsListed {
+                terminals: keys.iter().map(|key| (*key, listed.clone())).collect(),
+                whole: true,
+                since: Instant::now(),
+            }
+        };
+        let (slept, woken) = (key_made(1), key_made(2));
+        let putting = PuttingToSleep {
+            terminal,
+            key: slept,
+            asleep,
+            then: AfterSleep::StayAsleep,
+        };
+
+        layouts.heard_listed(listing(&[slept]));
+        layouts.remove_known(terminal);
+        layouts.slept_terminal(putting, Ok(()));
+        assert!(layouts.sleep_store.contains(view));
+        layouts.heard_listed(listing(&[slept]));
+        assert!(
+            layouts.sleep_store.contains(view),
+            "a listing from before the terminal stopped leaves its view asleep"
+        );
+        assert!(!layouts.known.contains_key(&terminal));
+        assert!(layouts.listed.is_empty());
+
+        layouts.heard_listed(listing(&[slept, woken]));
+        assert!(!layouts.sleep_store.contains(view));
+        assert_eq!(
+            layouts.known[&terminal].key, woken,
+            "a terminal made after the sleep is the view's, beside the one that stopped"
+        );
+
+        layouts.heard_listed(listing(&[woken]));
+        assert!(
+            layouts.slept.is_empty(),
+            "a whole listing without the stopped terminal ends the wait for it"
+        );
+        assert!(layouts.kept().unwrap().holding_terminal(view).is_some());
     }
 
     #[test]
@@ -11023,5 +11641,226 @@ mod tests {
         assert!(!is_shell_alone(self_agent_pid, None, "bash"));
         assert!(!is_shell_alone(self_agent_pid, Some(&agent_front), "bash"));
         assert!(!is_shell_alone(other_agent_pid, Some(&bash_front), "bash"));
+    }
+
+    #[test]
+    fn open_project_orchestrator_reuses_live_and_replaces_stale_view() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let project_dir = scratch.path().join("demo");
+        fs::create_dir_all(&project_dir).unwrap();
+        let dir = Dir::parse(project_dir.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(dir, None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project_id)) = made else {
+            panic!("adding folder project returns a project id");
+        };
+        let argv = Argv::bare(Harness::ClaudeCode);
+        let first_opened = match layouts
+            .open_project_orchestrator("demo", &argv, None)
+            .unwrap()
+        {
+            OrchestratorOutcome::Opening { opened, .. } => opened,
+            OrchestratorOutcome::Ready(_) => panic!("first open spawns a new orchestrator"),
+        };
+        assert!(first_opened.created);
+        assert_eq!(first_opened.replaced, None);
+        assert_eq!(first_opened.project, project_id);
+        assert_eq!(first_opened.project_name, "demo");
+        assert_eq!(first_opened.role, Role::ProjectOrchestrator);
+        let first_view = first_opened.view;
+        let first_terminal = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(first_view)
+            .unwrap()
+            .1
+            .id();
+        assert_eq!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(first_view)
+                .unwrap()
+                .1
+                .name()
+                .map(Name::as_str),
+            Some(ORCHESTRATOR_TERMINAL_NAME)
+        );
+
+        layouts.looked = true;
+        layouts.awaiting.making.clear();
+        let key = TerminalKey {
+            id: 11.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        layouts.known.insert(
+            first_terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+        layouts.listed.insert(key, running(None, None));
+        let reused = match layouts
+            .open_project_orchestrator("demo", &argv, None)
+            .unwrap()
+        {
+            OrchestratorOutcome::Ready(opened) => opened,
+            OrchestratorOutcome::Opening { .. } => {
+                panic!("live orchestrator must be reused rather than respawned")
+            }
+        };
+        assert!(!reused.created);
+        assert_eq!(reused.replaced, None);
+        assert_eq!(reused.view, first_view);
+        assert_eq!(reused.role, Role::ProjectOrchestrator);
+
+        layouts.listed.remove(&key);
+        layouts.known.remove(&first_terminal);
+        let replaced_opened = match layouts
+            .open_project_orchestrator("demo", &argv, None)
+            .unwrap()
+        {
+            OrchestratorOutcome::Opening { opened, .. } => opened,
+            OrchestratorOutcome::Ready(_) => panic!("stale orchestrator must be replaced"),
+        };
+        assert!(replaced_opened.created);
+        assert_eq!(replaced_opened.replaced, Some(first_view));
+        assert_ne!(replaced_opened.view, first_view);
+        assert_eq!(replaced_opened.project, project_id);
+        assert_eq!(replaced_opened.project_name, "demo");
+        assert_eq!(replaced_opened.role, Role::ProjectOrchestrator);
+        let (_, old_term) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(first_view)
+            .unwrap();
+        assert_eq!(old_term.role(), None);
+        assert!(
+            layouts
+                .awaiting
+                .closing
+                .values()
+                .any(|(closing, asker)| closing.view == first_view && matches!(asker, Asker::Flow))
+        );
+        let (_, new_term) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(replaced_opened.view)
+            .unwrap();
+        assert_eq!(new_term.role(), Some(Role::ProjectOrchestrator));
+        assert_eq!(
+            new_term.name().map(Name::as_str),
+            Some(ORCHESTRATOR_TERMINAL_NAME)
+        );
+    }
+
+    #[test]
+    fn open_project_orchestrator_guards_main_role_and_main_reuses_live_view() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let project_dir = scratch.path().join("hub");
+        fs::create_dir_all(&project_dir).unwrap();
+        let dir = Dir::parse(project_dir.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(dir, None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project_id)) = made else {
+            panic!("adding folder project returns a project id");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_id)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let argv = Argv::bare(Harness::ClaudeCode);
+        let opened = match layouts
+            .open_orchestrator_in_worktree(
+                project_id,
+                "hub".to_owned(),
+                worktree,
+                Role::MainOrchestrator,
+                &argv,
+                None,
+            )
+            .unwrap()
+        {
+            OrchestratorOutcome::Opening { opened, .. } => opened,
+            OrchestratorOutcome::Ready(_) => panic!("initial main open spawns a terminal"),
+        };
+        let main_view = opened.view;
+        let main_terminal = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(main_view)
+            .unwrap()
+            .1
+            .id();
+
+        layouts.looked = true;
+        layouts.awaiting.making.clear();
+        let err = layouts
+            .open_project_orchestrator("hub", &argv, None)
+            .err()
+            .expect("project orchestrator must reject a project holding the main orchestrator");
+        assert!(
+            err.contains("holds the main orchestrator; use `lune orchestrate --main`"),
+            "{err}"
+        );
+        let (_, still_main) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(main_view)
+            .expect("rejected request must not close the main orchestrator view");
+        assert_eq!(still_main.role(), Some(Role::MainOrchestrator));
+
+        let key = TerminalKey {
+            id: 12.try_into().unwrap(),
+            made: OwnMade::from_nanos(2),
+        };
+        layouts.known.insert(
+            main_terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+        layouts.listed.insert(key, running(None, None));
+        let reused_main = match layouts.open_main_orchestrator(&argv, None).unwrap() {
+            OrchestratorOutcome::Ready(opened) => opened,
+            OrchestratorOutcome::Opening { .. } => {
+                panic!("live main orchestrator must be reused")
+            }
+        };
+        assert!(!reused_main.created);
+        assert_eq!(reused_main.replaced, None);
+        assert_eq!(reused_main.view, main_view);
+        assert_eq!(reused_main.project, project_id);
+        assert_eq!(reused_main.project_name, "hub");
+        assert_eq!(reused_main.role, Role::MainOrchestrator);
     }
 }

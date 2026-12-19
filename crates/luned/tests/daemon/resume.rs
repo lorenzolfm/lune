@@ -1682,8 +1682,13 @@ fn working_agent_continues_after_mux_replacement_while_idle_waiting_shell_and_us
          const stateDir = '{state}';\n\
          const cwd = fs.realpathSync(process.cwd());\n\
          const tag = path.basename(cwd);\n\
+         const said = (name) => {{\n\
+           const file = path.join(stateDir, `${{tag}}.${{name}}`);\n\
+           fs.writeFileSync(`${{file}}.tmp`, String(process.pid));\n\
+           fs.renameSync(`${{file}}.tmp`, file);\n\
+         }};\n\
          if (args[0] === '--resume') {{\n\
-           fs.writeFileSync(path.join(stateDir, `${{tag}}.resumed`), String(process.pid));\n\
+           said('resumed');\n\
            if (tag === 'work-shell') {{\n\
              process.exit(0);\n\
            }}\n\
@@ -1697,7 +1702,7 @@ fn working_agent_continues_after_mux_replacement_while_idle_waiting_shell_and_us
            process.stdin.resume();\n\
            setInterval(() => {{}}, 1000);\n\
          }} else {{\n\
-           fs.writeFileSync(path.join(stateDir, `${{tag}}.pid`), String(process.pid));\n\
+           said('pid');\n\
            setInterval(() => {{}}, 1000);\n\
          }}\n",
         node = node.display(),

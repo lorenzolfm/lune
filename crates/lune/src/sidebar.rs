@@ -19,7 +19,7 @@ use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Role, Used, ViewId};
-use lune_domain::projects::{Arranged, Grouped, ProjectName, WorktreeId};
+use lune_domain::projects::{Arranged, CloseTarget, Grouped, ProjectName, WorktreeId};
 use lune_domain::review_watch::{WATCHED_PRS_MAX, WatchedReviewRow};
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
 use lune_protocol::agent_status::AgentStatus;
@@ -45,7 +45,9 @@ use luned::changes::Unchanged;
 use luned::flows::review_store::SavedReview;
 use luned::hardware::Use;
 use luned::issues::{Filed, Unfiled};
+use luned::keys::SingleKeyShortcuts;
 use luned::links::{self, Branch};
+use luned::orchestrators::Target;
 use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
 use luned::seats::{self, Unread, seated};
@@ -109,7 +111,6 @@ use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
 use crate::subscriptions::{self, Subscription};
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
-use crate::toasts;
 use crate::told;
 use crate::tray;
 use crate::viewed::{FocusedView, Placing};
@@ -156,10 +157,16 @@ pub const NARROWEST: u16 = 16;
 
 const COLLAPSED_ROWS: u16 = 4;
 
+const COPY_NOTICE_CELLS_MAX: usize = 44;
+
 pub const COLLAPSED: u16 = COLLAPSED_ROWS + 1;
 
 const HERE_MARK: &str = "▌";
 pub const STATUS_DOT: &str = "●";
+
+const ENDED_DOT: &str = "○";
+
+pub const ENDED: &str = "ended";
 const NEW: &str = "•";
 const UNFOLDED: &str = "▾";
 const FOLDED: &str = "▸";
@@ -177,6 +184,9 @@ const NO_PROJECTS: &str = "no projects";
 const NO_ORCHESTRATORS: &str = "Run lune orchestrate --main";
 const NO_FLOWS: &str = "no flow runs";
 const NO_REVIEWS: &str = "no reviews yet";
+const NO_FILTERED_ORCHESTRATORS: &str = "no orchestrators in filtered project";
+const NO_FILTERED_FLOWS: &str = "no flow runs in filtered project";
+const NO_FILTERED_REVIEWS: &str = "no reviews in filtered project";
 const COMPUTER: &str = "\u{f108}";
 const EDGE: &str = "│";
 const INDENT: &str = " ";
@@ -826,6 +836,7 @@ pub enum LiveMark {
     Error,
     Shell,
     Sleeping,
+    Ended,
     Other(char),
     Unreported,
 }
@@ -864,6 +875,7 @@ impl From<LiveMark> for Mark {
             LiveMark::Error => Mark::Error,
             LiveMark::Shell => Mark::Shell,
             LiveMark::Sleeping => Mark::Sleeping,
+            LiveMark::Ended => Mark::Ended,
             LiveMark::Other(letter) => Mark::Other(letter),
             LiveMark::Unreported => Mark::Unreported,
         }
@@ -879,6 +891,7 @@ pub enum Mark {
     Error,
     Shell,
     Sleeping,
+    Ended,
     Other(char),
     Unreported,
     Passed,
@@ -912,6 +925,7 @@ impl Mark {
             Mark::Error | Mark::Failed => (STATUS_DOT.to_owned(), Look::Failed.label()),
             Mark::Shell => ("$".to_owned(), style.add_modifier(Modifier::DIM)),
             Mark::Sleeping => ("☾".to_owned(), Look::Seen.label()),
+            Mark::Ended => (ENDED_DOT.to_owned(), style.fg(SECONDARY)),
             Mark::Other(letter) => (letter.to_string(), style.fg(TAG)),
             Mark::Unreported => ("?".to_owned(), style.add_modifier(Modifier::DIM)),
             Mark::Ran => ("$".to_owned(), style),
@@ -926,6 +940,7 @@ impl Mark {
             | Mark::Busy
             | Mark::Shell
             | Mark::Sleeping
+            | Mark::Ended
             | Mark::Other(_)
             | Mark::Unreported
             | Mark::Ran => self.glyph(SpinnerFrame::REST).0,
@@ -954,12 +969,15 @@ impl Look {
             Some(Mark::Ran) => Look::News,
             Some(Mark::Idle) if unread => Look::Done,
             Some(Mark::Error) if unread => Look::Failed,
-            Some(Mark::Busy | Mark::Shell | Mark::Other(_) | Mark::Unreported) | None if unread => {
+            Some(Mark::Busy | Mark::Shell | Mark::Other(_) | Mark::Unreported | Mark::Ended)
+            | None
+                if unread =>
+            {
                 Look::News
             }
             Some(Mark::Busy) => Look::Working,
             Some(Mark::Shell | Mark::Other(_) | Mark::Unreported) => Look::Plain,
-            Some(Mark::Idle | Mark::Error | Mark::Sleeping) | None => Look::Seen,
+            Some(Mark::Idle | Mark::Error | Mark::Sleeping | Mark::Ended) | None => Look::Seen,
         }
     }
 
@@ -1818,6 +1836,29 @@ impl Row {
         self.orchestrator_role().is_some()
     }
 
+    fn ended_orchestrator(&self) -> Option<Role> {
+        match self {
+            Row::View {
+                orchestrator: Some(orch),
+                ..
+            } if orch.is_ended() => Some(orch.role),
+            Row::View { .. }
+            | Row::Sleeping { .. }
+            | Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::NonTerminal { .. }
+            | Row::Making { .. } => None,
+        }
+    }
+
+    fn aside(&self, now: SystemTime) -> Option<String> {
+        if self.ended_orchestrator().is_some() {
+            return Some(ENDED.to_owned());
+        }
+        self.since().map(|since| age(since, now))
+    }
+
     fn since(&self) -> Option<SystemTime> {
         match self {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
@@ -1826,6 +1867,7 @@ impl Row {
                 orchestrator,
                 ..
             } => match orchestrator {
+                Some(orch) if orch.is_ended() => None,
                 Some(orch) => orch.status.and_then(|status| status.last_pass),
                 None => marked.as_ref().and_then(|marked| marked.since),
             },
@@ -2074,7 +2116,7 @@ impl KnownWorktree {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KnownTerminal {
-    Found(FoundTerminal),
+    Found(Box<FoundTerminal>),
     Sleeping(SleepingTerminal),
     Unfound {
         id: ViewId,
@@ -2094,7 +2136,7 @@ impl KnownTerminal {
                 command,
                 titled,
                 told,
-            } => KnownTerminal::Found(FoundTerminal {
+            } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
                 cwd: terminal.cwd.clone(),
@@ -2106,8 +2148,8 @@ impl KnownTerminal {
                 told: told.clone(),
                 ended: false,
                 orchestrator,
-            }),
-            rows::Found::Ended { key, titled } => KnownTerminal::Found(FoundTerminal {
+            })),
+            rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
                 cwd: terminal.cwd.clone(),
@@ -2119,8 +2161,8 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: true,
                 orchestrator,
-            }),
-            rows::Found::Unlisted(key) => KnownTerminal::Found(FoundTerminal {
+            })),
+            rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
                 cwd: terminal.cwd.clone(),
@@ -2129,7 +2171,7 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: false,
                 orchestrator,
-            }),
+            })),
             rows::Found::Sleeping {
                 harness,
                 topic,
@@ -2903,6 +2945,10 @@ pub enum Asked {
     Go {
         on: Machine,
         place: Place,
+    },
+    StartOrchestrator {
+        on: Machine,
+        target: Target,
     },
     Flash,
     FocusTile {
@@ -4181,6 +4227,7 @@ pub struct SidebarState {
     flows: Sheet<FlowEntry>,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
+    single_key_shortcuts: SingleKeyShortcuts,
 }
 
 #[derive(Debug)]
@@ -4216,8 +4263,7 @@ enum ChordWait {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closes {
-    View(ViewKey),
-    NonTerminal(ViewId),
+    View(CloseTarget),
     Worktree(WorktreeId),
 }
 
@@ -4230,10 +4276,8 @@ struct Closable {
 impl Closable {
     fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
         let closes = match focus {
-            Focus::View { view, .. } => Closes::View(view.view()),
-            Focus::NonTerminal { view, .. } => Closes::NonTerminal(*view),
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
-            Focus::Machine | Focus::Project(_) | Focus::Sleeping { .. } => return None,
+            _ => Closes::View(focus.close_target()?),
         };
         Some(Closable { spot, closes })
     }
@@ -4244,8 +4288,7 @@ impl Closable {
 
     fn action(&self) -> Action {
         let scope = match self.closes {
-            Closes::View(view) => Scope::View(view),
-            Closes::NonTerminal(view) => Scope::NonTerminal(view),
+            Closes::View(target) => Scope::from(target),
             Closes::Worktree(worktree) => Scope::Worktree(worktree),
         };
         scope.action()
@@ -4275,7 +4318,7 @@ impl Lead {
             Lead::Go => (GO, &GO_KEYS),
             Lead::Fold => (FOLD, &FOLD_KEYS),
             Lead::Close(closable) => match closable.closes {
-                Closes::View(_) | Closes::NonTerminal(_) => (CLOSE, &CLOSE_VIEW_KEYS),
+                Closes::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
             },
             Lead::Yank => (YANK, &YANK_KEYS),
@@ -4287,6 +4330,12 @@ impl Lead {
 enum Pending {
     Chord(Lead, ChordWait),
     AllKeys(AllKeys),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterToggled {
+    Changed,
+    NeedsProject,
 }
 
 enum SelectedKey {
@@ -4834,6 +4883,15 @@ impl Sidebar {
         self.state().agent.harness()
     }
 
+    #[must_use]
+    pub fn knows_of_no_projects(&self) -> bool {
+        let shelves = &self.state().shelves;
+        !shelves.is_empty()
+            && shelves
+                .iter()
+                .all(|shelf| shelf.kept().is_some_and(<[Known]>::is_empty))
+    }
+
     pub fn new(
         folds: Folds,
         news: News,
@@ -4847,6 +4905,15 @@ impl Sidebar {
 
     pub fn place(&mut self, framed: Rect) {
         self.edit_without_layout(|state| state.place_rows(framed_rows(framed)));
+    }
+
+    #[must_use]
+    pub fn single_key_shortcuts(&self) -> SingleKeyShortcuts {
+        self.state().single_key_shortcuts
+    }
+
+    pub fn set_single_key_shortcuts(&mut self, mode: SingleKeyShortcuts) {
+        self.edit_without_layout(|state| state.single_key_shortcuts = mode);
     }
 
     pub fn collapse(&mut self, framed: Rect) {
@@ -4924,6 +4991,10 @@ impl Sidebar {
 
     pub fn filter_project(&mut self, on: Machine, project: ProjectId, wall: SystemTime) {
         self.edit(|state| state.set_project_filter(Some((on, project)), wall));
+    }
+
+    pub fn toggle_project_filter(&mut self, wall: SystemTime) -> FilterToggled {
+        self.edit(|state| state.toggle_project_filter(wall))
     }
 
     pub fn light_making(&mut self, menu: MenuId) {
@@ -5485,6 +5556,7 @@ impl SidebarState {
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
+            single_key_shortcuts: SingleKeyShortcuts::Enabled,
         };
         state.place_rows(framed_rows(framed));
         state
@@ -5537,6 +5609,12 @@ impl SidebarState {
 
     fn heard(&mut self, host: Host, wall: SystemTime) {
         self.shelve(&host);
+        if let Mode::Pending(Pending::Chord(Lead::Close(armed), _)) = self.modes.mode()
+            && let Some(Place::Sleeping(place)) = armed.spot.place()
+            && self.rest_at(&armed.spot.machine(), place) != Some(Rest::Asleep)
+        {
+            self.unpend();
+        }
         for shelf in &self.shelves {
             let Some(projects) = shelf.kept() else {
                 continue;
@@ -6040,7 +6118,7 @@ impl SidebarState {
                             mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                             new: dotted(*unread, marked.as_ref()),
                             label,
-                            age: row.since().map(|since| age(since, wall)),
+                            age: row.aside(wall),
                         },
                         waiting,
                         folder: self.folder_of(machine, worktree),
@@ -6437,6 +6515,7 @@ impl SidebarState {
             forwards: Vec::new(),
             update: None,
             talk: None,
+            notice: statusbar::NoticeInfo::newest(&self.notices),
             project,
             worktree,
             view,
@@ -7148,7 +7227,7 @@ impl SidebarState {
         self.rebuild(wall);
     }
 
-    fn toggle_project_filter(&mut self, wall: SystemTime) -> Asked {
+    fn toggle_project_filter(&mut self, wall: SystemTime) -> FilterToggled {
         let project = if self.project_filter.is_some() {
             None
         } else {
@@ -7167,12 +7246,12 @@ impl SidebarState {
                 Showing::Reviews => None,
             };
             let Some(selected) = selected else {
-                return Asked::Shortcut(Shortcut::Projects);
+                return FilterToggled::NeedsProject;
             };
             Some(selected)
         };
         self.set_project_filter(project, wall);
-        Asked::Nothing
+        FilterToggled::Changed
     }
 
     fn listed_reviews(&mut self, saved: Vec<SavedReview>) {
@@ -7331,6 +7410,19 @@ impl SidebarState {
     }
 
     fn enter_section(&mut self) -> Asked {
+        if self.showing == Showing::Orchestrators
+            && let Some(entry) = self.orchestrators.lit()
+            && entry.is_ended()
+        {
+            let (on, role) = (entry.on.clone(), entry.orchestrator.role);
+            return self
+                .starting(on, role, entry.worktree.project.listed())
+                .unwrap_or(Asked::Nothing);
+        }
+        self.go_section()
+    }
+
+    fn go_section(&mut self) -> Asked {
         match self.showing {
             Showing::Work => Asked::Nothing,
             Showing::Flows => match self.flows.lit() {
@@ -7384,20 +7476,45 @@ impl SidebarState {
         wall: SystemTime,
     ) -> Option<(sections::Laid, usize, Option<usize>)> {
         let width = width.saturating_sub(TRAILING);
+        let filtered = self.project_filter.is_some();
         match self.showing {
             Showing::Work => None,
             Showing::Flows => Some((
-                self.flows.laid(width, wall, NO_FLOWS),
+                self.flows.laid(
+                    width,
+                    wall,
+                    if filtered {
+                        NO_FILTERED_FLOWS
+                    } else {
+                        NO_FLOWS
+                    },
+                ),
                 self.flows.top(),
                 self.flows.lit_index(),
             )),
             Showing::Orchestrators => Some((
-                self.orchestrators.laid(width, wall, NO_ORCHESTRATORS),
+                self.orchestrators.laid(
+                    width,
+                    wall,
+                    if filtered {
+                        NO_FILTERED_ORCHESTRATORS
+                    } else {
+                        NO_ORCHESTRATORS
+                    },
+                ),
                 self.orchestrators.top(),
                 self.orchestrators.lit_index(),
             )),
             Showing::Reviews => Some((
-                self.reviews.laid(width, wall, NO_REVIEWS),
+                self.reviews.laid(
+                    width,
+                    wall,
+                    if filtered {
+                        NO_FILTERED_REVIEWS
+                    } else {
+                        NO_REVIEWS
+                    },
+                ),
                 self.reviews.top(),
                 self.reviews.lit_index(),
             )),
@@ -7649,6 +7766,15 @@ impl SidebarState {
                                 .is_none()
                                 .then(|| label(None, terminal));
                             (None, default_label)
+                        };
+                        let ended = terminal.orchestrator.is_some_and(|orch| orch.is_ended());
+                        let marked = if ended {
+                            Some(Marked {
+                                mark: Mark::Ended,
+                                since: None,
+                            })
+                        } else {
+                            marked
                         };
                         let label = match terminal.orchestrator {
                             Some(orchestrator) => orchestrator_label(orchestrator.role).to_owned(),
@@ -8851,14 +8977,17 @@ impl SidebarState {
             }
             return Asked::Nothing;
         }
-        let wait = match came {
-            Came::Read => ChordWait::Shown,
-            Came::Typed => ChordWait::Until(now.steady + PAUSE),
+        let (wait, shortcuts) = match came {
+            Came::Read => (ChordWait::Shown, SingleKeyShortcuts::Enabled),
+            Came::Typed => (
+                ChordWait::Until(now.steady + PAUSE),
+                self.single_key_shortcuts,
+            ),
         };
         match self.modes.mode() {
             Mode::Menu(placed, menu) => match (placed, menu.as_ref()) {
                 (Placed::Sidebar, Menu::Waiting(_)) => {
-                    self.waiting_sidebar_menu_key(key, now.system, wait)
+                    self.waiting_sidebar_menu_key(key, now.system, wait, shortcuts)
                 }
                 (Placed::Afloat, Menu::Waiting(_)) => {
                     if key.kind != KeyEventKind::Repeat && menu::closes(key) {
@@ -8873,15 +9002,23 @@ impl SidebarState {
                 None => Asked::Nothing,
             },
             Mode::Flash(_) => self.flash_key(key, now.system),
-            Mode::Pending(Pending::AllKeys(_)) => self.all_keys_key(key, now.system, wait),
+            Mode::Pending(Pending::AllKeys(_)) => {
+                let Some(bare) = BareKey::shortcut(key, shortcuts) else {
+                    return Asked::Nothing;
+                };
+                self.all_keys_key(bare, now.system, wait)
+            }
             Mode::Pending(Pending::Chord(..)) => {
+                if matches!(key.code, KeyCode::Modifier(_)) {
+                    return Asked::Nothing;
+                }
                 let Some((lead, idle)) = self.modes.take_chord() else {
                     unreachable!("matched an active chord mode");
                 };
-                self.chord_key(lead, idle, key, now.system, wait)
+                self.chord_key(lead, idle, key, now.system, wait, shortcuts)
             }
             Mode::Reorder(_) => {
-                let Some(bare) = BareKey::parse(key) else {
+                let Some(bare) = BareKey::shortcut(key, shortcuts) else {
                     return Asked::Nothing;
                 };
                 match self.selected_key(bare, now.system) {
@@ -8895,7 +9032,7 @@ impl SidebarState {
                 }
             }
             Mode::Idle => {
-                let Some(bare) = BareKey::parse(key) else {
+                let Some(bare) = BareKey::shortcut(key, shortcuts) else {
                     return Asked::Nothing;
                 };
                 let Some(idle) = self.modes.idle_slot() else {
@@ -8911,6 +9048,7 @@ impl SidebarState {
         key: &KeyEvent,
         wall: SystemTime,
         wait: ChordWait,
+        shortcuts: SingleKeyShortcuts,
     ) -> Asked {
         if key.kind == KeyEventKind::Repeat {
             return Asked::Nothing;
@@ -8919,9 +9057,7 @@ impl SidebarState {
             self.end_mode();
             return Asked::Nothing;
         }
-        if let Some(bare) = BareKey::parse(key)
-            && !matches!(bare.code(), KeyCode::Modifier(_))
-        {
+        if let Some(bare) = BareKey::shortcut(key, shortcuts) {
             let idle = self.modes.clear_to_idle();
             self.top_key(idle, bare, wall, wait)
         } else {
@@ -8945,8 +9081,15 @@ impl SidebarState {
         key: &KeyEvent,
         wall: SystemTime,
         wait: ChordWait,
+        shortcuts: SingleKeyShortcuts,
     ) -> Asked {
-        let Some(bare) = BareKey::parse(key) else {
+        let follow = KeyCode::Char(lead.chord().follow().get());
+        let bare = if key.code == follow && menu::bare(key) {
+            BareKey::parse(key)
+        } else {
+            BareKey::shortcut(key, shortcuts)
+        };
+        let Some(bare) = bare else {
             return Asked::Nothing;
         };
         match bare.code() {
@@ -8956,7 +9099,7 @@ impl SidebarState {
             }
             _ => {}
         }
-        if bare.code() == KeyCode::Char(lead.chord().follow().get()) {
+        if bare.code() == follow {
             match lead {
                 Lead::Fold => {
                     self.toggle(wall);
@@ -9005,7 +9148,7 @@ impl SidebarState {
             KeyCode::End => self.end(true),
             KeyCode::Left => self.fold(true, wall),
             KeyCode::Right => self.fold(false, wall),
-            KeyCode::Enter => return self.enter_lit(wall),
+            KeyCode::Enter => return self.enter_lit(key.is_repeat(), wall),
             KeyCode::Esc => return Asked::Nothing,
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
@@ -9017,7 +9160,12 @@ impl SidebarState {
                     | Top::Insert
                     | Top::FilterProject,
                 ) if key.is_repeat() => {}
-                Some(Top::FilterProject) => return self.toggle_project_filter(wall),
+                Some(Top::FilterProject) => {
+                    return match self.toggle_project_filter(wall) {
+                        FilterToggled::Changed => Asked::Nothing,
+                        FilterToggled::NeedsProject => Asked::Shortcut(Shortcut::Projects),
+                    };
+                }
                 Some(Top::Chord(SidebarChord::Yank)) => self.pend(Pending::Chord(Lead::Yank, wait)),
                 Some(Top::Chord(SidebarChord::Close)) => {
                     if let Some((lit, _)) = self.lit_closable() {
@@ -9120,7 +9268,7 @@ impl SidebarState {
                     self.pend(Pending::Chord(Lead::Yank, wait));
                     Asked::Nothing
                 }
-                Some(Top::Insert) => self.enter_section(),
+                Some(Top::Insert) => self.go_section(),
                 Some(Top::AllKeys) => {
                     self.pend(Pending::AllKeys(AllKeys::default()));
                     Asked::Nothing
@@ -9179,11 +9327,7 @@ impl SidebarState {
         [shows, shell, fades].into_iter().flatten().min()
     }
 
-    fn all_keys_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
-        let Some(bare) = BareKey::parse(key) else {
-            self.end_mode();
-            return Asked::Nothing;
-        };
+    fn all_keys_key(&mut self, bare: BareKey, wall: SystemTime, wait: ChordWait) -> Asked {
         let by = match bare.code() {
             KeyCode::Down | KeyCode::Char('j') => 1,
             KeyCode::Up | KeyCode::Char('k') => -1,
@@ -9198,7 +9342,7 @@ impl SidebarState {
         };
         let room = self.bottom_room();
         if let Some(all) = self.modes.all_keys_mut() {
-            all.scroll(by, room);
+            all.scroll(by, room, self.single_key_shortcuts);
         }
         Asked::Nothing
     }
@@ -9232,7 +9376,7 @@ impl SidebarState {
     }
 
     fn copied(&mut self, copied: &Copied) {
-        self.notify(Level::Info, copied.said(toasts::LINE_MAX));
+        self.notify(Level::Info, copied.said(COPY_NOTICE_CELLS_MAX));
     }
 
     fn selected_key(&mut self, key: BareKey, wall: SystemTime) -> SelectedKey {
@@ -9757,6 +9901,12 @@ impl SidebarState {
         }
     }
 
+    fn rest_at(&self, machine: &Machine, place: &SleepingPlace) -> Option<Rest> {
+        let (_, known) = self.find_worktree(machine, place.worktree.worktree)?;
+        let sleeping = known.sleeping().find(|it| it.id == place.view)?;
+        Some(sleeping.rest)
+    }
+
     fn context_at(&self, machine: &Machine, place: Place, origin: Origin) -> Option<Context> {
         match place {
             Place::Session(session) => {
@@ -9785,6 +9935,10 @@ impl SidebarState {
             Place::Sleeping(place) => {
                 let project = self.project_target_of(machine, place.worktree.project.listed())?;
                 let worktree = self.worktree_row_of(machine, &place.worktree)?;
+                let rest = match origin {
+                    Origin::Views => Rest::Asleep,
+                    Origin::Sidebar => self.rest_at(machine, &place)?,
+                };
                 let watched = self.watched_pr_of(machine, &worktree);
                 Some(
                     Context::of_sleeping(
@@ -9792,6 +9946,7 @@ impl SidebarState {
                         project.dir,
                         worktree,
                         place.view,
+                        rest,
                         origin,
                     )
                     .with_watched_pr(watched),
@@ -10081,14 +10236,22 @@ impl SidebarState {
         }
         self.end_mode();
         let number = self.modes.next_menu();
+        let project = context.project().map(|project| project.id());
         let pulling = MakingMenu::start_pull(number, context, work, pulls);
         if origin == Origin::Views {
             let _ = self.let_go();
         }
-        self.begin_making(pulling)
+        self.begin_making(pulling, project)
     }
 
-    fn start_pull(&mut self, taken: Taken, on: Machine, target: PullTarget, pulls: Pulls) -> Asked {
+    fn start_pull(
+        &mut self,
+        taken: Taken,
+        on: Machine,
+        project: Option<ProjectId>,
+        target: PullTarget,
+        pulls: Pulls,
+    ) -> Asked {
         let placed = match taken {
             Taken::Open(placed) => placed,
             Taken::Kept => Placed::Sidebar,
@@ -10123,7 +10286,7 @@ impl SidebarState {
         if origin == Origin::Views {
             let _ = self.let_go();
         }
-        self.begin_making(pulling)
+        self.begin_making(pulling, project)
     }
 
     fn on_its_way_asked(
@@ -10143,7 +10306,7 @@ impl SidebarState {
         }
     }
 
-    fn begin_making(&mut self, pulling: Pulling) -> Asked {
+    fn begin_making(&mut self, pulling: Pulling, project: Option<ProjectId>) -> Asked {
         let number = pulling.number();
         let on = pulling.context().machine().clone();
         let display = MakingDisplay::of(pulling.pulls());
@@ -10157,7 +10320,7 @@ impl SidebarState {
             );
             return Asked::Nothing;
         }
-        let making = Making::new(on.clone(), pulling.of().to_owned());
+        let making = Making::new(on.clone(), project, pulling.of().to_owned());
         let (menu, first) = pulling.into_parts();
         let already_shown = self.making_here() == Some(number);
         let then = match self.making_first(on, first) {
@@ -10335,8 +10498,7 @@ impl SidebarState {
     }
 
     fn place_making(&mut self) {
-        let show_makings =
-            self.project_filter.is_none() && !matches!(self.modes.mode(), Mode::Search(_));
+        let in_search = matches!(self.modes.mode(), Mode::Search(_));
         self.rows.retain(|row| !matches!(row, Row::Making { .. }));
         let unmade = match &self.making_here {
             Some(MakingHere::Unmade(menu, unmade)) => {
@@ -10352,7 +10514,7 @@ impl SidebarState {
             .making
             .iter()
             .map(|(menu, active)| (*menu, Shown::Going(&active.making)));
-        let mut makings: Vec<(MenuId, Machine, Row)> = going
+        let mut makings: Vec<(MenuId, Machine, Option<ProjectId>, Row)> = going
             .chain(unmade)
             .map(|(menu, shown)| {
                 let row = Row::Making {
@@ -10362,14 +10524,23 @@ impl SidebarState {
                     failed: matches!(shown, Shown::Unmade(_)),
                     here: self.making_here() == Some(menu),
                 };
-                (menu, shown.on().clone(), row)
+                (menu, shown.on().clone(), shown.project(), row)
             })
             .collect();
         makings.sort_by_key(|(menu, ..)| *menu);
         let made = makings.len();
         assert!(made <= MAKINGS_MAX + 1, "a bounded number are made at once");
-        if show_makings {
-            for (_, on, row) in makings {
+        let mut expected = 0usize;
+        if !in_search {
+            for (_, on, project, row) in makings {
+                let included = match project {
+                    Some(project) => self.includes_project(&on, project),
+                    None => self.project_filter.is_none(),
+                };
+                if !included {
+                    continue;
+                }
+                expected += 1;
                 if self.rows.len() >= ROWS_MAX {
                     break;
                 }
@@ -10408,8 +10579,8 @@ impl SidebarState {
             .filter(|row| matches!(row, Row::Making { .. }));
         let rowed = rowed.count();
         assert!(rowed <= made, "a making has one row at most");
-        if show_makings && self.rows.len() < ROWS_MAX {
-            assert_eq!(rowed, made, "each making has its row");
+        if !in_search && self.rows.len() < ROWS_MAX {
+            assert_eq!(rowed, expected, "each shown making has its row");
         }
         if let Some(Spot::Making(_, menu)) = &self.here_row {
             assert_eq!(
@@ -10610,7 +10781,17 @@ impl SidebarState {
                     Self::waiting_wants(number, on, wants)
                 }
             }
-            InteractiveDid::Pulls(pulling) => self.begin_making(pulling),
+            InteractiveDid::Pulls(pulling) => {
+                let project = match &self.making_here {
+                    Some(MakingHere::Unmade(at, unmade)) if *at == pulling.number() => {
+                        unmade.project()
+                    }
+                    Some(MakingHere::Unmade(..) | MakingHere::Making(_)) | None => {
+                        pulling.context().project().map(|project| project.id())
+                    }
+                };
+                self.begin_making(pulling, project)
+            }
             InteractiveDid::Unread(on, project, view) => {
                 if has_view(&self.shelves, &on, project, view) {
                     self.toggle_unread_view(&on, project, view, wall);
@@ -10646,7 +10827,12 @@ impl SidebarState {
             Done::Copy(link) => Asked::Copy(link),
             Done::Shortcut(shortcut) => Asked::Shortcut(shortcut),
             Done::Log(command) => Asked::Log(command),
-            Done::Pull { on, target, pulls } => self.start_pull(taken, on, target, pulls),
+            Done::Pull {
+                on,
+                project,
+                target,
+                pulls,
+            } => self.start_pull(taken, on, project, target, pulls),
             Done::Open {
                 on,
                 placing,
@@ -11085,7 +11271,7 @@ impl SidebarState {
         }
         let act = match scope {
             Scope::View(view) => Act::View(view),
-            Scope::NonTerminal(view) => Act::NonTerminal(view),
+            Scope::ViewById(view) => Act::ViewById(view),
             Scope::Worktree(worktree) => self.worktree_closes(on, worktree)?,
             Scope::Project => self.project_closes(on, listed)?,
         };
@@ -11200,6 +11386,7 @@ impl SidebarState {
                         session: listed.name.session().clone(),
                         view: view.key,
                         name: label(Some(agent), view),
+                        harness: agents::of(agent),
                         status: status_word(agent),
                         since: parse_status_since(agent).ok().flatten(),
                         branch,
@@ -11412,7 +11599,7 @@ impl SidebarState {
             KeyCode::Up => self.step(-1),
             KeyCode::Home => self.end(false),
             KeyCode::End => self.end(true),
-            KeyCode::Enter => return self.enter_lit(wall),
+            KeyCode::Enter => return self.enter_lit(key.is_repeat(), wall),
             KeyCode::Esc => self.close_search(wall),
             KeyCode::Backspace => match self.modes.search_mut().map(Search::pop) {
                 Some(SearchPop::WasEmpty) => self.close_search(wall),
@@ -11708,7 +11895,7 @@ impl SidebarState {
         }
     }
 
-    fn enter_lit(&mut self, now: SystemTime) -> Asked {
+    fn enter_lit(&mut self, repeated: bool, now: SystemTime) -> Asked {
         let Some(spot) = self.lit_spot().cloned() else {
             return Asked::Nothing;
         };
@@ -11723,16 +11910,36 @@ impl SidebarState {
                 focus: MakingFocus::TakeRight,
             };
         }
+        let ended = self
+            .row_of(&spot)
+            .and_then(|at| self.rows[at].ended_orchestrator());
         let Some((on, place)) = spot.placed() else {
             self.toggle(now);
             return Asked::Nothing;
         };
+        if let Some(role) = ended
+            && let Some(starting) = self.starting(on.clone(), role, place.listed())
+        {
+            self.close_search(now);
+            return if repeated { Asked::Nothing } else { starting };
+        }
         let asked = self.go_to(on, place, now);
         assert!(
             !matches!(self.modes.mode(), Mode::Search(_)),
             "Enter closes search before leaving sidebar"
         );
         asked
+    }
+
+    fn starting(&self, on: Machine, role: Role, listed: &Listed) -> Option<Asked> {
+        let target = match role {
+            Role::MainOrchestrator => Target::Main,
+            Role::ProjectOrchestrator => {
+                let project = self.project_target_of(&on, listed)?;
+                Target::Project(project.dir.as_str().to_owned())
+            }
+        };
+        Some(Asked::StartOrchestrator { on, target })
     }
 
     fn go_lit(&mut self, now: SystemTime) -> Asked {
@@ -12723,7 +12930,7 @@ impl SidebarState {
                 }
                 Machine::Remote(destination) => (format!("{name} on {destination}"), ACCENT),
             };
-            let line = cut(&format!(" Filter · {label} · p clears"), width);
+            let line = format_project_filter_banner(&label, self.single_key_shortcuts, width);
             notes.push_line(Line::styled(line, Style::new().fg(colour)));
         }
         for repository in self.filing.values().take(FILING_MAX) {
@@ -12799,7 +13006,8 @@ impl SidebarState {
             }
             Bottom::Hint => {
                 if room >= 1 {
-                    let (line, spots) = menu::sidebar_hint(width, self.showing);
+                    let (line, spots) =
+                        menu::sidebar_hint(width, self.showing, self.single_key_shortcuts);
                     let added = notes.extend_bottom(vec![line], None, width);
                     SidebarBottom::Keys(Keyed::Legend, spots.first(added).down(above))
                 } else {
@@ -12807,12 +13015,20 @@ impl SidebarState {
                 }
             }
             Bottom::Keys(title, keys) => {
-                let (lines, spots) = menu::shortcuts(title, keys, width, room);
+                let chord_pending = matches!(self.modes.mode(), Mode::Pending(Pending::Chord(..)));
+                let (lines, spots) = menu::shortcuts(
+                    title,
+                    keys,
+                    width,
+                    room,
+                    self.single_key_shortcuts,
+                    chord_pending,
+                );
                 let added = notes.extend_bottom(lines, None, width);
                 SidebarBottom::Keys(Keyed::Legend, spots.first(added).down(above))
             }
             Bottom::AllKeys(all) => {
-                let (lines, spots) = all.lines(width, room);
+                let (lines, spots) = all.lines(width, room, self.single_key_shortcuts);
                 let added = notes.extend_bottom(lines, None, width);
                 SidebarBottom::Keys(Keyed::Legend, spots.first(added).down(above))
             }
@@ -14191,8 +14407,7 @@ fn row_lines(
             ..
         } => {
             let mark = marked.as_ref().map(|marked| &marked.mark);
-            let since = row.since();
-            let age = shed_age(since.map_or_default(|since| age(since, now)), label, width);
+            let age = shed_age(row.aside(now).unwrap_or_default(), label, width);
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let dotted = dotted(*unread, marked.as_ref());
             let look = Look::of(mark, *unread);
@@ -14766,6 +14981,21 @@ pub fn cut(text: &str, room: usize) -> String {
         kept.push('…');
     }
     kept
+}
+
+fn format_project_filter_banner(label: &str, mode: SingleKeyShortcuts, width: usize) -> String {
+    let prefix = " Filter · ";
+    let clear = menu::filter_clear_hint(mode);
+    let suffix = format!(" · {clear}");
+    let fixed = cells(prefix) + cells(&suffix);
+    if width > fixed {
+        let shown = cut(label, width - fixed);
+        return format!("{prefix}{shown}{suffix}");
+    }
+    if width >= cells(prefix) + cells(&clear) {
+        return format!("{prefix}{clear}");
+    }
+    cut(&format!(" {clear}"), width)
 }
 
 pub fn tail(text: &str, room: usize) -> String {
@@ -16646,6 +16876,33 @@ mod tests {
     }
 
     #[test]
+    fn no_projects_are_known_only_once_every_machine_lists_none() {
+        let far = |reached| Host {
+            remotes: vec![remote("nixos", reached)],
+            ..host(Vec::new(), Vec::new())
+        };
+        let one = || vec![session("x", 10, vec![view(1, 0, "/w/a", "fish")])];
+        let unkept = api::projects::Held::Unkept("its file does not read".to_owned());
+        let unread = Host {
+            projects: Some(api::Projects { held: Some(unkept) }),
+            ..host(Vec::new(), Vec::new())
+        };
+        let mut sidebar = fresh();
+        assert!(!sidebar.knows_of_no_projects(), "luned has said nothing");
+        for (heard, none) in [
+            (host(Vec::new(), Vec::new()), true),
+            (host(one(), Vec::new()), false),
+            (unread, false),
+            (far(up(Vec::new(), Vec::new())), true),
+            (far(up(one(), Vec::new())), false),
+            (far(Reached::Reaching(())), false),
+        ] {
+            sidebar.hear(heard);
+            assert_eq!(sidebar.knows_of_no_projects(), none);
+        }
+    }
+
+    #[test]
     fn a_listing_with_an_id_of_0_shows_none_of_its_projects_and_says_why() {
         type Zero = fn(&mut api::Project);
         let zeroed: [(Zero, &str); 3] = [
@@ -17741,6 +17998,7 @@ mod tests {
             (Mark::Shell, Look::Plain, Look::News),
             (Mark::Other('C'), Look::Plain, Look::News),
             (Mark::Unreported, Look::Plain, Look::News),
+            (Mark::Ended, Look::Seen, Look::News),
             (Mark::Passed, Look::Done, Look::Done),
             (Mark::Failed, Look::Failed, Look::Failed),
             (Mark::Ran, Look::News, Look::News),
@@ -18730,6 +18988,55 @@ mod tests {
             view(3, 0, "/w/a", "nvim src/main.rs"),
         ];
         host(vec![own_session("s", 1, views)], Vec::new())
+    }
+
+    #[test]
+    fn d_d_on_a_sleeping_view_targets_only_that_view() {
+        let mut sidebar = fresh();
+        sidebar.hear(asleep(three_views(), 1, 2));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        type_in(&mut sidebar, "jd");
+        assert_eq!(lit_view(&sidebar), Some(2));
+        let asked = sidebar.key(&char('d'), moment(160_000));
+        assert_eq!(asked, close_here(Act::ViewById(view_id_in(1, 2)), 1));
+
+        sidebar.hear(lost(three_views(), 1, 2));
+        assert_eq!(lit_view(&sidebar), Some(3));
+    }
+
+    #[test]
+    fn a_waking_row_no_longer_offers_close_by_view_id() {
+        let mut sidebar = fresh();
+        sidebar.hear(asleep(three_views(), 1, 2));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        type_in(&mut sidebar, "jd");
+        assert_eq!(sidebar.holding(), Holding::Chord);
+        sidebar.hear(waking(three_views(), 1, 2));
+        assert_eq!(lit_view(&sidebar), Some(2));
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert!(!sidebar.row_context().fits(Action::CloseTerminal));
+        sidebar.hear(three_views());
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Chord);
+    }
+
+    #[test]
+    fn d_d_on_a_folded_worktree_includes_sleeping_views_in_the_seen_set() {
+        let mut sidebar = fresh();
+        sidebar.hear(asleep(three_views(), 1, 2));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        type_in(&mut sidebar, "jhd");
+        let act = Act::Worktree {
+            worktree: tab_of(1, 0),
+            views: vec![terminal_key(1, 1), terminal_key(1, 3)],
+            seen: vec![view_id_in(1, 1), view_id_in(1, 2), view_id_in(1, 3)],
+        };
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), close_here(act, 1));
     }
 
     #[test]
@@ -20497,7 +20804,7 @@ mod tests {
         assert!(
             toasted(&sidebar)
                 .iter()
-                .all(|(_, said)| cells(said) <= toasts::LINE_MAX)
+                .all(|(_, said)| cells(said) <= COPY_NOTICE_CELLS_MAX)
         );
         let (lines, _) = seen_at(&mut sidebar, true, 32, 24, moment(160_000));
         assert!(
@@ -22130,6 +22437,7 @@ mod tests {
         let second = sidebar.chained(
             Done::Pull {
                 on: Machine::Local,
+                project: None,
                 target: PullTarget::Issue { dir, number },
                 pulls: Pulls::Agent(harness),
             },
@@ -22166,6 +22474,7 @@ mod tests {
         let started = sidebar.chained(
             Done::Pull {
                 on: vps,
+                project: None,
                 target: PullTarget::Issue { dir, number },
                 pulls: Pulls::Agent(harness),
             },
@@ -23587,6 +23896,7 @@ mod tests {
             session: older(),
             view: terminal_key(10, 1),
             name: "fold".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: Some("feat/brief".to_owned()),
@@ -23726,27 +24036,31 @@ mod tests {
 
         sidebar.light(Spot::Local(view_of("both", 10, 1)));
         type_in(&mut sidebar, " b");
-        let told = |id: u32, name: &str, cwd: &str, transcript| Note {
-            on: Machine::Local,
-            session: SessionName::parse("both").unwrap(),
-            view: terminal_key(10, id),
-            name: name.to_owned(),
-            status: "idle".to_owned(),
-            since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
-            branch: None,
-            cwd: cwd.to_owned(),
-            transcript,
-        };
+        let told =
+            |id: u32, name: &str, harness: Option<agents::Harness>, cwd: &str, transcript| Note {
+                on: Machine::Local,
+                session: SessionName::parse("both").unwrap(),
+                view: terminal_key(10, id),
+                name: name.to_owned(),
+                harness,
+                status: "idle".to_owned(),
+                since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
+                branch: None,
+                cwd: cwd.to_owned(),
+                transcript,
+            };
         let notes = vec![
             told(
                 1,
                 "other",
+                None,
                 "/w/a",
                 Transcript::NotRead("it runs in a harness this lune does not know"),
             ),
             told(
                 2,
                 "codex",
+                Some(agents::Harness::Codex),
                 "/w/b",
                 Transcript::Named(SessionId::parse(of_codex_id).unwrap()),
             ),
@@ -23777,6 +24091,7 @@ mod tests {
             session: name("main"),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,
@@ -23802,6 +24117,7 @@ mod tests {
             session: main(),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,
@@ -29543,7 +29859,7 @@ mod tests {
             sidebar.key(&char('d'), moment(160_050)),
             Asked::Close {
                 on: Machine::Local,
-                act: Act::NonTerminal(review_id),
+                act: Act::ViewById(review_id),
                 ticket: 2,
             },
             "d d closes a review view without prompting even when a sibling agent is working"
@@ -29962,6 +30278,267 @@ mod tests {
         host.remotes.remove(0);
         sidebar.hear(host);
         assert!(sidebar.project_filter.is_none());
+    }
+
+    #[test]
+    fn project_filter_banner_keeps_clear_hint_across_widths_and_shortcut_modes() {
+        let long_name = "very-long-project-name-for-narrow-sidebar";
+        let mut heard = host(
+            vec![session(long_name, 10, vec![view(1, 0, "/w/main", "fish")])],
+            Vec::new(),
+        );
+        heard.remotes.push(remote(
+            "remote-workstation",
+            up(
+                vec![session(long_name, 20, vec![view(2, 0, "/w/far", "htop")])],
+                Vec::new(),
+            ),
+        ));
+        let mut sidebar = fresh();
+        sidebar.hear(heard.clone());
+        let remote_machine = Machine::Remote("remote-workstation".parse().unwrap());
+        sidebar.filter_project(
+            remote_machine.clone(),
+            ProjectId::of(20).unwrap(),
+            test_wall(),
+        );
+
+        let narrow_enabled = drawn_whole(&mut sidebar, 32, 24);
+        let banner_enabled = narrow_enabled
+            .lines()
+            .find(|line| line.contains("Filter"))
+            .expect("filter banner shown");
+        assert!(banner_enabled.contains("p clears"), "{banner_enabled}");
+        assert!(banner_enabled.contains('…'), "{banner_enabled}");
+        assert!(cells(banner_enabled) <= 32, "{banner_enabled}");
+
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        let narrow_alt = drawn_whole(&mut sidebar, 36, 24);
+        let banner_alt = narrow_alt
+            .lines()
+            .find(|line| line.contains("Filter"))
+            .expect("filter banner shown");
+        assert!(banner_alt.contains("Alt+f clears"), "{banner_alt}");
+        assert!(!banner_alt.contains("p clears"), "{banner_alt}");
+        assert!(banner_alt.contains('…'), "{banner_alt}");
+
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        let narrow_disabled = drawn_whole(&mut sidebar, 42, 24);
+        let banner_disabled = narrow_disabled
+            .lines()
+            .find(|line| line.contains("Filter"))
+            .expect("filter banner shown");
+        assert!(!banner_disabled.contains("p clears"), "{banner_disabled}");
+        assert!(
+            banner_disabled.contains("Space p f clears"),
+            "{banner_disabled}"
+        );
+        assert!(banner_disabled.contains('…'), "{banner_disabled}");
+
+        let mut lost = down(100);
+        let Some(Reached::Host(connected)) = heard.remotes[0].reached.take() else {
+            panic!("remote-workstation was connected");
+        };
+        let Reached::Unreached(unreached) = &mut lost else {
+            panic!("remote-workstation disconnected");
+        };
+        unreached.projects = connected.projects;
+        heard.remotes[0].reached = Some(lost);
+        sidebar.hear(heard);
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Enabled);
+        let offline_narrow = drawn_whole(&mut sidebar, 32, 24);
+        let banner_offline = offline_narrow
+            .lines()
+            .find(|line| line.contains("Filter"))
+            .expect("offline filter banner shown");
+        assert!(banner_offline.contains("offline"), "{banner_offline}");
+        assert!(banner_offline.contains("p clears"), "{banner_offline}");
+        assert!(banner_offline.contains('…'), "{banner_offline}");
+    }
+
+    #[test]
+    fn filtered_empty_sections_show_filter_specific_copy_while_unfiltered_keeps_defaults() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![session("lune", 20, vec![view(1, 0, "/w/lune", "fish")])],
+            Vec::new(),
+        ));
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        for (key, expected_unfiltered, expected_filtered) in [
+            ("2", NO_FLOWS, NO_FILTERED_FLOWS),
+            ("3", NO_REVIEWS, NO_FILTERED_REVIEWS),
+            ("5", NO_ORCHESTRATORS, NO_FILTERED_ORCHESTRATORS),
+        ] {
+            type_in(&mut sidebar, key);
+            let unfiltered = drawn_whole(&mut sidebar, 60, 24);
+            assert!(
+                unfiltered
+                    .lines()
+                    .any(|line| line.trim() == expected_unfiltered),
+                "unfiltered {key}: {unfiltered}"
+            );
+            assert!(
+                !unfiltered
+                    .lines()
+                    .any(|line| line.trim() == expected_filtered),
+                "unfiltered {key}: {unfiltered}"
+            );
+        }
+
+        sidebar.filter_project(Machine::Local, ProjectId::of(20).unwrap(), test_wall());
+
+        for (key, expected_unfiltered, expected_filtered) in [
+            ("2", NO_FLOWS, NO_FILTERED_FLOWS),
+            ("3", NO_REVIEWS, NO_FILTERED_REVIEWS),
+            ("5", NO_ORCHESTRATORS, NO_FILTERED_ORCHESTRATORS),
+        ] {
+            type_in(&mut sidebar, key);
+            let filtered = drawn_whole(&mut sidebar, 60, 24);
+            assert!(
+                filtered
+                    .lines()
+                    .any(|line| line.trim() == expected_filtered),
+                "filtered {key}: {filtered}"
+            );
+            assert!(
+                !filtered
+                    .lines()
+                    .any(|line| line.trim() == expected_unfiltered),
+                "filtered {key}: {filtered}"
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_project_shows_its_active_and_failed_makings_and_hides_unrelated_ones() {
+        let mut sidebar = own_two_sessions();
+        let older_project = ProjectId::of(1).unwrap();
+        let work_for = |number: u32| {
+            Work::parse(
+                &format!("https://github.com/lorenzolfm/lune/issues/{number}"),
+                None,
+            )
+            .unwrap()
+        };
+        let harness = sidebar.kept_harness();
+        let older_ctx = sidebar
+            .context_at(&Machine::Local, own_view_of("older", 1, 1), Origin::Views)
+            .unwrap();
+        let newer_ctx = sidebar
+            .context_at(&Machine::Local, own_view_of("newer", 2, 2), Origin::Views)
+            .unwrap();
+        let projectless_ctx = Context::of_machine(Machine::Local, Origin::Sidebar);
+
+        let Asked::Making {
+            menu: older_menu, ..
+        } = sidebar.pull_in_menu(older_ctx, work_for(11), Pulls::Agent(harness))
+        else {
+            panic!("older making did not start");
+        };
+        let Asked::Making {
+            menu: newer_menu, ..
+        } = sidebar.pull_in_menu(newer_ctx, work_for(12), Pulls::Agent(harness))
+        else {
+            panic!("newer making did not start");
+        };
+        let Asked::Making {
+            menu: projectless_menu,
+            ..
+        } = sidebar.pull_in_menu(projectless_ctx, work_for(13), Pulls::Agent(harness))
+        else {
+            panic!("projectless making did not start");
+        };
+
+        let listed_makings = |sidebar: &Sidebar| -> Vec<(MenuId, bool)> {
+            sidebar
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Making { menu, failed, .. } => Some((*menu, *failed)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            listed_makings(&sidebar),
+            vec![
+                (older_menu, false),
+                (newer_menu, false),
+                (projectless_menu, false)
+            ]
+        );
+
+        sidebar.filter_project(Machine::Local, older_project, test_wall());
+        assert_eq!(listed_makings(&sidebar), vec![(older_menu, false)]);
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        type_in(&mut sidebar, "/older");
+        assert_eq!(listed_makings(&sidebar), Vec::new());
+        pressed(&mut sidebar, KeyCode::Esc);
+        assert_eq!(listed_makings(&sidebar), vec![(older_menu, false)]);
+
+        assert!(sidebar.shown_making(Some(older_menu)));
+        assert_eq!(
+            sidebar.pulled(older_menu, Err("worktree failed".to_owned()), Room::Free),
+            Asked::Nothing
+        );
+        assert_eq!(listed_makings(&sidebar), vec![(older_menu, true)]);
+    }
+
+    #[test]
+    fn a_making_from_a_typed_issue_shows_under_its_project_filter() {
+        let mut sidebar = own_two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let context = sidebar
+            .context_at(&Machine::Local, own_view_of("older", 1, 1), Origin::Sidebar)
+            .unwrap();
+        let older = context.project().unwrap().id();
+        sidebar.filter_project(Machine::Local, older, test_wall());
+
+        let agent = sidebar.agent_for(&context);
+        let asked = sidebar.act_in_menu(&context, Action::IssueFromLink, agent, test_wall());
+        assert_eq!(asked, Asked::Nothing);
+        type_in(&mut sidebar, "#14");
+        let asked = pressed(&mut sidebar, KeyCode::Enter);
+        let Asked::Making { menu, then, .. } = asked else {
+            panic!("the typed issue did not start a making: {asked:?}");
+        };
+        assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");
+
+        let rowed = |sidebar: &Sidebar| {
+            sidebar
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Making { menu: listed, .. } if *listed == menu))
+        };
+        assert!(rowed(&sidebar), "its own project's filter shows it");
+        let newer = ProjectId::of(2).unwrap();
+        sidebar.filter_project(Machine::Local, newer, test_wall());
+        assert!(!rowed(&sidebar), "another project's filter hides it");
+        sidebar.filter_project(Machine::Local, older, test_wall());
+
+        let issue = Link::parse("https://github.com/lorenzolfm/lune/issues/14").unwrap();
+        let resolved = sidebar.issue_resolved(menu, Ok(issue.clone()));
+        assert!(matches!(resolved, Asked::Pull { .. }), "{resolved:?}");
+        assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
+        let found = Found {
+            on: Machine::Local,
+            ready: Ready {
+                at: At::Unopened,
+                folder: directory("/w/lune/issue-14"),
+                branch: Said::new("dev-docs".to_owned()),
+                moved_off: true,
+                head_sha: None,
+                work: Readied::Link(issue),
+            },
+        };
+        assert_eq!(sidebar.pulled(menu, Ok(found), Room::Free), Asked::Nothing);
+        assert!(floating_menu(&sidebar).is_some(), "the menu offers a retry");
+        let retried = sidebar.key(&char('w'), moment(161_000));
+        assert!(matches!(retried, Asked::Making { .. }), "{retried:?}");
+        assert!(rowed(&sidebar), "a retry stays in its project");
     }
 
     #[test]
@@ -30965,6 +31542,7 @@ mod tests {
             orchestrator: Some(api::OrchestratorStatus {
                 pacing: true,
                 last_pass: last_pass_secs.map(|seconds| Timestamp { seconds, nanos: 0 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         }
@@ -31337,6 +31915,108 @@ mod tests {
             }
         );
         assert!(sidebar.lit_closable().is_none());
+    }
+
+    fn each_orchestrator_ended(mut projects: api::Projects) -> api::Projects {
+        let Some(api::projects::Held::Kept(kept)) = projects.held.as_mut() else {
+            panic!("kept projects");
+        };
+        let terminals = kept.projects.iter_mut().flat_map(|project| {
+            let worktrees = match project.holds.as_mut().unwrap() {
+                api::project::Holds::Clone(clone) => clone.worktrees.as_mut_slice(),
+                api::project::Holds::Folder(folder) => std::slice::from_mut(folder),
+            };
+            worktrees
+                .iter_mut()
+                .flat_map(|worktree| &mut worktree.terminals)
+        });
+        for terminal in terminals {
+            if let Some(status) = terminal.orchestrator.as_mut() {
+                status.state = api::OrchestratorState::Ended.into();
+            }
+        }
+        projects
+    }
+
+    #[test]
+    fn an_ended_orchestrator_says_so_and_enter_starts_it_again() {
+        let mut host = orchestrator_host();
+        host.projects = host.projects.map(each_orchestrator_ended);
+        host.agents.clear();
+        let there = remote::Host {
+            projects: host.projects.clone(),
+            ..remote::Host::default()
+        };
+        host.remotes.push(remote("nixos", Reached::Host(there)));
+        let starts = |on: &Machine, target: Target| Asked::StartOrchestrator {
+            on: on.clone(),
+            target,
+        };
+        let here = Machine::Local;
+        let nixos = Machine::Remote(nixos());
+        let lune = Target::Project("/w/lune".to_owned());
+
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let rows = rows_shown(&mut sidebar);
+        let pinned: Vec<_> = rows
+            .iter()
+            .filter(|row| row.contains(icons::ORCHESTRATOR))
+            .collect();
+        assert!(!pinned.is_empty(), "{rows:#?}");
+        for row in pinned {
+            assert!(row.contains(ENDED_DOT) && row.ends_with(ENDED), "{row:?}");
+        }
+        for on in [&here, &nixos] {
+            let place = tab_view_of("lune", 20, 1, 13);
+            sidebar.light(Spot::on(on, place.clone()));
+            let typed = pressed(&mut sidebar, KeyCode::Char('i'));
+            assert_eq!(
+                typed,
+                Asked::Go {
+                    on: on.clone(),
+                    place
+                }
+            );
+            let entered = pressed(&mut sidebar, KeyCode::Enter);
+            assert_eq!(entered, starts(on, lune.clone()));
+            let held =
+                KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+            assert_eq!(sidebar.key(&held, moment(160_000)), Asked::Nothing);
+            assert!(sidebar.lit_closable().is_some());
+        }
+        sidebar.light(Spot::on(&nixos, tab_view_of("Orchestrator", 40, 0, 31)));
+        let entered = pressed(&mut sidebar, KeyCode::Enter);
+        assert_eq!(entered, starts(&nixos, Target::Main));
+
+        pressed(&mut sidebar, KeyCode::Char('5'));
+        let shown = drawn_whole(&mut sidebar, 100, 24);
+        assert_eq!(shown.matches("ended · ").count(), 6, "{shown}");
+        pressed(&mut sidebar, KeyCode::Home);
+        let mut started = Vec::new();
+        for _ in 0..6 {
+            started.push(pressed(&mut sidebar, KeyCode::Enter));
+            for key in ['i', 'a'] {
+                let went = pressed(&mut sidebar, KeyCode::Char(key));
+                assert!(
+                    matches!(went, Asked::Go { .. }),
+                    "{key} goes to the dead view"
+                );
+            }
+            assert!(sidebar.lit_closable().is_some());
+            pressed(&mut sidebar, KeyCode::Char('j'));
+        }
+        let garimpo = Target::Project("/w/garimpo".to_owned());
+        let expected = [
+            starts(&here, Target::Main),
+            starts(&nixos, Target::Main),
+            starts(&here, lune.clone()),
+            starts(&here, garimpo.clone()),
+            starts(&nixos, lune),
+            starts(&nixos, garimpo),
+        ];
+        assert_eq!(started, expected);
     }
 
     #[test]
@@ -31847,6 +32527,216 @@ mod tests {
         assert!(
             !matches!(sidebar.state().modes.mode(), Mode::Reorder(_)),
             "promoting a selected view to orchestrator exits reorder mode"
+        );
+    }
+
+    #[test]
+    fn guarded_hints_still_accept_clicks_and_blocked_keys_leave_help_open() {
+        let now = moment(160_000);
+        for (mode, search, help) in [
+            (SingleKeyShortcuts::Disabled, "Find", "Keys"),
+            (SingleKeyShortcuts::Alt, "Alt /", "Alt ?"),
+        ] {
+            let mut sidebar = two_sessions();
+            sidebar.focus(Keys::Sidebar, now.system);
+            sidebar.set_single_key_shortcuts(mode);
+            let (line, spots) = menu::sidebar_hint(40, Showing::Work, mode);
+            let line = line.to_string();
+            let click = |sidebar: &mut Sidebar, label: &str| {
+                let column = line[..line.find(label).unwrap()].width();
+                let key = spots
+                    .at(Position::new(u16::try_from(column).unwrap(), 0))
+                    .unwrap();
+                assert_eq!(
+                    sidebar.keys_clicked(Keyed::Legend, key, now),
+                    Asked::Nothing
+                );
+            };
+            click(&mut sidebar, help);
+            for key in [
+                char('j'),
+                char('q'),
+                char('?'),
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            ] {
+                assert_eq!(sidebar.key(&key, now), Asked::Nothing);
+                assert!(matches!(sidebar.bottom(), Bottom::AllKeys(_)));
+            }
+            assert_eq!(
+                sidebar.key(&KeyEvent::from(KeyCode::Esc), now),
+                Asked::Nothing
+            );
+            click(&mut sidebar, search);
+            assert_eq!(sidebar.holding(), Holding::Search);
+            assert_eq!(sidebar.key(&char('q'), now), Asked::Nothing);
+            assert_eq!(sidebar.holding(), Holding::Search);
+        }
+    }
+
+    #[test]
+    fn alt_reorder_ignores_blocked_input_and_chords_accept_bare_followups() {
+        let mut sidebar = pulls();
+        let now = moment(160_000);
+        sidebar.focus(Keys::Sidebar, now.system);
+        sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        assert_eq!(sidebar.key(&alt('v'), now), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Reorder);
+        for key in [
+            char('J'),
+            char('v'),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(sidebar.key(&key, now), Asked::Nothing);
+            assert_eq!(sidebar.holding(), Holding::Reorder);
+        }
+        assert_eq!(sidebar.key(&alt('q'), now), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        for follow in [char('y'), alt('y')] {
+            assert_eq!(sidebar.key(&alt('y'), now), Asked::Nothing);
+            assert_eq!(sidebar.holding(), Holding::Chord);
+            assert_eq!(sidebar.key(&follow, now), Asked::Copy(link()));
+            assert_eq!(sidebar.holding(), Holding::Nothing);
+        }
+    }
+
+    #[test]
+    fn single_key_shortcuts_disabled_suppresses_bare_chars_and_keeps_navigation_and_space() {
+        let mut sidebar = fresh();
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![clone_worktree(
+                    20,
+                    0,
+                    "main",
+                    "/w/lune/main",
+                    vec![
+                        regular_terminal(20, 11, "/w/lune/main", "fish"),
+                        regular_terminal(20, 12, "/w/lune/main", "claude"),
+                    ],
+                )],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        sidebar.hear(Host {
+            projects: Some(api::Projects {
+                held: Some(api::projects::Held::Kept(api::projects::Kept {
+                    projects: vec![lune],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        });
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::on(&Machine::Local, tab_view_of("lune", 20, 0, 11)));
+        sidebar.notify(Level::Warn, "keep me".to_owned());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+
+        let now = moment(160_000);
+        for c in ['q', 'x', 'D', 's', 'i', 'a', 'p', '2', 'j', 'k'] {
+            let asked = sidebar.key(&char(c), now);
+            assert!(
+                matches!(asked, Asked::Nothing),
+                "bare {c} is suppressed when disabled: {asked:?}"
+            );
+        }
+        assert_eq!(
+            sidebar.notices().toasts().len(),
+            1,
+            "bare x did not dismiss"
+        );
+        assert_eq!(
+            sidebar.state().showing,
+            Showing::Work,
+            "bare 2 did not switch section"
+        );
+
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(matches!(sidebar.key(&down, now), Asked::Nothing));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(sidebar.key(&enter, now), Asked::Go { .. }),
+            "Enter still enters the lit view"
+        );
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        let _ = sidebar.key(&space, now);
+        assert!(
+            matches!(sidebar.state().modes.mode(), Mode::Menu(..)),
+            "Space leader still opens menu"
+        );
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let _ = sidebar.key(&esc, now);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let _ = sidebar.key(&tab, now);
+        assert_eq!(
+            sidebar.state().showing,
+            Showing::Flows,
+            "Tab still switches sections"
+        );
+    }
+
+    #[test]
+    fn single_key_shortcuts_alt_requires_alt_modifier_in_sidebar() {
+        let mut sidebar = fresh();
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![clone_worktree(
+                    20,
+                    0,
+                    "main",
+                    "/w/lune/main",
+                    vec![regular_terminal(20, 11, "/w/lune/main", "fish")],
+                )],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        sidebar.hear(Host {
+            projects: Some(api::Projects {
+                held: Some(api::projects::Held::Kept(api::projects::Kept {
+                    projects: vec![lune],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        });
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::on(&Machine::Local, tab_view_of("lune", 20, 0, 11)));
+        sidebar.notify(Level::Warn, "dismiss with alt".to_owned());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+
+        let now = moment(160_000);
+        for c in ['q', 'x', 'D', 's', 'i', 'a'] {
+            let asked = sidebar.key(&char(c), now);
+            assert!(
+                matches!(asked, Asked::Nothing),
+                "bare {c} does not fire in alt mode: {asked:?}"
+            );
+        }
+        assert_eq!(sidebar.notices().toasts().len(), 1);
+
+        let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        assert!(matches!(sidebar.key(&alt('q'), now), Asked::Quit));
+        assert!(matches!(
+            sidebar.key(&alt('D'), now),
+            Asked::DiffPanel { .. }
+        ));
+        assert!(matches!(sidebar.key(&alt('s'), now), Asked::Flash));
+        assert!(matches!(sidebar.key(&alt('i'), now), Asked::Go { .. }));
+        assert!(matches!(sidebar.key(&alt('a'), now), Asked::Go { .. }));
+        let _ = sidebar.key(&alt('x'), now);
+        assert_eq!(
+            sidebar.notices().toasts().len(),
+            0,
+            "Alt+x dismissed notice"
         );
     }
 }

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Role, VIEWS_MAX, ViewId};
+use lune_domain::rows::OrchestratorState;
 use lune_protocol::agent_status::AgentStatus;
 
 use crate::journal::{Kind, Noted};
@@ -14,8 +15,11 @@ pub const START_GRACE: Duration = Duration::from_secs(10);
 
 pub const RETRY_BACKOFF: Duration = Duration::from_secs(15);
 
+pub const END_SETTLE: Duration = Duration::from_secs(3);
+
 const _: () = assert!(!START_GRACE.is_zero());
 const _: () = assert!(!RETRY_BACKOFF.is_zero());
+const _: () = assert!(!END_SETTLE.is_zero());
 
 #[derive(Clone, Copy, Debug)]
 pub struct TickTime {
@@ -43,6 +47,52 @@ pub enum PassKind {
 pub struct PublicStatus {
     pub pacing: bool,
     pub last_pass: Option<SystemTime>,
+    pub state: OrchestratorState,
+}
+
+impl PublicStatus {
+    pub const UNSEEN: PublicStatus = PublicStatus {
+        pacing: true,
+        last_pass: None,
+        state: OrchestratorState::Looking,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningAgent {
+    pub harness: Option<Harness>,
+    pub status: AgentStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Looking,
+    Running {
+        key: TerminalKey,
+        agent: Option<RunningAgent>,
+    },
+    Asleep {
+        harness: Harness,
+    },
+    Ended,
+}
+
+impl Standing {
+    #[must_use]
+    pub fn harness(&self) -> Option<Harness> {
+        match self {
+            Standing::Running { agent, .. } => agent.as_ref()?.harness,
+            Standing::Asleep { harness } => Some(*harness),
+            Standing::Looking | Standing::Ended => None,
+        }
+    }
+
+    fn status(&self) -> Option<&AgentStatus> {
+        match self {
+            Standing::Running { agent, .. } => agent.as_ref().map(|agent| &agent.status),
+            Standing::Looking | Standing::Asleep { .. } | Standing::Ended => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,9 +100,7 @@ pub struct Observed {
     pub view: ViewId,
     pub role: Role,
     pub project: String,
-    pub key: Option<TerminalKey>,
-    pub harness: Option<Harness>,
-    pub status: Option<AgentStatus>,
+    pub standing: Standing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +111,21 @@ pub struct DuePass {
     pub key: TerminalKey,
     pub harness: Harness,
     pub kind: PassKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct End {
+    pub view: ViewId,
+    pub role: Role,
+    pub project: String,
+    pub harness: Option<Harness>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    Send(DuePass),
+    Wake(ViewId),
+    NoteEnd(End),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +174,32 @@ impl Pacing {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndWatch {
+    Clear,
+    Settling { since: Instant },
+    Noted { at: SystemTime },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Looking,
+    Running,
+    Asleep,
+    Ended,
+}
+
+impl Seen {
+    const fn of(standing: &Standing) -> Seen {
+        match standing {
+            Standing::Looking => Seen::Looking,
+            Standing::Running { .. } => Seen::Running,
+            Standing::Asleep { .. } => Seen::Asleep,
+            Standing::Ended => Seen::Ended,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Tracked {
     identity: Option<Identity>,
@@ -118,6 +207,10 @@ struct Tracked {
     brief: BriefState,
     last_pass_mono: Option<Instant>,
     phase: PassPhase,
+    harness: Option<Harness>,
+    seen: Seen,
+    end: EndWatch,
+    wake_after: Option<Instant>,
 }
 
 impl Tracked {
@@ -133,6 +226,19 @@ impl Tracked {
             brief: stored.brief,
             last_pass_mono: None,
             phase: PassPhase::Ready { retry_after: None },
+            harness: stored.harness,
+            seen: Seen::Looking,
+            end: stored
+                .end_noted_at
+                .map_or(EndWatch::Clear, |at| EndWatch::Noted { at }),
+            wake_after: None,
+        }
+    }
+
+    fn end_noted_at(&self) -> Option<SystemTime> {
+        match self.end {
+            EndWatch::Noted { at } => Some(at),
+            EndWatch::Clear | EndWatch::Settling { .. } => None,
         }
     }
 
@@ -140,6 +246,8 @@ impl Tracked {
         StoredOrchestrator {
             pacing: self.pacing.is_active(),
             brief: self.brief,
+            harness: self.harness,
+            end_noted_at: self.end_noted_at(),
         }
     }
 
@@ -147,8 +255,63 @@ impl Tracked {
         PublicStatus {
             pacing: self.pacing.is_active(),
             last_pass: self.brief.last_pass(),
+            state: match self.seen {
+                Seen::Looking => OrchestratorState::Looking,
+                Seen::Running => OrchestratorState::Running,
+                Seen::Asleep => OrchestratorState::Asleep,
+                Seen::Ended => OrchestratorState::Ended {
+                    noted_at: self.end_noted_at(),
+                },
+            },
         }
     }
+
+    fn ends(&mut self, standing: &Standing, now: TickTime) -> bool {
+        match standing {
+            Standing::Ended => match self.end {
+                EndWatch::Clear => {
+                    self.end = EndWatch::Settling { since: now.mono };
+                    false
+                }
+                EndWatch::Settling { since } => {
+                    let settled = now.mono.saturating_duration_since(since) >= END_SETTLE;
+                    if settled && self.pacing.is_active() {
+                        self.end = EndWatch::Noted {
+                            at: whole_millis(now.wall),
+                        };
+                        return true;
+                    }
+                    false
+                }
+                EndWatch::Noted { .. } => false,
+            },
+            Standing::Running { agent: Some(_), .. } | Standing::Asleep { .. } => {
+                self.end = EndWatch::Clear;
+                false
+            }
+            Standing::Running { agent: None, .. } | Standing::Looking => {
+                if matches!(self.end, EndWatch::Settling { .. }) {
+                    self.end = EndWatch::Clear;
+                }
+                false
+            }
+        }
+    }
+
+    fn wakes(&mut self, now: Instant) -> bool {
+        if self.wake_after.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.wake_after = Some(now + RETRY_BACKOFF);
+        true
+    }
+}
+
+fn whole_millis(at: SystemTime) -> SystemTime {
+    let Ok(since) = at.duration_since(UNIX_EPOCH) else {
+        return UNIX_EPOCH;
+    };
+    at - Duration::from_nanos(u64::from(since.subsec_nanos() % 1_000_000))
 }
 
 pub struct Pacer {
@@ -166,7 +329,14 @@ impl Pacer {
         Pacer { entries }
     }
 
-    pub fn register(&mut self, view: ViewId, role: Role, project: String, reset_brief: bool) {
+    pub fn register(
+        &mut self,
+        view: ViewId,
+        role: Role,
+        project: String,
+        started: Option<Harness>,
+    ) {
+        let reset_brief = started.is_some();
         if !self.entries.contains_key(&view) && self.entries.len() >= VIEWS_MAX {
             return;
         }
@@ -178,7 +348,9 @@ impl Pacer {
         entry.pacing = Pacing::Active {
             urgent: !reset_brief && entry.pacing.is_urgent(),
         };
-        if reset_brief {
+        if let Some(harness) = started {
+            entry.harness = Some(harness);
+            entry.end = EndWatch::Clear;
             entry.brief = BriefState::Pending;
             entry.last_pass_mono = None;
             entry.phase = PassPhase::Ready { retry_after: None };
@@ -202,7 +374,7 @@ impl Pacer {
         if self.entries.len() < VIEWS_MAX {
             let mut stopped = Tracked::from_stored(StoredOrchestrator {
                 pacing: false,
-                brief: BriefState::Pending,
+                ..StoredOrchestrator::default()
             });
             stopped.identity = Some(identity);
             self.entries.insert(view, stopped);
@@ -240,14 +412,14 @@ impl Pacer {
         pass_interval: Duration,
         observed: &[Observed],
         prune_missing: bool,
-    ) -> Vec<DuePass> {
+    ) -> Vec<Act> {
         assert!(!pass_interval.is_zero());
         assert!(observed.len() <= VIEWS_MAX);
         let seen: BTreeSet<ViewId> = observed.iter().map(|it| it.view).collect();
         if prune_missing {
             self.entries.retain(|view, _| seen.contains(view));
         }
-        let mut due = Vec::new();
+        let mut acts = Vec::new();
         let grace = START_GRACE.min(pass_interval);
         for obs in observed {
             if !self.entries.contains_key(&obs.view) && self.entries.len() >= VIEWS_MAX {
@@ -258,7 +430,19 @@ impl Pacer {
                 .entry(obs.view)
                 .or_insert_with(|| Tracked::from_stored(StoredOrchestrator::default()));
             entry.identity = Some(Identity::of(obs.role, obs.project.clone()));
-            update_phase(entry, obs.status.as_ref(), now.mono, grace);
+            entry.seen = Seen::of(&obs.standing);
+            if let Some(harness) = obs.standing.harness() {
+                entry.harness = Some(harness);
+            }
+            if entry.ends(&obs.standing, now) {
+                acts.push(Act::NoteEnd(End {
+                    view: obs.view,
+                    role: obs.role,
+                    project: obs.project.clone(),
+                    harness: entry.harness,
+                }));
+            }
+            update_phase(entry, &obs.standing, now.mono, grace);
 
             if !entry.pacing.is_active() {
                 continue;
@@ -269,12 +453,10 @@ impl Pacer {
             if retry_after.is_some_and(|until| now.mono < until) {
                 continue;
             }
-            if !status_ready(obs.status.as_ref()) {
+            let asleep = matches!(obs.standing, Standing::Asleep { .. });
+            if !asleep && !status_ready(obs.standing.status()) {
                 continue;
             }
-            let (Some(key), Some(harness)) = (obs.key, obs.harness) else {
-                continue;
-            };
             let kind = match entry.brief {
                 BriefState::Pending => Some(PassKind::InitialBrief),
                 BriefState::Sent { last_pass } => {
@@ -290,20 +472,41 @@ impl Pacer {
             let Some(kind) = kind else {
                 continue;
             };
+            let (key, harness) = match &obs.standing {
+                Standing::Asleep { .. } => {
+                    if entry.wakes(now.mono) {
+                        acts.push(Act::Wake(obs.view));
+                    }
+                    continue;
+                }
+                Standing::Running {
+                    key,
+                    agent:
+                        Some(RunningAgent {
+                            harness: Some(harness),
+                            ..
+                        }),
+                } => (*key, *harness),
+                Standing::Running { .. } | Standing::Looking | Standing::Ended => continue,
+            };
+            entry.wake_after = None;
             let was_urgent = entry.pacing.take_urgent();
             entry.phase = PassPhase::InFlight { was_urgent };
-            due.push(DuePass {
+            acts.push(Act::Send(DuePass {
                 view: obs.view,
                 role: obs.role,
                 project: obs.project.clone(),
                 key,
                 harness,
                 kind,
-            });
+            }));
         }
-        assert!(due.len() <= observed.len());
+        assert!(
+            acts.len() <= observed.len(),
+            "an orchestrator is ended, asleep or ready, never two at once"
+        );
         assert!(self.entries.len() <= VIEWS_MAX);
-        due
+        acts
     }
 
     pub fn delivered(&mut self, view: ViewId, _kind: PassKind, now: TickTime, ok: bool) {
@@ -335,12 +538,27 @@ impl Pacer {
     }
 
     #[must_use]
+    pub fn harness(&self, view: ViewId) -> Option<Harness> {
+        self.entries.get(&view)?.harness
+    }
+
+    #[must_use]
     pub fn statuses(&self) -> BTreeMap<ViewId, PublicStatus> {
         assert!(self.entries.len() <= VIEWS_MAX);
         self.entries
             .iter()
             .map(|(&view, entry)| (view, entry.as_public()))
             .collect()
+    }
+
+    #[must_use]
+    pub fn matches_stored(&self, stored: &BTreeMap<ViewId, StoredOrchestrator>) -> bool {
+        self.entries.len() == stored.len()
+            && self.entries.iter().zip(stored.iter()).all(
+                |((view, entry), (stored_view, stored_entry))| {
+                    view == stored_view && entry.as_stored() == *stored_entry
+                },
+            )
     }
 
     #[must_use]
@@ -368,16 +586,19 @@ fn status_ready(status: Option<&AgentStatus>) -> bool {
     )
 }
 
-fn update_phase(
-    entry: &mut Tracked,
-    status: Option<&AgentStatus>,
-    now_mono: Instant,
-    grace: Duration,
-) {
+fn update_phase(entry: &mut Tracked, standing: &Standing, now_mono: Instant, grace: Duration) {
     if matches!(entry.phase, PassPhase::InFlight { .. }) {
         return;
     }
-    match status {
+    if matches!(standing, Standing::Asleep { .. })
+        && matches!(
+            entry.phase,
+            PassPhase::Dispatched { .. } | PassPhase::Working
+        )
+    {
+        entry.phase = PassPhase::Ready { retry_after: None };
+    }
+    match standing.status() {
         Some(AgentStatus::Working) => {
             entry.phase = PassPhase::Working;
         }
@@ -458,6 +679,7 @@ mod tests {
         project: String,
         key: TerminalKey,
         status: AgentStatus,
+        elsewhere: Option<Standing>,
         received: Vec<(SystemTime, PassKind)>,
     }
 
@@ -473,6 +695,7 @@ mod tests {
                     made: OwnMade::from_nanos(1),
                 },
                 status: AgentStatus::Idle,
+                elsewhere: None,
                 received: Vec::new(),
             }
         }
@@ -482,9 +705,13 @@ mod tests {
                 view: self.view,
                 role: self.role,
                 project: self.project.clone(),
-                key: Some(self.key),
-                harness: Some(Harness::ClaudeCode),
-                status: Some(self.status.clone()),
+                standing: self.elsewhere.clone().unwrap_or_else(|| Standing::Running {
+                    key: self.key,
+                    agent: Some(RunningAgent {
+                        harness: Some(Harness::ClaudeCode),
+                        status: self.status.clone(),
+                    }),
+                }),
             }
         }
 
@@ -498,13 +725,41 @@ mod tests {
         }
     }
 
-    fn tick(pacer: &mut Pacer, clock: &FakeClock, interval_secs: u64, agents: &mut [FakeAgent]) {
+    fn tick(
+        pacer: &mut Pacer,
+        clock: &FakeClock,
+        interval_secs: u64,
+        agents: &mut [FakeAgent],
+    ) -> Vec<Act> {
         let obs: Vec<Observed> = agents.iter().map(FakeAgent::observed).collect();
-        let due = pacer.step(clock.now(), Duration::from_secs(interval_secs), &obs, true);
-        for pass in due {
+        let acts = pacer.step(clock.now(), Duration::from_secs(interval_secs), &obs, true);
+        let (sends, others) = acts
+            .into_iter()
+            .partition(|act| matches!(act, Act::Send(_)));
+        for pass in sent(sends) {
             let agent = agents.iter_mut().find(|a| a.view == pass.view).unwrap();
             agent.receive(clock.wall(), pass.kind);
             pacer.delivered(pass.view, pass.kind, clock.now(), true);
+        }
+        others
+    }
+
+    fn sent(acts: Vec<Act>) -> Vec<DuePass> {
+        acts.into_iter()
+            .map(|act| match act {
+                Act::Send(pass) => pass,
+                Act::Wake(_) | Act::NoteEnd(_) => panic!("no pass to send: {act:?}"),
+            })
+            .collect()
+    }
+
+    fn state(pacer: &Pacer, agent: &FakeAgent) -> OrchestratorState {
+        pacer.status(agent.view).unwrap().state
+    }
+
+    fn asleep() -> Standing {
+        Standing::Asleep {
+            harness: Harness::ClaudeCode,
         }
     }
 
@@ -630,7 +885,7 @@ mod tests {
             agent.view,
             Role::ProjectOrchestrator,
             "lune".to_owned(),
-            false,
+            None,
         );
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
         assert_eq!(agent.received.len(), 2);
@@ -660,7 +915,7 @@ mod tests {
         let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
 
         let obs = [agent.observed()];
-        let due = pacer.step(clock.now(), Duration::from_secs(600), &obs, true);
+        let due = sent(pacer.step(clock.now(), Duration::from_secs(600), &obs, true));
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].kind, PassKind::InitialBrief);
 
@@ -695,7 +950,7 @@ mod tests {
         pacer.on_journal_event(&Noted::of(Kind::FlowPaused).project("lune"));
         clock.advance(15);
         let obs = [agent.observed()];
-        let due = pacer.step(clock.now(), Duration::from_secs(600), &obs, true);
+        let due = sent(pacer.step(clock.now(), Duration::from_secs(600), &obs, true));
         assert_eq!(due.len(), 1);
         pacer.delivered(due[0].view, due[0].kind, clock.now(), false);
 
@@ -777,5 +1032,238 @@ mod tests {
             PassKind::Pass,
             "after restart sends run one pass instead of re-sending brief"
         );
+    }
+
+    #[test]
+    fn an_end_is_noted_once_after_it_settles_and_never_again_after_a_restart() {
+        let mut clock = FakeClock::new(7_000);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(state(&pacer, &agent), OrchestratorState::Running);
+
+        agent.elsewhere = Some(Standing::Ended);
+        let first = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(first, [], "an end waits to settle before it is noted");
+        assert_eq!(
+            state(&pacer, &agent),
+            OrchestratorState::Ended { noted_at: None }
+        );
+
+        clock.advance(END_SETTLE.as_secs());
+        let noted = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        let end = End {
+            view: agent.view,
+            role: agent.role,
+            project: "lune".to_owned(),
+            harness: Some(Harness::ClaudeCode),
+        };
+        assert_eq!(noted, [Act::NoteEnd(end)]);
+        let ended = OrchestratorState::Ended {
+            noted_at: Some(clock.wall()),
+        };
+        assert_eq!(state(&pacer, &agent), ended);
+
+        let mut restarted = Pacer::new(pacer.stored());
+        for standing in [Standing::Looking, Standing::Ended, Standing::Ended] {
+            agent.elsewhere = Some(standing);
+            clock.advance(1_200);
+            for pacer in [&mut pacer, &mut restarted] {
+                let acts = tick(pacer, &clock, 600, std::slice::from_mut(&mut agent));
+                assert_eq!(acts, [], "one end is noted once");
+            }
+        }
+        assert_eq!(state(&restarted, &agent), ended);
+        assert_eq!(restarted.harness(agent.view), Some(Harness::ClaudeCode));
+        assert_eq!(
+            agent.received.len(),
+            1,
+            "an ended orchestrator gets no pass"
+        );
+    }
+
+    #[test]
+    fn an_orchestrator_not_looked_at_yet_or_gone_for_a_moment_has_not_ended() {
+        let mut clock = FakeClock::new(7_500);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::MainOrchestrator, "Orchestrator");
+        for standing in [
+            Standing::Looking,
+            Standing::Looking,
+            Standing::Ended,
+            Standing::Looking,
+            Standing::Ended,
+            Standing::Running {
+                key: agent.key,
+                agent: None,
+            },
+            Standing::Ended,
+            asleep(),
+        ] {
+            clock.advance(END_SETTLE.as_secs());
+            agent.elsewhere = Some(standing);
+            let acts = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            assert!(
+                !acts.iter().any(|act| matches!(act, Act::NoteEnd(_))),
+                "{acts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_orchestrators_end_shows_but_is_not_noted() {
+        let mut clock = FakeClock::new(7_800);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        pacer.stop(agent.view, agent.role, agent.project.clone());
+        agent.elsewhere = Some(Standing::Ended);
+        for _ in 0..3 {
+            clock.advance(END_SETTLE.as_secs());
+            let acts = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            assert_eq!(acts, []);
+        }
+        assert_eq!(
+            state(&pacer, &agent),
+            OrchestratorState::Ended { noted_at: None }
+        );
+    }
+
+    #[test]
+    fn an_agent_run_again_in_the_same_view_ends_anew() {
+        let mut clock = FakeClock::new(8_000);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        let mut noted = 0;
+        for _ in 0..2 {
+            agent.elsewhere = None;
+            tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            assert_eq!(state(&pacer, &agent), OrchestratorState::Running);
+            agent.elsewhere = Some(Standing::Ended);
+            for _ in 0..3 {
+                clock.advance(END_SETTLE.as_secs());
+                noted += tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent)).len();
+            }
+        }
+        assert_eq!(noted, 2);
+    }
+
+    #[test]
+    fn a_due_pass_wakes_a_paced_sleeper_and_reaches_it_once() {
+        let mut clock = FakeClock::new(9_000);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(agent.received.len(), 1);
+
+        agent.elsewhere = Some(asleep());
+        clock.advance(599);
+        let early = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(early, [], "it sleeps on until a pass is due");
+        assert_eq!(state(&pacer, &agent), OrchestratorState::Asleep);
+
+        clock.advance(1);
+        let due = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(due, [Act::Wake(agent.view)]);
+        clock.advance(1);
+        let again = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(again, [], "one wake is asked for at a time");
+        clock.advance(RETRY_BACKOFF.as_secs());
+        let retried = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(
+            retried,
+            [Act::Wake(agent.view)],
+            "a wake lost is asked again"
+        );
+
+        for standing in [
+            Standing::Looking,
+            Standing::Running {
+                key: agent.key,
+                agent: None,
+            },
+        ] {
+            agent.elsewhere = Some(standing);
+            clock.advance(1);
+            let acts = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            assert_eq!(acts, []);
+            assert_eq!(agent.received.len(), 1, "the pass waits for its agent");
+        }
+
+        agent.elsewhere = None;
+        agent.finish_turn();
+        for _ in 0..3 {
+            clock.advance(START_GRACE.as_secs());
+            tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            agent.finish_turn();
+        }
+        assert_eq!(agent.received.len(), 2, "the due pass reaches it once");
+        assert_eq!(agent.received[1].1, PassKind::Pass);
+    }
+
+    #[test]
+    fn an_urgent_event_wakes_a_sleeper_and_its_pass_still_comes() {
+        let mut clock = FakeClock::new(9_500);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        agent.elsewhere = Some(asleep());
+        clock.advance(5);
+        pacer.on_journal_event(&Noted::of(Kind::FlowPaused).project("lune"));
+        let acts = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(acts, [Act::Wake(agent.view)]);
+        agent.elsewhere = None;
+        agent.finish_turn();
+        clock.advance(5);
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(agent.received.len(), 2);
+    }
+
+    #[test]
+    fn a_stopped_sleeper_is_never_woken() {
+        let mut clock = FakeClock::new(9_800);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        pacer.stop(agent.view, agent.role, agent.project.clone());
+        agent.elsewhere = Some(asleep());
+        pacer.on_journal_event(&Noted::of(Kind::FlowPaused).project("lune"));
+        for _ in 0..3 {
+            clock.advance(1_200);
+            let acts = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            assert_eq!(acts, []);
+        }
+        assert_eq!(state(&pacer, &agent), OrchestratorState::Asleep);
+    }
+
+    #[test]
+    fn matches_stored_detects_unchanged_and_diverging_entries() {
+        let empty = Pacer::new(BTreeMap::new());
+        assert!(empty.matches_stored(&BTreeMap::new()));
+
+        let view = ViewId::of(1).unwrap();
+        let other = ViewId::of(2).unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(5_000);
+        let entry = StoredOrchestrator {
+            pacing: true,
+            brief: BriefState::Sent { last_pass: at },
+            harness: Some(Harness::ClaudeCode),
+            end_noted_at: None,
+        };
+        let stored = BTreeMap::from([(view, entry)]);
+        let mut pacer = Pacer::new(stored.clone());
+        assert!(pacer.matches_stored(&stored));
+        assert!(!pacer.matches_stored(&BTreeMap::new()));
+
+        let mut different_view = BTreeMap::new();
+        different_view.insert(other, entry);
+        assert!(!pacer.matches_stored(&different_view));
+
+        let mut different_pacing = stored.clone();
+        different_pacing.get_mut(&view).unwrap().pacing = false;
+        assert!(!pacer.matches_stored(&different_pacing));
+
+        pacer.stop(view, Role::ProjectOrchestrator, "lune".to_owned());
+        assert!(!pacer.matches_stored(&stored));
+        assert!(pacer.matches_stored(&different_pacing));
     }
 }

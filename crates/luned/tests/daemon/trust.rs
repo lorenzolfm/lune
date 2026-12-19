@@ -5,6 +5,8 @@ use std::process::Output;
 use lune_waits::eventually;
 use luned::api::AskRequest;
 use luned::api::change_projects_request::{Change, CloseWorktree};
+use luned::asks::ReviewAsk;
+use luned::headless::Harness;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt as _;
 
@@ -584,7 +586,7 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
         .build()
         .unwrap();
     let folder = folder_in(host.runtime.path()).expect("luned runtime folder exists");
-    let ask_in = |cwd: PathBuf, review_only: bool| {
+    let ask_in = |cwd: PathBuf| {
         let folder = folder.clone();
         runtime.block_on(async move {
             let mut client = luned::connect(&folder, PATIENT).await.unwrap();
@@ -599,9 +601,10 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
                     before: None,
                     marked_issues: Vec::new(),
                     marked_pulls: Vec::new(),
-                    review_only,
+                    review_only: false,
                     harness: Some(luned::api::Harness::ClaudeCode.into()),
                     talk: false,
+                    chat_words: None,
                 })
                 .await
                 .unwrap()
@@ -609,8 +612,19 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
             while stream.next().await.is_some() {}
         });
     };
+    let review_in = |cwd: PathBuf| {
+        let folder = folder.clone();
+        runtime.block_on(async move {
+            let mut client = luned::connect(&folder, PATIENT).await.unwrap();
+            let request = ReviewAsk::start(Some(cwd), "diff context", "hello", Harness::ClaudeCode)
+                .unwrap()
+                .to_api(None);
+            let mut stream = client.ask_review(request).await.unwrap().into_inner();
+            while stream.next().await.is_some() {}
+        });
+    };
 
-    ask_in(arbitrary.clone(), false);
+    ask_in(arbitrary.clone());
     let claude_config = host.home.path().join(".claude.json");
     assert!(
         !claude_config.exists()
@@ -620,7 +634,7 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
         "arbitrary folder must never be trusted"
     );
 
-    ask_in(main_owned.clone(), true);
+    review_in(main_owned.clone());
     assert!(
         !claude_config.exists()
             || !read_json(&claude_config)["projects"]
@@ -639,7 +653,7 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
         "claude review ask must pass --setting-sources user: {review_line}"
     );
 
-    ask_in(main_foreign.clone(), false);
+    ask_in(main_foreign.clone());
     assert!(
         !claude_config.exists()
             || !read_json(&claude_config)["projects"]
@@ -648,7 +662,7 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
         "non-owned worktree must never be pre-trusted or MCP-approved"
     );
 
-    ask_in(main_owned.clone(), false);
+    ask_in(main_owned.clone());
     let after = read_json(&claude_config);
     let owned_proj = &after["projects"][main_owned.to_str().unwrap()];
     assert_eq!(owned_proj["hasTrustDialogAccepted"], true);

@@ -44,11 +44,14 @@ use luned::issues::{DraftIssue, Filed, ListedRemotes, OnGitHub, Unfiled};
 use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
+use luned::orchestrators::Target;
 use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
+use luned::repositories::NewFolder;
 use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
+use luned::sayings::STALE;
 use luned::tasks::AbortOnDrop;
 use luned::work;
 use luned::{Destination, Direction, Growth};
@@ -74,6 +77,7 @@ use crate::brief::{self, Asking, BriefId, Briefing, ReadAloud, Written};
 use crate::browser::Browser;
 use crate::cadence::Cadence;
 use crate::checks;
+use crate::clipboard::Copier;
 use crate::clock::Moment;
 use crate::close::Act;
 use crate::copied::{self, Clip, Copies, Excerpt};
@@ -101,10 +105,11 @@ use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Level, NOTHING_TO_YANK, Standing};
+use crate::orchestrate;
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
-use crate::projected::{self, Projected, TerminalPresence};
+use crate::projected::{self, OrchestratorEnd, Projected, TerminalPresence};
 use crate::prune;
 use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
@@ -117,9 +122,9 @@ use crate::review_findings::{
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst, MakingFocus,
-    Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay,
-    SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
+    self, Asked, FilterToggled, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst,
+    MakingFocus, Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar,
+    SidebarDisplay, SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -128,7 +133,6 @@ use crate::state;
 use crate::statusbar;
 use crate::subscriptions;
 use crate::talk;
-use crate::toasts;
 use crate::update;
 use crate::viewed::{
     self, Across, CursorStyle, DrawnTiles, Heeded, Placing, Viewed, VisualExit, VisualKeyed,
@@ -138,6 +142,8 @@ use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 use luned::flows::review_store::SavedReview;
+#[cfg(test)]
+use luned::keys::SingleKeyShortcuts;
 
 pub enum Made {
     Worktree {
@@ -206,6 +212,8 @@ const DIFF_PANICKED: &str = "lune could not ask luned for the changes: asking pa
 
 const FLOW_PANICKED: &str = "lune could not ask luned for the flow: asking panicked";
 const SLEEP_PANICKED: &str = "lune could not ask luned to sleep the view: asking panicked";
+const ORCHESTRATOR_PANICKED: &str =
+    "lune could not ask luned to start the orchestrator: asking panicked";
 const WAKE_PANICKED: &str = "lune could not ask luned to wake the view: asking panicked";
 
 const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
@@ -213,6 +221,8 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
+
+const NO_PROJECTS_HEADING: &str = "No projects yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -265,6 +275,10 @@ pub enum Event {
     Revived {
         on: Machine,
         revived: Result<worktrees::Revived, Unchanged>,
+    },
+    OrchestratorStarted {
+        on: Machine,
+        started: Result<(WorktreeId, ViewId), String>,
     },
     Unclosed {
         on: Machine,
@@ -415,7 +429,10 @@ pub enum Event {
         number: NonZeroU64,
         skills: Result<Vec<Skill>, String>,
     },
-    Fetched(Fetched),
+    Fetched {
+        number: NonZeroU64,
+        fetched: Fetched,
+    },
     Voiced {
         number: u64,
         ended: Result<(), String>,
@@ -1451,9 +1468,17 @@ impl CommentTargetPicker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchFor {
+    Dictation,
+    HandsFree,
+}
+
 struct Fetch {
+    number: NonZeroU64,
     _asking: Asking,
     got: u64,
+    wanted_for: FetchFor,
 }
 
 #[derive(Debug)]
@@ -1510,6 +1535,7 @@ enum Where {
     Session(Option<HereAgent>),
     Ask(IdleAsk),
     Issue(Issue),
+    HandsFree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2458,6 +2484,12 @@ enum MakeWorktree {
     Clone {
         on: Machine,
         repository: NameWithOwner,
+        opens: Opens,
+    },
+    New {
+        on: Machine,
+        folder: NewFolder,
+        opens: Opens,
     },
     Pulled {
         menu: MenuId,
@@ -2490,6 +2522,7 @@ impl MakeWorktree {
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
+            | MakeWorktree::New { .. }
             | MakeWorktree::Talk { .. } => None,
             MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
                 Some(*menu)
@@ -2516,6 +2549,7 @@ impl TerminalWrite {
 #[derive(Debug)]
 enum Effect {
     WriteTerminal(TerminalWrite),
+    CopyClipboard(String),
     Pull {
         menu: MenuId,
         asking: pull::Asking,
@@ -2587,6 +2621,7 @@ enum Effect {
         on: Machine,
         page: GitHubPullPage,
     },
+    ResolveNeed(dashboard::NeedTarget),
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -2641,6 +2676,10 @@ enum Effect {
     WakeView {
         on: Machine,
         view: ViewId,
+    },
+    StartOrchestrator {
+        on: Machine,
+        target: Target,
     },
     Close {
         on: Machine,
@@ -3065,6 +3104,7 @@ pub struct App {
     alerts: Alerts,
     desktop: Desktop,
     seen_restart_notices: HashMap<Machine, (u32, u64)>,
+    heard_orchestrator_ends: HashMap<(Machine, ViewId), SystemTime>,
     flow_states: Option<FlowStates>,
     watched_review_ready: Option<WatchedReviewStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
@@ -3155,6 +3195,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             unkept,
             colours: answers.colours,
             theme: luned::theme::load(),
+            keys: luned::keys::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
             desktop: Desktop::start(&events, luned.clone()),
@@ -3367,6 +3408,7 @@ struct Arriving {
     unkept: Option<String>,
     colours: Colours,
     theme: luned::theme::Setting,
+    keys: luned::keys::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -3414,6 +3456,7 @@ struct Runner {
     renamers: Renamers,
     changes: Vec<Job>,
     browser: Browser,
+    copier: Copier,
     brief: Option<(BriefId, Asking)>,
     asks: HashMap<ask::TurnId, Asking>,
     issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
@@ -3446,6 +3489,7 @@ impl Runner {
             renamers: Renamers::default(),
             changes: Vec::new(),
             browser: Browser::default(),
+            copier: Copier::default(),
             brief: None,
             asks: HashMap::new(),
             issue_draft: None,
@@ -3593,6 +3637,17 @@ impl Runner {
             Effect::WriteTerminal(write) => {
                 terminal.write_all(write.as_bytes())?;
                 terminal.flush()?;
+            }
+            Effect::CopyClipboard(text) => {
+                if !desktop::elsewhere() {
+                    match self.copier.copy(text) {
+                        Ok(Some(copying)) => self.keep_change(copying),
+                        Ok(None) => {}
+                        Err(busy) => {
+                            log::say(&format!("clipboard: skipped native copy: {busy}"));
+                        }
+                    }
+                }
             }
             Effect::Pull { menu, asking } => {
                 let luned = match self.luned() {
@@ -4104,6 +4159,33 @@ impl Runner {
                     }
                 }));
             }
+            Effect::ResolveNeed(target) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("mark need done: {why}"), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("mark need done: {busy}"), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let result = caught("marking need done panicked", || {
+                        Luned::at(&luned, &target.on, reach::ANSWER)?.need_done(target.id)
+                    });
+                    if let Err(why) = result {
+                        let note = Said::new(format!("need {}: {why}", target.id))
+                            .expect("need done error notice is non-empty");
+                        events.deliver(Event::Notice(Level::Error, note));
+                    }
+                }));
+            }
             Effect::Picker { number, ask } => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
                 if let Some(heard) = picker::ask(number, ask, &app.projected, luned, &self.events) {
@@ -4185,6 +4267,9 @@ impl Runner {
             Effect::Revive { on } => self.perform_revive(app, on),
             Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
             Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
+            Effect::StartOrchestrator { on, target } => {
+                self.perform_start_orchestrator(app, on, target, now);
+            }
             Effect::Close { on, act, ticket } => self.perform_close(app, on, act, ticket, now),
             Effect::Make(asked) => self.perform_make(app, asked),
             Effect::StartFlow {
@@ -4722,7 +4807,7 @@ impl Runner {
         self.keep_change(slot.run(move || {
             let asked = || match &act {
                 Act::View(view) => worktrees::closed_view(&luned, &on, view.key()),
-                Act::NonTerminal(view) => worktrees::closed_non_terminal(&luned, &on, *view),
+                Act::ViewById(view) => worktrees::closed_view_by_id(&luned, &on, *view),
                 Act::Worktree { worktree, seen, .. } => {
                     worktrees::closed(&luned, &on, *worktree, seen)
                 }
@@ -4805,10 +4890,21 @@ impl Runner {
                     });
                     Made::Worktree { on, made }
                 }
-                MakeWorktree::Clone { on, repository } => {
+                MakeWorktree::Clone {
+                    on,
+                    repository,
+                    opens,
+                } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
-                        worktrees::cloned(&luned, &on, &repository)
+                        worktrees::cloned(&luned, &on, &repository, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::New { on, folder, opens } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "project");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::made_new(&luned, &on, &folder, &opens)
                     });
                     Made::Worktree { on, made }
                 }
@@ -4851,7 +4947,14 @@ impl Runner {
                 } => {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
-                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, None)?;
+                        let pulled = match start {
+                            FlowStart::Ship { .. } => {
+                                worktrees::pull_ship(&luned, &on, &cwd, &name)?
+                            }
+                            FlowStart::Review { .. } => {
+                                worktrees::pulled(&luned, &on, &cwd, &name, None)?
+                            }
+                        };
                         let worktree = match &pulled {
                             worktrees::Pulled::Went(worktree)
                             | worktrees::Pulled::Opened { worktree, .. }
@@ -5057,6 +5160,40 @@ impl Runner {
                 .expect("a sleep failure says why");
                 events.deliver(Event::Notice(Level::Error, note));
             }
+        }));
+    }
+
+    fn perform_start_orchestrator(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        target: Target,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, unstarted(&why), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, unstarted(&busy.to_string()), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let started = caught(ORCHESTRATOR_PANICKED, || {
+                let started =
+                    Luned::at(&luned, &on, orchestrate::ASKING)?.start_orchestrator(&target)?;
+                let worktree = WorktreeId::of(started.worktree).ok_or("luned said no worktree")?;
+                let view = ViewId::of(started.view).ok_or("luned said no view")?;
+                Ok((worktree, view))
+            });
+            events.deliver(Event::OrchestratorStarted { on, started });
         }));
     }
 
@@ -5311,6 +5448,7 @@ impl App {
             alerts: Alerts::new(focused),
             desktop,
             seen_restart_notices: HashMap::new(),
+            heard_orchestrator_ends: HashMap::new(),
             flow_states: None,
             watched_review_ready: None,
             last_reviewed_worktree: None,
@@ -5347,6 +5485,7 @@ impl App {
             unkept,
             colours,
             theme,
+            keys,
             releases,
             graphics,
             desktop,
@@ -5397,6 +5536,10 @@ impl App {
         }
         app.appearance = moonlight::Appearance::of_env(theme.chosen());
         if let Some(why) = theme.warning() {
+            app.sidebar.notify(Level::Warn, why.to_owned());
+        }
+        app.sidebar.set_single_key_shortcuts(keys.mode());
+        if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
         let mut watching = Vec::new();
@@ -5560,7 +5703,7 @@ impl App {
 
     fn refuse_effect(&mut self, effect: Effect, why: String, now: Moment) {
         match effect {
-            Effect::WriteTerminal(_) | Effect::RaiseWindow(_) => {
+            Effect::WriteTerminal(_) | Effect::CopyClipboard(_) | Effect::RaiseWindow(_) => {
                 log::say(&format!("lune dropped a queued effect: {why}"));
             }
             Effect::ReadAlert(due) => {
@@ -5661,6 +5804,9 @@ impl App {
             Effect::UnwatchReview { .. } => {
                 self.notice_at(Level::Error, format!("unwatch: {why}"), now);
             }
+            Effect::ResolveNeed(_) => {
+                self.notice_at(Level::Error, format!("mark need done: {why}"), now);
+            }
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
                 self.apply_at(Event::Picker { number, heard }, now);
@@ -5725,6 +5871,9 @@ impl App {
             }
             Effect::WakeView { .. } => {
                 self.notice_at(Level::Error, format!("wake: {why}"), now);
+            }
+            Effect::StartOrchestrator { .. } => {
+                self.notice_at(Level::Error, unstarted(&why), now);
             }
             Effect::Move { ticket, order, .. } => {
                 self.sidebar.unsent(ticket, &order, &why, now.system);
@@ -5819,6 +5968,10 @@ fn doubted<T>(
 ) -> Result<T, Unchanged> {
     panic::catch_unwind(AssertUnwindSafe(asked))
         .unwrap_or_else(|_| Err(Unchanged::InDoubt(panicked.to_owned())))
+}
+
+fn unstarted(why: &str) -> String {
+    format!("orchestrator not started: {why}")
 }
 
 fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
@@ -6536,6 +6689,7 @@ impl App {
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 changed |= self.hear_restart_notices(restart_notices);
+                changed |= self.hear_orchestrator_ends(now.system);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -6640,6 +6794,10 @@ impl App {
             }
             Event::Clicked(key) => self.clicked(&key, now.system),
             Event::Goes(going) => self.goes(going, now.system),
+            Event::OrchestratorStarted { on, started } => {
+                self.orchestrator_started(on, started, now);
+                true
+            }
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => {
                 self.queue_effect(Effect::BrowseLink(link.into()));
@@ -7231,7 +7389,7 @@ impl App {
                 }
                 dirty
             }
-            Event::Fetched(fetched) => self.fetched(&fetched),
+            Event::Fetched { number, fetched } => self.fetched(number, &fetched, now),
             Event::Voiced { number, ended } => {
                 if let Some(why) = self
                     .aloud
@@ -7361,7 +7519,9 @@ impl App {
     fn home_focus(&self) -> home::Focus {
         match self.holder() {
             Holder::Terminal(ViewMode::Insert) => home::Focus::Insert,
-            Holder::Terminal(ViewMode::Normal) => home::Focus::Normal,
+            Holder::Terminal(ViewMode::Normal) => {
+                home::Focus::Normal(self.sidebar.single_key_shortcuts())
+            }
             Holder::Sidebar(_) | Holder::Log(_) | Holder::DiffPanel(_) | Holder::Box(_) => {
                 home::Focus::Unfocused
             }
@@ -8105,17 +8265,37 @@ impl App {
         };
         let key = self.repeats.read(*key, now.steady);
         let key = &self.aloud_repeats.read(key, now.steady);
-        if let Some(Over::Dictation(dictation, _)) = &mut self.over {
+        if let Some(Over::Dictation(dictation, under)) = &mut self.over {
+            let hands_free = matches!(under, Where::HandsFree);
+            let number = dictation.number();
             return match dictation.key(key, now.steady) {
                 dictation::Keyed::Nothing => false,
                 dictation::Keyed::Changed => true,
                 dictation::Keyed::Close => {
                     self.undictate(None, now.system);
+                    if hands_free && self.fetching.is_none() {
+                        self.hands_free_without_model(now);
+                    }
                     true
                 }
                 dictation::Keyed::Dictate => {
                     self.undictate(None, now.system);
                     self.dictate(now);
+                    true
+                }
+                dictation::Keyed::Download(voiced) => {
+                    let wanted_for = if hands_free {
+                        FetchFor::HandsFree
+                    } else {
+                        FetchFor::Dictation
+                    };
+                    self.download_speech(voiced, number, wanted_for, now);
+                    true
+                }
+                dictation::Keyed::CancelFetch => {
+                    self.fetching = None;
+                    self.undictate(None, now.system);
+                    self.hands_free_without_model(now);
                     true
                 }
             };
@@ -8150,6 +8330,10 @@ impl App {
                     match ask.key(&pressed) {
                         Keyed::Nothing => {}
                         Keyed::Send => self.converse(),
+                        Keyed::SwitchAgent => {
+                            let next = agents::next(self.sidebar.kept_harness());
+                            self.sidebar.keep_agent(next);
+                        }
                         Keyed::Copy(excerpt) => self.copy_excerpt(excerpt),
                         Keyed::Dismiss => {
                             self.give(self.pane.side(), None, now.system);
@@ -8508,12 +8692,14 @@ impl App {
                         || right.focused_sleeping().is_some()
                 }) || matches!(self.pane.right(), Some(Right::Making(_)))
                 {
-                    if key.modifiers.is_empty() && key.code == KeyCode::Char(flash::KEY) {
+                    if self.single_key_matches(key.modifiers, false)
+                        && key.code == KeyCode::Char(flash::KEY)
+                    {
                         self.open_flash(now.system);
                         return true;
                     }
                     if self.viewed().is_some_and(Viewed::showing_dashboard)
-                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && self.single_key_matches(key.modifiers, true)
                         && key.code == KeyCode::Char(menu::ALL_KEYS)
                     {
                         self.open_all_keys(now.system);
@@ -8521,24 +8707,37 @@ impl App {
                     }
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
-                if key.modifiers.is_empty() {
-                    match key.code {
-                        KeyCode::Char('i' | 'a') | KeyCode::Enter
-                            if press_kind == PressKind::Press =>
-                        {
-                            self.enter_insert(now.system);
-                            return true;
+                if press_kind == PressKind::Press {
+                    if key.modifiers.is_empty() && key.code == KeyCode::Enter {
+                        self.enter_insert(now.system);
+                        return true;
+                    }
+                    if self.single_key_matches(key.modifiers, false) {
+                        match key.code {
+                            KeyCode::Char('i' | 'a') => {
+                                self.enter_insert(now.system);
+                                return true;
+                            }
+                            KeyCode::Char(flash::KEY) => {
+                                self.open_flash(now.system);
+                                return true;
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char(flash::KEY) if press_kind == PressKind::Press => {
-                            self.open_flash(now.system);
-                            return true;
-                        }
-                        _ => {}
                     }
                 }
                 self.visual_key(key) | dirty
             }
         }
+    }
+
+    fn single_key_matches(&self, modifiers: KeyModifiers, allow_shift: bool) -> bool {
+        let mods = if allow_shift {
+            modifiers.difference(KeyModifiers::SHIFT)
+        } else {
+            modifiers
+        };
+        menu::shortcut_modifiers(self.sidebar.single_key_shortcuts()) == Some(mods)
     }
 
     #[must_use]
@@ -8818,6 +9017,11 @@ impl App {
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
             Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
             Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
+            Shortcut::FilterProject => {
+                if self.sidebar.toggle_project_filter(wall) == FilterToggled::NeedsProject {
+                    self.open_picker(List::Projects, wall);
+                }
+            }
         }
     }
 
@@ -9070,6 +9274,10 @@ impl App {
             }
             ReviewAction::Jump(jump) => {
                 self.dashboard_jump(jump, now);
+                true
+            }
+            ReviewAction::ResolveNeed(target) => {
+                self.queue_effect(Effect::ResolveNeed(target));
                 true
             }
         }
@@ -9472,7 +9680,7 @@ impl App {
             log::say("lune refused an effect because pending effects are at EFFECTS_MAX");
             return false;
         }
-        let (bytes, copied) = self.copies.prepare(clip);
+        let (bytes, text, copied) = self.copies.prepare(clip);
         let pushed = self
             .effects
             .try_push(Effect::WriteTerminal(TerminalWrite::Osc52(bytes)));
@@ -9480,6 +9688,7 @@ impl App {
             pushed.is_ok(),
             "checked effects room accepts the clip write"
         );
+        self.queue_effect(Effect::CopyClipboard(text));
         if let Some(copied) = copied {
             self.sidebar.copied(&copied);
             return true;
@@ -9686,6 +9895,68 @@ impl App {
         if let Some(notice) = Said::new(notice) {
             self.apply_at(Event::Notice(level, notice), now);
         }
+    }
+
+    fn orchestrator_started(
+        &mut self,
+        on: Machine,
+        started: Result<(WorktreeId, ViewId), String>,
+        now: Moment,
+    ) {
+        let (worktree, view) = match started {
+            Ok(started) => started,
+            Err(why) => {
+                self.notice_at(Level::Error, unstarted(&why), now);
+                return;
+            }
+        };
+        match self.holder() {
+            Holder::Sidebar(Holding::Nothing)
+            | Holder::Log(Beneath::Sidebar)
+            | Holder::DiffPanel(Beneath::Sidebar) => {}
+            Holder::Sidebar(
+                Holding::Chord
+                | Holding::Search
+                | Holding::Flash
+                | Holding::Reorder
+                | Holding::Menu
+                | Holding::Afloat
+                | Holding::Press,
+            )
+            | Holder::Terminal(_)
+            | Holder::Log(Beneath::Terminal)
+            | Holder::DiffPanel(Beneath::Terminal)
+            | Holder::Box(_) => return,
+        }
+        let mode = flash::LandMode::Insert;
+        let landing = Asked::FocusTile {
+            on,
+            worktree,
+            view,
+            mode,
+        };
+        self.follow(landing, now);
+    }
+
+    fn hear_orchestrator_ends(&mut self, now: SystemTime) -> bool {
+        let fresh = |at: SystemTime| now.duration_since(at).map_or(true, |age| age <= STALE);
+        self.heard_orchestrator_ends.retain(|_, at| fresh(*at));
+        let unheard: Vec<OrchestratorEnd> = self
+            .projected
+            .orchestrator_ends()
+            .into_iter()
+            .filter(|end| fresh(end.at))
+            .filter(|end| {
+                let key = (end.on.clone(), end.view);
+                self.heard_orchestrator_ends.get(&key) != Some(&end.at)
+            })
+            .collect();
+        for end in &unheard {
+            self.heard_orchestrator_ends
+                .insert((end.on.clone(), end.view), end.at);
+            self.sidebar.notify(Level::Warn, end.said());
+        }
+        !unheard.is_empty()
     }
 
     fn revive_refused(&mut self, why: String) {
@@ -10159,6 +10430,9 @@ impl App {
             }
             Asked::WakeView { on, view } => {
                 self.queue_effect(Effect::WakeView { on, view });
+            }
+            Asked::StartOrchestrator { on, target } => {
+                self.queue_effect(Effect::StartOrchestrator { on, target });
             }
             Asked::Take => {
                 assert!(
@@ -12320,6 +12594,7 @@ impl App {
                 if self.make_worktree(MakeWorktree::Clone {
                     on: on.clone(),
                     repository: repository.name_with_owner().clone(),
+                    opens: self.first_agent(),
                 }) {
                     let notice = match &on {
                         Machine::Local => format!(
@@ -12332,6 +12607,23 @@ impl App {
                             repository.name_with_owner(),
                             repository.target()
                         ),
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
+            Picked::New { on, folder } => {
+                let target = folder.target();
+                if self.make_worktree(MakeWorktree::New {
+                    on: on.clone(),
+                    folder,
+                    opens: self.first_agent(),
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!("making {target}"),
+                        Machine::Remote(destination) => {
+                            format!("making {target} on {destination}")
+                        }
                     };
                     self.sidebar.notify(Level::Info, notice);
                 }
@@ -12397,6 +12689,10 @@ impl App {
             }
             Picked::Issue(repository) => self.open_issue(repository, wall),
         }
+    }
+
+    fn first_agent(&self) -> Opens {
+        Opens::Command(Argv::bare(self.sidebar.kept_harness()))
     }
 
     fn converse(&mut self) {
@@ -12592,28 +12888,50 @@ impl App {
                 )
             }
             Ok(voiced) => {
-                if let Some(fetch) = &self.fetching {
+                if let Some(fetch) = &mut self.fetching {
+                    fetch.wanted_for = FetchFor::Dictation;
                     Dictation::fetching(number, fetch.got)
                 } else {
-                    match speech::fetch(voiced, &self.events) {
-                        Ok(asking) => {
-                            self.fetching = Some(Fetch {
-                                _asking: asking,
-                                got: 0,
-                            });
-                            Dictation::fetching(number, 0)
-                        }
-                        Err(busy) => Dictation::wrong(
-                            number,
-                            &format!("the speech model did not come: {busy}"),
-                        ),
-                    }
+                    Dictation::confirm(voiced, number)
                 }
             }
         };
         let over = Some(Over::Dictation(dictation, under));
         self.give(self.pane.side(), over, now.system);
         true
+    }
+
+    fn download_speech(
+        &mut self,
+        voiced: Voiced,
+        number: NonZeroU64,
+        wanted_for: FetchFor,
+        now: Moment,
+    ) {
+        assert!(
+            self.fetching.is_none(),
+            "a box asks to download only while no fetch goes on"
+        );
+        let next = match speech::fetch(voiced, number, &self.events) {
+            Ok(asking) => {
+                self.fetching = Some(Fetch {
+                    number,
+                    _asking: asking,
+                    got: 0,
+                    wanted_for,
+                });
+                Dictation::fetching(number, 0)
+            }
+            Err(busy) => {
+                if wanted_for == FetchFor::HandsFree {
+                    self.hands_free_without_model(now);
+                }
+                Dictation::wrong(number, &format!("the speech model did not come: {busy}"))
+            }
+        };
+        if let Some(Over::Dictation(dictation, _)) = &mut self.over {
+            *dictation = next;
+        }
     }
 
     fn next_dictation(&mut self) -> NonZeroU64 {
@@ -12827,6 +13145,7 @@ impl App {
     fn toggle_hands_free(&mut self, now: Moment) {
         if self.hands_free.talk.on() {
             self.hands_free_off();
+            self.undictate_hands_free(now.system);
             self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
             return;
         }
@@ -12999,9 +13318,33 @@ impl App {
         }
     }
 
+    fn hands_free_without_model(&mut self, now: Moment) {
+        if self.hands_free.talk.on() {
+            self.hands_free_off();
+            self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+        }
+    }
+
+    fn cancel_hands_free_fetch(&mut self) {
+        if self
+            .fetching
+            .as_ref()
+            .is_some_and(|fetch| fetch.wanted_for == FetchFor::HandsFree)
+        {
+            self.fetching = None;
+        }
+    }
+
+    fn undictate_hands_free(&mut self, now: SystemTime) {
+        if matches!(self.over, Some(Over::Dictation(_, Where::HandsFree))) {
+            self.undictate(None, now);
+        }
+    }
+
     fn hands_free_off(&mut self) {
         let _ = self.hands_free.talk.turn(false);
         self.hands_free.ear = None;
+        self.cancel_hands_free_fetch();
         self.hands_free.saw_talk = false;
         self.sidebar.hands_free(false);
         self.sync_echo();
@@ -13017,6 +13360,7 @@ impl App {
         if !holds {
             if self.hands_free.talk.on() {
                 self.hands_free_off();
+                self.undictate_hands_free(now.system);
                 dirty = true;
             }
             self.sidebar.hands_free(false);
@@ -13048,6 +13392,7 @@ impl App {
                 self.hands_free.saw_talk = true;
             } else if self.hands_free.saw_talk {
                 self.hands_free_off();
+                self.undictate_hands_free(now.system);
                 self.notice_at(
                     Level::Info,
                     "talk: hands-free is off because Talk closed".to_owned(),
@@ -13066,36 +13411,33 @@ impl App {
         if self.hands_free.ear.as_ref().map(|ear| ear.mic) != Some(wanted) {
             self.hands_free.ear = None;
             if wanted != Mic::Closed {
-                self.hands_free.ear = self.open_ear(wanted);
+                self.hands_free.ear = self.open_ear(wanted, now.system);
             }
         }
         dirty
     }
 
-    fn open_ear(&mut self, mic: Mic) -> Option<Ear> {
+    fn open_ear(&mut self, mic: Mic, now: SystemTime) -> Option<Ear> {
         assert_ne!(mic, Mic::Closed, "only an open mic has an ear");
         let Reader::This(voiced) = self.desktop.reader() else {
             return None;
         };
         if !speech::fetched() {
             if self.fetching.is_none() {
-                match speech::fetch(voiced, &self.events) {
-                    Ok(asking) => {
-                        self.fetching = Some(Fetch {
-                            _asking: asking,
-                            got: 0,
-                        });
-                        let said = "talk: hands-free listens once lune has fetched its speech \
-                            model";
-                        self.sidebar.notify(Level::Info, said.to_owned());
-                    }
-                    Err(busy) => {
-                        self.hands_free_off();
-                        let why = format!(
-                            "talk: hands-free is off: the speech model did not come: {busy}"
-                        );
-                        self.sidebar.notify(Level::Error, why);
-                    }
+                if self.over.is_none() {
+                    let number = self.next_dictation();
+                    let over = Some(Over::Dictation(
+                        Dictation::confirm(voiced, number),
+                        Where::HandsFree,
+                    ));
+                    self.give(self.pane.side(), over, now);
+                    self.pacing.mark_dirty();
+                } else {
+                    self.hands_free_off();
+                    let said = "talk: hands-free is off: it needs the speech model. Press Alt r \
+                        to download it";
+                    self.sidebar.notify(Level::Info, said.to_owned());
+                    self.pacing.mark_dirty();
                 }
             }
             return None;
@@ -13212,38 +13554,45 @@ impl App {
                     self.draft_issue();
                 }
             }
+            Where::HandsFree => {
+                self.give(side, None, now);
+            }
         }
     }
 
     #[must_use]
-    fn fetched(&mut self, fetched: &Fetched) -> bool {
+    fn fetched(&mut self, number: NonZeroU64, fetched: &Fetched, now: Moment) -> bool {
+        let Some(fetch) = self
+            .fetching
+            .as_mut()
+            .filter(|fetch| fetch.number == number)
+        else {
+            return false;
+        };
         let mut dirty = false;
         match fetched {
-            Fetched::Got(got) => {
-                if let Some(fetch) = &mut self.fetching {
-                    fetch.got = *got;
-                }
+            Fetched::Got(got) => fetch.got = *got,
+            Fetched::Ended(Ok(())) => {
+                self.fetching = None;
+                self.undictate_hands_free(now.system);
+                dirty = true;
             }
-            Fetched::Ended(ended) => {
+            Fetched::Ended(Err(why)) => {
                 self.fetching = None;
                 let shown = matches!(self.over, Some(Over::Dictation(..)));
-                if let Err(why) = ended {
-                    if self.hands_free.talk.on() {
-                        self.hands_free_off();
-                        self.sidebar.notify(
-                            Level::Error,
-                            format!(
-                                "talk: hands-free is off: the speech model did not come: {why}"
-                            ),
-                        );
-                        dirty = true;
-                    } else if !shown {
-                        self.sidebar.notify(
-                            Level::Error,
-                            format!("the speech model did not come: {why}"),
-                        );
-                        dirty = true;
-                    }
+                if self.hands_free.talk.on() {
+                    self.hands_free_off();
+                    self.sidebar.notify(
+                        Level::Error,
+                        format!("talk: hands-free is off: the speech model did not come: {why}"),
+                    );
+                    dirty = true;
+                } else if !shown {
+                    self.sidebar.notify(
+                        Level::Error,
+                        format!("the speech model did not come: {why}"),
+                    );
+                    dirty = true;
                 }
             }
         }
@@ -13628,6 +13977,15 @@ impl App {
                 };
                 let on = right.machine().clone();
                 self.go_worktree(&on, worktree, None, now);
+                true
+            }
+            Heeded::CloseSleeping(view) => {
+                let Some(right) = self.viewed() else {
+                    return false;
+                };
+                let on = right.machine().clone();
+                let ticket = self.sidebar.ticket();
+                self.project_act(on, Act::ViewById(view), ticket);
                 true
             }
             Heeded::Note(note) => {
@@ -14422,7 +14780,9 @@ impl App {
                                 let frame = SpinnerFrame::at(now.system);
                                 cadence.merge(making.draw(buffer, views, frame));
                             }
-                            None => draw_unshown(buffer, views),
+                            None => {
+                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
+                            }
                         }
                         (None, Vec::new())
                     }
@@ -14433,7 +14793,7 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views);
+                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
                 (None, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -14460,7 +14820,6 @@ impl App {
         if let Some(open) = &mut self.diff_panel {
             open.panel.draw(buffer, diff_area);
         }
-        toasts::draw(buffer, right, self.sidebar.notices().toasts());
         let beside = match &mut self.log {
             Some(open) => {
                 cadence.merge(
@@ -14478,7 +14837,7 @@ impl App {
                 Drawn::Nothing
             }
             Some(Over::Ask(ask)) => {
-                cadence.merge(ask.draw(buffer, right, now.system));
+                cadence.merge(ask.draw(buffer, right, self.sidebar.kept_harness(), now.system));
                 Drawn::Nothing
             }
             Some(Over::Issue(issue)) => {
@@ -14516,9 +14875,14 @@ impl App {
             }
             Some(Over::Dictation(dictation, under)) => {
                 match under {
-                    Where::Ask(ask) => cadence.merge(ask.as_mut().draw(buffer, right, now.system)),
+                    Where::Ask(ask) => cadence.merge(ask.as_mut().draw(
+                        buffer,
+                        right,
+                        self.sidebar.kept_harness(),
+                        now.system,
+                    )),
                     Where::Issue(issue) => cadence.merge(issue.draw(buffer, right, now.system)),
-                    Where::Session(_) => {}
+                    Where::Session(_) | Where::HandsFree => {}
                 }
                 cadence.merge(dictation.draw(buffer, right, now));
                 Drawn::Nothing
@@ -14621,7 +14985,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
-fn draw_unshown(buffer: &mut Buffer, area: Rect) {
+fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -14630,12 +14994,31 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
         }
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let hint = format!(
-        "{} or {} on a project's row opens one.",
-        menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
-        menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
-    );
-    let lines = [UNSHOWN_HEADING, hint.as_str()];
+    let (heading, hint) = if no_projects {
+        let (code, modifiers) = crate::actions::LEADER;
+        let leader = menu::Label::Key(code, modifiers);
+        let path = match crate::actions::Action::Projects.placement() {
+            crate::actions::Placement::Sub { domain, key, .. } => {
+                format!("{leader} {} {key}", domain.key())
+            }
+            _ => unreachable!("Action::Projects is placed under Domain::Project"),
+        };
+        let chord = menu::spelled(crate::actions::Action::Projects, Origin::Sidebar);
+        (
+            NO_PROJECTS_HEADING,
+            format!("Press {path} or {chord} to open a project."),
+        )
+    } else {
+        (
+            UNSHOWN_HEADING,
+            format!(
+                "{} or {} on a project's row opens one.",
+                menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
+                menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
+            ),
+        )
+    };
+    let lines = [heading, hint.as_str()];
     let rows = u16::try_from(lines.len()).expect("a few rows");
     let top = area.y + area.height.saturating_sub(rows) / 2;
     for (line, y) in lines.iter().zip(top..area.bottom()) {
@@ -15164,6 +15547,7 @@ mod tests {
             unkept: None,
             colours: Colours::default(),
             theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -19027,11 +19411,16 @@ mod tests {
     }
 
     #[test]
-    fn notices_toast_over_the_views_top_right_corner_and_fade_by_level() {
+    fn notices_render_in_the_status_bar_and_fade_by_level() {
         let (mut terminal, _written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
         let logged = app.sidebar.notices().log().len();
         let now = Moment::now();
+        app.open_diff_panel(Machine::Local, WorktreeId::of(100).unwrap(), now.system);
+        let layout = app.layout();
+        assert!(!layout.views.is_empty());
+        assert!(!layout.diff.is_empty());
+        let baseline = painted_buffer(&mut app, 100, 24, now);
         noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
         noticed_at(
             &mut app,
@@ -19040,31 +19429,39 @@ mod tests {
             "nothing needs you",
             now,
         );
-        let (sidebar, right, _) = app.areas();
+        assert_eq!(app.layout(), layout);
 
         let buffer = painted_buffer(&mut app, 100, 24, now);
-        let (info_x, info_y) = find_text(&buffer, "─ info ");
-        let (error_x, error_y) = find_text(&buffer, "─ error ");
-        assert_eq!(info_y, right.y, "the newest toast is on top");
-        assert!(error_y > info_y, "older toasts stack below");
-        let (said_x, _) = find_text(&buffer, "width: denied");
-        assert!(said_x > sidebar.right(), "no notice shows in the sidebar");
-        assert!(
-            info_x > right.x + right.width / 2 && error_x > right.x + right.width / 2,
-            "toasts sit in the right half of the views"
+        let (info_x, info_y) = find_text(&buffer, "info nothing needs you +1 more");
+        assert_eq!(info_y, layout.bar.y, "notices dock in the status bar");
+        assert_eq!(
+            buffer[(info_x, info_y)].fg,
+            Level::Info.colour(),
+            "notice level uses its severity colour"
         );
+        for area in [layout.views, layout.diff] {
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    assert_eq!(
+                        buffer[(x, y)],
+                        baseline[(x, y)],
+                        "notice overwrote ({x}, {y})"
+                    );
+                }
+            }
+        }
 
         app.tick(now + Level::Info.shows() - Duration::from_millis(1));
         let text = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
         assert!(text.contains("nothing needs you"), "{text}");
         let faded = now + Level::Info.shows();
         app.tick(faded);
-        let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
+        let after_info = painted_buffer(&mut app, 100, 24, faded);
+        let text = painted_text(&after_info).join("\n");
         assert!(!text.contains("nothing needs you"), "info fades: {text}");
-        assert!(
-            text.contains("width: denied"),
-            "an error shows longer: {text}"
-        );
+        let (error_x, error_y) = find_text(&after_info, "error width: denied");
+        assert_eq!(error_y, layout.bar.y, "error notice stays in status bar");
+        assert_eq!(after_info[(error_x, error_y)].fg, Level::Error.colour());
         let faded = now + Level::Error.shows();
         app.tick(faded);
         let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
@@ -19180,7 +19577,7 @@ mod tests {
         assert!(app.log.is_none(), "no log opens where it cannot show");
         assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
         let text = painted_text(&painted_buffer(&mut app, 40, 24, now)).join("\n");
-        assert!(text.contains("─ info "), "the toast says why: {text}");
+        assert!(text.contains("info log:"), "the notice says why: {text}");
     }
 
     #[test]
@@ -19243,6 +19640,7 @@ mod tests {
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
                 harness: luned::api::Harness::ClaudeCode.into(),
+                harness_next: None,
                 step_number,
                 step_total: 5,
                 stage_label: stage_label.to_owned(),
@@ -19263,6 +19661,7 @@ mod tests {
                         notice_dismissed: false,
                     },
                 )),
+                effort: None,
                 step_limits: None,
                 landing: false,
                 since_secs: None,
@@ -19485,6 +19884,7 @@ mod tests {
             session: session.clone(),
             view: ViewKey::terminal(1).key(),
             name: "claude".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "idle".to_owned(),
             since: None,
             branch: None,
@@ -19766,6 +20166,18 @@ mod tests {
         assert!(
             written[0].starts_with(b"\x1b]52;c;"),
             "copy emits OSC 52 bytes"
+        );
+        let copied_native: Vec<&str> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::CopyClipboard(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            copied_native,
+            vec!["headless copy"],
+            "copy also emits a native clipboard effect: {effects:?}"
         );
         assert_eq!(app.copies.excerpt(), Some("headless copy"));
 
@@ -25405,8 +25817,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.sidebar
             .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
         assert!(app.hands_free.talk.turn(true));
-        let ended = Fetched::Ended(Err("offline".to_owned()));
-        app.handle_at(Event::Fetched(ended), now);
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+        app.handle_at(fetch_ended(Err("offline".to_owned())), now);
+        assert!(app.fetching.is_none());
         assert!(!app.hands_free.talk.on(), "no fetch is tried again");
         let told = app
             .sidebar
@@ -25417,6 +25830,292 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(told.contains("hands-free is off"), "{told}");
         assert!(told.contains("offline"), "{told}");
         assert!(app.take_effects().is_empty());
+    }
+
+    const PARKED: NonZeroU64 = NonZeroU64::MIN;
+
+    fn fetch_ended(ended: Result<(), String>) -> Event {
+        Event::Fetched {
+            number: PARKED,
+            fetched: Fetched::Ended(ended),
+        }
+    }
+
+    fn parked_fetch(events: &Events, wanted_for: FetchFor) -> Fetch {
+        let slot = crate::jobs::try_slot().unwrap();
+        let asking = Asking::on_slot_due(slot, events, fetch_ended, |wanted, due| {
+            while wanted.wait_for(Duration::from_millis(20)) {}
+            due.pay(Err("given up".to_owned()));
+        });
+        Fetch {
+            number: PARKED,
+            _asking: asking,
+            got: 0,
+            wanted_for,
+        }
+    }
+
+    #[test]
+    fn esc_during_fetching_cancels_download_and_other_key_closes_modal() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::Dictation));
+        app.give(
+            SplitSide::Session(ViewMode::Insert),
+            Some(Over::Dictation(
+                Dictation::fetching(NonZeroU64::MIN, 0),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        assert!(app.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), now));
+        assert!(app.over.is_none());
+        assert!(app.fetching.is_some());
+
+        app.give(
+            SplitSide::Session(ViewMode::Insert),
+            Some(Over::Dictation(
+                Dictation::fetching(NonZeroU64::MIN, 0),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        assert!(app.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now));
+        assert!(app.over.is_none());
+        assert!(app.fetching.is_none());
+    }
+
+    #[test]
+    fn hands_free_off_cancels_hands_free_fetch_but_keeps_dictation_fetch() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::Dictation));
+        app.hands_free_off();
+        assert!(app.fetching.is_some());
+        app.fetching = None;
+
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+        app.hands_free_off();
+        assert!(app.fetching.is_none());
+
+        assert!(app.hands_free.talk.turn(true));
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+        app.give(
+            SplitSide::Session(ViewMode::Insert),
+            Some(Over::Dictation(
+                Dictation::fetching(NonZeroU64::MIN, 0),
+                Where::HandsFree,
+            )),
+            now.system,
+        );
+        app.toggle_hands_free(now);
+        assert!(app.fetching.is_none());
+        assert!(app.over.is_none());
+    }
+
+    fn talk_beside(app: &mut App, state: &Path) {
+        let root = state.join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_cancelled_fetch_that_ends_late_leaves_the_next_one_going() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        talk_beside(&mut app, state.path());
+        assert!(app.hands_free.talk.turn(true));
+        let number = PARKED.checked_add(1).unwrap();
+        app.fetching = Some(Fetch {
+            number,
+            ..parked_fetch(&app.events, FetchFor::HandsFree)
+        });
+        for ended in [Err("given up".to_owned()), Ok(())] {
+            app.handle_at(fetch_ended(ended), now);
+            assert_eq!(
+                app.fetching.as_ref().map(|fetch| fetch.number),
+                Some(number)
+            );
+        }
+        app.handle_at(
+            Event::Fetched {
+                number: PARKED,
+                fetched: Fetched::Got(7),
+            },
+            now,
+        );
+        assert_eq!(app.fetching.as_ref().map(|fetch| fetch.got), Some(0));
+        assert!(app.hands_free.talk.on());
+        assert!(app.sidebar.notices().newest().is_none());
+    }
+
+    #[test]
+    fn a_hands_free_fetch_that_comes_closes_its_box() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        talk_beside(&mut app, state.path());
+        for (under, closes) in [(Where::HandsFree, true), (Where::Session(None), false)] {
+            app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+            app.give(
+                SplitSide::Session(ViewMode::Insert),
+                Some(Over::Dictation(Dictation::fetching(PARKED, 0), under)),
+                now.system,
+            );
+            app.handle_at(fetch_ended(Ok(())), now);
+            assert!(app.fetching.is_none());
+            assert_eq!(app.over.is_none(), closes);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_dictation_fetch_turns_hands_free_off() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        talk_beside(&mut app, state.path());
+        assert!(app.hands_free.talk.turn(true));
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::Dictation));
+        app.give(
+            SplitSide::Session(ViewMode::Insert),
+            Some(Over::Dictation(
+                Dictation::fetching(PARKED, 0),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        assert!(app.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now));
+        assert!(app.fetching.is_none());
+        assert!(app.over.is_none());
+        assert!(!app.hands_free.talk.on());
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("hands-free is off"), "{told}");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn declining_hands_free_confirm_turns_hands_free_off() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        assert!(app.hands_free.talk.turn(true));
+        app.give(
+            SplitSide::Session(ViewMode::Insert),
+            Some(Over::Dictation(
+                Dictation::confirm(voiced::VOICE.expect("the voice is built"), NonZeroU64::MIN),
+                Where::HandsFree,
+            )),
+            now.system,
+        );
+        assert!(app.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now));
+        assert!(app.over.is_none());
+        assert!(app.fetching.is_none());
+        assert!(!app.hands_free.talk.on());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn dictate_opens_confirm_without_starting_fetch_when_model_is_absent() {
+        if speech::fetched() {
+            return;
+        }
+        let (mut app, _inbox, _state) = test_app(80, 20);
+        let now = Moment::now();
+        let going = peers::Goes {
+            on: Machine::Local,
+            project: lune_domain::projects::ProjectId::of(1).unwrap(),
+            worktree: WorktreeId::of(100).unwrap(),
+            view: None,
+        };
+        app.handle_at(Event::Goes(going), now);
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        assert!(app.dictate(now));
+        assert!(matches!(app.over, Some(Over::Dictation(..))));
+        assert!(app.fetching.is_none());
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+        assert!(app.dictate(now));
+        app.hands_free_off();
+        assert!(
+            app.fetching.is_some(),
+            "a fetch dictation waits on outlives hands-free"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn open_ear_prompts_for_confirmation_or_notifies_when_overlay_blocks() {
+        if speech::fetched() {
+            return;
+        }
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        let Ok(voiced) = voiced::VOICE else {
+            return;
+        };
+        let folder = luned::folder::make(&state.path().join("lune")).unwrap();
+        let lock = std::fs::File::create(folder.path().join("voice.lock")).unwrap();
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Holding(
+                voiced,
+                peers::Held::Folder(lock, folder),
+            )),
+            now,
+        );
+        assert!(app.hands_free.talk.turn(true));
+        assert!(app.open_ear(Mic::Turn, now.system).is_none());
+        assert!(app.fetching.is_none());
+        assert!(matches!(
+            app.over,
+            Some(Over::Dictation(_, Where::HandsFree))
+        ));
+
+        app.give(
+            SplitSide::Session(ViewMode::Insert),
+            Some(Over::Dictation(
+                Dictation::wrong(NonZeroU64::MIN, "busy"),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        assert!(app.open_ear(Mic::Turn, now.system).is_none());
+        assert!(app.fetching.is_none());
+        assert!(!app.hands_free.talk.on());
+        let notice = app
+            .sidebar
+            .notices()
+            .newest()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(notice.contains("Alt r"), "{notice}");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn speech_fetch_fails_before_curl_when_no_microphone_exists() {
+        let Ok(voiced) = voiced::VOICE else {
+            return;
+        };
+        let Err(expected) = voiced::microphone_there(voiced) else {
+            return;
+        };
+        let (events, heard) = events();
+        let _asking = speech::fetch(voiced, PARKED, &events).unwrap();
+        let Event::Fetched { number, fetched } = heard.wait("speech fetch pre-check") else {
+            panic!("expected Fetched event");
+        };
+        assert_eq!(number, PARKED);
+        assert_eq!(fetched, Fetched::Ended(Err(expected)));
     }
 
     fn hands_free_listening_again(app: &mut App, mic: Mic) -> NonZeroU64 {
@@ -25642,10 +26341,37 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
     }
 
+    fn dashboard_laid() -> luned::Laid {
+        use luned::api::{show_request, show_response};
+
+        luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: vec![show_response::View {
+                id: 9,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 100,
+                    rows: 28,
+                }),
+                found: Some(show_response::view::Found::Dashboard(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(9)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap()
+    }
+
     #[test]
     fn the_dashboard_opens_from_the_menu_shows_who_waits_and_enter_jumps_there() {
         use crate::actions::Action;
-        use luned::api::{self, show_request, show_response};
+        use luned::api;
 
         let (mut terminal, _written) = test_terminal(140, 30);
         let (mut app, _inbox, _state) = test_app(140, 30);
@@ -25708,28 +26434,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
 
         let shown_number = app.viewed().unwrap().number();
-        let laid = luned::Laid::heard(show_response::Laid {
-            worktree: 100,
-            size: Some(show_request::Size {
-                columns: 100,
-                rows: 28,
-            }),
-            views: vec![show_response::View {
-                id: 9,
-                rect: Some(show_response::Rect {
-                    column: 0,
-                    row: 0,
-                    columns: 100,
-                    rows: 28,
-                }),
-                found: Some(show_response::view::Found::Dashboard(())),
-                phone_size: None,
-            }],
-            shown: Some(show_response::laid::Shown::Tiled(9)),
-            version: None,
-            tabs: Vec::new(),
-        })
-        .unwrap();
+        let laid = dashboard_laid();
         app.handle_at(
             Event::Shown(
                 shown_number,
@@ -25823,6 +26528,78 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
+    fn dashboard_close_prefix_never_resolves_the_selected_remote_need() {
+        use luned::api;
+
+        let (mut app, _inbox, _state) = test_app(140, 30);
+        let now = Moment::now();
+        let mut host = busy_host(2, "work");
+        host.remotes.push(api::Remote {
+            destination: "devbox".to_owned(),
+            reached: Some(api::remote::Reached::Host(api::remote::Host {
+                needs: vec![api::Need {
+                    id: 7,
+                    project: "main".to_owned(),
+                    what: "disk full".to_owned(),
+                    action: "free space".to_owned(),
+                    since: Some(prost_types::Timestamp::default()),
+                }],
+                ..api::remote::Host::default()
+            })),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.with_shown(Viewed::dashboard);
+        let laid = dashboard_laid();
+        let number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let drawn = painted_text(&painted_buffer(&mut app, 140, 30, now));
+        assert!(
+            drawn
+                .iter()
+                .any(|line| line.contains("devbox") && line.contains("need 7")),
+            "{drawn:?}"
+        );
+        let _ = app.take_effects();
+        for key in ['d', 'r', 'd', 'd'] {
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::from(KeyCode::Char(key)))),
+                now,
+            );
+            let effects = app.take_effects();
+            let resolved: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::ResolveNeed(target) => Some(target),
+                    _ => None,
+                })
+                .collect();
+            if key == 'r' {
+                assert_eq!(resolved.len(), 1);
+                assert_eq!(resolved[0].id.get(), 7);
+                assert_eq!(resolved[0].on, Machine::Remote("devbox".parse().unwrap()));
+            } else {
+                assert!(resolved.is_empty(), "{effects:?}");
+            }
+        }
+    }
+
+    #[test]
     fn show_board_caches_arc_board_and_populates_new_dashboard_panes() {
         use luned::api::{show_request, show_response};
 
@@ -25842,28 +26619,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.with_shown(Viewed::dashboard);
 
         let shown_number = app.viewed().unwrap().number();
-        let single_laid = luned::Laid::heard(show_response::Laid {
-            worktree: 100,
-            size: Some(show_request::Size {
-                columns: 100,
-                rows: 28,
-            }),
-            views: vec![show_response::View {
-                id: 9,
-                rect: Some(show_response::Rect {
-                    column: 0,
-                    row: 0,
-                    columns: 100,
-                    rows: 28,
-                }),
-                found: Some(show_response::view::Found::Dashboard(())),
-                phone_size: None,
-            }],
-            shown: Some(show_response::laid::Shown::Tiled(9)),
-            version: None,
-            tabs: Vec::new(),
-        })
-        .unwrap();
+        let single_laid = dashboard_laid();
         app.handle_at(
             Event::Shown(
                 shown_number,
@@ -30149,6 +30905,115 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
     }
 
+    fn ended_orchestrator_host(noted: Option<SystemTime>) -> Host {
+        let mut host = busy_host(1, "work");
+        let Some(luned::api::projects::Held::Kept(kept)) =
+            host.projects.as_mut().unwrap().held.as_mut()
+        else {
+            panic!("kept projects");
+        };
+        let Some(luned::api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone");
+        };
+        let terminal = &mut clone.worktrees[0].terminals[0];
+        terminal.role = Some(luned::api::TerminalRole::ProjectOrchestrator.into());
+        terminal.orchestrator = Some(luned::api::OrchestratorStatus {
+            pacing: true,
+            last_pass: None,
+            state: luned::api::OrchestratorState::Ended.into(),
+            end_noted_at: noted.map(Into::into),
+        });
+        host.agents.clear();
+        host
+    }
+
+    #[test]
+    fn an_orchestrator_that_ends_is_told_once_per_end_while_it_is_fresh() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let told = |app: &App| -> Vec<(Level, String)> {
+            let toasts = app.sidebar.notices().toasts();
+            toasts
+                .map(|notice| (notice.level(), notice.text().to_owned()))
+                .filter(|(_, text)| text.contains("orchestrator"))
+                .collect()
+        };
+        let stale = now.system - STALE - Duration::from_secs(1);
+        app.handle_at(Event::Daemon(Ok(ended_orchestrator_host(None))), now);
+        app.handle_at(Event::Daemon(Ok(ended_orchestrator_host(Some(stale)))), now);
+        assert_eq!(told(&app), [], "an end unpaced or long past is not told");
+
+        let first = now.system - Duration::from_secs(2);
+        for _ in 0..2 {
+            let host = ended_orchestrator_host(Some(first));
+            app.handle_at(Event::Daemon(Ok(host)), now);
+        }
+        let here = (
+            Level::Warn,
+            "lune's orchestrator ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), std::slice::from_ref(&here));
+
+        let mut host = ended_orchestrator_host(Some(first));
+        host.remotes.push(luned::api::Remote {
+            destination: "nixos".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: host.projects.clone(),
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let there = (
+            Level::Warn,
+            "lune's orchestrator on nixos ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), [there, here]);
+    }
+
+    #[test]
+    fn an_orchestrator_started_again_takes_the_keys_only_from_a_resting_sidebar() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let host = ended_orchestrator_host(None);
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let view = ViewId::of(200).unwrap();
+        let started = || Event::OrchestratorStarted {
+            on: Machine::Local,
+            started: Ok((worktree, view)),
+        };
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('/')), now));
+        assert_eq!(app.sidebar.holding(), Holding::Search);
+        app.handle_at(started(), now);
+        assert_eq!(app.sidebar.holding(), Holding::Search);
+        assert!(app.pane.is_sidebar(), "a search being typed keeps the keys");
+        assert!(app.pane.right().is_none());
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Esc), now));
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+        app.handle_at(started(), now);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+    }
+
+    #[test]
+    fn an_orchestrator_not_started_again_says_why() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let started = Event::OrchestratorStarted {
+            on: Machine::Local,
+            started: Err("claude is not installed".to_owned()),
+        };
+        app.handle_at(started, Moment::now());
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Error);
+        assert_eq!(
+            newest.text(),
+            "orchestrator not started: claude is not installed"
+        );
+    }
+
     #[test]
     fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
         let mut app = App::new(120, 30);
@@ -30221,6 +31086,52 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         app.handle_at(Event::Daemon(Ok(zero_number)), now);
         assert_eq!(app.sidebar.notices().toasts().len(), 2);
+    }
+
+    #[test]
+    fn draw_unshown_shows_project_keys_when_no_projects_exist() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, true);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains("No projects yet."), "{screen}");
+        assert!(
+            screen.contains("Press Space p o or Super o to open a project."),
+            "{screen}"
+        );
+        assert!(!screen.contains(UNSHOWN_HEADING), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_keeps_worktree_hint_unless_no_projects_are_known() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, false);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains(UNSHOWN_HEADING), "{screen}");
+        assert!(screen.contains("on a project's row opens one."), "{screen}");
+        assert!(!screen.contains("No projects yet."), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_clamps_to_narrow_area_without_overflow() {
+        let full = Rect::new(0, 0, 30, 6);
+        let area = Rect::new(5, 1, 20, 4);
+        let mut buffer = Buffer::empty(full);
+        draw_unshown(&mut buffer, area, true);
+        for y in full.top()..full.bottom() {
+            for x in full.left()..full.right() {
+                let inside =
+                    x >= area.left() && x < area.right() && y >= area.top() && y < area.bottom();
+                if !inside {
+                    assert_eq!(buffer[(x, y)].symbol(), " ");
+                }
+            }
+        }
+        let lines = painted_text(&buffer);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("No projects yet."), "{rendered}");
+        assert!(rendered.contains("Press Space p o"), "{rendered}");
     }
 
     fn host_with_worktree_agents(agent_count: u32) -> Host {
@@ -30680,6 +31591,44 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn tab_in_the_ask_box_keeps_the_next_agent_and_what_was_typed() {
+        let (mut terminal, _written) = test_terminal(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+        };
+        let asking = |app: &App| matches!(&app.over, Some(Over::Ask(ask)) if ask.turning());
+        app.sidebar.keep_agent(agents::Harness::Codex);
+        let ask = Ask::new(
+            AskId::of(1),
+            &menu::Context::of_machine(Machine::Local, Origin::Views),
+            Path::new("/w"),
+        );
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Ask(ask)),
+            now.system,
+        );
+        let mut press = |app: &mut App, code| {
+            press_key(app, &mut terminal, code, KeyModifiers::NONE, now);
+        };
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Enter);
+        assert!(!asking(&app), "codex runs no general ask");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.sidebar.kept_harness(), agents::Harness::ClaudeCode);
+        press(&mut app, KeyCode::Enter);
+        assert!(asking(&app), "what was typed is asked");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(
+            app.sidebar.kept_harness(),
+            agents::Harness::ClaudeCode,
+            "a turn under way switches no agent"
+        );
+    }
+
+    #[test]
     fn floating_and_docked_ask_copy_via_alt_y_and_single_click_emit_osc52_and_toast() {
         let (mut terminal, written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
@@ -30836,6 +31785,267 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(
             blank_msg.as_str(),
             "flow queued, it starts once a running flow ends"
+        );
+    }
+
+    #[test]
+    fn alt_sidebar_shortcuts_cover_every_action_without_shadowing_voice_or_navigation() {
+        use crate::menu::{BareKey, Top};
+
+        let mut reached = Vec::new();
+        for c in '!'..='~' {
+            let code = KeyCode::Char(c);
+            let plain = KeyEvent::from(code);
+            for mode in [SingleKeyShortcuts::Disabled, SingleKeyShortcuts::Alt] {
+                assert_eq!(BareKey::shortcut(&plain, mode), None, "{mode:?} {c}");
+            }
+            let alt = KeyEvent::new(code, KeyModifiers::ALT);
+            if let Some(shortcut) = BareKey::shortcut(&alt, SingleKeyShortcuts::Alt) {
+                let chord = (alt.code, alt.modifiers);
+                assert_ne!(chord, aloud::KEY);
+                assert_ne!(chord, dictation::KEY);
+                assert!(normal_always_chord(chord).is_none(), "{c}");
+                assert!(normal_nav_chord(chord).is_none(), "{c}");
+                assert!(!reached.contains(&shortcut.code()), "{c}");
+                reached.push(shortcut.code());
+            }
+        }
+        for c in ('!'..='~').filter(|&c| Top::of(c).is_some()) {
+            assert!(reached.contains(&KeyCode::Char(c)), "unreachable {c}");
+        }
+
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        assert!(sidebar_text(&mut app, now).contains("Filter · lune"));
+        assert!(app.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), now));
+        assert!(!sidebar_text(&mut app, now).contains("Filter ·"));
+    }
+
+    #[test]
+    fn the_space_menu_clears_the_project_filter_as_its_banner_says() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let filtered = sidebar_text(&mut app, now);
+        assert!(filtered.contains("Filter ·"), "{filtered}");
+        assert!(filtered.contains("Space p f clears"), "{filtered}");
+
+        for key in [' ', 'p', 'f'] {
+            let _ = app.key(&KeyEvent::from(KeyCode::Char(key)), now);
+        }
+
+        let cleared = sidebar_text(&mut app, now);
+        assert!(!cleared.contains("Filter ·"), "{cleared}");
+        assert!(app.over.is_none(), "clearing opens nothing");
+    }
+
+    #[test]
+    fn single_key_shortcuts_disabled_suppresses_bare_normal_shortcuts_in_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        for c in ['i', 'a', 's'] {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Normal,
+                "bare {c} does not leave Normal mode when disabled"
+            );
+            assert!(
+                app.sidebar.flash().is_none(),
+                "bare {c} does not open flash when disabled"
+            );
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Insert,
+            "Enter still enters Insert mode when disabled"
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.sidebar.floating().is_some(),
+            "Space leader still opens floating menu when disabled"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.sidebar.floating().is_none());
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            crate::actions::PALETTE.0,
+            crate::actions::PALETTE.1,
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::Picker(_))),
+            "Super+k command palette still opens when disabled"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.over.is_none());
+    }
+
+    #[test]
+    fn single_key_shortcuts_alt_requires_alt_modifier_in_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        for c in ['i', 'a', 's'] {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(app.mode(), statusbar::Mode::Normal);
+            assert!(app.sidebar.flash().is_none());
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('i'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert, "Alt+i enters Insert");
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('a'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert, "Alt+a enters Insert");
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert!(app.sidebar.flash().is_some(), "Alt+s opens flash");
+    }
+
+    #[test]
+    fn invalid_keys_setting_warns_and_keeps_single_key_shortcuts_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            folder: Ok(dir.path().to_owned()),
+            dir: dir.path().to_owned(),
+            columns: 120,
+            rows: 40,
+        };
+        let (events, _inbox) = events();
+        let arriving = Arriving {
+            start: None,
+            runs_in: None,
+            news: News::within(dir.path()),
+            unkept: None,
+            colours: Colours::default(),
+            theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
+            releases: false,
+            graphics: Graphics::Plain,
+            desktop: Desktop::unserved(&events),
+        };
+        let state_folder = state::Folder::at(state.path().to_owned());
+        let (app, _runtime) = App::opened(launch, &state_folder, arriving, events);
+        assert_eq!(
+            app.sidebar.single_key_shortcuts(),
+            SingleKeyShortcuts::Enabled
+        );
+        assert!(
+            app.sidebar
+                .notices()
+                .toasts()
+                .any(|notice| notice.level() == Level::Warn
+                    && notice.text().contains("single_key_shortcuts")),
+            "invalid [keys] config surfaces a warning notice"
         );
     }
 }

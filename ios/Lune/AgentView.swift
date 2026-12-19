@@ -1,9 +1,41 @@
+import GameController
 import LunePhone
 import SwiftUI
 
+private enum ScreenDisclosure {
+    case automatic
+    case expanded
+    case collapsed
+
+    func isExpanded(hasMessage: Bool) -> Bool {
+        switch self {
+        case .automatic: !hasMessage
+        case .expanded: true
+        case .collapsed: false
+        }
+    }
+}
+
+extension Answer {
+    fileprivate var sensoryFeedback: SensoryFeedback {
+        switch self {
+        case .choice: .impact(weight: .light)
+        case .escape: .warning
+        case .text: preconditionFailure("text answers go through send(on:)")
+        }
+    }
+}
+
+private struct ScreenReading: Equatable {
+    let request: AgentScreenRequest?
+    let active: Bool
+}
+
 struct AgentView: View {
     let terminal: TerminalKey
+    let isActive: Bool
     @Environment(Luned.self) private var luned
+    @Environment(\.scenePhase) private var scenePhase
     @State private var waiting: Waiting?
     @State private var unread: String?
     @State private var unanswered: String?
@@ -11,124 +43,171 @@ struct AgentView: View {
     @State private var outbox = Outbox()
     @State private var sentOn: UInt64?
     @State private var answering = false
-    @State private var asking: AskPlace?
+    @State private var screenDisclosure = ScreenDisclosure.automatic
+    @State private var wrapScreen = true
+    @State private var isVisible = false
+    @State private var dictation = VoiceDictation()
+    @FocusState private var typing: Bool
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let agent = luned.agent(at: terminal)
         MoonList {
-            if let agent {
-                Section {
-                    Label(agent.machine, systemImage: "desktopcomputer")
-                        .foregroundStyle(Palette.mute)
-                    if let placed = agent.placed {
-                        ProjectLabel(project: placed.project, worktree: placed.worktreeName)
-                            .foregroundStyle(Palette.mute)
-                    }
-                    HStack {
-                        MarkGlyph(mark: agent.mark)
-                        Text(agent.status.words)
-                            .foregroundStyle(Palette.status(waits: agent.waits))
-                    }
-                }
-            } else {
-                Section {
-                    Text("luned no longer shows this agent").foregroundStyle(Palette.mute)
-                }
-            }
+            AgentStatusHeader(agent: agent, machine: terminal.machine())
             if let unanswered {
                 Section {
-                    ErrorNotice(unanswered)
+                    ErrorNotice(unanswered, dismiss: { self.unanswered = nil })
                 }
             }
             if let unread {
                 Section {
-                    ErrorNotice(unread)
+                    ErrorNotice(
+                        unread,
+                        retry: {
+                            self.unread = nil
+                            Task { await load(hapticOnError: true) }
+                        })
                 }
             }
-            if let waiting {
-                Section("Screen") {
-                    ScrollView(.horizontal) {
-                        Text(waiting.screen)
-                            .font(.system(.caption2, design: .monospaced))
-                            .textSelection(.enabled)
-                            .fixedSize()
+            waitingSections
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .simultaneousGesture(
+            TapGesture().onEnded { _ in typing = false },
+            including: typing ? .all : .subviews
+        )
+        .safeAreaInset(edge: .bottom) {
+            if isActive, let waiting, acceptsWords(waiting) {
+                AskComposer(
+                    outbox: outbox, dictation: dictation, prompt: "Reply",
+                    enabled: !answering, typing: $typing,
+                    send: { send(on: waiting.at) },
+                    toggleDictation: {
+                        typing = false
+                        dictation.toggle(into: outbox)
                     }
-                    .defaultScrollAnchor(.bottomLeading)
-                }
-                if let said = waiting.said {
-                    Section("Last message") {
-                        Text(said).textSelection(.enabled)
-                    }
-                }
-                Section("Answer") {
-                    answers(to: waiting)
-                    OutboxNote(outbox: outbox) { send(on: waiting.at) }
-                    Button("Escape", role: .destructive) { answer(.escape, on: waiting.at) }
-                }
-                .disabled(answering || outbox.locked)
-            } else if unread == nil {
-                LabeledProgressView("Loading agent screen")
+                )
             }
         }
-        .navigationTitle(agent?.name ?? "Agent")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            NavigationLink(
-                value: TerminalPlace(terminal: terminal, title: agent?.name ?? "Agent")
-            ) {
-                Label("Terminal", systemImage: "terminal")
+        .onAppear {
+            isVisible = isActive
+        }
+        .onDisappear {
+            isVisible = false
+            typing = false
+            dictation.stop()
+        }
+        .onChange(of: isActive) { _, active in
+            isVisible = active
+            if !active {
+                typing = false
+                dictation.stop()
             }
-            if let agent, let placed = agent.placed,
-                let worktree = luned.worktree(placed.worktree, on: agent.machine)
-            {
-                Button("Ask here", systemImage: "bubble.left") {
-                    asking = AskPlace(
-                        machine: agent.machine, target: .folder(worktree.folder),
-                        title: worktree.name)
+        }
+        .onChange(of: typing) { _, focused in
+            if focused { dictation.stop() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .inactive {
+                if dictation.isListening {
+                    dictation.stop()
+                }
+            } else if phase != .active {
+                dictation.stop()
+            }
+        }
+        .refreshable { await load(hapticOnError: true) }
+        .task(
+            id: ScreenReading(
+                request: agent.map(AgentScreenRequest.init),
+                active: isActive && scenePhase == .active)
+        ) {
+            guard isActive, scenePhase == .active else { return }
+            await load()
+        }
+        .sensoryCue(sensory)
+    }
+
+    @ViewBuilder
+    private var waitingSections: some View {
+        if let waiting {
+            if let said = lastMessage(of: waiting) {
+                Section("Last message") {
+                    Text(LocalizedStringKey(said))
+                        .textSelection(.enabled)
                 }
             }
+            Section {
+                AgentScreenCard(
+                    screen: waiting.screen, isExpanded: screenExpansionBinding(for: waiting),
+                    wrapScreen: $wrapScreen)
+            }
+            answers(to: waiting)
+            if !acceptsWords(waiting), hasOutboxNote {
+                Section {
+                    OutboxNote(outbox: outbox, enabled: !answering) { send(on: waiting.at) }
+                }
+            }
+            Section("Actions") {
+                Button("Escape", systemImage: "escape", role: .destructive) {
+                    answer(.escape, on: waiting.at)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .touchTarget()
+            }
+            .disabled(answering || outbox.locked)
+        } else if unread == nil {
+            LabeledProgressView("Loading agent screen")
         }
-        .sheet(item: $asking) { place in
-            NavigationStack { AskView(place: place, opening: nil) }
-        }
-        .onAppear { luned.saw(terminal) }
-        .onDisappear { luned.saw(terminal) }
-        .refreshable { await load() }
-        .task(id: agent) { await load() }
     }
 
     @ViewBuilder
     private func answers(to waiting: Waiting) -> some View {
         switch waiting.asks {
         case .menu(let choices, let chosen):
-            ForEach(Array(choices.enumerated()), id: \.offset) { index, label in
-                Button {
-                    answer(.choice(index: UInt32(index), label: label), on: waiting.at)
-                } label: {
-                    HStack {
-                        Text("\(index + 1). \(label)")
-                        Spacer()
-                        if index == chosen {
-                            Image(systemName: "arrowtriangle.left.fill")
-                                .accessibilityHidden(true)
-                        }
-                    }
+            Section("Answer") {
+                AgentMenuChoices(choices: choices, chosen: chosen) { index, label in
+                    answer(.choice(index: index, label: label), on: waiting.at)
                 }
-                .accessibilitySelected(index == chosen)
             }
+            .disabled(answering || outbox.locked)
         case .words:
-            TextField("Your words", text: $outbox.typed, axis: .vertical)
-                .lineLimit(1...8)
-                .typed(into: outbox)
-            SendButton(title: "Send", systemImage: "paperplane", outbox: outbox) {
-                send(on: waiting.at)
-            }
+            EmptyView()
         case .unread(let why):
-            Text(why).foregroundStyle(Palette.mute)
+            Section("Answer") { Text(why).foregroundStyle(Palette.mute) }
         }
     }
 
-    private func load() async {
+    private func screenExpansionBinding(for waiting: Waiting) -> Binding<Bool> {
+        Binding(
+            get: { screenDisclosure.isExpanded(hasMessage: lastMessage(of: waiting) != nil) },
+            set: { screenDisclosure = $0 ? .expanded : .collapsed }
+        )
+    }
+
+    private func lastMessage(of waiting: Waiting) -> String? {
+        guard let said = waiting.said, said.contains(where: { !$0.isWhitespace }) else {
+            return nil
+        }
+        return said
+    }
+
+    private func acceptsWords(_ waiting: Waiting) -> Bool {
+        if case .words = waiting.asks { true } else { false }
+    }
+
+    private var hasOutboxNote: Bool {
+        switch outbox.outgoing {
+        case .sent, .failed: true
+        case .typing, .sending: false
+        }
+    }
+
+    private var busy: Bool {
+        if case .busy = luned.agent(at: terminal)?.status { true } else { false }
+    }
+
+    private func load(hapticOnError: Bool = false) async {
         loads += 1
         let load = loads
         let read: Result<Waiting, Error>
@@ -144,20 +223,26 @@ struct AgentView: View {
                 outbox.movedOn()
                 self.sentOn = nil
             }
+            if !acceptsWords(read) {
+                typing = false
+                dictation.stop()
+            }
             waiting = read
             unread = nil
         case .failure(let error):
             unread = reason(error)
+            if hapticOnError, !Task.isCancelled { sensory.fire(.error) }
         }
-    }
-
-    private var busy: Bool {
-        if case .busy = luned.agent(at: terminal)?.status { true } else { false }
     }
 
     private func send(on screen: Screen) {
         precondition(!answering)
+        dictation.stop()
+        let keyboard = GCKeyboard.coalesced != nil
         let going: (String) async throws -> Void = { words in
+            if !keyboard {
+                typing = false
+            }
             try await luned.answer(.text(text: words), on: screen)
         }
         Task {
@@ -167,11 +252,18 @@ struct AgentView: View {
             if outbox.outgoing.clears() {
                 sentOn = waiting?.at.shown
             }
+            if keyboard, isVisible, !answering, let waiting, acceptsWords(waiting) {
+                typing = true
+            }
         }
     }
 
     private func answer(_ answer: Answer, on screen: Screen) {
-        precondition(!answering && !outbox.locked)
+        precondition(!answering)
+        precondition(!outbox.locked)
+        sensory.fire(answer.sensoryFeedback)
+        dictation.stop()
+        typing = false
         answering = true
         Task {
             do {
@@ -179,9 +271,119 @@ struct AgentView: View {
                 unanswered = nil
             } catch {
                 unanswered = reason(error)
+                sensory.fire(.error)
             }
             await load()
             answering = false
+        }
+    }
+}
+
+private struct AgentStatusHeader: View {
+    let agent: Agent?
+    let machine: String
+
+    var body: some View {
+        if let agent {
+            Section {
+                VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
+                    AdaptiveRowHeader {
+                        HStack(spacing: Palette.Spacing.inline) {
+                            StatusDot(tint: agent.mark.tint, status: agent.mark.words)
+                                .accessibilityHidden(agent.mark.words == agent.status.words)
+                            Text(agent.status.words)
+                                .font(Palette.Typography.rowSubtitle)
+                                .foregroundStyle(Palette.status(waits: agent.waits))
+                        }
+                    } trailing: {
+                        Label(agent.machine, systemImage: "desktopcomputer")
+                            .font(Palette.Typography.rowSubtitle)
+                            .foregroundStyle(Palette.mute)
+                    }
+                    if let placed = agent.placed {
+                        ProjectLabel(project: placed.project, worktree: placed.worktreeName)
+                            .font(Palette.Typography.rowSubtitle)
+                            .foregroundStyle(Palette.mute)
+                    }
+                }
+            }
+        } else {
+            Section {
+                ContentUnavailableView(
+                    "Agent unavailable",
+                    systemImage: "person.crop.circle.badge.questionmark",
+                    description: Text("Lune can’t find this agent on \(machine).")
+                )
+            }
+        }
+    }
+}
+
+private struct AgentScreenCard: View {
+    let screen: String
+    @Binding var isExpanded: Bool
+    @Binding var wrapScreen: Bool
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Spacer()
+                    Toggle("Wrap", isOn: $wrapScreen)
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                }
+                if wrapScreen {
+                    Text(screen)
+                        .font(Palette.Typography.monoLog)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ScrollView(.horizontal) {
+                        Text(screen)
+                            .font(Palette.Typography.monoLog)
+                            .textSelection(.enabled)
+                            .fixedSize()
+                    }
+                    .defaultScrollAnchor(.bottomLeading)
+                }
+            }
+        } label: {
+            Text("Screen")
+        }
+    }
+}
+
+private struct AgentMenuChoices: View {
+    let choices: [String]
+    let chosen: UInt32
+    let onChoose: (UInt32, String) -> Void
+
+    var body: some View {
+        ForEach(Array(choices.enumerated()), id: \.offset) { index, label in
+            let isChosen = index == chosen
+            Button {
+                guard let choiceIndex = UInt32(exactly: index) else {
+                    preconditionFailure("menu choice index exceeds UInt32")
+                }
+                onChoose(choiceIndex, label)
+            } label: {
+                HStack(spacing: 12) {
+                    Text("\(index + 1). \(label)")
+                        .multilineTextAlignment(.leading)
+                        .fontWeight(isChosen ? .semibold : .regular)
+                        .foregroundStyle(isChosen ? Palette.accent : Palette.text)
+                    Spacer()
+                    Image(
+                        systemName: isChosen ? "checkmark.circle.fill" : "circle"
+                    )
+                    .foregroundStyle(isChosen ? Palette.accent : Palette.mute)
+                    .accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .touchTarget()
+            }
+            .accessibilitySelected(isChosen)
         }
     }
 }

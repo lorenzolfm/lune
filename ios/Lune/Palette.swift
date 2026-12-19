@@ -3,6 +3,24 @@ import SwiftUI
 import UIKit
 
 enum Palette {
+    enum Typography {
+        static let rowTitle: Font = .headline
+        static let rowSubtitle: Font = .subheadline
+        static let metadata: Font = .caption
+        static let badge: Font = .caption.weight(.semibold)
+        static let monoLog: Font = .system(.footnote, design: .monospaced)
+    }
+
+    enum Spacing {
+        static let rowStack: CGFloat = 2
+        static let detailStack: CGFloat = 4
+        static let inline: CGFloat = 6
+        static let chipHorizontal: CGFloat = 6
+        static let chipVertical: CGFloat = 2
+        static let chipCornerRadius: CGFloat = 8
+        static let touchTarget: CGFloat = 44
+    }
+
     nonisolated private static func theme(_ traits: UITraitCollection) -> Moonlight {
         moonlight(
             scheme: traits.userInterfaceStyle == .light ? .light : .dark,
@@ -61,7 +79,9 @@ struct MoonList<Content: View>: View {
 
     var body: some View {
         List {
-            Group { content }.listRowBackground(Palette.surface)
+            Group { content }
+                .listRowBackground(Palette.surface)
+                .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
         }
         .moonlit()
     }
@@ -75,7 +95,8 @@ extension View {
     }
 
     func touchTarget() -> some View {
-        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        frame(minWidth: Palette.Spacing.touchTarget, minHeight: Palette.Spacing.touchTarget)
+            .contentShape(Rectangle())
     }
 }
 

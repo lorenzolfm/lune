@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, PauseReason, StepAt};
 use lune_domain::projects::{ViewId, WorktreeId};
@@ -18,8 +18,8 @@ use crate::machines::Machine;
 use crate::moonlight;
 
 use super::model::{
-    AgentLine, AskLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach,
-    ReviewLine, Spot,
+    AgentLine, AskLine, Checks, Cost, FlowLine, Gauges, MachineWork, NeedTarget, Place, PullLine,
+    Reach, ReviewLine, Spot,
 };
 use super::plots::{
     Pace, meter_colour, pace_of, parse_window_duration, quota_colour, quota_meter, spark, spark_3m,
@@ -1139,11 +1139,12 @@ fn an_open_need_shows_in_needs_you_with_what_to_do_and_counts() {
         screen(&mut pane, 160, 40).join("\n")
     };
     fixture.machines[0].0.asks.push(AskLine {
-        id: "need 3".to_owned(),
+        id: NonZeroU32::new(3).unwrap(),
         project: "elo".to_owned(),
         what: "gh's token lacks the workflow scope".to_owned(),
         action: "gh auth refresh -s workflow".to_owned(),
         since: Some(wall() - Duration::from_secs(600)),
+        jump: Jump::Machine(Machine::Local),
     });
     let mut pane = DashboardPane::default();
     pane.show(Arc::new(fixture));
@@ -1881,4 +1882,254 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     assert!(!flow_line.ends_with("  que"), "{flow_line}");
     assert!(!flow_line.ends_with("  queu"), "{flow_line}");
     assert!(!flow_line.ends_with("  queue"), "{flow_line}");
+}
+
+#[test]
+fn asked_rows_jump_to_orchestrator_resolve_with_r_and_show_action_in_narrow_layout() {
+    let mut fixture = mock_fixture();
+    let target_jump = Jump::View {
+        on: Machine::Local,
+        worktree: WorktreeId::of(70).unwrap(),
+        view: ViewId::of(71).unwrap(),
+    };
+    fixture.machines[0].0.asks.push(AskLine {
+        id: NonZeroU32::new(9).unwrap(),
+        project: "elo".to_owned(),
+        what: "token expired".to_owned(),
+        action: "gh auth login".to_owned(),
+        since: Some(wall() - Duration::from_secs(3600)),
+        jump: target_jump.clone(),
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(fixture));
+
+    assert_eq!(pane.key(&press(KeyCode::Char('r'))), DashboardAction::None);
+    let wide = screen(&mut pane, 120, 40);
+    assert!(
+        wide[39].contains("r resolve"),
+        "footer should show r resolve on focused asked row:\n{}",
+        wide[39]
+    );
+
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('r'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert_eq!(pane.key(&repeat), DashboardAction::None);
+    assert_eq!(pane.key(&press(KeyCode::Char('d'))), DashboardAction::None);
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Jump(target_jump)
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('r'))),
+        DashboardAction::ResolveNeed(NeedTarget {
+            on: Machine::Local,
+            id: NonZeroU32::new(9).unwrap(),
+        })
+    );
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    assert_eq!(pane.key(&press(KeyCode::Char('r'))), DashboardAction::None);
+    let after_move = screen(&mut pane, 120, 40);
+    assert!(
+        !after_move[39].contains("r resolve"),
+        "footer should hide r resolve on non-asked row:\n{}",
+        after_move[39]
+    );
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('k'))),
+        DashboardAction::Redraw
+    );
+    let narrow = screen(&mut pane, 80, 24).join("\n");
+    assert!(narrow.contains("token expired"), "{narrow}");
+    assert!(narrow.contains("do: gh auth login"), "{narrow}");
+    assert!(narrow.contains("r resolve"), "{narrow}");
+}
+
+#[test]
+fn resolve_follows_a_need_across_refreshes_and_requires_a_visible_selection() {
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let ask = |id| AskLine {
+        id: NonZeroU32::new(id).unwrap(),
+        project: "lune".to_owned(),
+        what: format!("request {id}"),
+        action: "sign in".to_owned(),
+        since: Some(wall() - Duration::from_secs(10 - u64::from(id))),
+        jump: Jump::Machine(Machine::Local),
+    };
+    board.machines[0].0.asks = vec![ask(1), ask(2), ask(3)];
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board.clone()));
+    let resolve = press(KeyCode::Char('r'));
+    let second = DashboardAction::ResolveNeed(NeedTarget {
+        on: Machine::Local,
+        id: NonZeroU32::new(2).unwrap(),
+    });
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&press(KeyCode::Down)), DashboardAction::Redraw);
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&resolve), second);
+
+    board.machines[0].0.asks.remove(0);
+    board.machines[0].0.asks[0].jump = view_jump(Machine::Local, 20, 22);
+    pane.show(Arc::new(board.clone()));
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&resolve), second);
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Jump(view_jump(Machine::Local, 20, 22))
+    );
+    screen(&mut pane, 80, 8);
+    wheel(&mut pane, MouseEventKind::ScrollDown, 40, 2);
+    let scrolled = screen(&mut pane, 80, 8);
+    assert!(!scrolled.join("\n").contains("request 2"));
+    assert!(!scrolled.join("\n").contains("r resolve"), "{scrolled:?}");
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
+
+    assert_eq!(pane.key(&press(KeyCode::Home)), DashboardAction::Redraw);
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&resolve), second);
+    board.machines[0].0.asks.remove(0);
+    pane.show(Arc::new(board));
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    screen(&mut pane, 80, 12);
+    assert_eq!(
+        pane.key(&resolve),
+        DashboardAction::ResolveNeed(NeedTarget {
+            on: Machine::Local,
+            id: NonZeroU32::new(3).unwrap(),
+        })
+    );
+    screen_buffer(&mut pane, 80, 12, false);
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
+}
+
+#[test]
+fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() {
+    let main_orch = luned::api::Terminal {
+        id: 11,
+        folder: "/state/main".to_owned(),
+        role: Some(luned::api::TerminalRole::MainOrchestrator.into()),
+        found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
+            id: 11,
+            made_at: Some(prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+        })),
+        ..luned::api::Terminal::default()
+    };
+    let project_orch = luned::api::Terminal {
+        id: 22,
+        folder: "/w/lune/main".to_owned(),
+        role: Some(luned::api::TerminalRole::ProjectOrchestrator.into()),
+        found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
+            id: 22,
+            made_at: Some(prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+        })),
+        ..luned::api::Terminal::default()
+    };
+    let main_project = luned::api::Project {
+        id: 1,
+        name: "Orchestrator".to_owned(),
+        dir: "/state/main".to_owned(),
+        holds: Some(luned::api::project::Holds::Folder(luned::api::Worktree {
+            id: 10,
+            name: "Orchestrator".to_owned(),
+            folder: "/state/main".to_owned(),
+            seen: Some(luned::api::worktree::Seen::Unread(())),
+            terminals: vec![main_orch],
+            ..luned::api::Worktree::default()
+        })),
+        ..luned::api::Project::default()
+    };
+    let lune_project = luned::api::Project {
+        id: 2,
+        name: "lune".to_owned(),
+        dir: "/w/lune".to_owned(),
+        holds: Some(luned::api::project::Holds::Folder(luned::api::Worktree {
+            id: 20,
+            name: "main".to_owned(),
+            folder: "/w/lune/main".to_owned(),
+            seen: Some(luned::api::worktree::Seen::Unread(())),
+            terminals: vec![project_orch],
+            ..luned::api::Worktree::default()
+        })),
+        ..luned::api::Project::default()
+    };
+    let host = luned::api::Host {
+        projects: Some(luned::api::Projects {
+            held: Some(luned::api::projects::Held::Kept(
+                luned::api::projects::Kept {
+                    projects: vec![main_project, lune_project],
+                    version: None,
+                },
+            )),
+        }),
+        needs: vec![
+            luned::api::Need {
+                id: 1,
+                project: "main".to_owned(),
+                what: "disk full".to_owned(),
+                action: "free space".to_owned(),
+                since: None,
+            },
+            luned::api::Need {
+                id: 2,
+                project: "lune".to_owned(),
+                what: "login".to_owned(),
+                action: "gh auth login".to_owned(),
+                since: None,
+            },
+            luned::api::Need {
+                id: 3,
+                project: "stopped".to_owned(),
+                what: "restart".to_owned(),
+                action: "start orchestrator".to_owned(),
+                since: None,
+            },
+        ],
+        ..luned::api::Host::default()
+    };
+    let projected = crate::projected::Projected::adapted(&host).expect("projected");
+    let work = Work::of(&host, &projected, "here");
+    let asks = &work.machines[0].asks;
+    assert_eq!(asks.len(), 3);
+    assert_eq!(
+        asks[0].jump,
+        Jump::View {
+            on: Machine::Local,
+            worktree: WorktreeId::of(10).unwrap(),
+            view: ViewId::of(11).unwrap(),
+        }
+    );
+    assert_eq!(
+        asks[1].jump,
+        Jump::View {
+            on: Machine::Local,
+            worktree: WorktreeId::of(20).unwrap(),
+            view: ViewId::of(22).unwrap(),
+        }
+    );
+    assert_eq!(asks[2].jump, Jump::Machine(Machine::Local));
+
+    let mut host = host;
+    let Some(luned::api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+    else {
+        unreachable!()
+    };
+    let Some(luned::api::project::Holds::Folder(folder)) = &mut kept.projects[1].holds else {
+        unreachable!()
+    };
+    folder.terminals[0].held = true;
+    let projected = crate::projected::Projected::adapted(&host).unwrap();
+    let work = Work::of(&host, &projected, "here");
+    assert_eq!(work.machines[0].asks[1].jump, Jump::Machine(Machine::Local));
 }

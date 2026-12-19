@@ -17,6 +17,8 @@ use crate::starts::{
 };
 use crate::worktree::{git, worktree_added};
 
+const NO_PROJECTS: &str = "No projects yet.";
+
 const TYPED: &str = "printf 'own-%s\\n' 42\r";
 
 const PRINTED: &str = "own-42";
@@ -510,8 +512,8 @@ fn lune_started_with_no_worktree_gives_the_sidebar_the_keys() {
     let owned = Owned::new();
     let dir = directory("empty");
     let mut window = Window::open(&owned.host, &dir, &[]);
-    eventually("lune shows no worktree", || {
-        window.shows(UNSHOWN).then_some(())
+    eventually("lune shows no projects", || {
+        window.shows(NO_PROJECTS).then_some(())
     });
     assert!(!window.shows(LEGEND), "no legend shows yet");
     window.send("?");
@@ -1368,11 +1370,14 @@ fn renaming_a_project_from_the_tui_updates_the_sidebar_and_luned() {
     });
 
     window.send(&format!("{MENU}pralpha\r"));
-    eventually("duplicate project name surfaces an error toast", || {
-        (window.shows("─ error ")
-            && window.shows("not renamed: a project is named alpha")
-            && window.shows("already"))
-        .then_some(())
+    eventually("the status bar reports the duplicate project name", || {
+        window
+            .screen()
+            .last()
+            .is_some_and(|bar| {
+                bar.contains("error menu: not renamed: a project is named alpha already")
+            })
+            .then_some(())
     });
     assert!(names().iter().any(|name| name == "delta"));
     assert!(names().iter().any(|name| name == "alpha"));

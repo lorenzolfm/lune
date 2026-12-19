@@ -80,6 +80,8 @@ fn run_lune_ack(cwd: &Path, bin: &Path, stdin_text: &str) -> (bool, String, Stri
         .args(["review", "--ack", PR_URL])
         .current_dir(cwd)
         .env("PATH", path)
+        .env("XDG_STATE_HOME", bin.join("state"))
+        .env("XDG_RUNTIME_DIR", bin.join("run"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

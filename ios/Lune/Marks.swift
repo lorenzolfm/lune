@@ -1,24 +1,12 @@
 import LunePhone
 import SwiftUI
 
-struct Spinner: View {
-    private static let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-    private static let spin: TimeInterval = 0.1
-    @Environment(\.accessibilityReduceMotion) private var still
+struct StatusDot: View {
+    let tint: Color
+    let status: String
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: Spinner.spin)) { context in
-            Text(still ? Spinner.frames[0] : Spinner.frame(at: context.date))
-                .monospaced()
-        }
-        .foregroundStyle(Palette.yellow)
-        .accessibilityLabel("busy")
-    }
-
-    private static func frame(at date: Date) -> String {
-        let turns = (date.timeIntervalSince1970 / spin).rounded(.down)
-        let index = Int(turns.truncatingRemainder(dividingBy: Double(frames.count)))
-        return frames[max(0, index)]
+        Circle().fill(tint).frame(width: 9, height: 9).accessibilityLabel(status)
     }
 }
 
@@ -31,47 +19,12 @@ struct NewDot: View {
     }
 }
 
-struct MarkGlyph: View {
-    let mark: Mark
-
-    var body: some View {
-        Group {
-            if case .busy = mark {
-                Spinner()
-            } else {
-                Text(mark.glyph)
-                    .monospaced()
-                    .fontWeight(mark.bold ? .bold : .regular)
-                    .foregroundStyle(mark.tint)
-                    .accessibilityLabel(mark.words)
-            }
-        }
-        .frame(minWidth: 14)
-    }
-}
-
-struct MarkColumns: View {
-    let mark: Mark?
-
-    var body: some View {
-        HStack(spacing: 4) {
-            NewDot().opacity(mark?.isNews == true ? 1 : 0)
-                .accessibilityHidden(mark?.isNews != true)
-            if let mark {
-                MarkGlyph(mark: mark)
-            } else {
-                Text(" ").monospaced().frame(minWidth: 14).accessibilityHidden(true)
-            }
-        }
-    }
-}
-
 struct FlowBadge: View {
     let flow: Flow
     @ScaledMetric(relativeTo: .caption) private var iconSize: CGFloat = 14
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.detailStack) {
             if let harness = flow.harness {
                 Image("harness-\(harness.program)")
                     .resizable()
@@ -81,10 +34,10 @@ struct FlowBadge: View {
                     .accessibilityLabel(harness.program)
             }
             Text(flow.badge)
-                .font(.caption.weight(.semibold))
+                .font(Palette.Typography.badge)
                 .textCase(nil)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
+                .padding(.horizontal, Palette.Spacing.chipHorizontal)
+                .padding(.vertical, Palette.Spacing.chipVertical)
                 .foregroundStyle(Palette.flow(flow.state))
                 .background(Palette.flow(flow.state).opacity(0.16), in: Capsule())
         }
@@ -107,47 +60,13 @@ struct BadgeMark: View {
         case .new:
             NewDot()
         case .busy:
-            Spinner()
+            StatusDot(tint: Palette.yellow, status: "busy")
         }
-    }
-}
-
-struct ErrorNotice: View {
-    let message: String
-
-    init(_ message: String) {
-        self.message = message
-    }
-
-    var body: some View {
-        Label(message, systemImage: "exclamationmark.triangle")
-            .foregroundStyle(Palette.red)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Error: \(message)")
     }
 }
 
 extension Mark {
     var isNews: Bool { markIsNews(mark: self) }
-
-    var glyph: String {
-        switch self {
-        case .waiting: "●"
-        case .idle, .finished, .passed: "✓"
-        case .busy: "⠋"
-        case .error, .failed, .broke: "✗"
-        case .shell, .ran: "$"
-        case .other(let letter): letter
-        case .unreported: "?"
-        }
-    }
-
-    var bold: Bool {
-        switch self {
-        case .waiting, .finished, .passed, .error, .failed, .broke: true
-        case .idle, .busy, .shell, .other, .unreported, .ran: false
-        }
-    }
 
     var tint: Color {
         switch self {

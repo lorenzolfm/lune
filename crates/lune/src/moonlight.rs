@@ -180,7 +180,7 @@ const fn tokens(theme: Theme, tints: Tints) -> [Rgb; TOKENS_LEN] {
 
 const TOKENS: [Rgb; TOKENS_LEN] = tokens(moonlight::DARK, DARK_TINTS);
 
-const REVERSED_GROUNDS: [Rgb; 13] = [
+const REVERSED_GROUNDS: [Rgb; 12] = [
     moonlight::LIFTED,
     moonlight::TEXT,
     moonlight::RED,
@@ -191,7 +191,6 @@ const REVERSED_GROUNDS: [Rgb; 13] = [
     moonlight::CYAN,
     moonlight::PEACH,
     moonlight::MUTE,
-    DARK_TINTS.cursor,
     DARK_TINTS.selected,
     DARK_TINTS.found,
 ];
@@ -297,10 +296,13 @@ impl Look {
                     None => colour,
                 };
                 for cell in &mut buffer.content {
-                    let reversed =
-                        token_of(cell.bg).is_some_and(|at| REVERSED_GROUNDS.contains(&TOKENS[at]));
-                    if reversed {
-                        cell.modifier.insert(Modifier::REVERSED);
+                    if let Some(at) = token_of(cell.bg) {
+                        let ground = TOKENS[at];
+                        if ground.same(DARK_TINTS.cursor) {
+                            cell.modifier.insert(Modifier::BOLD | Modifier::UNDERLINED);
+                        } else if REVERSED_GROUNDS.contains(&ground) {
+                            cell.modifier.insert(Modifier::REVERSED);
+                        }
                     }
                     cell.fg = reset(cell.fg);
                     cell.bg = reset(cell.bg);
@@ -390,7 +392,7 @@ fn is_box_drawing_only(symbol: &str) -> bool {
     !trimmed.is_empty()
         && trimmed
             .chars()
-            .all(|ch| matches!(ch, '\u{2500}'..='\u{257F}'))
+            .all(|ch| matches!(ch, '\u{2500}'..='\u{259F}'))
 }
 
 #[cfg(test)]
@@ -558,6 +560,34 @@ mod tests {
     }
 
     #[test]
+    fn colourless_distinguishes_cursor_from_selected_modifiers() {
+        let mut cursor_buf = painted(Style::new().fg(TEXT).bg(CURSOR));
+        Look::Colourless.recolour(&mut cursor_buf);
+        let cursor_cell = &cursor_buf[(0, 0)];
+        assert_eq!(
+            (cursor_cell.fg, cursor_cell.bg),
+            (Color::Reset, Color::Reset)
+        );
+        assert!(
+            cursor_cell
+                .modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+        assert!(!cursor_cell.modifier.contains(Modifier::REVERSED));
+
+        let mut selected_buf = painted(Style::new().fg(TEXT).bg(SELECTED));
+        Look::Colourless.recolour(&mut selected_buf);
+        let selected_cell = &selected_buf[(0, 0)];
+        assert_eq!(
+            (selected_cell.fg, selected_cell.bg),
+            (Color::Reset, Color::Reset)
+        );
+        assert!(selected_cell.modifier.contains(Modifier::REVERSED));
+        assert!(!selected_cell.modifier.contains(Modifier::UNDERLINED));
+        assert_ne!(cursor_cell.modifier, selected_cell.modifier);
+    }
+
+    #[test]
     fn a_colour_lune_did_not_pick_is_never_taken_for_a_moonlight_one() {
         let Color::Rgb(red, green, blue) = MUTE else {
             panic!("moonlight colours are rgb");
@@ -612,11 +642,10 @@ mod tests {
         assert_eq!(scheme_of_fgbg(""), None);
     }
 
-    fn floor(scheme: ColorScheme, contrast: Contrast) -> f64 {
-        match (scheme, contrast) {
-            (ColorScheme::Dark, Contrast::Standard) => 2.7,
-            (ColorScheme::Light, Contrast::Standard) => 4.5,
-            (_, Contrast::High) => 5.0,
+    fn floor(contrast: Contrast) -> f64 {
+        match contrast {
+            Contrast::Standard => moonlight::READABLE_CONTRAST_MIN,
+            Contrast::High => 5.0,
         }
     }
 
@@ -625,8 +654,12 @@ mod tests {
         for scheme in [ColorScheme::Dark, ColorScheme::Light] {
             for contrast in [Contrast::Standard, Contrast::High] {
                 let theme = Theme::of(scheme, contrast);
-                let floor = floor(scheme, contrast);
-                for tint in Tints::of(scheme, contrast).all() {
+                let floor = floor(contrast);
+                let tints = Tints::of(scheme, contrast);
+                let painted_raw = [tints.deleted, tints.cursor, tints.header];
+                for tint in tints.all() {
+                    let promoted = (scheme, contrast) == (ColorScheme::Dark, Contrast::Standard)
+                        && !painted_raw.contains(&tint);
                     for foreground in [
                         theme.text,
                         theme.mute,
@@ -638,11 +671,16 @@ mod tests {
                         theme.cyan,
                         theme.peach,
                     ] {
-                        let ratio = foreground.contrast(tint);
+                        let effective = if promoted {
+                            theme.readable_on(foreground, tint)
+                        } else {
+                            foreground
+                        };
+                        let ratio = effective.contrast(tint);
                         assert!(
                             ratio >= floor,
-                            "{foreground:?} on {tint:?} in {scheme:?} {contrast:?} is \
-                             {ratio:.2}:1, below {floor}:1"
+                            "{foreground:?} (effective {effective:?}) on {tint:?} in \
+                             {scheme:?} {contrast:?} is {ratio:.2}:1, below {floor}:1"
                         );
                     }
                 }
