@@ -6,6 +6,7 @@ struct TerminalControls: View {
     let font: TerminalFont
     @Binding var textSize: TerminalTextSize
     let scroll: ((Int32) -> Void)?
+    let paste: (() -> Void)?
 
     var body: some View {
         Menu("Terminal controls", systemImage: "ellipsis.circle") {
@@ -22,6 +23,11 @@ struct TerminalControls: View {
                     textSize = .automatic
                 }
                 .disabled(textSize.isAutomatic)
+            }
+            if let paste {
+                Section {
+                    Button("Paste", systemImage: "doc.on.clipboard", action: paste)
+                }
             }
             if let scroll {
                 Section("Scrollback") {
