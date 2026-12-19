@@ -53,7 +53,7 @@ const WIDTH_MIN: u16 = 60;
 
 const SYSTEM: NonEmpty<'static> = NonEmpty::try_new(
     "You brief a developer who is coming back to their desk after a break. They \
-     left Claude Code agents at work in lune's projects, and want to know at a glance how each \
+     left coding agents at work in lune's projects, and want to know at a glance how each \
      is doing. The notes you get say where each agent runs, its status and its branch, and end \
      with what its transcript said last. Write plain text for a terminal: no markdown, no \
      headings, no bold, no code fences. Say what each agent is working on and where it stands, \
@@ -157,6 +157,7 @@ pub struct Note {
     pub session: SessionName,
     pub view: TerminalKey,
     pub name: String,
+    pub harness: Option<Harness>,
     pub status: String,
     pub since: Option<SystemTime>,
     pub branch: Option<String>,
@@ -408,7 +409,14 @@ impl Note {
         });
         match told {
             Told::NoId => {
-                lines.push("Its transcript is unknown: Claude Code names none for it.".to_owned());
+                let line = match self.harness {
+                    Some(harness) => format!(
+                        "Its transcript is unknown: {} names none for it.",
+                        harness.program()
+                    ),
+                    None => "Its transcript is unknown: its harness names none for it.".to_owned(),
+                };
+                lines.push(line);
             }
             Told::NotFound => lines.push("Its transcript was not found.".to_owned()),
             Told::Unread(why) => lines.push(format!("Its transcript was not read: {why}")),
@@ -984,6 +992,7 @@ mod tests {
             session: named(session),
             view: terminal_key(view),
             name: name.to_owned(),
+            harness: Some(Harness::ClaudeCode),
             status: "idle".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH),
             branch: (view == 4).then(|| "feat/fold".to_owned()),
@@ -1116,7 +1125,7 @@ Sessions, in order: a, b
 Agent \"fold\" in session a
 Status: idle, for 3m
 Works in /w/a
-Its transcript is unknown: Claude Code names none for it.
+Its transcript is unknown: claude names none for it.
 
 Agent \"fold\" in session b
 Status: idle, for 3m
@@ -1143,7 +1152,7 @@ Its transcript was not found.
 Agent \"spare:7\" in session b
 Status: idle
 Works in /w/b
-Its transcript is unknown: Claude Code names none for it.
+Its transcript is unknown: claude names none for it.
 "
         );
     }
@@ -1186,6 +1195,7 @@ Its transcript is unknown: Claude Code names none for it.
             session: named("a"),
             view: terminal_key(n as u32 + 1),
             name: format!("agent {n}"),
+            harness: Some(Harness::ClaudeCode),
             status: "busy".to_owned(),
             since: None,
             branch: None,
@@ -1236,6 +1246,7 @@ Its transcript is unknown: Claude Code names none for it.
             session: named(session),
             view: terminal_key(view as u32 + 1),
             name,
+            harness: Some(Harness::ClaudeCode),
             status: "busy".to_owned(),
             since: None,
             branch: None,
@@ -1442,11 +1453,12 @@ Its transcript was not read: me@vps: luned did not answer in 6s
     #[test]
     fn a_brief_tells_of_an_agent_of_another_harness_without_its_transcript() {
         const PI: &str = "01a2215a-a12d-70e9-af3a-ec1a4e09cb88";
-        let of = |view: u32, name: &str, transcript: Transcript| Note {
+        let of = |view: u32, name: &str, harness: Option<Harness>, transcript: Transcript| Note {
             on: Machine::Local,
             session: named("a"),
             view: terminal_key(view),
             name: name.to_owned(),
+            harness,
             status: "idle".to_owned(),
             since: None,
             branch: None,
@@ -1457,10 +1469,12 @@ Its transcript was not read: me@vps: luned did not answer in 6s
             of(
                 1,
                 "fold",
+                Some(Harness::Codex),
                 Transcript::NotRead("Codex's rollouts are not read by luned yet"),
             ),
-            of(2, "tree", Transcript::Unnamed),
-            of(3, "pi", Transcript::Named(id(PI))),
+            of(2, "tree", Some(Harness::Antigravity), Transcript::Unnamed),
+            of(3, "pi", Some(Harness::Pi), Transcript::Named(id(PI))),
+            of(4, "other", None, Transcript::Unnamed),
         ];
         let brief = Brief::new(every(&["a"]), notes).expect("a brief");
         let unread = |_: &Machine, _: &Reading| {
@@ -1470,6 +1484,8 @@ Its transcript was not read: me@vps: luned did not answer in 6s
         let prompt = brief
             .prompt(&unread, SystemTime::now, NOTES_BYTES)
             .expect("a reading");
+        assert!(!SYSTEM.as_str().contains("Claude Code"));
+        assert!(!prompt.contains("Claude Code"));
         let notes = prompt.split_once("The notes:\n").expect("the notes").1;
         assert_eq!(
             notes,
@@ -1484,12 +1500,17 @@ Its transcript was not read: Codex's rollouts are not read by luned yet
 Agent \"tree\" in session a
 Status: idle
 Works in /w/a
-Its transcript is unknown: Claude Code names none for it.
+Its transcript is unknown: agy names none for it.
 
 Agent \"pi\" in session a
 Status: idle
 Works in /w/a
 Its transcript was not read: it was not found, and /p/sessions/--w--: Permission denied
+
+Agent \"other\" in session a
+Status: idle
+Works in /w/a
+Its transcript is unknown: its harness names none for it.
 "
         );
     }

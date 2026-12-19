@@ -11,7 +11,7 @@ final class Luned {
     private static let idsKey = "ids"
 
     private(set) var reaches: [Reach] = []
-    private(set) var model: Model?
+    private(set) var indexed: IndexedModel?
     private(set) var hasModel = false
     private(set) var waitingBadgeCount = 0
     private(set) var flowsBadgeCount = 0
@@ -75,6 +75,8 @@ final class Luned {
         input.watched.isEmpty ? nil : gathered(watched: input.watched, visits: input.visits)
     }
 
+    var model: Model? { indexed?.model }
+
     var hosts: [String] { reaches.map(\.host) }
 
     func add(_ named: String) throws {
@@ -94,12 +96,7 @@ final class Luned {
         lastReached[host] = nil
         ids[host] = nil
         keep()
-        if reaches.isEmpty {
-            gatherer?.cancel()
-            applyModel(nil)
-        } else {
-            gatherNow()
-        }
+        gatherNow()
     }
 
     func order(_ hosts: [String]) {
@@ -276,9 +273,7 @@ extension Luned {
     }
 
     private func applyModel(_ next: Model?) {
-        if !sameModel(model, next) {
-            model = next
-        }
+        indexed = next.map(IndexedModel.init)
         assignIfChanged(&hasModel, next != nil)
         assignIfChanged(
             &waitingBadgeCount, (next?.needs.count ?? 0) + (next?.inbox.count { $0.waits } ?? 0))
@@ -289,7 +284,7 @@ extension Luned {
     private func gatherNow() {
         if reaches.isEmpty {
             gatherer?.cancel()
-            applyModel(nil)
+            if indexed != nil { applyModel(nil) }
             return
         }
         gatherer?.runNow(makeGatherInput())

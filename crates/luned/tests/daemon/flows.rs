@@ -13,14 +13,14 @@ use crate::worktree::{cloned_as_wt, git};
 
 const SAID: &str = "The fix is in.";
 
-fn lune(host: &Host, from: &Path, args: &[&str]) -> Output {
+pub fn lune(host: &Host, from: &Path, args: &[&str]) -> Output {
     let mut lune = host.vars().command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
     lune.output().unwrap()
 }
 
-fn said(output: &Output) -> String {
+pub fn said(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "lune failed: {stderr}");
     String::from_utf8_lossy(&output.stdout).into_owned()
@@ -45,7 +45,7 @@ fn logged(host: &Host) -> String {
     fs::read_to_string(host.home.path().join(".local/state/lune/lune.log")).unwrap_or_default()
 }
 
-fn flow_stood(host: &Host, dir: &Path) -> String {
+pub fn flow_stood(host: &Host, dir: &Path) -> String {
     let status = lune(host, dir, &["flow", "status"]);
     format!(
         "lune flow status said:\n{}{}\nlune.log:\n{}",
@@ -526,7 +526,7 @@ fn a_step_that_runs_past_its_limit_raises_its_limit_and_resumes_the_same_session
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
 }
 
-fn head_oid(dir: &Path) -> String {
+pub fn head_oid(dir: &Path) -> String {
     let mut command = Command::new("git");
     luned::local_git(&mut command)
         .arg("-C")

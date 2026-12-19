@@ -474,6 +474,7 @@ pub struct HeldView {
     pub worktree: WorktreeId,
     pub terminal: Option<TerminalKey>,
     pub folder: Cwd,
+    pub ship_log: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -498,7 +499,7 @@ impl Local {
         &self,
         version: api::Version,
         remotes: Vec<api::Remote>,
-        unread_hosts: Option<u32>,
+        unread_hosts: u32,
         machine: Option<MachineId>,
         forwards: Vec<api::ActiveForward>,
     ) -> api::Host {
@@ -512,7 +513,7 @@ impl Local {
             issues: (*self.issues).clone(),
             unread_files: (*self.unread_files).clone(),
             remotes,
-            unread_hosts,
+            unread_hosts: Some(unread_hosts),
             sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
                 held: Some((*self.projects).clone()),
@@ -587,7 +588,7 @@ impl AllSnapshot {
         self.local.to_api(
             self.version.to_api(),
             remotes,
-            Some(unread_hosts),
+            unread_hosts,
             machine,
             forwards,
         )
@@ -614,17 +615,6 @@ impl LocalSnapshot {
     #[must_use]
     pub fn to_remote_api(&self, machine: Option<MachineId>) -> api::remote::Host {
         self.local.to_remote_api(machine)
-    }
-
-    #[must_use]
-    pub fn to_legacy_api(&self, machine: Option<MachineId>) -> api::Host {
-        self.local.to_api(
-            self.version.to_legacy_api(),
-            Vec::new(),
-            None,
-            machine,
-            Vec::new(),
-        )
     }
 
     #[cfg(test)]
@@ -2246,7 +2236,7 @@ impl Known {
         for project in projects.all() {
             for worktree in project.worktrees() {
                 for terminal in worktree.layout().terminals() {
-                    let (terminal, folder) = match self.terminals.get(&terminal.id().view()) {
+                    let (key, folder) = match self.terminals.get(&terminal.id().view()) {
                         Some(Located::Shown(Shown::Listed { key, cwd, .. })) => (
                             Some(*key),
                             cwd.clone()
@@ -2260,8 +2250,9 @@ impl Known {
                     };
                     held.push(HeldView {
                         worktree: worktree.id(),
-                        terminal,
+                        terminal: key,
                         folder,
+                        ship_log: terminal.is_ship_log(),
                     });
                 }
             }
@@ -2440,7 +2431,11 @@ impl Known {
                 let titled = titled.as_ref().map(Titled::to_api);
                 match program {
                     Program::Running { command, doing } => {
-                        let command = command.as_ref().map(|it| it.as_str().to_owned());
+                        let command = if terminal.is_ship_log() {
+                            terminal.name().map(|name| name.as_str().to_owned())
+                        } else {
+                            command.as_ref().map(|it| it.as_str().to_owned())
+                        };
                         let shell = doing.as_ref().map(Doing::to_api);
                         let state = State::Running(Running {
                             key: Some(api_key),
@@ -4837,9 +4832,6 @@ osc_7501_app = "opencode"
 
         let all_before = ask(&core, Command::HostAll).unwrap();
         let local_before = ask(&core, Command::HostLocal).unwrap();
-        let local_api = local_before.to_legacy_api(None);
-        assert_eq!(local_api.remotes, []);
-        assert_eq!(local_api.unread_hosts, None);
 
         let (all_tx, all_rx) = oneshot::channel();
         core.send(Command::WatchAll {
@@ -4901,9 +4893,7 @@ osc_7501_app = "opencode"
 
         let local_after = local_watch_rx.blocking_recv().unwrap();
         assert!(local_after.version.seq() > local_before.version.seq());
-        let local_after_api = local_after.to_legacy_api(None);
-        assert_eq!(local_after_api.remotes, []);
-        assert_eq!(local_after_api.unread_hosts, None);
+        let local_after_api = local_after.to_remote_api(None);
         assert_eq!(local_after_api.sayings.len(), 1);
     }
 

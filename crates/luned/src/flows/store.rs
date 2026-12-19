@@ -13,6 +13,7 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use tempfile::Builder as TempFileBuilder;
 
+use super::ship_log::SHIPS_DIR;
 use crate::log;
 use crate::state;
 
@@ -158,6 +159,11 @@ impl FlowStore {
         }
     }
 
+    #[must_use]
+    pub(crate) fn state_dir(&self) -> Option<PathBuf> {
+        self.dirs.as_ref().map(|dirs| dirs.state_dir.clone())
+    }
+
     pub fn run_dir(&self) -> Result<PathBuf, String> {
         let Some(dirs) = &self.dirs else {
             return Err("flow steps have no state folder to keep their files in".to_owned());
@@ -257,7 +263,7 @@ pub fn forget_in(folder: &Path) -> Result<(), String> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", file.display())),
     }
-    for dir in [RUN_DIR, PI_DIR] {
+    for dir in [RUN_DIR, PI_DIR, SHIPS_DIR] {
         let dir = folder.join(dir);
         match fs::remove_dir_all(&dir) {
             Ok(()) => {}

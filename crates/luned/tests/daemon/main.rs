@@ -51,6 +51,8 @@ mod resume;
 #[cfg(test)]
 mod say;
 #[cfg(test)]
+mod ships;
+#[cfg(test)]
 mod starts;
 #[cfg(test)]
 mod talk;

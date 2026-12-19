@@ -67,6 +67,9 @@ struct AskView: View {
                 LabeledProgressView("Waiting for Claude")
             }
         }
+        .announce(briefStatus.failure.map(Spoken.error))
+        .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
+        .announceNews(of: turns.last)
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
