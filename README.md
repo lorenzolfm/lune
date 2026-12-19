@@ -309,7 +309,9 @@ from this list takes you to its matching worktree on the selected machine.
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen). `v`/`V` enter Visual by character or line, `y` copies the
-selection over OSC52 and returns to Normal, and `Esc` leaves Visual.
+selection and returns to Normal, and `Esc` leaves Visual. Every copy goes over
+OSC52 and, unless lune runs over ssh, to the system clipboard too (`pbcopy`, or
+the first of `wl-copy`, `xclip` and `xsel` that works).
 
 ### Commands
 
