@@ -35,8 +35,11 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(_: Voiced, events: &Events) -> Result<Asking, jobs::Busy> {
-    models::fetch(&PINS, events, Event::Fetched, || Ok(()))
+pub fn fetch(voiced: Voiced, number: NonZeroU64, events: &Events) -> Result<Asking, jobs::Busy> {
+    let went = move |fetched| Event::Fetched { number, fetched };
+    models::fetch(&PINS, events, went, move || {
+        voiced::microphone_there(voiced)
+    })
 }
 
 pub struct Speech {

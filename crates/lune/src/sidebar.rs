@@ -4883,6 +4883,15 @@ impl Sidebar {
         self.state().agent.harness()
     }
 
+    #[must_use]
+    pub fn knows_of_no_projects(&self) -> bool {
+        let shelves = &self.state().shelves;
+        !shelves.is_empty()
+            && shelves
+                .iter()
+                .all(|shelf| shelf.kept().is_some_and(<[Known]>::is_empty))
+    }
+
     pub fn new(
         folds: Folds,
         news: News,
@@ -11407,6 +11416,7 @@ impl SidebarState {
                         session: listed.name.session().clone(),
                         view: view.key,
                         name: label(Some(agent), view),
+                        harness: agents::of(agent),
                         status: status_word(agent),
                         since: parse_status_since(agent).ok().flatten(),
                         branch,
@@ -16893,6 +16903,33 @@ mod tests {
             panic!("a clone");
         };
         &mut clone.worktrees
+    }
+
+    #[test]
+    fn no_projects_are_known_only_once_every_machine_lists_none() {
+        let far = |reached| Host {
+            remotes: vec![remote("nixos", reached)],
+            ..host(Vec::new(), Vec::new())
+        };
+        let one = || vec![session("x", 10, vec![view(1, 0, "/w/a", "fish")])];
+        let unkept = api::projects::Held::Unkept("its file does not read".to_owned());
+        let unread = Host {
+            projects: Some(api::Projects { held: Some(unkept) }),
+            ..host(Vec::new(), Vec::new())
+        };
+        let mut sidebar = fresh();
+        assert!(!sidebar.knows_of_no_projects(), "luned has said nothing");
+        for (heard, none) in [
+            (host(Vec::new(), Vec::new()), true),
+            (host(one(), Vec::new()), false),
+            (unread, false),
+            (far(up(Vec::new(), Vec::new())), true),
+            (far(up(one(), Vec::new())), false),
+            (far(Reached::Reaching(())), false),
+        ] {
+            sidebar.hear(heard);
+            assert_eq!(sidebar.knows_of_no_projects(), none);
+        }
     }
 
     #[test]
@@ -23901,6 +23938,7 @@ mod tests {
             session: older(),
             view: terminal_key(10, 1),
             name: "fold".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: Some("feat/brief".to_owned()),
@@ -24040,27 +24078,31 @@ mod tests {
 
         sidebar.light(Spot::Local(view_of("both", 10, 1)));
         type_in(&mut sidebar, " b");
-        let told = |id: u32, name: &str, cwd: &str, transcript| Note {
-            on: Machine::Local,
-            session: SessionName::parse("both").unwrap(),
-            view: terminal_key(10, id),
-            name: name.to_owned(),
-            status: "idle".to_owned(),
-            since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
-            branch: None,
-            cwd: cwd.to_owned(),
-            transcript,
-        };
+        let told =
+            |id: u32, name: &str, harness: Option<agents::Harness>, cwd: &str, transcript| Note {
+                on: Machine::Local,
+                session: SessionName::parse("both").unwrap(),
+                view: terminal_key(10, id),
+                name: name.to_owned(),
+                harness,
+                status: "idle".to_owned(),
+                since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
+                branch: None,
+                cwd: cwd.to_owned(),
+                transcript,
+            };
         let notes = vec![
             told(
                 1,
                 "other",
+                None,
                 "/w/a",
                 Transcript::NotRead("it runs in a harness this lune does not know"),
             ),
             told(
                 2,
                 "codex",
+                Some(agents::Harness::Codex),
                 "/w/b",
                 Transcript::Named(SessionId::parse(of_codex_id).unwrap()),
             ),
@@ -24091,6 +24133,7 @@ mod tests {
             session: name("main"),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,
@@ -24116,6 +24159,7 @@ mod tests {
             session: main(),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,

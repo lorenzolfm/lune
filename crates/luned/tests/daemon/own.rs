@@ -12,7 +12,7 @@ use lune_waits::{Awaited, Span, awaited, eventually, eventually_showing};
 use luned::mux::own::api::mux_client::MuxClient;
 use luned::mux::own::api::{self as mux_api, InfoRequest, InfoResponse, ListRequest, Listing};
 use luned::mux::own::server;
-use luned::{ALONE, PeerPid, ProcessExit, SWEEP};
+use luned::{ALONE, PeerPid, ProcessExit, SWEEP, release};
 #[cfg(target_os = "macos")]
 use luned::{
     MacosActiveState, MacosProcessState, MacosProcessStateError, MacosStartTime,
@@ -28,7 +28,7 @@ use tonic::transport::{Channel, Endpoint, Server, Uri};
 use tonic_prost::ProstCodec;
 
 use crate::demand::{self, says};
-use crate::host::{Daemon, Host, LUNED, Running, Slot, script, start, start_as};
+use crate::host::{Daemon, Host, LUNE, LUNED, Running, Slot, script, start, start_as};
 
 const STAND_IN_MUX: &str = "LUNE_TEST_STAND_IN_MUX_FOLDER";
 
@@ -1671,6 +1671,56 @@ fn kill_mux_clears_spawned_child_so_a_fresh_mux_can_spawn() {
     assert_ne!(second, third);
     let _stalled = owned.mux.stall();
     let _ = &owned.host;
+}
+
+fn doctored(host: &Host, name: &str) -> (bool, String) {
+    let output = host.vars().command(&LUNE).arg("doctor").output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    let mut lines = out
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>());
+    let line = lines.find(|words| words.get(1) == Some(&name));
+    let line = line.unwrap_or_else(|| panic!("doctor says nothing of {name}: {out}"));
+    (output.status.success(), line.join(" "))
+}
+
+#[test]
+fn lune_doctor_fails_on_a_lune_mux_that_does_not_answer_and_starts_none() {
+    let mut owned = Owned::new();
+    let (passes, said) = doctored(&owned.host, "lune-mux");
+    assert!(passes, "{said}");
+    assert!(said.starts_with("warn lune-mux not running at "), "{said}");
+    assert!(!owned.socket().exists(), "doctor starts no lune-mux");
+
+    let pid = owned.spawn_mux(|_| {});
+    let (passes, said) = doctored(&owned.host, "lune-mux");
+    assert!(passes, "{said}");
+    let runs = format!("ok lune-mux running ({}, pid {pid}, at ", release::said());
+    assert!(said.starts_with(&runs), "{said}");
+
+    let stalled = owned.mux.stall();
+    let (passes, said) = doctored(&owned.host, "lune-mux");
+    drop(stalled);
+    assert!(!passes, "{said}");
+    assert!(said.starts_with("error lune-mux "), "{said}");
+    assert!(said.contains("did not say its build"), "{said}");
+}
+
+#[test]
+fn lune_doctor_fails_only_on_a_luned_newer_than_it_can_talk_with() {
+    for (says, passes, label) in [
+        (demand::ahead("99.0.0"), false, "error"),
+        ("0.0.1".to_owned(), true, "warn"),
+        (demand::compatible("99.0.0"), true, "ok"),
+    ] {
+        let host = Host::new();
+        let mut other = demand::stand_in(&host, &says, None);
+        let (passed, said) = doctored(&host, "luned");
+        assert_eq!(passed, passes, "{said}");
+        assert!(said.starts_with(&format!("{label} luned ")), "{said}");
+        assert!(said.contains(&format!("pid {}", other.pid())), "{said}");
+        assert_eq!(other.exit_status(), None, "doctor stops no luned");
+    }
 }
 
 #[test]

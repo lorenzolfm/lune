@@ -452,7 +452,9 @@ impl Actor {
     }
 
     fn persist_and_push(&mut self) {
-        if let Err(why) = self.store.save(self.pacer.stored()) {
+        if (!self.store.has_persisted() || !self.pacer.matches_stored(self.store.entries()))
+            && let Err(why) = self.store.save(self.pacer.stored())
+        {
             self.troubles
                 .say(format!("orchestrator state not saved: {why}"));
         }

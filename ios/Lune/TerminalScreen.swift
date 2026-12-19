@@ -4,6 +4,7 @@ import UIKit
 
 struct TerminalInput {
     let typed: (String) -> Void
+    let pasted: () -> Void
     let deleted: () -> Void
     let scroll: (Int32) -> Void
     let keystrokes: UInt64
@@ -75,7 +76,11 @@ struct TerminalScreen: View {
                     }
                     .onTapGesture { typing = isActive && input != nil }
                     .accessibilityRepresentation {
-                        accessibilityContent(cell)
+                        accessibilityContent(
+                            cell,
+                            scrollToCursor: {
+                                reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
+                            })
                     }
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
@@ -141,37 +146,42 @@ struct TerminalScreen: View {
             .toolbar {
                 if isActive {
                     TerminalControls(
-                        grid: grid, font: font, textSize: $textSize, scroll: input?.scroll)
+                        grid: grid, font: font, textSize: $textSize,
+                        scroll: input?.scroll, paste: input?.pasted)
                 }
             }
             .background {
                 if let input {
-                    KeyInput(typing: $typing, typed: input.typed, deleted: input.deleted)
-                        .frame(width: 0, height: 0)
+                    KeyInput(
+                        typing: $typing, typed: input.typed,
+                        pasted: input.pasted, deleted: input.deleted
+                    )
+                    .frame(width: 0, height: 0)
                 }
             }
         }
     }
+}
 
+extension TerminalScreen {
     @ViewBuilder
-    private func accessibilityContent(_ cell: CGSize) -> some View {
+    private func accessibilityContent(
+        _ cell: CGSize,
+        scrollToCursor: @escaping () -> Void
+    ) -> some View {
         if voiceOverEnabled || switchControlEnabled {
-            lines(cell)
+            lines(cell, scrollToCursor: scrollToCursor)
         } else {
             Color.clear
                 .accessibilityElement()
                 .accessibilityLabel("Terminal")
                 .accessibilityActions {
-                    if input != nil {
-                        Button(typing ? "Hide keyboard" : "Show keyboard") {
-                            typing.toggle()
-                        }
-                    }
+                    terminalAccessibilityActions(scrollToCursor: scrollToCursor)
                 }
         }
     }
 
-    private func lines(_ cell: CGSize) -> some View {
+    private func lines(_ cell: CGSize, scrollToCursor: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(grid.rows.indices, id: \.self) { index in
                 Text(spoken(index))
@@ -180,16 +190,38 @@ struct TerminalScreen: View {
                         alignment: .leading
                     )
                     .accessibilityActions {
-                        if input != nil {
-                            Button(typing ? "Hide keyboard" : "Show keyboard") {
-                                typing.toggle()
-                            }
-                        }
+                        terminalAccessibilityActions(scrollToCursor: scrollToCursor)
                     }
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Terminal")
+    }
+
+    @ViewBuilder
+    private func terminalAccessibilityActions(scrollToCursor: @escaping () -> Void) -> some View {
+        if let input {
+            Button(typing ? "Hide keyboard" : "Show keyboard") {
+                typing.toggle()
+            }
+            Button("Paste", action: input.pasted)
+            if !grid.atOldest {
+                Button("Page up") {
+                    input.scroll(grid.halfPage)
+                }
+            }
+            if grid.scrolledBack > 0 {
+                Button("Page down") {
+                    input.scroll(-grid.halfPage)
+                }
+                Button("Jump to live output") {
+                    input.scroll(grid.toNow)
+                }
+            }
+        }
+        if grid.cursor != nil {
+            Button("Jump to cursor", action: scrollToCursor)
+        }
     }
 
     private func spoken(_ index: Int) -> String {
@@ -202,40 +234,62 @@ struct TerminalScreen: View {
     @ViewBuilder
     private var scrolledBack: some View {
         if grid.scrolledBack > 0 {
-            HStack(spacing: 8) {
-                Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
-                    .font(.caption)
-                if let input {
-                    Button {
-                        input.scroll(grid.halfPage)
-                    } label: {
-                        Label("Page up", systemImage: "chevron.up")
-                            .labelStyle(.iconOnly)
-                            .touchTarget()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    scrolledBackLabel
+                        .fixedSize()
+                    if let input {
+                        scrolledBackButtons(input)
                     }
-                    .disabled(grid.atOldest)
-                    Button {
-                        input.scroll(-grid.halfPage)
-                    } label: {
-                        Label("Page down", systemImage: "chevron.down")
-                            .labelStyle(.iconOnly)
-                            .touchTarget()
-                    }
-                    Button {
-                        input.scroll(grid.toNow)
-                    } label: {
-                        Text("Now")
-                            .font(.caption.bold())
-                            .touchTarget()
+                }
+                VStack(spacing: 4) {
+                    scrolledBackLabel
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let input {
+                        scrolledBackButtons(input)
                     }
                 }
             }
             .buttonStyle(.borderless)
             .font(.caption)
             .padding(.horizontal, 12)
-            .padding(.vertical, input == nil ? 6 : 0)
-            .background(Palette.surface, in: Capsule())
+            .padding(.vertical, input == nil ? 6 : 4)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 8)
             .padding(.top, 8)
+        }
+    }
+
+    private var scrolledBackLabel: some View {
+        Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
+            .font(.caption)
+    }
+
+    private func scrolledBackButtons(_ input: TerminalInput) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                input.scroll(grid.halfPage)
+            } label: {
+                Label("Page up", systemImage: "chevron.up")
+                    .labelStyle(.iconOnly)
+                    .touchTarget()
+            }
+            .disabled(grid.atOldest)
+            Button {
+                input.scroll(-grid.halfPage)
+            } label: {
+                Label("Page down", systemImage: "chevron.down")
+                    .labelStyle(.iconOnly)
+                    .touchTarget()
+            }
+            Button {
+                input.scroll(grid.toNow)
+            } label: {
+                Text("Now")
+                    .font(.caption.bold())
+                    .touchTarget()
+            }
         }
     }
 
@@ -260,6 +314,7 @@ struct TerminalScreen: View {
 struct KeyInput: UIViewRepresentable {
     @Binding var typing: Bool
     let typed: (String) -> Void
+    let pasted: () -> Void
     let deleted: () -> Void
 
     func makeUIView(context: Context) -> KeyField {
@@ -268,6 +323,7 @@ struct KeyInput: UIViewRepresentable {
 
     func updateUIView(_ field: KeyField, context: Context) {
         field.typed = typed
+        field.pasted = pasted
         field.deleted = deleted
         field.left = { typing = false }
         if typing && !field.isFirstResponder {
@@ -280,6 +336,7 @@ struct KeyInput: UIViewRepresentable {
 
 final class KeyField: UIView, UIKeyInput {
     var typed: (String) -> Void = { _ in }
+    var pasted: () -> Void = {}
     var deleted: () -> Void = {}
     var left: () -> Void = {}
     var autocorrectionType = UITextAutocorrectionType.no
@@ -300,6 +357,17 @@ final class KeyField: UIView, UIKeyInput {
 
     func deleteBackward() {
         deleted()
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            return UIPasteboard.general.hasStrings
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        pasted()
     }
 
     override func resignFirstResponder() -> Bool {
