@@ -188,7 +188,6 @@ private struct FlowRow: View {
     let now: Date
     let busy: Bool
     let perform: (FlowControl) -> Void
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack {
@@ -274,7 +273,7 @@ private struct FlowRow: View {
                 Text(detail)
                     .font(Palette.Typography.rowSubtitle)
                     .foregroundStyle(Palette.mute)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .adaptiveLineLimit(2)
             }
             Text("\(entry.project.name) · \(entry.machine)")
                 .font(Palette.Typography.metadata)

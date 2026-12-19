@@ -160,6 +160,7 @@ struct TalkHostMenu: View {
             HStack(spacing: 4) {
                 Text(current)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2)
                     .accessibilityHidden(true)
