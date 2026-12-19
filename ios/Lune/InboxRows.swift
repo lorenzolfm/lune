@@ -182,7 +182,6 @@ struct AgentRow: View {
     let askPlace: AskPlace?
     let onOpenTerminal: (TerminalPlace) -> Void
     let onAsk: (AskPlace) -> Void
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Group {
@@ -240,8 +239,7 @@ struct AgentRow: View {
             HStack(spacing: 7) {
                 StatusDot(tint: agent.mark.tint, status: agent.mark.words)
                     .accessibilityHidden(agent.mark.words == agent.status.words)
-                Text(agent.status.words)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                Text(agent.status.words).adaptiveLineLimit(2)
                 if agent.mark.isNews { NewDot() }
             }
             .font(Palette.Typography.rowSubtitle)

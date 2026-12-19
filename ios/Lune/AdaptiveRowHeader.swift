@@ -41,11 +41,17 @@ struct AdaptiveRowHeader<Title: View, Trailing: View>: View {
 }
 
 struct AdaptiveStack<Content: View>: View {
+    let alignment: VerticalAlignment
     let spacing: CGFloat?
     let content: Content
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    init(spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+    init(
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.alignment = alignment
         self.spacing = spacing
         self.content = content()
     }
@@ -54,7 +60,7 @@ struct AdaptiveStack<Content: View>: View {
         let layout =
             dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: Palette.Spacing.rowStack))
-            : AnyLayout(HStackLayout(spacing: spacing))
+            : AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
         layout { content }
     }
 }

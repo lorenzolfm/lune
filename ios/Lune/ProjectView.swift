@@ -219,7 +219,6 @@ private struct WorktreeHeader: View {
     let performFlow: (ProjectFlowAction) -> Void
     let closes: Bool
     let close: () -> Void
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack {
@@ -246,13 +245,13 @@ private struct WorktreeHeader: View {
                         .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.flow(flow.state))
                         .textCase(nil)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .adaptiveLineLimit(2)
                 } else if let why = worktree.flow.unread {
                     Label(why, systemImage: "exclamationmark.triangle")
                         .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .textCase(nil)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .adaptiveLineLimit(2)
                 }
             }
             Spacer()

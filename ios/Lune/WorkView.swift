@@ -274,12 +274,11 @@ private struct Marking<Number: WorkItemNumber>: View {
                     .accessibilityHidden(true)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    AdaptiveStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(number.label())
                             .font(.subheadline.monospaced())
                             .foregroundStyle(Palette.mute)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .adaptiveLineLimit(1)
                         Text(title)
                             .foregroundStyle(Palette.text)
                             .multilineTextAlignment(.leading)
