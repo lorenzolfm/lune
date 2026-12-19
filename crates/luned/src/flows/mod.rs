@@ -4193,6 +4193,11 @@ impl Actor {
             FlowEffect::RunRebase { worktree } => {
                 let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
+                let replacing = self
+                    .registry
+                    .get(worktree)
+                    .and_then(FlowRun::batch_pushed_head)
+                    .cloned();
                 self.spawn_github_worker(
                     worktree,
                     generation,
@@ -4200,7 +4205,7 @@ impl Actor {
                     worker_tx,
                     move || {
                         let outcome = match dir {
-                            Ok(dir) => ops::run_rebase_checked(&dir)?,
+                            Ok(dir) => ops::run_rebase_checked(&dir, replacing.as_ref())?,
                             Err(why) => lune_domain::flows::RebaseOutcome::Failed(why),
                         };
                         Ok(FlowEvent::RebaseFinished(outcome))
@@ -8917,11 +8922,6 @@ mod tests {
         git::scratch(&bot, &["commit", "-q", "-m", "main v3"]).unwrap();
         git::scratch(&bot, &["push", "-q", "origin", "main"]).unwrap();
 
-        git::scratch(&bot, &["switch", "-q", "feat"]).unwrap();
-        git::scratch(&bot, &["merge", "-q", "--no-edit", "main"]).unwrap();
-        git::scratch(&bot, &["push", "-q", "origin", "feat"]).unwrap();
-        let bot_same_tree = remote_feat();
-
         let behind = worker_done(
             &h,
             FlowEvent::PrSnapshot {
@@ -8940,6 +8940,11 @@ mod tests {
         else {
             unreachable!("next_operation matched RebaseFinished");
         };
+        git::scratch(&bot, &["switch", "-q", "feat"]).unwrap();
+        git::scratch(&bot, &["merge", "-q", "--no-edit", "main"]).unwrap();
+        git::scratch(&bot, &["push", "-q", "origin", "feat"]).unwrap();
+        let bot_same_tree = remote_feat();
+
         assert!(
             matches!(outcome, RebaseOutcome::Clean { new_head } if *new_head != bot_same_tree),
             "expected clean rebase distinct from bot merge commit, got {outcome:?}"
@@ -8986,6 +8991,85 @@ mod tests {
         assert!(detail.contains(bot_same_tree.as_str()), "{detail}");
         assert!(detail.contains(bot_diverged.as_str()), "{detail}");
         assert_eq!(git::head_oid(&work_dir).unwrap(), bot_same_tree);
+    }
+
+    #[test]
+    fn a_remote_that_moves_during_the_rebase_still_stops_the_push() {
+        use crate::git;
+        use lune_domain::flows::{MergeStateStatus, Mergeable, PrSnapshot, PrState};
+        use lune_protocol::github::{Checks, PullPage};
+
+        let peers = git::ScratchPeers::with_feat_behind_main();
+        let mut h = harnessed(land_spec());
+        let rooted = Rooted {
+            dir: peers.work_dir(),
+            project: project(1),
+            revision: Revision::default(),
+        };
+        h.actor
+            .start_flow(
+                wt(1),
+                rooted,
+                Some(&land_spec().name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let next_operation = |h: &mut Harnessed, matches_event: fn(&FlowEvent) -> bool| {
+            for _ in 0..8 {
+                let done = h.next_worker_done();
+                if let WorkerReport::Operation(ref event) = done.report
+                    && matches_event(event)
+                {
+                    return done;
+                }
+            }
+            panic!("expected worker event did not arrive");
+        };
+        let pushed = next_operation(&mut h, |e| matches!(e, FlowEvent::PushFinished { .. }));
+        h.actor.handle_worker_done(pushed, &h.worker_tx);
+
+        let behind = worker_done(
+            &h,
+            FlowEvent::PrSnapshot {
+                snapshot: PrSnapshot {
+                    location: location("feat"),
+                    url: PullPage::parse("https://github.com/lorenzolfm/lune/pull/90").unwrap(),
+                    state: PrState::Open,
+                    head_oid: peers.remote_feat(),
+                    base_name: "main".to_owned(),
+                    mergeable: Mergeable::Mergeable,
+                    merge_state: MergeStateStatus::Behind,
+                    checks: Some(Checks {
+                        pending: 0,
+                        failed: 0,
+                        passed: 1,
+                    }),
+                },
+                now_secs: 100,
+            },
+        );
+        let waiting_bot_head = peers.bot_commits("waiting.txt", "pushed in line\n");
+        h.actor.handle_worker_done(behind, &h.worker_tx);
+        let rebased = next_operation(&mut h, |e| matches!(e, FlowEvent::RebaseFinished(..)));
+
+        let late_bot_head = peers.bot_commits("late.txt", "pushed during the rebase\n");
+        assert_ne!(late_bot_head, waiting_bot_head);
+        h.actor.handle_worker_done(rebased, &h.worker_tx);
+        let refused = next_operation(&mut h, |e| matches!(e, FlowEvent::LeasePushFinished { .. }));
+        h.actor.handle_worker_done(refused, &h.worker_tx);
+
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("an unseen remote commit must pause, got {:?}", h.phase());
+        };
+        assert_eq!(paused.reason(), lune_domain::flows::PauseReason::PushFailed);
+        let detail = paused.detail().unwrap();
+        assert!(detail.contains(late_bot_head.as_str()), "{detail}");
+        assert_eq!(peers.remote_feat(), late_bot_head);
     }
 
     #[test]
@@ -9632,6 +9716,28 @@ mod tests {
             h.actor.registry.get(wt(1)).unwrap().batch_pushed_head(),
             Some(&oid('e')),
             "abandoned BatchStacked that already pushed must record stack_head so solo push can replace it"
+        );
+
+        h.actor.handle_worker_done(
+            WorkerDone {
+                worktree: wt(1),
+                generation: bumped_gen,
+                report: WorkerReport::Operation(FlowEvent::RebaseFinished(
+                    lune_domain::flows::RebaseOutcome::Diverged {
+                        local_head: oid('a'),
+                        remote_head: oid('e'),
+                    },
+                )),
+                slot: None,
+            },
+            &h.worker_tx,
+        );
+        assert!(
+            matches!(
+                h.actor.registry.get(wt(1)).unwrap().phase(),
+                FlowPhase::Landing(LandState::Rebasing { .. })
+            ),
+            "a rebase that met the abandoned stack must run again, not pause"
         );
 
         h.actor.handle_worker_done(
