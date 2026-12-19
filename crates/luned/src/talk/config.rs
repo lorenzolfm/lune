@@ -367,13 +367,13 @@ mod tests {
     #[test]
     fn separates_queue_warnings_from_unrelated_talk_warnings() {
         let general = parse_toml("[talk]\nbrief_at = \"bad\"\nunknown = 1\n");
-        assert!(general.queue_warnings.is_empty());
+        assert_eq!(general.queue_warnings, Vec::<String>::new());
         assert_eq!(general.general_warnings.len(), 2);
         assert_eq!(general.warnings.len(), 2);
 
         let queue_only = parse_toml("[talk]\nqueue_from = \"99:00\"\nqueue_free_gib = 0\n");
         assert_eq!(queue_only.queue_warnings.len(), 2);
-        assert!(queue_only.general_warnings.is_empty());
+        assert_eq!(queue_only.general_warnings, Vec::<String>::new());
 
         let mixed = parse_toml("[talk]\nbrief_at = \"bad\"\nqueue_min_percent = 101\n");
         assert_eq!(mixed.queue_warnings.len(), 1);

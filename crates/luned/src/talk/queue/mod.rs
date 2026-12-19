@@ -599,7 +599,7 @@ mod tests {
 
         let (first, _) = add_in(dir.path(), &repo, &remote(), day, &[num(1), num(2)]).unwrap();
         assert_eq!(first.added.len(), 2);
-        assert!(first.skipped.is_empty());
+        assert_eq!(first.skipped, Vec::new());
 
         let (second, _) = add_in(dir.path(), &repo, &remote(), day, &[num(2), num(3)]).unwrap();
         assert_eq!(second.added.len(), 1);
