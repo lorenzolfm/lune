@@ -1841,6 +1841,14 @@ mod tests {
             .count()
     }
 
+    #[cfg(target_os = "linux")]
+    fn lune_phone_threads_once_every_worker_is_up() -> usize {
+        lune_waits::eventually("every worker of the runtime is up", || {
+            let threads = lune_phone_thread_count();
+            (threads >= WORKERS).then_some(threads)
+        })
+    }
+
     #[test]
     fn all_cores_share_one_runtime_with_constant_workers() {
         let patience = NonZeroDuration::new(Duration::from_millis(50)).unwrap();
@@ -1864,7 +1872,7 @@ mod tests {
             assert_eq!(core.handle.metrics().num_workers(), WORKERS);
         }
         #[cfg(target_os = "linux")]
-        assert_eq!(lune_phone_thread_count(), WORKERS);
+        assert_eq!(lune_phone_threads_once_every_worker_is_up(), WORKERS);
 
         drop(network_cores);
         drop(socket_cores);
@@ -1876,7 +1884,7 @@ mod tests {
             assert_eq!(core.handle.id(), shared_id);
         }
         #[cfg(target_os = "linux")]
-        assert_eq!(lune_phone_thread_count(), WORKERS);
+        assert_eq!(lune_phone_threads_once_every_worker_is_up(), WORKERS);
     }
 
     #[test]
@@ -1900,8 +1908,8 @@ mod tests {
         assert_eq!(first.id(), second.id());
     }
 
-    #[tokio::test]
-    async fn dropping_one_core_aborts_its_watch_while_another_keeps_running() {
+    #[test]
+    fn dropping_one_core_aborts_its_watch_while_another_keeps_running() {
         use std::sync::mpsc as std_mpsc;
 
         struct WatchProbe {
@@ -1957,21 +1965,23 @@ mod tests {
             dropped: Mutex::new(Some(second_drop_tx)),
         }));
 
-        first_lost_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("first core watch must run on shared runtime");
-        second_lost_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second core watch must run on shared runtime");
+        let () = lune_waits::heard(
+            "the first core's watch runs on the shared runtime",
+            &first_lost_rx,
+        );
+        let () = lune_waits::heard(
+            "the second core's watch runs on the shared runtime",
+            &second_lost_rx,
+        );
 
         drop(first);
-        first_drop_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("dropping first core must abort its watch task");
+        let () = lune_waits::heard("dropping the first core ends its watch", &first_drop_rx);
 
-        let rpc_result = second.on_runtime(async { Ok(42_u32) }).await;
+        let rpc_result = second
+            .handle
+            .block_on(second.on_runtime(async { Ok(42_u32) }));
         assert_eq!(rpc_result, Ok(42));
-        let brief = second.talk_brief(None).await;
+        let brief = second.handle.block_on(second.talk_brief(None));
         assert!(matches!(brief, Err(Unanswered::InDoubt { .. })));
         assert!(
             held(&second.watching)
@@ -1986,12 +1996,14 @@ mod tests {
             lost: Mutex::new(restarted_lost_tx),
             dropped: Mutex::new(Some(restarted_drop_tx)),
         }));
-        restarted_lost_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second core must keep watching on shared runtime after first dropped");
+        let () = lune_waits::heard(
+            "the second core watches again after the first is dropped",
+            &restarted_lost_rx,
+        );
         second.stop();
-        restarted_drop_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("stopping second core must abort its watch task");
+        let () = lune_waits::heard(
+            "stopping the second core ends its watch",
+            &restarted_drop_rx,
+        );
     }
 }

@@ -1729,6 +1729,7 @@ dependencies = [
  "hyper-util",
  "lune-domain",
  "lune-protocol",
+ "lune-waits",
  "prost",
  "prost-types",
  "tokio",
