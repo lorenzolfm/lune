@@ -402,7 +402,28 @@ pub struct WorktreeAgent {
     pub pid: u32,
     pub key: TerminalKey,
     pub label: String,
-    pub status: String,
+    pub status: AgentStatus,
+}
+
+impl WorktreeAgent {
+    #[must_use]
+    pub const fn send_warning(&self) -> Option<&'static str> {
+        match self.status {
+            AgentStatus::Working => {
+                Some("Selected agent is busy — sending will write to its active terminal.")
+            }
+            AgentStatus::Blocked { .. } => {
+                Some("Selected agent is waiting on you — sending may answer what it asked.")
+            }
+            AgentStatus::Idle
+            | AgentStatus::Stopped
+            | AgentStatus::Done { .. }
+            | AgentStatus::Error { .. }
+            | AgentStatus::Shell
+            | AgentStatus::Other(_)
+            | AgentStatus::Unreported => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -6751,7 +6772,7 @@ impl SidebarState {
                     pid: agent.pid,
                     key: view.key,
                     label: label(Some(agent), view),
-                    status: status_word(agent),
+                    status: AgentStatus::of_api(agent),
                 });
             }
         }
