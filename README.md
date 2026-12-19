@@ -364,12 +364,21 @@ and macOS, checks the iOS app when its inputs change, and builds the release
 on pushes to `main`.
 
 ```sh
-nix develop          # the pinned toolchain, and `dev`
+nix develop          # the pinned toolchain, `dev`, and automatic pre-commit hooks
 dev help             # every recipe
+dev fmt --check      # check Rust, Nix, and Proto formatting (`dev fmt` fixes it)
 dev install          # build this checkout into ~/.cargo/bin, and end luned for lune to start yours
 dev test             # the tests, on nextest
 dev clippy && dev lint
 ```
+
+Entering `nix develop` (or `direnv` via `.envrc`) runs `dev hooks install`, setting
+local Git `core.hooksPath` to a Nix-built `pre-commit` hook that runs `dev fmt --check`
+and `dev lint` on every commit (including in `wt` worktrees and plain shells outside
+`nix develop`). Existing custom `core.hooksPath` settings are preserved with a warning
+until you run `dev hooks install --force`, and client-side hooks already in `.git/hooks`
+still run. Use `dev hooks status`, `dev hooks run`, or
+`dev hooks uninstall` to inspect, trigger, or remove the hook.
 
 Dev builds keep line tables, so panics and backtraces name the file and line,
 but no local variables. For a debugger, the `debugger` profile builds with full

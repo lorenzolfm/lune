@@ -1,8 +1,10 @@
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
 
 use lune_mux::api;
+use lune_mux::folder::{LOCK, SOCKET};
 use rustix::process::{Pid, test_kill_process};
 
 use crate::host::{LUNE_MUX, Server, listed, new_terminal, run, script, shell, size, watched_end};
@@ -41,6 +43,31 @@ fn it_listens_only_in_the_one_absolute_folder_it_is_given() {
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(said.contains(why), "{arguments:?}: {said}");
     }
+}
+
+#[test]
+fn it_refuses_a_folder_that_is_not_yours_alone() {
+    let (linked, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let symlink_folder = linked.path().join("lune");
+    symlink(elsewhere.path(), &symlink_folder).unwrap();
+    let open = tempfile::tempdir().unwrap();
+    let open_folder = open.path().join("lune");
+    fs::create_dir(&open_folder).unwrap();
+    fs::set_permissions(&open_folder, Permissions::from_mode(0o755)).unwrap();
+
+    for (folder, why) in [
+        (&symlink_folder, "is not a folder of yours alone"),
+        (&open_folder, "is open to other users"),
+    ] {
+        let output = Command::new(LUNE_MUX).arg(folder).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+    assert!(!elsewhere.path().join(SOCKET).exists());
+    assert!(!elsewhere.path().join(LOCK).exists());
+    assert!(!open_folder.join(SOCKET).exists());
+    assert!(!open_folder.join(LOCK).exists());
 }
 
 #[test]
