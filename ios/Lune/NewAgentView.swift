@@ -178,7 +178,9 @@ struct NewAgentView: View {
             }
         }
     }
+}
 
+extension NewAgentView {
     @ViewBuilder
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 8) {
