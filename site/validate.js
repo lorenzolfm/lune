@@ -499,6 +499,10 @@ const CONTROL_BORDER_TOKENS = ["--control-border", ...CONTROL_BORDER_SURFACES];
 const CONTROL_BORDER_SELECTORS = [".install-bar", ".chapter-dot", ".mode-tab"];
 const BORDER_COLOR_PROPERTY = /^border(?:-(?:top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?))?(?:-color)?$/;
 const CONTROL_BORDER_VALUE = /^(?:[\w.]+\s+)*var\(\s*--control-border\s*\)$/;
+const KEYFRAME_PRELUDE = /^@(?:-webkit-)?keyframes\s+(?:"([^"]+)"|'([^']+)'|([^\s{]+))$/i;
+const CHAPTER_REVEAL_CLASSES = ["story-chapter", "chapter-copy", "chapter-stage"];
+const FALLBACK_CHAPTER_SELECTOR =
+  /body\s*\[\s*data-scroll-fallback\s*=\s*(?:"true"|'true'|true)\s*\][^,]*(?:\.story-chapter|\.chapter-copy|\.chapter-stage)/i;
 
 function parseCssDeclaration(statement) {
   const colon = statement.indexOf(":");
@@ -694,6 +698,80 @@ function validateControlBorderUse(blocks) {
   }
 }
 
+function assertFullOpacity(declarations, context) {
+  for (const { property, value } of declarations) {
+    if (property !== "opacity") continue;
+    const raw = value.replace(/\s*!important\s*$/i, "").trim();
+    let numeric = Number.NaN;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)%$/.test(raw)) {
+      numeric = Number(raw.slice(0, -1)) / 100;
+    } else if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) {
+      numeric = Number(raw);
+    }
+    assert(
+      Number.isFinite(numeric) && numeric >= 1,
+      "chapter reveal opacity must not be below 1 in " + context + ": " + raw
+    );
+  }
+}
+
+function keyframeNameFromPrelude(prelude) {
+  const match = KEYFRAME_PRELUDE.exec(prelude);
+  return match ? (match[1] ?? match[2] ?? match[3]) : null;
+}
+
+function selectsChapterElement(selector, className) {
+  const target = selector.trim().split(/[\s>+~]+/).pop();
+  return !target.includes("::") && new RegExp("\\." + className + "(?![\\w-])").test(target);
+}
+
+function validateChapterRevealOpacity(blocks) {
+  const keyframes = new Map();
+  const styleRules = [];
+  for (const block of blocks) {
+    const parentKeyframe = keyframeNameFromPrelude(block.ancestors[block.ancestors.length - 1] ?? "");
+    if (parentKeyframe) {
+      if (!keyframes.has(parentKeyframe)) keyframes.set(parentKeyframe, []);
+      keyframes.get(parentKeyframe).push(block);
+    } else if (!block.prelude.startsWith("@")) {
+      styleRules.push(block);
+    }
+  }
+
+  const styledClasses = new Set();
+  const checkedKeyframes = new Set();
+  for (const { prelude, declarations } of styleRules) {
+    const selectors = prelude.split(",");
+    const chapterClasses = CHAPTER_REVEAL_CLASSES.filter((className) =>
+      selectors.some((selector) => selectsChapterElement(selector, className))
+    );
+    for (const className of chapterClasses) styledClasses.add(className);
+    if (chapterClasses.length > 0 || FALLBACK_CHAPTER_SELECTOR.test(prelude)) {
+      assertFullOpacity(declarations, prelude);
+    }
+    const hasViewTimeline = declarations.some(({ property, value }) =>
+      property === "animation-timeline" && /\bview\s*\(/i.test(value)
+    );
+    if (chapterClasses.length === 0 && !hasViewTimeline) continue;
+    for (const { property, value } of declarations) {
+      if (property !== "animation" && property !== "animation-name") continue;
+      for (const token of value.replace(/\s*!important\s*$/i, "").split(/[\s,]+/)) {
+        const name = token.replace(/^["']|["']$/g, "");
+        if (keyframes.has(name)) checkedKeyframes.add(name);
+      }
+    }
+  }
+
+  for (const className of CHAPTER_REVEAL_CLASSES) {
+    assert(styledClasses.has(className), "missing chapter style rule for ." + className);
+  }
+  for (const name of checkedKeyframes) {
+    for (const frame of keyframes.get(name)) {
+      assertFullOpacity(frame.declarations, "@keyframes " + name);
+    }
+  }
+}
+
 function validateCss(root) {
   const css = fs.readFileSync(siteFile(root, "/styles.css"), "utf8");
   assert(css.trim(), "empty styles.css");
@@ -705,6 +783,7 @@ function validateCss(root) {
   }
   validateControlBorderContrast(blocks);
   validateControlBorderUse(blocks);
+  validateChapterRevealOpacity(blocks);
 }
 
 function siteFile(root, pathname) {

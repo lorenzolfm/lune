@@ -822,7 +822,7 @@ fn the_daemon_says_the_folder_it_reads_claude_code_s_sessions_in() {
     assert_eq!(reads.as_deref(), Some(claude.as_os_str().as_bytes()));
 }
 
-fn stand_in(host: &Host, version: &str, says: Option<u32>) -> Running {
+pub fn stand_in(host: &Host, version: &str, says: Option<u32>) -> Running {
     let mut command = stand_in_command(host, version);
     if let Some(pid) = says {
         command.env(STAND_IN_PID, pid.to_string());

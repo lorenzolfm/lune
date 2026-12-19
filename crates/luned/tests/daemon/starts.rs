@@ -859,8 +859,8 @@ fn a_luned_that_does_not_start_is_started_once_a_second_at_the_most() {
     let dir = work_in(&owned, "work");
     let mut window = Window::running(lune_at(&program, owned.host.vars(), &dir.path));
     eventually("lune shows work", || shown(&owned, &dir.path));
-    owned.stop_daemon();
     let began = Began::now();
+    owned.stop_daemon();
     let starts = || {
         fs::read_to_string(&started)
             .unwrap_or_default()

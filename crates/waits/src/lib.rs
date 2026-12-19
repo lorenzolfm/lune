@@ -265,6 +265,12 @@ pub fn never<T: Debug>(what: &str, check: impl FnMut() -> Option<T>) {
     through(QUIETLY, what, check);
 }
 
+pub fn goes_quiet<T>(what: &str, mut check: impl FnMut() -> Option<T>) {
+    eventually(what, || {
+        seen_within(QUIETLY, &mut check).is_none().then_some(())
+    });
+}
+
 pub fn through<T: Debug>(span: Span, what: &str, check: impl FnMut() -> Option<T>) {
     if let Some(found) = seen_within(span, check) {
         panic!("{what}: {found:?}");

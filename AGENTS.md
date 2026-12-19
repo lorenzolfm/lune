@@ -52,6 +52,14 @@ docker build site
 - Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`.
 - Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
 
+## Pull Request Platform Validation
+
+Ready-for-review pull requests run `garimpo / all` (`x86_64-linux`) alongside `.github/workflows/ci.yml`, which runs `daemon` on `ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-darwin`), runs `ios` on `xcode-27` for in-repository pull requests touching iOS inputs, and reports the combined `platforms` check. Draft pull requests skip `daemon` and `ios` and report `platforms (draft)` instead of `platforms` until marked ready for review, and docs-only pull requests pass `platforms` immediately.
+
+- Run `nix build .#checks.<system>.luned` (for example `nix build .#checks.aarch64-darwin.luned` or `nix build .#checks.aarch64-linux.luned`) to verify daemon builds and tests locally for your platform.
+- Run `dev ios` on macOS to verify the iOS simulator build locally.
+- Run `dev ci` to inspect both `garimpo / all` and the GitHub Actions pull request run.
+
 ## `lune-comments` Guardrails
 
 `dev lint` and CI (`nix build .#checks.x86_64-linux.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:

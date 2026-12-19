@@ -58,6 +58,7 @@ struct ProjectView: View {
                         }
                     }
                 }
+                .refreshable { await luned.refresh() }
             } else {
                 let unavailable = copyText(key: .projectUnavailable)
                 ContentUnavailableView(
