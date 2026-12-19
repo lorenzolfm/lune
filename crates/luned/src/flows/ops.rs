@@ -2438,7 +2438,60 @@ pub fn snapshot_of_pulled(location: CheckoutLocation, pulled: Pulled) -> PrSnaps
     }
 }
 
-pub fn run_rebase_checked(dir: &Dir) -> Result<RebaseOutcome, RateLimitHit> {
+fn take_in_remote_head(
+    dir: &Dir,
+    branch: &NonDefaultBranch,
+    base: Option<&ShortBranch>,
+    replacing_head: Option<&GitOid>,
+) -> Result<git::RebaseStart, String> {
+    retried_while_transient(
+        || {
+            let local_head = git::head_oid(dir)?;
+            let start = git::reconcile_before_rebase(
+                dir,
+                branch.as_branch(),
+                &local_head,
+                base,
+                replacing_head,
+            )?;
+            if let git::RebaseStart::From(head) = &start
+                && *head != local_head
+            {
+                log::say(&format!(
+                    "flows {dir}: moved {branch} from {local_head} to remote head {head} before its rebase"
+                ));
+            }
+            Ok(start)
+        },
+        thread::sleep,
+    )
+}
+
+pub fn run_rebase_checked(
+    dir: &Dir,
+    replacing_head: Option<&GitOid>,
+) -> Result<RebaseOutcome, RateLimitHit> {
+    let start = match git::rebase_in_progress(dir) {
+        Ok(false) => refuse_default_branch(dir)
+            .and_then(|branch| take_in_remote_head(dir, &branch, None, replacing_head)),
+        Ok(true) => Err(format!(
+            "{dir} is in the middle of a rebase: finish it, or abort it, first"
+        )),
+        Err(why) => Err(why),
+    };
+    match start {
+        Ok(git::RebaseStart::From(_)) => {}
+        Ok(git::RebaseStart::Diverged {
+            local_head,
+            remote_head,
+        }) => {
+            return Ok(RebaseOutcome::Diverged {
+                local_head,
+                remote_head,
+            });
+        }
+        Err(why) => return Ok(RebaseOutcome::Failed(why)),
+    }
     match rebases::rebase_naming_onto_checked(dir, None)? {
         Ok(rebases::RebasedOnto { rebased, onto_ref }) => match &rebased.came {
             Came::Already => Ok(RebaseOutcome::Already),
@@ -2732,9 +2785,6 @@ pub fn stack_batch_checked(
     let Common::Of(leader_common) = git::common(leader_dir) else {
         return Ok(BatchStackOutcome::LeaderConflict);
     };
-    let Ok(leader_head) = git::head_oid(leader_dir) else {
-        return Ok(BatchStackOutcome::LeaderConflict);
-    };
 
     let ttl = github::client().pr_cache_ttl();
     let cache_max_age = if let Some(repo) = github::local_repository(leader_dir) {
@@ -2760,6 +2810,23 @@ pub fn stack_batch_checked(
         Err(GitHubError::Failed(why)) => return Ok(BatchStackOutcome::Failed(why)),
     };
 
+    if !still_current() {
+        return Ok(BatchStackOutcome::SoloFallback);
+    }
+    let leader_base = match ShortBranch::parse(&leader_snap.base_name) {
+        Ok(base) => base,
+        Err(why) => return Ok(BatchStackOutcome::Failed(why)),
+    };
+    let leader_head = match take_in_remote_head(
+        leader_dir,
+        &leader_branch,
+        Some(&leader_base),
+        replacing_head,
+    ) {
+        Ok(git::RebaseStart::From(head)) => head,
+        Ok(git::RebaseStart::Diverged { .. }) => return Ok(BatchStackOutcome::LeaderConflict),
+        Err(why) => return Ok(BatchStackOutcome::Failed(why)),
+    };
     let leader_remote_ok = replacing_head == Some(&leader_snap.head_oid)
         || git::tip_seen_by_branch(
             leader_dir,
@@ -2861,10 +2928,21 @@ pub fn stack_batch_checked(
             excluded.push(*rider_wt);
             continue;
         };
+        let rider_tip = match retried_while_transient(
+            || git::fetched_remote_standing(rider_dir, rider_branch.as_branch(), &rider_head),
+            thread::sleep,
+        ) {
+            Ok(git::RemoteStanding::Same | git::RemoteStanding::LocalAhead) => rider_head.clone(),
+            Ok(git::RemoteStanding::RemoteAhead(remote_head)) => remote_head,
+            Ok(git::RemoteStanding::Diverged(_)) | Err(_) => {
+                excluded.push(*rider_wt);
+                continue;
+            }
+        };
         let remote_integrated = git::tip_seen_by_branch(
             rider_dir,
             rider_branch.as_branch(),
-            &rider_head,
+            &rider_tip,
             &rider_snap.head_oid,
         )
         .unwrap_or(false);
@@ -2872,19 +2950,19 @@ pub fn stack_batch_checked(
             excluded.push(*rider_wt);
             continue;
         }
-        let Ok(rider_mb) = git::merge_base(leader_dir, &onto_oid, &rider_head) else {
+        let Ok(rider_mb) = git::merge_base(leader_dir, &onto_oid, &rider_tip) else {
             excluded.push(*rider_wt);
             continue;
         };
-        if rider_mb == rider_head {
+        if rider_mb == rider_tip {
             excluded.push(*rider_wt);
             continue;
         }
-        let Ok(Some(rider_tree)) = git::merge_tree(leader_dir, &rider_mb, &acc, &rider_head) else {
+        let Ok(Some(rider_tree)) = git::merge_tree(leader_dir, &rider_mb, &acc, &rider_tip) else {
             excluded.push(*rider_wt);
             continue;
         };
-        let rider_msg = batch_commit_message(rider_dir, &rider_head, &rider_snap.url);
+        let rider_msg = batch_commit_message(rider_dir, &rider_tip, &rider_snap.url);
         let next_commit = match git::commit_tree(leader_dir, &rider_tree, &acc, &rider_msg) {
             Ok(oid) => oid,
             Err(why) => return Ok(BatchStackOutcome::Failed(why)),
@@ -6057,6 +6135,250 @@ mod tests {
             check_review_fix(&worktree, &review_dir, &fix).is_err(),
             "check_review_fix must reject a commit not reachable from HEAD"
         );
+    }
+
+    fn files_at_head(dir: &Dir) -> String {
+        let said = git::scratch(dir.as_path(), &["ls-tree", "--name-only", "HEAD"]).unwrap();
+        String::from_utf8(said).unwrap()
+    }
+
+    #[test]
+    fn a_rebase_first_takes_in_a_bot_merge_of_main_and_lands_it() {
+        let peers = git::ScratchPeers::with_feat_behind_main();
+        let dir = peers.work_dir();
+        let bot_head = peers.bot_merges_main();
+
+        let RebaseOutcome::Clean { new_head } = run_rebase_checked(&dir, None).unwrap() else {
+            panic!("a fast-forwarded branch rebases cleanly");
+        };
+        assert_ne!(new_head, bot_head);
+        assert_eq!(push_force_with_lease(&dir, &new_head).unwrap(), new_head);
+        assert_eq!(peers.remote_feat(), new_head);
+    }
+
+    #[test]
+    fn a_rebase_first_takes_in_a_bot_commit_and_lands_it() {
+        let peers = git::ScratchPeers::with_feat_behind_main();
+        let dir = peers.work_dir();
+        peers.bot_commits("bot.txt", "a real fix\n");
+
+        let RebaseOutcome::Clean { new_head } = run_rebase_checked(&dir, None).unwrap() else {
+            panic!("a fast-forwarded branch rebases cleanly");
+        };
+        assert_eq!(push_force_with_lease(&dir, &new_head).unwrap(), new_head);
+        assert_eq!(peers.remote_feat(), new_head);
+        let files = files_at_head(&dir);
+        assert!(files.contains("bot.txt"), "{files}");
+        assert!(files.contains("feat.txt"), "{files}");
+    }
+
+    #[test]
+    fn a_rebase_keeps_local_commits_the_remote_lacks_and_rewrites_it_has_seen() {
+        let peers = git::ScratchPeers::with_feat_behind_main();
+        let dir = peers.work_dir();
+        peers.work_commits("local.txt", "not pushed\n");
+
+        assert!(matches!(
+            run_rebase_checked(&dir, None).unwrap(),
+            RebaseOutcome::Clean { .. }
+        ));
+        assert!(files_at_head(&dir).contains("local.txt"));
+
+        git::scratch(
+            dir.as_path(),
+            &["commit", "-q", "--amend", "-m", "reworded"],
+        )
+        .unwrap();
+        let reworded = git::head_oid(&dir).unwrap();
+        assert_eq!(
+            run_rebase_checked(&dir, None).unwrap(),
+            RebaseOutcome::Already
+        );
+        assert_eq!(git::head_oid(&dir).unwrap(), reworded);
+    }
+
+    #[test]
+    fn a_rebase_stops_on_diverged_heads_and_moves_neither() {
+        let peers = git::ScratchPeers::with_feat_behind_main();
+        let dir = peers.work_dir();
+        let local_head = peers.work_commits("local.txt", "not pushed\n");
+        let remote_head = peers.bot_commits("bot.txt", "a real fix\n");
+
+        assert_eq!(
+            run_rebase_checked(&dir, None).unwrap(),
+            RebaseOutcome::Diverged {
+                local_head: local_head.clone(),
+                remote_head: remote_head.clone(),
+            }
+        );
+        assert_eq!(git::head_oid(&dir).unwrap(), local_head);
+        assert_eq!(peers.remote_feat(), remote_head);
+        assert!(!git::rebase_in_progress(&dir).unwrap());
+
+        assert!(
+            matches!(
+                run_rebase_checked(&dir, Some(&remote_head)).unwrap(),
+                RebaseOutcome::Clean { .. }
+            ),
+            "a remote head the flow itself stacked there is replaced"
+        );
+    }
+
+    #[test]
+    fn a_batch_stacks_what_a_bot_pushed_and_leaves_out_a_diverged_rider() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const INNER: &str = "LUNE_TEST_STACK_BOT_PUSHES";
+        let rider = |id: u64, dir: &Dir| (WorktreeId::of(id).unwrap(), Ok(dir.clone()));
+        if let Some(root) = env::var_os(INNER) {
+            let root = PathBuf::from(root);
+            let dir_of = |name: &str| Dir::parse(root.join(name).to_str().unwrap()).unwrap();
+            let [leader, ahead, diverged] = ["feat-1", "feat-2", "feat-3"].map(dir_of);
+            let page = |number: u32| {
+                PullPage::parse(&format!("https://github.com/owner/repo/pull/{number}")).unwrap()
+            };
+            let ahead_head = git::head_oid(&ahead).unwrap();
+            let diverged_head = git::head_oid(&diverged).unwrap();
+
+            assert_eq!(
+                stack_batch_checked(&diverged, &page(3), &[rider(2, &ahead)], None, || true)
+                    .unwrap(),
+                BatchStackOutcome::LeaderConflict,
+                "a diverged leader goes on alone, where its rebase stops"
+            );
+
+            let outcome = stack_batch_checked(
+                &leader,
+                &page(1),
+                &[rider(2, &ahead), rider(3, &diverged)],
+                None,
+                || true,
+            )
+            .unwrap();
+            let BatchStackOutcome::Stacked {
+                stack_head,
+                leader_checkout,
+                included,
+                excluded,
+            } = outcome
+            else {
+                panic!("expected Stacked outcome: {outcome:?}");
+            };
+            assert_eq!(git::head_oid(&leader).unwrap(), leader_checkout.head);
+            let [(member, rider_checkout)] = included.as_slice() else {
+                panic!("only the rider that did not diverge is stacked: {included:?}");
+            };
+            assert_eq!(member.worktree, WorktreeId::of(2).unwrap());
+            assert_eq!(rider_checkout.head, ahead_head);
+            assert_eq!(excluded, vec![WorktreeId::of(3).unwrap()]);
+            assert_eq!(
+                git::head_oid(&ahead).unwrap(),
+                ahead_head,
+                "a rider's worktree stays where its flow knows it"
+            );
+            assert_eq!(git::head_oid(&diverged).unwrap(), diverged_head);
+            let files = git::scratch(
+                leader.as_path(),
+                &["ls-tree", "--name-only", stack_head.as_str()],
+            )
+            .unwrap();
+            let files = String::from_utf8(files).unwrap();
+            assert_eq!(
+                files.lines().collect::<Vec<_>>(),
+                ["base", "feat-1", "feat-1-bot", "feat-2", "feat-2-bot"]
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let origin = root.join("origin.git");
+        let bot = root.join("bot");
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let origin_str = origin.to_str().unwrap();
+        let commit = |at: &Path, file: &str| {
+            std::fs::write(at.join(file), file).unwrap();
+            git::scratch(at, &["add", file]).unwrap();
+            git::scratch(at, &["commit", "-q", "-m", file]).unwrap();
+            let head = git::scratch(at, &["rev-parse", "HEAD"]).unwrap();
+            String::from_utf8(head).unwrap().trim().to_owned()
+        };
+        git::scratch(&root, &["init", "--bare", "-q", "-b", "main", origin_str]).unwrap();
+        git::scratch(&root, &["clone", "-q", origin_str, bot.to_str().unwrap()]).unwrap();
+        commit(&bot, "base");
+        git::scratch(&bot, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        let mut views = String::new();
+        for number in 1..=3 {
+            let branch = format!("feat-{number}");
+            git::scratch(&bot, &["switch", "-q", "-c", &branch, "main"]).unwrap();
+            let seen_head = commit(&bot, &branch);
+            git::scratch(&bot, &["push", "-q", "-u", "origin", &branch]).unwrap();
+            let _ = writeln!(
+                views,
+                "{branch}) echo '{{\"state\":\"OPEN\",\"isDraft\":false,\
+                 \"url\":\"https://github.com/owner/repo/pull/{number}\",\
+                 \"baseRefName\":\"main\",\"headRefName\":\"{branch}\",\
+                 \"headRefOid\":\"{seen_head}\",\"mergeable\":\"MERGEABLE\",\
+                 \"mergeStateStatus\":\"BEHIND\"}}' ;;"
+            );
+        }
+        let leader = root.join("feat-1");
+        let leader_str = leader.to_str().unwrap();
+        git::scratch(
+            &root,
+            &["clone", "-q", "-b", "feat-1", origin_str, leader_str],
+        )
+        .unwrap();
+        for branch in ["feat-2", "feat-3"] {
+            let at = root.join(branch);
+            git::scratch(
+                &leader,
+                &["worktree", "add", "-q", at.to_str().unwrap(), branch],
+            )
+            .unwrap();
+        }
+        commit(&root.join("feat-3"), "feat-3-local");
+        for branch in ["feat-1", "feat-2", "feat-3"] {
+            git::scratch(&bot, &["switch", "-q", branch]).unwrap();
+            commit(&bot, &format!("{branch}-bot"));
+            git::scratch(&bot, &["push", "-q", "origin", branch]).unwrap();
+        }
+
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = api ]; then\n\
+                 echo '{{\"total_count\":0,\"check_suites\":[]}}'\n\
+                 exit 0\n\
+                 fi\n\
+                 case \"$(git branch --show-current)\" in\n\
+                 {views}\
+                 *) exit 2 ;;\n\
+                 esac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let current_path = env::var_os("PATH").unwrap_or_default();
+        let path =
+            env::join_paths(std::iter::once(bin).chain(env::split_paths(&current_path))).unwrap();
+        let ran = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "flows::ops::tests::a_batch_stacks_what_a_bot_pushed_and_leaves_out_a_diverged_rider",
+            ])
+            .env("PATH", path)
+            .env(INNER, &root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("1 passed"), "stdout:\n{stdout}");
     }
 
     #[test]

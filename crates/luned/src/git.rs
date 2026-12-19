@@ -322,6 +322,91 @@ impl Named {
 }
 
 #[cfg(test)]
+pub struct ScratchPeers {
+    folder: tempfile::TempDir,
+    work: PathBuf,
+    bot: PathBuf,
+    bare: PathBuf,
+}
+
+#[cfg(test)]
+impl ScratchPeers {
+    pub fn with_feat_behind_main() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(folder.path()).unwrap();
+        let peers = Self {
+            work: root.join("work"),
+            bot: root.join("bot"),
+            bare: root.join("origin.git"),
+            folder,
+        };
+        let bare = peers.bare.to_str().unwrap();
+        scratch(&root, &["init", "--bare", "-q", "-b", "main", bare]).unwrap();
+        scratch(&root, &["clone", "-q", bare, peers.work.to_str().unwrap()]).unwrap();
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("core.fsmonitor", "false"),
+        ] {
+            scratch(&peers.work, &["config", key, value]).unwrap();
+        }
+        Self::commits(&peers.work, "README", "v1\n");
+        scratch(&peers.work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&peers.work, &["switch", "-q", "-c", "feat"]).unwrap();
+        Self::commits(&peers.work, "feat.txt", "one\n");
+        scratch(&peers.work, &["push", "-q", "-u", "origin", "feat"]).unwrap();
+        scratch(&root, &["clone", "-q", bare, peers.bot.to_str().unwrap()]).unwrap();
+        Self::commits(&peers.bot, "README", "v2\n");
+        scratch(&peers.bot, &["push", "-q", "origin", "main"]).unwrap();
+        scratch(&peers.bot, &["switch", "-q", "feat"]).unwrap();
+        peers
+    }
+
+    fn commits(at: &Path, file: &str, text: &str) -> GitOid {
+        fs::write(at.join(file), text).unwrap();
+        scratch(at, &["add", file]).unwrap();
+        scratch(at, &["commit", "-q", "-m", file]).unwrap();
+        head_oid(&Dir::parse(at.to_str().unwrap()).unwrap()).unwrap()
+    }
+
+    pub fn work_dir(&self) -> Dir {
+        Dir::parse(self.work.to_str().unwrap()).unwrap()
+    }
+
+    pub fn work_commits(&self, file: &str, text: &str) -> GitOid {
+        Self::commits(&self.work, file, text)
+    }
+
+    pub fn bot_commits(&self, file: &str, text: &str) -> GitOid {
+        let head = Self::commits(&self.bot, file, text);
+        scratch(&self.bot, &["push", "-q", "origin", "feat"]).unwrap();
+        head
+    }
+
+    pub fn bot_merges_main(&self) -> GitOid {
+        scratch(&self.bot, &["merge", "-q", "--no-edit", "main"]).unwrap();
+        scratch(&self.bot, &["push", "-q", "origin", "feat"]).unwrap();
+        self.remote_feat()
+    }
+
+    pub fn remote_feat(&self) -> GitOid {
+        let said = scratch(
+            self.folder.path(),
+            &[
+                "--git-dir",
+                self.bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/feat",
+            ],
+        )
+        .unwrap();
+        GitOid::parse(String::from_utf8(said).unwrap().trim()).unwrap()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn scratch(dir: impl AsRef<OsStr>, args: &[&str]) -> Result<Vec<u8>, String> {
     let dir = dir.as_ref();
     assert!(!dir.is_empty(), "git scratch requires a working directory");
@@ -2548,6 +2633,29 @@ pub enum RemoteHeadCheck {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteStanding {
+    Same,
+    LocalAhead,
+    RemoteAhead(GitOid),
+    Diverged(GitOid),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RebaseStart {
+    From(GitOid),
+    Diverged {
+        local_head: GitOid,
+        remote_head: GitOid,
+    },
+}
+
+struct FetchedHead {
+    target: PushTarget,
+    tracking: PushTracking,
+    oid: GitOid,
+}
+
 const NO_WORKTREE_SIDE_EFFECTS: [(&str, &str); 2] =
     [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")];
 
@@ -3162,13 +3270,7 @@ fn adopt_same_tree_ref(
     })
 }
 
-pub fn reconcile_remote_head(
-    dir: &Dir,
-    branch: &ShortBranch,
-    local_head: &GitOid,
-    base_branch: Option<&ShortBranch>,
-) -> Result<RemoteHeadCheck, String> {
-    verify_clean_branch_at(dir, branch, local_head)?;
+fn fetch_pushed_head(dir: &Dir, branch: &ShortBranch) -> Result<FetchedHead, String> {
     let remote = push_remote(dir, branch)?;
     let target = PushTarget {
         remote,
@@ -3179,7 +3281,98 @@ pub fn reconcile_remote_head(
         TargetTracking::Mapped { tracking_ref, .. } => Some(tracking_ref.as_str()),
         TargetTracking::Unmapped => None,
     };
-    let remote_head = fetch_remote_branch(dir, &target.remote, &target.branch, tracking_ref)?;
+    let oid = fetch_remote_branch(dir, &target.remote, &target.branch, tracking_ref)?;
+    Ok(FetchedHead {
+        target,
+        tracking,
+        oid,
+    })
+}
+
+fn standing_of(
+    dir: &Dir,
+    branch: &ShortBranch,
+    local_head: &GitOid,
+    remote_head: &GitOid,
+    replacing_head: Option<&GitOid>,
+) -> Result<RemoteStanding, String> {
+    if remote_head == local_head {
+        return Ok(RemoteStanding::Same);
+    }
+    if replacing_head == Some(remote_head) {
+        return Ok(RemoteStanding::LocalAhead);
+    }
+    if is_ancestor(dir, local_head.as_str(), remote_head.as_str())? {
+        return Ok(RemoteStanding::RemoteAhead(remote_head.clone()));
+    }
+    if remote_head_seen_by_branch(dir, branch, local_head, remote_head)? {
+        return Ok(RemoteStanding::LocalAhead);
+    }
+    Ok(RemoteStanding::Diverged(remote_head.clone()))
+}
+
+pub fn fetched_remote_standing(
+    dir: &Dir,
+    branch: &ShortBranch,
+    local_head: &GitOid,
+) -> Result<RemoteStanding, String> {
+    let fetched = fetch_pushed_head(dir, branch)?;
+    standing_of(dir, branch, local_head, &fetched.oid, None)
+}
+
+pub fn reconcile_before_rebase(
+    dir: &Dir,
+    branch: &ShortBranch,
+    local_head: &GitOid,
+    base_branch: Option<&ShortBranch>,
+    replacing_head: Option<&GitOid>,
+) -> Result<RebaseStart, String> {
+    verify_clean_branch_at(dir, branch, local_head)?;
+    let fetched = fetch_pushed_head(dir, branch)?;
+    match standing_of(dir, branch, local_head, &fetched.oid, replacing_head)? {
+        RemoteStanding::Same | RemoteStanding::LocalAhead => {
+            Ok(RebaseStart::From(local_head.clone()))
+        }
+        RemoteStanding::RemoteAhead(_) | RemoteStanding::Diverged(_) => {
+            match reconcile_fetched_head(dir, branch, local_head, base_branch, fetched)? {
+                RemoteHeadCheck::SameAsLocal(head)
+                | RemoteHeadCheck::FastForwarded(head)
+                | RemoteHeadCheck::Adopted(head) => Ok(RebaseStart::From(head)),
+                RemoteHeadCheck::Diverged {
+                    local_head,
+                    remote_head,
+                } => Ok(RebaseStart::Diverged {
+                    local_head,
+                    remote_head,
+                }),
+            }
+        }
+    }
+}
+
+pub fn reconcile_remote_head(
+    dir: &Dir,
+    branch: &ShortBranch,
+    local_head: &GitOid,
+    base_branch: Option<&ShortBranch>,
+) -> Result<RemoteHeadCheck, String> {
+    verify_clean_branch_at(dir, branch, local_head)?;
+    let fetched = fetch_pushed_head(dir, branch)?;
+    reconcile_fetched_head(dir, branch, local_head, base_branch, fetched)
+}
+
+fn reconcile_fetched_head(
+    dir: &Dir,
+    branch: &ShortBranch,
+    local_head: &GitOid,
+    base_branch: Option<&ShortBranch>,
+    fetched: FetchedHead,
+) -> Result<RemoteHeadCheck, String> {
+    let FetchedHead {
+        target,
+        tracking,
+        oid: remote_head,
+    } = fetched;
     if remote_head == *local_head {
         if tracking.upstream == UpstreamConfig::None {
             track(dir, &target, &tracking.target)?;
