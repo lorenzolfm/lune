@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -78,6 +79,7 @@ impl<'a> Vars<'a> {
             "XDG_STATE_HOME",
             "TMPDIR",
             "HOME",
+            "ZDOTDIR",
             "CLAUDE_CONFIG_DIR",
             "GH_CONFIG_DIR",
             "GH_TOKEN",
@@ -113,9 +115,7 @@ impl<'a> Vars<'a> {
             }
         }
         if let Some(bin) = self.bin {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let paths = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path));
-            command.env("PATH", std::env::join_paths(paths).unwrap());
+            command.env("PATH", path_with(bin));
         }
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -127,6 +127,33 @@ impl<'a> Vars<'a> {
         }
         command.env("GIT_CONFIG_COUNT", GIT_CONFIG_OVERRIDES.len().to_string());
         command
+    }
+}
+
+fn path_with(bin: &Path) -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path));
+    std::env::join_paths(paths).unwrap()
+}
+
+fn shells_keep_path(home: &Path, bin: &Path) {
+    let path = path_with(bin);
+    let path = path.to_str().expect("the tests run with a UTF-8 PATH");
+    assert!(
+        !path.contains('\''),
+        "a PATH with a quote cannot be written in shell rc files: {path}"
+    );
+    let posix = format!("export PATH='{path}'\n");
+    let fish = format!("set -gx PATH (string split : '{path}')\n");
+    let fish_folder = home.join(".config/fish");
+    fs::create_dir_all(&fish_folder).unwrap();
+    let rcs = [
+        (home.join(".bashrc"), &posix),
+        (home.join(".zshrc"), &posix),
+        (fish_folder.join("config.fish"), &fish),
+    ];
+    for (rc, text) in rcs {
+        fs::write(rc, text).unwrap();
     }
 }
 
@@ -145,6 +172,14 @@ pub fn install(from: &Path, to: &Path) {
         to.display()
     );
 }
+
+static PATH_SH: LazyLock<PathBuf> = LazyLock::new(|| {
+    let path = std::env::var_os("PATH").expect("the tests run with a PATH");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("sh"))
+        .find(|sh| sh.is_file())
+        .expect("sh is on the PATH")
+});
 
 pub fn script(path: &Path, text: &str) {
     assert!(
@@ -165,7 +200,7 @@ pub fn script(path: &Path, text: &str) {
         .prefix(".script-")
         .tempfile_in(parent)
         .unwrap();
-    write!(source, "#!/bin/sh\n{text}").unwrap();
+    write!(source, "#!{}\n{text}", PATH_SH.display()).unwrap();
     let stage = tempfile::Builder::new()
         .prefix(".script-")
         .tempdir_in(parent)
@@ -183,6 +218,7 @@ pub fn shared_script(path: &Path, text: &str) {
 
 fn shared_copy(text: &str) -> PathBuf {
     let mut hasher = DefaultHasher::new();
+    PATH_SH.hash(&mut hasher);
     text.hash(&mut hasher);
     let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tools");
     let copy = tools.join(format!("{:016x}", hasher.finish()));
@@ -849,9 +885,11 @@ impl Host {
         lune_protocol::stamp!();
         let bin = tempfile::tempdir().unwrap();
         let gh = FakeGh::new(bin.path());
+        let home = tempfile::tempdir().unwrap();
+        shells_keep_path(home.path(), bin.path());
         Host {
             runtime: tempfile::tempdir().unwrap(),
-            home: tempfile::tempdir().unwrap(),
+            home,
             bin,
             gh,
         }

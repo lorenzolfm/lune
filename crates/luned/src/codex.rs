@@ -4,9 +4,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::SyncSender;
-use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use lune_domain::agent::codex::{Invocation, invocation};
 use lune_domain::agent::{Declared, Harness, Rung};
@@ -18,7 +16,6 @@ use serde::Deserialize;
 
 use crate::agent::{Agent, Name, Sighting, Source, terminal_or_trouble};
 use crate::codex_rollout::Rollouts;
-use crate::core::{self, Command};
 use crate::mux;
 use crate::process::{self, AgentId, AgentPid};
 use crate::resume::trust;
@@ -211,11 +208,12 @@ fn wrappers(pid: u32) -> Vec<u32> {
 
 type Inside = HashMap<u32, Vec<u32>>;
 
-fn inside_each() -> Inside {
-    let program = Harness::Codex.program();
-    let process::Mine { found, unreadable } = process::mine(&[((), program)]);
-    let found = found.iter().map(|found| found.id.pid);
-    let unreadable = unreadable.iter().map(|unreadable| unreadable.id.pid);
+fn inside_each(scanned: &process::Mine<()>) -> Inside {
+    let found = scanned.found.iter().map(|found| found.id.pid);
+    let unreadable = scanned
+        .unreadable
+        .iter()
+        .map(|unreadable| unreadable.id.pid);
     let mut running: Vec<u32> = found.chain(unreadable).collect();
     running.sort_unstable();
     running.truncate(SOURCE_AGENTS_MAX);
@@ -250,6 +248,11 @@ impl Threads {
             index: Index::default(),
             troubles: Troubles::default(),
         }
+    }
+
+    pub fn should_scan(&self, agents: &[Agent]) -> bool {
+        agents.iter().any(|agent| agent.harness == Harness::Codex)
+            || !matches!(self.codex.try_exists(), Ok(false))
     }
 
     fn locks(&mut self) -> Option<PathBuf> {
@@ -295,7 +298,10 @@ impl Threads {
             .collect();
         let locks = if codex.is_empty() { None } else { self.locks() };
         let sessions = match locks.as_deref() {
-            Some(locks) => self.held_sessions(Some(locks), &codex),
+            Some(locks) => {
+                let scanned = process::mine(&[((), Harness::Codex.program())]);
+                self.held_sessions(Some(locks), &codex, &scanned)
+            }
             None => Vec::new(),
         };
         let held = if sessions.is_empty() {
@@ -319,6 +325,7 @@ impl Threads {
         &mut self,
         locks: Option<&Path>,
         codex: &[&Agent],
+        scanned: &process::Mine<()>,
     ) -> Vec<(AgentId, SessionId)> {
         let mut inside: Option<Inside> = None;
         let mut sessions = Vec::with_capacity(codex.len());
@@ -334,7 +341,7 @@ impl Threads {
             let direct = locks.and_then(|locks| thread_in(locks, &self.files(pid)));
             let written = match (direct, locks) {
                 (None, Some(locks)) if wrapper => {
-                    let inside = inside.get_or_insert_with(inside_each);
+                    let inside = inside.get_or_insert_with(|| inside_each(scanned));
                     let inside = inside.get(&pid).map(Vec::as_slice);
                     self.wrapped(locks, inside.unwrap_or_default())
                 }
@@ -349,10 +356,14 @@ impl Threads {
         sessions
     }
 
-    pub fn discovered(&mut self, agents: &[Agent]) -> (Held, Vec<ReportedAgent>) {
+    pub fn discovered(
+        &mut self,
+        agents: &[Agent],
+        scanned: &process::Mine<()>,
+    ) -> (Held, Vec<ReportedAgent>) {
         let locks = self.locks();
-        let process::Mine { found, unreadable } = process::mine(&[((), Harness::Codex.program())]);
-        for process::Unreadable { id, why, .. } in unreadable.into_iter().take(SOURCE_AGENTS_MAX) {
+        let process::Mine { found, unreadable } = scanned;
+        for process::Unreadable { id, why, .. } in unreadable.iter().take(SOURCE_AGENTS_MAX) {
             self.troubles
                 .say(format!("codex ({}) is unread: {why}", id.pid));
         }
@@ -360,7 +371,7 @@ impl Threads {
         let mut discovered_pids: HashSet<AgentPid> = HashSet::new();
         for process::Found {
             id, argv, environ, ..
-        } in found.into_iter().take(SOURCE_AGENTS_MAX)
+        } in found.iter().take(SOURCE_AGENTS_MAX)
         {
             let Some(agent_pid) = AgentPid::new(id.pid) else {
                 continue;
@@ -392,10 +403,10 @@ impl Threads {
             let started_at = process::started(pid);
             let terminal = terminal_or_trouble(
                 agent_pid,
-                mux::own::terminal_in(&environ),
+                mux::own::terminal_in(environ),
                 &mut self.troubles,
             );
-            let candidate_id = AgentId::new(agent_pid, id.start);
+            let candidate_id = AgentId::new(agent_pid, id.start.clone());
             if discovered_pids.insert(agent_pid) {
                 candidates.push((candidate_id, cwd, started_at, terminal, session));
             }
@@ -410,7 +421,7 @@ impl Threads {
         let held_sessions = if remaining.is_empty() {
             Vec::new()
         } else {
-            self.held_sessions(locks.as_deref(), &remaining)
+            self.held_sessions(locks.as_deref(), &remaining, scanned)
         };
         if candidates.is_empty() && held_sessions.is_empty() {
             let _ = self.rollouts.observe(&[]);
@@ -512,40 +523,6 @@ fn build_held(
         );
     }
     held
-}
-
-pub fn follow(core: SyncSender<Command>, codex: PathBuf, sweep: Duration) -> io::Result<()> {
-    assert!(
-        !sweep.is_zero(),
-        "a sweep that takes no time asks the core without a rest"
-    );
-    thread::Builder::new()
-        .name("codex".to_owned())
-        .spawn(move || {
-            let mut threads = Threads::new(codex);
-            let mut told = Held::new();
-            let mut told_agents: Vec<ReportedAgent> = Vec::new();
-            loop {
-                let Some(agents) = core::ask(&core, Command::AllAgents) else {
-                    return;
-                };
-                let (now, now_agents) = threads.discovered(&agents);
-                if now != told {
-                    if core.send(Command::CodexThreads(now.clone())).is_err() {
-                        return;
-                    }
-                    told = now;
-                }
-                if now_agents != told_agents {
-                    if core.send(Command::CodexAgents(now_agents.clone())).is_err() {
-                        return;
-                    }
-                    told_agents = now_agents;
-                }
-                thread::sleep(sweep);
-            }
-        })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -880,7 +857,8 @@ mod tests {
         let child_pid = AgentPid::new(child.id()).unwrap();
         let mut threads = Threads::new(codex);
         let first = lune_waits::eventually("standalone codex is discovered", || {
-            let (_, reported) = threads.discovered(&[]);
+            let scanned = process::mine(&[((), Harness::Codex.program())]);
+            let (_, reported) = threads.discovered(&[], &scanned);
             reported
                 .into_iter()
                 .find(|entry| entry.seen().id.pid() == child_pid)
@@ -893,7 +871,9 @@ mod tests {
             pid: child_pid,
             ..agent(Harness::Codex)
         };
-        let (held_second, reported_second) = threads.discovered(std::slice::from_ref(&fed_back));
+        let scanned = process::mine(&[((), Harness::Codex.program())]);
+        let (held_second, reported_second) =
+            threads.discovered(std::slice::from_ref(&fed_back), &scanned);
         assert!(
             reported_second
                 .iter()

@@ -675,6 +675,7 @@ impl Luned {
             on: self.asked_on(),
             worktree: worktree.get(),
             control: control.into(),
+            harness: None,
         };
         let reply = self
             .ask(|daemon, patience| async move { daemon.control_flow(patience, request).await })?;

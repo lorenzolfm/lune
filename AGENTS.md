@@ -44,6 +44,12 @@ docker build site
 - To check a document root you already have, pass its path. For example, `node site/validate.js site` checks the working tree without building an image.
 - `docker build site` validates the static site container image build without pushing.
 
+## Repository Lint Rules
+
+- Run `nix build .#checks.x86_64-linux.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
+- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`.
+- Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
+
 ## `lune-comments` Guardrails
 
 `dev lint` and CI (`nix build .#checks.x86_64-linux.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:

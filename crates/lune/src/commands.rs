@@ -320,7 +320,13 @@ pub enum Command {
             help = "Run `lune flow start` in interactive mode instead of unattended"
         )]
         interactive: bool,
-        #[arg(long, value_enum, help = "Choose the harness for `lune flow start`")]
+        #[arg(
+            long,
+            value_enum,
+            help = "Choose the harness for `lune flow start`. With `resume` or `retry`, switch \
+                    a paused or failed flow to it and rerun its step there, keeping its stage, \
+                    pull request and counters; a running flow switches at its next step"
+        )]
         harness: Option<crate::step::StepHarness>,
         #[arg(
             long,
@@ -347,6 +353,23 @@ pub enum Command {
             help = "Step idle limit in seconds for `lune flow limit`"
         )]
         idle_secs: Option<u64>,
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "harness",
+            help = "With `resume --harness` or `retry --harness`, switch every active flow of \
+                    this project instead of the one on --dir"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            value_enum,
+            value_name = "HARNESS",
+            requires = "harness",
+            help = "With `resume --harness` or `retry --harness`, switch every active flow on \
+                    this harness instead of the one on --dir"
+        )]
+        from: Option<crate::step::StepHarness>,
     },
     #[command(
         about = "Delete the worktrees of a repository whose pull requests are merged, with their \
@@ -441,11 +464,14 @@ pub enum Command {
         stop: bool,
     },
     #[command(
+        args_conflicts_with_subcommands = true,
         about = "Say when the user last had a brief in lune's Talk view, its Claude Code \
                  session, whether it speaks its answers, and its folder, which lune keeps \
                  under its state directory"
     )]
     Talk {
+        #[command(subcommand)]
+        action: Option<crate::talk::Action>,
         #[arg(
             long,
             conflicts_with_all = ["open", "new"],
@@ -666,6 +692,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
         Command::Say { text, now, stop } => say(text.as_deref(), *now, *stop, folder),
         Command::Talk {
+            action: Some(action),
+            ..
+        } => action.run(folder),
+        Command::Talk {
+            action: None,
             briefed,
             open,
             new,
@@ -781,6 +812,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             skills,
             timeout_secs,
             idle_secs,
+            project,
+            from,
         } => flow::run(
             &flow::Args {
                 action: *action,
@@ -794,6 +827,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 skills: skills.clone(),
                 timeout_secs: *timeout_secs,
                 idle_secs: *idle_secs,
+                project: project.clone(),
+                from: *from,
             },
             folder,
         ),

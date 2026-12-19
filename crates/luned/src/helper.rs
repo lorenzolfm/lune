@@ -35,6 +35,12 @@ pub enum Helper {
         )]
         moved_off: bool,
         #[arg(
+            long,
+            conflicts_with = "moved_off",
+            help = "Refuse an existing worktree"
+        )]
+        fresh: bool,
+        #[arg(
             value_parser = Of::parse,
             value_name = "BRANCH",
             help = "The branch, or the link of a pull request on GitHub, with or without its \
@@ -74,9 +80,10 @@ impl Helper {
             Helper::Worktree {
                 repo,
                 moved_off,
+                fresh,
                 of,
             } => Dir::parse(&repo)
-                .and_then(|repo| links::worktree_made(&repo, &of, moved_off).map(Some)),
+                .and_then(|repo| links::worktree_made(&repo, &of, moved_off, fresh).map(Some)),
             Helper::Follow { dir } => {
                 Dir::parse(&dir).and_then(|dir| links::followed(&dir).map(|()| None))
             }

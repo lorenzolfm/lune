@@ -1,43 +1,65 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use lune_protocol::forwards::Port;
 
 use super::AgentPid;
 use std::ptr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
-use sysinfo::{Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use lune_protocol::process::{EXEC_STRINGS_BYTES_MAX, laid_in_procargs};
 use lune_protocol::program_resume::ProcessArgv;
 
 use super::{
-    CpuSpent, Found, Id, Mine, OPEN_FILES_MAX, ProcessMeta, SPURIOUS_WAKES_MAX, Start, Unended,
-    Unread, Unreadable, open_files_over, program_named, readable_fd,
+    CpuSpent, Found, Id, Mine, OPEN_FILES_MAX, ProcessMeta, SPURIOUS_WAKES_MAX, Start,
+    TREE_PROCESSES_MAX, Unended, Unread, Unreadable, open_files_over, program_named, readable_fd,
 };
 
 fn with<T>(pid: u32, refresh: ProcessRefreshKind, read: impl FnOnce(&Process) -> T) -> Option<T> {
-    let mut system = System::new();
+    static SELECTED: LazyLock<Mutex<System>> = LazyLock::new(|| Mutex::new(System::new()));
+
+    let mut system = SELECTED.lock().unwrap_or_else(PoisonError::into_inner);
     let pid = sysinfo::Pid::from_u32(pid);
+    if system.processes().len() == TREE_PROCESSES_MAX && system.process(pid).is_none() {
+        *system = System::new();
+    }
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, refresh);
+    assert!(system.processes().len() <= TREE_PROCESSES_MAX);
     system.process(pid).map(read)
+}
+
+fn start_at(seconds: u64) -> Option<Start> {
+    Start::spelled(lstart(i64::try_from(seconds).ok()?))
+}
+
+fn start_seconds(pid: u32) -> Option<u64> {
+    let native = Pid::from_raw(i32::try_from(pid).ok()?)?;
+    match bsd_info_including_zombie(native) {
+        Ok(Some(bsd)) if bsd.pbi_status != libc::SZOMB => Some(bsd.pbi_start_tvsec),
+        Err(ProcessStateError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
+            lune_macos_proc::kern_proc_start(native.as_raw_pid())
+                .ok()
+                .flatten()
+        }
+        Ok(_) | Err(_) => None,
+    }
 }
 
 #[must_use]
 pub fn start(pid: u32) -> Option<Start> {
-    let secs = with(pid, ProcessRefreshKind::nothing(), Process::start_time)?;
-    Start::spelled(lstart(i64::try_from(secs).ok()?))
+    start_at(start_seconds(pid)?)
 }
 
 #[must_use]
@@ -55,19 +77,17 @@ pub fn cpu_spent(pid: AgentPid) -> Option<CpuSpent> {
 
 #[must_use]
 pub fn started(pid: u32) -> Option<SystemTime> {
-    let secs = with(pid, ProcessRefreshKind::nothing(), Process::start_time)?;
+    let secs = start_seconds(pid)?;
     UNIX_EPOCH.checked_add(Duration::from_secs(secs.checked_add(1)?))
 }
 
 pub fn cwd(pid: u32) -> Result<PathBuf, Unread> {
-    let refresh = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
-    match with(pid, refresh, |process| process.cwd().map(Path::to_owned)) {
-        Some(Some(cwd)) => Ok(cwd),
-        Some(None) if exiting(pid) => Err(Unread::Gone),
-        Some(None) => Err(Unread::Failed(format!(
+    match lune_macos_proc::cwd(pid) {
+        Some(cwd) => Ok(cwd),
+        None if exiting(pid) => Err(Unread::Gone),
+        None => Err(Unread::Failed(format!(
             "macOS does not say where {pid} runs"
         ))),
-        None => Err(Unread::Gone),
     }
 }
 
@@ -355,7 +375,7 @@ fn exiting(pid: u32) -> bool {
 
 fn unread(pid: u32, error: &io::Error) -> Unread {
     let errno = Errno::from_io_error(error);
-    let ended = errno == Some(Errno::INVAL) && living_start(pid).is_none();
+    let ended = errno == Some(Errno::INVAL) && exiting(pid);
     if ended || errno == Some(Errno::SRCH) {
         Unread::Gone
     } else {
@@ -365,35 +385,38 @@ fn unread(pid: u32, error: &io::Error) -> Unread {
 
 #[must_use]
 pub(super) fn listed<P: Copy>(programs: &[(P, &str)]) -> Mine<P> {
-    let mut system = System::new();
-    let refresh = ProcessRefreshKind::nothing().with_user(UpdateKind::Always);
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    static TABLE: LazyLock<Mutex<System>> = LazyLock::new(|| Mutex::new(System::new()));
+
     let uid = rustix::process::getuid().as_raw();
+    let mut candidates = Vec::new();
+    {
+        let mut system = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+        for (pid, process) in system.processes() {
+            let name = process
+                .exe()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str);
+            if let Some(program) = name.and_then(|name| program_named(programs, name)) {
+                candidates.push((pid.as_u32(), program, process.start_time()));
+            }
+        }
+        assert!(candidates.len() <= system.processes().len());
+    }
     let mut seen = Mine::default();
-    for (pid, process) in system.processes() {
-        let Some(program) = process
-            .name()
-            .to_str()
-            .and_then(|name| program_named(programs, name))
-        else {
+    for (pid, program, seconds) in candidates {
+        let Some(bsd) = bsd_info(pid) else {
             continue;
         };
-        let mine = process.user_id().is_some_and(|it| **it == uid);
-        if !mine || process.status() == ProcessStatus::Zombie {
+        if !matches_candidate(&bsd, uid, seconds) {
             continue;
         }
-        let start = i64::try_from(process.start_time()).ok().map(lstart);
-        let Some(start) = start.and_then(Start::spelled) else {
+        let Some(start) = start_at(seconds) else {
             continue;
         };
-        let Some(false) = forked(pid.as_u32()) else {
-            continue;
-        };
-        let id = Id {
-            pid: pid.as_u32(),
-            start,
-        };
-        let read = procargs(pid.as_u32()).and_then(|procargs| {
+        let id = Id { pid, start };
+        let read = procargs(pid).and_then(|procargs| {
             let laid = laid_in_procargs(&procargs).map_err(unparsed)?;
             let environ = laid.environ().map_err(unparsed)?;
             Ok((laid.argv, environ))
@@ -418,23 +441,27 @@ pub(super) fn listed<P: Copy>(programs: &[(P, &str)]) -> Mine<P> {
 
 const PROC_FLAG_EXEC: u32 = 0x4000;
 
-fn forked(pid: u32) -> Option<bool> {
-    let pid = libc::pid_t::try_from(pid).ok()?;
-    let bsd = lune_macos_proc::bsd_info(pid).ok()??;
-    Some(bsd.pbi_flags & PROC_FLAG_EXEC == 0)
+fn matches_candidate(bsd: &libc::proc_bsdinfo, uid: u32, seconds: u64) -> bool {
+    bsd.pbi_ruid == uid
+        && bsd.pbi_start_tvsec == seconds
+        && bsd.pbi_flags & PROC_FLAG_EXEC != 0
+        && bsd.pbi_flags & PROC_FLAG_INEXIT == 0
 }
 
 pub(super) fn named(pid: u32) -> Option<String> {
-    let name = |process: &Process| process.name().to_str().map(str::to_owned);
-    with(pid, ProcessRefreshKind::nothing(), name)?
-}
-
-fn living_start(pid: u32) -> Option<Start> {
-    let living = |process: &Process| {
-        (process.status() != ProcessStatus::Zombie).then(|| process.start_time())
-    };
-    let secs = with(pid, ProcessRefreshKind::nothing(), living)??;
-    Start::spelled(lstart(i64::try_from(secs).ok()?))
+    match procargs(pid) {
+        Ok(bytes) if !bytes.is_empty() => {
+            let strings = bytes.get(size_of::<i32>()..)?;
+            let end = strings.iter().position(|&byte| byte == 0)?;
+            let exe = Path::new(OsStr::from_bytes(&strings[..end]));
+            exe.file_name()?.to_str().map(str::to_owned)
+        }
+        Err(Unread::Gone) => None,
+        Ok(_) | Err(Unread::Failed(_)) => Path::new(&lune_macos_proc::pid_exe(pid)?)
+            .file_name()?
+            .to_str()
+            .map(str::to_owned),
+    }
 }
 
 #[expect(
@@ -459,7 +486,8 @@ pub fn signalled(ids: &[Id], signal: Signal, wait: Duration) -> Vec<(Id, Unended
             left.push((id.clone(), Unended::Unsignalled(Errno::INVAL)));
             continue;
         };
-        if living_start(id.pid).as_ref() != Some(&id.start) {
+        let current = bsd_info(id.pid).and_then(|bsd| start_at(bsd.pbi_start_tvsec));
+        if current.as_ref() != Some(&id.start) {
             continue;
         }
         match kill_process(pid, signal) {
@@ -996,6 +1024,71 @@ fn civil(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_pid_is_rediscovered_under_its_new_executable() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("sh")
+            .args(["-c", "read -r line; exec cat"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let seen = |programs: &[(&str, &str)]| {
+            crate::process::mine(programs)
+                .found
+                .into_iter()
+                .find(|found| found.id.pid == pid)
+                .map(|found| found.id)
+        };
+        let shell = lune_waits::eventually("shell is cached", || {
+            seen(&[("sh", "sh"), ("bash", "bash")])
+        });
+        child.stdin.as_mut().unwrap().write_all(b"run\n").unwrap();
+        let cat =
+            lune_waits::eventually("exec changes the cached name", || seen(&[("cat", "cat")]));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(shell, cat);
+        assert_eq!(start(pid), None);
+    }
+
+    #[test]
+    fn launchd_starts_when_ps_says_though_its_bsd_info_is_refused() {
+        use std::process::Command;
+
+        let refused = Pid::from_raw(1).map(bsd_info_including_zombie);
+        assert!(matches!(
+            refused,
+            Some(Err(ProcessStateError::Io(error))) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let ps = Command::new("ps")
+            .env("TZ", "UTC")
+            .args(["-o", "lstart=", "-p", "1"])
+            .output()
+            .unwrap();
+        assert!(ps.status.success());
+        let said = String::from_utf8(ps.stdout).unwrap();
+        assert_eq!(start(1).as_ref().map(Start::as_str), Some(said.trim()));
+        let since = started(1).unwrap().duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(start_at(since.as_secs() - 1), start(1));
+    }
+
+    #[test]
+    fn cached_candidates_need_a_current_owner_start_and_exec() {
+        let mut bsd = bsd_info(std::process::id()).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let seconds = bsd.pbi_start_tvsec;
+        assert!(matches_candidate(&bsd, uid, seconds));
+        assert!(!matches_candidate(&bsd, uid.wrapping_add(1), seconds));
+        assert!(!matches_candidate(&bsd, uid, seconds + 1));
+        bsd.pbi_flags |= PROC_FLAG_INEXIT;
+        assert!(!matches_candidate(&bsd, uid, seconds));
+        bsd.pbi_flags &= !(PROC_FLAG_INEXIT | PROC_FLAG_EXEC);
+        assert!(!matches_candidate(&bsd, uid, seconds));
+    }
 
     #[expect(
         unsafe_code,
