@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -11,9 +11,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
-use lune_diff::viewer::{
-    CommentBatch, CommentBuffer, CommentId, CommentSide, InlineComment, LOCAL_COMMENTS_MAX,
-};
+use lune_diff::viewer::{CommentBatch, CommentBuffer, CommentId, CommentSide, LOCAL_COMMENTS_MAX};
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::said::Said;
 use luned::log;
@@ -371,12 +369,12 @@ mod populated {
     use std::ops::RangeInclusive;
 
     use lune_diff::patch::{FilePatch, FilePath, NonEmpty, Patch};
-    use lune_diff::viewer::{CommentAnchor, CommentBuffer, CommentSide, ExcerptBuffer, LineRange};
+    use lune_diff::viewer::{CommentAnchor, CommentSide, ExcerptBuffer, LineRange};
     use ratatui::layout::Rect;
 
     use super::{
-        FileRow, PanelRow, build_rows, resolve_anchor, row_anchor, row_at_body_offset,
-        row_visual_height,
+        CommentCache, FileRow, PanelRow, build_rows, resolve_anchor, row_anchor,
+        row_at_body_offset, row_visual_height,
     };
 
     #[derive(Debug)]
@@ -548,7 +546,7 @@ mod populated {
         pub(super) fn move_by(
             &mut self,
             patch: &Patch,
-            comments: &CommentBuffer,
+            comments: &CommentCache,
             delta: isize,
             body: Rect,
         ) {
@@ -558,14 +556,14 @@ mod populated {
             self.keep_visible(patch, comments, body);
         }
 
-        pub(super) fn jump_start(&mut self, patch: &Patch, comments: &CommentBuffer, body: Rect) {
+        pub(super) fn jump_start(&mut self, patch: &Patch, comments: &CommentCache, body: Rect) {
             self.cursor = 0;
             self.scroll = 0;
             self.selection_anchor = None;
             self.keep_visible(patch, comments, body);
         }
 
-        pub(super) fn jump_end(&mut self, patch: &Patch, comments: &CommentBuffer, body: Rect) {
+        pub(super) fn jump_end(&mut self, patch: &Patch, comments: &CommentCache, body: Rect) {
             self.cursor = self.entries.len() - 1;
             self.selection_anchor = None;
             self.keep_visible(patch, comments, body);
@@ -574,7 +572,7 @@ mod populated {
         pub(super) fn toggle_fold_at_cursor(
             &mut self,
             patch: &Patch,
-            comments: &CommentBuffer,
+            comments: &CommentCache,
             body: Rect,
         ) {
             let PanelRow::File(row) = self.current_row() else {
@@ -622,7 +620,7 @@ mod populated {
         pub(super) fn jump_file(
             &mut self,
             patch: &Patch,
-            comments: &CommentBuffer,
+            comments: &CommentCache,
             forward: bool,
             body: Rect,
         ) {
@@ -677,7 +675,7 @@ mod populated {
         pub(super) fn click_at(
             &mut self,
             patch: &Patch,
-            comments: &CommentBuffer,
+            comments: &CommentCache,
             body: Rect,
             offset: usize,
         ) {
@@ -703,7 +701,7 @@ mod populated {
             }
         }
 
-        pub(super) fn keep_visible(&mut self, patch: &Patch, comments: &CommentBuffer, body: Rect) {
+        pub(super) fn keep_visible(&mut self, patch: &Patch, comments: &CommentCache, body: Rect) {
             let body_height = usize::from(body.height);
             let body_width = usize::from(body.width);
             if body_height == 0 {
@@ -796,10 +794,174 @@ impl LoadedState {
         self.stale = None;
     }
 
-    fn keep_visible(&mut self, comments: &CommentBuffer, body: Rect) {
+    fn keep_visible(&mut self, comments: &CommentCache, body: Rect) {
         if let LoadedContent::Populated(rows) = &mut self.content {
             rows.keep_visible(self.diff.patch(), comments, body);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommentCacheKey {
+    body_width: usize,
+    comment_revision: u64,
+}
+
+#[derive(Debug)]
+struct CachedComment {
+    id: CommentId,
+    header: String,
+    wrapped_body: Vec<String>,
+}
+
+impl CachedComment {
+    fn visual_height(&self) -> usize {
+        1 + self.wrapped_body.len()
+    }
+}
+
+#[derive(Debug)]
+struct CommentCache {
+    key: CommentCacheKey,
+    entries: Vec<CachedComment>,
+    by_anchor: HashMap<FilePath, HashMap<(CommentSide, u32), Vec<usize>>>,
+}
+
+impl CommentCache {
+    fn for_row(&self, row: PanelRow, patch: &Patch) -> RowComments<'_> {
+        if self.entries.is_empty() {
+            return RowComments::empty(&self.entries);
+        }
+        let PanelRow::File(file_row) = row else {
+            return RowComments::empty(&self.entries);
+        };
+        let Some(file) = patch.files.get(file_row.file_index()) else {
+            return RowComments::empty(&self.entries);
+        };
+        let Some(by_line) = self.by_anchor.get(file.path()) else {
+            return RowComments::empty(&self.entries);
+        };
+        match file_row {
+            FileRow::Added(address) => {
+                let first = by_line
+                    .get(&(CommentSide::Right, address.get(file).line))
+                    .map_or(&[][..], Vec::as_slice);
+                RowComments::new(&self.entries, first, &[])
+            }
+            FileRow::Deleted(address) => {
+                let first = by_line
+                    .get(&(CommentSide::Left, address.get(file).line))
+                    .map_or(&[][..], Vec::as_slice);
+                RowComments::new(&self.entries, first, &[])
+            }
+            FileRow::Context(address) => {
+                let line = address.get(file);
+                let left = by_line
+                    .get(&(CommentSide::Left, line.old_line))
+                    .map_or(&[][..], Vec::as_slice);
+                let right = by_line
+                    .get(&(CommentSide::Right, line.new_line))
+                    .map_or(&[][..], Vec::as_slice);
+                RowComments::new(&self.entries, left, right)
+            }
+            FileRow::FileHeader { .. } | FileRow::HunkHeader { .. } | FileRow::Notice { .. } => {
+                RowComments::empty(&self.entries)
+            }
+        }
+    }
+}
+
+struct RowComments<'a> {
+    entries: &'a [CachedComment],
+    first: &'a [usize],
+    second: &'a [usize],
+}
+
+impl<'a> RowComments<'a> {
+    const fn empty(entries: &'a [CachedComment]) -> RowComments<'a> {
+        RowComments {
+            entries,
+            first: &[],
+            second: &[],
+        }
+    }
+
+    const fn new(
+        entries: &'a [CachedComment],
+        first: &'a [usize],
+        second: &'a [usize],
+    ) -> RowComments<'a> {
+        RowComments {
+            entries,
+            first,
+            second,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.first.is_empty() && self.second.is_empty()
+    }
+}
+
+impl<'a> Iterator for RowComments<'a> {
+    type Item = &'a CachedComment;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = match (self.first.first(), self.second.first()) {
+            (Some(&left), Some(&right)) => {
+                if left <= right {
+                    self.first = &self.first[1..];
+                    left
+                } else {
+                    self.second = &self.second[1..];
+                    right
+                }
+            }
+            (Some(&left), None) => {
+                self.first = &self.first[1..];
+                left
+            }
+            (None, Some(&right)) => {
+                self.second = &self.second[1..];
+                right
+            }
+            (None, None) => return None,
+        };
+        Some(&self.entries[index])
+    }
+}
+
+fn build_comment_cache(comments: &CommentBuffer, key: CommentCacheKey) -> CommentCache {
+    if comments.is_empty() {
+        return CommentCache {
+            key,
+            entries: Vec::new(),
+            by_anchor: HashMap::new(),
+        };
+    }
+    let body_cols = compact_comment_body_cols(key.body_width);
+    let mut entries = Vec::with_capacity(comments.len());
+    let mut by_anchor: HashMap<FilePath, HashMap<(CommentSide, u32), Vec<usize>>> = HashMap::new();
+    for (index, comment) in comments.comments().iter().enumerate() {
+        let anchor = comment.anchor();
+        let header = format!(" [C{}] {}", comment.id().get(), anchor.location_label());
+        let wrapped_body = wrap_box_text(comment.body(), body_cols);
+        entries.push(CachedComment {
+            id: comment.id(),
+            header,
+            wrapped_body,
+        });
+        by_anchor
+            .entry(anchor.path().clone())
+            .or_default()
+            .entry((anchor.side(), anchor.lines().end()))
+            .or_default()
+            .push(index);
+    }
+    CommentCache {
+        key,
+        entries,
+        by_anchor,
     }
 }
 
@@ -815,6 +977,9 @@ pub struct DiffPanel {
     label: Said,
     state: PanelState,
     comments: CommentBuffer,
+    comment_cache: Option<CommentCache>,
+    #[cfg(test)]
+    comment_cache_rebuilds: usize,
     editor: Option<CommentDialog>,
     last_area: Rect,
 }
@@ -826,6 +991,9 @@ impl DiffPanel {
             label,
             state: PanelState::Loading,
             comments: CommentBuffer::new(),
+            comment_cache: None,
+            #[cfg(test)]
+            comment_cache_rebuilds: 0,
             editor: None,
             last_area: Rect::default(),
         }
@@ -846,6 +1014,7 @@ impl DiffPanel {
             self.editor = None;
         }
         self.comments = comments;
+        self.comment_cache = None;
         self.keep_visible();
     }
 
@@ -957,6 +1126,16 @@ impl DiffPanel {
         let half = isize::try_from(half_rows).expect("u16 half height fits in isize");
         assert!(half >= 1, "half-page jump moves at least one row");
         assert!(half <= page, "half-page jump never exceeds full page");
+        if !matches!(
+            self.state,
+            PanelState::Loaded(LoadedState {
+                content: LoadedContent::Populated(_),
+                ..
+            })
+        ) {
+            return DiffPanelAction::None;
+        }
+        self.ensure_comment_cache(usize::from(body.width));
         let PanelState::Loaded(loaded) = &mut self.state else {
             return DiffPanelAction::None;
         };
@@ -966,25 +1145,89 @@ impl DiffPanel {
         let patch = loaded.diff.patch();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down if bare => {
-                rows.move_by(patch, &self.comments, 1, body);
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.move_by(patch, comments, 1, body);
             }
             KeyCode::Char('k') | KeyCode::Up if bare => {
-                rows.move_by(patch, &self.comments, -1, body);
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.move_by(patch, comments, -1, body);
             }
-            KeyCode::Enter if bare => rows.toggle_fold_at_cursor(patch, &self.comments, body),
-            KeyCode::Char('n') if bare => rows.jump_file(patch, &self.comments, true, body),
+            KeyCode::Enter if bare => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.toggle_fold_at_cursor(patch, comments, body);
+            }
+            KeyCode::Char('n') if bare => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.jump_file(patch, comments, true, body);
+            }
             KeyCode::Char('N') if shift || bare => {
-                rows.jump_file(patch, &self.comments, false, body);
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.jump_file(patch, comments, false, body);
             }
-            KeyCode::PageDown if bare => rows.move_by(patch, &self.comments, page, body),
-            KeyCode::PageUp if bare => rows.move_by(patch, &self.comments, -page, body),
-            KeyCode::Char('d') if ctrl => rows.move_by(patch, &self.comments, half, body),
-            KeyCode::Char('u') if ctrl => rows.move_by(patch, &self.comments, -half, body),
+            KeyCode::PageDown if bare => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.move_by(patch, comments, page, body);
+            }
+            KeyCode::PageUp if bare => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.move_by(patch, comments, -page, body);
+            }
+            KeyCode::Char('d') if ctrl => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.move_by(patch, comments, half, body);
+            }
+            KeyCode::Char('u') if ctrl => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.move_by(patch, comments, -half, body);
+            }
             KeyCode::Char('g') | KeyCode::Home if bare => {
-                rows.jump_start(patch, &self.comments, body);
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.jump_start(patch, comments, body);
             }
-            KeyCode::Char('G') if shift || bare => rows.jump_end(patch, &self.comments, body),
-            KeyCode::End if bare => rows.jump_end(patch, &self.comments, body),
+            KeyCode::Char('G') if shift || bare => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.jump_end(patch, comments, body);
+            }
+            KeyCode::End if bare => {
+                let comments = self
+                    .comment_cache
+                    .as_ref()
+                    .expect("comment cache initialized");
+                rows.jump_end(patch, comments, body);
+            }
             KeyCode::Char('v') if bare => rows.toggle_select(),
             KeyCode::Char('c') if bare => return self.open_new_comment_editor(),
             KeyCode::Char('i') if bare => {
@@ -1047,16 +1290,23 @@ impl DiffPanel {
         DiffPanelAction::None
     }
 
-    fn current_comment_id(&self) -> Option<CommentId> {
+    fn current_comment_id(&mut self) -> Option<CommentId> {
+        let body_width = usize::from(self.content_body().width);
+        self.ensure_comment_cache(body_width);
         let PanelState::Loaded(loaded) = &self.state else {
             return None;
         };
         let LoadedContent::Populated(rows) = &loaded.content else {
             return None;
         };
-        comments_for_row(rows.current_row(), loaded.diff.patch(), &self.comments)
-            .first()
-            .map(|comment| comment.id())
+        let comments = self
+            .comment_cache
+            .as_ref()
+            .expect("comment cache initialized");
+        comments
+            .for_row(rows.current_row(), loaded.diff.patch())
+            .next()
+            .map(|comment| comment.id)
     }
 
     fn open_edit_comment_at_cursor(&mut self) {
@@ -1113,6 +1363,20 @@ impl DiffPanel {
             return;
         }
         let body = self.content_body();
+        if !matches!(
+            self.state,
+            PanelState::Loaded(LoadedState {
+                content: LoadedContent::Populated(_),
+                ..
+            })
+        ) {
+            return;
+        }
+        self.ensure_comment_cache(usize::from(body.width));
+        let comments = self
+            .comment_cache
+            .as_ref()
+            .expect("comment cache initialized");
         let PanelState::Loaded(loaded) = &mut self.state else {
             return;
         };
@@ -1121,12 +1385,12 @@ impl DiffPanel {
         };
         let patch = loaded.diff.patch();
         match mouse.kind {
-            MouseEventKind::ScrollDown => rows.move_by(patch, &self.comments, 3, body),
-            MouseEventKind::ScrollUp => rows.move_by(patch, &self.comments, -3, body),
+            MouseEventKind::ScrollDown => rows.move_by(patch, comments, 3, body),
+            MouseEventKind::ScrollUp => rows.move_by(patch, comments, -3, body),
             MouseEventKind::Down(MouseButton::Left) if body.contains(at) => {
                 assert!(at.y >= body.y, "body.contains guarantees y >= body.y");
                 let offset = usize::from(at.y - body.y);
-                rows.click_at(patch, &self.comments, body, offset);
+                rows.click_at(patch, comments, body, offset);
             }
             _ => {}
         }
@@ -1157,6 +1421,17 @@ impl DiffPanel {
         };
         let body = body_rect(inner);
         let has_comments = !self.comments.is_empty();
+        if matches!(
+            self.state,
+            PanelState::Loaded(LoadedState {
+                content: LoadedContent::Populated(_),
+                ..
+            })
+        ) {
+            let cache_width = usize::from(self.content_body().width);
+            self.ensure_comment_cache(cache_width);
+        }
+        let comment_cache = self.comment_cache.as_ref();
         let footer_mode = match &mut self.state {
             PanelState::Loading => {
                 draw_loading_header(buffer, header, &self.label);
@@ -1193,15 +1468,15 @@ impl DiffPanel {
                         false
                     }
                     LoadedContent::Populated(rows) => {
-                        rows.keep_visible(loaded.diff.patch(), &self.comments, content_body);
+                        let comments = comment_cache.expect("comment cache initialized");
+                        assert_eq!(
+                            comments.key.body_width,
+                            usize::from(content_body.width),
+                            "comment cache matches content body width"
+                        );
+                        rows.keep_visible(loaded.diff.patch(), comments, content_body);
                         if !content_body.is_empty() {
-                            draw_rows(
-                                buffer,
-                                content_body,
-                                loaded.diff.patch(),
-                                rows,
-                                &self.comments,
-                            );
+                            draw_rows(buffer, content_body, loaded.diff.patch(), rows, comments);
                         }
                         rows.is_selecting()
                     }
@@ -1232,10 +1507,42 @@ impl DiffPanel {
         split_stale_banner(body, stale).1
     }
 
+    fn ensure_comment_cache(&mut self, body_width: usize) {
+        let key = CommentCacheKey {
+            body_width,
+            comment_revision: self.comments.revision(),
+        };
+        let hit = self
+            .comment_cache
+            .as_ref()
+            .is_some_and(|cache| cache.key == key);
+        if !hit {
+            #[cfg(test)]
+            {
+                self.comment_cache_rebuilds += 1;
+            }
+            self.comment_cache = Some(build_comment_cache(&self.comments, key));
+        }
+    }
+
     fn keep_visible(&mut self) {
         let body = self.content_body();
+        if !matches!(
+            self.state,
+            PanelState::Loaded(LoadedState {
+                content: LoadedContent::Populated(_),
+                ..
+            })
+        ) {
+            return;
+        }
+        self.ensure_comment_cache(usize::from(body.width));
+        let comments = self
+            .comment_cache
+            .as_ref()
+            .expect("comment cache initialized");
         if let PanelState::Loaded(loaded) = &mut self.state {
-            loaded.keep_visible(&self.comments, body);
+            loaded.keep_visible(comments, body);
         }
     }
 
@@ -1335,7 +1642,7 @@ impl DiffPanel {
 fn row_at_body_offset(
     rows: &populated::Rows,
     patch: &Patch,
-    comments: &CommentBuffer,
+    comments: &CommentCache,
     body: Rect,
     target_offset: usize,
 ) -> Option<usize> {
@@ -1687,68 +1994,11 @@ fn resolve_line_anchor(
     best_same_line.or_else(|| nearest.map(|(_, position)| position))
 }
 
-fn comments_for_row<'a>(
-    row: PanelRow,
-    patch: &Patch,
-    comments: &'a CommentBuffer,
-) -> Vec<&'a InlineComment> {
-    if comments.is_empty() {
-        return Vec::new();
-    }
-    let PanelRow::File(file_row) = row else {
-        return Vec::new();
-    };
-    let Some(file) = patch.files.get(file_row.file_index()) else {
-        return Vec::new();
-    };
-    let file_path = file.path();
-    comments
-        .comments()
-        .iter()
-        .filter(|comment| {
-            let anchor = comment.anchor();
-            if anchor.path() != file_path {
-                return false;
-            }
-            match file_row {
-                FileRow::Added(address) => {
-                    anchor.side() == CommentSide::Right
-                        && anchor.lines().end() == address.get(file).line
-                }
-                FileRow::Deleted(address) => {
-                    anchor.side() == CommentSide::Left
-                        && anchor.lines().end() == address.get(file).line
-                }
-                FileRow::Context(address) => {
-                    let line = address.get(file);
-                    match anchor.side() {
-                        CommentSide::Right => anchor.lines().end() == line.new_line,
-                        CommentSide::Left => anchor.lines().end() == line.old_line,
-                    }
-                }
-                FileRow::FileHeader { .. }
-                | FileRow::HunkHeader { .. }
-                | FileRow::Notice { .. } => false,
-            }
-        })
-        .collect()
-}
-
 fn compact_comment_body_cols(width: usize) -> usize {
     width.saturating_sub(3).max(1)
 }
 
-fn compact_comment_height(comment: &InlineComment, width: usize) -> usize {
-    let body_lines = wrap_box_text(comment.body(), compact_comment_body_cols(width));
-    1 + body_lines.len()
-}
-
-fn row_visual_height(
-    row: PanelRow,
-    patch: &Patch,
-    comments: &CommentBuffer,
-    width: usize,
-) -> usize {
+fn row_visual_height(row: PanelRow, patch: &Patch, comments: &CommentCache, width: usize) -> usize {
     let base = match row {
         PanelRow::File(FileRow::FileHeader { file_index }) => {
             assert!(
@@ -1759,10 +2009,9 @@ fn row_visual_height(
         }
         _ => 1,
     };
-    let attached = comments_for_row(row, patch, comments);
-    let extra: usize = attached
-        .iter()
-        .map(|comment| compact_comment_height(comment, width))
+    let extra: usize = comments
+        .for_row(row, patch)
+        .map(CachedComment::visual_height)
         .sum();
     base.saturating_add(extra)
 }
@@ -2309,7 +2558,7 @@ fn draw_rows(
     body: Rect,
     patch: &Patch,
     rows: &populated::Rows,
-    comments: &CommentBuffer,
+    comments: &CommentCache,
 ) {
     let width = usize::from(body.width);
     let selection = rows.selection_range();
@@ -2399,6 +2648,7 @@ fn draw_rows(
                     line.new_line,
                     ' ',
                     &line.text,
+                    crate::indicators::DiffRowMark::of(active, selected),
                     CodeRowStyle {
                         text: moonlight::TEXT,
                         gutter: moonlight::MUTE,
@@ -2427,6 +2677,7 @@ fn draw_rows(
                     line.line,
                     '-',
                     &line.text,
+                    crate::indicators::DiffRowMark::of(active, selected),
                     CodeRowStyle {
                         text: moonlight::RED,
                         gutter: moonlight::RED,
@@ -2455,6 +2706,7 @@ fn draw_rows(
                     line.line,
                     '+',
                     &line.text,
+                    crate::indicators::DiffRowMark::of(active, selected),
                     CodeRowStyle {
                         text: moonlight::GREEN,
                         gutter: moonlight::GREEN,
@@ -2510,9 +2762,9 @@ fn draw_rows(
                 y += 1;
             }
         }
-        let attached = comments_for_row(row, patch, comments);
+        let attached = comments.for_row(row, patch);
         if !attached.is_empty() && y < body.bottom() {
-            draw_compact_comments(buffer, body, &mut y, &attached, active);
+            draw_compact_comments(buffer, body, &mut y, attached, active);
         }
     }
     assert!(y <= body.bottom(), "drawn rows never overflow body");
@@ -2543,11 +2795,10 @@ fn draw_compact_comments(
     buffer: &mut Buffer,
     body: Rect,
     y: &mut u16,
-    comments: &[&InlineComment],
+    comments: RowComments<'_>,
     active: bool,
 ) {
     let width = usize::from(body.width);
-    let body_cols = compact_comment_body_cols(width);
     let bar_fg = if active {
         moonlight::CYAN
     } else {
@@ -2558,35 +2809,36 @@ fn draw_compact_comments(
     } else {
         HEADER_BACKGROUND
     };
+    let cue = crate::indicators::comment_focus_cue(active);
     let bar_style = Style::new().fg(bar_fg).bg(bg);
-    let header_style = Style::new().fg(moonlight::CYAN).bg(bg);
+    let mut header_style = Style::new().fg(moonlight::CYAN).bg(bg);
+    if cue.header_bold {
+        header_style = header_style.add_modifier(Modifier::BOLD);
+    }
     let text_style = Style::new().fg(moonlight::TEXT).bg(bg);
     for comment in comments {
         if *y >= body.bottom() {
             break;
         }
-        let header_line = format!(
-            " [C{}] {}",
-            comment.id().get(),
-            comment.anchor().location_label()
-        );
         fill_row(
             buffer,
             Rect::new(body.x, *y, body.width, 1),
             Style::new().bg(bg),
         );
-        buffer.set_stringn(body.x, *y, "▎", width, bar_style);
+        buffer.set_stringn(body.x, *y, cue.bar, width, bar_style);
         if body.width > 1 {
-            buffer.set_stringn(
-                body.x + 1,
-                *y,
-                &header_line,
-                width.saturating_sub(1),
-                header_style,
-            );
+            let room = width - 1;
+            let label = comment.header.trim_start();
+            let prefixed = format!(" {}{label}", cue.header_prefix);
+            let header = if prefixed.width() <= room {
+                prefixed.as_str()
+            } else {
+                comment.header.as_str()
+            };
+            buffer.set_stringn(body.x + 1, *y, header, room, header_style);
         }
         *y += 1;
-        for line in wrap_box_text(comment.body(), body_cols) {
+        for line in &comment.wrapped_body {
             if *y >= body.bottom() {
                 break;
             }
@@ -2595,9 +2847,9 @@ fn draw_compact_comments(
                 Rect::new(body.x, *y, body.width, 1),
                 Style::new().bg(bg),
             );
-            buffer.set_stringn(body.x, *y, "▎", width, bar_style);
+            buffer.set_stringn(body.x, *y, cue.bar, width, bar_style);
             if body.width > 2 {
-                buffer.set_stringn(body.x + 2, *y, &line, width.saturating_sub(2), text_style);
+                buffer.set_stringn(body.x + 2, *y, line, width.saturating_sub(2), text_style);
             }
             *y += 1;
         }
@@ -2981,6 +3233,7 @@ fn draw_code_row(
     line_number: u32,
     sign: char,
     text: &str,
+    mark: crate::indicators::DiffRowMark,
     style: CodeRowStyle,
 ) {
     assert_eq!(area.height, 1, "code row draws into a single row");
@@ -2990,25 +3243,40 @@ fn draw_code_row(
         return;
     }
     let clean = sanitize_code(text);
+    let show_mark = width >= 10;
     let (gutter, sign_text) = if width >= 16 {
-        (format!(" {line_number:>4} "), format!("{sign} "))
+        (format!("{line_number:>4} "), format!("{sign} "))
     } else if width >= 10 {
         (format!("{line_number}"), format!("{sign}"))
     } else {
         (String::new(), format!("{sign}"))
     };
-    let prefix_width = gutter.width() + sign_text.width();
+    let mark_width = usize::from(show_mark);
+    let prefix_width = mark_width + gutter.width() + sign_text.width();
     let code_budget = width.saturating_sub(prefix_width);
-    let mut spans = vec![
-        Span::styled(gutter, Style::new().fg(style.gutter).bg(style.background)),
-        Span::styled(
-            sign_text,
+    let mut spans = Vec::with_capacity(4);
+    if show_mark {
+        let mark_style = if mark.is_active() {
             Style::new()
-                .fg(style.text)
+                .fg(moonlight::CYAN)
                 .bg(style.background)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(style.gutter).bg(style.background)
+        };
+        spans.push(Span::styled(mark.glyph(), mark_style));
+    }
+    spans.push(Span::styled(
+        gutter,
+        Style::new().fg(style.gutter).bg(style.background),
+    ));
+    spans.push(Span::styled(
+        sign_text,
+        Style::new()
+            .fg(style.text)
+            .bg(style.background)
+            .add_modifier(Modifier::BOLD),
+    ));
     if clean.width() <= code_budget {
         spans.push(Span::styled(
             clean,
@@ -3040,7 +3308,7 @@ fn draw_code_row(
             Style::new().fg(moonlight::MUTE).bg(style.background),
         ));
     }
-    let line = Line::from(spans);
+    let line = moonlight::line_on(Line::from(spans), style.background);
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
@@ -4271,8 +4539,59 @@ new mode 100755\n";
         );
         assert_eq!(
             buf[(width - 1, u16::try_from(unicode_row).unwrap())].fg,
-            moonlight::MUTE
+            moonlight::readable_on(moonlight::MUTE, ADDED_BACKGROUND)
         );
+    }
+
+    #[test]
+    fn diff_panel_load_reload_and_render_leave_lazy_decorations_uninitialized() {
+        let assert_patch_undecorated = |patch: &Patch| {
+            for file in &patch.files {
+                for hunk in file.hunks() {
+                    for block in &hunk.blocks {
+                        match block {
+                            Block::Context(lines) => {
+                                for line in lines.as_slice() {
+                                    assert!(
+                                        !line.is_syntax_cached(),
+                                        "DiffPanel must not compute context syntax spans"
+                                    );
+                                }
+                            }
+                            Block::Changed(changed) => {
+                                assert!(
+                                    !changed.is_emphasis_cached(),
+                                    "DiffPanel must not compute word emphasis spans"
+                                );
+                                for line in changed.deleted() {
+                                    assert!(
+                                        !line.is_syntax_cached(),
+                                        "DiffPanel must not compute deleted syntax spans"
+                                    );
+                                }
+                                for line in changed.added() {
+                                    assert!(
+                                        !line.is_syntax_cached(),
+                                        "DiffPanel must not compute added syntax spans"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let initial = loaded_from(sample_patch());
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(Arc::clone(&initial)), NonZeroU64::new(1).unwrap()));
+        let _ = render_lines(&mut panel, 64, 24);
+        assert_patch_undecorated(initial.patch());
+
+        let reloaded = loaded_from(sample_patch());
+        assert!(panel.loaded(Ok(Arc::clone(&reloaded)), NonZeroU64::new(2).unwrap()));
+        let _ = render_lines(&mut panel, 64, 24);
+        assert_patch_undecorated(reloaded.patch());
     }
 
     #[test]
@@ -4437,5 +4756,514 @@ new mode 100755\n";
             DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
         );
         assert!(panel.comments().is_empty());
+    }
+
+    #[test]
+    fn compact_comments_and_code_rows_render_non_color_cues_under_colourless() {
+        let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
+--- a/src/app.rs\n\
++++ b/src/app.rs\n\
+@@ -1,2 +1,3 @@\n\
+ fn run() {\n\
+-    old();\n\
++    step_one();\n\
++    step_two();\n\
+ }\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 16));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+        ] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert!(panel.paste("Check old call"));
+        assert_eq!(panel.key(&ctrl_s), DiffPanelAction::None);
+
+        let area = Rect::new(0, 0, 72, 16);
+        let mut active_buf = Buffer::empty(area);
+        panel.draw(&mut active_buf, area);
+        moonlight::Look::Colourless.recolour(&mut active_buf);
+        let active_lines: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| active_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let active_screen = active_lines.join("\n");
+        assert!(active_screen.contains("┃ ▸ [C1]"), "{active_screen}");
+        let header_y = active_lines
+            .iter()
+            .position(|line| line.contains("┃ ▸ [C1]"))
+            .expect("active comment header row");
+        let header_y = u16::try_from(header_y).unwrap();
+        assert!(
+            active_buf[(3, header_y)].modifier.contains(Modifier::BOLD),
+            "active comment header is bold under Colourless"
+        );
+        assert!(
+            active_lines.iter().any(|line| line.starts_with("│▸   1 +")),
+            "cursor marker on added row:\n{active_screen}"
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        let mut inactive_buf = Buffer::empty(area);
+        panel.draw(&mut inactive_buf, area);
+        moonlight::Look::Colourless.recolour(&mut inactive_buf);
+        let inactive_lines: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| inactive_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let inactive_screen = inactive_lines.join("\n");
+        assert!(inactive_screen.contains("▎ [C1]"), "{inactive_screen}");
+        assert!(!inactive_screen.contains("▸ [C1]"), "{inactive_screen}");
+        assert!(
+            inactive_lines
+                .iter()
+                .any(|line| line.starts_with("│▸   2 +")),
+            "cursor marker on second added row:\n{inactive_screen}"
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('v'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
+        let mut selected_buf = Buffer::empty(area);
+        panel.draw(&mut selected_buf, area);
+        moonlight::Look::Colourless.recolour(&mut selected_buf);
+        let selected_lines: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| selected_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let selected_screen = selected_lines.join("\n");
+        assert!(
+            selected_lines
+                .iter()
+                .any(|line| line.starts_with("│◆   1 +")),
+            "cursor-selected marker on added row:\n{selected_screen}"
+        );
+        assert!(
+            selected_lines
+                .iter()
+                .any(|line| line.starts_with("││   2 +")),
+            "selected marker on second added row:\n{selected_screen}"
+        );
+
+        for (width, expect_marker) in [(16u16, true), (10u16, true), (9u16, false)] {
+            let narrow = Rect::new(0, 0, width, 1);
+            let mut buf = Buffer::empty(narrow);
+            draw_code_row(
+                &mut buf,
+                narrow,
+                7,
+                '+',
+                "let x = 1;",
+                crate::indicators::DiffRowMark::Cursor,
+                CodeRowStyle {
+                    text: moonlight::GREEN,
+                    gutter: moonlight::GREEN,
+                    background: CURSOR_BACKGROUND,
+                },
+            );
+            let rendered: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+            assert_eq!(rendered.starts_with('▸'), expect_marker, "{rendered:?}");
+        }
+    }
+
+    #[test]
+    fn focused_comment_drops_its_prefix_before_it_clips_the_location() {
+        let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
+--- a/src/app.rs\n\
++++ b/src/app.rs\n\
+@@ -1,1 +1,2 @@\n\
+ fn run() {}\n\
++fn stop() {}\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 16));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+        for code in [KeyCode::Char('j'), KeyCode::Char('j'), KeyCode::Char('c')] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert!(panel.paste("Why"));
+        assert_eq!(
+            panel.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            DiffPanelAction::None
+        );
+
+        let label = panel.comments().comments()[0].anchor().location_label();
+        let plain = format!("┃ [C1] {label}");
+        let prefixed = format!("┃ ▸ [C1] {label}");
+        let border = 1;
+        let prefixed_width = u16::try_from(prefixed.width()).unwrap() + border;
+        for (width, expected) in [
+            (prefixed_width, &prefixed),
+            (prefixed_width - 1, &plain),
+            (prefixed_width - 2, &plain),
+        ] {
+            panel.resize(Rect::new(0, 0, width, 16));
+            let (_, lines) = render_lines(&mut panel, width, 16);
+            let screen = lines.join("\n");
+            assert!(screen.contains(expected.as_str()), "{width}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn code_rows_and_overflow_ellipses_maintain_readable_contrast_across_themes() {
+        let raw = b"diff --git a/src/sample.rs b/src/sample.rs\n\
+--- a/src/sample.rs\n\
++++ a/src/sample.rs\n\
+@@ -1,3 +1,3 @@\n\
+ fn context_line_that_is_long_enough_to_overflow_narrow_panel() {\n\
+-    let removed_line_that_is_long_enough_to_overflow_narrow_panel = 1;\n\
++    let added_line_that_is_long_enough_to_overflow_narrow_panel = 2;\n\
+ }\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 36, 14));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+
+        let (unselected_buf, _) = render_lines(&mut panel, 36, 14);
+        assert!(
+            unselected_buf
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "…" && cell.bg == ADDED_BACKGROUND),
+            "added row should render overflow ellipsis"
+        );
+        moonlight::assert_buffer_contrast(&unselected_buf, "diff panel unselected rows");
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('v'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+        ] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        let (selected_buf, _) = render_lines(&mut panel, 36, 14);
+        assert!(
+            selected_buf
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "…" && cell.bg == SELECT_BACKGROUND),
+            "selected row should render overflow ellipsis"
+        );
+        moonlight::assert_buffer_contrast(&selected_buf, "diff panel selected rows");
+    }
+
+    fn make_anchor(
+        path: &str,
+        line: u32,
+        side: CommentSide,
+        text: &str,
+    ) -> lune_diff::viewer::CommentAnchor {
+        let mut snippet = lune_diff::viewer::ExcerptBuffer::default();
+        assert!(snippet.try_push_line(Some(' '), text));
+        lune_diff::viewer::CommentAnchor::new(
+            FilePath::parse(path).unwrap(),
+            lune_diff::viewer::LineRange::single(line),
+            side,
+            snippet.finish().unwrap(),
+        )
+    }
+
+    #[test]
+    fn comment_cache_reuses_across_draws_and_invalidates_on_mutations_and_resizes() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 60, 20));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+
+        let mut initial = CommentBuffer::new();
+        initial
+            .add(
+                make_anchor(
+                    "crates/alpha/src/first.rs",
+                    2,
+                    CommentSide::Right,
+                    "let fresh = 2;",
+                ),
+                "initial body text that wraps cleanly",
+            )
+            .unwrap();
+        let initial_rev = initial.revision();
+        panel.set_comments(initial);
+
+        let (_, first_frame) = render_lines(&mut panel, 60, 20);
+        let rebuilds_after_first = panel.comment_cache_rebuilds;
+        for _ in 0..5 {
+            let (_, frame) = render_lines(&mut panel, 60, 20);
+            assert_eq!(frame, first_frame);
+        }
+        assert_eq!(
+            panel.comment_cache_rebuilds, rebuilds_after_first,
+            "repeated draws at identical width and revision must reuse comment cache"
+        );
+
+        panel.resize(Rect::new(0, 0, 60, 24));
+        let _ = render_lines(&mut panel, 60, 24);
+        assert_eq!(
+            panel.comment_cache_rebuilds, rebuilds_after_first,
+            "height-only resize must reuse comment cache"
+        );
+
+        panel.resize(Rect::new(0, 0, 36, 24));
+        let _ = render_lines(&mut panel, 36, 24);
+        assert_eq!(
+            panel.comment_cache_rebuilds,
+            rebuilds_after_first + 1,
+            "width change must rebuild comment cache"
+        );
+        let rebuilds_after_resize = panel.comment_cache_rebuilds;
+
+        let mut replacement = CommentBuffer::new();
+        replacement
+            .add(
+                make_anchor(
+                    "crates/alpha/src/first.rs",
+                    2,
+                    CommentSide::Right,
+                    "let fresh = 2;",
+                ),
+                "replacement buffer same revision",
+            )
+            .unwrap();
+        assert_eq!(
+            replacement.revision(),
+            initial_rev,
+            "replacement buffer exercises same numeric revision edge case"
+        );
+        panel.set_comments(replacement);
+        let (_, replaced_lines) = render_lines(&mut panel, 36, 24);
+        assert!(
+            panel.comment_cache_rebuilds > rebuilds_after_resize,
+            "set_comments must invalidate cache even when numeric revision matches"
+        );
+        let replaced_screen = replaced_lines.join("\n");
+        assert!(
+            replaced_screen.contains("replacement buffer"),
+            "expected replacement comment body:\n{replaced_screen}"
+        );
+        assert!(
+            !replaced_screen.contains("initial body text"),
+            "stale cached comment must not remain:\n{replaced_screen}"
+        );
+
+        for _ in 0..4 {
+            assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        }
+        let rebuilds_before_edit = panel.comment_cache_rebuilds;
+        assert_eq!(panel.key(&key(KeyCode::Char('i'))), DiffPanelAction::None);
+        assert!(panel.paste(" edited"));
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(panel.key(&ctrl_s), DiffPanelAction::None);
+        let (_, edited_lines) = render_lines(&mut panel, 60, 24);
+        assert!(panel.comment_cache_rebuilds > rebuilds_before_edit);
+        assert!(edited_lines.join("\n").contains("edited"));
+
+        let rebuilds_before_delete = panel.comment_cache_rebuilds;
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('d'))),
+            DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+        );
+        let (_, deleted_lines) = render_lines(&mut panel, 60, 24);
+        assert!(panel.comment_cache_rebuilds > rebuilds_before_delete);
+        assert!(!deleted_lines.join("\n").contains("[C1]"));
+    }
+
+    #[test]
+    fn comment_cache_preserves_order_for_context_added_and_deleted_rows() {
+        let raw = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,4 @@\n",
+            " fn demo() {\n",
+            "-    old();\n",
+            "+    first();\n",
+            "+    second();\n",
+            " }\n",
+        );
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        assert!(panel.loaded(Ok(loaded_from(raw.as_bytes())), NonZeroU64::new(1).unwrap()));
+
+        let mut comments = CommentBuffer::new();
+        let c1 = comments
+            .add(
+                make_anchor("src/lib.rs", 4, CommentSide::Right, "}"),
+                "context right first",
+            )
+            .unwrap();
+        let c2 = comments
+            .add(
+                make_anchor("src/lib.rs", 3, CommentSide::Left, "}"),
+                "context left second",
+            )
+            .unwrap();
+        let _c3 = comments
+            .add(
+                make_anchor("src/lib.rs", 4, CommentSide::Right, "}"),
+                "context right third",
+            )
+            .unwrap();
+        let _c4 = comments
+            .add(
+                make_anchor("src/lib.rs", 2, CommentSide::Left, "old();"),
+                "deleted note",
+            )
+            .unwrap();
+        let _c5 = comments
+            .add(
+                make_anchor("src/lib.rs", 3, CommentSide::Right, "second();"),
+                "added note",
+            )
+            .unwrap();
+        panel.set_comments(comments);
+
+        let (_, lines) = render_lines(&mut panel, 72, 24);
+        let screen = lines.join("\n");
+        let pos_deleted = screen
+            .find("deleted note")
+            .expect("deleted comment rendered");
+        let pos_added = screen.find("added note").expect("added comment rendered");
+        let pos_c1 = screen
+            .find("context right first")
+            .expect("C1 context right rendered");
+        let pos_c2 = screen
+            .find("context left second")
+            .expect("C2 context left rendered");
+        let pos_c3 = screen
+            .find("context right third")
+            .expect("C3 context right rendered");
+        assert!(pos_deleted < pos_added);
+        assert!(pos_added < pos_c1);
+        assert!(pos_c1 < pos_c2);
+        assert!(pos_c2 < pos_c3);
+
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('G'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(panel.current_comment_id(), Some(c1));
+
+        let mut left_first = CommentBuffer::new();
+        let l1 = left_first
+            .add(
+                make_anchor("src/lib.rs", 3, CommentSide::Left, "}"),
+                "left comes first",
+            )
+            .unwrap();
+        let _r2 = left_first
+            .add(
+                make_anchor("src/lib.rs", 4, CommentSide::Right, "}"),
+                "right comes second",
+            )
+            .unwrap();
+        panel.set_comments(left_first);
+        assert_eq!(panel.current_comment_id(), Some(l1));
+        assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn comment_cache_handles_empty_buffer_and_zero_width() {
+        let empty = CommentBuffer::new();
+        let empty_cache = build_comment_cache(
+            &empty,
+            CommentCacheKey {
+                body_width: 60,
+                comment_revision: empty.revision(),
+            },
+        );
+        assert_eq!(empty_cache.entries.capacity(), 0);
+        assert_eq!(empty_cache.by_anchor.capacity(), 0);
+
+        let mut comments = CommentBuffer::new();
+        comments
+            .add(
+                make_anchor("src/lib.rs", 1, CommentSide::Right, "fn a() {}"),
+                "abc",
+            )
+            .unwrap();
+        let zero_width_cache = build_comment_cache(
+            &comments,
+            CommentCacheKey {
+                body_width: 0,
+                comment_revision: comments.revision(),
+            },
+        );
+        assert_eq!(compact_comment_body_cols(0), 1);
+        assert_eq!(
+            zero_width_cache.entries[0].wrapped_body,
+            wrap_box_text("abc", 1)
+        );
+        assert_eq!(zero_width_cache.entries[0].visual_height(), 4);
+
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        panel.set_comments(comments);
+        let _ = render_lines(&mut panel, 0, 0);
+        let _ = render_lines(&mut panel, 2, 4);
+    }
+
+    #[test]
+    fn comment_cache_stays_constant_across_repeated_frames_with_max_comments() {
+        use std::fmt::Write as _;
+
+        let mut raw = String::from(
+            "diff --git a/src/many.rs b/src/many.rs\n\
+--- a/src/many.rs\n\
++++ b/src/many.rs\n\
+@@ -0,0 +1,64 @@\n",
+        );
+        for line in 1..=LOCAL_COMMENTS_MAX {
+            let _ = writeln!(raw, "+let value_{line} = {line};");
+        }
+
+        let mut comments = CommentBuffer::new();
+        let body = "This comment body exercises word wrapping across multiple lines in the compact diff panel box.";
+        for line in 1..=LOCAL_COMMENTS_MAX {
+            let line_no = u32::try_from(line).unwrap();
+            comments
+                .add(
+                    make_anchor(
+                        "src/many.rs",
+                        line_no,
+                        CommentSide::Right,
+                        &format!("let value_{line} = {line};"),
+                    ),
+                    body,
+                )
+                .unwrap();
+        }
+        assert_eq!(comments.len(), LOCAL_COMMENTS_MAX);
+
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 30));
+        assert!(panel.loaded(Ok(loaded_from(raw.as_bytes())), NonZeroU64::new(1).unwrap()));
+        panel.set_comments(comments);
+
+        let area = Rect::new(0, 0, 72, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.draw(&mut buffer, area);
+        let rebuilds_after_first = panel.comment_cache_rebuilds;
+
+        for _ in 0..100 {
+            panel.draw(&mut buffer, area);
+        }
+
+        assert_eq!(
+            panel.comment_cache_rebuilds, rebuilds_after_first,
+            "100 repeated frames with 64 comments must not rebuild comment cache"
+        );
     }
 }

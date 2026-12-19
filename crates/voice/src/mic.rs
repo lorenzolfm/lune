@@ -1,17 +1,121 @@
-use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStreamConfig};
 
 use crate::echo::Echo;
 use crate::over::Mode;
+use crate::ring::Ring;
 
 pub const RATE: u32 = 16_000;
 
 pub type Samples = Result<Vec<f32>, String>;
 
+const LOOK: Duration = Duration::from_millis(10);
+
+const CAPTURE_SECONDS: usize = 4;
+
+const CAPTURE_SAMPLES_MAX: usize = 4_194_304;
+
+const RAW_SAMPLES: usize = 4_096;
+
+const _: () = assert!(LOOK.as_millis() < CAPTURE_SECONDS as u128 * 1000);
+
+#[derive(Debug)]
+pub(crate) struct CaptureRing {
+    ring: Ring,
+    overflowed: AtomicBool,
+}
+
+impl CaptureRing {
+    pub(crate) fn new(channels: u16, rate: u32) -> Self {
+        let samples = (rate as usize)
+            .saturating_mul(usize::from(channels))
+            .saturating_mul(CAPTURE_SECONDS);
+        Self::holding(samples.min(CAPTURE_SAMPLES_MAX), channels)
+    }
+
+    fn holding(samples: usize, channels: u16) -> Self {
+        Self {
+            ring: Ring::new(samples, channels),
+            overflowed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn push<T>(&self, samples: &[T])
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+    {
+        let taken = self.ring.push(samples, cpal::Sample::to_sample::<f32>);
+        if taken < samples.len() {
+            self.overflowed.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct Collector {
+    closing: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Collector {
+    fn start(ring: Arc<CaptureRing>, down: Down, heard: Sender<Samples>) -> Result<Self, String> {
+        let (closing, closed) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("lune-mic".to_owned())
+            .spawn(move || collect(&ring, down, &closed, &heard))
+            .map_err(|error| format!("the microphone cannot be read: {error}"))?;
+        Ok(Self {
+            closing: Some(closing),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        drop(self.closing.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn collect(ring: &CaptureRing, mut down: Down, closed: &Receiver<()>, heard: &Sender<Samples>) {
+    let mut raw = vec![0.0; RAW_SAMPLES];
+    loop {
+        let closing = closed.recv_timeout(LOOK) != Err(RecvTimeoutError::Timeout);
+        let mut batch = Vec::new();
+        loop {
+            let taken = ring.ring.pop(&mut raw, |sample| sample);
+            if taken == 0 {
+                break;
+            }
+            down.push(raw[..taken].iter().copied(), &mut batch);
+        }
+        if ring.overflowed.load(Ordering::Acquire) {
+            let _ = heard.send(Err(
+                "the microphone's sound came faster than it was read".to_owned()
+            ));
+            return;
+        }
+        if !batch.is_empty() && heard.send(Ok(batch)).is_err() {
+            return;
+        }
+        if closing {
+            return;
+        }
+    }
+}
+
 pub struct Mic {
     _inner: MicKind,
+    _collector: Collector,
 }
 
 enum MicKind {
@@ -36,11 +140,12 @@ impl Mic {
         if over
             && echo.wants_cancel()
             && !echo.cpal_playing()
-            && let Ok(lease) = echo.attach_vpio_input(heard.clone())
+            && let Ok((lease, ring, rate)) = echo.attach_vpio_input()
         {
             return Ok((
                 Mic {
                     _inner: MicKind::Vpio(lease),
+                    _collector: Collector::start(ring, Down::new(1, rate), heard)?,
                 },
                 Mode::EchoCancelled,
             ));
@@ -57,12 +162,15 @@ impl Mic {
             .default_input_device()
             .ok_or("this machine has no microphone")?;
         let config = chosen(&device)?;
+        let (channels, rate) = (config.channels(), config.sample_rate());
+        let ring = Arc::new(CaptureRing::new(channels, rate));
+        let failed = heard.clone();
         let stream = match config.sample_format() {
-            SampleFormat::F32 => stream::<f32>(&device, &config, heard),
-            SampleFormat::I16 => stream::<i16>(&device, &config, heard),
-            SampleFormat::I32 => stream::<i32>(&device, &config, heard),
-            SampleFormat::U16 => stream::<u16>(&device, &config, heard),
-            SampleFormat::U8 => stream::<u8>(&device, &config, heard),
+            SampleFormat::F32 => stream::<f32>(&device, &config, &ring, failed),
+            SampleFormat::I16 => stream::<i16>(&device, &config, &ring, failed),
+            SampleFormat::I32 => stream::<i32>(&device, &config, &ring, failed),
+            SampleFormat::U16 => stream::<u16>(&device, &config, &ring, failed),
+            SampleFormat::U8 => stream::<u8>(&device, &config, &ring, failed),
             other => {
                 return Err(format!(
                     "the microphone gives {other} samples, lune reads none"
@@ -74,6 +182,7 @@ impl Mic {
             .map_err(|error| format!("the microphone does not start: {error}"))?;
         Ok(Mic {
             _inner: MicKind::Cpal(stream),
+            _collector: Collector::start(ring, Down::new(channels, rate), heard)?,
         })
     }
 }
@@ -99,23 +208,18 @@ fn chosen(device: &Device) -> Result<SupportedStreamConfig, String> {
 fn stream<T>(
     device: &Device,
     config: &SupportedStreamConfig,
-    heard: Sender<Samples>,
+    ring: &Arc<CaptureRing>,
+    failed: Sender<Samples>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let mut down = Down::new(config.channels(), config.sample_rate());
-    let failed = heard.clone();
+    let ring = Arc::clone(ring);
     let stream = device.build_input_stream(
         config.config(),
         move |samples: &[T], _: &_| {
-            let mut batch = Vec::with_capacity(samples.len());
-            down.push(
-                samples.iter().map(|sample| sample.to_sample::<f32>()),
-                &mut batch,
-            );
-            let _ = heard.send(Ok(batch));
+            ring.push(samples);
         },
         move |error| {
             let _ = failed.send(Err(format!("the microphone stopped: {error}")));
@@ -223,5 +327,49 @@ mod tests {
         down.push([1.0, 0.0, 0.5].into_iter(), &mut taken);
         down.push([0.5].into_iter(), &mut taken);
         assert_eq!(taken, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn taking_a_callback_makes_no_allocation() {
+        let ring = CaptureRing::holding(1_024, 2);
+        let ((), allocations) = crate::count_allocations(|| {
+            ring.push(&[0.25_f32; 512]);
+            ring.push(&[8_192_i16; 512]);
+            ring.push(&[8_192_i16; 512]);
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(ring.ring.len(), 1_024);
+        assert!(ring.overflowed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn what_is_said_while_nobody_listens_is_kept() {
+        let raw: Vec<f32> = (0..96_000).map(|at| (at as f32 * 0.01).sin()).collect();
+        let ring = Arc::new(CaptureRing::holding(9_600, 2));
+        let (heard, hearing) = mpsc::channel();
+        let collector = Collector::start(Arc::clone(&ring), Down::new(2, 48_000), heard).unwrap();
+        for callback in raw.chunks(960) {
+            while ring.ring.len() + callback.len() > ring.ring.capacity() {
+                thread::yield_now();
+            }
+            ring.push(callback);
+        }
+        drop(collector);
+        let kept: Vec<f32> = hearing.try_iter().flat_map(Result::unwrap).collect();
+        assert_eq!(kept, down(2, 48_000, &raw));
+    }
+
+    #[test]
+    fn sound_that_was_lost_is_an_error() {
+        let ring = Arc::new(CaptureRing::holding(4, 1));
+        ring.push(&[0.5_f32; 5]);
+        let (heard, hearing) = mpsc::channel();
+        drop(Collector::start(ring, Down::new(1, RATE), heard).unwrap());
+        assert_eq!(
+            hearing.try_iter().collect::<Vec<_>>(),
+            [Err(
+                "the microphone's sound came faster than it was read".to_owned()
+            )]
+        );
     }
 }

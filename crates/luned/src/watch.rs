@@ -576,9 +576,29 @@ fn folder_event(event: &notify::Result<Event>, names: FolderNames) -> bool {
 mod tests {
     use std::process::Command;
 
-    use lune_waits::{OUTLASTING, eventually, never};
+    use lune_waits::{OUTLASTING, eventually, goes_quiet, never};
 
     use super::*;
+
+    fn told_folder(within: &Path) -> PathBuf {
+        let folder = within.join("told");
+        let (told, heard) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = told.send(event);
+        })
+        .unwrap();
+        watcher.watch(within, RecursiveMode::NonRecursive).unwrap();
+        fs::create_dir(&folder).unwrap();
+        lune_waits::Patience::begun().heard_first(
+            "the folder's own making is told before a watch on it starts",
+            &heard,
+            |event: notify::Result<Event>| {
+                let paths = event.unwrap().paths;
+                let made = paths.iter().any(|path| path.ends_with("told"));
+                made.then_some(folder.clone())
+            },
+        )
+    }
 
     #[test]
     fn repeated_hook_repairs_wait_for_a_sweep_without_postponing_it() {
@@ -740,11 +760,12 @@ mod tests {
     fn active_watcher_stays_idle_across_sweeps_and_wakes_on_write_and_exit() {
         use std::sync::atomic::AtomicUsize;
 
-        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = told_folder(root.path());
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
         let reads = Arc::new(AtomicUsize::new(0));
-        let path = dir.path().to_owned();
+        let path = dir.clone();
         let reads_in = Arc::clone(&reads);
         let read = move || {
             reads_in.fetch_add(1, Ordering::SeqCst);
@@ -757,7 +778,7 @@ mod tests {
         let pids = |state: &(usize, Option<u32>)| state.1.into_iter().collect();
         watch_ending(
             "test-idle",
-            Target::Directory(dir.path().to_owned()),
+            Target::Directory(dir.clone()),
             None,
             Duration::from_millis(50),
             move || (read(), false),
@@ -772,7 +793,7 @@ mod tests {
         });
         assert_eq!(reads.load(Ordering::SeqCst), 1);
 
-        fs::write(dir.path().join("written"), "").unwrap();
+        fs::write(dir.join("written"), "").unwrap();
         assert_eq!(
             lune_waits::heard("file write wakes watcher immediately", &heard),
             (1, Some(pid))
@@ -780,10 +801,12 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(
-            lune_waits::heard("process exit wakes watcher immediately", &heard),
-            (1, None)
+        let count = lune_waits::Patience::begun().heard_first(
+            "process exit wakes watcher immediately",
+            &heard,
+            |(count, alive)| alive.is_none().then_some(count),
         );
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -860,7 +883,7 @@ mod tests {
             |(exists, count)| (exists && count == 1).then_some(()),
         );
 
-        never(
+        goes_quiet(
             "watched dir stops sweeping on the fast interval once attached",
             || heard.try_recv().ok(),
         );
@@ -888,7 +911,8 @@ mod tests {
     fn pending_work_sweeps_until_it_clears() {
         use std::sync::atomic::AtomicUsize;
 
-        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = told_folder(root.path());
         let reads = Arc::new(AtomicUsize::new(0));
         let reads_in = Arc::clone(&reads);
         let read = move || {
@@ -899,7 +923,7 @@ mod tests {
         let tell = move |count| found.send(count).is_ok();
         watch_ending(
             "test-retry",
-            Target::Directory(dir.path().to_owned()),
+            Target::Directory(dir),
             None,
             Duration::from_millis(50),
             read,
@@ -919,8 +943,7 @@ mod tests {
     #[test]
     fn a_missing_hook_directory_stays_idle_and_wakes_on_nested_creation() {
         let root = tempfile::tempdir().unwrap();
-        let primary = root.path().join("primary");
-        fs::create_dir(&primary).unwrap();
+        let primary = told_folder(root.path());
         let extra_target = root.path().join("nested").join("config");
         let target_in = extra_target.clone();
         let read = move || {
@@ -961,6 +984,9 @@ mod tests {
             &heard,
             |(dir_exists, _)| dir_exists.then_some(()),
         );
+        goes_quiet("what made the extra target is heard", || {
+            heard.try_recv().ok()
+        });
 
         fs::write(extra_target.join("ignored.txt"), "").unwrap();
         never(
@@ -975,7 +1001,7 @@ mod tests {
             |(dir_exists, hook_exists)| (dir_exists && hook_exists).then_some(()),
         );
 
-        never("stays idle after extra target settles", || {
+        goes_quiet("stays idle after extra target settles", || {
             heard.try_recv().ok()
         });
     }

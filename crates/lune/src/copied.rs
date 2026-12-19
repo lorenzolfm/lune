@@ -71,15 +71,22 @@ impl Osc52 {
 }
 
 impl Copies {
-    pub fn prepare(&mut self, clip: Clip) -> (Osc52, Option<Copied>) {
+    pub fn prepare(&mut self, clip: Clip) -> (Osc52, String, Option<Copied>) {
         match clip {
-            Clip::Link(link) => (Osc52(osc52(&link.url())), Some(Copied::Link(link.label()))),
-            Clip::Filed(filed) => (Osc52(osc52(&filed.link().url())), None),
+            Clip::Link(link) => {
+                let text = link.url();
+                (Osc52(osc52(&text)), text, Some(Copied::Link(link.label())))
+            }
+            Clip::Filed(filed) => {
+                let text = filed.link().url();
+                (Osc52(osc52(&text)), text, None)
+            }
             Clip::Excerpt(excerpt) => {
-                let bytes = Osc52(osc52(&excerpt));
+                let text = excerpt.0.clone();
+                let bytes = Osc52(osc52(&text));
                 let copied = Copied::text(&excerpt);
                 self.excerpt = Some(excerpt);
-                (bytes, Some(copied))
+                (bytes, text, Some(copied))
             }
         }
     }
@@ -231,6 +238,33 @@ mod tests {
             String::from_utf8(out).unwrap(),
             format!("\x1b]52;c;{spelled}\x07")
         );
+    }
+
+    #[test]
+    fn prepare_returns_plain_utf8_text_alongside_osc_52_and_notice() {
+        let mut copies = Copies::default();
+
+        let (osc, text, note) = copies.prepare(Clip::Link(link()));
+        assert_eq!(text, "https://github.com/o/r/pull/246");
+        assert_eq!(
+            osc.as_bytes(),
+            b"\x1b]52;c;aHR0cHM6Ly9naXRodWIuY29tL28vci9wdWxsLzI0Ng==\x07"
+        );
+        assert_eq!(note, Some(Copied::Link(link().label())));
+        assert_eq!(copies.excerpt(), None);
+
+        let filed = Filed::page("https://github.com/o/r/issues/7", "Red").expect("an issue's page");
+        let (osc, text, note) = copies.prepare(Clip::Filed(filed));
+        assert_eq!(text, "https://github.com/o/r/issues/7");
+        assert!(osc.as_bytes().starts_with(b"\x1b]52;c;"));
+        assert_eq!(note, None);
+        assert_eq!(copies.excerpt(), None);
+
+        let (osc, text, note) = copies.prepare(Clip::Excerpt(excerpt("hello 日本語")));
+        assert_eq!(text, "hello 日本語");
+        assert!(osc.as_bytes().starts_with(b"\x1b]52;c;"));
+        assert_eq!(note, Some(noted("hello 日本語")));
+        assert_eq!(copies.excerpt(), Some("hello 日本語"));
     }
 
     #[test]
