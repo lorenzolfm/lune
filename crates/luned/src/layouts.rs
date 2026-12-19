@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use lune_domain::agent::Harness;
+use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
 use lune_domain::projects::{Argv, Arranged, BARE, GIT, Listed, Opens, WORKTREES_MAX, quoted};
@@ -269,6 +269,7 @@ pub enum Command {
     OpenOrchestrator {
         target: crate::orchestrators::Target,
         harness: Harness,
+        launch_options: LaunchOptions,
         ended: Option<ViewId>,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
@@ -1938,9 +1939,10 @@ impl Layouts {
             Command::OpenOrchestrator {
                 target,
                 harness,
+                launch_options,
                 ended,
                 answer,
-            } => match self.open_orchestrator(target, harness, ended) {
+            } => match self.open_orchestrator(target, harness, &launch_options, ended) {
                 Ok(OrchestratorOutcome::Ready(opened)) => {
                     let _ = answer.send(Ok(opened));
                 }
@@ -3930,9 +3932,10 @@ impl Layouts {
         &mut self,
         target: crate::orchestrators::Target,
         harness: Harness,
+        launch_options: &LaunchOptions,
         ended: Option<ViewId>,
     ) -> Result<OrchestratorOutcome, String> {
-        let argv = Argv::bare(harness);
+        let argv = Argv::launch(harness, launch_options, None)?;
         match target {
             crate::orchestrators::Target::Main => self.open_main_orchestrator(&argv, ended),
             crate::orchestrators::Target::Project(name) => {
@@ -10581,7 +10584,7 @@ mod tests {
         layouts.heard(Command::OpenNamedTerminal {
             worktree,
             name: "implement".to_owned(),
-            argv: Argv::bare(Harness::ClaudeCode),
+            argv: Argv::launch(Harness::ClaudeCode, &LaunchOptions::default(), None).unwrap(),
             env: MuxEnv::new(),
             open,
             answer,
@@ -10636,7 +10639,7 @@ mod tests {
         layouts.heard(Command::OpenShipStep {
             worktree,
             replaces,
-            argv: Argv::bare(Harness::ClaudeCode),
+            argv: Argv::launch(Harness::ClaudeCode, &LaunchOptions::default(), None).unwrap(),
             answer,
         });
         opened.try_recv().expect("a ship's step opens at once")
@@ -12619,7 +12622,7 @@ mod tests {
         let Some(Made::Project(project_id)) = made else {
             panic!("adding folder project returns a project id");
         };
-        let argv = Argv::bare(Harness::ClaudeCode);
+        let argv = Argv::launch(Harness::ClaudeCode, &LaunchOptions::default(), None).unwrap();
         let first_opened = match layouts
             .open_project_orchestrator("demo", &argv, None)
             .unwrap()
@@ -12751,7 +12754,7 @@ mod tests {
             .next()
             .unwrap()
             .id();
-        let argv = Argv::bare(Harness::ClaudeCode);
+        let argv = Argv::launch(Harness::ClaudeCode, &LaunchOptions::default(), None).unwrap();
         let opened = match layouts
             .open_orchestrator_in_worktree(
                 project_id,

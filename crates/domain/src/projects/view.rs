@@ -5,7 +5,7 @@ use lune_protocol::v1 as api;
 use super::layout::{self, Leaf, Preordered, Rect, Removed, Sides, Towards, Tree};
 use super::layout::{FRAME_CELLS, LAYOUT_VIEWS_MAX, SHARES};
 use super::{Dir, Name, Size, ViewId};
-use crate::agent::Harness;
+use crate::agent::{Harness, LaunchOptions, PermissionMode};
 
 pub const LINE_BYTES_MAX: usize = 1024;
 
@@ -227,19 +227,39 @@ impl Opens {
 pub struct Prompted {
     harness: Harness,
     words: String,
+    launch_options: LaunchOptions,
     argv: Argv,
 }
 
 impl Prompted {
-    pub fn of_api(api::Prompted { harness, words }: api::Prompted) -> Result<Prompted, String> {
+    pub fn of_api(
+        api::Prompted {
+            harness,
+            words,
+            launch_options,
+        }: api::Prompted,
+    ) -> Result<Prompted, String> {
         let harness = Harness::said(Some(harness))?;
         if words.trim().is_empty() {
             return Err("an agent is asked for with no words".to_owned());
         }
-        let argv = Argv::on_words(harness, words.clone(), Access::Unprompted)?;
+        let launch_options = LaunchOptions::of_api(launch_options)?;
+        let argv = Argv::launch(harness, &launch_options, Some(words.clone()))?;
         Ok(Prompted {
             harness,
             words,
+            launch_options,
+            argv,
+        })
+    }
+
+    pub fn with_defaults(&self, defaults: &LaunchOptions) -> Result<Prompted, String> {
+        let launch_options = self.launch_options.with_defaults(defaults);
+        let argv = Argv::launch(self.harness, &launch_options, Some(self.words.clone()))?;
+        Ok(Prompted {
+            harness: self.harness,
+            words: self.words.clone(),
+            launch_options,
             argv,
         })
     }
@@ -249,6 +269,7 @@ impl Prompted {
         api::Prompted {
             harness: self.harness.to_api().into(),
             words: self.words.clone(),
+            launch_options: self.launch_options.to_api(),
         }
     }
 
@@ -258,15 +279,14 @@ impl Prompted {
     }
 
     #[must_use]
+    pub fn launch_options(&self) -> &LaunchOptions {
+        &self.launch_options
+    }
+
+    #[must_use]
     pub fn argv(&self) -> &Argv {
         &self.argv
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access<'a> {
-    Prompted(&'a [&'a str]),
-    Unprompted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,39 +308,55 @@ impl Argv {
         Ok(Argv { words, line })
     }
 
-    #[must_use]
-    pub fn bare(harness: Harness) -> Argv {
-        let program = harness.program();
-        Argv {
-            words: vec![program.to_owned()],
-            line: Line(program.to_owned()),
-        }
+    pub fn launch(
+        harness: Harness,
+        options: &LaunchOptions,
+        prompt: Option<String>,
+    ) -> Result<Argv, String> {
+        Self::launch_with_files(harness, options, prompt, &[])
     }
 
-    pub fn on_words(harness: Harness, words: String, access: Access<'_>) -> Result<Argv, String> {
+    pub fn launch_with_files(
+        harness: Harness,
+        options: &LaunchOptions,
+        prompt: Option<String>,
+        allowed_files: &[&str],
+    ) -> Result<Argv, String> {
+        options.validate(harness)?;
         let mut command = vec![harness.program().to_owned()];
-        match access {
-            Access::Unprompted => {
-                if let Some(flag) = harness.skip_permissions() {
-                    command.push(flag.to_owned());
-                }
-            }
-            Access::Prompted(files) => {
-                if harness == Harness::ClaudeCode {
-                    let rules: Vec<String> =
-                        files.iter().filter_map(|file| read_rule(file)).collect();
-                    if !rules.is_empty() {
-                        command.push("--allowedTools".to_owned());
-                        command.extend(rules);
-                    }
-                }
+        if let Some(model) = &options.model {
+            command.push("--model".to_owned());
+            command.push(model.as_str().to_owned());
+        }
+        if let Some(effort) = options.effort {
+            command.extend(effort.args_for_harness(harness));
+        }
+        if let Some(mode) = options.permission_mode {
+            command.extend(
+                mode.args_for_harness(harness)
+                    .iter()
+                    .map(|&arg| arg.to_owned()),
+            );
+        }
+        if harness == Harness::ClaudeCode
+            && options.permission_mode != Some(PermissionMode::FullAccess)
+        {
+            let rules: Vec<String> = allowed_files
+                .iter()
+                .filter_map(|file| read_rule(file))
+                .collect();
+            if !rules.is_empty() {
+                command.push("--allowedTools".to_owned());
+                command.extend(rules);
             }
         }
-        match harness {
-            Harness::ClaudeCode | Harness::Pi | Harness::Codex => command.push("--".to_owned()),
-            Harness::Antigravity => command.push("-i".to_owned()),
+        if let Some(words) = prompt {
+            match harness {
+                Harness::ClaudeCode | Harness::Pi | Harness::Codex => command.push("--".to_owned()),
+                Harness::Antigravity => command.push("-i".to_owned()),
+            }
+            command.push(words);
         }
-        command.push(words);
         Argv::parse(command)
     }
 
@@ -1479,18 +1515,22 @@ fn read_rule(file: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{Effort, ModelName};
 
     #[test]
-    fn a_bare_agent_is_the_argv_its_program_alone_parses_to() {
+    fn default_launch_without_prompt_is_the_program_alone() {
+        let defaults = LaunchOptions::default();
         for harness in Harness::ALL {
             let alone = Argv::parse(vec![harness.program().to_owned()]).unwrap();
-            assert_eq!(Argv::bare(harness), alone);
-            assert_eq!(Argv::bare(harness).words(), [harness.program()]);
+            let launched = Argv::launch(harness, &defaults, None).unwrap();
+            assert_eq!(launched, alone);
+            assert_eq!(launched.words(), [harness.program()]);
         }
     }
 
     #[test]
     fn an_agent_is_let_read_the_file_by_a_rule_that_names_it_alone() {
+        let defaults = LaunchOptions::default();
         for (file, rule) in [
             ("/w/plan.md", "Read(//w/plan.md)"),
             ("/w/My Plan (v2).md", "Read(//w/My Plan (v2).md)"),
@@ -1502,10 +1542,11 @@ mod tests {
             let prompt = format!("Tackle {file}");
             let command = ["claude", "--allowedTools", rule, "--", prompt.as_str()];
             assert_eq!(
-                Argv::on_words(
+                Argv::launch_with_files(
                     Harness::ClaudeCode,
-                    prompt.clone(),
-                    Access::Prompted(&[file])
+                    &defaults,
+                    Some(prompt.clone()),
+                    &[file]
                 )
                 .unwrap()
                 .words(),
@@ -1513,17 +1554,18 @@ mod tests {
                 "{file}"
             );
             assert_eq!(
-                Argv::on_words(Harness::Pi, prompt.clone(), Access::Prompted(&[file]))
+                Argv::launch_with_files(Harness::Pi, &defaults, Some(prompt.clone()), &[file])
                     .unwrap()
                     .words(),
                 ["pi".to_owned(), "--".to_owned(), prompt.clone()],
                 "{file}"
             );
             assert_eq!(
-                Argv::on_words(
+                Argv::launch_with_files(
                     Harness::Antigravity,
-                    prompt.clone(),
-                    Access::Prompted(&[file])
+                    &defaults,
+                    Some(prompt.clone()),
+                    &[file]
                 )
                 .unwrap()
                 .words(),
@@ -1531,7 +1573,7 @@ mod tests {
                 "{file}"
             );
             assert_eq!(
-                Argv::on_words(Harness::Codex, prompt.clone(), Access::Prompted(&[file]))
+                Argv::launch_with_files(Harness::Codex, &defaults, Some(prompt.clone()), &[file])
                     .unwrap()
                     .words(),
                 ["codex".to_owned(), "--".to_owned(), prompt],
@@ -1546,10 +1588,11 @@ mod tests {
         ] {
             let prompt = format!("Tackle {file}");
             assert_eq!(
-                Argv::on_words(
+                Argv::launch_with_files(
                     Harness::ClaudeCode,
-                    prompt.clone(),
-                    Access::Prompted(&[file])
+                    &defaults,
+                    Some(prompt.clone()),
+                    &[file]
                 )
                 .unwrap()
                 .words(),
@@ -1560,80 +1603,186 @@ mod tests {
     }
 
     #[test]
-    fn unprompted_and_prompted_access_pin_each_harness_argv() {
+    fn launch_options_map_every_permission_mode_effort_and_model_across_all_harnesses() {
+        let model: ModelName = "custom-model-2026".parse().unwrap();
         let prompt = "Tackle #1141".to_owned();
-        for (harness, unprompted, prompted) in [
-            (
+        let expected_permission = |harness: Harness, mode: PermissionMode| -> Vec<&'static str> {
+            match (harness, mode) {
+                (Harness::Antigravity, PermissionMode::Supervised) | (Harness::Pi, _) => vec![],
+                (Harness::ClaudeCode, PermissionMode::Supervised) => {
+                    vec!["--permission-mode", "default"]
+                }
+                (Harness::ClaudeCode, PermissionMode::AutoAcceptEdits) => {
+                    vec!["--permission-mode", "acceptEdits"]
+                }
+                (Harness::ClaudeCode, PermissionMode::Auto) => vec!["--permission-mode", "auto"],
+                (Harness::Antigravity, PermissionMode::AutoAcceptEdits) => {
+                    vec!["--mode", "accept-edits"]
+                }
+                (Harness::Antigravity, PermissionMode::Auto) => vec!["--mode", "auto"],
+                (Harness::ClaudeCode | Harness::Antigravity, PermissionMode::FullAccess) => {
+                    vec!["--dangerously-skip-permissions"]
+                }
+                (Harness::Codex, PermissionMode::Supervised) => {
+                    vec!["--sandbox", "read-only", "--ask-for-approval", "on-request"]
+                }
+                (Harness::Codex, PermissionMode::AutoAcceptEdits) => vec![
+                    "--sandbox",
+                    "workspace-write",
+                    "--ask-for-approval",
+                    "on-request",
+                ],
+                (Harness::Codex, PermissionMode::Auto) => vec![
+                    "--sandbox",
+                    "workspace-write",
+                    "--ask-for-approval",
+                    "never",
+                ],
+                (Harness::Codex, PermissionMode::FullAccess) => {
+                    vec!["--dangerously-bypass-approvals-and-sandbox"]
+                }
+            }
+        };
+
+        for harness in Harness::ALL {
+            for &level in Effort::levels_for_harness(harness) {
+                let effort: Effort = level.parse().unwrap();
+                for mode in PermissionMode::ALL {
+                    let options = LaunchOptions {
+                        model: Some(model.clone()),
+                        effort: Some(effort),
+                        permission_mode: Some(mode),
+                    };
+                    let mut expected = vec![harness.program().to_owned()];
+                    expected.push("--model".to_owned());
+                    expected.push(model.to_string());
+                    expected.extend(effort.args_for_harness(harness));
+                    expected.extend(
+                        expected_permission(harness, mode)
+                            .into_iter()
+                            .map(str::to_owned),
+                    );
+                    let interactive = Argv::launch(harness, &options, None).unwrap();
+                    assert_eq!(
+                        interactive.words(),
+                        expected,
+                        "{harness:?} {level} {mode:?} interactive"
+                    );
+                    let mut with_prompt = expected.clone();
+                    match harness {
+                        Harness::ClaudeCode | Harness::Pi | Harness::Codex => {
+                            with_prompt.push("--".to_owned());
+                        }
+                        Harness::Antigravity => with_prompt.push("-i".to_owned()),
+                    }
+                    with_prompt.push(prompt.clone());
+                    let prompted = Argv::launch(harness, &options, Some(prompt.clone())).unwrap();
+                    assert_eq!(
+                        prompted.words(),
+                        with_prompt,
+                        "{harness:?} {level} {mode:?} prompted"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launch_rejects_an_effort_the_harness_does_not_have() {
+        let unsupported = LaunchOptions {
+            effort: Some("ultra".parse().unwrap()),
+            ..LaunchOptions::default()
+        };
+        let err = Argv::launch(Harness::ClaudeCode, &unsupported, None).unwrap_err();
+        assert!(err.contains("claude does not support effort"));
+        assert!(Argv::launch(Harness::Codex, &unsupported, None).is_ok());
+    }
+
+    #[test]
+    fn claude_is_let_read_the_files_in_every_mode_that_asks() {
+        let options = |permission_mode| LaunchOptions {
+            permission_mode,
+            ..LaunchOptions::default()
+        };
+        let allowed = |permission_mode| {
+            let argv = Argv::launch_with_files(
                 Harness::ClaudeCode,
-                vec![
-                    "claude",
-                    "--dangerously-skip-permissions",
-                    "--",
-                    "Tackle #1141",
-                ],
-                vec!["claude", "--", "Tackle #1141"],
-            ),
-            (
-                Harness::Pi,
-                vec!["pi", "--", "Tackle #1141"],
-                vec!["pi", "--", "Tackle #1141"],
-            ),
-            (
-                Harness::Antigravity,
-                vec![
-                    "agy",
-                    "--dangerously-skip-permissions",
-                    "-i",
-                    "Tackle #1141",
-                ],
-                vec!["agy", "-i", "Tackle #1141"],
-            ),
-            (
-                Harness::Codex,
-                vec![
-                    "codex",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                    "--",
-                    "Tackle #1141",
-                ],
-                vec!["codex", "--", "Tackle #1141"],
-            ),
-        ] {
-            assert_eq!(
-                Argv::on_words(harness, prompt.clone(), Access::Unprompted)
-                    .unwrap()
-                    .words(),
-                unprompted,
-                "unprompted {harness:?}"
+                &options(permission_mode),
+                Some("Fix it".to_owned()),
+                &["/w/plan.md"],
             );
+            let words = argv.unwrap().words().to_vec();
+            words.contains(&"Read(//w/plan.md)".to_owned())
+        };
+        assert!(allowed(None));
+        for mode in PermissionMode::ALL {
             assert_eq!(
-                Argv::on_words(harness, prompt.clone(), Access::Prompted(&[]))
-                    .unwrap()
-                    .words(),
-                prompted,
-                "prompted {harness:?}"
+                allowed(Some(mode)),
+                mode != PermissionMode::FullAccess,
+                "{mode}"
             );
         }
     }
 
     #[test]
-    fn an_agent_asked_for_by_its_words_opens_as_its_command_line() {
-        let asked = |harness: api::Harness, words: &str| api::Opens {
-            runs: Some(api::opens::Runs::Agent(api::Prompted {
-                harness: harness.into(),
-                words: words.to_owned(),
-            })),
+    fn a_host_default_fills_in_only_what_the_asker_left_out() {
+        let prompted = |permission_mode: Option<PermissionMode>| {
+            Prompted::of_api(api::Prompted {
+                harness: api::Harness::ClaudeCode.into(),
+                words: "Tackle #444".to_owned(),
+                launch_options: permission_mode.map(|mode| api::LaunchOptions {
+                    permission_mode: Some(mode.to_api().into()),
+                    ..api::LaunchOptions::default()
+                }),
+            })
+            .unwrap()
         };
+        let defaults = LaunchOptions {
+            permission_mode: Some(PermissionMode::FullAccess),
+            ..LaunchOptions::default()
+        };
+        let words = |asked| {
+            let resolved = prompted(asked).with_defaults(&defaults).unwrap();
+            resolved.argv().words().to_vec()
+        };
+        assert_eq!(
+            words(Some(PermissionMode::Supervised)),
+            [
+                "claude",
+                "--permission-mode",
+                "default",
+                "--",
+                "Tackle #444"
+            ]
+        );
+        assert_eq!(
+            words(None),
+            [
+                "claude",
+                "--dangerously-skip-permissions",
+                "--",
+                "Tackle #444"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_agent_asked_for_by_its_words_opens_as_its_command_line() {
+        let asked =
+            |harness: api::Harness, words: &str, launch_options: Option<api::LaunchOptions>| {
+                api::Opens {
+                    runs: Some(api::opens::Runs::Agent(api::Prompted {
+                        harness: harness.into(),
+                        words: words.to_owned(),
+                        launch_options,
+                    })),
+                }
+            };
         for (said, harness, expected) in [
             (
                 api::Harness::ClaudeCode,
                 Harness::ClaudeCode,
-                vec![
-                    "claude",
-                    "--dangerously-skip-permissions",
-                    "--",
-                    "Tackle #444",
-                ],
+                vec!["claude", "--", "Tackle #444"],
             ),
             (
                 api::Harness::Pi,
@@ -1643,20 +1792,15 @@ mod tests {
             (
                 api::Harness::Antigravity,
                 Harness::Antigravity,
-                vec!["agy", "--dangerously-skip-permissions", "-i", "Tackle #444"],
+                vec!["agy", "-i", "Tackle #444"],
             ),
             (
                 api::Harness::Codex,
                 Harness::Codex,
-                vec![
-                    "codex",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                    "--",
-                    "Tackle #444",
-                ],
+                vec!["codex", "--", "Tackle #444"],
             ),
         ] {
-            let asked = asked(said, "Tackle #444");
+            let asked = asked(said, "Tackle #444", None);
             let opens = Opens::of_api(Some(asked.clone())).unwrap();
             let Opens::Agent(prompted) = &opens else {
                 panic!("an agent opens as an agent, not {opens:?}")
@@ -1671,24 +1815,62 @@ mod tests {
             );
             assert_eq!(opens.runs(), Runs::Command(prompted.argv().line.clone()));
         }
-        let unnamed = Opens::of_api(Some(asked(api::Harness::Unspecified, "Tackle #444")));
+        let full = asked(
+            api::Harness::ClaudeCode,
+            "Tackle #444",
+            Some(api::LaunchOptions {
+                model: Some("claude-opus-4-6".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some(api::PermissionMode::FullAccess.into()),
+            }),
+        );
+        let opens = Opens::of_api(Some(full.clone())).unwrap();
+        let Opens::Agent(prompted) = &opens else {
+            panic!("expected agent");
+        };
+        assert_eq!(
+            prompted.argv().words(),
+            [
+                "claude",
+                "--model",
+                "claude-opus-4-6",
+                "--effort",
+                "high",
+                "--dangerously-skip-permissions",
+                "--",
+                "Tackle #444",
+            ]
+        );
+        assert_eq!(opens.to_api(), full);
+
+        let unnamed = Opens::of_api(Some(asked(api::Harness::Unspecified, "Tackle #444", None)));
         assert_eq!(
             unnamed,
             Err("a harness this luned does not know".to_owned())
         );
-        let blank = Opens::of_api(Some(asked(api::Harness::ClaudeCode, " \n")));
+        let blank = Opens::of_api(Some(asked(api::Harness::ClaudeCode, " \n", None)));
         assert_eq!(blank, Err("an agent is asked for with no words".to_owned()));
+        let bad_model = Opens::of_api(Some(asked(
+            api::Harness::ClaudeCode,
+            "Tackle #444",
+            Some(api::LaunchOptions {
+                model: Some("--bad".to_owned()),
+                effort: None,
+                permission_mode: None,
+            }),
+        )));
+        assert!(bad_model.is_err());
     }
 
     #[test]
     fn an_agent_s_words_are_never_read_as_its_flags() {
         let words = "--dangerously-skip-permissions".to_owned();
+        let defaults = LaunchOptions::default();
         for harness in [Harness::ClaudeCode, Harness::Pi, Harness::Codex] {
-            let argv = Argv::on_words(harness, words.clone(), Access::Prompted(&[])).unwrap();
+            let argv = Argv::launch(harness, &defaults, Some(words.clone())).unwrap();
             assert_eq!(argv.words(), [harness.program(), "--", words.as_str()]);
         }
-        let argv =
-            Argv::on_words(Harness::Antigravity, words.clone(), Access::Prompted(&[])).unwrap();
+        let argv = Argv::launch(Harness::Antigravity, &defaults, Some(words.clone())).unwrap();
         assert_eq!(argv.words(), ["agy", "-i", words.as_str()]);
     }
 }

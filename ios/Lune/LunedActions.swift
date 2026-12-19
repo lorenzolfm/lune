@@ -42,13 +42,15 @@ extension Luned {
     }
 
     func newAgent(
-        on machine: String, project: UInt64, branch: String, harness: Harness, words: String
+        on machine: String, project: UInt64, branch: String, harness: Harness, words: String,
+        launchOptions: LaunchOptions? = nil
     )
         async throws -> Landed
     {
         let (core, far) = try route(to: machine)
         return try await core.newAgent(
-            on: far, project: project, branch: branch, harness: harness, words: words)
+            on: far, project: project, branch: branch, harness: harness, words: words,
+            launchOptions: launchOptions)
     }
 
     func close(_ view: TerminalKey) async throws {
