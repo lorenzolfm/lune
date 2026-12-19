@@ -136,6 +136,7 @@ private struct FlowRow: View {
     let now: Date
     let busy: Bool
     let perform: (FlowControl) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Group {
@@ -183,10 +184,12 @@ private struct FlowRow: View {
         return VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
                 Label(entry.worktreeName, systemImage: "arrow.triangle.branch")
-                    .font(.headline)
+                    .font(Palette.Typography.rowTitle)
             } trailing: {
                 if busy {
-                    Text("Updating…").font(.caption).foregroundStyle(Palette.mute)
+                    Text("Updating…")
+                        .font(Palette.Typography.metadata)
+                        .foregroundStyle(Palette.mute)
                 } else if let since = flow.since {
                     let age = Duration.seconds(max(0, now.timeIntervalSince(since)))
                     Text(
@@ -195,21 +198,31 @@ private struct FlowRow: View {
                             allowed: [.days, .hours, .minutes], width: .abbreviated,
                             maximumUnitCount: 2, fractionalPart: .hide(rounded: .down))
                     )
-                    .font(.caption).foregroundStyle(Palette.mute).monospacedDigit()
+                    .font(Palette.Typography.metadata)
+                    .foregroundStyle(Palette.mute)
+                    .monospacedDigit()
                 }
             }
             HStack(spacing: 7) {
                 StatusDot(tint: Palette.flow(flow.state), status: entry.group.rawValue)
-                Text(flow.progress).font(.subheadline)
-                if let harness = flow.harness {
-                    Text(harness.title).font(.caption).foregroundStyle(Palette.mute)
+                AdaptiveStack(spacing: 7) {
+                    Text(flow.progress).font(Palette.Typography.rowSubtitle)
+                    if let harness = flow.harness {
+                        Text(harness.title)
+                            .font(Palette.Typography.metadata)
+                            .foregroundStyle(Palette.mute)
+                    }
                 }
             }
             if flow.state != .paused(noticeDismissed: true), let detail = flow.detail {
-                Text(detail).font(.subheadline).foregroundStyle(Palette.mute).lineLimit(2)
+                Text(detail)
+                    .font(Palette.Typography.rowSubtitle)
+                    .foregroundStyle(Palette.mute)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             }
             Text("\(entry.project.name) · \(entry.machine)")
-                .font(.caption).foregroundStyle(Palette.mute)
+                .font(Palette.Typography.metadata)
+                .foregroundStyle(Palette.mute)
         }
     }
 }

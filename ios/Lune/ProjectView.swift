@@ -209,12 +209,15 @@ private struct WorktreeHeader: View {
     let performFlow: (ProjectFlowAction) -> Void
     let closes: Bool
     let close: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                AdaptiveStack(spacing: Palette.Spacing.inline) {
                     Text(worktree.name)
+                        .font(Palette.Typography.rowTitle)
+                        .textCase(nil)
                     if let badge = badgeOf(tally: worktree.tally, folded: false) {
                         BadgeMark(badge: badge)
                     }
@@ -224,20 +227,22 @@ private struct WorktreeHeader: View {
                 }
                 let caption = [worktree.checkout?.words, worktree.seen.words].compactMap { $0 }
                 if !caption.isEmpty {
-                    Text(caption.joined(separator: " · ")).font(.caption2).textCase(nil)
+                    Text(caption.joined(separator: " · "))
+                        .font(Palette.Typography.metadata)
+                        .textCase(nil)
                 }
                 if let flow = worktree.flow.active, flow.showsDetail, let detail = flow.detail {
                     Text(detail)
-                        .font(.caption2)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.flow(flow.state))
                         .textCase(nil)
-                        .lineLimit(2)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 } else if let why = worktree.flow.unread {
                     Label(why, systemImage: "exclamationmark.triangle")
-                        .font(.caption2)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .textCase(nil)
-                        .lineLimit(2)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 }
             }
             Spacer()
@@ -349,18 +354,19 @@ struct ViewRow: View {
             Image(systemName: view.orchestrator != nil ? "safari" : symbol)
                 .foregroundStyle(Palette.mute)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                 AdaptiveRowHeader {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.inline) {
                         if mark?.isNews == true { NewDot() }
                         Text(view.title)
+                            .font(Palette.Typography.rowTitle)
                             .fontWeight(waits ? .bold : .regular)
                             .foregroundStyle(waits ? Palette.accent : Palette.text)
                     }
                 } trailing: {
                     if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
-                            .font(.caption)
+                            .font(Palette.Typography.metadata)
                             .foregroundStyle(Palette.mute)
                             .monospacedDigit()
                     }
@@ -372,7 +378,7 @@ struct ViewRow: View {
                     }
                     if let label = status ?? mark?.words {
                         Text(label)
-                            .font(.subheadline)
+                            .font(Palette.Typography.rowSubtitle)
                             .foregroundStyle(Palette.status(waits: waits))
                     }
                 }
