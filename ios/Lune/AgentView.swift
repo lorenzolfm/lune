@@ -56,12 +56,12 @@ struct AgentView: View {
             AgentStatusHeader(agent: agent, machine: terminal.machine())
             if let unanswered {
                 Section {
-                    ErrorRow(unanswered, dismiss: { self.unanswered = nil })
+                    ErrorNotice(unanswered, dismiss: { self.unanswered = nil })
                 }
             }
             if let unread {
                 Section {
-                    ErrorRow(
+                    ErrorNotice(
                         unread,
                         retry: {
                             self.unread = nil
@@ -71,6 +71,8 @@ struct AgentView: View {
             }
             waitingSections
         }
+        .announce(isActive ? unanswered.map(Spoken.error) : nil)
+        .announce(isActive ? unread.map(Spoken.error) : nil)
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
             TapGesture().onEnded { _ in typing = false },
@@ -265,10 +267,10 @@ struct AgentView: View {
         dictation.stop()
         typing = false
         answering = true
+        unanswered = nil
         Task {
             do {
                 try await luned.answer(answer, on: screen)
-                unanswered = nil
             } catch {
                 unanswered = reason(error)
                 sensory.fire(.error)

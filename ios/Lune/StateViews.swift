@@ -78,7 +78,6 @@ struct ErrorBanner: View {
         .padding(.horizontal)
         .padding(.vertical, 4)
         .background(Palette.surface)
-        .announceStatus(message, priority: .high)
     }
 }
 

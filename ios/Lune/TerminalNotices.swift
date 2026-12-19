@@ -10,13 +10,19 @@ struct SizeNotice: View {
     }
 
     var body: some View {
-        StatusBanner(notice) {
+        HStack {
+            Text(notice)
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+            Spacer()
             Button(action: fitPhone) {
                 Text("Fit phone")
                     .font(.caption.bold())
                     .touchTarget()
             }
         }
+        .padding(.horizontal)
+        .background(Palette.surface)
     }
 }
 
@@ -36,7 +42,6 @@ struct ReopeningNotice: View {
         .padding(.horizontal)
         .padding(.vertical, 4)
         .background(Palette.surface)
-        .announceStatus("Reconnecting to the terminal", priority: .default)
     }
 }
 
@@ -68,6 +73,5 @@ struct ReconnectNotice: View {
         .padding(.horizontal)
         .padding(.vertical, 4)
         .background(Palette.surface)
-        .announceStatus("Disconnected: \(reason)", priority: .high)
     }
 }

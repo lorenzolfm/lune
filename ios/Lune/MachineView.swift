@@ -86,7 +86,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    ErrorRow(refused)
+                    ErrorNotice(refused)
                 }
             } header: {
                 Text("Add a machine")
@@ -128,7 +128,9 @@ struct MachineView: View {
             refused = nil
             sensory.fire(.success)
         } catch {
-            refused = reason(error)
+            let why = reason(error)
+            refused = why
+            Spoken.error(why).post()
             sensory.fire(.error)
         }
     }

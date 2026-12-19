@@ -60,6 +60,7 @@ struct NewAgentView: View {
                 formSections
             }
         }
+        .announce(landed.map { Spoken($0.words) })
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)
@@ -150,7 +151,6 @@ struct NewAgentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(landed.words)
                         .foregroundStyle(Palette.text)
-                        .announceStatus(landed.words, priority: .default)
                     if !trimmedBranch.isEmpty {
                         Text(trimmedBranch)
                             .font(.subheadline.monospaced())

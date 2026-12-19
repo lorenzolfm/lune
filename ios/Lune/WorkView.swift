@@ -14,13 +14,15 @@ struct WorkView: View {
         case idle
         case loading
         case failed(String)
+
+        var failure: String? { if case .failed(let why) = self { why } else { nil } }
     }
 
     var body: some View {
         MoonList {
             if case .failed(let failed) = request {
                 Section {
-                    ErrorRow(failed, retry: { Task { await load() } })
+                    ErrorNotice(failed, retry: { Task { await load() } })
                 }
             }
             switch listing?.listed {
@@ -105,6 +107,7 @@ struct WorkView: View {
                     machine: machine, target: .folder(project.dir), title: project.tag.name),
                 opening: .tackle(marked: marked, asked: marked.asked))
         }
+        .announce(request.failure.map(Spoken.error))
         .refreshable { await load() }
         .task { await load() }
     }

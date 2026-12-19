@@ -67,6 +67,10 @@ enum BriefStatus: Equatable {
         return false
     }
 
+    var failure: String? {
+        if case .failed(_, let message, _) = self { message } else { nil }
+    }
+
     var isEmpty: Bool {
         self == .empty
     }
@@ -119,7 +123,7 @@ struct TalkBriefContent: View {
             EmptyView()
         case .failed(_, let message, _):
             Section {
-                ErrorRow(message, retry: retry)
+                ErrorNotice(message, retry: retry)
             }
         }
     }

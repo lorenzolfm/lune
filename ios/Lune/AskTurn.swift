@@ -11,7 +11,7 @@ enum TurnStop: Equatable {
     }
 }
 
-struct AskTurn: Identifiable {
+struct AskTurn: Identifiable, Equatable {
     let id = UUID()
     let words: String
     var tackles: Marked?
@@ -62,7 +62,7 @@ struct TurnStopNotice: View {
         switch stopped {
         case .failed(let why):
             VStack(alignment: .leading, spacing: 6) {
-                ErrorRow(why)
+                ErrorNotice(why)
                 if retry != nil || edit != nil {
                     HStack(spacing: 12) {
                         if let retry {
@@ -78,7 +78,6 @@ struct TurnStopNotice: View {
             Label("Cancelled", systemImage: "stop.circle")
                 .font(.footnote)
                 .foregroundStyle(Palette.mute)
-                .announceStatus("Cancelled", priority: .default)
         }
     }
 
@@ -117,28 +116,16 @@ struct TurnSection: View {
 struct StepRow: View {
     let step: Step
 
-    private static let summaryLimit = 200
-
     var body: some View {
         switch step {
         case .said(let text):
-            Text(LocalizedStringKey(text))
-                .textSelection(.enabled)
-                .announceStatus(StepRow.summary(text), priority: .low)
+            Text(LocalizedStringKey(text)).textSelection(.enabled)
         case .ran(_, let command):
             Text("$ \(command)")
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(Palette.mute)
-                .announceStatus("Ran \(command)", priority: .low)
         case .denied:
-            ErrorRow("A command was denied")
-                .font(.caption)
+            ErrorNotice("A command was denied").font(.caption)
         }
-    }
-
-    private static func summary(_ text: String) -> String {
-        let collapsed = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard collapsed.count > summaryLimit else { return collapsed }
-        return "\(collapsed.prefix(summaryLimit))…"
     }
 }
