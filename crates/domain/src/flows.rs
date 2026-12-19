@@ -10054,6 +10054,13 @@ impl FlowRun {
                     remote_head, local_head,
                     "a diverged remote head differs from the local head"
                 );
+                if self.batch_pushed_head.as_ref() == Some(&remote_head) {
+                    self.network_wait = None;
+                    effects.push(FlowEffect::RunRebase {
+                        worktree: self.worktree,
+                    });
+                    return;
+                }
                 let detail = remote_head_differs(&remote_head, &local_head);
                 self.pause(
                     PauseState::bare_restart(PauseReason::PullRequestHeadMismatch, detail),
@@ -19080,6 +19087,29 @@ mod tests {
             ),
             now_secs: 1100,
         });
+        let mut behind_own_stack = rebasing.clone();
+        behind_own_stack.batch_pushed_head = Some(oid('d'));
+        assert_eq!(
+            behind_own_stack.handle(FlowEvent::RebaseFinished(RebaseOutcome::Diverged {
+                local_head: oid('a'),
+                remote_head: oid('d'),
+            })),
+            vec![FlowEffect::RunRebase { worktree: wt(9) }],
+            "a stack this flow pushed after its rebase began is no divergence"
+        );
+        assert!(matches!(
+            behind_own_stack.phase,
+            FlowPhase::Landing(LandState::Rebasing { .. })
+        ));
+        let effects = behind_own_stack.handle(FlowEvent::RebaseFinished(RebaseOutcome::Diverged {
+            local_head: oid('a'),
+            remote_head: oid('e'),
+        }));
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::Alert { .. }]),
+            "a head past the stack still stops the flow: {effects:?}"
+        );
+
         let mut diverged_at_rebase = rebasing.clone();
         let effects =
             diverged_at_rebase.handle(FlowEvent::RebaseFinished(RebaseOutcome::Diverged {

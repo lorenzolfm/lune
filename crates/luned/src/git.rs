@@ -2635,10 +2635,9 @@ pub enum RemoteHeadCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteStanding {
-    Same,
-    LocalAhead,
-    RemoteAhead(GitOid),
-    Diverged(GitOid),
+    NothingNew,
+    Ahead(GitOid),
+    Diverged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3296,19 +3295,16 @@ fn standing_of(
     remote_head: &GitOid,
     replacing_head: Option<&GitOid>,
 ) -> Result<RemoteStanding, String> {
-    if remote_head == local_head {
-        return Ok(RemoteStanding::Same);
-    }
-    if replacing_head == Some(remote_head) {
-        return Ok(RemoteStanding::LocalAhead);
+    if remote_head == local_head || replacing_head == Some(remote_head) {
+        return Ok(RemoteStanding::NothingNew);
     }
     if is_ancestor(dir, local_head.as_str(), remote_head.as_str())? {
-        return Ok(RemoteStanding::RemoteAhead(remote_head.clone()));
+        return Ok(RemoteStanding::Ahead(remote_head.clone()));
     }
     if remote_head_seen_by_branch(dir, branch, local_head, remote_head)? {
-        return Ok(RemoteStanding::LocalAhead);
+        return Ok(RemoteStanding::NothingNew);
     }
-    Ok(RemoteStanding::Diverged(remote_head.clone()))
+    Ok(RemoteStanding::Diverged)
 }
 
 pub fn fetched_remote_standing(
@@ -3330,10 +3326,8 @@ pub fn reconcile_before_rebase(
     verify_clean_branch_at(dir, branch, local_head)?;
     let fetched = fetch_pushed_head(dir, branch)?;
     match standing_of(dir, branch, local_head, &fetched.oid, replacing_head)? {
-        RemoteStanding::Same | RemoteStanding::LocalAhead => {
-            Ok(RebaseStart::From(local_head.clone()))
-        }
-        RemoteStanding::RemoteAhead(_) | RemoteStanding::Diverged(_) => {
+        RemoteStanding::NothingNew => Ok(RebaseStart::From(local_head.clone())),
+        RemoteStanding::Ahead(_) | RemoteStanding::Diverged => {
             match reconcile_fetched_head(dir, branch, local_head, base_branch, fetched)? {
                 RemoteHeadCheck::SameAsLocal(head)
                 | RemoteHeadCheck::FastForwarded(head)

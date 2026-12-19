@@ -9723,6 +9723,28 @@ mod tests {
                 worktree: wt(1),
                 generation: bumped_gen,
                 report: WorkerReport::Operation(FlowEvent::RebaseFinished(
+                    lune_domain::flows::RebaseOutcome::Diverged {
+                        local_head: oid('a'),
+                        remote_head: oid('e'),
+                    },
+                )),
+                slot: None,
+            },
+            &h.worker_tx,
+        );
+        assert!(
+            matches!(
+                h.actor.registry.get(wt(1)).unwrap().phase(),
+                FlowPhase::Landing(LandState::Rebasing { .. })
+            ),
+            "a rebase that met the abandoned stack must run again, not pause"
+        );
+
+        h.actor.handle_worker_done(
+            WorkerDone {
+                worktree: wt(1),
+                generation: bumped_gen,
+                report: WorkerReport::Operation(FlowEvent::RebaseFinished(
                     lune_domain::flows::RebaseOutcome::Clean { new_head: oid('f') },
                 )),
                 slot: None,

@@ -2932,9 +2932,19 @@ pub fn stack_batch_checked(
             || git::fetched_remote_standing(rider_dir, rider_branch.as_branch(), &rider_head),
             thread::sleep,
         ) {
-            Ok(git::RemoteStanding::Same | git::RemoteStanding::LocalAhead) => rider_head.clone(),
-            Ok(git::RemoteStanding::RemoteAhead(remote_head)) => remote_head,
-            Ok(git::RemoteStanding::Diverged(_)) | Err(_) => {
+            Ok(git::RemoteStanding::NothingNew) => rider_head.clone(),
+            Ok(git::RemoteStanding::Ahead(remote_head)) => remote_head,
+            Ok(git::RemoteStanding::Diverged) => {
+                log::say(&format!(
+                    "flows {rider_dir}: left out of a batch, as the remote head of {rider_branch} diverged from {rider_head}"
+                ));
+                excluded.push(*rider_wt);
+                continue;
+            }
+            Err(why) => {
+                log::say(&format!(
+                    "flows {rider_dir}: left out of a batch, as its remote head could not be read: {why}"
+                ));
                 excluded.push(*rider_wt);
                 continue;
             }
