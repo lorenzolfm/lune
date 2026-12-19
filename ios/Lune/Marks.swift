@@ -33,6 +33,18 @@ struct FlowBadge: View {
                     .foregroundStyle(Palette.text)
                     .accessibilityLabel(harness.program)
             }
+            if let next = flow.harnessNext {
+                Text("→")
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                    .accessibilityLabel("switching to")
+                Image("harness-\(next.program)")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: iconSize, height: iconSize)
+                    .foregroundStyle(Palette.text)
+                    .accessibilityLabel(next.program)
+            }
             Text(flow.badge)
                 .font(.caption.weight(.semibold))
                 .textCase(nil)

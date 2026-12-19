@@ -120,7 +120,7 @@ struct ProjectView: View {
         case .start:
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
             sensory.fire(.impact(weight: .light))
-        case .control(let control):
+        case .control(let control, _):
             assert(
                 worktree.flow.active?.controls.contains(control) == true,
                 "the worktree must offer this control")
@@ -140,8 +140,9 @@ struct ProjectView: View {
                     if case .queued = flow.state {
                         alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
                     }
-                case .control(let control):
-                    try await luned.controlFlow(on: seat.machine, worktree: id, control: control)
+                case .control(let control, let harness):
+                    try await luned.controlFlow(
+                        on: seat.machine, worktree: id, control: control, harness: harness)
                 }
             } catch {
                 fail(reason(error))
@@ -199,7 +200,7 @@ private enum ProjectAlert {
 
 private enum ProjectFlowAction {
     case start(interactive: Bool)
-    case control(FlowControl)
+    case control(FlowControl, Harness? = nil)
 }
 
 private struct WorktreeHeader: View {
@@ -253,6 +254,23 @@ private struct WorktreeHeader: View {
                                 performFlow(.control(control))
                             }
                             .disabled(!flowEnabled)
+                            if control.supportsHarnessSwitch {
+                                Menu(
+                                    "\(control.title) with harness",
+                                    systemImage: control.systemImage
+                                ) {
+                                    ForEach(Harness.choices, id: \.self) { harness in
+                                        Button {
+                                            performFlow(.control(control, harness))
+                                        } label: {
+                                            Label(
+                                                harness.title, image: "harness-\(harness.program)")
+                                        }
+                                        .disabled(!flowEnabled)
+                                    }
+                                }
+                                .disabled(!flowEnabled)
+                            }
                         }
                     }
                 }

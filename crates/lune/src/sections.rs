@@ -940,6 +940,7 @@ pub enum FlowGroup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowEntry {
     pub harness: Option<Harness>,
+    pub harness_next: Option<Harness>,
     pub on: Machine,
     pub machine: Option<String>,
     pub at: WorktreePlace,
@@ -1032,13 +1033,26 @@ impl Entry for FlowEntry {
         if let Some(machine) = &self.machine {
             pieces.push(Piece::shed(machine.clone(), mute));
         }
-        let indent = match self.harness {
-            Some(harness) => Line::from(vec![
+        let indent = match (self.harness, self.harness_next) {
+            (Some(harness), Some(next)) => Line::from(vec![
+                Span::raw(" "),
+                Span::styled(icons::harness(harness), name),
+                Span::styled("→", mute),
+                Span::styled(icons::harness(next), name),
+                Span::raw(" "),
+            ]),
+            (Some(harness), None) => Line::from(vec![
                 Span::raw(" "),
                 Span::styled(icons::harness(harness), name),
                 Span::raw(" "),
             ]),
-            None => Line::raw(" ".repeat(DETAIL_INDENT)),
+            (None, Some(next)) => Line::from(vec![
+                Span::raw(" "),
+                Span::styled("→", mute),
+                Span::styled(icons::harness(next), name),
+                Span::raw(" "),
+            ]),
+            (None, None) => Line::raw(" ".repeat(DETAIL_INDENT)),
         };
         lines.extend(pieced(pieces, DOT, indent, width));
         if self.status == FlowStatus::Queued
@@ -1203,6 +1217,7 @@ mod tests {
         };
         FlowEntry {
             harness: Some(Harness::Pi),
+            harness_next: None,
             on: Machine::Local,
             machine: None,
             go: Place::Worktree(at.clone()),

@@ -569,6 +569,10 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
                     None => Span::styled(if at == 0 { " " } else { "·" }, mute()),
                 };
                 line.push_span(separator);
+                if let Some(next) = item.flow.harness_next {
+                    line.push_span(Span::styled("→", mute()));
+                    line.push_span(Span::styled(icons::harness(next), text()));
+                }
                 line.push_span(Span::styled(
                     format!(" {} {}", item.flow.place.named(), item.flow.step),
                     mute(),
@@ -1351,6 +1355,11 @@ fn format_needs_row(
             },
         };
     }
+    if let NeedsKind::Flow(flow) = item.kind
+        && let Some(next) = flow.harness_next
+    {
+        segs.push(Seg::new(format!("  → {}", next.program()), mute()));
+    }
     let mut row = RenderedRow::jumpable(segs, item.kind.jump().cloned());
     if let NeedsKind::Flow(flow) = item.kind {
         row.harness = flow.harness;
@@ -1447,6 +1456,9 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         }
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
+        }
+        if let Some(next) = item.flow.harness_next {
+            segs.push(Seg::new(format!("  → {}", next.program()), mute()));
         }
         if item.status == QuietFlowStatus::Queued {
             const QUEUED_LABEL: &str = "queued";

@@ -232,4 +232,8 @@ extension FlowControl {
     var isDestructive: Bool {
         self == .abort
     }
+
+    var supportsHarnessSwitch: Bool {
+        self == .resume || self == .retryStep
+    }
 }

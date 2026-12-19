@@ -52,8 +52,8 @@ struct FlowsView: View {
                             ForEach(rows, id: \.seat) { entry in
                                 FlowRow(
                                     entry: entry, now: clock.date, busy: busy.contains(entry.seat)
-                                ) {
-                                    perform($0, on: entry)
+                                ) { control, harness in
+                                    perform(control, harness: harness, on: entry)
                                 }
                             }
                         } header: {
@@ -93,17 +93,17 @@ struct FlowsView: View {
         .sensoryCue(sensory)
     }
 
-    private func perform(_ control: FlowControl, on entry: FlowEntry) {
+    private func perform(_ control: FlowControl, harness: Harness? = nil, on entry: FlowEntry) {
         guard !busy.contains(entry.seat) else { return }
         sensory.fire(.impact(weight: .light))
         if control.isDestructive {
             aborting = entry
         } else {
-            run(control, on: entry)
+            run(control, harness: harness, on: entry)
         }
     }
 
-    private func run(_ control: FlowControl, on entry: FlowEntry) {
+    private func run(_ control: FlowControl, harness: Harness? = nil, on entry: FlowEntry) {
         precondition(entry.flow.controls.contains(control))
         guard busy.insert(entry.seat).inserted else { return }
         Task {
@@ -121,7 +121,8 @@ struct FlowsView: View {
             }
             do {
                 try await luned.controlFlow(
-                    on: entry.machine, worktree: entry.worktree, control: control)
+                    on: entry.machine, worktree: entry.worktree, control: control,
+                    harness: harness)
                 sensory.fire(.success)
             } catch {
                 failed = reason(error)
@@ -135,7 +136,7 @@ private struct FlowRow: View {
     let entry: FlowEntry
     let now: Date
     let busy: Bool
-    let perform: (FlowControl) -> Void
+    let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         Group {
@@ -152,7 +153,7 @@ private struct FlowRow: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             ForEach(swipeControls, id: \.self) { control in
-                Button(control.title, systemImage: control.systemImage) { perform(control) }
+                Button(control.title, systemImage: control.systemImage) { perform(control, nil) }
                     .tint(control == .takeOver ? Palette.blue : Palette.accent)
                     .disabled(busy)
             }
@@ -162,8 +163,21 @@ private struct FlowRow: View {
                 Button(
                     control.title, systemImage: control.systemImage,
                     role: control.isDestructive ? .destructive : nil
-                ) { perform(control) }
+                ) { perform(control, nil) }
                 .disabled(busy)
+                if control.supportsHarnessSwitch {
+                    Menu("\(control.title) with harness", systemImage: control.systemImage) {
+                        ForEach(Harness.choices, id: \.self) { harness in
+                            Button {
+                                perform(control, harness)
+                            } label: {
+                                Label(harness.title, image: "harness-\(harness.program)")
+                            }
+                            .disabled(busy)
+                        }
+                    }
+                    .disabled(busy)
+                }
             }
         }
     }
@@ -202,7 +216,15 @@ private struct FlowRow: View {
                 StatusDot(tint: Palette.flow(flow.state), status: entry.group.rawValue)
                 Text(flow.progress).font(.subheadline)
                 if let harness = flow.harness {
-                    Text(harness.title).font(.caption).foregroundStyle(Palette.mute)
+                    if let next = flow.harnessNext {
+                        Text("\(harness.title) → \(next.title)")
+                            .font(.caption)
+                            .foregroundStyle(Palette.mute)
+                    } else {
+                        Text(harness.title).font(.caption).foregroundStyle(Palette.mute)
+                    }
+                } else if let next = flow.harnessNext {
+                    Text("→ \(next.title)").font(.caption).foregroundStyle(Palette.mute)
                 }
             }
             if flow.state != .paused(noticeDismissed: true), let detail = flow.detail {

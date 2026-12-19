@@ -808,14 +808,10 @@ impl Core {
         on: Option<String>,
         worktree: u64,
         control: FlowControl,
+        harness: Option<Harness>,
     ) -> Result<(), Unanswered> {
         let rpc = self.rpc.clone();
-        let request = api::ControlFlowRequest {
-            on: self::on(on),
-            worktree,
-            control: control.to_api().into(),
-            harness: None,
-        };
+        let request = control_flow_request(on, worktree, control, harness);
         self.on_runtime(async move {
             rpc.unary(Refusals::Changes, |mut daemon| async move {
                 daemon.control_flow(request).await
@@ -1474,6 +1470,20 @@ impl Drop for Asking {
     }
 }
 
+fn control_flow_request(
+    on: Option<String>,
+    worktree: u64,
+    control: FlowControl,
+    harness: Option<Harness>,
+) -> api::ControlFlowRequest {
+    api::ControlFlowRequest {
+        on: self::on(on),
+        worktree,
+        control: control.to_api().into(),
+        harness: harness.map(|harness| api::Harness::from(harness).into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1820,5 +1830,22 @@ mod tests {
                 "a gRPC Aborted from local luned still proves luned was reached and wakes the watch",
             );
         });
+    }
+
+    #[test]
+    fn control_flow_request_forwards_optional_harness() {
+        let switched = control_flow_request(
+            Some("mac".to_owned()),
+            42,
+            FlowControl::RetryStep,
+            Some(Harness::Codex),
+        );
+        assert_eq!(switched.worktree, 42);
+        assert_eq!(switched.control, i32::from(api::FlowControl::RetryStep));
+        assert_eq!(switched.harness, Some(i32::from(api::Harness::Codex)));
+
+        let plain = control_flow_request(None, 42, FlowControl::Resume, None);
+        assert_eq!(plain.control, i32::from(api::FlowControl::Resume));
+        assert_eq!(plain.harness, None);
     }
 }

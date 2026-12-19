@@ -120,7 +120,7 @@ const WORKFLOW_SCOPE_ADVICE: &str = "run `gh auth refresh -s workflow`, then res
 
 const WORKFLOW_SCOPE_RETRY_ADVICE: &str = "run `gh auth refresh -s workflow`, then retry the step";
 
-const QUOTA_ADVICE: &str = "out of quota; `lune flow retry --harness <another>`";
+const QUOTA_ADVICE: &str = "out of quota. Retry or resume with another harness";
 
 const AGENT_QUOTA_SAID: [&str; 5] = [
     "quota",
@@ -19857,6 +19857,7 @@ mod tests {
         assert_eq!(summary.controls.first(), Some(&FlowControl::RetryStep));
         let detail = summary.detail.unwrap();
         assert!(detail.ends_with(QUOTA_ADVICE), "{detail}");
+        assert!(!detail.contains("lune flow"), "{detail}");
         for said in [
             "Individual quota reached. Resets in 57h",
             "Claude usage limit reached|1766000000",

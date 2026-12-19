@@ -21,6 +21,7 @@ use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolde
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
     pub harness: Option<Harness>,
+    pub harness_next: Option<Harness>,
     pub flow_name: FlowLabel,
     pub mode: FlowMode,
     pub step: StepAt,
@@ -111,6 +112,9 @@ impl FlowRow {
         };
         let row = FlowRow {
             harness: Harness::said(Some(said.harness)).ok(),
+            harness_next: said
+                .harness_next
+                .and_then(|next| Harness::said(Some(next)).ok()),
             flow_name,
             mode,
             step,
@@ -1912,5 +1916,33 @@ mod tests {
             ),
         ];
         assert_eq!(listed(&valid).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn flow_row_maps_harness_next() {
+        let mut summary = api::FlowSummary {
+            worktree: 10,
+            harness: api::Harness::ClaudeCode.into(),
+            harness_next: Some(api::Harness::Codex.into()),
+            flow_name: "pr".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            ..api::FlowSummary::default()
+        };
+        let mapped = FlowRow::of_api(&summary).unwrap();
+        assert_eq!(mapped.harness, Some(Harness::ClaudeCode));
+        assert_eq!(mapped.harness_next, Some(Harness::Codex));
+
+        summary.harness_next = None;
+        let cleared = FlowRow::of_api(&summary).unwrap();
+        assert_eq!(cleared.harness_next, None);
+
+        summary.harness_next = Some(api::Harness::Unspecified.into());
+        let unspecified = FlowRow::of_api(&summary).unwrap();
+        assert_eq!(unspecified.harness_next, None);
     }
 }
