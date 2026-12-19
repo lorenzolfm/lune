@@ -1349,6 +1349,34 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in lists no flows"))
     }
 
+    async fn list_overnight_queue(
+        &self,
+        _: Request<api::ListOvernightQueueRequest>,
+    ) -> Result<Response<api::ListOvernightQueueResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no overnight queue"))
+    }
+
+    async fn add_overnight_queue(
+        &self,
+        _: Request<api::AddOvernightQueueRequest>,
+    ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no overnight queue"))
+    }
+
+    async fn remove_overnight_queue(
+        &self,
+        _: Request<api::RemoveOvernightQueueRequest>,
+    ) -> Result<Response<api::RemoveOvernightQueueResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no overnight queue"))
+    }
+
+    async fn prune_overnight_queue(
+        &self,
+        _: Request<api::PruneOvernightQueueRequest>,
+    ) -> Result<Response<api::PruneOvernightQueueResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no overnight queue"))
+    }
+
     async fn hardware(
         &self,
         _: Request<api::HardwareRequest>,

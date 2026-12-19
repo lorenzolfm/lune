@@ -1687,6 +1687,34 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn list_overnight_queue(
+            &self,
+            _: Request<api::ListOvernightQueueRequest>,
+        ) -> Result<Response<api::ListOvernightQueueResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn add_overnight_queue(
+            &self,
+            _: Request<api::AddOvernightQueueRequest>,
+        ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn remove_overnight_queue(
+            &self,
+            _: Request<api::RemoveOvernightQueueRequest>,
+        ) -> Result<Response<api::RemoveOvernightQueueResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn prune_overnight_queue(
+            &self,
+            _: Request<api::PruneOvernightQueueRequest>,
+        ) -> Result<Response<api::PruneOvernightQueueResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         type TunnelStream = tokio_stream::Empty<Result<api::TunnelFromServer, Status>>;
 
         async fn tunnel(
