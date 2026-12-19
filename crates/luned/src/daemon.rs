@@ -80,7 +80,7 @@ use crate::api::{
     UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
     WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
-use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
+use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
 use crate::folder::{self, Folder, LOCK, Refusal};
@@ -1379,31 +1379,7 @@ impl Daemon for Host {
     type AskStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        let (on, mut asked) = Asked::of(request.into_inner()).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged(on).await? {
-            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.counted(steps)));
-        }
-        let defaults = crate::agent_defaults::load().for_harness(asked.harness());
-        asked
-            .with_defaults(&defaults)
-            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
-        let mode = asked.mode();
-        if let Some(session) = asked.resumed() {
-            self.ask_sessions
-                .check_resume(session, mode)
-                .map_err(PreconditionFailed::new)?;
-        }
-        self.trust_ask(asked.trust_target()).await;
-        let sessions = Arc::clone(&self.ask_sessions);
-        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
-        let steps = talked(
-            sessions,
-            mode,
-            asked.resumed().cloned(),
-            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
-        );
-        Ok(Response::new(self.counted(steps)))
+        self.ask_served(request, AskScope::Local).await
     }
 
     type AskReviewStream = Counted<Result<AskResponse, Status>>;
@@ -4040,6 +4016,39 @@ impl Host {
         S: Stream + Send + 'static,
     {
         Counted::on(Arc::clone(&self.watchers), stream)
+    }
+
+    async fn ask_served(
+        &self,
+        request: Request<AskRequest>,
+        scope: AskScope,
+    ) -> Result<Response<<Host as Daemon>::AskStream>, Status> {
+        let (on, mut asked) =
+            Asked::of_scoped(request.into_inner(), scope).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
+            return Ok(Response::new(self.counted(steps)));
+        }
+        let defaults = crate::agent_defaults::load().for_harness(asked.harness());
+        asked
+            .with_defaults(&defaults)
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        let mode = asked.mode();
+        if let Some(session) = asked.resumed() {
+            self.ask_sessions
+                .check_resume(session, mode)
+                .map_err(PreconditionFailed::new)?;
+        }
+        self.trust_ask(asked.trust_target()).await;
+        let sessions = Arc::clone(&self.ask_sessions);
+        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
+        let steps = talked(
+            sessions,
+            mode,
+            asked.resumed().cloned(),
+            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
+        );
+        Ok(Response::new(self.counted(steps)))
     }
 
     async fn frames_served(
