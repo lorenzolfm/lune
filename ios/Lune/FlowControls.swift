@@ -59,15 +59,10 @@ struct FlowControlTarget: Equatable {
     }
 }
 
-struct PendingFlowControl: Equatable {
-    let target: FlowControlTarget
-    let control: FlowControl
-}
-
 @Observable
 final class FlowControlCoordinator {
     private(set) var busy: Set<WorktreeSeat> = []
-    var pendingConfirmation: PendingFlowControl?
+    private(set) var pendingAbort: FlowControlTarget?
 
     func isBusy(_ seat: WorktreeSeat) -> Bool {
         busy.contains(seat)
@@ -82,8 +77,8 @@ final class FlowControlCoordinator {
     ) {
         guard !busy.contains(target.seat) else { return }
         onSensory(.impact(weight: .light))
-        if control.isDestructive {
-            pendingConfirmation = PendingFlowControl(target: target, control: control)
+        if control == .abort {
+            pendingAbort = target
         } else {
             execute(
                 control, on: target, in: luned,
@@ -91,18 +86,22 @@ final class FlowControlCoordinator {
         }
     }
 
-    func confirm(
-        _ pending: PendingFlowControl,
+    func dismissAbort() {
+        pendingAbort = nil
+    }
+
+    func confirmAbort(
+        of target: FlowControlTarget,
         in luned: Luned,
         onSensory: @escaping (SensoryFeedback) -> Void,
         onFailure: @escaping (String) -> Void
     ) {
         execute(
-            pending.control, on: pending.target, in: luned,
+            .abort, on: target, in: luned,
             onSensory: onSensory, onFailure: onFailure)
     }
 
-    func execute(
+    private func execute(
         _ control: FlowControl,
         on target: FlowControlTarget,
         in luned: Luned,
@@ -209,21 +208,21 @@ private struct FlowAbortConfirmationModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content.confirmationDialog(
-            "Abort flow on \(coordinator.pendingConfirmation?.target.worktreeName ?? "this worktree")?",
+            "Abort flow on \(coordinator.pendingAbort?.worktreeName ?? "this worktree")?",
             isPresented: Binding(
-                get: { coordinator.pendingConfirmation != nil },
-                set: { if !$0 { coordinator.pendingConfirmation = nil } }
+                get: { coordinator.pendingAbort != nil },
+                set: { if !$0 { coordinator.dismissAbort() } }
             ),
             titleVisibility: .visible,
-            presenting: coordinator.pendingConfirmation
-        ) { pending in
-            Button(pending.control.title, role: .destructive) {
-                coordinator.confirm(
-                    pending, in: luned,
+            presenting: coordinator.pendingAbort
+        ) { target in
+            Button(FlowControl.abort.title, role: .destructive) {
+                coordinator.confirmAbort(
+                    of: target, in: luned,
                     onSensory: onSensory, onFailure: onFailure)
             }
-        } message: { pending in
-            Text("This stops the active flow on \(pending.target.worktreeName).")
+        } message: { target in
+            Text("This stops the active flow on \(target.worktreeName).")
         }
     }
 }

@@ -137,14 +137,7 @@ struct ProjectView: View {
                     }
                 }
             )
-        case .control(let control):
-            guard let flow = worktree.flow.active else {
-                assertionFailure("the worktree must have an active flow")
-                return
-            }
-            assert(
-                flow.controls.contains(control),
-                "the worktree must offer this control")
+        case .control(let control, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
                 control,
@@ -206,7 +199,7 @@ private enum ProjectAlert {
 
 private enum ProjectFlowAction {
     case start(interactive: Bool)
-    case control(FlowControl)
+    case control(FlowControl, flow: Flow)
 }
 
 private struct WorktreeHeader: View {
@@ -258,7 +251,7 @@ private struct WorktreeHeader: View {
                 if let flow = worktree.flow.active, !flow.controls.isEmpty {
                     Section("Flow") {
                         FlowControlButtons(controls: flow.controls, disabled: flowBusy) { control in
-                            performFlow(.control(control))
+                            performFlow(.control(control, flow: flow))
                         }
                     }
                 }
