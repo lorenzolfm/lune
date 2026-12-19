@@ -110,7 +110,7 @@ let
       xcodebuild -create-xcframework -library "$library" -headers "$out/headers" \
         -output "$out/LunePhone.xcframework" >/dev/null
 
-      xcodegen generate --quiet --spec ios/project.yml
+      USER="''${USER:-$(id -un)}" xcodegen generate --quiet --spec ios/project.yml
 
       xcodebuild_args=(${lib.concatStringsSep " " p.xcodebuildArgs})
       xcodebuild-logged ${lib.escapeShellArg mode} build -project ios/Lune.xcodeproj -scheme Lune \
