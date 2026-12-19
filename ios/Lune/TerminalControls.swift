@@ -1,13 +1,12 @@
 import LunePhone
 import SwiftUI
-import UIKit
 
 struct TerminalControls: View {
     let grid: TerminalGrid
     let font: TerminalFont
     @Binding var textSize: TerminalTextSize
     let scroll: ((Int32) -> Void)?
-    let paste: ((String) -> Void)?
+    let paste: (() -> Void)?
 
     var body: some View {
         Menu("Terminal controls", systemImage: "ellipsis.circle") {
@@ -27,11 +26,7 @@ struct TerminalControls: View {
             }
             if let paste {
                 Section {
-                    Button("Paste", systemImage: "doc.on.clipboard") {
-                        if let text = UIPasteboard.general.string, !text.isEmpty {
-                            paste(text)
-                        }
-                    }
+                    Button("Paste", systemImage: "doc.on.clipboard", action: paste)
                 }
             }
             if let scroll {

@@ -26,6 +26,25 @@ struct SizeNotice: View {
     }
 }
 
+struct ReopeningNotice: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Reconnecting to the terminal")
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+        .frame(minHeight: Palette.Spacing.touchTarget)
+        .padding(.horizontal)
+        .padding(.vertical, 4)
+        .background(Palette.surface)
+    }
+}
+
 struct ReconnectNotice: View {
     let reason: String
     let retry: () -> Void

@@ -1,5 +1,6 @@
 import LunePhone
 import SwiftUI
+import UIKit
 
 struct TerminalPlace: Hashable {
     let terminal: TerminalKey
@@ -10,19 +11,23 @@ private enum Seeing {
     case opening
     case shown(TerminalGrid, through: TerminalView)
     case paused(TerminalGrid)
+    case reopening(TerminalGrid)
     case closed
     case ended(String, last: TerminalGrid?)
 
     var grid: TerminalGrid? {
         switch self {
-        case .shown(let grid, _), .paused(let grid): grid
+        case .shown(let grid, _), .paused(let grid), .reopening(let grid): grid
         case .ended(_, let last): last
         case .opening, .closed: nil
         }
     }
 
-    var isEnded: Bool {
-        if case .ended = self { true } else { false }
+    var awaitsFrames: Bool {
+        switch self {
+        case .opening, .paused, .reopening, .ended: true
+        case .shown, .closed: false
+        }
     }
 
     mutating func apply(_ delta: GridDelta, from view: TerminalView) {
@@ -117,10 +122,6 @@ struct TerminalContent: View {
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
-    private var hostReached: Bool {
-        luned.isReached(for: terminal)
-    }
-
     private var font: TerminalFont {
         TerminalFont(dynamicTypeSize: dynamicTypeSize)
     }
@@ -162,8 +163,8 @@ struct TerminalContent: View {
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
             }
-            .onChange(of: hostReached) { wasReached, isReached in
-                if !wasReached, isReached, phase == .active, seeing.isEnded {
+            .onChange(of: luned.reachedRoute(to: terminal)) { _, route in
+                if route != nil, phase == .active, seeing.awaitsFrames {
                     retry()
                 }
             }
@@ -185,7 +186,7 @@ struct TerminalContent: View {
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
                 holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view))
-        case .paused(let grid), .ended(_, let grid?):
+        case .paused(let grid), .reopening(let grid), .ended(_, let grid?):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
@@ -208,11 +209,15 @@ struct TerminalContent: View {
     @ViewBuilder
     private var topBanner: some View {
         VStack(spacing: 0) {
-            if let failed {
-                ErrorBanner(failed) { self.failed = nil }
-            }
-            if case .ended(let why, .some) = seeing {
+            switch seeing {
+            case .ended(let why, .some):
                 ReconnectNotice(why, retry: retry)
+            case .reopening:
+                ReopeningNotice()
+            case .opening, .shown, .paused, .closed, .ended(_, nil):
+                if let failed {
+                    ErrorBanner(failed) { self.failed = nil }
+                }
             }
             if let notice = sizeMode.notice {
                 SizeNotice(notice) { sizeMode = .wantPhone }
@@ -223,9 +228,7 @@ struct TerminalContent: View {
 
 extension TerminalContent {
     private func retry() {
-        if seeing.grid == nil {
-            seeing = .opening
-        }
+        seeing = seeing.grid.map(Seeing.reopening) ?? .opening
         sizeMode = sizeMode.retried
         opens += 1
     }
@@ -341,7 +344,7 @@ extension TerminalContent {
     private func input(into view: TerminalView) -> TerminalInput {
         TerminalInput(
             typed: { type($0, into: view) },
-            pasted: { paste($0, into: view) },
+            pasted: { paste(into: view) },
             deleted: { press(.backspace, into: view) },
             scroll: { back in said { try view.scroll(back: back) } },
             keystrokes: keystrokes)
@@ -351,8 +354,9 @@ extension TerminalContent {
         send { try view.typed(text: text, ctrl: ctrl) }
     }
 
-    private func paste(_ text: String, into view: TerminalView) {
-        if said({ try view.typed(text: text, ctrl: false) }) {
+    private func paste(into view: TerminalView) {
+        let text = UIPasteboard.general.string ?? ""
+        if said({ try view.pasted(text: text) }) {
             keystrokes &+= 1
         }
     }

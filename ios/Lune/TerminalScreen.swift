@@ -4,7 +4,7 @@ import UIKit
 
 struct TerminalInput {
     let typed: (String) -> Void
-    let pasted: (String) -> Void
+    let pasted: () -> Void
     let deleted: () -> Void
     let scroll: (Int32) -> Void
     let keystrokes: UInt64
@@ -204,11 +204,7 @@ extension TerminalScreen {
             Button(typing ? "Hide keyboard" : "Show keyboard") {
                 typing.toggle()
             }
-            Button("Paste") {
-                if let text = UIPasteboard.general.string, !text.isEmpty {
-                    input.pasted(text)
-                }
-            }
+            Button("Paste", action: input.pasted)
             if !grid.atOldest {
                 Button("Page up") {
                     input.scroll(grid.halfPage)
@@ -318,7 +314,7 @@ extension TerminalScreen {
 struct KeyInput: UIViewRepresentable {
     @Binding var typing: Bool
     let typed: (String) -> Void
-    let pasted: (String) -> Void
+    let pasted: () -> Void
     let deleted: () -> Void
 
     func makeUIView(context: Context) -> KeyField {
@@ -340,7 +336,7 @@ struct KeyInput: UIViewRepresentable {
 
 final class KeyField: UIView, UIKeyInput {
     var typed: (String) -> Void = { _ in }
-    var pasted: (String) -> Void = { _ in }
+    var pasted: () -> Void = {}
     var deleted: () -> Void = {}
     var left: () -> Void = {}
     var autocorrectionType = UITextAutocorrectionType.no
@@ -371,8 +367,7 @@ final class KeyField: UIView, UIKeyInput {
     }
 
     override func paste(_ sender: Any?) {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
-        pasted(text)
+        pasted()
     }
 
     override func resignFirstResponder() -> Bool {

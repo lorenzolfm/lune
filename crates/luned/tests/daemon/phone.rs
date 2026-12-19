@@ -396,7 +396,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     shown.view.typed("echo wr''ong", false).unwrap();
     shown.view.typed("u", true).unwrap();
     let right = at_the_prompt.typed("echo right-$((40 + 2))");
-    shown.view.typed(right.line(), false).unwrap();
+    shown.view.pasted(right.line()).unwrap();
     shown.view.pressed(KeyName::Enter, false).unwrap();
     assert_eq!(
         said(&phone, &mut shown, &right),
