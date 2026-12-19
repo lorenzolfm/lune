@@ -2,7 +2,7 @@
 {
   name = "ci";
   usage = "[pr number]";
-  help = "what CI says of this head, or of a PR's; only reads, and exits 0 only on proof";
+  help = "what Garimpo, and on main the release build, say of this head, or of a PR's; only reads, and exits 0 only on proof";
   tools = [
     pkgs.coreutils
     pkgs.gh
@@ -106,7 +106,7 @@
         reasons+=("it conflicts with $base")
       fi
       if [ "$state" = OPEN ] && [ "$draft" = true ]; then
-        line head "a draft, so the platform jobs are skipped"
+        line head "a draft, so Garimpo doesn't run it"
         reasons+=("it is a draft")
       fi
     else
@@ -116,47 +116,40 @@
     fi
 
     garimpo=""
-    if [ -n "$pr" ] && [ "$fork" = false ]; then
+    if [ -z "$pr" ] || [ "$fork" = false ]; then
+      ref="refs/heads/''${branch:-main}"
+      [ -z "$pr" ] || ref="refs/pull/$number/head"
       garimpo="$(
-        PR_REF="refs/pull/$number/head" gh api -X GET "repos/{owner}/{repo}/commits/$head/check-runs" \
+        TESTED_REF="$ref" gh api -X GET "repos/{owner}/{repo}/commits/$head/check-runs" \
           -F app_id=6198414 -f check_name='garimpo / all' -f filter=all -F per_page=100 --paginate \
-          --jq '.check_runs[] | select(((.output.summary // "") | split("`")[1]) == env.PR_REF)
+          --jq '.check_runs[] | select(((.output.summary // "") | split("`")[1]) == env.TESTED_REF)
             | [.id, .status, (.conclusion // .status), (.details_url // .html_url), .html_url] | @tsv' |
           sort -k1,1nr | sed -n '1p'
       )"
-      if [ -n "$garimpo" ]; then
-        IFS=$'\t' read -r _ progress conclusion url check_url <<<"$garimpo"
-        report_run "garimpo / all" "$progress" "$conclusion" "$url"
-        line jobs "$check_url"
-      fi
+    fi
+    if [ -n "$garimpo" ]; then
+      IFS=$'\t' read -r _ progress conclusion url check_url <<<"$garimpo"
+      report_run "garimpo / all" "$progress" "$conclusion" "$url"
+      line jobs "$check_url"
+    else
+      line run "none for garimpo / all"
+      reasons+=("no matching garimpo / all check for this head")
     fi
 
     id=""
-    filters=()
-    if [ -n "$pr" ]; then
-      filters=(--event pull_request --branch "$name")
-    fi
-    run="$(
-      gh run list --commit "$head" --workflow ci.yml --limit 1 "''${filters[@]}" \
-        --json databaseId,status,conclusion,event,url \
-        --jq '.[] | [.databaseId, .status, (if .status == "completed" then .conclusion else .status end), .event, .url] | @tsv'
-    )"
-    if [ -n "$run" ]; then
-      IFS=$'\t' read -r id progress conclusion event url <<<"$run"
-      report_run "$event" "$progress" "$conclusion" "$url"
-    fi
-    if [ -n "$pr" ] && [ "$state" = OPEN ]; then
-      if [ -z "$garimpo" ]; then
-        line run "none for garimpo / all"
-        reasons+=("no matching garimpo / all check for this head")
+    if [ -z "$pr" ]; then
+      run="$(
+        gh run list --commit "$head" --workflow ci.yml --event push --limit 1 \
+          --json databaseId,status,conclusion,url \
+          --jq '.[] | [.databaseId, .status, (if .status == "completed" then .conclusion else .status end), .url] | @tsv'
+      )"
+      if [ -n "$run" ]; then
+        IFS=$'\t' read -r id progress conclusion url <<<"$run"
+        report_run "the release build" "$progress" "$conclusion" "$url"
+      elif [ "$branch" = main ]; then
+        line run "none for the release build"
+        reasons+=("no release build for this head")
       fi
-      if [ -z "$id" ]; then
-        line run "none for pull_request"
-        reasons+=("no matching pull_request run for this head")
-      fi
-    elif [ -z "$garimpo" ] && [ -z "$id" ]; then
-      line run "none for $(short "$head")"
-      reasons+=("no matching CI run for this head")
     fi
 
     if [ "$state" = OPEN ]; then

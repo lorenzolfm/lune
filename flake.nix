@@ -29,23 +29,19 @@
     let
       systemConfigs = {
         x86_64-linux = {
-          runner = "ubuntu-latest";
           crossTarget = "aarch64-apple-darwin";
           ggmlCpu = "-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON";
         };
         aarch64-linux = {
-          runner = "ubuntu-24.04-arm";
           crossTarget = "aarch64-apple-darwin";
           ggmlCpu = "-DGGML_NATIVE=OFF";
         };
         aarch64-darwin = {
-          runner = "macos-latest";
           crossTarget = "x86_64-unknown-linux-gnu";
           ggmlCpu = "-DGGML_NATIVE=OFF";
         };
       };
 
-      ciRunners = nixpkgs.lib.mapAttrs (_: cfg: cfg.runner) systemConfigs;
       systems = builtins.attrNames systemConfigs;
       flakeLock = builtins.fromJSON (builtins.readFile ./flake.lock);
       directFlakeInputs = removeAttrs inputs [ "self" ];
@@ -178,7 +174,7 @@
             }
             {
               ok = noRepoCargoConfig;
-              message = "a tracked .cargo/config(.toml) is ignored by flake.nix's cargoFiles while dev and plain cargo read it; remove it or wire it into cargoFiles and ci.yml";
+              message = "a tracked .cargo/config(.toml) is ignored by flake.nix's cargoFiles while dev and plain cargo read it; remove it or wire it into cargoFiles and nix/ios-inputs.nix";
             }
             {
               ok = profileFailures == [ ];
@@ -770,7 +766,6 @@
             root = ./.;
             groupsBySystem = ciCacheGroupsBySystem;
             allSystemsCiCache = allCiCache;
-            extraGroups = [ "ios" ];
             rawSharedGroups = {
               inputs = flakeInputPaths;
             };
@@ -779,29 +774,9 @@
                 toolchain
                 libghosttyVt.dev
               ];
-              checks = [
-                cargoVendorDir
-                checksDeps
-              ];
               release = [
                 cargoVendorDir
                 releaseDeps
-              ];
-              lint-linux = [
-                clippyReleaseDeps
-                tla.everystate
-              ];
-              lint-cross = [
-                cargoVendorDir
-                cross.toolchain
-                clippyCrossDeps
-                clippyCrossReleaseDeps
-              ];
-            }
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-              ios = [
-                pkgs.xcodegen
-                (toolchain.override { targets = [ "aarch64-apple-ios-sim" ]; })
               ];
             };
           };
@@ -901,11 +876,15 @@
               );
             ios-inputs =
               let
-                failures = import ./nix/ios-inputs.nix { root = ./.; };
+                iosInputs = import ./nix/ios-inputs.nix { root = ./.; };
+                failures = iosInputs.errors;
               in
               markerCheck "lune-ios-inputs" { } (
                 if failures == [ ] then
-                  ''touch "$out"''
+                  ''
+                    ${(import ./nix/ios-changed.nix { inherit pkgs iosInputs; }).check}
+                    touch "$out"
+                  ''
                 else
                   ''
                     printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
@@ -972,7 +951,6 @@
                     root = ./.;
                     fileset = pkgs.lib.fileset.unions [
                       ./.github/workflows
-                      ./.github/actionlint.yaml
                       ./site/Dockerfile
                       (pkgs.lib.fileset.fileFilter (file: file.name == "action.yml" || file.name == "action.yaml") ./.)
                     ];
@@ -1165,8 +1143,6 @@
       ciCacheGroupsBySystem = nixpkgs.lib.mapAttrs (_: groups: builtins.attrNames groups) allCiCache;
     in
     {
-      inherit ciRunners;
-
       devShells = nixpkgs.lib.mapAttrs (_: built: { default = built.shell; }) bySystem;
 
       packages = nixpkgs.lib.mapAttrs (_: built: {
@@ -1178,11 +1154,6 @@
       }) bySystem;
 
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
-
-      testedTargets = nixpkgs.lib.mapAttrs (system: runner: {
-        inherit runner;
-        path = bySystem.${system}.checks.luned.outPath;
-      }) ciRunners;
 
       cached = nixpkgs.lib.mapAttrs (_: built: built.cachedPaths) bySystem;
 

@@ -107,7 +107,7 @@ let
           done
           for config in "''${root%/}/.cargo/config.toml" "''${root%/}/.cargo/config"; do
             if [ -e "$config" ] || [ -L "$config" ]; then
-              printf '%s: %s\n' ${qLabel} "$config exists, which flake.nix's cargoFiles ignores while dev and plain cargo read; remove it or wire it into flake.nix and ci.yml" >&2
+              printf '%s: %s\n' ${qLabel} "$config exists, which flake.nix's cargoFiles ignores while dev and plain cargo read; remove it or wire it into flake.nix and nix/ios-inputs.nix" >&2
               exit 2
             fi
           done
