@@ -11450,6 +11450,7 @@ impl SidebarState {
                         session: listed.name.session().clone(),
                         view: view.key,
                         name: label(Some(agent), view),
+                        harness: agents::of(agent),
                         status: status_word(agent),
                         since: parse_status_since(agent).ok().flatten(),
                         branch,
@@ -23959,6 +23960,7 @@ mod tests {
             session: older(),
             view: terminal_key(10, 1),
             name: "fold".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: Some("feat/brief".to_owned()),
@@ -24098,27 +24100,31 @@ mod tests {
 
         sidebar.light(Spot::Local(view_of("both", 10, 1)));
         type_in(&mut sidebar, " b");
-        let told = |id: u32, name: &str, cwd: &str, transcript| Note {
-            on: Machine::Local,
-            session: SessionName::parse("both").unwrap(),
-            view: terminal_key(10, id),
-            name: name.to_owned(),
-            status: "idle".to_owned(),
-            since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
-            branch: None,
-            cwd: cwd.to_owned(),
-            transcript,
-        };
+        let told =
+            |id: u32, name: &str, harness: Option<agents::Harness>, cwd: &str, transcript| Note {
+                on: Machine::Local,
+                session: SessionName::parse("both").unwrap(),
+                view: terminal_key(10, id),
+                name: name.to_owned(),
+                harness,
+                status: "idle".to_owned(),
+                since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
+                branch: None,
+                cwd: cwd.to_owned(),
+                transcript,
+            };
         let notes = vec![
             told(
                 1,
                 "other",
+                None,
                 "/w/a",
                 Transcript::NotRead("it runs in a harness this lune does not know"),
             ),
             told(
                 2,
                 "codex",
+                Some(agents::Harness::Codex),
                 "/w/b",
                 Transcript::Named(SessionId::parse(of_codex_id).unwrap()),
             ),
@@ -24149,6 +24155,7 @@ mod tests {
             session: name("main"),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,
@@ -24174,6 +24181,7 @@ mod tests {
             session: main(),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,

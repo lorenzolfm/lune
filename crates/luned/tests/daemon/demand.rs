@@ -19,8 +19,8 @@ use luned::api::{
     KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse,
     PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse,
-    RebaseRequest, RebaseResponse, TranscriptEndsRequest, TranscriptEndsResponse, Version,
-    WaitingRequest, WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
+    RebaseRequest, RebaseResponse, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
+    WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
 };
 use luned::{ALONE, Claim, DRAIN, SWEEP, folder, release};
 use prost::Message as _;
@@ -962,14 +962,7 @@ impl Daemon for StandIn {
     }
 
     async fn watch(&self, _: Request<WatchRequest>) -> Result<Response<api::Host>, Status> {
-        let version = Version {
-            pid: self.pid,
-            seq: 0,
-        };
-        Ok(Response::new(api::Host {
-            version: Some(version),
-            ..api::Host::default()
-        }))
+        Err(Status::unimplemented("Watch is retired"))
     }
 
     async fn watch_changes(

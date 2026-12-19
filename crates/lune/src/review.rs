@@ -11,7 +11,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::highlight::{SyntaxRole, TokenSpan};
-use lune_diff::layout::{LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
+use lune_diff::layout::{ContextRef, LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
 use lune_diff::patch::{FilePath, PATCH_BYTES_MAX, Patch};
 use lune_diff::ribbon::{
     GUTTER_COLS, Rgb, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
@@ -3167,27 +3167,26 @@ fn draw_split_single_row(
             );
         }
         SplitLine::Pair(pair) => {
+            let patch = viewer.patch();
             if let Some(left) = pair.left() {
-                draw_left_row(
+                draw_split_pane_row(
                     buffer,
                     Rect::new(columns.left_x, y, columns.left_width, 1),
                     columns.old_number_x,
                     columns.old_mark_x,
-                    left,
-                    viewer,
+                    SplitPaneRow::from_left(left, patch),
                     is_cursor,
                     is_selected,
                     search,
                 );
             }
             if let Some(right) = pair.right() {
-                draw_right_row(
+                draw_split_pane_row(
                     buffer,
                     Rect::new(columns.right_x, y, columns.right_width, 1),
                     columns.new_number_x,
                     columns.new_mark_x,
-                    right,
-                    viewer,
+                    SplitPaneRow::from_right(right, patch),
                     is_cursor,
                     is_selected,
                     search,
@@ -3798,160 +3797,112 @@ fn blank_line_number() -> String {
     " ".repeat(usize::from(LINE_NUMBER_COLS))
 }
 
-fn draw_left_row(
-    buffer: &mut Buffer,
-    code_rect: Rect,
-    number_x: u16,
-    mark_x: u16,
-    row: &LeftRow,
-    viewer: &Viewer,
-    is_cursor: bool,
-    is_selected: bool,
-    search: Option<&SearchMatcher>,
-) {
-    match row {
-        LeftRow::Deleted { line, at } => {
-            let base_bg = row_bg(DEL_BG, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::RED,
-                Some(*line),
-                is_cursor,
-                is_selected,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                at.emphasis(patch),
-                base_bg,
-                Some(DEL_EMPH_BG),
-                search,
-            );
+#[derive(Clone, Copy)]
+enum SplitPaneRow<'a> {
+    Code {
+        line: u32,
+        text: &'a str,
+        syntax: &'a [TokenSpan],
+        emphasis: &'a [ByteSpan],
+        base_bg: Color,
+        number_fg: Color,
+        emphasis_bg: Option<Color>,
+    },
+    HunkHeader {
+        text: &'a str,
+    },
+}
+
+impl<'a> SplitPaneRow<'a> {
+    fn from_left(row: &'a LeftRow, patch: &'a Patch) -> Self {
+        match row {
+            LeftRow::Deleted { line, at } => Self::Code {
+                line: *line,
+                text: &at.get(patch).text,
+                syntax: at.syntax(patch),
+                emphasis: at.emphasis(patch),
+                base_bg: DEL_BG,
+                number_fg: moonlight::RED,
+                emphasis_bg: Some(DEL_EMPH_BG),
+            },
+            LeftRow::Context { line, at } => Self::context(*line, *at, patch),
+            LeftRow::HunkHeader { text, .. } => Self::HunkHeader { text },
         }
-        LeftRow::Context { line, at } => {
-            let base_bg = row_bg(Color::Reset, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::MUTE,
-                Some(*line),
-                is_cursor,
-                is_selected,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                &[],
-                base_bg,
-                None,
-                search,
-            );
+    }
+
+    fn from_right(row: &'a RightRow, patch: &'a Patch) -> Self {
+        match row {
+            RightRow::Added { line, at } => Self::Code {
+                line: *line,
+                text: &at.get(patch).text,
+                syntax: at.syntax(patch),
+                emphasis: at.emphasis(patch),
+                base_bg: ADD_BG,
+                number_fg: moonlight::GREEN,
+                emphasis_bg: Some(ADD_EMPH_BG),
+            },
+            RightRow::Context { line, at } => Self::context(*line, *at, patch),
+            RightRow::HunkHeader { text, .. } => Self::HunkHeader { text },
         }
-        LeftRow::HunkHeader { text, .. } => {
-            let base_bg = moonlight::SURFACE;
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::CYAN,
-                None,
-                is_cursor,
-                is_selected,
-            );
-            let shown = sidebar::cut(text, usize::from(code_rect.width));
-            buffer.set_stringn(
-                code_rect.x,
-                code_rect.y,
-                &shown,
-                usize::from(code_rect.width),
-                Style::new().fg(moonlight::CYAN).bg(base_bg),
-            );
+    }
+
+    fn context(line: u32, at: ContextRef, patch: &'a Patch) -> Self {
+        Self::Code {
+            line,
+            text: &at.get(patch).text,
+            syntax: at.syntax(patch),
+            emphasis: &[],
+            base_bg: Color::Reset,
+            number_fg: moonlight::MUTE,
+            emphasis_bg: None,
         }
     }
 }
 
-fn draw_right_row(
+fn draw_split_pane_row(
     buffer: &mut Buffer,
     code_rect: Rect,
     number_x: u16,
     mark_x: u16,
-    row: &RightRow,
-    viewer: &Viewer,
+    row: SplitPaneRow<'_>,
     is_cursor: bool,
     is_selected: bool,
     search: Option<&SearchMatcher>,
 ) {
     match row {
-        RightRow::Added { line, at } => {
-            let base_bg = row_bg(ADD_BG, is_cursor, is_selected);
+        SplitPaneRow::Code {
+            line,
+            text,
+            syntax,
+            emphasis,
+            base_bg,
+            number_fg,
+            emphasis_bg,
+        } => {
+            let base_bg = row_bg(base_bg, is_cursor, is_selected);
             draw_line_number_and_bg(
                 buffer,
                 code_rect,
                 number_x,
                 mark_x,
                 base_bg,
-                moonlight::GREEN,
-                Some(*line),
+                number_fg,
+                Some(line),
                 is_cursor,
                 is_selected,
             );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
-                &entry.text,
-                at.syntax(patch),
-                at.emphasis(patch),
+                text,
+                syntax,
+                emphasis,
                 base_bg,
-                Some(ADD_EMPH_BG),
+                emphasis_bg,
                 search,
             );
         }
-        RightRow::Context { line, at } => {
-            let base_bg = row_bg(Color::Reset, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::MUTE,
-                Some(*line),
-                is_cursor,
-                is_selected,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                &[],
-                base_bg,
-                None,
-                search,
-            );
-        }
-        RightRow::HunkHeader { text, .. } => {
+        SplitPaneRow::HunkHeader { text } => {
             let base_bg = moonlight::SURFACE;
             draw_line_number_and_bg(
                 buffer,

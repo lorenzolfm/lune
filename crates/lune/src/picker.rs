@@ -4112,12 +4112,18 @@ impl Picker {
     ) -> Spots<Pick> {
         if let Some(full) = layout.full {
             let inner = usize::from(full.width.saturating_sub(2));
+            let harness_error = prompt.harness_error(self.palette.agent.harness());
+            let says = match (prompt.says(), harness_error.as_deref()) {
+                (menu::Says::Wrong(wrong), _) => menu::Says::Wrong(wrong),
+                (_, Some(why)) => menu::Says::Wrong(why),
+                (menu::Says::Hint(hint), None) => menu::Says::Hint(hint),
+            };
             framed(
                 buffer,
                 full,
                 prompt.title(),
                 "",
-                menu::says_lines(prompt.says(), inner),
+                menu::says_lines(says, inner),
             );
         }
         let width = usize::from(layout.input.width.saturating_sub(2));

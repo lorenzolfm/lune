@@ -273,7 +273,8 @@ pub fn record_user_posted_at(
             WatchRegistry::default()
         }
     };
-    registry.on_user_posted(pr, reviewed_head, dir)?;
+    let harness = harness_to_record(state_dir);
+    registry.on_user_posted(pr, reviewed_head, dir, harness)?;
     store.save(&registry)
 }
 
@@ -607,38 +608,57 @@ pub fn parse_pull_activity(raw: &[u8], pr: &GitHubPullPage) -> Result<FetchedPul
     })
 }
 
-#[must_use]
-pub fn read_last_flow_harness(state_dir: &Path) -> FlowHarness {
+fn harness_to_record(state_dir: &Path) -> Option<FlowHarness> {
+    match read_last_flow_harness(state_dir) {
+        Ok(harness) => Some(harness),
+        Err(why) => {
+            log::say(&format!(
+                "review watch: no harness recorded for the posted review: {why}"
+            ));
+            None
+        }
+    }
+}
+
+pub fn read_last_flow_harness(state_dir: &Path) -> Result<FlowHarness, String> {
     let path = state_dir.join(AGENT_FILE);
     let file = match File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return FlowHarness::ClaudeCode,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FlowHarness::ClaudeCode),
         Err(error) => {
-            log::say(&format!(
-                "review watch: could not read {}: {error}; defaulting to claude",
+            return Err(format!(
+                "could not read {}: {error}; switch to claude, pi, agy, or codex",
                 path.display()
             ));
-            return FlowHarness::ClaudeCode;
         }
     };
     let mut bytes = Vec::new();
     if let Err(error) = file.take(AGENT_FILE_BYTES_MAX + 1).read_to_end(&mut bytes) {
-        log::say(&format!(
-            "review watch: could not read {}: {error}; defaulting to claude",
+        return Err(format!(
+            "could not read {}: {error}; switch to claude, pi, agy, or codex",
             path.display()
         ));
-        return FlowHarness::ClaudeCode;
     }
     if u64::try_from(bytes.len()).is_ok_and(|len| len > AGENT_FILE_BYTES_MAX) {
-        return FlowHarness::ClaudeCode;
+        return Err(format!(
+            "{} is too large to name an agent; switch to claude, pi, agy, or codex",
+            path.display()
+        ));
     }
-    let Ok(text) = String::from_utf8(bytes) else {
-        return FlowHarness::ClaudeCode;
-    };
-    let Some(harness) = Harness::from_program(text.trim()) else {
-        return FlowHarness::ClaudeCode;
-    };
-    FlowHarness::of(harness).unwrap_or(FlowHarness::ClaudeCode)
+    let text = String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "{} is not valid UTF-8; switch to claude, pi, agy, or codex",
+            path.display()
+        )
+    })?;
+    let trimmed = text.trim();
+    let harness = Harness::from_program(trimmed).ok_or_else(|| {
+        format!(
+            "unrecognized agent {trimmed:?} in {}; switch to claude, pi, agy, or codex",
+            path.display()
+        )
+    })?;
+    FlowHarness::of(harness).map_err(|why| format!("{why}; switch to claude, pi, agy, or codex"))
 }
 
 pub fn update_worktree_to_head(
@@ -945,7 +965,10 @@ impl Actor {
                 answer,
             } => {
                 let key = pr.url().to_owned();
-                let result = self.registry.on_user_posted(pr.clone(), reviewed_head, dir);
+                let harness = harness_to_record(&self.state_dir);
+                let result = self
+                    .registry
+                    .on_user_posted(pr.clone(), reviewed_head, dir, harness);
                 if result.is_ok() {
                     self.poll_due_now.insert(key);
                     self.dirty = true;
@@ -1110,6 +1133,7 @@ impl Actor {
             let WatchEffect::StartCycle {
                 pr,
                 worktree_dir,
+                harness,
                 previous_head,
                 target_head,
             } = effect
@@ -1131,6 +1155,7 @@ impl Actor {
                             &state_dir,
                             &pr,
                             worktree_dir.as_ref(),
+                            harness,
                             &previous_head,
                             &target_head,
                         )
@@ -1188,9 +1213,14 @@ fn start_cycle_worker(
     state_dir: &Path,
     pr: &GitHubPullPage,
     hint_dir: Option<&Dir>,
+    recorded_harness: Option<FlowHarness>,
     previous_head: &GitOid,
     target_head: &GitOid,
 ) -> Result<Dir, String> {
+    let harness = match recorded_harness {
+        Some(harness) => harness,
+        None => read_last_flow_harness(state_dir)?,
+    };
     let found = core::ask(core, |answer| core::Command::WorktreeForPull {
         pr: pr.clone(),
         hint_dir: hint_dir.cloned(),
@@ -1205,7 +1235,6 @@ fn start_cycle_worker(
     };
     let dir = folder.dir.clone();
     update_worktree_to_head(&dir, pr, previous_head, target_head)?;
-    let harness = read_last_flow_harness(state_dir);
     let review = ReviewContext::follow_up(
         pr.clone(),
         target_head.clone(),
@@ -1371,15 +1400,35 @@ mod tests {
     #[test]
     fn reads_last_picked_flow_harness_from_state_agent_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::ClaudeCode);
+        assert_eq!(
+            read_last_flow_harness(dir.path()),
+            Ok(FlowHarness::ClaudeCode),
+            "nobody picked another agent, so the one lune starts with runs"
+        );
+        std::fs::write(dir.path().join("agent"), "claude\n").unwrap();
+        assert_eq!(
+            read_last_flow_harness(dir.path()),
+            Ok(FlowHarness::ClaudeCode)
+        );
         std::fs::write(dir.path().join("agent"), "pi\n").unwrap();
-        assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::Pi);
+        assert_eq!(read_last_flow_harness(dir.path()), Ok(FlowHarness::Pi));
         std::fs::write(dir.path().join("agent"), "agy\n").unwrap();
-        assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::Antigravity);
+        assert_eq!(
+            read_last_flow_harness(dir.path()),
+            Ok(FlowHarness::Antigravity)
+        );
         std::fs::write(dir.path().join("agent"), "codex\n").unwrap();
-        assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::Codex);
+        assert_eq!(read_last_flow_harness(dir.path()), Ok(FlowHarness::Codex));
         std::fs::write(dir.path().join("agent"), "unknown\n").unwrap();
-        assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::ClaudeCode);
+        let unknown = read_last_flow_harness(dir.path()).unwrap_err();
+        assert!(unknown.contains("unknown"), "{unknown}");
+        assert!(
+            unknown.contains("claude")
+                && unknown.contains("pi")
+                && unknown.contains("agy")
+                && unknown.contains("codex"),
+            "{unknown}"
+        );
     }
 
     fn write_executable(path: &Path, body: &str) {
@@ -1618,6 +1667,8 @@ mod tests {
             (log.lines().count() >= 1).then_some(())
         });
 
+        std::fs::write(state_dir.join("agent"), "codex\n").unwrap();
+
         std::fs::write(
             &response_file,
             graphql_payload("OPEN", &sha2, &[], &[101], false),
@@ -1789,5 +1840,79 @@ mod tests {
         run_git_ok(&work_dir, "checkout", &["main"], &[]);
         let default_err = update_worktree_to_head(&work_dir, &pr, &sha1, &sha2).unwrap_err();
         assert!(default_err.contains("default branch main"), "{default_err}");
+    }
+
+    #[test]
+    fn a_watch_with_no_harness_to_run_leaves_its_worktree_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (work_dir, sha1, sha2) = make_two_commit_pr_repo(temp.path());
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("agent"), "unknown\n").unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+
+        let (core_tx, core_rx) = mpsc::sync_channel::<core::Command>(8);
+        let (flows_tx, flows_rx) = mpsc::sync_channel::<flows::Command>(8);
+        let core_work_dir = work_dir.clone();
+        let core_handle = thread::spawn(move || {
+            while let Ok(cmd) = core_rx.recv() {
+                if let core::Command::WorktreeForPull { answer, .. } = cmd {
+                    let _ = answer.send(Some((
+                        lune_domain::projects::WorktreeId::of(7).unwrap(),
+                        crate::layouts::Rooted {
+                            dir: core_work_dir.clone(),
+                            project: lune_domain::projects::ProjectId::of(1).unwrap(),
+                            revision: crate::projects::Revision::default(),
+                        },
+                    )));
+                }
+            }
+        });
+        let flow_handle = thread::spawn(move || {
+            let mut started = Vec::new();
+            while let Ok(cmd) = flows_rx.recv() {
+                if let flows::Command::StartReview {
+                    harness, answer, ..
+                } = cmd
+                {
+                    started.push(harness);
+                    let _ = answer.send(Ok(api::FlowSummary::default()));
+                }
+            }
+            started
+        });
+        let start = |recorded| {
+            start_cycle_worker(
+                &core_tx,
+                &flows_tx,
+                &state_dir,
+                &pr,
+                Some(&work_dir),
+                recorded,
+                &sha1,
+                &sha2,
+            )
+        };
+
+        let unknown = start(None).unwrap_err();
+        assert!(unknown.contains("unknown"), "{unknown}");
+        assert_eq!(
+            git::head_oid(&work_dir).unwrap(),
+            sha1,
+            "a cycle that cannot run moves no worktree"
+        );
+
+        assert_eq!(start(Some(FlowHarness::Pi)), Ok(work_dir.clone()));
+        assert_eq!(git::head_oid(&work_dir).unwrap(), sha2);
+        std::fs::remove_file(state_dir.join("agent")).unwrap();
+        assert_eq!(start(None), Ok(work_dir.clone()));
+
+        drop(core_tx);
+        drop(flows_tx);
+        core_handle.join().unwrap();
+        assert_eq!(
+            flow_handle.join().unwrap(),
+            [FlowHarness::Pi, FlowHarness::ClaudeCode]
+        );
     }
 }
