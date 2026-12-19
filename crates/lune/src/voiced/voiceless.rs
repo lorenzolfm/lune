@@ -13,10 +13,10 @@ impl Echo {
     pub fn set_cancel(&self, _: bool) {}
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Never {}
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Voiced(Never);
 
 pub enum Hearing {}

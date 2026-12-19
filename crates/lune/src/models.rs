@@ -86,7 +86,7 @@ pub const fn bytes(pins: &[Pin]) -> u64 {
 pub fn fetch(
     pins: &'static [Pin],
     events: &Events,
-    event: fn(Fetched) -> Event,
+    event: impl Fn(Fetched) -> Event + Copy + Send + Sync + 'static,
     useful: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<Asking, jobs::Busy> {
     let slot = jobs::try_slot()?;
@@ -173,6 +173,10 @@ fn fetching_at(
     if pin.whole(path) {
         return Ok(());
     }
+    if fs::metadata(&part).is_ok_and(|kept| kept.len() > pin.bytes) {
+        fs::remove_file(&part)
+            .map_err(|error| format!("a model file too long to go on with stays: {error}"))?;
+    }
     let fetched = if pin.whole(&part) {
         Ok(())
     } else {
@@ -183,7 +187,7 @@ fn fetching_at(
             "--show-error",
             "--retry",
             "3",
-            "-C",
+            "--continue-at",
             "-",
         ]);
         curl.arg("--output").arg(&part).arg(pin.url);
@@ -396,6 +400,38 @@ mod tests {
     }
 
     #[test]
+    fn a_part_file_longer_than_its_pin_is_fetched_anew() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("model.gguf");
+        let part = path.with_added_extension("part");
+        fs::write(&part, b"longer than the pin").unwrap();
+        let pin = Pin {
+            file: "model.gguf",
+            url: "https://example.invalid/model.gguf",
+            bytes: 5,
+            sha256: "abcd",
+        };
+        let (_cancel, wanted) = program::cancel();
+        let from_nothing = r#"
+set -eu
+while [ "$1" != "--output" ]; do shift; done
+test ! -e "$2"
+printf 'model' > "$2"
+"#;
+        let fetched = fetching_at(
+            &pin,
+            &path,
+            shell(from_nothing),
+            shell("printf 'abcd  %s\\n' \"$1\""),
+            &wanted,
+            &|_| {},
+        );
+        assert_eq!(fetched, Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), b"model");
+        assert!(!part.exists());
+    }
+
+    #[test]
     fn curl_resumes_from_existing_part_file() {
         let body = b"hello resumable model";
         let sha256 = "f6c85a21641291a0c7f88b837f4b5ea7dec05d1d775290f721d7cf90f9a98602";
@@ -416,7 +452,7 @@ resume=0
 out=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -C)
+    --continue-at)
       if [ "${2:-}" = "-" ]; then resume=1; fi
       shift 2
       ;;

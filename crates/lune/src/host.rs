@@ -429,7 +429,10 @@ pub enum Event {
         number: NonZeroU64,
         skills: Result<Vec<Skill>, String>,
     },
-    Fetched(Fetched),
+    Fetched {
+        number: NonZeroU64,
+        fetched: Fetched,
+    },
     Voiced {
         number: u64,
         ended: Result<(), String>,
@@ -1472,9 +1475,10 @@ enum FetchFor {
 }
 
 struct Fetch {
+    number: NonZeroU64,
     _asking: Asking,
     got: u64,
-    initiator: FetchFor,
+    wanted_for: FetchFor,
 }
 
 #[derive(Debug)]
@@ -7385,7 +7389,7 @@ impl App {
                 }
                 dirty
             }
-            Event::Fetched(fetched) => self.fetched(&fetched),
+            Event::Fetched { number, fetched } => self.fetched(number, &fetched, now),
             Event::Voiced { number, ended } => {
                 if let Some(why) = self
                     .aloud
@@ -8269,12 +8273,8 @@ impl App {
                 dictation::Keyed::Changed => true,
                 dictation::Keyed::Close => {
                     self.undictate(None, now.system);
-                    if hands_free
-                        && self.fetching.is_none()
-                        && !speech::fetched()
-                        && self.hands_free.talk.on()
-                    {
-                        self.hands_free_off();
+                    if hands_free && self.fetching.is_none() {
+                        self.hands_free_without_model(now);
                     }
                     true
                 }
@@ -8283,24 +8283,19 @@ impl App {
                     self.dictate(now);
                     true
                 }
-                dictation::Keyed::Download => {
-                    let initiator = if hands_free {
+                dictation::Keyed::Download(voiced) => {
+                    let wanted_for = if hands_free {
                         FetchFor::HandsFree
                     } else {
                         FetchFor::Dictation
                     };
-                    self.confirm_speech_fetch(number, initiator);
+                    self.download_speech(voiced, number, wanted_for, now);
                     true
                 }
                 dictation::Keyed::CancelFetch => {
-                    let owned_by_hands_free = self
-                        .fetching
-                        .take()
-                        .is_some_and(|fetch| fetch.initiator == FetchFor::HandsFree);
-                    if owned_by_hands_free && self.hands_free.talk.on() {
-                        self.hands_free_off();
-                    }
+                    self.fetching = None;
                     self.undictate(None, now.system);
+                    self.hands_free_without_model(now);
                     true
                 }
             };
@@ -12888,11 +12883,12 @@ impl App {
                     now.steady,
                 )
             }
-            Ok(_) => {
-                if let Some(fetch) = &self.fetching {
+            Ok(voiced) => {
+                if let Some(fetch) = &mut self.fetching {
+                    fetch.wanted_for = FetchFor::Dictation;
                     Dictation::fetching(number, fetch.got)
                 } else {
-                    Dictation::confirm(number)
+                    Dictation::confirm(voiced, number)
                 }
             }
         };
@@ -12901,38 +12897,32 @@ impl App {
         true
     }
 
-    fn confirm_speech_fetch(&mut self, number: NonZeroU64, initiator: FetchFor) {
-        let next = match voiced::VOICE {
-            Err(voiced::NoVoice) => {
-                if initiator == FetchFor::HandsFree {
-                    self.hands_free_off();
-                }
-                Dictation::wrong(number, voiced::NoVoice::TEXT)
+    fn download_speech(
+        &mut self,
+        voiced: Voiced,
+        number: NonZeroU64,
+        wanted_for: FetchFor,
+        now: Moment,
+    ) {
+        assert!(
+            self.fetching.is_none(),
+            "a box asks to download only while no fetch goes on"
+        );
+        let next = match speech::fetch(voiced, number, &self.events) {
+            Ok(asking) => {
+                self.fetching = Some(Fetch {
+                    number,
+                    _asking: asking,
+                    got: 0,
+                    wanted_for,
+                });
+                Dictation::fetching(number, 0)
             }
-            Ok(voiced) => {
-                if let Some(fetch) = &self.fetching {
-                    Dictation::fetching(number, fetch.got)
-                } else {
-                    match speech::fetch(voiced, &self.events) {
-                        Ok(asking) => {
-                            self.fetching = Some(Fetch {
-                                _asking: asking,
-                                got: 0,
-                                initiator,
-                            });
-                            Dictation::fetching(number, 0)
-                        }
-                        Err(busy) => {
-                            if initiator == FetchFor::HandsFree {
-                                self.hands_free_off();
-                            }
-                            Dictation::wrong(
-                                number,
-                                &format!("the speech model did not come: {busy}"),
-                            )
-                        }
-                    }
+            Err(busy) => {
+                if wanted_for == FetchFor::HandsFree {
+                    self.hands_free_without_model(now);
                 }
+                Dictation::wrong(number, &format!("the speech model did not come: {busy}"))
             }
         };
         if let Some(Over::Dictation(dictation, _)) = &mut self.over {
@@ -13324,11 +13314,18 @@ impl App {
         }
     }
 
+    fn hands_free_without_model(&mut self, now: Moment) {
+        if self.hands_free.talk.on() {
+            self.hands_free_off();
+            self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+        }
+    }
+
     fn cancel_hands_free_fetch(&mut self) {
         if self
             .fetching
             .as_ref()
-            .is_some_and(|fetch| fetch.initiator == FetchFor::HandsFree)
+            .is_some_and(|fetch| fetch.wanted_for == FetchFor::HandsFree)
         {
             self.fetching = None;
         }
@@ -13426,15 +13423,17 @@ impl App {
                 if self.over.is_none() {
                     let number = self.next_dictation();
                     let over = Some(Over::Dictation(
-                        Dictation::confirm(number),
+                        Dictation::confirm(voiced, number),
                         Where::HandsFree,
                     ));
                     self.give(self.pane.side(), over, now);
+                    self.pacing.mark_dirty();
                 } else {
                     self.hands_free_off();
-                    let said = "talk: hands-free needs the speech model; press Alt+r to confirm \
-                        the download";
+                    let said = "talk: hands-free is off: it needs the speech model. Press Alt r \
+                        to download it";
                     self.sidebar.notify(Level::Info, said.to_owned());
+                    self.pacing.mark_dirty();
                 }
             }
             return None;
@@ -13558,36 +13557,38 @@ impl App {
     }
 
     #[must_use]
-    fn fetched(&mut self, fetched: &Fetched) -> bool {
+    fn fetched(&mut self, number: NonZeroU64, fetched: &Fetched, now: Moment) -> bool {
+        let Some(fetch) = self
+            .fetching
+            .as_mut()
+            .filter(|fetch| fetch.number == number)
+        else {
+            return false;
+        };
         let mut dirty = false;
         match fetched {
-            Fetched::Got(got) => {
-                if let Some(fetch) = &mut self.fetching {
-                    fetch.got = *got;
-                }
+            Fetched::Got(got) => fetch.got = *got,
+            Fetched::Ended(Ok(())) => {
+                self.fetching = None;
+                self.undictate_hands_free(now.system);
+                dirty = true;
             }
-            Fetched::Ended(ended) => {
-                let had_fetch = self.fetching.take().is_some();
+            Fetched::Ended(Err(why)) => {
+                self.fetching = None;
                 let shown = matches!(self.over, Some(Over::Dictation(..)));
-                if let Err(why) = ended
-                    && (had_fetch || why != "given up")
-                {
-                    if self.hands_free.talk.on() {
-                        self.hands_free_off();
-                        self.sidebar.notify(
-                            Level::Error,
-                            format!(
-                                "talk: hands-free is off: the speech model did not come: {why}"
-                            ),
-                        );
-                        dirty = true;
-                    } else if !shown {
-                        self.sidebar.notify(
-                            Level::Error,
-                            format!("the speech model did not come: {why}"),
-                        );
-                        dirty = true;
-                    }
+                if self.hands_free.talk.on() {
+                    self.hands_free_off();
+                    self.sidebar.notify(
+                        Level::Error,
+                        format!("talk: hands-free is off: the speech model did not come: {why}"),
+                    );
+                    dirty = true;
+                } else if !shown {
+                    self.sidebar.notify(
+                        Level::Error,
+                        format!("the speech model did not come: {why}"),
+                    );
+                    dirty = true;
                 }
             }
         }
@@ -25806,8 +25807,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.sidebar
             .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
         assert!(app.hands_free.talk.turn(true));
-        let ended = Fetched::Ended(Err("offline".to_owned()));
-        app.handle_at(Event::Fetched(ended), now);
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+        app.handle_at(fetch_ended(Err("offline".to_owned())), now);
+        assert!(app.fetching.is_none());
         assert!(!app.hands_free.talk.on(), "no fetch is tried again");
         let told = app
             .sidebar
@@ -25820,21 +25822,26 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.take_effects().is_empty());
     }
 
-    fn parked_fetch(events: &Events, initiator: FetchFor) -> Fetch {
+    const PARKED: NonZeroU64 = NonZeroU64::MIN;
+
+    fn fetch_ended(ended: Result<(), String>) -> Event {
+        Event::Fetched {
+            number: PARKED,
+            fetched: Fetched::Ended(ended),
+        }
+    }
+
+    fn parked_fetch(events: &Events, wanted_for: FetchFor) -> Fetch {
         let slot = crate::jobs::try_slot().unwrap();
-        let asking = Asking::on_slot_due(
-            slot,
-            events,
-            |ended| Event::Fetched(Fetched::Ended(ended)),
-            |wanted, due| {
-                while wanted.wait_for(Duration::from_millis(20)) {}
-                due.pay(Err("given up".to_owned()));
-            },
-        );
+        let asking = Asking::on_slot_due(slot, events, fetch_ended, |wanted, due| {
+            while wanted.wait_for(Duration::from_millis(20)) {}
+            due.pay(Err("given up".to_owned()));
+        });
         Fetch {
+            number: PARKED,
             _asking: asking,
             got: 0,
-            initiator,
+            wanted_for,
         }
     }
 
@@ -25891,7 +25898,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::confirm(NonZeroU64::MIN),
+                Dictation::fetching(NonZeroU64::MIN, 0),
                 Where::HandsFree,
             )),
             now.system,
@@ -25901,6 +25908,84 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.over.is_none());
     }
 
+    fn talk_beside(app: &mut App, state: &Path) {
+        let root = state.join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_cancelled_fetch_that_ends_late_leaves_the_next_one_going() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        talk_beside(&mut app, state.path());
+        assert!(app.hands_free.talk.turn(true));
+        let number = PARKED.checked_add(1).unwrap();
+        app.fetching = Some(Fetch {
+            number,
+            ..parked_fetch(&app.events, FetchFor::HandsFree)
+        });
+        for ended in [Err("given up".to_owned()), Ok(())] {
+            app.handle_at(fetch_ended(ended), now);
+            assert_eq!(
+                app.fetching.as_ref().map(|fetch| fetch.number),
+                Some(number)
+            );
+        }
+        app.handle_at(
+            Event::Fetched {
+                number: PARKED,
+                fetched: Fetched::Got(7),
+            },
+            now,
+        );
+        assert_eq!(app.fetching.as_ref().map(|fetch| fetch.got), Some(0));
+        assert!(app.hands_free.talk.on());
+        assert!(app.sidebar.notices().newest().is_none());
+    }
+
+    #[test]
+    fn a_hands_free_fetch_that_comes_closes_its_box() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        talk_beside(&mut app, state.path());
+        for (under, closes) in [(Where::HandsFree, true), (Where::Session(None), false)] {
+            app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+            app.give(
+                SplitSide::Session(ViewMode::Insert),
+                Some(Over::Dictation(Dictation::fetching(PARKED, 0), under)),
+                now.system,
+            );
+            app.handle_at(fetch_ended(Ok(())), now);
+            assert!(app.fetching.is_none());
+            assert_eq!(app.over.is_none(), closes);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_dictation_fetch_turns_hands_free_off() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        talk_beside(&mut app, state.path());
+        assert!(app.hands_free.talk.turn(true));
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::Dictation));
+        app.give(
+            SplitSide::Session(ViewMode::Insert),
+            Some(Over::Dictation(
+                Dictation::fetching(PARKED, 0),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        assert!(app.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now));
+        assert!(app.fetching.is_none());
+        assert!(app.over.is_none());
+        assert!(!app.hands_free.talk.on());
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("hands-free is off"), "{told}");
+    }
+
+    #[cfg(feature = "voice")]
     #[test]
     fn declining_hands_free_confirm_turns_hands_free_off() {
         let (mut app, _inbox, state) = test_app(120, 30);
@@ -25912,7 +25997,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::confirm(NonZeroU64::MIN),
+                Dictation::confirm(voiced::VOICE.expect("the voice is built"), NonZeroU64::MIN),
                 Where::HandsFree,
             )),
             now.system,
@@ -25943,6 +26028,15 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.dictate(now));
         assert!(matches!(app.over, Some(Over::Dictation(..))));
         assert!(app.fetching.is_none());
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
+        assert!(app.dictate(now));
+        app.hands_free_off();
+        assert!(
+            app.fetching.is_some(),
+            "a fetch dictation waits on outlives hands-free"
+        );
     }
 
     #[cfg(feature = "voice")]
@@ -25993,7 +26087,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             .newest()
             .unwrap_or_default()
             .to_owned();
-        assert!(notice.contains("Alt+r"), "{notice}");
+        assert!(notice.contains("Alt r"), "{notice}");
     }
 
     #[cfg(feature = "voice")]
@@ -26006,10 +26100,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
             return;
         };
         let (events, heard) = events();
-        let _asking = speech::fetch(voiced, &events).unwrap();
-        let Event::Fetched(fetched) = heard.wait("speech fetch pre-check") else {
+        let _asking = speech::fetch(voiced, PARKED, &events).unwrap();
+        let Event::Fetched { number, fetched } = heard.wait("speech fetch pre-check") else {
             panic!("expected Fetched event");
         };
+        assert_eq!(number, PARKED);
         assert_eq!(fetched, Fetched::Ended(Err(expected)));
     }
 

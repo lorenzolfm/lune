@@ -16,6 +16,7 @@ use crate::named::{self, Written};
 use crate::sidebar::{self, ACCENT};
 use crate::skills::{Name, Skill, Skills};
 use crate::speech::{self, Listening, Spoken};
+use crate::voiced::Voiced;
 
 pub const KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('r'), KeyModifiers::ALT);
 
@@ -99,7 +100,7 @@ pub enum Keyed {
     Changed,
     Close,
     Dictate,
-    Download,
+    Download(Voiced),
     CancelFetch,
 }
 
@@ -111,7 +112,7 @@ pub struct Dictation {
 
 #[derive(Debug)]
 enum Stage {
-    Confirm,
+    Confirm(Voiced),
     Fetching(u64),
     Fetched,
     Hearing(Hearing),
@@ -191,10 +192,10 @@ impl Dictation {
         }
     }
 
-    pub fn confirm(number: NonZeroU64) -> Self {
+    pub fn confirm(voiced: Voiced, number: NonZeroU64) -> Self {
         Dictation {
             number,
-            stage: Stage::Confirm,
+            stage: Stage::Confirm(voiced),
         }
     }
 
@@ -235,11 +236,11 @@ impl Dictation {
                     Keyed::Nothing
                 };
             }
-            Stage::Confirm => {
+            Stage::Confirm(voiced) => {
                 return if !pressed {
                     Keyed::Nothing
                 } else if chord == (KeyCode::Enter, KeyModifiers::NONE) {
-                    Keyed::Download
+                    Keyed::Download(*voiced)
                 } else if closes {
                     Keyed::Close
                 } else {
@@ -344,7 +345,7 @@ impl Dictation {
                 None
             }
             Stage::Naming { said, ending } => Some(Dictated::of(said.clone(), &skills, ending)),
-            Stage::Confirm | Stage::Fetching(_) | Stage::Fetched | Stage::Wrong(_) => None,
+            Stage::Confirm(_) | Stage::Fetching(_) | Stage::Fetched | Stage::Wrong(_) => None,
         }
     }
 
@@ -380,7 +381,7 @@ impl Dictation {
             return cadence;
         };
         let ((mut lines, keys, right), spinner) = match &self.stage {
-            Stage::Confirm => (confirm(inner), None),
+            Stage::Confirm(_) => (confirm(inner), None),
             Stage::Fetching(got) => (fetching(*got, inner), None),
             Stage::Fetched => {
                 let said = "The speech model is in. Hold Alt r and talk, or tap it to talk \
@@ -1084,10 +1085,12 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn confirm_shows_size_and_source_and_handles_enter_and_esc() {
         let at = Instant::now();
-        let mut dictation = Dictation::confirm(NonZeroU64::MIN);
+        let voiced = crate::voiced::VOICE.expect("the voice is built");
+        let mut dictation = Dictation::confirm(voiced, NonZeroU64::MIN);
         assert!(!dictation.turning());
         assert!(!dictation.hearing_now());
         let drawn = shown(&dictation, 60, 10, at).join("\n");
@@ -1109,7 +1112,7 @@ mod tests {
         );
         assert_eq!(
             dictation.key(&pressed(KeyCode::Enter, KeyModifiers::NONE), at),
-            Keyed::Download
+            Keyed::Download(voiced)
         );
         assert_eq!(
             dictation.key(&pressed(KeyCode::Esc, KeyModifiers::NONE), at),
