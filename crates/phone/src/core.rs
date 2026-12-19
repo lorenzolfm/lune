@@ -1222,6 +1222,7 @@ impl Conversation {
         });
         Ok(Arc::new(Asking {
             listening,
+            stopped: watch::Sender::new(false),
             conversation: self,
             turn: turn.key(),
         }))
@@ -1397,6 +1398,7 @@ struct Listening {
 #[derive(uniffi::Object)]
 pub struct Asking {
     listening: tokio::sync::Mutex<Listening>,
+    stopped: watch::Sender<bool>,
     conversation: Arc<Conversation>,
     turn: u64,
 }
@@ -1411,10 +1413,31 @@ impl Asking {
         listening.over = true;
         self.talked().end(self.turn, ending);
     }
+
+    async fn told(&self, listening: &mut Listening, until: &str) -> Told {
+        let mut stopped = self.stopped.subscribe();
+        let why = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => {
+                listening.told.close();
+                format!("the phone stopped the turn before {until}")
+            }
+            told = listening.told.recv() => match told {
+                Some(told) => return told,
+                None => format!("the core's talk ended before {until}"),
+            },
+        };
+        let why = Explained::plain(why);
+        Told::Failed(Unanswered::InDoubt { why })
+    }
 }
 
 #[uniffi::export]
 impl Asking {
+    pub fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
     pub async fn arrived(&self) -> Result<(), Unanswered> {
         let mut listening = self.listening.lock().await;
         if listening.accepted {
@@ -1424,17 +1447,13 @@ impl Asking {
             let why = Explained::plain("the turn ended before luned took the words");
             return Err(Unanswered::InDoubt { why });
         }
-        let failed = match listening.told.recv().await {
-            Some(Told::Accepted) => {
+        let failed = match self.told(&mut listening, "luned took the words").await {
+            Told::Accepted => {
                 listening.accepted = true;
                 return Ok(());
             }
-            Some(Told::Failed(unanswered)) => unanswered,
-            None => {
-                let why = Explained::plain("the core's talk ended before luned took the words");
-                Unanswered::InDoubt { why }
-            }
-            Some(Told::Session(_) | Told::Step(_) | Told::Ended) => {
+            Told::Failed(unanswered) => unanswered,
+            Told::Session(_) | Told::Step(_) | Told::Ended => {
                 unreachable!("the core tells that luned took the words before what it heard")
             }
         };
@@ -1448,25 +1467,21 @@ impl Asking {
             if listening.over {
                 return Ok(None);
             }
-            let ended = match listening.told.recv().await {
-                Some(Told::Accepted) => {
+            let ended = match self.told(&mut listening, "the turn ended").await {
+                Told::Accepted => {
                     listening.accepted = true;
                     continue;
                 }
-                Some(Told::Session(session)) => {
+                Told::Session(session) => {
                     self.talked().heard(self.turn, Some(session));
                     continue;
                 }
-                Some(Told::Step(step)) => {
+                Told::Step(step) => {
                     self.talked().heard(self.turn, None);
                     return Ok(Some(step));
                 }
-                Some(Told::Ended) => Ok(None),
-                Some(Told::Failed(unanswered)) => Err(unanswered),
-                None => {
-                    let why = Explained::plain("the core's talk ended before the turn did");
-                    Err(Unanswered::InDoubt { why })
-                }
+                Told::Ended => Ok(None),
+                Told::Failed(unanswered) => Err(unanswered),
             };
             let ending = ended.as_ref().map_or_else(Ending::of, |_| Ending::Read);
             self.over(&mut listening, ending);
