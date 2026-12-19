@@ -177,7 +177,7 @@ private struct ChatTranscript: View {
                             edit: thread.busy ? nil : { edit(turn.words) }
                         )
                     }
-                    if thread.busy && !thread.outbox.locked {
+                    if waiting {
                         LabeledProgressView("Waiting for \(thread.harness.title)")
                             .foregroundStyle(Palette.mute)
                     }
@@ -234,6 +234,8 @@ private struct ChatTranscript: View {
             )
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
+        .announce(waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil)
+        .announceNews(of: thread.turns.last)
         .onDisappear {
             typing = false
             dictation.stop()
@@ -247,6 +249,8 @@ private struct ChatTranscript: View {
             }
         }
     }
+
+    private var waiting: Bool { thread.busy && !thread.outbox.locked }
 
     private var welcomeColumns: [GridItem] {
         if dynamicTypeSize.isAccessibilitySize {

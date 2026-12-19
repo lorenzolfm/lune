@@ -399,13 +399,6 @@ pub enum LocalWatch {
 }
 
 impl LocalWatch {
-    const fn shown(self) -> bool {
-        match self {
-            LocalWatch::Client | LocalWatch::Stays => false,
-            LocalWatch::Window => true,
-        }
-    }
-
     const fn waiter(self) -> api::ClientWaiter {
         match self {
             LocalWatch::Client => api::ClientWaiter::Client,
@@ -518,19 +511,6 @@ impl Watching {
         }
     }
 
-    pub async fn once(mut self, after: HostVersion) -> Result<VersionedHost, WatchError> {
-        let request = api::WatchRequest {
-            after: Some(after.to_api()),
-            kept: None,
-            shown: self.kind.shown(),
-        };
-        let host = self
-            .call_legacy(request)
-            .await
-            .map_err(WatchError::Unasked)?;
-        VersionedHost::of_api(Box::new(host)).map_err(WatchError::Unread)
-    }
-
     pub async fn once_changes(mut self, after: HostVersion) -> Result<WatchedAfter, WatchError> {
         let request = api::WatchChangesRequest {
             after: Some(after.to_api()),
@@ -553,18 +533,6 @@ impl Watching {
             return Err(Unasked::Unsent(Unsent::ChannelGone));
         }
         match tokio::time::timeout(wait, self.daemon.watch_changes(request)).await {
-            Ok(watched) => watched.map(Response::into_inner).map_err(Unasked::Asked),
-            Err(_) => Err(Unasked::Asked(Status::deadline_exceeded(unanswered(wait)))),
-        }
-    }
-
-    async fn call_legacy(&mut self, request: api::WatchRequest) -> Result<api::Host, Unasked> {
-        let wait = self.answer.waits();
-        assert!(!wait.is_zero(), "a watch waits some time for its answer");
-        if self.gone.is() {
-            return Err(Unasked::Unsent(Unsent::ChannelGone));
-        }
-        match tokio::time::timeout(wait, self.daemon.watch(request)).await {
             Ok(watched) => watched.map(Response::into_inner).map_err(Unasked::Asked),
             Err(_) => Err(Unasked::Asked(Status::deadline_exceeded(unanswered(wait)))),
         }
@@ -699,26 +667,6 @@ impl Shared {
             .await
             .map_err(WatchError::Unasked)?;
         response.read_host().map_err(WatchError::Unread)
-    }
-
-    pub async fn snapshot_legacy(
-        &self,
-        answer: Answer,
-        kind: LocalWatch,
-    ) -> Result<VersionedHost, WatchError> {
-        let request = api::WatchRequest {
-            after: None,
-            kept: None,
-            shown: kind.shown(),
-        };
-        let host = self
-            .ask_unary(
-                answer,
-                |mut daemon| async move { daemon.watch(request).await },
-            )
-            .await
-            .map_err(WatchError::Unasked)?;
-        VersionedHost::of_api(Box::new(host)).map_err(WatchError::Unread)
     }
 
     pub async fn list_agents(&self, answer: Answer) -> Result<api::ListAgentsResponse, Unasked> {
@@ -2486,20 +2434,9 @@ mod tests {
 
         async fn watch(
             &self,
-            request: GrpcRequest<WatchRequest>,
+            _: GrpcRequest<WatchRequest>,
         ) -> Result<GrpcResponse<api::Host>, Status> {
-            self.watch_afters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(request.into_inner().after);
-            let version = self.watch_versioned.load(Ordering::Relaxed).then(|| {
-                let seq = self.watch_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                api::Version { pid: self.pid, seq }
-            });
-            Ok(GrpcResponse::new(api::Host {
-                version,
-                ..api::Host::default()
-            }))
+            Err(unserved())
         }
 
         async fn watch_changes(

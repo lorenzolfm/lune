@@ -5,19 +5,71 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lune_domain::agent::Harness;
+use lune_domain::flows::LogTone;
 use lune_protocol::moonlight::{Hue, Theme};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::printable;
 use super::tool::{Activity, Label, ToolCall, ToolOutcome, bounded_label};
+use super::{printable, truncate_utf8};
 use crate::moonlight::{Appearance, Look};
 
 const PENDING_MAX: usize = 128;
-pub(super) const MESSAGE_BYTES: usize = 32 * 1024;
+pub(crate) const MESSAGE_BYTES: usize = 32 * 1024;
+const FAILURE_LINE_WIDTH_MAX: usize = 1024;
 
-pub(super) struct View {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Ink {
+    Heading,
+    Quiet,
+    Good,
+    Edited,
+    Failed,
+    EndedWell,
+    EndedBadly,
+}
+
+impl Ink {
+    const fn look(self) -> (Hue, &'static str) {
+        match self {
+            Ink::Heading => (Hue::Accent, "1;"),
+            Ink::Quiet => (Hue::Mute, ""),
+            Ink::Good => (Hue::Green, ""),
+            Ink::Edited => (Hue::Cyan, ""),
+            Ink::Failed => (Hue::Red, ""),
+            Ink::EndedWell => (Hue::Green, "1;"),
+            Ink::EndedBadly => (Hue::Red, "1;"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Row {
+    pub left: String,
+    pub right: String,
+    pub ink: Ink,
+}
+
+impl Row {
+    fn new(left: String, right: String, ink: Ink) -> Row {
+        Row { left, right, ink }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Shown {
+    Blank,
+    Row(Row),
+    Message(String),
+    Plain(String),
+    Said { tone: LogTone, said: String },
+}
+
+pub(crate) struct View {
     pub columns: Option<usize>,
     theme: Option<Theme>,
     cwd: PathBuf,
@@ -77,6 +129,10 @@ fn elapsed(duration: Duration) -> String {
     }
 }
 
+fn one_line(text: &str) -> String {
+    printable(text).replace(['\n', '\t'], " ")
+}
+
 fn clipped(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
@@ -96,6 +152,15 @@ fn clipped(text: &str, width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+pub(super) fn terminal_size() -> (u16, u16) {
+    rustix::termios::tcgetwinsize(std::io::stdout()).map_or((80, 24), |size| {
+        (
+            if size.ws_col == 0 { 80 } else { size.ws_col },
+            if size.ws_row == 0 { 24 } else { size.ws_row },
+        )
+    })
 }
 
 pub(super) fn row_width(line: &str) -> usize {
@@ -140,6 +205,16 @@ impl View {
         };
     }
 
+    pub fn terminal_here(&mut self) {
+        self.terminal(usize::from(terminal_size().0));
+    }
+
+    pub fn check_width(&mut self) {
+        if self.columns.is_some() {
+            self.columns = Some(usize::from(terminal_size().0));
+        }
+    }
+
     fn paint(&self, text: &str, hue: Hue, emphasis: &str) -> String {
         let Some(theme) = self.theme else {
             return text.to_owned();
@@ -153,6 +228,9 @@ impl View {
 
     fn row(&self, left: &str, right: &str, hue: Hue, emphasis: &str) -> String {
         let width = self.columns.unwrap_or(100).saturating_sub(1).max(1);
+        if right.is_empty() {
+            return self.paint(&clipped(left, width), hue, emphasis);
+        }
         let right = clipped(right, width.saturating_sub(6));
         let left = clipped(left, width.saturating_sub(right.width() + 1));
         let gap = if self.columns.is_some() {
@@ -166,6 +244,43 @@ impl View {
             " ".repeat(gap),
             self.paint(&right, Hue::Mute, "")
         )
+    }
+
+    pub fn text(&self, row: &Row) -> String {
+        let (hue, emphasis) = row.ink.look();
+        self.row(&one_line(&row.left), &one_line(&row.right), hue, emphasis)
+    }
+
+    pub fn shown(&self, shown: &Shown) -> String {
+        match shown {
+            Shown::Blank => "\n".to_owned(),
+            Shown::Row(row) => format!("{}\n", self.text(row)),
+            Shown::Message(source) => self.markdown(truncate_utf8(source, MESSAGE_BYTES)),
+            Shown::Plain(text) => format!("{}\n", printable(text).replace('\t', "    ")),
+            Shown::Said { tone, said } => self.said(*tone, said),
+        }
+    }
+
+    fn said(&self, tone: LogTone, said: &str) -> String {
+        let (mark, hue, emphasis) = match tone {
+            LogTone::Working => ("›", Hue::Blue, ""),
+            LogTone::Waiting => ("◦", Hue::Yellow, ""),
+            LogTone::NeedsYou => ("!", Hue::Peach, "1;"),
+            LogTone::Done => ("✓", Hue::Green, "1;"),
+        };
+        let said = one_line(said);
+        let width = self.columns.unwrap_or(usize::MAX).saturating_sub(4).max(1);
+        let mut out = String::new();
+        for (at, part) in textwrap::wrap(&said, width).iter().enumerate() {
+            let lead = if at == 0 { mark } else { " " };
+            let _ = writeln!(
+                out,
+                " {} {}",
+                self.paint(lead, hue, emphasis),
+                self.paint(part, hue, "")
+            );
+        }
+        out
     }
 
     pub fn title(&self) -> &str {
@@ -219,17 +334,16 @@ impl View {
         self.paint(&format!(" Details  {}", log_path(path)), Hue::Mute, "")
     }
 
-    pub fn folded(&mut self) -> Option<String> {
+    pub fn folded(&mut self) -> Option<Row> {
         let explored = std::mem::take(&mut self.explored);
-        Some(self.row(
-            &format!("   {}", explored.label()?),
-            &elapsed(explored.duration),
-            Hue::Mute,
-            "",
+        Some(Row::new(
+            format!("   {}", explored.label()?),
+            elapsed(explored.duration),
+            Ink::Quiet,
         ))
     }
 
-    pub fn start(&mut self, call: &ToolCall) -> Option<String> {
+    pub fn start(&mut self, call: &ToolCall) -> Option<Row> {
         let label = Label::new(&call.name, call.detail.as_deref(), &self.cwd);
         let id = call.id.as_ref().map(|id| self.ids.hash_one(id));
         let detail_hash = call.detail.as_ref().map(|detail| self.ids.hash_one(detail));
@@ -261,17 +375,16 @@ impl View {
         lost
     }
 
-    pub fn unfinished(&mut self) -> Option<String> {
+    pub fn unfinished(&mut self) -> Option<Row> {
         let running = self.pending.pop_front()?;
-        Some(self.row(
-            &format!("   ? {}", running.label.text),
-            "result unavailable",
-            Hue::Mute,
-            "",
+        Some(Row::new(
+            format!("   ? {}", running.label.text),
+            "result unavailable".to_owned(),
+            Ink::Quiet,
         ))
     }
 
-    pub fn end(&mut self, call: &ToolCall, outcome: &ToolOutcome) -> String {
+    pub fn end(&mut self, call: &ToolCall, outcome: &ToolOutcome) -> Vec<Row> {
         let id = call.id.as_ref().map(|id| self.ids.hash_one(id));
         let detail_hash = call.detail.as_ref().map(|detail| self.ids.hash_one(detail));
         let mut candidates = self.pending.iter().enumerate().filter(|(_, running)| {
@@ -323,18 +436,16 @@ impl View {
                 .explored
                 .duration
                 .saturating_add(duration.unwrap_or_default());
-            return String::new();
+            return Vec::new();
         }
 
-        let mut result = self
-            .folded()
-            .map_or_else(String::new, |line| format!("{line}\n"));
+        let mut result: Vec<Row> = self.folded().into_iter().collect();
         let mut meta = Vec::new();
-        let (mark, hue) = if outcome.failed() {
+        let (mark, ink) = if outcome.failed() {
             if let Some(code) = outcome.exit {
                 meta.push(format!("exit {code}"));
             }
-            ("✗", Hue::Red)
+            ("✗", Ink::Failed)
         } else if label.activity == Activity::Edit {
             self.edits += 1;
             if let Some((a, d)) = lines {
@@ -342,9 +453,9 @@ impl View {
                 self.removed += d;
                 meta.push(format!("+{a} −{d}"));
             }
-            ("✎", Hue::Cyan)
+            ("✎", Ink::Edited)
         } else {
-            ("✓", Hue::Green)
+            ("✓", Ink::Good)
         };
         if let Some(d) = duration {
             meta.push(elapsed(d));
@@ -354,11 +465,7 @@ impl View {
         } else {
             &label.text
         };
-        let _ = writeln!(
-            result,
-            "{}",
-            self.row(&format!("   {mark} {text}"), &meta.join(" · "), hue, "")
-        );
+        result.push(Row::new(format!("   {mark} {text}"), meta.join(" · "), ink));
         if outcome.failed() {
             let last: Vec<_> = outcome
                 .output
@@ -373,8 +480,12 @@ impl View {
                 .collect();
             for line in last.into_iter().rev() {
                 let line = printable(line.trim()).replace('\t', " ");
-                let line = clipped(&line, self.columns.unwrap_or(120).saturating_sub(8));
-                let _ = writeln!(result, "       {}", self.paint(&line, Hue::Mute, ""));
+                let line = clipped(&line, FAILURE_LINE_WIDTH_MAX);
+                result.push(Row::new(
+                    format!("       {line}"),
+                    String::new(),
+                    Ink::Quiet,
+                ));
             }
         }
         result
@@ -428,7 +539,7 @@ impl View {
         lines
     }
 
-    pub fn ending(&self, status: &str) -> String {
+    pub fn ending(&self, status: &str) -> Row {
         let tools = count(self.tools, "call", "calls");
         let edits = if self.edits == 0 {
             String::new()
@@ -440,16 +551,15 @@ impl View {
         } else {
             format!(" (+{} −{})", self.added, self.removed)
         };
-        let hue = if status == "Completed" {
-            Hue::Green
+        let ink = if status == "Completed" {
+            Ink::EndedWell
         } else {
-            Hue::Red
+            Ink::EndedBadly
         };
-        self.row(
-            &format!(" {status} · {tools}{edits}{lines}"),
-            &elapsed(self.since.elapsed()),
-            hue,
-            "1;",
+        Row::new(
+            format!(" {status} · {tools}{edits}{lines}"),
+            elapsed(self.since.elapsed()),
+            ink,
         )
     }
 
@@ -560,6 +670,11 @@ pub(super) fn log_path(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    fn texts(view: &View, rows: &[Row]) -> String {
+        let texts = rows.iter().map(|row| view.text(row));
+        texts.collect::<Vec<_>>().join("\n")
+    }
+
     #[test]
     fn quiet_runs_fold_across_parallel_calls_and_stop_at_significant_work() {
         let mut view = View::new();
@@ -572,7 +687,7 @@ mod tests {
             let call = ToolCall::new(None, "bash", Some(cmd));
             view.start(&call);
             let outcome = ToolOutcome::new(i % 2 != 0, Some(i % 2), String::new());
-            assert_eq!(view.end(&call, &outcome), "");
+            assert_eq!(view.end(&call, &outcome), Vec::new());
         }
         let build = ToolCall::new(Some("a"), "bash", Some("cargo build"));
         let search = ToolCall::new(Some("b"), "bash", Some("rg broken src"));
@@ -584,6 +699,7 @@ mod tests {
             &ToolCall::new(Some("b"), "", None),
             &ToolOutcome::new(true, Some(2), "context\nfirst\nsecond\nreason".into()),
         );
+        let failed = texts(&view, &failed);
         assert!(failed.contains("25 reads, 25 searches"), "{failed}");
         assert!(
             failed.contains("✗ rg broken src")
@@ -591,10 +707,8 @@ mod tests {
                 && failed.contains("reason")
         );
         assert!(!failed.contains("context"));
-        assert!(
-            view.end(&ToolCall::new(Some("a"), "", None), &ToolOutcome::default())
-                .contains("✓ cargo build")
-        );
+        let done = view.end(&ToolCall::new(Some("a"), "", None), &ToolOutcome::default());
+        assert!(texts(&view, &done).contains("✓ cargo build"));
         assert!(view.pending.is_empty());
     }
 
@@ -607,11 +721,12 @@ mod tests {
         let mut done = ToolCall::new(Some("1"), "", None);
         done.lines = Some((3, 2));
         let shown = view.end(&done, &ToolOutcome::default());
+        let shown = texts(&view, &shown);
         assert!(
             shown.contains("✎ src/lib.rs") && shown.contains("+3 −2"),
             "{shown}"
         );
-        assert!(view.ending("Completed").contains("1 edit (+3 −2)"));
+        assert!(view.ending("Completed").left.contains("1 edit (+3 −2)"));
     }
 
     #[test]
@@ -641,6 +756,7 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert!(live[0].contains("1 more running"));
         let finished = view.end(&ToolCall::new(Some("1"), "", None), &ToolOutcome::default());
+        let finished = texts(&view, &finished);
         assert!(finished.contains("✓ cargo build"), "{finished}");
         assert!(view.unfinished().is_none());
     }
@@ -650,10 +766,11 @@ mod tests {
         let mut view = View::new();
         view.start(&ToolCall::new(None, "bash", Some("cargo build")));
         view.start(&ToolCall::new(None, "bash", Some("cargo test")));
-        let output = view.end(
+        let failed = view.end(
             &ToolCall::new(None, "bash", None),
             &ToolOutcome::new(false, Some(2), "reason".into()),
         );
+        let output = texts(&view, &failed);
         assert!(
             output.contains("✗ bash") && output.contains("exit 2"),
             "{output}"
@@ -663,6 +780,7 @@ mod tests {
             &ToolCall::new(None, "bash", Some("cargo test")),
             &ToolOutcome::default(),
         );
+        let identified = texts(&view, &identified);
         assert!(identified.contains("✓ cargo test") && view.pending.len() == 1);
     }
 }

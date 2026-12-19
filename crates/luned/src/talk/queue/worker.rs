@@ -382,7 +382,7 @@ impl Worker {
             .as_ref()
             .map_err(Clone::clone)?
             .iter()
-            .any(|view| view.worktree == worktree)
+            .any(|view| view.worktree == worktree && !view.ship_log)
         {
             return Err(format!("a terminal is already using {dir}"));
         }
