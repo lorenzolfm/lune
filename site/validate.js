@@ -483,6 +483,146 @@ function validateCopy(context, document) {
   click("Copied", 3);
 }
 
+function stripCssComments(css) {
+  let result = "";
+  for (let index = 0; index < css.length; index += 1) {
+    const ch = css[index];
+    if (ch === "/" && css[index + 1] === "*") {
+      const end = css.indexOf("*/", index + 2);
+      result += " ";
+      index = end + 1;
+    } else if (ch === "'" || ch === '"') {
+      const quote = ch;
+      result += ch;
+      index += 1;
+      for (; index < css.length; index += 1) {
+        result += css[index];
+        if (css[index] === "\\") {
+          index += 1;
+          if (index < css.length) result += css[index];
+        } else if (css[index] === quote) {
+          break;
+        }
+      }
+    } else {
+      result += ch;
+    }
+  }
+  return result;
+}
+
+function parseCssBlocks(source) {
+  const blocks = [];
+  let start = 0;
+  for (let index = 0; index < source.length; index += 1) {
+    const ch = source[index];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      index += 1;
+      for (; index < source.length && source[index] !== quote; index += 1) {
+        if (source[index] === "\\") index += 1;
+      }
+    } else if (ch === ";") {
+      start = index + 1;
+    } else if (ch === "{") {
+      const prelude = source.slice(start, index).trim();
+      const bodyStart = index + 1;
+      let depth = 1;
+      for (index += 1; index < source.length && depth > 0; index += 1) {
+        const inner = source[index];
+        if (inner === "'" || inner === '"') {
+          const quote = inner;
+          index += 1;
+          for (; index < source.length && source[index] !== quote; index += 1) {
+            if (source[index] === "\\") index += 1;
+          }
+        } else if (inner === "{") {
+          depth += 1;
+        } else if (inner === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            blocks.push({ prelude, body: source.slice(bodyStart, index) });
+            start = index + 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return blocks;
+}
+
+function assertFullOpacity(body, context) {
+  const opacityPattern = /(?:^|[;{])\s*opacity\s*:\s*([^;!}]+)/gi;
+  let match;
+  while ((match = opacityPattern.exec(body)) !== null) {
+    const raw = match[1].trim();
+    let numeric = Number.NaN;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)%$/.test(raw)) {
+      numeric = Number(raw.slice(0, -1)) / 100;
+    } else if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) {
+      numeric = Number(raw);
+    }
+    assert(
+      Number.isFinite(numeric) && numeric >= 1,
+      "chapter reveal opacity must not be below 1 in " + context + ": " + raw
+    );
+  }
+}
+
+function collectCssRules(source, keyframes, styleRules) {
+  for (const block of parseCssBlocks(source)) {
+    const keyframeMatch = /^@(?:-webkit-)?keyframes\s+(?:"([^"]+)"|'([^']+)'|([^\s{]+))$/i.exec(block.prelude);
+    if (keyframeMatch) {
+      const name = keyframeMatch[1] ?? keyframeMatch[2] ?? keyframeMatch[3];
+      keyframes.set(name, block.body);
+    } else if (/^@(?:media|supports|layer|container|document)\b/i.test(block.prelude)) {
+      collectCssRules(block.body, keyframes, styleRules);
+    } else if (!block.prelude.startsWith("@")) {
+      styleRules.push(block);
+    }
+  }
+}
+
+function validateChapterRevealOpacity(css) {
+  const stripped = stripCssComments(css);
+  const keyframes = new Map();
+  const styleRules = [];
+  collectCssRules(stripped, keyframes, styleRules);
+
+  const checkedKeyframes = new Set(["chapter-copy-enter", "chapter-stage-enter"]);
+  const fallbackChapterPattern =
+    /body\s*\[\s*data-scroll-fallback\s*=\s*(?:"true"|'true'|true)\s*\][^,]*(?:\.story-chapter|\.chapter-copy|\.chapter-stage)/i;
+
+  for (const rule of styleRules) {
+    if (fallbackChapterPattern.test(rule.prelude)) {
+      assertFullOpacity(rule.body, rule.prelude);
+    }
+    const hasViewTimeline = /(?:^|;)\s*animation-timeline\s*:\s*[^;]*\bview\s*\(/i.test(rule.body);
+    const hasBothFillMode =
+      /(?:^|;)\s*animation-fill-mode\s*:\s*[^;]*\bboth\b/i.test(rule.body) ||
+      /(?:^|;)\s*animation\s*:\s*[^;]*\bboth\b/i.test(rule.body);
+    if (hasViewTimeline && hasBothFillMode) {
+      const animationPattern = /(?:^|;)\s*animation(?:-name)?\s*:\s*([^;!]+)/gi;
+      let match;
+      while ((match = animationPattern.exec(rule.body)) !== null) {
+        for (const token of match[1].split(/[\s,]+/)) {
+          const clean = token.replace(/^["']|["']$/g, "");
+          if (keyframes.has(clean)) {
+            checkedKeyframes.add(clean);
+          }
+        }
+      }
+    }
+  }
+
+  for (const name of checkedKeyframes) {
+    if (keyframes.has(name)) {
+      assertFullOpacity(keyframes.get(name), "@keyframes " + name);
+    }
+  }
+}
+
 function validateCss(root) {
   const css = fs.readFileSync(siteFile(root, "/styles.css"), "utf8");
   assert(css.trim(), "empty styles.css");
@@ -521,6 +661,7 @@ function validateCss(root) {
     }
   }
   assert.equal(depth, 0, "unclosed brace in styles.css");
+  validateChapterRevealOpacity(css);
 }
 
 function siteFile(root, pathname) {
