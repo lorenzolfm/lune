@@ -2803,8 +2803,16 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            let parsed_entry = flows::ops::check_start(&folder.dir, parsed_entry)
-                .map_err(PreconditionFailed::new)?;
+            let parsed_entry = match flows::ops::check_start(&folder.dir, parsed_entry) {
+                Ok(entry) => entry,
+                Err(why) => {
+                    let _flows_gone = flows.send(flows::Command::ShipUnstarted {
+                        worktree: worktree_id,
+                        why: why.clone(),
+                    });
+                    return Err(PreconditionFailed::new(why).into());
+                }
+            };
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,

@@ -94,7 +94,7 @@ pub const STEP_STAMP_ENV: &str = "LUNE_FLOW_STEP_STAMP";
 
 pub const STEP_STAMP_BYTES_MAX: usize = 64;
 
-pub const STEP_FILES_TRANSIENT_MAX: usize = 6;
+pub const STEP_FILES_TRANSIENT_MAX: usize = 7;
 
 pub const BADGE_BYTES_MAX: usize = NAME_BYTES_MAX + 32;
 
@@ -228,6 +228,10 @@ const _: () = assert!(REPEAT_WINDOW_SECS > 0);
 const ELLIPSIS: &str = "…";
 
 pub use lune_protocol::git::GitOid;
+
+mod ship_log;
+
+pub use ship_log::{LOG_LINE_BYTES_MAX, LogLine, LogTone};
 
 pub mod git_oid {
     use lune_protocol::git::GitOid;
@@ -2507,6 +2511,7 @@ pub struct StepFiles {
     pub report_file: PathBuf,
     pub stop: PathBuf,
     pub output: PathBuf,
+    pub exit: PathBuf,
     pub text_out: Option<PathBuf>,
 }
 
@@ -2524,6 +2529,7 @@ impl StepFiles {
             report_file: run_dir.join(format!("report-{stamp}.json")),
             stop: run_dir.join(format!("stop-{stamp}")),
             output: run_dir.join(format!("output-{stamp}.txt")),
+            exit: run_dir.join(format!("exit-{stamp}.json")),
             text_out: capture_text.then(|| run_dir.join(format!("text-{stamp}.md"))),
         }
     }
@@ -2536,6 +2542,7 @@ impl StepFiles {
         files.push(self.failure_out.clone());
         files.push(self.report_file.clone());
         files.push(self.output.clone());
+        files.push(self.exit.clone());
         if let Some(text_out) = &self.text_out {
             files.push(text_out.clone());
         }
@@ -4768,6 +4775,16 @@ impl PauseState {
     #[must_use]
     pub fn holds_paused_view(&self) -> bool {
         self.paused_view().is_some_and(PausedView::is_taken_over)
+    }
+
+    const fn waits_for_the_user(&self) -> bool {
+        matches!(
+            &self.body,
+            PauseBody::Stopped {
+                resumes: StoppedResumes::WaitInteractive { .. },
+                ..
+            }
+        )
     }
 
     #[must_use]
@@ -7788,6 +7805,25 @@ impl FlowRun {
     }
 
     #[must_use]
+    pub fn log_view(&self) -> Option<ViewId> {
+        let for_the_user = match &self.phase {
+            FlowPhase::WaitingInteractive { .. } | FlowPhase::OpeningInteractive { .. } => true,
+            FlowPhase::Paused(paused) => paused.holds_paused_view() || paused.waits_for_the_user(),
+            _ => false,
+        };
+        let steps_print = self.mode == FlowMode::Unattended || self.landing();
+        self.active_view()
+            .filter(|_| self.is_ship() && steps_print && !for_the_user)
+    }
+
+    fn view_to_take_over(&self) -> Option<ViewId> {
+        match (self.resume_session(), self.active_view()) {
+            (None, Some(view)) if self.log_view().is_none() => Some(view),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn active_trust_check_view(&self) -> Option<ViewId> {
         if self.harness == FlowHarness::Pi {
             return None;
@@ -10542,8 +10578,7 @@ impl FlowRun {
 
     #[must_use]
     pub fn take_over_opens_agent_immediately(&self) -> bool {
-        matches!(self.phase, FlowPhase::Paused(_))
-            && !matches!((self.resume_session(), self.active_view()), (None, Some(_)))
+        matches!(self.phase, FlowPhase::Paused(_)) && self.view_to_take_over().is_none()
     }
 
     fn on_take_over(&mut self, effects: &mut Vec<FlowEffect>) {
@@ -10602,9 +10637,9 @@ impl FlowRun {
                     access,
                 }
             }
-            FlowPhase::Paused(_) => match (&session_id, self.active_view()) {
-                (None, Some(view)) => TakeOverOpens::PausedView(view),
-                _ => TakeOverOpens::Agent {
+            FlowPhase::Paused(_) => match self.view_to_take_over() {
+                Some(view) => TakeOverOpens::PausedView(view),
+                None => TakeOverOpens::Agent {
                     view_name,
                     harness: self.harness,
                     session_id,
@@ -11760,16 +11795,47 @@ impl FlowRegistry {
                 } else {
                     ahead_count += 1;
                 }
-            } else if let Some(other_key) = Self::line_key(id, other)
-                && other_key < ticket
-            {
-                ahead_count += 1;
-            } else if page.is_none() && Self::is_front_runner(&other.phase) {
+            } else if self.place_ahead(worktree, id, ticket).is_some() {
                 ahead_count += 1;
             }
         }
         assert!(ahead_count < FLOWS_MAX);
         (holder, ahead_count)
+    }
+
+    fn place_ahead(
+        &self,
+        worktree: WorktreeId,
+        id: WorktreeId,
+        ticket: (bool, u64, WorktreeId),
+    ) -> Option<(bool, u64, WorktreeId)> {
+        let other = self.flows.get(&id)?;
+        let pushes = self.flows.get(&worktree).is_some_and(|run| {
+            matches!(run.phase, FlowPhase::Landing(LandState::WaitingPush { .. }))
+        });
+        match Self::line_key(id, other) {
+            Some(key) if key < ticket => Some(key),
+            _ if pushes && Self::is_front_runner(&other.phase) => Some((false, 0, id)),
+            _ => None,
+        }
+    }
+
+    fn first_ahead(
+        &self,
+        worktree: WorktreeId,
+        page: Option<&PullPage>,
+        ticket: (bool, u64, WorktreeId),
+    ) -> Option<lune_protocol::github::PullNumber> {
+        let ahead = self.flows.iter().filter(|&(&id, other)| {
+            id != worktree && self.same_line_scope(worktree, page, id, Self::known_pr(other))
+        });
+        let first = ahead
+            .filter_map(|(&id, other)| {
+                self.place_ahead(worktree, id, ticket)
+                    .map(|place| (place, other))
+            })
+            .min_by_key(|(place, _)| *place);
+        first.and_then(|(_, other)| Some(Self::known_pr(other)?.number()))
     }
 
     fn describe_ahead(
@@ -11804,13 +11870,22 @@ impl FlowRegistry {
             )));
         }
         let key = Self::line_key(worktree, run)?;
+        let (holder, ahead_count) = self.turn_queue_state(worktree, Self::known_pr(run), key);
+        let ahead = Self::describe_ahead(holder, ahead_count);
+        Some(clamp_reason(&format!("waiting its turn to land: {ahead}")))
+    }
+
+    fn ahead_said(&self, worktree: WorktreeId, run: &FlowRun) -> Option<String> {
+        let key = Self::line_key(worktree, run)?;
         let page = Self::known_pr(run);
         let (holder, ahead_count) = self.turn_queue_state(worktree, page, key);
-        let waits = format!(
-            "waiting its turn to land: {}",
-            Self::describe_ahead(holder, ahead_count)
-        );
-        Some(clamp_reason(&waits))
+        if holder.is_none()
+            && let Some(first) = self.first_ahead(worktree, page, key)
+        {
+            assert!(ahead_count > 0, "a flow that lands first is ahead");
+            return Some(Self::describe_ahead(Some((first, false)), ahead_count - 1));
+        }
+        Some(Self::describe_ahead(holder, ahead_count))
     }
 
     fn summary_for(&self, worktree: WorktreeId, run: &FlowRun) -> FlowSummary {
@@ -17424,6 +17499,130 @@ mod tests {
             rebases(1)
         );
         assert_eq!(polled(&mut registry, 3, green('c', behind), 2220), vec![]);
+    }
+
+    fn logged(registry: &FlowRegistry, id: u64) -> (LogTone, String) {
+        let line = registry.log_line(wt(id)).expect("the ship says something");
+        (line.tone(), line.said().to_owned())
+    }
+
+    #[test]
+    fn a_ship_s_log_says_what_lands_before_it_and_changes_as_ships_ahead_land() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head) in [(1, 'a'), (2, 'b'), (3, 'c')] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+        }
+        let behind = MergeStateStatus::Behind;
+        polled(&mut registry, 2, green('b', behind), 1100);
+        assert_eq!(
+            logged(&registry, 2),
+            (LogTone::Working, "Rebasing".to_owned())
+        );
+        polled(&mut registry, 1, green('a', behind), 1110);
+        polled(&mut registry, 3, green('c', behind), 1120);
+        polled(&mut registry, 1, green('a', behind), 1130);
+        let waits = |ahead: &str| (LogTone::Waiting, format!("In line to land · {ahead}"));
+        assert_eq!(logged(&registry, 1), waits("!42 lands first"));
+        assert_eq!(logged(&registry, 3), waits("!42 lands first, then 1 more"));
+
+        merged_after_its_rebase(&mut registry, 2, 'd');
+        let (tone, said) = logged(&registry, 2);
+        assert_eq!(tone, LogTone::Done);
+        assert!(
+            said.starts_with("Landed · https://") && said.ends_with("/42"),
+            "{said}"
+        );
+        polled(&mut registry, 3, green('c', behind), 2200);
+        assert_eq!(logged(&registry, 3), waits("!42 lands first"));
+    }
+
+    #[test]
+    fn a_ship_in_line_to_push_with_a_known_pull_request_says_which_one_lands_first() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head, number) in [(1, 'a', 7), (2, 'b', 8)] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+            let url = format!("https://github.com/acme/widget/pull/{number}");
+            let run = registry.flows.get_mut(&wt(worktree)).unwrap();
+            run.last_pr_url = Some(PullPage::parse(&url).unwrap());
+        }
+        let order = registry.next_land_order();
+        let place = PushPlace::Unplaced {
+            since_secs: Some(1000),
+        };
+        registry.flows.get_mut(&wt(2)).unwrap().phase =
+            FlowPhase::Landing(LandState::WaitingPush { order, place });
+        assert!(registry.push_turn_taken_for(wt(2)));
+        assert_eq!(
+            logged(&registry, 2),
+            (
+                LogTone::Waiting,
+                "In line to push · !7 lands first".to_owned()
+            )
+        );
+        let row = registry.summary_for(wt(2), &registry.flows[&wt(2)]);
+        let waits = "waiting its turn to land: 1 flow is ahead";
+        assert_eq!(row.detail.as_deref(), Some(waits));
+    }
+
+    #[test]
+    fn a_paused_ship_s_log_says_why_and_what_to_do_next() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut registry, 1, 1100);
+        let (tone, said) = logged(&registry, 1);
+        assert_eq!(tone, LogTone::NeedsYou);
+        assert!(said.starts_with("Paused, "), "{said}");
+        assert!(
+            said.contains("run `gh auth refresh -s workflow`, then resume"),
+            "{said}"
+        );
+
+        let (review, _) = FlowRun::start_review(
+            wt(2),
+            FlowPolicy::default_policy(),
+            FlowHarness::ClaudeCode,
+            ReviewContext::new(
+                GitHubPullPage::parse("https://github.com/acme/widget/pull/7").unwrap(),
+                GitOid::parse(&"1".repeat(40)).unwrap(),
+            ),
+            &ReviewSkills::single(SkillName::parse("tigerstyle").unwrap()),
+        )
+        .unwrap();
+        registry.flows.insert(wt(2), review);
+        assert_eq!(registry.log_line(wt(2)), None, "a review is no ship");
+    }
+
+    #[test]
+    fn only_an_unattended_ship_s_step_is_in_its_log_and_taking_it_over_opens_an_agent() {
+        let running = |mode| {
+            let (mut run, _) = FlowRun::start(
+                wt(1),
+                FlowSpec::default_spec(),
+                mode,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+            run.handle(FlowEvent::ViewOpened { view: view(20) });
+            run
+        };
+        for mode in [FlowMode::Unattended, FlowMode::Interactive] {
+            let logs = mode == FlowMode::Unattended;
+            let mut run = running(mode);
+            assert_eq!(run.log_view(), logs.then(|| view(20)));
+            run.control(FlowControl::Pause).unwrap();
+            assert_eq!(run.log_view(), logs.then(|| view(20)));
+            assert_eq!(run.take_over_opens_agent_immediately(), logs);
+            let effects = run.control(FlowControl::TakeOver).unwrap();
+            let agent = matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenTakeOver {
+                    opens: TakeOverOpens::Agent { .. },
+                    ..
+                }]
+            );
+            assert_eq!(agent, logs, "{effects:?}");
+        }
     }
 
     #[test]

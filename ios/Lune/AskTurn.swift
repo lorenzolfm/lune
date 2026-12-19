@@ -11,7 +11,7 @@ enum TurnStop: Equatable {
     }
 }
 
-struct AskTurn: Identifiable {
+struct AskTurn: Identifiable, Equatable {
     let id = UUID()
     let words: String
     var tackles: Marked?

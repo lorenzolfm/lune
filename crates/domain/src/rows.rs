@@ -193,7 +193,7 @@ impl NonTerminalKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum View {
-    Terminal(Terminal),
+    Terminal(Box<Terminal>),
     NonTerminal { id: ViewId, kind: NonTerminalKind },
 }
 
@@ -354,6 +354,7 @@ impl OrchestratorTerminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
     pub id: ViewId,
+    pub name: Option<Said>,
     pub cwd: Dir,
     pub found: Found,
     pub orchestrator: Option<OrchestratorTerminal>,
@@ -701,6 +702,7 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
     };
     Ok(Terminal {
         id,
+        name: terminal.name.clone().and_then(Said::new),
         cwd,
         found,
         orchestrator,
@@ -723,7 +725,7 @@ fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, Strin
                     parsed.id
                 ));
             }
-            views.push(View::Terminal(parsed));
+            views.push(View::Terminal(Box::new(parsed)));
         }
         views
     } else {
@@ -748,7 +750,7 @@ fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, Strin
                             parsed.id
                         ));
                     }
-                    View::Terminal(parsed)
+                    View::Terminal(Box::new(parsed))
                 }
                 Some(api::listed_view::Kind::Welcome(())) => View::NonTerminal {
                     id,

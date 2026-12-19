@@ -1,3 +1,6 @@
+use crate::ship::KeptLog;
+
+use super::view::{Row, Shown, terminal_size};
 use super::{
     OUTPUT_BYTES_MAX, OUTPUT_CUT, STOP_POLL, ToolCall, ToolOutcome, printable, truncate_utf8, view,
 };
@@ -78,11 +81,13 @@ pub(super) struct Renderer<W: Write> {
     streamed_delta: bool,
     assistant_spoke_since_tool: bool,
     failed: Option<io::Error>,
+    ship: Option<KeptLog>,
 }
 
 impl<W: Write> Renderer<W> {
     pub(super) fn new(out: W) -> Renderer<W> {
         Renderer {
+            ship: None,
             out,
             kept: None,
             kept_text: None,
@@ -98,7 +103,7 @@ impl<W: Write> Renderer<W> {
     }
 
     pub(super) fn terminal(&mut self) {
-        self.view.terminal(usize::from(terminal_size().0));
+        self.view.terminal_here();
     }
 
     pub(super) fn check_size(&mut self) {
@@ -116,10 +121,43 @@ impl<W: Write> Renderer<W> {
         }
     }
 
+    pub(super) fn keep_in_ship(&mut self, log: KeptLog) {
+        assert!(self.ship.is_none(), "a step belongs to one ship");
+        self.ship = Some(log);
+    }
+
+    fn print(&mut self, shown: &Shown) {
+        self.show(&self.view.shown(shown));
+        self.ship_keeps(shown);
+    }
+
+    fn print_row(&mut self, row: Row) {
+        self.print(&Shown::Row(row));
+    }
+
+    fn ship_keeps(&mut self, shown: &Shown) {
+        let Some(ship) = &mut self.ship else {
+            return;
+        };
+        if let Err(error) = ship.keep(shown) {
+            self.ship = None;
+            let lost = format!("lune _step: the ship's log keeps no more: {error}\n");
+            self.show(&printable(&lost));
+        }
+    }
+
     pub(super) fn heading(&mut self, harness: Harness, stage: &str, subject: Option<&str>) {
+        if self.ship.is_some() {
+            self.print(&Shown::Blank);
+        }
         let title = self.view.header(harness, stage, subject);
         self.header_offset = self.view.columns.map(|w| (w, 0));
         self.show(&format!("{title}\n"));
+        self.ship_keeps(&Shown::Row(Row {
+            left: self.view.title().to_owned(),
+            right: String::new(),
+            ink: view::Ink::Heading,
+        }));
         self.log(&format!("{}\n", self.view.title()));
         self.show_log_path();
     }
@@ -365,7 +403,7 @@ impl<W: Write> Renderer<W> {
     fn flush_message(&mut self) {
         if !self.view.message.is_empty() {
             let source = std::mem::take(&mut self.view.message);
-            self.show(&self.view.markdown(&source));
+            self.print(&Shown::Message(source));
         }
     }
 
@@ -384,8 +422,8 @@ impl<W: Write> Renderer<W> {
     }
 
     fn flush_explored(&mut self) {
-        if let Some(line) = self.view.folded() {
-            self.show(&format!("{line}\n"));
+        if let Some(row) = self.view.folded() {
+            self.print_row(row);
         }
     }
 
@@ -442,7 +480,7 @@ impl<W: Write> Renderer<W> {
             call.detail.as_deref().unwrap_or("")
         ));
         if let Some(lost) = self.view.start(call) {
-            self.show(&format!("{lost}\n"));
+            self.print_row(lost);
         }
     }
 
@@ -460,18 +498,17 @@ impl<W: Write> Renderer<W> {
             call.detail.as_deref().unwrap_or(""),
             outcome.output
         ));
-        let completed = self.view.end(call, outcome);
-        if !completed.is_empty() {
-            self.show(&completed);
+        for row in self.view.end(call, outcome) {
+            self.print_row(row);
         }
     }
 
     pub(super) fn note(&mut self, note: &str) {
         self.break_message();
         self.flush_explored();
-        let text = format!("{}\n", printable(note));
-        self.show(&text.replace('\t', "    "));
-        self.log(&text);
+        let text = printable(note).into_owned();
+        self.log(&format!("{text}\n"));
+        self.print(&Shown::Plain(text));
     }
 
     pub(super) fn finish(&mut self) {
@@ -479,8 +516,8 @@ impl<W: Write> Renderer<W> {
         self.break_message();
         self.flush_explored();
         self.clear_live();
-        while let Some(line) = self.view.unfinished() {
-            self.show(&format!("{line}\n"));
+        while let Some(row) = self.view.unfinished() {
+            self.print_row(row);
         }
     }
 
@@ -490,7 +527,8 @@ impl<W: Write> Renderer<W> {
             let (width, height) = terminal_size();
             self.refresh_heading(width, height, 1);
         }
-        self.show(&format!("\n{}\n", self.view.ending(status)));
+        self.print(&Shown::Blank);
+        self.print_row(self.view.ending(status));
     }
 
     fn show_log_path(&mut self) {
@@ -498,15 +536,6 @@ impl<W: Write> Renderer<W> {
             self.show(&format!("{}\n", self.view.log_location(&log.path)));
         }
     }
-}
-
-fn terminal_size() -> (u16, u16) {
-    rustix::termios::tcgetwinsize(io::stdout()).map_or((80, 24), |size| {
-        (
-            if size.ws_col == 0 { 80 } else { size.ws_col },
-            if size.ws_row == 0 { 24 } else { size.ws_row },
-        )
-    })
 }
 
 #[cfg(test)]
