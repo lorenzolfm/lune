@@ -2568,7 +2568,7 @@ impl Daemon for Host {
         let answer = late(move || -> Result<_, DaemonError> {
             let (root, finish) = match target {
                 MakeTarget::Project(project) => match rooted(&layouts, project)? {
-                    Root::Clone(root) => (root, MakeFinish::AddWorktree(project)),
+                    Root::Clone(root) | Root::Git(root) => (root, MakeFinish::AddWorktree(project)),
                     Root::Folder { name, .. } => {
                         let one = folder_has_one_worktree(name.as_str());
                         return Err(PreconditionFailed::new(one).into());
