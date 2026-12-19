@@ -6529,7 +6529,7 @@ pub fn rule_fits(title: &str, right: &str, width: usize) -> bool {
 }
 
 pub const BOX_HIGHLIGHT: Color = moonlight::SURFACE;
-pub const BOX_EDGE: Color = moonlight::MUTE;
+pub const BOX_EDGE: Color = moonlight::EDGE;
 
 pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
     let dim = Style::new().fg(BOX_EDGE);
