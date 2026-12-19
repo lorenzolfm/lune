@@ -1136,14 +1136,14 @@ pub struct Projects {
 }
 
 enum FirstView {
-    Welcome,
+    ShipLog,
     Terminal(Opens),
 }
 
 impl FirstView {
     fn at(self, folder: Dir, view: ViewId) -> View {
         match self {
-            Self::Welcome => View::Welcome(view),
+            Self::ShipLog => View::Terminal(Terminal::ship_log(TerminalViewId::new(view), folder)),
             Self::Terminal(opens) => View::Terminal(Terminal::new(
                 TerminalViewId::new(view),
                 folder,
@@ -1166,13 +1166,8 @@ pub enum Change {
         spot: Spot,
         target: ShipAt,
     },
-    OpenStep {
-        welcome: ViewId,
-        step: Terminal,
-    },
-    FinishStep {
-        step: TerminalViewId,
-        welcome: ViewId,
+    LogShip {
+        view: ViewId,
     },
     AddProject {
         spot: Spot,
@@ -1610,8 +1605,7 @@ impl Change {
             Change::AddProject { .. }
             | Change::AddWorktree { .. }
             | Change::PrepareShip { .. }
-            | Change::OpenStep { .. }
-            | Change::FinishStep { .. }
+            | Change::LogShip { .. }
             | Change::Start { .. }
             | Change::Pull { .. }
             | Change::Join { .. }
@@ -1971,31 +1965,15 @@ impl Projects {
         let made = match change {
             Change::PrepareShip { spot, target } => Some(match target {
                 ShipAt::Start => {
-                    self.start_at(&mut changed, &spot, None, FirstView::Welcome, &mut draw)?
+                    self.start_at(&mut changed, &spot, None, FirstView::ShipLog, &mut draw)?
                 }
-                ShipAt::Join => self.join_at(&mut changed, &spot, FirstView::Welcome, &mut draw)?,
+                ShipAt::Join => self.join_at(&mut changed, &spot, FirstView::ShipLog, &mut draw)?,
                 ShipAt::Pull(name) => {
-                    self.pull_at(&mut changed, &spot, name, FirstView::Welcome, &mut draw)?
+                    self.pull_at(&mut changed, &spot, name, FirstView::ShipLog, &mut draw)?
                 }
             }),
-            Change::OpenStep { welcome, step } => {
-                let layout = changed.only_view(welcome, step.id().view())?;
-                if !matches!(layout.get(welcome), Some(View::Welcome(_))) || step.role().is_some() {
-                    return Err(format!(
-                        "view {welcome} cannot be exchanged for a flow step"
-                    ));
-                }
-                *layout = Laid::first(View::Terminal(step));
-                None
-            }
-            Change::FinishStep { step, welcome } => {
-                let view = step.view();
-                let layout = changed.only_view(view, welcome)?;
-                if !matches!(layout.get(view), Some(View::Terminal(held)) if held.role().is_none())
-                {
-                    return Err(format!("view {view} is not a flow step"));
-                }
-                *layout = Laid::first(View::Welcome(welcome));
+            Change::LogShip { view } => {
+                changed.logs_ship(view)?;
                 None
             }
             Change::AddProject { spot, name } => {
@@ -3168,7 +3146,7 @@ impl Projects {
     #[must_use]
     pub fn home(&self, terminal: TerminalViewId, spot: &Spot) -> Option<MoveTo> {
         let (from, held) = self.holding_terminal(terminal.view())?;
-        if held.role().is_some() {
+        if held.role().is_some() || held.is_ship_log() {
             return None;
         }
         let (project, _) = self.find(from.id)?;
@@ -3401,15 +3379,29 @@ impl Projects {
         Ok(())
     }
 
-    fn only_view(&mut self, from: ViewId, replacement: ViewId) -> Result<&mut Laid, String> {
-        if self.holds(replacement.0) {
-            return Err(format!("the id {replacement} is taken"));
+    fn logs_ship(&mut self, view: ViewId) -> Result<(), String> {
+        let (held_in, held) = self
+            .holding_view(view)
+            .ok_or_else(|| format!("no layout holds the view {view}"))?;
+        if held_in.layout().as_layout().ship_log().is_some() {
+            return Err(format!("the worktree of view {view} shows a ship's log"));
         }
-        let layout = self.layout_of(from)?;
-        if layout.len() != 1 {
-            return Err(format!("view {from} is not alone"));
-        }
-        Ok(layout)
+        let folder = match held {
+            View::Welcome(_) => self.folder_of(held_in.id()),
+            View::Terminal(step) if step.role().is_none() => self.folder_of(held_in.id()),
+            View::Terminal(_) | View::Review(_) | View::Findings(_) | View::Dashboard(_) => {
+                return Err(format!("view {view} cannot show a ship's log"));
+            }
+        };
+        let folder = folder.ok_or_else(|| format!("view {view} has no worktree folder"))?;
+        let log = Terminal::ship_log(TerminalViewId::new(view), folder);
+        self.layout_of(view)?.turned(View::Terminal(log));
+        Ok(())
+    }
+
+    fn folder_of(&self, worktree: WorktreeId) -> Option<Dir> {
+        let (project, _) = self.find(worktree)?;
+        project.folder(worktree)
     }
 
     fn layout_of(&mut self, view: ViewId) -> Result<&mut Laid, String> {
@@ -4221,10 +4213,8 @@ mod tests {
             let (_, row) = projects.find(made).unwrap();
             assert_eq!(row.renamed(), expected_name.as_ref());
             assert_eq!(row.layout().len(), 1);
-            assert!(matches!(
-                row.layout().views().next(),
-                Some(View::Welcome(_))
-            ));
+            let log = row.layout().ship_log().expect("the ship shows its log");
+            assert_eq!(Some(log.folder()), projects.folder_of(made).as_ref());
         }
     }
 
@@ -4256,35 +4246,34 @@ mod tests {
     }
 
     #[test]
-    fn a_step_exchanges_only_a_lone_welcome_for_a_fresh_non_orchestrator_terminal() {
+    fn one_view_of_a_worktree_turns_into_its_ship_s_log_where_it_is() {
         let mut projects = Projects::default();
-        let prepare = Change::PrepareShip {
+        let join = Change::Join {
             spot: spot_at("/w/lune", "topic"),
-            target: ShipAt::Join,
+            opens: Opens::Shell,
         };
-        let Made::Worktree(worktree) = add(&mut projects, prepare) else {
-            panic!("the ship makes a worktree");
+        let Made::Worktree(worktree) = add(&mut projects, join) else {
+            panic!("a join makes a worktree");
         };
-        let welcome = layout(&projects, worktree).last_focus().unwrap();
-        let open = |step| Change::OpenStep { welcome, step };
-        let terminal = |id| Terminal::new(id, dir("/w/lune/topic"), Runs::Shell);
-        let step = terminal_view(100);
-        let collision = terminal(TerminalViewId::new(welcome));
-        assert!(change(&projects, open(collision)).is_err());
-        let orchestrator = terminal(step).roled(Some(Role::ProjectOrchestrator));
-        assert!(change(&projects, open(orchestrator)).is_err());
-        let (active, _) = change(&projects, open(terminal(step))).unwrap();
-        assert_eq!(first(&active, worktree), step.view());
-        assert_eq!(parse(&written(&active)).unwrap(), active);
-        let finish = || Change::FinishStep { step, welcome };
-        let (restored, _) = change(&active, finish()).unwrap();
-        assert_eq!(parse(&written(&restored)).unwrap(), projects);
-
-        let mut shared = active;
-        opened(&mut shared, worktree, 101, Placed::Tab);
-        assert!(change(&shared, finish()).is_err());
+        let held = layout(&projects, worktree).last_focus().unwrap();
         opened(&mut projects, worktree, 101, Placed::Tab);
-        assert!(change(&projects, open(terminal(step))).is_err());
+        let turn = |view| Change::LogShip { view };
+        let (logged, made) = change(&projects, turn(held)).unwrap();
+        assert!(made.is_none());
+        let views = |of: &Projects| {
+            let views = layout(of, worktree).views().map(layout::Leaf::id);
+            views.collect::<Vec<_>>()
+        };
+        assert_eq!(views(&logged), views(&projects));
+        let log = layout(&logged, worktree).ship_log().unwrap();
+        assert_eq!(log.id().view(), held);
+        assert_eq!(log.folder(), &dir("/w/lune/topic"));
+        assert_eq!(parse(&written(&logged)).unwrap(), logged);
+        let earlier = written(&logged).replace("\"version\": 20", "\"version\": 19");
+        assert!(parse(&earlier).unwrap_err().contains("no ship's log"));
+        for refused in [held, terminal_view(101).view(), terminal_view(999).view()] {
+            assert!(change(&logged, turn(refused)).is_err());
+        }
     }
 
     #[test]

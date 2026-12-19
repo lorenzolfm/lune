@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read as _};
@@ -317,13 +317,20 @@ pub struct Occupied {
     lunes: Vec<PathBuf>,
 }
 
+fn shows_a_ship_log(argv: &[OsString]) -> bool {
+    argv.get(1).is_some_and(|word| word == "_ship")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lunes(Vec<PathBuf>);
 
 impl Lunes {
     pub fn running() -> Result<Lunes, String> {
         let process::Mine { found, unreadable } = process::mine(&[((), terminate::LUNE)]);
-        let pids = found.iter().map(|found| found.id.pid);
+        let pids = found
+            .iter()
+            .filter(|found| !shows_a_ship_log(&found.argv))
+            .map(|found| found.id.pid);
         let pids = pids.chain(unreadable.iter().map(|unreadable| unreadable.id.pid));
         let mut cwds = Vec::new();
         for pid in pids {
@@ -395,7 +402,7 @@ impl Occupied {
         );
         let views: Vec<PathBuf> = held_views
             .iter()
-            .filter(|view| Some(view.worktree) != closing)
+            .filter(|view| Some(view.worktree) != closing && !view.ship_log)
             .map(|view| PathBuf::from(view.folder.as_str()))
             .collect();
         let agents: Vec<PathBuf> = local
@@ -2459,7 +2466,22 @@ mod tests {
             worktree: WorktreeId::of(1).unwrap(),
             terminal: key.map(|id| TerminalKey::of(&terminal_key(id)).unwrap()),
             folder: Cwd::parse(folder).unwrap(),
+            ship_log: false,
         }
+    }
+
+    #[test]
+    fn a_ship_s_idle_log_keeps_no_worktree_and_its_running_step_does() {
+        let log = core::HeldView {
+            ship_log: true,
+            ..held_view("/w/a", Some(4))
+        };
+        let occupied = Occupied::of(&viewed(Ok(vec![log])), Lunes::none()).unwrap();
+        assert_eq!(occupied.why_in(Path::new("/w/a")), None);
+        let argv = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(shows_a_ship_log(&argv(&["lune", "_ship", "/s/1"])));
+        assert!(!shows_a_ship_log(&argv(&["lune", "_step", "/s/1"])));
+        assert!(!shows_a_ship_log(&argv(&["lune"])));
     }
 
     #[test]

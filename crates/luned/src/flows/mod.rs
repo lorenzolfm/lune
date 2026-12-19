@@ -2,6 +2,8 @@ mod cleanup;
 pub mod config;
 pub mod ops;
 pub mod review_store;
+pub mod ship_log;
+mod ship_steps;
 pub mod store;
 mod worktrees;
 
@@ -25,9 +27,10 @@ use lune_domain::flows::{
     FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LateView, MergeMethod, MergeOutcome,
     PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason,
     RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
-    ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure,
-    StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed,
-    TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for, step_and_skill,
+    ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember,
+    StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
+    TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for,
+    step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -48,6 +51,7 @@ use crate::projects::Revision;
 use crate::restart::{RestartFailure, SideOutcome};
 
 use self::config::{LoadedFlows, StampedConfig};
+use self::ship_log::{ShipLogs, StepOrder};
 use self::store::FlowStore;
 use self::worktrees::{Seen, Snapshot, Worktrees};
 
@@ -85,6 +89,8 @@ const RESTART_RECOVERY_POLL: Duration = Duration::from_millis(200);
 
 const RESTART_ORPHAN_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 
+const ORPHAN_LEAVES_ITSELF: Duration = Duration::from_secs(8);
+
 const MUX_PROBE_ATTEMPTS_MAX: u32 = 15;
 
 const MUX_LOOKED_ATTEMPTS_MAX: u32 = 150;
@@ -120,7 +126,7 @@ const _: () = assert!(RESTART_RESUME_BATCH_MAX > 0);
 const _: () = assert!(RESTART_RESUME_BATCH_MAX <= FLOWS_MAX);
 const _: () = assert!(RESTART_RESUME_PACE.as_millis() > 0);
 const _: () = assert!(RESTART_RECOVERY_POLL.as_millis() > 0);
-const _: () = assert!(RESTART_ORPHAN_CLOSE_TIMEOUT.as_secs() > 0);
+const _: () = assert!(RESTART_ORPHAN_CLOSE_TIMEOUT.as_secs() > ORPHAN_LEAVES_ITSELF.as_secs());
 const _: () = assert!(MUX_PROBE_ATTEMPTS_MAX > 0);
 const _: () = assert!(MUX_LOOKED_ATTEMPTS_MAX > 0);
 
@@ -277,6 +283,10 @@ pub enum Command {
     List {
         answer: oneshot::Sender<api::ListFlowsResponse>,
     },
+    ShipUnstarted {
+        worktree: WorktreeId,
+        why: String,
+    },
     TerminalExited {
         view: ViewId,
         exit: TerminalExit,
@@ -413,7 +423,10 @@ enum WorkerReport {
 
 enum StepAgent {
     Interactive,
-    Unattended { stop: PathBuf },
+    Unattended {
+        stop: PathBuf,
+        order: Option<ship_steps::Order>,
+    },
 }
 
 struct TakeOverTerminal {
@@ -585,6 +598,9 @@ pub(crate) fn start(
     }
     let restarted = restart.changed;
     let mut actor = Actor::new(registry, store, stamped_config, core, layouts, wake_github);
+    if let Err(why) = actor.ship_logs.void_all() {
+        log::say(&format!("ships' logs keep earlier orders: {why}"));
+    }
     actor.watched_pulls = watched;
     actor.sync_watched_pulls();
     actor.hold_alerts(restart.effects);
@@ -634,8 +650,7 @@ impl Loaded {
         assert!(self.registry.len() <= FLOWS_MAX);
         self.registry
             .iter()
-            .filter(|(_, run)| run.is_ship())
-            .filter_map(|(worktree, run)| Some((worktree, run.active_view()?)))
+            .filter_map(|(worktree, run)| Some((worktree, run.log_view()?)))
             .collect()
     }
 }
@@ -680,6 +695,7 @@ impl Actor {
         wake_github: SyncSender<()>,
     ) -> Actor {
         registry.set_slots(config.loaded.slots.effective());
+        let ship_logs = ShipLogs::in_state(store.state_dir());
         Actor {
             registry,
             store,
@@ -706,6 +722,10 @@ impl Actor {
             step_files: BTreeMap::new(),
             stop_files: BTreeMap::new(),
             step_openings: BTreeMap::new(),
+            ship_logs,
+            ship_steps: BTreeMap::new(),
+            ships_noted: BTreeMap::new(),
+            ship_log_unkept: BTreeSet::new(),
             unclaimed_exits: BTreeMap::new(),
             pr_poll_in_flight: BTreeMap::new(),
             trust_check_in_flight: BTreeMap::new(),
@@ -889,6 +909,10 @@ struct Actor {
     step_files: BTreeMap<WorktreeId, StepRunFiles>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
     step_openings: BTreeMap<WorktreeId, StepOpening>,
+    ship_logs: ShipLogs,
+    ship_steps: BTreeMap<WorktreeId, ship_steps::ShipStep>,
+    ships_noted: BTreeMap<WorktreeId, bool>,
+    ship_log_unkept: BTreeSet<WorktreeId>,
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
     pr_poll_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     trust_check_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
@@ -940,9 +964,16 @@ impl MuxProbe {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Orphan {
+    view: ViewId,
+    since: Instant,
+    closed: bool,
+}
+
 struct RestartRecovery {
     queue: VecDeque<WorktreeId>,
-    closing_orphans: BTreeMap<WorktreeId, (ViewId, Instant)>,
+    closing_orphans: BTreeMap<WorktreeId, Orphan>,
     limit_orphans: Vec<WorktreeId>,
     resumed: usize,
     failed: Vec<(WorktreeId, String)>,
@@ -1079,6 +1110,7 @@ struct Opening {
     harness: FlowHarness,
     replaces: Option<ViewId>,
     step_stamp: Option<StepStamp>,
+    order: Option<(ship_steps::Order, PathBuf)>,
 }
 
 struct UnattendedStep {
@@ -1281,7 +1313,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
         if let Some(recovery_wait) = actor.restart_recovery_wait(Instant::now()) {
             wait = wait.min(recovery_wait);
         }
-        match commands.recv_timeout(wait) {
+        match actor.next_command(commands, wait, &worker_rx, &worker_tx) {
             Ok(command) => actor.handle_command(command, &worker_tx),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -1292,8 +1324,10 @@ fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
             }
         }
         drain_workers(&mut actor, &worker_rx, &worker_tx);
+        actor.heard_ship_steps(Instant::now(), &worker_tx);
         if last_sweep.elapsed() >= FLOW_SWEEP {
             actor.sweep(&worker_tx);
+            actor.show_ship_logs();
             last_sweep = Instant::now();
         }
         actor.advance_restart_recovery(Instant::now(), &worker_tx);
@@ -1304,6 +1338,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
         actor.sync_watched_pulls();
         let summaries = actor.summaries();
         actor.say_stages(&summaries);
+        actor.note_ships();
         actor.tell_core(&summaries);
     }
 }
@@ -1312,13 +1347,14 @@ fn drain_workers(
     actor: &mut Actor,
     worker_rx: &Receiver<WorkerDone>,
     worker_tx: &SyncSender<WorkerDone>,
-) {
-    for _ in 0..WORKER_DRAIN_MAX {
+) -> usize {
+    for drained in 0..WORKER_DRAIN_MAX {
         match worker_rx.try_recv() {
             Ok(done) => actor.handle_worker_done(done, worker_tx),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return drained,
         }
     }
+    WORKER_DRAIN_MAX
 }
 
 impl Actor {
@@ -1597,6 +1633,7 @@ impl Actor {
     }
 
     fn cleanup_step_files(&mut self, worktree: WorktreeId) {
+        self.let_go_of_ship_step(worktree);
         self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
@@ -1607,6 +1644,7 @@ impl Actor {
     }
 
     fn cleanup_step_files_keeping_text(&mut self, worktree: WorktreeId) -> Vec<PathBuf> {
+        self.let_go_of_ship_step(worktree);
         self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
@@ -1733,6 +1771,9 @@ impl Actor {
     }
 
     fn step_running(&self, view: ViewId) -> bool {
+        if let Some(running) = self.ship_step_running(view) {
+            return running;
+        }
         layouts::ask(&self.layouts, |answer| layouts::Command::StepRunning {
             view,
             answer,
@@ -2168,12 +2209,6 @@ impl Actor {
             return Err("worktree has no active flow".to_owned());
         };
         let paused = matches!(run.phase(), FlowPhase::Paused(_));
-        let taken_over = match run.phase() {
-            FlowPhase::Paused(paused) if run.is_ship() && paused.holds_paused_view() => {
-                run.active_view()
-            }
-            _ => None,
-        };
         if paused && self.opens_a_step(worktree) {
             return Err(STEP_OPENING_REFUSAL.to_owned());
         }
@@ -2195,17 +2230,6 @@ impl Actor {
         self.dirty = true;
         let after = self.registry.get(worktree);
         let moved = after.is_none_or(|run| *run.phase() != before);
-        if let Some(view) = taken_over
-            && after.and_then(FlowRun::active_view) != Some(view)
-        {
-            self.layouts
-                .send(layouts::Command::ReleaseFlowView(view))
-                .unwrap_or_else(|_| {
-                    log::say(&format!(
-                        "flow view {view} could not be released: layouts stopped"
-                    ));
-                });
-        }
         if moved {
             self.bump_generation(worktree);
         }
@@ -2265,12 +2289,6 @@ impl Actor {
         let awaits_idle = touches_execution && !stops_the_step;
         let held_view = match run.phase() {
             FlowPhase::Paused(_) if awaits_idle => run.active_view(),
-            _ => None,
-        };
-        let taken_over = match run.phase() {
-            FlowPhase::Paused(paused) if run.is_ship() && paused.holds_paused_view() => {
-                run.active_view()
-            }
             _ => None,
         };
         if awaits_idle && self.opens_a_step(worktree) {
@@ -2338,17 +2356,6 @@ impl Actor {
         }
         let after = self.registry.get(worktree);
         let moved = after.is_none_or(|run| *run.phase() != before);
-        if let Some(view) = taken_over
-            && after.and_then(FlowRun::active_view) != Some(view)
-        {
-            self.layouts
-                .send(layouts::Command::ReleaseFlowView(view))
-                .unwrap_or_else(|_| {
-                    log::say(&format!(
-                        "flow view {view} could not be released: layouts stopped"
-                    ));
-                });
-        }
         if (touches_execution && moved) || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
@@ -2633,8 +2640,13 @@ impl Actor {
                 );
                 if let Err(why) = &result {
                     self.say(worktree, &format!("does not start: {why}"));
+                    self.note_unstarted(worktree, why);
                 }
                 let _ = answer.send(result);
+            }
+            Command::ShipUnstarted { worktree, why } => {
+                self.say(worktree, &format!("does not start: {why}"));
+                self.note_unstarted(worktree, &why);
             }
             Command::StartReview {
                 worktree,
@@ -2769,6 +2781,9 @@ impl Actor {
                 let _ = answer.send(response);
             }
             Command::TerminalExited { view, exit } => {
+                if self.ship_log_exited(view, exit) {
+                    return;
+                }
                 let target = self
                     .registry
                     .iter()
@@ -2835,6 +2850,7 @@ impl Actor {
                     self.dispatch(retain_effects, worker_tx);
                 }
                 self.dispatch_due_network_retries(unix_now_secs(), worker_tx);
+                self.keep_ship_logs();
             }
             Command::AttachReviewWatch(watch) => {
                 self.review_watch = Some(watch);
@@ -2910,7 +2926,7 @@ impl Actor {
         drop(slot);
         let told_to_stop = match &report {
             WorkerReport::OpenStep {
-                agent: StepAgent::Unattended { stop },
+                agent: StepAgent::Unattended { stop, .. },
                 ..
             } => {
                 let opening = self
@@ -3042,13 +3058,22 @@ impl Actor {
             return;
         }
         self.github_waits.remove(&worktree);
+        let mut report = report;
         if let WorkerReport::OpenStep {
-            agent: StepAgent::Unattended { stop },
-            event: FlowEvent::ViewOpened { view },
+            agent: StepAgent::Unattended { stop, order },
+            event,
             ..
-        } = &report
+        } = &mut report
+            && let &mut FlowEvent::ViewOpened { view } = event
         {
-            self.output_opened_in(worktree, stop, *view);
+            let ordered = order.as_ref().map_or(Ok(()), |order| {
+                self.ordered_step(worktree, view, order)
+                    .map_err(|why| format!("the ship's log was not told of the step: {why}"))
+            });
+            match ordered {
+                Ok(()) => self.output_opened_in(worktree, stop, view),
+                Err(why) => *event = FlowEvent::ViewOpenFailed { why },
+            }
         }
         let event = match report {
             WorkerReport::StepEnded(terminal) => {
@@ -3176,7 +3201,10 @@ impl Actor {
                 return;
             }
         };
-        if let StepAgent::Unattended { stop } = &agent
+        if matches!(&agent, StepAgent::Unattended { order: Some(_), .. }) {
+            return;
+        }
+        if let StepAgent::Unattended { stop, .. } = &agent
             && !told_to_stop
             && let Err(why) = write_stop(stop)
         {
@@ -3191,7 +3219,7 @@ impl Actor {
         match self.registry.late_view_opened(worktree, view, &view_name) {
             LateView::HeldByPause => {
                 self.dirty = true;
-                if let StepAgent::Unattended { stop } = &agent
+                if let StepAgent::Unattended { stop, .. } = &agent
                     && self
                         .step_files
                         .get(&worktree)
@@ -3660,6 +3688,7 @@ impl Actor {
                     harness,
                     replaces,
                     step_stamp: None,
+                    order: None,
                 };
                 self.spawn_open_terminal(
                     worktree, generation, report, None, opening, argv, worker_tx,
@@ -3776,6 +3805,7 @@ impl Actor {
                         harness,
                         replaces,
                         step_stamp: None,
+                        order: None,
                     },
                     work,
                     limits,
@@ -3809,6 +3839,7 @@ impl Actor {
                             harness,
                             replaces,
                             step_stamp: None,
+                            order: None,
                         },
                         work,
                         limits,
@@ -4545,6 +4576,9 @@ impl Actor {
                 self.cleanup_step_files(worktree);
             }
         }
+        for &view in lost_views {
+            self.ship_log_exited(view, TerminalExit::Unknown);
+        }
         self.begin_restart_recovery(outcome.to_resume, outcome.limit_reached);
     }
 
@@ -4683,13 +4717,24 @@ impl Actor {
     }
 
     fn close_restart_orphan(&mut self, worktree: WorktreeId, view: ViewId, now: Instant) {
-        close_flow_view(&self.layouts, view);
+        let leaves_itself = self
+            .registry
+            .get(worktree)
+            .is_some_and(|run| run.log_view().is_some());
+        if !leaves_itself {
+            close_flow_view(&self.layouts, view);
+        }
+        let orphan = Orphan {
+            view,
+            since: now,
+            closed: !leaves_itself,
+        };
         let already_closing = self
             .restart_recovery
             .as_mut()
             .expect("only a restart recovery closes the steps left from before it")
             .closing_orphans
-            .insert(worktree, (view, now));
+            .insert(worktree, orphan);
         assert!(
             already_closing.is_none(),
             "a flow leaves the queue before its old view closes"
@@ -4715,15 +4760,20 @@ impl Actor {
                 close_flow_view(&self.layouts, view);
             }
         }
-        let closing_snapshot: Vec<(WorktreeId, ViewId, Instant)> = self
+        let closing_snapshot: Vec<(WorktreeId, Orphan)> = self
             .restart_recovery
             .as_ref()
             .expect("checked above")
             .closing_orphans
             .iter()
-            .map(|(&worktree, &(view, since))| (worktree, view, since))
+            .map(|(&worktree, &orphan)| (worktree, orphan))
             .collect();
-        for (worktree, view, since) in closing_snapshot {
+        for (worktree, orphan) in closing_snapshot {
+            let Orphan {
+                view,
+                since,
+                closed,
+            } = orphan;
             let still_waiting = self
                 .registry
                 .get(worktree)
@@ -4747,6 +4797,14 @@ impl Actor {
                     worktree,
                     format!("previous step in view {view} did not stop in time"),
                 );
+            } else if !closed && now.saturating_duration_since(since) >= ORPHAN_LEAVES_ITSELF {
+                close_flow_view(&self.layouts, view);
+                let recovery = self.restart_recovery.as_mut().expect("checked above");
+                let closing = Orphan {
+                    closed: true,
+                    ..orphan
+                };
+                recovery.closing_orphans.insert(worktree, closing);
             }
         }
         let paced = self
@@ -5126,8 +5184,11 @@ impl Actor {
             prior_text_outs,
             output_view: None,
         };
+        let ships = self.registry.get(worktree).is_some_and(FlowRun::is_ship);
+        let order = ships.then(ship_steps::Order::default);
         let opening = Opening {
             step_stamp: Some(stamp.clone()),
+            order: order.clone().map(|order| (order, run_dir.clone())),
             ..opening
         };
         assert!(
@@ -5168,7 +5229,7 @@ impl Actor {
         let opens_step = Some(stop.clone());
         let report = move |event| WorkerReport::OpenStep {
             view_name,
-            agent: StepAgent::Unattended { stop },
+            agent: StepAgent::Unattended { stop, order },
             event,
         };
         self.spawn_open_terminal(
@@ -5176,10 +5237,13 @@ impl Actor {
         )
     }
 
-    fn close_step_view(&self, view: Option<ViewId>) {
+    fn close_step_view(&mut self, view: Option<ViewId>) {
         let Some(view) = view else {
             return;
         };
+        if self.closes_ship_log(view) {
+            return;
+        }
         let held = self
             .registry
             .iter()
@@ -5189,6 +5253,7 @@ impl Actor {
     }
 
     fn stop_step(&mut self, worktree: WorktreeId, view: ViewId) {
+        self.stopping_ship_step(worktree);
         let Some(stop) = self.stop_files.get(&worktree) else {
             let why = format!(
                 "the step in view {view} has no stop file luned knows; it runs until it ends"
@@ -5258,11 +5323,13 @@ impl Actor {
         let generation = self.current_generation(worktree);
         let tx = worker_tx.clone();
         let named = self.named(worktree);
+        let exit = self.ship_exit_file(worktree, view);
         let spawned = thread::Builder::new()
             .name("flow-takeover".to_owned())
             .spawn(move || {
-                let waited = panics::contained(|| wait_for_step_end(&layouts, view))
-                    .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
+                let waited =
+                    panics::contained(|| wait_for_step_end(&layouts, view, exit.as_deref()))
+                        .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
                 let report = match waited {
                     Ok(()) => {
                         let auth = match terminal.harness {
@@ -5379,12 +5446,8 @@ impl Actor {
             harness,
             replaces,
             step_stamp,
+            order,
         } = opening;
-        let open = if run.is_ship() {
-            FlowOpen::Ship(replaces)
-        } else {
-            FlowOpen::Review(replaces)
-        };
         let pr = run
             .last_pr_url()
             .map(PullPage::number)
@@ -5399,7 +5462,6 @@ impl Actor {
             opens_step,
             worker_tx,
             move || {
-                let replaces = open.replaces();
                 let mut env = match harness {
                     FlowHarness::Antigravity => match crate::agy_auth::resolve_for_step() {
                         Ok(env) => env,
@@ -5414,14 +5476,16 @@ impl Actor {
                     },
                     FlowHarness::ClaudeCode | FlowHarness::Pi | FlowHarness::Codex => MuxEnv::new(),
                 };
-                if let Some(step_stamp) = step_stamp {
+                let mut told = Vec::new();
+                if let Some(step_stamp) = &step_stamp {
                     let subject = pr.map(|p| format!("PR #{}", p.get())).or_else(|| {
                         let dir = dir.as_ref()?;
                         let branch = crate::git::branch(dir).ok()??;
                         Some(github::stored_issue(dir, &branch).ok()??.label())
                     });
                     if let Some(subject) = subject {
-                        let var = MuxEnvVar::parse(lune_domain::flows::STEP_SUBJECT_ENV, subject)
+                        told.push((STEP_SUBJECT_ENV.to_owned(), subject.clone()));
+                        let var = MuxEnvVar::parse(STEP_SUBJECT_ENV, subject)
                             .expect("a validated issue label or PR number fits in an env var");
                         env.try_push(var)
                             .expect("a step subject fits beside the harness auth");
@@ -5446,14 +5510,36 @@ impl Actor {
                         return FlowEvent::ViewOpenFailed { why };
                     }
                 };
-                let opened = layouts::ask(&layouts, |answer| layouts::Command::OpenNamedTerminal {
-                    worktree,
-                    name: view_name,
-                    argv,
-                    env,
-                    open,
-                    answer,
-                });
+                let opened = match (order, step_stamp) {
+                    (Some((order, run_dir)), Some(step_stamp)) => {
+                        let stamp = step_stamp.as_str().to_owned();
+                        told.push((STEP_STAMP_ENV.to_owned(), stamp));
+                        let words = std::iter::once(argv.program())
+                            .chain(argv.args().iter().map(String::as_str));
+                        let words = words.map(str::to_owned).collect();
+                        let made = StepOrder::new(&step_stamp, run_dir, words, told);
+                        match made {
+                            Ok(step) => order.set(step).expect("a step is made out once"),
+                            Err(why) => return FlowEvent::ViewOpenFailed { why },
+                        }
+                        layouts::ask(&layouts, |answer| layouts::Command::OpenShipStep {
+                            worktree,
+                            replaces,
+                            argv,
+                            answer,
+                        })
+                    }
+                    (None, _) | (_, None) => {
+                        layouts::ask(&layouts, |answer| layouts::Command::OpenNamedTerminal {
+                            worktree,
+                            name: view_name,
+                            argv,
+                            env,
+                            open: FlowOpen::Step(replaces),
+                            answer,
+                        })
+                    }
+                };
                 match opened {
                     Some(Ok(view)) => FlowEvent::ViewOpened { view },
                     Some(Err(why)) => FlowEvent::ViewOpenFailed { why },
@@ -5758,8 +5844,19 @@ fn pr_poll_report(dir: &Dir, polled: Result<ops::PrPoll, github::GitHubError>) -
     }
 }
 
-fn wait_for_step_end(layouts: &SyncSender<layouts::Command>, view: ViewId) -> Result<(), String> {
+fn wait_for_step_end(
+    layouts: &SyncSender<layouts::Command>,
+    view: ViewId,
+    exit: Option<&Path>,
+) -> Result<(), String> {
     for _ in 0..TAKEOVER_WAIT_POLLS_MAX {
+        if let Some(exit) = exit {
+            if exit.exists() {
+                return Ok(());
+            }
+            thread::sleep(TAKEOVER_WAIT_POLL);
+            continue;
+        }
         let running = layouts::ask(layouts, |answer| layouts::Command::StepRunning {
             view,
             answer,
@@ -5845,6 +5942,14 @@ mod tests {
 
     use super::*;
 
+    fn log_of(worktree: WorktreeId) -> ViewId {
+        view(400 + worktree.get())
+    }
+
+    fn ship_log() -> ViewId {
+        log_of(wt(1))
+    }
+
     struct Harnessed {
         actor: Actor,
         worker_tx: SyncSender<WorkerDone>,
@@ -5915,6 +6020,22 @@ mod tests {
                         next_view += 1;
                         let _ = answer.send(Ok(view(next_view)));
                         if let Some(replaced) = open.replaces() {
+                            let _ = closed.send(replaced);
+                        }
+                    }
+                    layouts::Command::OpenShipStep {
+                        worktree,
+                        argv,
+                        answer,
+                        replaces,
+                    } => {
+                        if refuse_opens.load(Ordering::SeqCst) {
+                            let _ = answer.send(Err("no room for the view".to_owned()));
+                            continue;
+                        }
+                        let _ = opened_argv.send(argv);
+                        let _ = answer.send(Ok(log_of(worktree)));
+                        if let Some(replaced) = replaces.filter(|view| *view != log_of(worktree)) {
                             let _ = closed.send(replaced);
                         }
                     }
@@ -6043,6 +6164,22 @@ mod tests {
             self.start_at(spec, mode, Revision::default()).unwrap();
         }
 
+        fn start_review(&mut self) {
+            let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+            let head = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+            let folder = self.folder_at(Revision::default());
+            self.actor
+                .start_review_flow(
+                    wt(1),
+                    folder,
+                    FlowHarness::ClaudeCode,
+                    ReviewContext::new(pr, head),
+                    None,
+                    &self.worker_tx,
+                )
+                .unwrap();
+        }
+
         fn known(&mut self, dirs: BTreeMap<WorktreeId, String>, revision: Revision) {
             let dirs = dirs
                 .into_iter()
@@ -6105,6 +6242,18 @@ mod tests {
             }
         }
 
+        fn step_ended(&mut self, view: ViewId, exit: TerminalExit) {
+            let ordered = self.actor.ship_step_running(view) == Some(true);
+            if !ordered {
+                let ended = Command::TerminalExited { view, exit };
+                self.actor.handle_command(ended, &self.worker_tx);
+                return;
+            }
+            let file = self.actor.ship_exit_file(wt(1), view).unwrap();
+            fs::write(file, serde_json::to_string(&exit).unwrap()).unwrap();
+            assert!(self.actor.heard_ship_steps(Instant::now(), &self.worker_tx));
+        }
+
         fn capture_a_session(&mut self, step_view: ViewId) {
             let captured = worker_done(
                 self,
@@ -6116,10 +6265,16 @@ mod tests {
             self.actor.handle_worker_done(captured, &self.worker_tx);
         }
 
+        fn leave_exit(&self, exit: TerminalExit) {
+            let files = &self.actor.step_files.get(&wt(1)).unwrap().files;
+            fs::write(&files.exit, serde_json::to_string(&exit).unwrap()).unwrap();
+        }
+
         fn take_over_and_wait(&mut self) -> WorkerDone {
             self.actor
                 .control_flow(wt(1), FlowControl::TakeOver, &self.worker_tx)
                 .unwrap();
+            self.leave_exit(TerminalExit::Code(1));
             let waited = lune_waits::heard("the takeover sees its step end", &self.worker_rx);
             assert!(matches!(waited.report, WorkerReport::StepEnded(_)));
             waited
@@ -6133,13 +6288,7 @@ mod tests {
         fn pause_with_a_session(&mut self) {
             let step_view = self.open_the_step();
             self.capture_a_session(step_view);
-            self.actor.handle_command(
-                Command::TerminalExited {
-                    view: step_view,
-                    exit: TerminalExit::Code(1),
-                },
-                &self.worker_tx,
-            );
+            self.step_ended(step_view, TerminalExit::Code(1));
             assert!(matches!(self.phase(), FlowPhase::Paused(_)));
         }
 
@@ -6223,8 +6372,8 @@ mod tests {
     #[test]
     fn a_step_held_by_its_pause_keeps_its_output_s_view() {
         let spec = FlowSpec::default_spec();
-        let mut h = harnessed(spec.clone());
-        h.start(&spec, FlowMode::Unattended);
+        let mut h = harnessed(spec);
+        h.start_review();
         let files = h.actor.step_files.get(&wt(1)).cloned().unwrap().files;
         h.actor
             .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
@@ -6246,6 +6395,7 @@ mod tests {
         h.open_the_step();
         let mut restart_effects = Vec::new();
         for _ in 0..=lune_domain::flows::DAEMON_RESTART_RESUMES_MAX {
+            h.actor.ship_steps.clear();
             restart_effects = h.actor.registry.on_daemon_restarted();
             if restart_effects.is_empty() {
                 h.actor
@@ -6301,6 +6451,7 @@ mod tests {
             .control_flow(wt(6), FlowControl::Pause, &h.worker_tx)
             .unwrap();
 
+        h.actor.ship_steps.clear();
         let restart = h.actor.registry.on_daemon_restarted_detailed();
         assert_eq!(restart.to_resume, vec![wt(1), wt(2), wt(3), wt(4), wt(5)]);
         assert_eq!(restart.limit_reached, Vec::new());
@@ -6512,6 +6663,7 @@ mod tests {
         h.actor
             .begin_restart_recovery(restart.to_resume, restart.limit_reached);
         h.actor.mux_probe_override = Some(Ok(()));
+        h.actor.ship_steps.clear();
 
         let behind = h.actor.layouts.clone();
         let (send, commands) = mpsc::sync_channel::<layouts::Command>(16);
@@ -6521,7 +6673,7 @@ mod tests {
                 match command {
                     layouts::Command::StepRunning { answer, .. } => {
                         asked += 1;
-                        let _ = answer.send(asked == 2);
+                        let _ = answer.send(matches!(asked, 2 | 3));
                     }
                     other => {
                         let _ = behind.send(other);
@@ -6535,15 +6687,22 @@ mod tests {
         h.actor.advance_restart_recovery(t0, &h.worker_tx);
         let recovery = h.actor.restart_recovery.as_ref().unwrap();
         assert_eq!(recovery.failed, []);
-        assert_eq!(recovery.closing_orphans.get(&wt(1)), Some(&(old_view, t0)));
+        let orphan = recovery.closing_orphans.get(&wt(1)).unwrap();
+        assert_eq!((orphan.view, orphan.since), (old_view, t0));
+        assert!(!orphan.closed, "a ship's step may still end by itself");
         assert_eq!(recovery.resumed, 0);
+        assert!(h.closed.try_recv().is_err());
+
+        let patience_over = t0 + ORPHAN_LEAVES_ITSELF;
+        h.actor
+            .advance_restart_recovery(patience_over, &h.worker_tx);
         assert_eq!(
             lune_waits::heard("the late view closes", &h.closed),
             old_view
         );
 
         h.actor
-            .advance_restart_recovery(t0 + h.actor.restart_resume_pace, &h.worker_tx);
+            .advance_restart_recovery(patience_over + h.actor.restart_resume_pace, &h.worker_tx);
         assert!(h.actor.restart_recovery.is_none());
         let run = h.actor.registry.get(wt(1)).unwrap();
         assert!(!matches!(run.phase(), FlowPhase::Paused(_)));
@@ -6658,13 +6817,7 @@ mod tests {
             Some("#2 in the queue: this machine runs 1 flow, at its limit of 1")
         );
 
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: first_view,
-                exit: TerminalExit::Code(1),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(first_view, TerminalExit::Code(1));
         h.actor.admit_queued(&h.worker_tx);
         assert!(
             h.worker_rx.try_recv().is_err(),
@@ -6704,16 +6857,10 @@ mod tests {
     #[test]
     fn an_exit_that_beats_its_view_opening_is_applied_once_the_view_opens() {
         let spec = FlowSpec::default_spec();
-        let mut h = harnessed(spec.clone());
-        h.start(&spec, FlowMode::Unattended);
+        let mut h = harnessed(spec);
+        h.start_review();
         let (step_view, done) = h.next_view_opened();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(1),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(1));
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
         h.actor.handle_worker_done(done, &h.worker_tx);
         let FlowPhase::Paused(paused) = h.phase() else {
@@ -6739,14 +6886,13 @@ mod tests {
             .unwrap();
         assert!(stop.exists(), "pause tells the running step to stop");
 
-        h.step_running.store(true, Ordering::SeqCst);
         let refused = h
             .actor
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx);
         assert!(refused.unwrap_err().contains("still running"));
         assert!(matches!(h.phase(), FlowPhase::Paused(_)));
 
-        h.step_running.store(false, Ordering::SeqCst);
+        h.leave_exit(TerminalExit::Code(1));
         h.actor
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
             .unwrap();
@@ -6960,13 +7106,7 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         let (step_view, waited) = h.take_over_the_running_step();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(1),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(1));
         assert!(
             h.actor
                 .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
@@ -7210,7 +7350,7 @@ mod tests {
     }
 
     #[test]
-    fn a_passed_step_s_view_gives_way_to_the_next_and_abort_closes_the_last() {
+    fn a_ship_s_steps_run_one_after_another_in_its_one_log() {
         let skill = |raw: &str| ReviewSkills::single(SkillName::parse(raw).unwrap());
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![
@@ -7232,39 +7372,36 @@ mod tests {
         ];
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
-        assert_eq!(h.open_the_step(), view(501));
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: view(501),
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        assert_eq!(h.open_the_step(), ship_log());
+        h.step_ended(ship_log(), TerminalExit::Code(0));
         let _checked_in_a_folder_with_no_git = h.next_worker_event();
         let passed = worker_done(
             &h,
             FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
         );
         h.actor.handle_worker_done(passed, &h.worker_tx);
-        assert_eq!(h.open_the_step(), view(502));
-        assert_eq!(
-            lune_waits::heard("the passed step's view closes", &h.closed),
-            view(501)
+        assert_eq!(h.open_the_step(), ship_log());
+        let stamp = h.actor.step_files.get(&wt(1)).unwrap().stamp.clone();
+        let orders = h.actor.ship_logs.orders(wt(1));
+        assert!(orders.wants(stamp.as_str()));
+        let said = orders.notes_past(0).last().unwrap();
+        assert_eq!(said.said, "2/3 illegal-states · running on claude");
+        assert!(
+            said.seq < orders.step_past(0).unwrap().seq,
+            "the log says a step runs before the step prints"
         );
         h.actor
             .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
             .unwrap();
-        assert_eq!(
-            lune_waits::heard("the aborted step's view closes", &h.closed),
-            view(502)
-        );
+        assert!(!h.actor.ship_logs.orders(wt(1)).wants(stamp.as_str()));
+        assert!(h.closed.try_recv().is_err(), "the log stays through it all");
     }
 
     #[test]
     fn a_step_that_opens_after_its_pause_is_stopped_and_held() {
         let spec = FlowSpec::default_spec();
-        let mut h = harnessed(spec.clone());
-        h.start(&spec, FlowMode::Unattended);
+        let mut h = harnessed(spec);
+        h.start_review();
         let stop = h.actor.stop_files.get(&wt(1)).cloned().unwrap();
         h.actor
             .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
@@ -7307,10 +7444,118 @@ mod tests {
     }
 
     #[test]
-    fn a_take_over_waits_for_a_step_still_opening() {
+    fn a_ship_s_step_that_opens_after_the_ship_moved_on_is_never_ordered() {
+        let spec = FlowSpec::default_spec();
+        for control in [FlowControl::Pause, FlowControl::Abort] {
+            let mut h = harnessed(spec.clone());
+            h.start(&spec, FlowMode::Unattended);
+            let stamp = h.actor.step_files.get(&wt(1)).unwrap().stamp.clone();
+            h.actor.control_flow(wt(1), control, &h.worker_tx).unwrap();
+            assert_eq!(h.open_the_step(), ship_log());
+            assert!(!h.actor.ship_logs.orders(wt(1)).wants(stamp.as_str()));
+            assert!(h.closed.try_recv().is_err(), "{control:?} keeps the log");
+        }
+    }
+
+    #[test]
+    fn a_ship_s_step_that_never_starts_or_dies_unsaid_pauses_the_ship() {
+        let spec = FlowSpec::default_spec();
+        for started in [false, true] {
+            let mut h = harnessed(spec.clone());
+            h.start(&spec, FlowMode::Unattended);
+            let view = h.open_the_step();
+            let files = h.actor.step_files.get(&wt(1)).unwrap().files.clone();
+            if started {
+                fs::write(&files.output, "it printed").unwrap();
+            }
+            let died = Command::TerminalExited {
+                view,
+                exit: TerminalExit::Signal(9),
+            };
+            h.actor.handle_command(died, &h.worker_tx);
+            let now = Instant::now();
+            assert!(!h.actor.heard_ship_steps(now, &h.worker_tx));
+            assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+            let late = now + Duration::from_mins(2);
+            assert!(h.actor.heard_ship_steps(late, &h.worker_tx));
+            let FlowPhase::Paused(paused) = h.phase() else {
+                panic!("the ship pauses: {:?}", h.phase());
+            };
+            let why = paused.detail().unwrap();
+            let says = if started { "signal 9" } else { "did not start" };
+            assert!(why.contains(says), "{why}");
+            assert!(
+                files.exit.exists(),
+                "whoever waits for the step hears it end"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paused_ship_resumes_though_lune_mux_went_while_its_step_was_stopping() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
+        let view = h.open_the_step();
+        let files = h.actor.step_files.get(&wt(1)).unwrap().files.clone();
+        fs::write(&files.output, "it printed").unwrap();
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        let replaced = Command::MuxReplaced {
+            lost_views: BTreeSet::from([view]),
+        };
+        h.actor.handle_command(replaced, &h.worker_tx);
+        let late = Instant::now() + Duration::from_mins(2);
+        assert!(h.actor.heard_ship_steps(late, &h.worker_tx));
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_ship_s_log_says_each_change_once_and_that_the_ship_was_stopped() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.known(BTreeMap::from([(wt(1), h.dir())]), revision(1));
+        h.start_at(&spec, FlowMode::Unattended, revision(1))
+            .unwrap();
+        let view = h.open_the_step();
+        h.actor.note_ships();
+        h.actor.note_ships();
+        h.step_ended(view, TerminalExit::Code(1));
+        h.actor.note_ships();
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        h.actor.note_ships();
+        h.actor.note_ships();
+        h.actor.note_unstarted(wt(1), "no branch to ship");
+        let orders = h.actor.ship_logs.orders(wt(1));
+        let said: Vec<&str> = orders
+            .notes_past(0)
+            .map(|note| note.said.as_str())
+            .collect();
+        let starts = [
+            "1/2 review · running on claude",
+            "Paused, step failed · ",
+            "The ship was stopped here",
+            "The ship could not start · no branch to ship",
+        ];
+        assert_eq!(said.len(), starts.len(), "{said:?}");
+        for (said, start) in said.iter().zip(starts) {
+            assert!(said.starts_with(start), "{said:?} starts {start:?}");
+        }
+
+        h.known(BTreeMap::new(), revision(2));
+        assert_eq!(h.actor.ship_logs.orders(wt(1)).notes_past(0).count(), 0);
+    }
+
+    #[test]
+    fn a_take_over_waits_for_a_step_still_opening() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        h.start_review();
         h.actor
             .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
             .unwrap();
@@ -7341,10 +7586,6 @@ mod tests {
         h.actor
             .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
             .unwrap();
-        assert!(matches!(
-            commands.try_recv(),
-            Ok(layouts::Command::ReleaseFlowView(view)) if view == step_view
-        ));
         assert!(commands.try_recv().is_err());
     }
 
@@ -7352,7 +7593,7 @@ mod tests {
     fn aborting_a_step_still_opening_stops_it_before_a_new_flow_starts() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
-        h.start(&spec, FlowMode::Unattended);
+        h.start_review();
         let stop = h.actor.stop_files.get(&wt(1)).cloned().unwrap();
         h.actor
             .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
@@ -7400,8 +7641,8 @@ mod tests {
     #[test]
     fn a_pause_that_cannot_stop_a_step_still_opening_says_so_and_stops_it_once_it_opens() {
         let spec = FlowSpec::default_spec();
-        let mut h = harnessed(spec.clone());
-        h.start(&spec, FlowMode::Unattended);
+        let mut h = harnessed(spec);
+        h.start_review();
         let stop = h.actor.stop_files.get(&wt(1)).cloned().unwrap();
         fs::create_dir(&stop).unwrap();
         let refused = h
@@ -7517,13 +7758,7 @@ mod tests {
             .encoded(),
         )
         .unwrap();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(1),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(1));
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
@@ -7599,13 +7834,7 @@ mod tests {
             h.actor.workers_active.load(Ordering::SeqCst),
             WORKERS_MAX - 1
         );
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(0));
         let checked = h.next_worker_done();
         assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), WORKERS_MAX);
         let passed = WorkerDone {
@@ -7615,7 +7844,7 @@ mod tests {
             ..checked
         };
         h.actor.handle_worker_done(passed, &h.worker_tx);
-        assert_eq!(h.open_the_step(), view(502));
+        assert_eq!(h.open_the_step(), ship_log());
         assert_eq!(
             h.actor.workers_active.load(Ordering::SeqCst),
             WORKERS_MAX - 1
@@ -7704,6 +7933,7 @@ mod tests {
                 view_name: "step".to_owned(),
                 agent: StepAgent::Unattended {
                     stop: stop_for_report,
+                    order: None,
                 },
                 event,
             },
@@ -7969,13 +8199,7 @@ mod tests {
             .encoded(),
         )
         .unwrap();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(1),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(1));
         assert!(matches!(h.phase(), FlowPhase::Paused(_)));
 
         let updated = h.actor.set_flow_limits(wt(1), update).unwrap();
@@ -8061,6 +8285,7 @@ mod tests {
             ControlOutcome::Done(ref result) if matches!(result.as_ref(), Ok(Some(_)))
         ));
         assert!(matches!(h.phase(), FlowPhase::StoppingForTakeOver { .. }));
+        h.leave_exit(TerminalExit::Code(1));
         let _waited = h.next_worker_done();
 
         let mut paused_h = harnessed(spec.clone());
@@ -8086,6 +8311,7 @@ mod tests {
             .control_flow(wt(1), FlowControl::Pause, &paused_h.worker_tx)
             .unwrap();
         assert!(matches!(paused_h.phase(), FlowPhase::Paused(_)));
+        paused_h.leave_exit(TerminalExit::Code(1));
 
         let first = paused_h.actor.control_request(
             wt(1),
@@ -8355,13 +8581,7 @@ mod tests {
             StepFailure::Said(StepSaid::folded("Individual quota reached")).encoded(),
         )
         .unwrap();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(1),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(1));
         assert!(matches!(h.phase(), FlowPhase::Paused(_)));
 
         let summary = h
@@ -8859,13 +9079,7 @@ mod tests {
         assert!(!implement_notice.contains("3h"), "{implement_notice}");
         assert!(!implement_notice.contains("20m"), "{implement_notice}");
 
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: implement_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(implement_view, TerminalExit::Code(0));
         let _ = h.next_worker_done();
         let checked = worker_done(
             &h,
@@ -8898,13 +9112,7 @@ mod tests {
             .encoded(),
         )
         .unwrap();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: review_view,
-                exit: TerminalExit::Code(1),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(review_view, TerminalExit::Code(1));
         let raised = StepLimitsUpdate::of(Some(2 * 3600), Some(13 * 60)).unwrap();
         h.actor.set_flow_limits(wt(1), raised).unwrap();
         h.actor
@@ -9128,13 +9336,7 @@ mod tests {
             "a conflicting second report on the same step must be refused"
         );
 
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(0));
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("expected paused flow, got {:?}", h.phase());
         };
@@ -9187,13 +9389,7 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         let step_view = h.open_the_step();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(0));
         assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
         let generation = h.actor.current_generation(wt(1));
         let slot = try_acquire_worker(&h.actor.workers_active).unwrap();
@@ -9519,13 +9715,7 @@ mod tests {
         let step_view = h.open_the_step();
         assert_eq!(h.actor.steps_opened_count, 1);
 
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(0));
         assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
         let generation = h.actor.current_generation(wt(1));
 
@@ -9676,13 +9866,7 @@ mod tests {
             )
             .unwrap();
         let step_view = h.open_the_step();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(0));
         let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
         drop(initial);
         let generation = h.actor.current_generation(wt(1));
@@ -10393,13 +10577,7 @@ mod tests {
             )
             .unwrap();
         let step_view = h.open_the_step();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(0));
         let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
         drop(initial);
         let generation = h.actor.current_generation(wt(1));
@@ -10505,13 +10683,7 @@ mod tests {
             )
             .unwrap();
         let step_view = h.open_the_step();
-        h.actor.handle_command(
-            Command::TerminalExited {
-                view: step_view,
-                exit: TerminalExit::Code(0),
-            },
-            &h.worker_tx,
-        );
+        h.step_ended(step_view, TerminalExit::Code(0));
         let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
         drop(initial);
         let gen_before_pause = h.actor.current_generation(wt(1));
