@@ -38,7 +38,7 @@ fn it_listens_only_in_the_one_absolute_folder_it_is_given() {
         ),
     ];
     for (arguments, why) in refused {
-        let output = Command::new(LUNE_MUX).args(arguments).output().unwrap();
+        let output = Command::new(&*LUNE_MUX).args(arguments).output().unwrap();
         assert!(!output.status.success(), "{arguments:?}");
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(said.contains(why), "{arguments:?}: {said}");
@@ -59,7 +59,7 @@ fn it_refuses_a_folder_that_is_not_yours_alone() {
         (&symlink_folder, "is not a folder of yours alone"),
         (&open_folder, "is open to other users"),
     ] {
-        let output = Command::new(LUNE_MUX).arg(folder).output().unwrap();
+        let output = Command::new(&*LUNE_MUX).arg(folder).output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{said}");
         assert!(said.contains(why), "{said}");

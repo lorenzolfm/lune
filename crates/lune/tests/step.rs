@@ -11,6 +11,7 @@ use lune_domain::flows::{
     STEP_SAID_BYTES_MAX, StepFailure, StepLimitsUpdate, TerminalExit,
 };
 use lune_domain::projects::{ViewId, WorktreeId};
+use lune_waits::built;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process};
@@ -45,7 +46,7 @@ fn claude_captures_session_and_pipes_plain_lines() {
     );
     write_script(dir.path(), "claude", &body);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let output = Command::new(built::program("lune"))
         .env("PATH", path_with_front(dir.path()))
         .args([
             "_step",
@@ -101,7 +102,7 @@ fn agy_attaches_prompt_captures_session_and_renders_stream() {
     );
     write_script(dir.path(), "agy", &body);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let output = Command::new(built::program("lune"))
         .env("PATH", path_with_front(dir.path()))
         .env("HOME", dir.path())
         .args([
@@ -162,7 +163,7 @@ fn pi_uses_provided_session_file_and_writes_session_out() {
     );
     write_script(dir.path(), "pi", &body);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let output = Command::new(built::program("lune"))
         .env("PATH", path_with_front(dir.path()))
         .args([
             "_step",
@@ -197,7 +198,7 @@ fn pi_uses_provided_session_file_and_writes_session_out() {
 }
 
 fn step_command(dir: &Path, harness: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_lune"));
+    let mut command = Command::new(built::program("lune"));
     command
         .env("PATH", path_with_front(dir))
         .env("HOME", dir)
@@ -668,7 +669,7 @@ fn recorded_steps_draw_at_phone_laptop_and_desktop_widths() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("lune");
         fs::create_dir(&config).unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture = built::crate_dir()
             .join("tests/fixtures/step")
             .join(format!("{harness}.jsonl"));
         write_script(dir.path(), harness, "#!/bin/sh\ncat \"$STEP_RECORDING\"\n");
@@ -1536,7 +1537,7 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
         );
         write_script(&bin, harness, &agent_script);
 
-        let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+        let output = Command::new(built::program("lune"))
             .current_dir(&worktree)
             .env("PATH", path_with_front(&bin))
             .env("HOME", dir.path())
@@ -1647,7 +1648,7 @@ fn review_only_step_refuses_to_spawn_when_worktree_path_cannot_be_guarded() {
             &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran_marker.display()),
         );
 
-        let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+        let output = Command::new(built::program("lune"))
             .current_dir(&bad_worktree)
             .env("PATH", path_with_front(dir.path()))
             .env("HOME", dir.path())
@@ -1693,7 +1694,7 @@ fn review_guard_shim_rejects_missing_empty_relative_and_symlinked_shim_dirs() {
             "status",
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+        let output = Command::new(built::program("lune"))
             .env_remove("LUNE_REVIEW_GUARD_DIR")
             .args(bad_args)
             .output()
@@ -1722,7 +1723,7 @@ fn review_guard_shim_rejects_missing_empty_relative_and_symlinked_shim_dirs() {
     write_script(&real_bin, "gh", "#!/bin/sh\necho real-gh-ok\n");
 
     let joined_path = std::env::join_paths([&alias_dir, &guard_dir, &real_bin]).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let output = Command::new(built::program("lune"))
         .env("PATH", joined_path)
         .args(["_review-guard", "--shim-dir"])
         .arg(&guard_dir)
@@ -1755,7 +1756,7 @@ fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirector
         &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran_marker.display()),
     );
 
-    let subdir_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let subdir_out = Command::new(built::program("lune"))
         .current_dir(&subdir)
         .env("PATH", path_with_front(&bin))
         .env("HOME", dir.path())
@@ -1793,7 +1794,7 @@ fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirector
          printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
     );
 
-    let tampered_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let tampered_out = Command::new(built::program("lune"))
         .current_dir(&worktree)
         .env("PATH", path_with_front(&bin))
         .env("HOME", dir.path())
@@ -1862,7 +1863,7 @@ fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirector
             orig_path = std::env::var("PATH").unwrap(),
         ),
     );
-    let sibling_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let sibling_out = Command::new(built::program("lune"))
         .current_dir(&linked_review)
         .env("PATH", path_with_front(&sibling_bin))
         .env("HOME", sibling_dir.path())
@@ -2463,7 +2464,7 @@ fn run_dir_and_stamp_derive_every_step_file_including_startup_failure() {
     );
     write_script(dir.path(), "claude", &body);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let output = Command::new(built::program("lune"))
         .env("PATH", path_with_front(dir.path()))
         .args([
             "_step",
@@ -2501,7 +2502,7 @@ fn run_dir_and_stamp_derive_every_step_file_including_startup_failure() {
 
     let missing_stamp = lune_domain::flows::StepStamp::parse("42-7-2").unwrap();
     let missing_files = lune_domain::flows::StepFiles::in_run_dir(&run_dir, &missing_stamp, false);
-    let startup_err = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let startup_err = Command::new(built::program("lune"))
         .env("PATH", path_with_front(dir.path()))
         .args([
             "_step",

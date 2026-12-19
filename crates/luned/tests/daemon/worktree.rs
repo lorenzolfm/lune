@@ -43,7 +43,7 @@ fn worktree(dir: &Path, branch: &str) -> Output {
 }
 
 fn worktree_with(dir: &Path, words: &[&str], named: Option<(&str, &Path)>) -> Output {
-    let mut luned = Vars::default().command(LUNED);
+    let mut luned = Vars::default().command(&LUNED);
     luned::local_git(&mut luned);
     if let Some((name, repository)) = named {
         luned.env(name, repository);
@@ -282,7 +282,7 @@ fn with_git_told_of_another_repository_nothing_follows() {
     );
 
     let main = clone.join("main");
-    let mut luned = Vars::default().command(LUNED);
+    let mut luned = Vars::default().command(&LUNED);
     luned::local_git(&mut luned);
     let refused = luned
         .env("GIT_DIR", plain.join(".git"))

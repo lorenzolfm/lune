@@ -1,0 +1,12 @@
+id: built-paths-through-lune-waits
+valid:
+  - "static LUNED: LazyLock<String> = LazyLock::new(|| built::program(\"luned\"));"
+  - "fn f() { let fixture = built::crate_dir().join(\"tests/fixtures\"); }"
+  - "const VERSION: &str = env!(\"CARGO_PKG_VERSION\");"
+  - "include!(concat!(env!(\"OUT_DIR\"), \"/lune.v1.rs\"));"
+invalid:
+  - "const LUNED: &str = env!(\"CARGO_BIN_EXE_luned\");"
+  - "fn f() { let root = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\"); }"
+  - "fn f() { let scratch = tempfile::tempdir_in(env!(\"CARGO_TARGET_TMPDIR\")); }"
+  - "fn f() { let lune = option_env!(\"CARGO_BIN_EXE_lune\"); }"
+  - "fn f() { let lune = env::var(\"CARGO_BIN_EXE_lune\"); }"

@@ -87,6 +87,20 @@ let
       done
       return 0
     }
+    nextest_runs_archive() {
+      local arg
+      for arg in "$@"; do
+        case "$arg" in
+          --)
+            break
+            ;;
+          --archive-file | --archive-file=*)
+            return 0
+            ;;
+        esac
+      done
+      return 1
+    }
   '';
   inMemory = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
     ${mkCleanupFn {
@@ -231,6 +245,11 @@ let
     ! nextest_uses_default_packages --package=lune --lib
     ! nextest_uses_default_packages --workspace
     ! nextest_uses_default_packages --all
+    nextest_runs_archive --archive-file tests.tar.zst --partition slice:1/3
+    nextest_runs_archive --profile ci --archive-file=tests.tar.zst
+    ! nextest_runs_archive
+    ! nextest_runs_archive --profile ci -E 'package(luned)'
+    ! nextest_runs_archive -- --archive-file tests.tar.zst
     EOF
     touch "$out"
   '';
@@ -238,9 +257,10 @@ in
 pkgs.writeShellApplication {
   name = "lune-nextest";
   passthru.check = cleanupCheck;
-  meta.description = "cargo nextest run on lune's tests with their temporary folders in memory on Linux, failing if they leave a lune-mux from target/ running";
+  meta.description = "cargo nextest run on lune's tests with their temporary folders in memory on Linux, failing if they leave a lune-mux from target/ running; with --archive-file, unpacks the archive into target/ first";
   text = ''
-    target="$(cargo metadata --locked --no-deps --format-version 1 | ${jq} -r .target_directory)"
+    metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+    target="$(${jq} -r .target_directory <<<"$metadata")"
     case "$target" in
       /*) ;;
       *)
@@ -268,11 +288,20 @@ pkgs.writeShellApplication {
     tested=0
     ${inMemory}
     unset NEXTEST_RETRIES NEXTEST_CONFIG_FILE
-    packages=()
-    if nextest_uses_default_packages "$@"; then
-      packages=(${devPackages})
+    if nextest_runs_archive "$@"; then
+      root="$(${jq} -r .workspace_root <<<"$metadata")"
+      if [ "$target" != "$root/target" ]; then
+        printf 'lune-nextest: an archive unpacks its lune-mux into %s/target, but the target folder is %s, so none left running could be told apart\n' "$root" "$target" >&2
+        exit 2
+      fi
+      built=(--extract-to "$root" --extract-overwrite --workspace-remap "$root")
+    else
+      built=(--locked)
+      if nextest_uses_default_packages "$@"; then
+        built+=(${devPackages})
+      fi
     fi
-    cargo nextest run --locked "''${packages[@]}" "$@" || tested=$?
+    cargo nextest run "''${built[@]}" "$@" || tested=$?
     left="$(muxes "$before")"
     for _ in $(${seq} 100); do
       [ -z "$left" ] && break

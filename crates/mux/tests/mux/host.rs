@@ -4,11 +4,12 @@ use std::future::Future;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::LazyLock;
 use std::thread;
 
 use hyper_util::rt::TokioIo;
 use lune_mux::api::{self, mux_client::MuxClient};
-use lune_waits::{Patience, shell};
+use lune_waits::{Patience, built, shell};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -17,7 +18,7 @@ use tonic::Streaming;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
-pub const LUNE_MUX: &str = env!("CARGO_BIN_EXE_lune-mux");
+pub static LUNE_MUX: LazyLock<String> = LazyLock::new(|| built::program("lune-mux"));
 
 pub fn run<F: Future<Output = ()>>(test: F) {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -34,19 +35,19 @@ pub struct Server {
 
 impl Server {
     pub async fn start() -> Server {
-        Server::started(Command::new(LUNE_MUX)).await
+        Server::started(Command::new(&*LUNE_MUX)).await
     }
 
     pub async fn start_with_files(files: u32) -> Server {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "ulimit -Sn \"$1\" && exec \"$0\" \"$2\"", LUNE_MUX]);
+        command.args(["-c", "ulimit -Sn \"$1\" && exec \"$0\" \"$2\"", &LUNE_MUX]);
         command.arg(files.to_string());
         Server::started(command).await
     }
 
     pub async fn start_with_hangups_ignored() -> Server {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "trap '' HUP && exec \"$0\" \"$1\"", LUNE_MUX]);
+        command.args(["-c", "trap '' HUP && exec \"$0\" \"$1\"", &LUNE_MUX]);
         Server::started(command).await
     }
 

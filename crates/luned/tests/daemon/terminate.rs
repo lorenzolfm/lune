@@ -256,7 +256,7 @@ fn lune_terminate_forgets_again_what_a_luned_started_meanwhile_kept() {
                   exit' TERM; sleep 3600 & idle=$!; : >\"$5\"; wait \"$idle\"";
     let mut writer = host.vars().command(mux.to_str().unwrap());
     writer.args(["-c", script, "lune-mux"]);
-    let (kept_at, luned) = (kept(&host), Path::new(LUNED));
+    let (kept_at, luned) = (kept(&host), Path::new(&*LUNED));
     let paths = [
         saved.as_path(),
         kept_at.as_path(),
