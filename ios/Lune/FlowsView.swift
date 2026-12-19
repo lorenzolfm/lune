@@ -35,13 +35,16 @@ struct FlowsView: View {
                 guard entry.group == .done, let since = entry.flow.since else { return true }
                 return clock.date.timeIntervalSince(since) <= 86_400
             }
+            let hasStaleFlows = visible.contains { entry in
+                away.contains { $0.name == entry.machine }
+            }
             let groups = Dictionary(grouping: visible, by: \.group)
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
-                    staleFooter: visible.isEmpty
-                        ? nil
-                        : "Flows from offline machines may be out of date until they reconnect."
+                    staleFooter: hasStaleFlows
+                        ? "Flows from offline machines may be out of date until they reconnect."
+                        : nil
                 )
                 if visible.isEmpty {
                     Section {

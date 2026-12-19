@@ -16,11 +16,13 @@ struct UsageView: View {
                 return windows.isEmpty
                     ? nil : Subscription(harness: subscription.harness, windows: windows)
             }
-            let hasCachedUsage = !subscriptions.isEmpty || !model.inbox.isEmpty
+            let hasStaleCosts = model.inbox.contains { agent in
+                away.contains { $0.name == agent.machine }
+            }
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
-                    staleFooter: hasCachedUsage
+                    staleFooter: !subscriptions.isEmpty || hasStaleCosts
                         ? "Usage from offline machines may be out of date until they reconnect."
                         : nil
                 )
