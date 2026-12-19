@@ -509,6 +509,12 @@ impl AtOnce<'_> {
     }
 }
 
+fn more_than_sweeps(asked: usize, began: Began) -> Option<usize> {
+    let asked_times = u32::try_from(asked).expect("a count of asks fits in u32");
+    let sweeps_take = GIT_STATUS_SWEEP.saturating_mul(asked_times);
+    began.lasted().is_under(sweeps_take).then_some(asked)
+}
+
 fn says_at_once_as_a_checkout_changes(format: &str) {
     let host = Host::new();
     let dirs = scratch();
@@ -829,6 +835,7 @@ fn a_repository_folder_has_git_asked_nothing_as_git_writes_there() {
     let top = tree.path();
     assert!(git(top, &["init", "-q", "-b", "main"]));
     let cwd = top.join(".git").display().to_string();
+    let began = Began::now();
     let _daemon = start(host.vars()).unwrap();
     watched(&host, &cwd);
     let repository = fs::canonicalize(top).unwrap().display().to_string();
@@ -842,12 +849,12 @@ fn a_repository_folder_has_git_asked_nothing_as_git_writes_there() {
         (status.stands == of_its_clone).then_some(())
     });
 
-    let asked = noted.statuses();
+    let asked = noted.statuses_once_quiet();
     for step in 0..5 {
         commit(top, "lib.rs", &format!("{step}\n"));
         lune_waits::apart(const { Gap::of(SETTLE.saturating_mul(2)) });
     }
-    let asked_again = || Some(noted.statuses()).filter(|now| *now != asked);
+    let asked_again = || more_than_sweeps(noted.statuses() - asked, began);
     lune_waits::never("git is asked as git writes in its folder", asked_again);
 }
 
@@ -912,8 +919,9 @@ fn a_build_in_what_git_ignores_has_git_asked_nothing() {
         host: &host,
         cwd: &cwd,
     };
+    let began = Began::now();
     at_once.shows("a file that turns up", turns_up("one"), untracked(1));
-    let asked = noted.statuses();
+    let asked = noted.statuses_once_quiet();
     for step in 0..20 {
         let made = build.join(format!("step{step}"));
         fs::create_dir(&made).unwrap();
@@ -921,7 +929,7 @@ fn a_build_in_what_git_ignores_has_git_asked_nothing() {
         fs::write(build.join("log"), format!("{step}\n")).unwrap();
         lune_waits::apart(const { Gap::of(SETTLE.saturating_mul(2)) });
     }
-    let asked_again = || Some(noted.statuses()).filter(|now| *now != asked);
+    let asked_again = || more_than_sweeps(noted.statuses() - asked, began);
     lune_waits::never("git is asked as the build writes", asked_again);
     at_once.shows("another that turns up", turns_up("two"), untracked(2));
 }

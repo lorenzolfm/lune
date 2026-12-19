@@ -1318,9 +1318,11 @@ fn ask(on: &str, cwd: Option<&Path>, words: &str, first: bool) -> AskRequest {
     let turn = Turn::new(255, (!first).then_some(10)).unwrap();
     let row = "The row highlighted is project work.".to_owned();
     let asked = Asked::new(cwd.map(Path::to_owned), words, resumed, row, turn).unwrap();
-    asked.asked(Some(On {
-        destination: on.to_owned(),
-    }))
+    asked
+        .asked(Some(On {
+            destination: on.to_owned(),
+        }))
+        .unwrap()
 }
 
 #[test]
@@ -1443,6 +1445,14 @@ fn a_turn_of_the_ask_box_runs_on_the_machine_it_is_for() {
         let (_steps, refused) = review_turn(&mut daemon, downgrade).await;
         let refused = refused.expect_err("review ask must not resume a general session");
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+
+        let legacy_review = AskRequest {
+            review_only: true,
+            ..ask("far", Some(&dir), "explain", true)
+        };
+        let (_steps, refused) = turn(&mut daemon, legacy_review).await;
+        let refused = refused.expect_err("legacy review_only must be rejected");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
 
         let legacy_marked = AskRequest {
             review_only: true,

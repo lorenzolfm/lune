@@ -12304,6 +12304,7 @@ mod tests {
         land_all(&mut follow, &core);
         assert_eq!(branch_in(&core, &linked).as_deref(), Some("feature"));
         let linked_own = follow.trees[&linked].place.own.clone();
+        lune_waits::goes_quiet("what made the worktrees is heard", || woken.try_recv().ok());
         clear_heard(&follow.watches, &woken);
 
         let heard_linked = |follow: &super::Follow, what: &str| {
