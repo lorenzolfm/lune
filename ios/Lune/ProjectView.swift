@@ -161,14 +161,12 @@ struct ProjectView: View {
             )
         case .control(let control, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
-            let failureTitle =
-                control.isDestructive ? "Couldn’t abort flow" : "Couldn’t update flow"
             flowCoordinator.request(
                 control,
                 on: target,
                 in: luned,
                 onSensory: { sensory.fire($0) },
-                onFailure: { failed = ActionFailure(failureTitle, detail: $0) }
+                onFailure: { failed = ActionFailure("Couldn’t update flow", detail: $0) }
             )
         }
     }

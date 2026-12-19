@@ -63,6 +63,7 @@ struct NeedRow: View {
                 row
             }
             triageBar
+                .frame(minHeight: Palette.Spacing.touchTarget)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("Mark done", systemImage: "checkmark.circle") {
@@ -120,6 +121,7 @@ struct NeedRow: View {
                     .touchTarget()
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Mark done: \(need.what)")
         case .marking:
             InlineBusyLabel("Marking done…")
         case .done:

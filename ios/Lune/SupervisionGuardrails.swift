@@ -28,7 +28,7 @@ struct DestructiveConfirmation {
         Self(
             title: "Close \(name)?",
             actionTitle: "Close the worktree and its views",
-            message: "This closes \(name) and any open views inside it.",
+            message: "This closes \(name) and ends every session running in it.",
             action: action
         )
     }
@@ -38,7 +38,7 @@ struct ActionFailure: Equatable {
     let title: String
     let detail: String
 
-    init(_ title: String = "Action failed", detail: String) {
+    init(_ title: String, detail: String) {
         self.title = title
         self.detail = detail
     }

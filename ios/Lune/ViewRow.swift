@@ -41,9 +41,10 @@ struct ViewRow: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if let terminal = view.key {
-                Button("Close", systemImage: "xmark", role: .destructive) {
+                Button("Close", systemImage: "xmark") {
                     confirmClose(terminal)
                 }
+                .tint(Palette.red)
                 .disabled(closing)
             }
         }
