@@ -88,6 +88,8 @@ const REVIVE_FOLDER_CACHE_MAX: usize = 4 * CLOSED_VIEWS_MAX;
 
 const TAG: &str = "lune terminal ";
 
+const ORCHESTRATOR_TERMINAL_NAME: &str = "orchestrator";
+
 pub const RESTORE_PAUSE: Duration = Duration::from_secs(10);
 
 const RESTORE_ATTEMPTS_MAX: u32 = 3;
@@ -1270,6 +1272,11 @@ enum OrchestratorOutcome {
         pending: Pending<MakeCall, Opening>,
         opened: crate::orchestrators::OpenedOrchestrator,
     },
+}
+
+enum ExistingOrchestrator {
+    Reused(crate::orchestrators::OpenedOrchestrator),
+    Replaced(ViewId),
 }
 
 enum MainWorktree {
@@ -3786,6 +3793,49 @@ impl Layouts {
         }
     }
 
+    fn reuse_or_replace_orchestrator(
+        &mut self,
+        project: ProjectId,
+        project_name: &str,
+        worktree: WorktreeId,
+        terminal: TerminalViewId,
+        role: Role,
+        ended: Option<ViewId>,
+    ) -> Result<ExistingOrchestrator, String> {
+        let view = terminal.view();
+        if self.is_orchestrator_live(terminal, ended) {
+            if let Err(why) = self.focus_view(view) {
+                let message = match role {
+                    Role::MainOrchestrator => {
+                        format!("main orchestrator view {view} not focused: {why}")
+                    }
+                    Role::ProjectOrchestrator => {
+                        format!("orchestrator view {view} for {project_name} not focused: {why}")
+                    }
+                };
+                self.troubles.say(message);
+            }
+            self.wake_sleeping(view);
+            return Ok(ExistingOrchestrator::Reused(
+                crate::orchestrators::OpenedOrchestrator {
+                    project,
+                    project_name: project_name.to_owned(),
+                    worktree,
+                    view,
+                    role,
+                    created: false,
+                    replaced: None,
+                },
+            ));
+        }
+        self.changed(Change::SetRole {
+            terminal: view,
+            role: None,
+        })?;
+        self.close_flow_view(view, Asker::Flow);
+        Ok(ExistingOrchestrator::Replaced(view))
+    }
+
     fn open_main_orchestrator(
         &mut self,
         argv: &Argv,
@@ -3802,31 +3852,21 @@ impl Layouts {
         });
         let mut replaced = None;
         if let Some((project, project_name, worktree, terminal)) = existing {
-            let view = terminal.view();
-            if self.is_orchestrator_live(terminal, ended) {
-                if let Err(why) = self.focus_view(view) {
-                    self.troubles
-                        .say(format!("main orchestrator view {view} not focused: {why}"));
+            match self.reuse_or_replace_orchestrator(
+                project,
+                &project_name,
+                worktree,
+                terminal,
+                role,
+                ended,
+            )? {
+                ExistingOrchestrator::Reused(opened) => {
+                    return Ok(OrchestratorOutcome::Ready(opened));
                 }
-                self.wake_sleeping(view);
-                return Ok(OrchestratorOutcome::Ready(
-                    crate::orchestrators::OpenedOrchestrator {
-                        project,
-                        project_name,
-                        worktree,
-                        view,
-                        role,
-                        created: false,
-                        replaced: None,
-                    },
-                ));
+                ExistingOrchestrator::Replaced(view) => {
+                    replaced = Some(view);
+                }
             }
-            self.changed(Change::SetRole {
-                terminal: view,
-                role: None,
-            })?;
-            self.close_flow_view(view, Asker::Flow);
-            replaced = Some(view);
         }
         let dir = crate::orchestrators::config::main_folder()?;
         let (project, project_name, worktree) = if let Some(held) = self.kept()?.project_at(&dir) {
@@ -3888,32 +3928,21 @@ impl Layouts {
                     "project {project_name} holds the main orchestrator; use `lune orchestrate --main`"
                 ));
             }
-            let view = terminal.view();
-            if self.is_orchestrator_live(terminal, ended) {
-                if let Err(why) = self.focus_view(view) {
-                    self.troubles.say(format!(
-                        "orchestrator view {view} for {project_name} not focused: {why}"
-                    ));
+            match self.reuse_or_replace_orchestrator(
+                project_id,
+                &project_name,
+                worktree,
+                terminal,
+                role,
+                ended,
+            )? {
+                ExistingOrchestrator::Reused(opened) => {
+                    return Ok(OrchestratorOutcome::Ready(opened));
                 }
-                self.wake_sleeping(view);
-                return Ok(OrchestratorOutcome::Ready(
-                    crate::orchestrators::OpenedOrchestrator {
-                        project: project_id,
-                        project_name,
-                        worktree,
-                        view,
-                        role,
-                        created: false,
-                        replaced: None,
-                    },
-                ));
+                ExistingOrchestrator::Replaced(view) => {
+                    replaced = Some(view);
+                }
             }
-            self.changed(Change::SetRole {
-                terminal: view,
-                role: None,
-            })?;
-            self.close_flow_view(view, Asker::Flow);
-            replaced = Some(view);
         }
         match self.resolve_main_worktree(project_id)? {
             MainWorktree::Open(worktree) => self.open_orchestrator_in_worktree(
@@ -3976,6 +4005,40 @@ impl Layouts {
         }
     }
 
+    fn spawn_orchestrator_terminal(
+        &mut self,
+        project: ProjectId,
+        project_name: String,
+        worktree: WorktreeId,
+        terminal: TerminalViewId,
+        cwd: &Dir,
+        inner: Size,
+        role: Role,
+        argv: &Argv,
+        replaced: Option<ViewId>,
+    ) -> Result<OrchestratorOutcome, String> {
+        let view = terminal.view();
+        self.focus_on(None, view);
+        let runs = RunsOwned::Command {
+            program: argv.program().to_owned(),
+            args: argv.args().to_vec(),
+            env: MuxEnv::default(),
+        };
+        let pending = self.spawned_runs(terminal, cwd, runs, inner)?;
+        Ok(OrchestratorOutcome::Opening {
+            pending,
+            opened: crate::orchestrators::OpenedOrchestrator {
+                project,
+                project_name,
+                worktree,
+                view,
+                role,
+                created: true,
+                replaced,
+            },
+        })
+    }
+
     fn open_orchestrator_in_worktree(
         &mut self,
         project: ProjectId,
@@ -4005,7 +4068,7 @@ impl Layouts {
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
         let cwd = folder.clone();
-        let label = Name::parse("orchestrator")?;
+        let label = Name::parse(ORCHESTRATOR_TERMINAL_NAME)?;
         let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs())
             .named(Some(label))
             .roled(Some(role));
@@ -4015,25 +4078,17 @@ impl Layouts {
             placed,
             size,
         })?;
-        self.focus_on(None, view);
-        let runs = RunsOwned::Command {
-            program: argv.program().to_owned(),
-            args: argv.args().to_vec(),
-            env: MuxEnv::default(),
-        };
-        let pending = self.spawned_runs(terminal, &cwd, runs, inner)?;
-        Ok(OrchestratorOutcome::Opening {
-            pending,
-            opened: crate::orchestrators::OpenedOrchestrator {
-                project,
-                project_name,
-                worktree,
-                view,
-                role,
-                created: true,
-                replaced,
-            },
-        })
+        self.spawn_orchestrator_terminal(
+            project,
+            project_name,
+            worktree,
+            terminal,
+            &cwd,
+            inner,
+            role,
+            argv,
+            replaced,
+        )
     }
 
     fn open_orchestrator_in_new_worktree(
@@ -4078,30 +4133,22 @@ impl Layouts {
             terminal: view,
             role: Some(role),
         })?;
-        let label = Name::parse("orchestrator")?;
+        let label = Name::parse(ORCHESTRATOR_TERMINAL_NAME)?;
         self.changed(Change::RenameTerminal {
             terminal: view,
             to: Some(label),
         })?;
-        self.focus_on(None, view);
-        let runs = RunsOwned::Command {
-            program: argv.program().to_owned(),
-            args: argv.args().to_vec(),
-            env: MuxEnv::default(),
-        };
-        let pending = self.spawned_runs(terminal, &cwd, runs, inner)?;
-        Ok(OrchestratorOutcome::Opening {
-            pending,
-            opened: crate::orchestrators::OpenedOrchestrator {
-                project,
-                project_name,
-                worktree,
-                view,
-                role,
-                created: true,
-                replaced,
-            },
-        })
+        self.spawn_orchestrator_terminal(
+            project,
+            project_name,
+            worktree,
+            terminal,
+            &cwd,
+            inner,
+            role,
+            argv,
+            replaced,
+        )
     }
 
     fn running_terminals(&self) -> Vec<RunningTerminal> {
@@ -11525,5 +11572,236 @@ mod tests {
         assert!(!is_shell_alone(self_agent_pid, None, "bash"));
         assert!(!is_shell_alone(self_agent_pid, Some(&agent_front), "bash"));
         assert!(!is_shell_alone(other_agent_pid, Some(&bash_front), "bash"));
+    }
+
+    #[test]
+    fn open_project_orchestrator_reuses_live_and_replaces_stale_view() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let project_dir = scratch.path().join("demo");
+        fs::create_dir_all(&project_dir).unwrap();
+        let dir = Dir::parse(project_dir.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(dir, None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project_id)) = made else {
+            panic!("adding folder project returns a project id");
+        };
+        let argv = Argv::launch(
+            Harness::ClaudeCode,
+            &lune_domain::agent::LaunchOptions::default(),
+            None,
+        )
+        .unwrap();
+        let first_opened = match layouts
+            .open_project_orchestrator("demo", &argv, None)
+            .unwrap()
+        {
+            OrchestratorOutcome::Opening { opened, .. } => opened,
+            OrchestratorOutcome::Ready(_) => panic!("first open spawns a new orchestrator"),
+        };
+        assert!(first_opened.created);
+        assert_eq!(first_opened.replaced, None);
+        assert_eq!(first_opened.project, project_id);
+        assert_eq!(first_opened.project_name, "demo");
+        assert_eq!(first_opened.role, Role::ProjectOrchestrator);
+        let first_view = first_opened.view;
+        let first_terminal = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(first_view)
+            .unwrap()
+            .1
+            .id();
+        assert_eq!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(first_view)
+                .unwrap()
+                .1
+                .name()
+                .map(Name::as_str),
+            Some(ORCHESTRATOR_TERMINAL_NAME)
+        );
+
+        layouts.looked = true;
+        layouts.awaiting.making.clear();
+        let key = TerminalKey {
+            id: 11.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        layouts.known.insert(
+            first_terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+        layouts.listed.insert(key, running(None, None));
+        let reused = match layouts
+            .open_project_orchestrator("demo", &argv, None)
+            .unwrap()
+        {
+            OrchestratorOutcome::Ready(opened) => opened,
+            OrchestratorOutcome::Opening { .. } => {
+                panic!("live orchestrator must be reused rather than respawned")
+            }
+        };
+        assert!(!reused.created);
+        assert_eq!(reused.replaced, None);
+        assert_eq!(reused.view, first_view);
+        assert_eq!(reused.role, Role::ProjectOrchestrator);
+
+        layouts.listed.remove(&key);
+        layouts.known.remove(&first_terminal);
+        let replaced_opened = match layouts
+            .open_project_orchestrator("demo", &argv, None)
+            .unwrap()
+        {
+            OrchestratorOutcome::Opening { opened, .. } => opened,
+            OrchestratorOutcome::Ready(_) => panic!("stale orchestrator must be replaced"),
+        };
+        assert!(replaced_opened.created);
+        assert_eq!(replaced_opened.replaced, Some(first_view));
+        assert_ne!(replaced_opened.view, first_view);
+        assert_eq!(replaced_opened.project, project_id);
+        assert_eq!(replaced_opened.project_name, "demo");
+        assert_eq!(replaced_opened.role, Role::ProjectOrchestrator);
+        let (_, old_term) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(first_view)
+            .unwrap();
+        assert_eq!(old_term.role(), None);
+        assert!(
+            layouts
+                .awaiting
+                .closing
+                .values()
+                .any(|(closing, asker)| closing.view == first_view && matches!(asker, Asker::Flow))
+        );
+        let (_, new_term) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(replaced_opened.view)
+            .unwrap();
+        assert_eq!(new_term.role(), Some(Role::ProjectOrchestrator));
+        assert_eq!(
+            new_term.name().map(Name::as_str),
+            Some(ORCHESTRATOR_TERMINAL_NAME)
+        );
+    }
+
+    #[test]
+    fn open_project_orchestrator_guards_main_role_and_main_reuses_live_view() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let project_dir = scratch.path().join("hub");
+        fs::create_dir_all(&project_dir).unwrap();
+        let dir = Dir::parse(project_dir.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(dir, None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project_id)) = made else {
+            panic!("adding folder project returns a project id");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_id)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let argv = Argv::launch(
+            Harness::ClaudeCode,
+            &lune_domain::agent::LaunchOptions::default(),
+            None,
+        )
+        .unwrap();
+        let opened = match layouts
+            .open_orchestrator_in_worktree(
+                project_id,
+                "hub".to_owned(),
+                worktree,
+                Role::MainOrchestrator,
+                &argv,
+                None,
+            )
+            .unwrap()
+        {
+            OrchestratorOutcome::Opening { opened, .. } => opened,
+            OrchestratorOutcome::Ready(_) => panic!("initial main open spawns a terminal"),
+        };
+        let main_view = opened.view;
+        let main_terminal = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(main_view)
+            .unwrap()
+            .1
+            .id();
+
+        layouts.looked = true;
+        layouts.awaiting.making.clear();
+        let err = layouts
+            .open_project_orchestrator("hub", &argv, None)
+            .err()
+            .expect("project orchestrator must reject a project holding the main orchestrator");
+        assert!(
+            err.contains("holds the main orchestrator; use `lune orchestrate --main`"),
+            "{err}"
+        );
+        let (_, still_main) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(main_view)
+            .expect("rejected request must not close the main orchestrator view");
+        assert_eq!(still_main.role(), Some(Role::MainOrchestrator));
+
+        let key = TerminalKey {
+            id: 12.try_into().unwrap(),
+            made: OwnMade::from_nanos(2),
+        };
+        layouts.known.insert(
+            main_terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+        layouts.listed.insert(key, running(None, None));
+        let reused_main = match layouts.open_main_orchestrator(&argv, None).unwrap() {
+            OrchestratorOutcome::Ready(opened) => opened,
+            OrchestratorOutcome::Opening { .. } => {
+                panic!("live main orchestrator must be reused")
+            }
+        };
+        assert!(!reused_main.created);
+        assert_eq!(reused_main.replaced, None);
+        assert_eq!(reused_main.view, main_view);
+        assert_eq!(reused_main.project, project_id);
+        assert_eq!(reused_main.project_name, "hub");
+        assert_eq!(reused_main.role, Role::MainOrchestrator);
     }
 }

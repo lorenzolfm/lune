@@ -893,11 +893,6 @@ enum AskKind {
         turn: ReviewTurn,
         harness: Harness,
     },
-    LegacyReview {
-        words: Said,
-        resumed: Option<SessionId>,
-        harness: Harness,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1277,7 +1272,7 @@ impl Asked {
             } => AskMode::Tailnet,
             AskKind::Chat { harness, .. } => AskMode::Chat(*harness),
             AskKind::Talk { .. } => AskMode::Talk,
-            AskKind::Review { .. } | AskKind::LegacyReview { .. } => AskMode::Review,
+            AskKind::Review { .. } => AskMode::Review,
         }
     }
 
@@ -1291,18 +1286,14 @@ impl Asked {
         match &self.kind {
             AskKind::General { harness, .. } => harness.harness(),
             AskKind::Talk { .. } => Harness::ClaudeCode,
-            AskKind::Chat { harness, .. }
-            | AskKind::Review { harness, .. }
-            | AskKind::LegacyReview { harness, .. } => *harness,
+            AskKind::Chat { harness, .. } | AskKind::Review { harness, .. } => *harness,
         }
     }
 
     #[must_use]
     pub fn resumed(&self) -> Option<&SessionId> {
         match &self.kind {
-            AskKind::Chat { resumed, .. }
-            | AskKind::General { resumed, .. }
-            | AskKind::LegacyReview { resumed, .. } => resumed.as_ref(),
+            AskKind::Chat { resumed, .. } | AskKind::General { resumed, .. } => resumed.as_ref(),
             AskKind::Talk { .. }
             | AskKind::Review {
                 turn: ReviewTurn::Start { .. },
@@ -1319,9 +1310,7 @@ impl Asked {
     pub const fn harness(&self) -> Harness {
         match &self.kind {
             AskKind::General { harness, .. } => harness.harness(),
-            AskKind::Chat { harness, .. }
-            | AskKind::Review { harness, .. }
-            | AskKind::LegacyReview { harness, .. } => *harness,
+            AskKind::Chat { harness, .. } | AskKind::Review { harness, .. } => *harness,
             AskKind::Talk { .. } => Harness::ClaudeCode,
         }
     }
@@ -1443,29 +1432,7 @@ impl Asked {
         }
         let cwd = cwd.map(PathBuf::from);
         if review_only {
-            if scope == AskScope::Tailnet {
-                return Err("review_only: review asks are not allowed over the tailnet".to_owned());
-            }
-            if !marked_issues.is_empty() || !marked_pulls.is_empty() {
-                return Err(
-                    "review_only: marked issues and pull requests are not allowed in review asks"
-                        .to_owned(),
-                );
-            }
-            let cwd = parse_cwd(cwd)?;
-            let words = parse_trimmed_said("words", &words, "nothing asked")?;
-            return Ok((
-                on,
-                Asked {
-                    cwd,
-                    kind: AskKind::LegacyReview {
-                        words,
-                        resumed,
-                        harness,
-                    },
-                    launch_options,
-                },
-            ));
+            return Err("review_only: review asks must use AskReview".to_owned());
         }
         let turn = Turn::new(turn, before)?;
         let marked = Marked::read(marked_issues, marked_pulls)?;
@@ -1556,60 +1523,14 @@ impl Asked {
                 }
                 .to_api(on),
             ),
-            AskKind::LegacyReview {
-                words,
-                resumed,
-                harness,
-            } => AskWire::General(AskRequest {
-                on,
-                cwd,
-                words: words.as_str().to_owned(),
-                resumed: resumed.as_ref().map(|resumed| resumed.as_str().to_owned()),
-                highlighted: String::new(),
-                turn: 0,
-                before: None,
-                marked_issues: Vec::new(),
-                marked_pulls: Vec::new(),
-                review_only: true,
-                harness: Some(harness.to_api().into()),
-                talk: false,
-                chat_words: None,
-                launch_options: self.launch_options.to_api(),
-            }),
         }
     }
 
     #[must_use]
-    pub fn asked(&self, on: Option<On>) -> AskRequest {
+    pub fn asked(&self, on: Option<On>) -> Option<AskRequest> {
         match self.to_wire(on) {
-            AskWire::General(request) => request,
-            AskWire::Review(request) => {
-                let (words, resumed) = match request.turn {
-                    Some(ask_review_request::Turn::Start(start)) => {
-                        (format!("{}\n\n{}", start.context, start.words), None)
-                    }
-                    Some(ask_review_request::Turn::FollowUp(follow_up)) => {
-                        (follow_up.words, Some(follow_up.resumed))
-                    }
-                    None => unreachable!("ReviewAsk::to_api always sets turn"),
-                };
-                AskRequest {
-                    on: request.on,
-                    cwd: request.cwd,
-                    words,
-                    resumed,
-                    highlighted: String::new(),
-                    turn: 0,
-                    before: None,
-                    marked_issues: Vec::new(),
-                    marked_pulls: Vec::new(),
-                    review_only: true,
-                    harness: request.harness,
-                    talk: false,
-                    chat_words: None,
-                    launch_options: self.launch_options.to_api(),
-                }
-            }
+            AskWire::General(request) => Some(request),
+            AskWire::Review(_) => None,
         }
     }
 }
@@ -1637,10 +1558,6 @@ impl Asked {
             | AskKind::Review {
                 harness: Harness::Antigravity,
                 ..
-            }
-            | AskKind::LegacyReview {
-                harness: Harness::Antigravity,
-                ..
             } => Some(AskTrustTarget::AgyBareFolder),
             AskKind::General {
                 harness: CommandHarness::Pi,
@@ -1651,10 +1568,6 @@ impl Asked {
                 ..
             }
             | AskKind::Review {
-                harness: Harness::ClaudeCode | Harness::Pi | Harness::Codex,
-                ..
-            }
-            | AskKind::LegacyReview {
                 harness: Harness::ClaudeCode | Harness::Pi | Harness::Codex,
                 ..
             } => None,
@@ -1787,16 +1700,6 @@ impl Asked {
                 };
                 self.run_without_tools(*harness, resumed, prompt, REVIEW_SYSTEM)
             }
-            AskKind::LegacyReview {
-                words,
-                resumed,
-                harness,
-            } => self.run_without_tools(
-                *harness,
-                resumed.as_ref(),
-                words.as_str().to_owned(),
-                REVIEW_SYSTEM,
-            ),
         }
     }
 
@@ -3406,7 +3309,7 @@ mod tests {
             .unwrap()
         };
         let pi = general(None, CommandHarness::Pi);
-        assert_eq!(Asked::of(pi.asked(None)), Ok((None, pi.clone())));
+        assert_eq!(Asked::of(pi.asked(None).unwrap()), Ok((None, pi.clone())));
         let highlighted =
             PromptText::parse("The row highlighted is terminal 4 of lune.".to_owned()).unwrap();
         let command = pi.pi_commands(
@@ -3523,7 +3426,9 @@ mod tests {
         let legacy_agy_commands = AskRequest {
             harness: Some(Harness::Antigravity.to_api().into()),
             review_only: false,
-            ..general(Some("7c22"), CommandHarness::ClaudeCode).asked(None)
+            ..general(Some("7c22"), CommandHarness::ClaudeCode)
+                .asked(None)
+                .unwrap()
         };
         let downgraded = Asked::of(legacy_agy_commands).unwrap().1;
         assert_eq!(
@@ -3551,6 +3456,7 @@ mod tests {
         );
         let reviewed = Asked::from(reviewed);
         assert_eq!(reviewed.runner(), Harness::Antigravity);
+        assert_eq!(reviewed.asked(None), None);
         let Run {
             command,
             reader,
@@ -3603,7 +3509,9 @@ mod tests {
         let legacy_codex_commands = AskRequest {
             harness: Some(Harness::Codex.to_api().into()),
             review_only: false,
-            ..general(Some("7c22"), CommandHarness::ClaudeCode).asked(None)
+            ..general(Some("7c22"), CommandHarness::ClaudeCode)
+                .asked(None)
+                .unwrap()
         };
         assert_eq!(
             Asked::of(legacy_codex_commands).unwrap().1.runner(),
@@ -3647,20 +3555,33 @@ mod tests {
         );
         let unknown = AskRequest {
             harness: Some(99),
-            ..general(None, CommandHarness::ClaudeCode).asked(None)
+            ..general(None, CommandHarness::ClaudeCode)
+                .asked(None)
+                .unwrap()
         };
         assert!(Asked::of(unknown).is_err());
         let unsaid = AskRequest {
             harness: None,
-            ..general(None, CommandHarness::ClaudeCode).asked(None)
+            ..general(None, CommandHarness::ClaudeCode)
+                .asked(None)
+                .unwrap()
         };
         assert_eq!(Asked::of(unsaid).unwrap().1.runner(), Harness::ClaudeCode);
+        let legacy_review = AskRequest {
+            review_only: true,
+            ..general(None, CommandHarness::ClaudeCode)
+                .asked(None)
+                .unwrap()
+        };
+        assert!(Asked::of(legacy_review).unwrap_err().contains("AskReview"));
         let marked_review = AskRequest {
             review_only: true,
             marked_issues: vec![12],
-            ..general(None, CommandHarness::ClaudeCode).asked(None)
+            ..general(None, CommandHarness::ClaudeCode)
+                .asked(None)
+                .unwrap()
         };
-        assert!(Asked::of(marked_review).is_err());
+        assert!(Asked::of(marked_review).unwrap_err().contains("AskReview"));
     }
 
     #[test]
@@ -4406,7 +4327,7 @@ console.log(JSON.stringify(results));
                 turn(),
             )
             .unwrap();
-            assert_eq!(Asked::of(asked.asked(on())), Ok((on(), asked)));
+            assert_eq!(Asked::of(asked.asked(on()).unwrap()), Ok((on(), asked)));
             let marked = Asked::general(
                 cwd,
                 "prune it",
@@ -4417,11 +4338,11 @@ console.log(JSON.stringify(results));
                 marked(&[12, 14], &[20]),
             )
             .unwrap();
-            assert_eq!(Asked::of(marked.asked(on())), Ok((on(), marked)));
+            assert_eq!(Asked::of(marked.asked(on()).unwrap()), Ok((on(), marked)));
         }
         let request = || {
             let asked = Asked::new(None, "prune it", None, "row".to_owned(), turn());
-            asked.unwrap().asked(None)
+            asked.unwrap().asked(None).unwrap()
         };
         let invalid = [
             AskRequest {
@@ -4455,6 +4376,10 @@ console.log(JSON.stringify(results));
             },
             AskRequest {
                 marked_issues: vec![12, 12],
+                ..request()
+            },
+            AskRequest {
+                review_only: true,
                 ..request()
             },
             AskRequest {
@@ -4801,22 +4726,12 @@ console.log(JSON.stringify(results));
 
     #[test]
     fn trust_target_matches_actual_cwd_of_general_and_review_asks() {
-        let (_, claude_review) = Asked::of(AskRequest {
-            on: None,
-            cwd: Some("/tmp/repo/wt".to_owned()),
-            words: "review".to_owned(),
-            resumed: None,
-            highlighted: String::new(),
-            turn: 1,
-            before: None,
-            marked_issues: Vec::new(),
-            marked_pulls: Vec::new(),
-            review_only: true,
-            harness: Some(crate::api::Harness::ClaudeCode.into()),
-            talk: false,
-            chat_words: None,
-            launch_options: None,
-        })
+        let claude_review = Asked::review_start(
+            Some(PathBuf::from("/tmp/repo/wt")),
+            "diff context",
+            "review",
+            Harness::ClaudeCode,
+        )
         .unwrap();
         assert_eq!(claude_review.trust_target(), None);
 
@@ -4844,41 +4759,16 @@ console.log(JSON.stringify(results));
             )))
         );
 
-        let (_, claude_review_no_cwd) = Asked::of(AskRequest {
-            on: None,
-            cwd: None,
-            words: "review".to_owned(),
-            resumed: None,
-            highlighted: String::new(),
-            turn: 1,
-            before: None,
-            marked_issues: Vec::new(),
-            marked_pulls: Vec::new(),
-            review_only: true,
-            harness: Some(crate::api::Harness::ClaudeCode.into()),
-            talk: false,
-            chat_words: None,
-            launch_options: None,
-        })
-        .unwrap();
+        let claude_review_no_cwd =
+            Asked::review_start(None, "diff context", "review", Harness::ClaudeCode).unwrap();
         assert_eq!(claude_review_no_cwd.trust_target(), None);
 
-        let (_, agy_review) = Asked::of(AskRequest {
-            on: None,
-            cwd: Some("/tmp/repo/wt".to_owned()),
-            words: "review".to_owned(),
-            resumed: None,
-            highlighted: String::new(),
-            turn: 1,
-            before: None,
-            marked_issues: Vec::new(),
-            marked_pulls: Vec::new(),
-            review_only: true,
-            harness: Some(crate::api::Harness::Antigravity.into()),
-            talk: false,
-            chat_words: None,
-            launch_options: None,
-        })
+        let agy_review = Asked::review_start(
+            Some(PathBuf::from("/tmp/repo/wt")),
+            "diff context",
+            "review",
+            Harness::Antigravity,
+        )
         .unwrap();
         assert_eq!(
             agy_review.trust_target(),
@@ -4895,7 +4785,7 @@ console.log(JSON.stringify(results));
         };
         let (_, chat) = Asked::of(request.clone()).unwrap();
         assert_eq!(chat.mode(), AskMode::Chat(Harness::Codex));
-        let mut legacy = chat.asked(None);
+        let mut legacy = chat.asked(None).unwrap();
         legacy.chat_words = None;
         assert!(Asked::of(legacy).is_err());
         for invalid in [
@@ -4964,7 +4854,7 @@ console.log(JSON.stringify(results));
         assert_eq!(parsed.runner(), Harness::ClaudeCode);
         assert_eq!(parsed.resumed(), None);
         assert_eq!(parsed.trust_target(), Some(AskTrustTarget::TalkFolder));
-        assert_eq!(Asked::of(parsed.asked(None)).unwrap().1, parsed);
+        assert_eq!(Asked::of(parsed.asked(None).unwrap()).unwrap().1, parsed);
 
         for invalid in [
             AskRequest {

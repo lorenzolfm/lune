@@ -3999,7 +3999,10 @@ impl Host {
         let (on, mut asked) =
             Asked::of_scoped(request.into_inner(), scope).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
-            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
+            let Some(request) = asked.asked(None) else {
+                return Err(InvalidRequest::new("review asks must use AskReview").into());
+            };
+            let steps = daemon.ask(request).await?.into_inner();
             return Ok(Response::new(self.counted(steps)));
         }
         let defaults = crate::agent_defaults::load().for_harness(asked.harness());
