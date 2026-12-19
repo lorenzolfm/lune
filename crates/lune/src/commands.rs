@@ -26,6 +26,7 @@ use prost::Message as _;
 use crate::agreed::{self, Agreed};
 use crate::bridge;
 use crate::daemon::{self, Unreached};
+use crate::doctor;
 use crate::flow;
 use crate::forward_cli;
 use crate::handoff;
@@ -49,6 +50,12 @@ pub enum Command {
                  says so and exits 5"
     )]
     Info,
+    #[command(
+        about = "Check external tools (git, gh, gh auth status, zoxide, eza, and agent harnesses) \
+                 and report luned and lune-mux socket readiness without starting either daemon. \
+                 Exits 1 only when git or a required socket fails"
+    )]
+    Doctor,
     #[command(
         about = "List the agents that run, and the terminal each is in. Where no luned runs, it \
                  says so and exits 5"
@@ -618,7 +625,8 @@ pub enum Command {
     #[command(
         about = "Start, show, list, or stop project orchestrators and the main orchestrator. \
                  lune paces each orchestrator's passes on orchestrators.pass_secs (600s by \
-                 default) and sooner when a flow of its project pauses, lands, or fails"
+                 default) and sooner when a flow of its project pauses, lands, or fails. One \
+                 whose agent exited is started again in its place"
     )]
     Orchestrate {
         #[arg(
@@ -636,7 +644,8 @@ pub enum Command {
         #[arg(
             long,
             conflicts_with_all = ["project", "main", "stop", "harness"],
-            help = "List orchestrators and each one's last pass"
+            help = "List orchestrators, whether each one is paced, stopped or ended, and its \
+                    last pass"
         )]
         list: bool,
         #[arg(
@@ -649,7 +658,8 @@ pub enum Command {
             long,
             value_enum,
             conflicts_with_all = ["list", "stop"],
-            help = "Agent harness: claude (default), pi, agy, or codex"
+            help = "Agent harness: claude, pi, agy, or codex. Without it, the one the \
+                    orchestrator ran before, or claude"
         )]
         harness: Option<start::StartHarness>,
     },
@@ -671,6 +681,7 @@ fn version(spelled: &str) -> Result<HostVersion, String> {
 pub fn run(command: &Command, folder: &Path) -> ExitCode {
     match command {
         Command::Info => ask(folder, daemon::info(folder), |said| info(said, folder)),
+        Command::Doctor => doctor::run(folder),
         Command::Update { mux } => update(folder, *mux),
         Command::Agents => ask(folder, daemon::running(folder), agents),
         Command::Watch { after, changes } => {

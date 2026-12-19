@@ -930,8 +930,12 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
                 forward.local_port
             );
             let remote = forward.remote_label();
-            let (glyph, glyph_style, status_span) = match &forward.health {
-                ForwardHealth::Healthy => ("⇄ ", accent, None),
+            let glyph = format!(
+                "{} ",
+                crate::indicators::forward_health_glyph(&forward.health)
+            );
+            let (glyph_style, status_span) = match &forward.health {
+                ForwardHealth::Healthy => (accent, None),
                 ForwardHealth::Disconnected(reason) => {
                     let warn_style = moonlight::on(WAITING, row_bg);
                     let warn = warn_style.add_modifier(Modifier::BOLD);
@@ -939,7 +943,7 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
                         Some(why) => format!("  disconnected: {why}"),
                         None => "  disconnected".to_owned(),
                     };
-                    ("⚠ ", warn, Some(Span::styled(text, warn_style)))
+                    (warn, Some(Span::styled(text, warn_style)))
                 }
                 ForwardHealth::Error(reason) => {
                     let err_style = moonlight::on(ERROR, row_bg);
@@ -948,7 +952,7 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
                         Some(why) => format!("  error: {why}"),
                         None => "  error".to_owned(),
                     };
-                    ("✕ ", err, Some(Span::styled(text, err_style)))
+                    (err, Some(Span::styled(text, err_style)))
                 }
             };
             let mut spans = vec![

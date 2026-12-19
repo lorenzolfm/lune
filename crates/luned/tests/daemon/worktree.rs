@@ -137,27 +137,44 @@ fn who_asks_for_a_branch_gets_no_worktree_that_moved_off_it() {
 }
 
 #[test]
-fn in_a_clone_git_made_none_is_made_and_why_comes_last_on_stderr() {
+fn in_a_clone_git_made_worktree_uses_xdg_data_home_and_requires_it() {
     let scratch = tempfile::tempdir().unwrap();
-    let (up, plain) = (scratch.path().join("up"), scratch.path().join("plain"));
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, plain, data) = (
+        scratch.join("up"),
+        scratch.join("plain"),
+        scratch.join("data"),
+    );
     origin(&up);
     git(
-        scratch.path(),
+        &scratch,
         &["clone", "-q", &up.display().to_string(), "plain"],
     );
 
     let refused = worktree(&plain, "feat");
     assert!(!refused.status.success());
     assert_eq!(refused.stdout, b"");
-    let why = format!(
-        "luned: {} is in a clone git made, and wt would make the worktree in its .git; wt clone \
-         it first",
-        plain.display()
-    );
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr).lines().last(),
-        Some(why.as_str())
+        Some("luned: neither XDG_DATA_HOME nor HOME is set to an absolute path")
     );
+    assert!(!plain.join(".git").join("feat").exists());
+
+    let made = worktree_with(&plain, &["feat"], Some(("XDG_DATA_HOME", &data)));
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let dest = String::from_utf8(made.stdout).unwrap();
+    let dest = dest.trim_end();
+    let prefix = data.join("lune").join("worktrees");
+    assert!(
+        Path::new(dest).starts_with(&prefix),
+        "expected {dest} under {}",
+        prefix.display()
+    );
+    assert!(Path::new(dest).join(".git").is_file());
     assert!(!plain.join(".git").join("feat").exists());
 }
 

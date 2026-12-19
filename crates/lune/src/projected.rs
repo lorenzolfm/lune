@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{ProjectId, Role, ViewId, WorktreeId};
-use lune_domain::rows::{self, Project, Worktree};
+use lune_domain::rows::{self, OrchestratorState, Project, Worktree};
 
 use luned::Destination;
 use luned::api::projects::Held;
 use luned::api::{self, Host, remote};
 use luned::log;
+use luned::orchestrators::Target;
 
 use crate::host::NOT_YET;
 use crate::machines::{self, Machine};
@@ -32,6 +34,29 @@ pub enum TerminalPresence {
     Present,
     Absent,
     Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrchestratorEnd {
+    pub on: Machine,
+    pub view: ViewId,
+    pub at: SystemTime,
+    target: Target,
+}
+
+impl OrchestratorEnd {
+    #[must_use]
+    pub fn said(&self) -> String {
+        let named = match &self.target {
+            Target::Main => "the main orchestrator".to_owned(),
+            Target::Project(project) => format!("{project}'s orchestrator"),
+        };
+        let place = match self.on.destination() {
+            Some(destination) => format!(" on {destination}"),
+            None => String::new(),
+        };
+        format!("{named}{place} ended: Enter on its row starts it again")
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -181,23 +206,59 @@ impl Projected {
         })
     }
 
-    #[must_use]
-    pub fn flow_worktrees(&self) -> Vec<(Machine, WorktreeId, &str, &rows::FlowRow)> {
+    fn each_project(&self) -> impl Iterator<Item = (Machine, &Project)> {
         let held = std::iter::once((Machine::Local, &self.here)).chain(
             self.far
                 .iter()
                 .map(|(destination, holding)| (Machine::Remote(destination.clone()), holding)),
         );
-        let mut out = Vec::new();
-        for (machine, holding) in held {
-            let Holding::Read(projects) = holding else {
-                continue;
+        held.flat_map(|(machine, holding)| {
+            let projects = match holding {
+                Holding::Read(projects) => projects.as_slice(),
+                Holding::Unread => &[],
             };
-            for project in projects {
-                for worktree in project.worktrees() {
-                    if let Some(flow) = worktree.flow.as_deref() {
-                        out.push((machine.clone(), worktree.id, worktree.name.as_str(), flow));
-                    }
+            projects
+                .iter()
+                .map(move |project| (machine.clone(), project))
+        })
+    }
+
+    #[must_use]
+    pub fn orchestrator_ends(&self) -> Vec<OrchestratorEnd> {
+        let mut ends = Vec::new();
+        for (on, project) in self.each_project() {
+            for terminal in project.worktrees().iter().flat_map(Worktree::terminals) {
+                let Some(orchestrator) = terminal.orchestrator else {
+                    continue;
+                };
+                let Some(at) = orchestrator
+                    .state()
+                    .and_then(OrchestratorState::end_noted_at)
+                else {
+                    continue;
+                };
+                let target = match orchestrator.role {
+                    Role::MainOrchestrator => Target::Main,
+                    Role::ProjectOrchestrator => Target::Project(project.name.to_string()),
+                };
+                ends.push(OrchestratorEnd {
+                    on: on.clone(),
+                    view: terminal.id,
+                    at,
+                    target,
+                });
+            }
+        }
+        ends
+    }
+
+    #[must_use]
+    pub fn flow_worktrees(&self) -> Vec<(Machine, WorktreeId, &str, &rows::FlowRow)> {
+        let mut out = Vec::new();
+        for (machine, project) in self.each_project() {
+            for worktree in project.worktrees() {
+                if let Some(flow) = worktree.flow.as_deref() {
+                    out.push((machine.clone(), worktree.id, worktree.name.as_str(), flow));
                 }
             }
         }

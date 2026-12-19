@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use lune_protocol::said::Said;
 
-use crate::sleep::config::{config_path, read_config_file};
+use crate::config_file::{OwnerPolicy, config_path, read_config_file};
 
 const CONFIG_WARNINGS_MAX: usize = 16;
 
@@ -52,12 +52,12 @@ pub fn load_from(path: Option<PathBuf>) -> LoadedTrayConfig {
     let Some(path) = path else {
         return LoadedTrayConfig::default();
     };
-    match read_config_file(&path) {
+    match read_config_file(&path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(text)) => parse_config_toml(&text),
         Ok(None) => LoadedTrayConfig::default(),
-        Err(why) => {
+        Err(error) => {
             let mut loaded = LoadedTrayConfig::default();
-            push_warning(&mut loaded.warnings, why);
+            push_warning(&mut loaded.warnings, error.format_with_path(&path));
             loaded
         }
     }

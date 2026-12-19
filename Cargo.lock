@@ -1729,6 +1729,7 @@ dependencies = [
  "hyper-util",
  "lune-domain",
  "lune-protocol",
+ "lune-waits",
  "prost",
  "prost-types",
  "tokio",
@@ -1761,6 +1762,7 @@ name = "lune-voice"
 version = "0.3.0"
 dependencies = [
  "alsa",
+ "arc-swap",
  "cpal",
  "libsonic",
  "objc2-audio-toolbox",

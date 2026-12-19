@@ -120,6 +120,7 @@ enum Op {
     Looked,
     ProgramStatuses,
     ProgramResumes,
+    InputSeen,
     Ended,
     View,
     Show,
@@ -154,6 +155,7 @@ const OP_WEIGHTS: &[Op] = &[
     Op::Looked,
     Op::ProgramStatuses,
     Op::ProgramResumes,
+    Op::InputSeen,
     Op::Ended,
     Op::Ended,
     Op::View,
@@ -224,6 +226,7 @@ enum OracleProgram {
         ran: Option<Doing>,
         statuses: ProgramStatuses,
         resumes: Option<Box<TerminalResumes>>,
+        last_input_at: Option<SystemTime>,
     },
     Ended {
         exit: Exit,
@@ -544,8 +547,7 @@ impl Harness {
         let cwd = fuzz_cwd(rng);
         let pid = self.next_process_id();
         let (control, placing, stand_in, placement) = self.wake.terminal(size);
-        let terminal =
-            Terminal::running(key.made, tag.clone(), size, cwd.clone(), pid, ends, control);
+        let terminal = Terminal::running(key, tag.clone(), size, cwd.clone(), pid, ends, control);
         let result = reserved.place(Ok((terminal, placing)));
         if self.ended.is_some() {
             assert_eq!(
@@ -574,6 +576,7 @@ impl Harness {
                             ran: None,
                             statuses: ProgramStatuses::default(),
                             resumes: None,
+                            last_input_at: None,
                         },
                         stand_in,
                     })),
@@ -815,6 +818,18 @@ impl Harness {
             && let OracleProgram::Runs { resumes: slot, .. } = &mut placed.program
         {
             *slot = resumes.map(Box::new);
+        }
+    }
+
+    fn op_input_seen(&mut self, rng: &mut Rng) {
+        let id = self.pick_terminal_id(rng);
+        let at = UNIX_EPOCH + Duration::from_secs(u64::from(rng.next_u8()));
+        self.mux.input_seen(id, at);
+        if self.ended.is_none()
+            && let Some(OracleSlot::Placed(placed)) = self.slots.get_mut(&id)
+            && let OracleProgram::Runs { last_input_at, .. } = &mut placed.program
+        {
+            *last_input_at = Some(at);
         }
     }
 
@@ -1088,6 +1103,7 @@ impl Harness {
                     ran,
                     statuses,
                     resumes,
+                    last_input_at,
                     ..
                 } => {
                     let said_statuses = statuses.to_mux();
@@ -1106,7 +1122,7 @@ impl Harness {
                             resumes: resumes.as_deref().map(TerminalResumes::to_mux),
                             statuses: said_statuses.clone(),
                             viewers,
-                            last_input_at: None,
+                            last_input_at: last_input_at.map(Into::into),
                         }),
                         said_statuses,
                     )
@@ -1249,6 +1265,7 @@ impl Harness {
             Op::Looked => self.op_looked(rng),
             Op::ProgramStatuses => self.op_program_statuses(rng),
             Op::ProgramResumes => self.op_program_resumes(rng),
+            Op::InputSeen => self.op_input_seen(rng),
             Op::Ended => self.op_ended(rng),
             Op::View => self.op_view(rng),
             Op::Show => self.op_show(rng),
@@ -1277,6 +1294,7 @@ fn op_name(op: Op) -> &'static str {
         Op::Looked => "Looked",
         Op::ProgramStatuses => "ProgramStatuses",
         Op::ProgramResumes => "ProgramResumes",
+        Op::InputSeen => "InputSeen",
         Op::Ended => "Ended",
         Op::View => "View",
         Op::Show => "Show",

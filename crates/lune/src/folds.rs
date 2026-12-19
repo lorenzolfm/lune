@@ -253,7 +253,7 @@ pub fn watch(dirs: &[&Path], events: ToLoop) -> notify::Result<RecommendedWatche
 #[cfg(test)]
 mod tests {
 
-    use lune_waits::{QUIET, Span, eventually, never, seen_within};
+    use lune_waits::{eventually, goes_quiet, never};
 
     use super::*;
 
@@ -393,8 +393,7 @@ mod tests {
         let mut here = within(scratch.path());
         let (events, heard) = crate::host::events();
         let _watcher = watch(&here.dirs(), events.to_loop()).unwrap();
-        let quiet = || seen_within(const { Span::of(QUIET) }, || heard.try_recv().ok()).is_none();
-        let settles = || eventually("the watch goes quiet", || quiet().then_some(()));
+        let settles = || goes_quiet("the watch goes quiet", || heard.try_recv().ok());
         settles();
         here.reload();
         never("a reload here is heard as a change", || {
@@ -422,8 +421,7 @@ mod tests {
         let here = within(scratch.path());
         let (events, heard) = crate::host::events();
         let _watcher = watch(&here.dirs(), events.to_loop()).unwrap();
-        let quiet = || seen_within(const { Span::of(QUIET) }, || heard.try_recv().ok()).is_none();
-        eventually("the watch goes quiet", || quiet().then_some(()));
+        goes_quiet("the watch goes quiet", || heard.try_recv().ok());
         for _ in 0..crate::host::EVENTS_MAX {
             events.to_loop().send(Event::News).unwrap();
         }

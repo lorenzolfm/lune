@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -396,7 +397,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     shown.view.typed("echo wr''ong", false).unwrap();
     shown.view.typed("u", true).unwrap();
     let right = at_the_prompt.typed("echo right-$((40 + 2))");
-    shown.view.typed(right.line(), false).unwrap();
+    shown.view.pasted(right.line()).unwrap();
     shown.view.pressed(KeyName::Enter, false).unwrap();
     assert_eq!(
         said(&phone, &mut shown, &right),
@@ -885,15 +886,28 @@ fn the_phone_hears_whether_luned_took_its_words_and_sends_them_again_once_luned_
     assert!(talk.resumes(), "the words sent again began the session");
 }
 
-#[test]
-fn a_turn_the_phone_lets_go_of_stops_its_claude_before_claude_says_anything() {
-    let host = Host::new();
+fn claude_that_only_waits(host: &Host) -> PathBuf {
     let ran = host.home.path().join("claude-pid");
     let claude = format!(
         "echo $$ > {0}.part && mv {0}.part {0}\nexec sleep 600\n",
         ran.display()
     );
     script(&host.bin().join("claude"), &claude);
+    ran
+}
+
+fn runs(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn a_turn_the_phone_lets_go_of_stops_its_claude_before_claude_says_anything() {
+    let host = Host::new();
+    let ran = claude_that_only_waits(&host);
     let _daemon = start(host.vars()).unwrap();
     let phone = Phone::of(&host);
 
@@ -904,16 +918,48 @@ fn a_turn_the_phone_lets_go_of_stops_its_claude_before_claude_says_anything() {
         .ask("take your time".to_owned())
         .unwrap();
     let pid = eventually("claude starts", || fs::read_to_string(&ran).ok());
-    let alive = || {
-        Command::new("kill")
-            .args(["-0", pid.trim()])
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(alive(), "claude {pid} runs");
+    assert!(runs(&pid), "claude {pid} runs");
     drop(asking);
-    eventually("claude is stopped", || (!alive()).then_some(()));
+    eventually("claude is stopped", || (!runs(&pid)).then_some(()));
+}
+
+#[test]
+fn a_turn_the_phone_stops_while_it_waits_for_a_step_ends_at_once_and_lets_the_next_begin() {
+    let host = Host::new();
+    let ran = claude_that_only_waits(&host);
+    let _daemon = start(host.vars()).unwrap();
+    let phone = Phone::of(&host);
+    let talk = phone.core.clone().converse(None, None);
+    let in_doubt = |why: Unanswered| match why {
+        Unanswered::InDoubt { why } => why.summary,
+        refused @ Unanswered::Refused { .. } => panic!("a stopped turn is in doubt: {refused}"),
+    };
+
+    let asking = talk.clone().ask("take your time".to_owned()).unwrap();
+    let pid = eventually("claude starts", || fs::read_to_string(&ran).ok());
+    let (waited, ()) = phone.block_on(async {
+        let waiting = Patience::begun().awaited("the stopped turn", asking.next());
+        tokio::join!(biased; waiting, async { asking.stop() })
+    });
+    assert_eq!(
+        in_doubt(waited.unwrap_err()),
+        "the phone stopped the turn before the turn ended"
+    );
+    eventually("claude is stopped", || (!runs(&pid)).then_some(()));
+    assert_eq!(
+        phone.steps(&asking).unwrap(),
+        [],
+        "a stopped turn says nothing more"
+    );
+
+    let early = talk.clone().ask("never mind".to_owned()).unwrap();
+    early.stop();
+    let arrived = phone.block_on(Patience::begun().awaited("the stopped words", early.arrived()));
+    assert_eq!(
+        in_doubt(arrived.unwrap_err()),
+        "the phone stopped the turn before luned took the words"
+    );
+    talk.clone().ask("go on".to_owned()).unwrap();
 }
 
 #[test]
