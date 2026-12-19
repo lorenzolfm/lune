@@ -28,8 +28,8 @@ pub use spot::{
 pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
-    Access, Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs,
-    SplitAt, quoted,
+    Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs, SplitAt,
+    quoted,
 };
 pub use view::{Focus, KeptTab, Tab};
 pub use view::{Role, Terminal, TerminalViewId};

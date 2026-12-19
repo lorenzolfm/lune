@@ -5,9 +5,9 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use clap::ValueEnum;
-use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{Effort, FlowMode};
-use lune_domain::projects::{Access, Argv, Cwd, Dir, Opens, WorktreeId};
+use lune_domain::agent::{Effort, FlowHarness, Harness, LaunchOptions, PermissionMode};
+use lune_domain::flows::FlowMode;
+use lune_domain::projects::{Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
 use luned::journal::{self, Kind, Noted};
 use luned::links::{self, Branch, Link, Of, Pasted, Unready, Wanted, Worked};
@@ -22,7 +22,9 @@ use crate::state;
 use crate::step::StepHarness;
 use crate::worktrees::{self, Landed, Landing, Opening, Went};
 
-const HARNESS_UNAPPLIED: &str = "--harness applies only with --ship or to an issue";
+const HARNESS_UNAPPLIED: &str = "--harness applies only with --ship or to an issue, unless --model, --effort or --permission-mode comes with it";
+
+const LAUNCH_UNAPPLIED: &str = "--model, --effort and --permission-mode open an agent on an issue, a folder or a branch, not on a pull request";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum StartHarness {
@@ -68,20 +70,47 @@ const _: () = {
     }
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum StartPermissionMode {
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+impl StartPermissionMode {
+    #[must_use]
+    pub const fn into_mode(self) -> PermissionMode {
+        match self {
+            StartPermissionMode::Supervised => PermissionMode::Supervised,
+            StartPermissionMode::AutoAcceptEdits => PermissionMode::AutoAcceptEdits,
+            StartPermissionMode::Auto => PermissionMode::Auto,
+            StartPermissionMode::FullAccess => PermissionMode::FullAccess,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mode {
-    Open { harness: Option<Harness> },
+    Open {
+        harness: Option<Harness>,
+        launch: LaunchOptions,
+    },
     Ship(ShipOptions),
 }
 
 impl Mode {
+    #[cfg(test)]
     #[must_use]
-    pub const fn open(harness: Option<StartHarness>) -> Mode {
+    pub fn open(harness: Option<StartHarness>) -> Mode {
+        Self::open_with(harness, LaunchOptions::default())
+    }
+
+    #[must_use]
+    pub fn open_with(harness: Option<StartHarness>, launch: LaunchOptions) -> Mode {
         Mode::Open {
-            harness: match harness {
-                Some(named) => Some(named.into_harness()),
-                None => None,
-            },
+            harness: harness.map(StartHarness::into_harness),
+            launch,
         }
     }
 
@@ -230,6 +259,7 @@ enum LinkedPlan<'a> {
     OpenIssue {
         link: IssueLink,
         harness: Option<Harness>,
+        launch: LaunchOptions,
     },
     OpenPull(PullLink),
     Ship {
@@ -247,11 +277,13 @@ impl<'a> LinkedPlan<'a> {
     fn resolve(link: TypedLink, how: &'a Mode) -> Result<LinkedPlan<'a>, String> {
         match how {
             Mode::Ship(options) => Ok(LinkedPlan::Ship { link, options }),
-            Mode::Open { harness } => match link {
+            Mode::Open { harness, launch } => match link {
                 TypedLink::Issue(link) => Ok(LinkedPlan::OpenIssue {
                     link,
                     harness: *harness,
+                    launch: launch.clone(),
                 }),
+                TypedLink::Pull(_) if !launch.is_empty() => Err(LAUNCH_UNAPPLIED.to_owned()),
                 TypedLink::Pull(link) => match harness {
                     None => Ok(LinkedPlan::OpenPull(link)),
                     Some(_) => Err(HARNESS_UNAPPLIED.to_owned()),
@@ -265,6 +297,7 @@ enum ResolvedLink<'a> {
     OpenIssue {
         link: IssueLink,
         harness: Harness,
+        launch: LaunchOptions,
     },
     OpenPull(PullLink),
     Ship {
@@ -281,12 +314,17 @@ enum ResolvedLink<'a> {
 impl<'a> ResolvedLink<'a> {
     fn resolve(plan: LinkedPlan<'a>) -> Result<ResolvedLink<'a>, String> {
         match plan {
-            LinkedPlan::OpenIssue { link, harness } => {
-                let harness = match harness {
-                    Some(harness) => harness,
-                    None => agents::read_kept(&state::Folder::of_user())?,
-                };
-                Ok(ResolvedLink::OpenIssue { link, harness })
+            LinkedPlan::OpenIssue {
+                link,
+                harness,
+                launch,
+            } => {
+                let (harness, launch) = resolved_launch(harness, &launch)?;
+                Ok(ResolvedLink::OpenIssue {
+                    link,
+                    harness,
+                    launch,
+                })
             }
             LinkedPlan::OpenPull(link) => Ok(ResolvedLink::OpenPull(link)),
             LinkedPlan::Ship { link, options } => Ok(ResolvedLink::Ship { link, options }),
@@ -329,41 +367,77 @@ impl<'a> ResolvedLink<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+enum Starts<'a> {
+    Shell,
+    Agent {
+        harness: Option<Harness>,
+        launch: &'a LaunchOptions,
+    },
+    Ship(&'a ShipOptions),
+}
+
+impl<'a> Starts<'a> {
+    fn of(how: &'a Mode) -> Result<Starts<'a>, String> {
+        match how {
+            Mode::Ship(options) => Ok(Starts::Ship(options)),
+            Mode::Open { harness, launch } if !launch.is_empty() => Ok(Starts::Agent {
+                harness: *harness,
+                launch,
+            }),
+            Mode::Open { harness: None, .. } => Ok(Starts::Shell),
+            Mode::Open {
+                harness: Some(_), ..
+            } => Err(HARNESS_UNAPPLIED.to_owned()),
+        }
+    }
+
+    fn opens(&self) -> Result<Opens, String> {
+        match self {
+            Starts::Shell | Starts::Ship(_) => Ok(Opens::Shell),
+            Starts::Agent { harness, launch } => {
+                let (harness, launch) = resolved_launch(*harness, launch)?;
+                Argv::launch(harness, &launch, None).map(Opens::Command)
+            }
+        }
+    }
+}
+
+fn resolved_launch(
+    harness: Option<Harness>,
+    launch: &LaunchOptions,
+) -> Result<(Harness, LaunchOptions), String> {
+    let harness = match harness {
+        Some(harness) => harness,
+        None => agents::read_kept(&state::Folder::of_user())?,
+    };
+    launch.validate(harness)?;
+    let defaults = luned::agent_defaults::load();
+    for warning in &defaults.warnings {
+        eprintln!("lune: config.toml: {warning}");
+    }
+    let launch = launch.with_defaults(defaults.presets.get(harness));
+    if let Some(notice) = launch.permission_notice(harness) {
+        eprintln!("lune: {notice}");
+    }
+    Ok((harness, launch))
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum StartPlan<'a> {
-    Folder {
-        dir: PathBuf,
-        ship: Option<&'a ShipOptions>,
-    },
-    Branch {
-        branch: Branch,
-        ship: Option<&'a ShipOptions>,
-    },
-    Numbered {
-        number: NonZeroU32,
-        how: &'a Mode,
-    },
+    Folder { dir: PathBuf, starts: Starts<'a> },
+    Branch { branch: Branch, starts: Starts<'a> },
+    Numbered { number: NonZeroU32, how: &'a Mode },
     Linked(LinkedPlan<'a>),
 }
 
 impl<'a> StartPlan<'a> {
     fn resolve(target: What, how: &'a Mode) -> Result<StartPlan<'a>, String> {
         match (target, how) {
-            (What::Folder(dir), Mode::Ship(options)) => Ok(StartPlan::Folder {
-                dir,
-                ship: Some(options),
-            }),
-            (What::Folder(dir), Mode::Open { harness: None }) => {
-                Ok(StartPlan::Folder { dir, ship: None })
+            (What::Folder(dir), how) => {
+                Starts::of(how).map(|starts| StartPlan::Folder { dir, starts })
             }
-            (What::Branch(branch), Mode::Ship(options)) => Ok(StartPlan::Branch {
-                branch,
-                ship: Some(options),
-            }),
-            (What::Branch(branch), Mode::Open { harness: None }) => {
-                Ok(StartPlan::Branch { branch, ship: None })
-            }
-            (What::Folder(_) | What::Branch(_), Mode::Open { harness: Some(_) }) => {
-                Err(HARNESS_UNAPPLIED.to_owned())
+            (What::Branch(branch), how) => {
+                Starts::of(how).map(|starts| StartPlan::Branch { branch, starts })
             }
             (What::Issue(number), how) => Ok(StartPlan::Numbered { number, how }),
             (What::Link(link), how) => {
@@ -656,12 +730,15 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
         .filter(|home| home.is_absolute());
     let target = What::read(what, &cwd, home.as_deref(), Path::is_dir)?;
     match StartPlan::resolve(target, how)? {
-        StartPlan::Folder { dir, ship } => {
+        StartPlan::Folder { dir, starts } => {
+            let opens = starts.opens()?;
             let folder = worktrees::real(&dir)?;
             let at = Dir::parse(utf8(&folder)?)?;
-            let landing = match ship {
-                Some(_) => worktrees::ship_at(path, &at)?,
-                None => worktrees::made_at(path, &Machine::Local, &(&at).into())?,
+            let landing = match starts {
+                Starts::Ship(_) => worktrees::ship_at(path, &at)?,
+                Starts::Shell | Starts::Agent { .. } => {
+                    worktrees::made_at(path, &Machine::Local, &(&at).into())?
+                }
             };
             Ok(match landing {
                 Landing::Worktree(landed) => {
@@ -673,16 +750,20 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
                     } else {
                         there
                     };
-                    let left = ship.map_or(Left::Done, |opts| {
-                        start_ship_flow(path, worktree, opts, None, &folder)
-                    });
+                    let left = match starts {
+                        Starts::Shell => Left::Done,
+                        Starts::Agent { .. } => open_agent_tab(path, worktree, opens, &folder),
+                        Starts::Ship(options) => {
+                            start_ship_flow(path, worktree, options, None, &folder)
+                        }
+                    };
                     Started::Worktree {
                         worktree,
                         folder,
                         left,
                     }
                 }
-                Landing::Unopened(_) if ship.is_some() => {
+                Landing::Unopened(_) if starts != Starts::Shell => {
                     return Err(format!(
                         "{} is a clone with no worktree: start a branch in it",
                         folder.display()
@@ -691,19 +772,28 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
                 Landing::Unopened(_) => Started::Project { folder },
             })
         }
-        StartPlan::Branch { branch, ship } => {
+        StartPlan::Branch { branch, starts } => {
+            let opens = starts.opens()?;
             let repo = Dir::parse(utf8(&cwd)?)?;
             let holders = worktrees::holders(path)?;
             let at = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
             let folder = PathBuf::from(at.as_str());
-            let landed = match ship {
-                Some(_) => worktrees::join_ship(path, &at, branch.as_str())?,
-                None => worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?,
+            let landed = match starts {
+                Starts::Ship(_) => worktrees::join_ship(path, &at, branch.as_str())?,
+                Starts::Shell | Starts::Agent { .. } => {
+                    worktrees::joined_as(path, &at, branch.as_str(), &opens)?
+                }
             };
             let worktree = landed.worktree();
-            let left = ship.map_or(Left::Done, |opts| {
-                start_ship_flow(path, worktree, opts, None, &folder)
-            });
+            let left = match (starts, landed) {
+                (Starts::Shell, _) | (Starts::Agent { .. }, Landed::Made(_)) => Left::Done,
+                (Starts::Agent { .. }, Landed::Found(_)) => {
+                    open_agent_tab(path, worktree, opens, &folder)
+                }
+                (Starts::Ship(options), _) => {
+                    start_ship_flow(path, worktree, options, None, &folder)
+                }
+            };
             Ok(Started::Worktree {
                 worktree,
                 folder,
@@ -715,6 +805,13 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
             linked(path, &cwd, plan)
         }
         StartPlan::Linked(plan) => linked(path, &cwd, plan),
+    }
+}
+
+fn open_agent_tab(path: &Path, worktree: WorktreeId, opens: Opens, folder: &Path) -> Left {
+    match worktrees::opened(path, worktree, opens, Opening::Tab) {
+        Ok(()) => Left::Done,
+        Err(why) => Left::Unfinished(format!("no agent started on {}: {why}", folder.display())),
     }
 }
 
@@ -748,12 +845,12 @@ fn start_ship_flow(
     }
 }
 
-fn open_issue_argv(harness: Harness, link: &IssueLink) -> Result<Argv, String> {
-    Argv::on_words(
-        harness,
-        format!("{TACKLE} {}", link.url()),
-        Access::Unprompted,
-    )
+fn open_issue_argv(
+    harness: Harness,
+    link: &IssueLink,
+    options: &LaunchOptions,
+) -> Result<Argv, String> {
+    Argv::launch(harness, options, Some(format!("{TACKLE} {}", link.url())))
 }
 
 fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, String> {
@@ -789,8 +886,15 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         .moved_off
         .then(|| work.off_branch(ready.branch.as_deref()));
     let agent = match (&resolved, &off) {
-        (ResolvedLink::OpenIssue { link, harness }, None) => {
-            let agent = open_issue_argv(*harness, link);
+        (
+            ResolvedLink::OpenIssue {
+                link,
+                harness,
+                launch,
+            },
+            None,
+        ) => {
+            let agent = open_issue_argv(*harness, link, launch);
             let unstarted = |why| format!("no agent starts on {}: {why}", link.tab());
             Opens::Command(agent.map_err(unstarted)?)
         }
@@ -1033,6 +1137,7 @@ mod tests {
             open_codex,
             Mode::Open {
                 harness: Some(Harness::Codex),
+                launch: LaunchOptions::default(),
             }
         );
 
@@ -1074,6 +1179,7 @@ mod tests {
             Ok(StartPlan::Linked(LinkedPlan::OpenIssue {
                 link: typed_issue.clone(),
                 harness: Some(Harness::Codex),
+                launch: LaunchOptions::default(),
             }))
         );
         assert_eq!(
@@ -1081,6 +1187,7 @@ mod tests {
             Ok(StartPlan::Linked(LinkedPlan::OpenIssue {
                 link: typed_linear,
                 harness: Some(Harness::Codex),
+                launch: LaunchOptions::default(),
             }))
         );
         assert_eq!(
@@ -1093,6 +1200,7 @@ mod tests {
             Ok(LinkedPlan::OpenIssue {
                 link: typed_issue,
                 harness: Some(Harness::Codex),
+                launch: LaunchOptions::default(),
             })
         );
 
@@ -1100,6 +1208,33 @@ mod tests {
         assert_eq!(
             LinkedPlan::resolve(TypedLink::of(pull_link.clone()), &open_default),
             Ok(LinkedPlan::OpenPull(typed_pull))
+        );
+
+        let custom_launch = LaunchOptions {
+            model: Some("gpt-5.4".parse().unwrap()),
+            effort: Some("high".parse().unwrap()),
+            permission_mode: Some(PermissionMode::AutoAcceptEdits),
+        };
+        let open_with_launch = Mode::open_with(Some(StartHarness::Codex), custom_launch.clone());
+        assert_eq!(
+            StartPlan::resolve(branch.clone(), &open_with_launch),
+            Ok(StartPlan::Branch {
+                branch: Branch::parse("feat").unwrap(),
+                starts: Starts::Agent {
+                    harness: Some(Harness::Codex),
+                    launch: &custom_launch,
+                },
+            })
+        );
+        assert_eq!(
+            StartPlan::resolve(folder.clone(), &open_with_launch),
+            Ok(StartPlan::Folder {
+                dir: PathBuf::from("/w/lune/main"),
+                starts: Starts::Agent {
+                    harness: Some(Harness::Codex),
+                    launch: &custom_launch,
+                },
+            })
         );
 
         let ship = Mode::ship(
@@ -1117,14 +1252,14 @@ mod tests {
             StartPlan::resolve(folder, &ship),
             Ok(StartPlan::Folder {
                 dir: PathBuf::from("/w/lune/main"),
-                ship: Some(ship_options),
+                starts: Starts::Ship(ship_options),
             })
         );
         assert_eq!(
             StartPlan::resolve(branch, &ship),
             Ok(StartPlan::Branch {
                 branch: Branch::parse("feat").unwrap(),
-                ship: Some(ship_options),
+                starts: Starts::Ship(ship_options),
             })
         );
         assert_eq!(
@@ -1158,37 +1293,43 @@ mod tests {
     }
 
     #[test]
-    fn open_issue_argv_skips_permissions_on_every_harness() {
+    fn open_issue_argv_maps_every_permission_mode_effort_and_model() {
         let issue = Link::parse("https://github.com/lorenzolfm/lune/issues/1141").unwrap();
         let TypedLink::Issue(link) = TypedLink::of(issue) else {
             panic!("expected issue link");
         };
         let prompt = "Tackle https://github.com/lorenzolfm/lune/issues/1141";
-        for (harness, expected) in [
-            (
-                Harness::ClaudeCode,
-                vec!["claude", "--dangerously-skip-permissions", "--", prompt],
-            ),
-            (
-                Harness::Antigravity,
-                vec!["agy", "--dangerously-skip-permissions", "-i", prompt],
-            ),
-            (
-                Harness::Codex,
-                vec![
-                    "codex",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                    "--",
-                    prompt,
-                ],
-            ),
-            (Harness::Pi, vec!["pi", "--", prompt]),
-        ] {
+        let model: lune_domain::agent::ModelName = "model-2026".parse().unwrap();
+        for harness in Harness::ALL {
+            let defaults = LaunchOptions::default();
+            let expected_default = match harness {
+                Harness::ClaudeCode | Harness::Pi | Harness::Codex => {
+                    vec![harness.program(), "--", prompt]
+                }
+                Harness::Antigravity => vec![harness.program(), "-i", prompt],
+            };
             assert_eq!(
-                open_issue_argv(harness, &link).unwrap().words(),
-                expected,
-                "{harness:?}"
+                open_issue_argv(harness, &link, &defaults).unwrap().words(),
+                expected_default,
+                "default issue launch does not bypass permissions on {harness:?}"
             );
+            for &level in Effort::levels_for_harness(harness) {
+                let effort: Effort = level.parse().unwrap();
+                for mode in PermissionMode::ALL {
+                    let options = LaunchOptions {
+                        model: Some(model.clone()),
+                        effort: Some(effort),
+                        permission_mode: Some(mode),
+                    };
+                    let expected_issue =
+                        Argv::launch(harness, &options, Some(prompt.to_owned())).unwrap();
+                    assert_eq!(
+                        open_issue_argv(harness, &link, &options).unwrap(),
+                        expected_issue,
+                        "{harness:?} {level} {mode:?} issue"
+                    );
+                }
+            }
         }
     }
 

@@ -9323,7 +9323,7 @@ impl App {
             home::Keyed::Ignored => false,
             home::Keyed::Changed => true,
             home::Keyed::Send(pending) => {
-                self.queue_effect(Effect::Ask(pending));
+                self.queue_effect(Effect::Ask(*pending));
                 true
             }
             home::Keyed::Copy(excerpt) => {
@@ -12831,10 +12831,11 @@ impl App {
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
             Picked::Clone { on, repository } => {
+                let opens = self.first_agent();
                 if self.make_worktree(MakeWorktree::Clone {
                     on: on.clone(),
                     repository: repository.name_with_owner().clone(),
-                    opens: self.first_agent(),
+                    opens,
                 }) {
                     let notice = match &on {
                         Machine::Local => format!(
@@ -12854,10 +12855,11 @@ impl App {
             }
             Picked::New { on, folder } => {
                 let target = folder.target();
+                let opens = self.first_agent();
                 if self.make_worktree(MakeWorktree::New {
                     on: on.clone(),
                     folder,
-                    opens: self.first_agent(),
+                    opens,
                 }) {
                     let notice = match &on {
                         Machine::Local => format!("making {target}"),
@@ -12931,8 +12933,8 @@ impl App {
         }
     }
 
-    fn first_agent(&self) -> Opens {
-        Opens::Command(Argv::bare(self.sidebar.kept_harness()))
+    fn first_agent(&mut self) -> Opens {
+        Opens::Command(self.sidebar.bare_agent())
     }
 
     fn converse(&mut self) {

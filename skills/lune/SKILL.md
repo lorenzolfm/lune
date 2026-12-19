@@ -46,7 +46,7 @@ gh pr view          # the pull request of the branch you run on
 ```sh
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--model <model>] [--permission-mode <supervised|auto-accept-edits|auto|full-access>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>

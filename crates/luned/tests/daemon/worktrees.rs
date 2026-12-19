@@ -383,10 +383,7 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
     let agent = eventually("an agent starts on the issue", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(
-        agent,
-        "--dangerously-skip-permissions\n--\nTackle https://github.com/o/n/issues/7\n"
-    );
+    assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/7\n");
     let kept = |branch: &str| {
         let key = format!("branch.{branch}.lune-issue");
         let mut asked = std::process::Command::new("git");
@@ -442,10 +439,7 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
     let agent = eventually("an agent starts in one not open", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(
-        agent,
-        "--dangerously-skip-permissions\n--\nTackle https://github.com/o/n/issues/9\n"
-    );
+    assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/9\n");
     assert_eq!(
         kept("issue-9"),
         "https://github.com/o/n/issues/9",
@@ -527,7 +521,7 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
     assert_eq!(
         agent,
         format!(
-            "-c=projects={{{}={{trust_level=\"trusted\"}}}}\n--dangerously-bypass-approvals-and-sandbox\n--\nTackle https://github.com/o/n/issues/11\n",
+            "-c=projects={{{}={{trust_level=\"trusted\"}}}}\n--\nTackle https://github.com/o/n/issues/11\n",
             serde_json::to_string(issue.to_str().unwrap()).unwrap()
         )
     );
@@ -536,6 +530,53 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
         "claude\n",
         "CLI --harness applies to this start only"
     );
+}
+
+#[test]
+fn launch_options_start_an_agent_on_a_branch_whether_or_not_it_is_open() {
+    let owned = Owned::new();
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (main, feat) = (clone.join("main"), clone.join("feat"));
+    let config = host.home.path().join(".config/lune");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[agents.defaults.claude]\neffort = \"high\"\npermission_mode = \"full-access\"\n",
+    )
+    .unwrap();
+    let asked = host.home.path().join("claude-asked");
+    let claude = format!(
+        "printf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\nexec sleep 600\n",
+        asked.display()
+    );
+    script(&host.bin().join("claude"), &claude);
+
+    let start = |model: &str| {
+        let args = [
+            "start",
+            "feat",
+            "--harness",
+            "claude",
+            "--model",
+            model,
+            "--permission-mode",
+            "supervised",
+        ];
+        assert_eq!(said(&started_args(host, &main, &args)), shown(&feat));
+        let told = eventually("claude starts on the branch", || {
+            fs::read_to_string(&asked).ok()
+        });
+        fs::remove_file(&asked).unwrap();
+        told
+    };
+    let told =
+        |model: &str| format!("--model\n{model}\n--effort\nhigh\n--permission-mode\ndefault\n");
+    assert_eq!(start("opus"), told("opus"), "in the worktree it makes");
+    assert_eq!(start("sonnet"), told("sonnet"), "and in the one it finds");
 }
 
 fn ship_clone(scratch: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -767,10 +808,7 @@ fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it()
     let agent = eventually("an agent starts on the Linear issue", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(
-        agent,
-        format!("--dangerously-skip-permissions\n--\nTackle {canonical}\n")
-    );
+    assert_eq!(agent, format!("--\nTackle {canonical}\n"));
 
     let key = "branch.eng-123.lune-issue";
     let mut kept = std::process::Command::new("git");

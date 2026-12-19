@@ -46,6 +46,9 @@ struct NewAgentView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var harness = Harness.claudeCode
+    @State private var model = ""
+    @State private var effort = ""
+    @State private var permissionMode: PermissionMode?
     @State private var branch = ""
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
@@ -121,6 +124,7 @@ struct NewAgentView: View {
                 HarnessPicker(selection: $harness)
                     .pickerStyle(.menu)
             }
+            launchOptionsSection
             Section("Branch") {
                 PromptedTextField("Branch name", text: $branch, prompt: "fix-the-thing")
                     .textInputAutocapitalization(.never)
@@ -142,6 +146,40 @@ struct NewAgentView: View {
             }
         }
         .disabled(outbox.locked)
+        .onChange(of: harness) { _, nextHarness in
+            model = ""
+            if !effort.isEmpty && !effortLevels(harness: nextHarness).contains(effort) {
+                effort = ""
+            }
+        }
+    }
+
+    private var launchOptionsSection: some View {
+        Section("Launch options") {
+            PromptedTextField("Model", text: $model, prompt: "default")
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Picker("Reasoning effort", selection: $effort) {
+                Text("Default").tag("")
+                ForEach(effortLevels(harness: harness), id: \.self) { level in
+                    Text(level).tag(level)
+                }
+            }
+            Picker("Permission mode", selection: $permissionMode) {
+                Text("Default").tag(PermissionMode?.none)
+                Text("Supervised").tag(PermissionMode?.some(.supervised))
+                Text("Auto-accept edits").tag(PermissionMode?.some(.autoAcceptEdits))
+                Text("Auto").tag(PermissionMode?.some(.auto))
+                Text("Full access").tag(PermissionMode?.some(.fullAccess))
+            }
+            if let permissionMode,
+                let notice = permissionNotice(harness: harness, mode: permissionMode)
+            {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     @ViewBuilder
@@ -326,15 +364,31 @@ extension NewAgentView {
         dictation.toggle(into: outbox)
     }
 
+    private var selectedLaunchOptions: LaunchOptions? {
+        let trimmedModel = model.trimmingCharacters(in: .whitespaces)
+        let selectedModel = trimmedModel.isEmpty ? nil : trimmedModel
+        let selectedEffort = effort.isEmpty ? nil : effort
+        if selectedModel == nil && selectedEffort == nil && permissionMode == nil {
+            return nil
+        }
+        return LaunchOptions(
+            model: selectedModel,
+            effort: selectedEffort,
+            permissionMode: permissionMode
+        )
+    }
+
     private func start() {
         guard canStart else { return }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil
         let branch = trimmedBranch
+        let options = selectedLaunchOptions
         let going: (String) async throws -> Void = { words in
             let made = try await luned.newAgent(
-                on: machine, project: project.tag.id, branch: branch, harness: harness, words: words
+                on: machine, project: project.tag.id, branch: branch, harness: harness,
+                words: words, launchOptions: options
             )
             if case .found = made {
                 throw Unanswered.Refused(why: Explained(made.words))

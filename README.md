@@ -119,7 +119,9 @@ and on the others you watch, and what the agent in each terminal is doing.
   count what waits on you. `Usage` shows subscription windows by harness,
   reset times and session costs. Tap the compose button (`Ask`) on any tab
   to open Chat. Choose Claude, agy, Codex or Pi for a chat or a new worktree
-  agent. Chat uses the selected CLI’s default model and has no project tools.
+  agent, and optionally set model, reasoning effort, and permission mode when
+  launching a worktree agent. Chat uses the selected CLI’s default model and
+  has no project tools.
   Switch agents or machines from the title. Use the history menu to return
   to a recent conversation or open the shared Claude Talk brief. The phone
   keeps up to 24 recent chats in memory alongside the current one. Each
@@ -203,6 +205,37 @@ starting the flow. The chosen model may support fewer levels.
 Update luned before using stage effort, including on remote machines. Older
 daemons reject starts with `--effort` as missing the flow entry and cannot
 read stages saved with an explicit effort.
+
+### Launch options for agents
+
+An agent you start yourself takes a model, a reasoning effort and a permission
+mode. Set them with `--model`, `--effort` and `--permission-mode` on
+`lune start`, with `m`, `e` and `p` in `Agent` › `New` and the menu of an issue,
+or under `Launch options` on the iPhone. Lune's menus remember the last options
+of each harness.
+
+What you leave unset comes from the machine's `~/.config/lune/config.toml`, and
+then from the harness's own settings:
+
+```toml
+[agents.defaults.claude]
+model = "opus"
+effort = "high"
+permission_mode = "auto-accept-edits"
+```
+
+The tables are `claude`, `pi`, `agy` and `codex`. Lune reads them at each
+launch. Asks also use the model and effort, but never the permission mode.
+
+| Mode | Claude Code | Codex | Antigravity |
+| --- | --- | --- | --- |
+| `supervised` | `--permission-mode default` | read-only sandbox, asks for the rest | its own settings |
+| `auto-accept-edits` | `--permission-mode acceptEdits` | workspace sandbox, asks for the rest | `--mode accept-edits` |
+| `auto` | `--permission-mode auto` | workspace sandbox, never asks | `--mode auto` |
+| `full-access` | skips every permission check | no sandbox, never asks | skips every permission check |
+
+Pi has no permission modes: it runs every tool without asking. Agents no longer
+start with full access unless you choose it.
 
 ### Modes
 

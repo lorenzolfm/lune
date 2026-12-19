@@ -10760,7 +10760,10 @@ mod tests {
         let tackle = Picked::Pull {
             context: fix_context(Origin::Views),
             work,
-            pulls: Pulls::Agent(agents::Harness::Pi),
+            pulls: Pulls::Agent(
+                agents::Harness::Pi,
+                lune_domain::agent::LaunchOptions::default(),
+            ),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), tackle);
 
@@ -10783,7 +10786,10 @@ mod tests {
         let linear_tackle = Picked::Pull {
             context: fix_context(Origin::Views),
             work: expected_work,
-            pulls: Pulls::Agent(agents::Harness::Pi),
+            pulls: Pulls::Agent(
+                agents::Harness::Pi,
+                lune_domain::agent::LaunchOptions::default(),
+            ),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), linear_tackle);
 

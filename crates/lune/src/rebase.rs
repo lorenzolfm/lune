@@ -1,7 +1,8 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use lune_domain::projects::{Access, Argv, Dir, Opens};
+use lune_domain::agent::LaunchOptions;
+use lune_domain::projects::{Argv, Dir, Opens};
 use lune_protocol::said::Said;
 use luned::rebases::{self, Came, Rebased, Stopped, Unrebased};
 
@@ -55,7 +56,7 @@ fn rebase_agent_argv(
     stopped: &Stopped,
 ) -> Result<Argv, String> {
     let words = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
-    Argv::on_words(harness, words, Access::Prompted(&[]))
+    Argv::launch(harness, &LaunchOptions::default(), Some(words))
 }
 
 fn handed(path: &Path, dir: &Dir, agent: Argv) -> Result<(), String> {
