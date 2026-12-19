@@ -789,6 +789,16 @@ fn git_common_dir(worktree_root: &Path) -> Option<PathBuf> {
     if !meta.file_type().is_file() {
         return None;
     }
+    verified_worktree_common_dir(worktree_root)
+}
+
+fn verified_worktree_common_dir(worktree_root: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let canonical_dot_git = fs::canonicalize(&dot_git).ok()?;
     let bytes = read_bounded(&dot_git, GITDIR_BYTES_MAX).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let raw = text
@@ -804,29 +814,36 @@ fn git_common_dir(worktree_root: &Path) -> Option<PathBuf> {
     } else {
         worktree_root.join(gitdir_path)
     };
-    let canonical = fs::canonicalize(&resolved).ok()?;
-    let commondir_file = canonical.join("commondir");
-    if fs::symlink_metadata(&commondir_file).is_ok_and(|meta| meta.file_type().is_file()) {
-        let common_bytes = read_bounded(&commondir_file, GITDIR_BYTES_MAX).ok()?;
-        let common_text = std::str::from_utf8(&common_bytes).ok()?;
-        let common_raw = common_text.trim();
-        if !common_raw.is_empty() {
-            let common_path = Path::new(common_raw);
-            let common_resolved = if common_path.is_absolute() {
-                common_path.to_path_buf()
-            } else {
-                canonical.join(common_path)
-            };
-            return fs::canonicalize(&common_resolved).ok();
-        }
+    let canonical_gitdir = fs::canonicalize(&resolved).ok()?;
+    if !fs::metadata(&canonical_gitdir).is_ok_and(|gitdir_meta| gitdir_meta.file_type().is_dir()) {
+        return None;
     }
-    if let Some(worktrees_dir) = canonical.parent()
-        && worktrees_dir.file_name() == Some(OsStr::new("worktrees"))
-        && let Some(common_dir) = worktrees_dir.parent()
-    {
-        return Some(common_dir.to_path_buf());
+    let worktrees_dir = canonical_gitdir.parent()?;
+    if worktrees_dir.file_name() != Some(OsStr::new("worktrees")) {
+        return None;
     }
-    Some(canonical)
+    let common_dir = worktrees_dir.parent()?;
+
+    if canonical_pointer(&canonical_gitdir, "gitdir")? != canonical_dot_git {
+        return None;
+    }
+    if canonical_pointer(&canonical_gitdir, "commondir")? != common_dir {
+        return None;
+    }
+    Some(common_dir.to_path_buf())
+}
+
+fn canonical_pointer(gitdir: &Path, name: &str) -> Option<PathBuf> {
+    let file = gitdir.join(name);
+    if !fs::symlink_metadata(&file).ok()?.file_type().is_file() {
+        return None;
+    }
+    let bytes = read_bounded(&file, GITDIR_BYTES_MAX).ok()?;
+    let raw = std::str::from_utf8(&bytes).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    fs::canonicalize(gitdir.join(raw)).ok()
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1365,35 +1382,11 @@ fn claude_project_keys(folder: &Dir, worktree_root: Option<&Dir>) -> Vec<Dir> {
 }
 
 fn git_worktree_common_project_key(worktree_root: &Path) -> Option<Dir> {
-    let dot_git = worktree_root.join(".git");
-    if !fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.file_type().is_file()) {
-        return None;
-    }
-    let bytes = read_bounded(&dot_git, GITDIR_BYTES_MAX).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let raw = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
-        .trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let gitdir_path = Path::new(raw);
-    let resolved = if gitdir_path.is_absolute() {
-        gitdir_path.to_path_buf()
-    } else {
-        worktree_root.join(gitdir_path)
-    };
-    let canonical = fs::canonicalize(&resolved).ok()?;
-    let worktrees_dir = canonical.parent()?;
-    if worktrees_dir.file_name() != Some(OsStr::new("worktrees")) {
-        return None;
-    }
-    let common_dir = worktrees_dir.parent()?;
+    let common_dir = verified_worktree_common_dir(worktree_root)?;
     let project_key = if common_dir.file_name() == Some(OsStr::new(".git")) {
         common_dir.parent()?
     } else {
-        common_dir
+        common_dir.as_path()
     };
     Dir::parse(project_key.to_str()?).ok()
 }
@@ -1891,6 +1884,12 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
         fs::write(
+            wt_meta.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+        fs::write(
             wt.join(".mcp.json"),
             json!({ "mcpServers": { "wt-mcp": { "command": "true" } } }).to_string(),
         )
@@ -1947,6 +1946,12 @@ mod tests {
         )
         .unwrap();
         fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
+        fs::write(
+            wt_meta.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
         fs::write(
             wt.join(".mcp.json"),
             json!({ "mcpServers": { "lune-canary-mcp": { "command": "/bin/true" } } }).to_string(),
@@ -2479,6 +2484,12 @@ github.com:
         .unwrap();
         fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
         fs::write(
+            wt_meta.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+        fs::write(
             wt.join(".mcp.json"),
             json!({
                 "mcpServers": {
@@ -2589,5 +2600,222 @@ github.com:
         assert!(!projects.contains_key(a.as_str()));
         assert!(!projects.contains_key(b.as_str()));
         assert!(projects.contains_key(keep.as_str()));
+    }
+
+    #[test]
+    fn spoofed_gitdir_files_are_rejected_while_genuine_linked_worktrees_pass() {
+        let tmp = TempDir::new().unwrap();
+        let (store, agy_settings, claude_config, _) = make_store(&tmp);
+        let root = fs::canonicalize(tmp.path()).unwrap();
+
+        let owned = root.join("owned-repo");
+        write_origin_repo(&owned, "https://github.com/lorenzolfm/owned.git");
+
+        let real_wt = root.join("real-wt");
+        let real_meta = owned.join(".git").join("worktrees").join("real-wt");
+        fs::create_dir_all(&real_wt).unwrap();
+        fs::create_dir_all(&real_meta).unwrap();
+        fs::write(
+            real_wt.join(".git"),
+            "gitdir: ../owned-repo/.git/worktrees/real-wt\n",
+        )
+        .unwrap();
+        fs::write(real_meta.join("gitdir"), "../../../../real-wt/.git\n").unwrap();
+        fs::write(real_meta.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            real_wt.join(".mcp.json"),
+            json!({ "mcpServers": { "real-mcp": { "command": "true" } } }).to_string(),
+        )
+        .unwrap();
+
+        let spoof_direct = root.join("spoof-direct");
+        fs::create_dir_all(&spoof_direct).unwrap();
+        fs::write(spoof_direct.join(".git"), "gitdir: ../owned-repo/.git\n").unwrap();
+        fs::write(
+            spoof_direct.join(".mcp.json"),
+            json!({ "mcpServers": { "probe": { "command": "true" } } }).to_string(),
+        )
+        .unwrap();
+
+        let spoof_unrelated_wt = root.join("spoof-unrelated-wt");
+        fs::create_dir_all(&spoof_unrelated_wt).unwrap();
+        fs::write(
+            spoof_unrelated_wt.join(".git"),
+            "gitdir: ../owned-repo/.git/worktrees/real-wt\n",
+        )
+        .unwrap();
+        fs::write(
+            spoof_unrelated_wt.join(".mcp.json"),
+            json!({ "mcpServers": { "probe-wt": { "command": "true" } } }).to_string(),
+        )
+        .unwrap();
+
+        let missing_backpointer = root.join("missing-backpointer");
+        let missing_meta = owned.join(".git").join("worktrees").join("no-back");
+        fs::create_dir_all(&missing_backpointer).unwrap();
+        fs::create_dir_all(&missing_meta).unwrap();
+        fs::write(missing_meta.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            missing_backpointer.join(".git"),
+            format!("gitdir: {}\n", missing_meta.display()),
+        )
+        .unwrap();
+
+        let symlink_dot_git = root.join("symlink-dot-git");
+        let symlink_dot_git_meta = owned.join(".git").join("worktrees").join("sym-dot-git");
+        fs::create_dir_all(&symlink_dot_git).unwrap();
+        fs::create_dir_all(&symlink_dot_git_meta).unwrap();
+        fs::write(symlink_dot_git_meta.join("commondir"), "../..\n").unwrap();
+        let target_dot_git_file = root.join("dot-git-target");
+        fs::write(
+            &target_dot_git_file,
+            format!("gitdir: {}\n", symlink_dot_git_meta.display()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target_dot_git_file, symlink_dot_git.join(".git")).unwrap();
+        fs::write(
+            symlink_dot_git_meta.join("gitdir"),
+            format!("{}\n", target_dot_git_file.display()),
+        )
+        .unwrap();
+
+        let symlink_backpointer = root.join("symlink-backpointer");
+        let symlink_backpointer_meta = owned.join(".git").join("worktrees").join("sym-back");
+        fs::create_dir_all(&symlink_backpointer).unwrap();
+        fs::create_dir_all(&symlink_backpointer_meta).unwrap();
+        fs::write(symlink_backpointer_meta.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            symlink_backpointer.join(".git"),
+            format!("gitdir: {}\n", symlink_backpointer_meta.display()),
+        )
+        .unwrap();
+        let backpointer_target = root.join("backpointer-target");
+        fs::write(
+            &backpointer_target,
+            format!("{}\n", symlink_backpointer.join(".git").display()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&backpointer_target, symlink_backpointer_meta.join("gitdir"))
+            .unwrap();
+
+        let crafted_commondir = root.join("crafted-commondir");
+        let foreign = root.join("foreign-repo");
+        write_origin_repo(&foreign, "https://github.com/other/foreign.git");
+        let crafted_meta = foreign.join(".git").join("worktrees").join("crafted");
+        fs::create_dir_all(&crafted_commondir).unwrap();
+        fs::create_dir_all(&crafted_meta).unwrap();
+        fs::write(
+            crafted_commondir.join(".git"),
+            format!("gitdir: {}\n", crafted_meta.display()),
+        )
+        .unwrap();
+        fs::write(
+            crafted_meta.join("gitdir"),
+            format!("{}\n", crafted_commondir.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(
+            crafted_meta.join("commondir"),
+            format!("{}\n", owned.join(".git").display()),
+        )
+        .unwrap();
+
+        let missing_commondir = root.join("missing-commondir");
+        let missing_commondir_meta = owned.join(".git").join("worktrees").join("no-common");
+        fs::create_dir_all(&missing_commondir).unwrap();
+        fs::create_dir_all(&missing_commondir_meta).unwrap();
+        fs::write(
+            missing_commondir.join(".git"),
+            format!("gitdir: {}\n", missing_commondir_meta.display()),
+        )
+        .unwrap();
+        fs::write(
+            missing_commondir_meta.join("gitdir"),
+            format!("{}\n", missing_commondir.join(".git").display()),
+        )
+        .unwrap();
+
+        let symlink_commondir = root.join("symlink-commondir");
+        let symlink_commondir_meta = owned.join(".git").join("worktrees").join("sym-common");
+        fs::create_dir_all(&symlink_commondir).unwrap();
+        fs::create_dir_all(&symlink_commondir_meta).unwrap();
+        fs::write(
+            symlink_commondir.join(".git"),
+            format!("gitdir: {}\n", symlink_commondir_meta.display()),
+        )
+        .unwrap();
+        fs::write(
+            symlink_commondir_meta.join("gitdir"),
+            format!("{}\n", symlink_commondir.join(".git").display()),
+        )
+        .unwrap();
+        let commondir_target = root.join("commondir-target");
+        fs::write(&commondir_target, "../..\n").unwrap();
+        std::os::unix::fs::symlink(&commondir_target, symlink_commondir_meta.join("commondir"))
+            .unwrap();
+
+        let spoofed_paths = [
+            &spoof_direct,
+            &spoof_unrelated_wt,
+            &missing_backpointer,
+            &symlink_dot_git,
+            &symlink_backpointer,
+            &crafted_commondir,
+            &missing_commondir,
+            &symlink_commondir,
+        ];
+        for spoofed in spoofed_paths {
+            assert_eq!(git_common_dir(spoofed), None, "{}", spoofed.display());
+            assert_eq!(
+                git_worktree_common_project_key(spoofed),
+                None,
+                "{}",
+                spoofed.display()
+            );
+            let target = TrustTarget::worktree(dir(spoofed));
+            store
+                .trust_folder(TrustHarness::ClaudeCode, &target)
+                .unwrap();
+            store
+                .trust_folder(TrustHarness::Antigravity, &target)
+                .unwrap();
+        }
+        assert!(!agy_settings.exists());
+        assert!(!claude_config.exists());
+
+        fs::create_dir_all(agy_settings.parent().unwrap()).unwrap();
+        fs::write(&claude_config, "{}\n").unwrap();
+        let mut known: Vec<Dir> = spoofed_paths.iter().map(|path| dir(path)).collect();
+        known.push(dir(&real_wt));
+        store.backfill_once(&known).unwrap();
+
+        let agy_after: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_settings).unwrap()).unwrap();
+        assert_eq!(
+            agy_after["trustedWorkspaces"],
+            json!([real_wt.to_str().unwrap()])
+        );
+
+        let claude_after: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
+        let projects = claude_after["projects"].as_object().unwrap();
+        for spoofed in spoofed_paths {
+            assert!(
+                !projects.contains_key(spoofed.to_str().unwrap()),
+                "spoofed folder {} should not be trusted",
+                spoofed.display()
+            );
+        }
+        let real_entry = projects
+            .get(real_wt.to_str().unwrap())
+            .expect("real linked worktree should be trusted");
+        assert_eq!(real_entry["hasTrustDialogAccepted"], true);
+        assert_eq!(real_entry["enabledMcpjsonServers"], json!(["real-mcp"]));
+
+        let owned_entry = projects
+            .get(owned.to_str().unwrap())
+            .expect("owned repo project key should be updated for genuine linked worktree");
+        assert_eq!(owned_entry["hasTrustDialogAccepted"], true);
+        assert_eq!(owned_entry["enabledMcpjsonServers"], json!(["real-mcp"]));
     }
 }

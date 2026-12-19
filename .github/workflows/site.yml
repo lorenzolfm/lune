@@ -5,6 +5,7 @@ on:
     paths:
       - site/**
       - .github/workflows/site.yml
+      - .github/workflows/advisories.yml
   push:
     branches: [main]
     paths:
@@ -37,6 +38,23 @@ jobs:
       - name: Check site script syntax
         run: node --check site/app.js
 
+      - name: Check advisories image extraction
+        run: |
+          set -euo pipefail
+          platform="$(yq eval '.jobs.container.env.TRIVY_PLATFORM // ""' .github/workflows/advisories.yml)"
+          extract_step="$(yq eval '.jobs.container.steps[] | select(.name == "Extract pinned base image from site/Dockerfile") | .run // ""' .github/workflows/advisories.yml)"
+          if [[ -z $platform || -z $extract_step ]]; then
+            echo "site-validate: missing container extraction step in .github/workflows/advisories.yml" >&2
+            exit 1
+          fi
+          output="$(mktemp)"
+          trap 'rm -f "$output"' EXIT
+          GITHUB_OUTPUT="$output" TRIVY_PLATFORM="$platform" bash -c "$extract_step"
+          if ! IFS= read -r line <"$output" || [[ ! $line =~ ^image=[[:alnum:]][[:alnum:]._:/-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "site-validate: advisories image extraction produced invalid GITHUB_OUTPUT: ${line:-<empty>}" >&2
+            exit 1
+          fi
+
       - name: docker/setup-buildx-action v4.4.1
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
 
@@ -48,7 +66,6 @@ jobs:
           push: false
           outputs: type=local,dest=${{ runner.temp }}/site-image
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Validate the packaged site
         run: node site/validate.js "$RUNNER_TEMP/site-image/usr/share/nginx/html"
@@ -60,6 +77,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      id-token: write
+      attestations: write
 
     steps:
       - name: actions/checkout v7
@@ -86,6 +105,14 @@ jobs:
           tags: docker.io/lorenzolfm/lune-site:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: actions/attest-build-provenance v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: docker.io/lorenzolfm/lune-site
+          subject-digest: ${{ steps.build.outputs.digest }}
 
       - name: actions/checkout v7 (homelab)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

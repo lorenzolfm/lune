@@ -252,23 +252,79 @@ pub enum Found {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrchestratorState {
+    Looking,
+    Running,
+    Asleep,
+    Ended { noted_at: Option<SystemTime> },
+}
+
+impl OrchestratorState {
+    pub fn of_api(
+        state: i32,
+        end_noted_at: Option<SystemTime>,
+    ) -> Result<Option<OrchestratorState>, String> {
+        let state = match api::OrchestratorState::try_from(state) {
+            Ok(api::OrchestratorState::Looking) => OrchestratorState::Looking,
+            Ok(api::OrchestratorState::Running) => OrchestratorState::Running,
+            Ok(api::OrchestratorState::Asleep) => OrchestratorState::Asleep,
+            Ok(api::OrchestratorState::Ended) => OrchestratorState::Ended {
+                noted_at: end_noted_at,
+            },
+            Ok(api::OrchestratorState::Unspecified) | Err(_) => return Ok(None),
+        };
+        if end_noted_at.is_some() && !state.is_ended() {
+            return Err("an end is noted of an orchestrator that has not ended".to_owned());
+        }
+        Ok(Some(state))
+    }
+
+    #[must_use]
+    pub const fn to_api(self) -> api::OrchestratorState {
+        match self {
+            OrchestratorState::Looking => api::OrchestratorState::Looking,
+            OrchestratorState::Running => api::OrchestratorState::Running,
+            OrchestratorState::Asleep => api::OrchestratorState::Asleep,
+            OrchestratorState::Ended { .. } => api::OrchestratorState::Ended,
+        }
+    }
+
+    #[must_use]
+    pub const fn end_noted_at(self) -> Option<SystemTime> {
+        match self {
+            OrchestratorState::Ended { noted_at } => noted_at,
+            OrchestratorState::Looking | OrchestratorState::Running | OrchestratorState::Asleep => {
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn is_ended(self) -> bool {
+        matches!(self, OrchestratorState::Ended { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrchestratorStatus {
     pub pacing: bool,
     pub last_pass: Option<SystemTime>,
+    pub state: Option<OrchestratorState>,
 }
 
 impl OrchestratorStatus {
     pub fn of_api(status: &api::OrchestratorStatus) -> Result<OrchestratorStatus, String> {
-        let last_pass = match status.last_pass {
-            None => None,
-            Some(at) => Some(
-                SystemTime::try_from(at)
-                    .map_err(|error| format!("orchestrator last_pass: {error}"))?,
-            ),
+        let time = |at: Option<prost_types::Timestamp>, what: &str| {
+            at.map(SystemTime::try_from)
+                .transpose()
+                .map_err(|error| format!("orchestrator {what}: {error}"))
         };
+        let last_pass = time(status.last_pass, "last_pass")?;
+        let end_noted_at = time(status.end_noted_at, "end_noted_at")?;
         Ok(OrchestratorStatus {
             pacing: status.pacing,
             last_pass,
+            state: OrchestratorState::of_api(status.state, end_noted_at)?,
         })
     }
 }
@@ -277,6 +333,18 @@ impl OrchestratorStatus {
 pub struct OrchestratorTerminal {
     pub role: Role,
     pub status: Option<OrchestratorStatus>,
+}
+
+impl OrchestratorTerminal {
+    #[must_use]
+    pub fn state(&self) -> Option<OrchestratorState> {
+        self.status?.state
+    }
+
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        self.state().is_some_and(OrchestratorState::is_ended)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,11 +839,15 @@ fn arranged_of(worktree: &api::Worktree) -> Result<Option<Grouped>, String> {
 fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result<Unopened, String> {
     use api::project::clone::Listing;
     let listed = match &clone.listing {
-        Some(Listing::Unopened(listed)) => &listed.subfolders,
+        Some(Listing::Unopened(listed)) => listed,
         Some(Listing::Unlisted(why)) => return Ok(Unopened::Unlisted(why.clone())),
         None => return Ok(Unopened::Unlisted("luned says nothing of them".to_owned())),
     };
-    let (count, max) = (listed.len(), CLONE_WORKTREES_MAX);
+    let api::project::Unopened {
+        subfolders,
+        folders,
+    } = listed;
+    let (count, max) = (subfolders.len() + folders.len(), CLONE_WORKTREES_MAX);
     if count > max {
         return Err(format!(
             "it lists {count} worktrees not open, over the {max} a clone holds"
@@ -783,11 +855,12 @@ fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result
     }
     let open: BTreeSet<&Dir> = open.iter().map(|it| &it.folder).collect();
     let mut unopened = Vec::new();
-    for said in listed {
-        let subfolder = Subfolder::parse(said).map_err(|why| format!("{said}: {why}"))?;
-        let folder = dir
-            .try_at(&subfolder)
-            .map_err(|why| format!("{said}: {why}"))?;
+    let below = subfolders
+        .iter()
+        .map(|said| (said, Subfolder::parse(said).and_then(|it| dir.try_at(&it))));
+    let anywhere = folders.iter().map(|said| (said, Dir::parse(said)));
+    for (said, folder) in below.chain(anywhere) {
+        let folder = folder.map_err(|why| format!("{said}: {why}"))?;
         if open.contains(&folder) {
             return Err(format!(
                 "{said} is said not open, and a worktree is open there"
@@ -795,11 +868,7 @@ fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result
         }
         unopened.push(folder);
     }
-    assert_eq!(
-        unopened.len(),
-        count,
-        "each subfolder said is a folder not open"
-    );
+    assert_eq!(unopened.len(), count, "each folder said is one not open");
     Ok(Unopened::Listed(unopened))
 }
 
@@ -862,6 +931,27 @@ mod tests {
             command: keyed.then(|| "sleep 600".to_owned()),
             titled,
             ..api::Terminal::default()
+        }
+    }
+
+    #[test]
+    fn an_orchestrators_state_is_read_back_and_only_an_ended_one_has_a_noted_end() {
+        let noted = Some(SystemTime::UNIX_EPOCH);
+        for state in [
+            OrchestratorState::Looking,
+            OrchestratorState::Running,
+            OrchestratorState::Asleep,
+            OrchestratorState::Ended { noted_at: None },
+            OrchestratorState::Ended { noted_at: noted },
+        ] {
+            let said = state.to_api().into();
+            let read = OrchestratorState::of_api(said, state.end_noted_at());
+            assert_eq!(read, Ok(Some(state)));
+            let with_end = OrchestratorState::of_api(said, noted);
+            assert_eq!(with_end.is_ok(), state.is_ended(), "{state:?}");
+        }
+        for unsaid in [api::OrchestratorState::Unspecified.into(), 99] {
+            assert_eq!(OrchestratorState::of_api(unsaid, None), Ok(None));
         }
     }
 
@@ -1241,13 +1331,25 @@ mod tests {
     #[test]
     fn a_clone_lists_the_worktrees_not_open_under_its_folder_or_is_refused() {
         use api::project::clone::Listing;
-        let listing = |subfolders: Vec<String>| {
+        let told = |unopened: api::project::Unopened| {
             let mut kept = kept();
             let Some(api::project::Holds::Clone(clone)) = &mut kept.holds else {
                 panic!("the project is a clone");
             };
-            clone.listing = Some(Listing::Unopened(api::project::Unopened { subfolders }));
+            clone.listing = Some(Listing::Unopened(unopened));
             read(&kept).map(|it| it.holds)
+        };
+        let listing = |subfolders: Vec<String>| {
+            told(api::project::Unopened {
+                subfolders,
+                folders: Vec::new(),
+            })
+        };
+        let elsewhere = |folders: Vec<String>| {
+            told(api::project::Unopened {
+                subfolders: Vec::new(),
+                folders,
+            })
         };
         let unopened = |holds: Holds| {
             let Holds::Clone { unopened, .. } = holds else {
@@ -1265,7 +1367,16 @@ mod tests {
             unsaid,
             Unopened::Unlisted("luned says nothing of them".to_owned())
         );
+        let xdg = "/data/lune/worktrees/app-1/feat".to_owned();
+        assert_eq!(
+            elsewhere(vec![xdg.clone()]).map(unopened),
+            Ok(Unopened::Listed(vec![Dir::parse(&xdg).unwrap()]))
+        );
         let clone = "project bitwarden backup's clone";
+        let open = format!("{clone}: /w/docs is said not open, and a worktree is open there");
+        assert_eq!(elsewhere(vec!["/w/docs".to_owned()]), Err(open));
+        assert!(elsewhere(vec!["docs".to_owned()]).is_err());
+        assert!(listing(vec![xdg]).is_err());
         let open = format!("{clone}: docs is said not open, and a worktree is open there");
         assert_eq!(listing(vec!["docs".to_owned()]), Err(open));
         let root = format!("{clone}: : a worktree is below its clone's root, and never the root");
@@ -1286,6 +1397,7 @@ mod tests {
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Unattended.into(),
             harness: api::Harness::ClaudeCode.into(),
+            harness_next: None,
             step_number: 2,
             step_total: 4,
             stage_label: "tigerstyle".to_owned(),
@@ -1580,6 +1692,7 @@ mod tests {
         clone.listing = Some(api::project::clone::Listing::Unopened(
             api::project::Unopened {
                 subfolders: vec![long_sub],
+                folders: Vec::new(),
             },
         ));
         let refused = read(&overlong_unopened).unwrap_err();

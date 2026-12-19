@@ -184,12 +184,68 @@ none as it starts after a push, and a commit status and mergeability send none.
 So is every pull request whose gh is reconnecting, until it listens again. A gh with no `event` command, or an account GitHub
 refuses, leaves every pull request polled as before.
 
+### Overnight shipping
+
+Ask Talk to “ship #1154 and #1155 tonight” and name the repository. Talk
+runs `lune talk queue add --repo /absolute/path/to/main 1154 1155` against a
+GitHub clone managed by wt. The queue belongs to the local machine. Inspect
+it with `lune talk queue` or cancel a pending order with
+`lune talk queue remove https://github.com/owner/repo/issues/1154`.
+
+To change when Talk starts work or how much capacity it reserves, override
+these defaults in `config.toml`.
+
+```toml
+[talk]
+queue_from = "20:00"
+queue_until = "08:00"
+queue_free_gib = 20
+queue_min_percent = 10
+```
+
+Times are local and the interval crosses midnight. An order before the
+morning cutoff belongs to the night in progress. Later orders wait for
+the evening. At the cutoff Talk leaves unstarted orders for review and
+lets started flows finish. Set `brief_at = "08:00"` under `[talk]` for a
+scheduled morning brief, or ask for one when you return.
+
+While orders are pending or overnight flows can still make progress, luned
+stays up. The private `Talk/ship-queue.json` file under its state directory
+holds up to 128 distinct issues. The CLI and worker lock updates and
+replace the file atomically. The worker claims an order before creating a
+worktree and saves the flow before launching the agent. An interrupted
+claim needs inspection, so a crash cannot silently replay an order.
+
+Talk reserves 20 GiB per running overnight build plus the proposed build,
+above the free-space floor. It compares the smaller of the five-hour and
+weekly balances for each idle harness. Gemini comes from `agy usage --json`
+and Claude Code from local agent telemetry. Both windows must be current
+and meet the minimum. The higher balance wins, with agy winning ties.
+These estimates govern admission. Token costs and disk usage can change
+while a flow runs. Talk never stops a flow to enforce a limit.
+
+The worker checks flow capacity before preparing a fresh issue branch and
+worktree. An existing local branch, pushed branch or pull request needs
+review. If preparation succeeds but the start is held, Talk saves the
+worktree ID and starting commit. A missing or changed commit needs review,
+even if the working tree is clean. Talk rechecks the issue, origin, branch,
+disk, quota expiry, time window and flow limits before starting the normal
+unattended ship flow.
+
+For an unreadable checks result or unknown GitHub state, Talk can retry
+the GitHub read once against the saved checkout head. The retry survives
+restarts and never pushes local changes. A missing head or a stacked batch
+requires normal flow recovery. Standard recovery also handles idle steps,
+missing pull requests and GitHub waits.
+`lune journal --kind talk_queue --json` lists queue decisions.
+The full journal also includes each flow's pauses and recoveries.
+
 ### How a request flows
 
 `lune start feat/sidebar`, in a clone `wt clone` made:
 
 1. lune reaches luned on `luned.sock`, starting it if need be, and asks its
-   `Watch` which worktrees the projects already hold
+   `WatchChanges` which worktrees the projects already hold
    (`worktrees::holders` in `lune/src/worktrees.rs`).
 2. `lune/src/start.rs` makes the worktree with wt's code, in lune's own process,
    unless one of the branch is there already. It builds a `Change::Join` for it
@@ -207,17 +263,19 @@ refuses, leaves every pull request polled as before.
 7. Run in a terminal of lune-mux, lune then sends a `Change::Bring`, which
    takes each lune whose focus is on that terminal to the new worktree.
 8. The sidebar of every lune open, and the phone, get the new `Host` on their
-   next `Watch`, and show the new worktree.
+   next `WatchChanges`, and show the new worktree.
 
 ### How state reaches clients
 
-`Watch` sends the whole `Host` each time, never a delta. Each `Host` carries a
-version, luned's pid and a sequence number that core bumps when the `Host`
-changes. A client sends the version it has. core answers at once if it differs,
-which covers a luned that restarted, and otherwise parks the call until the
-`Host` changes. The handler waits on core for 4s at most, and then answers with
-the `Host` as it is. `lune watch --after <pid>:<seq>` is the same call
-from the shell.
+`WatchChanges` sends the whole `Host` when it has changed, never a delta. Each
+`Host` carries a version, luned's pid and a sequence number that core bumps when
+the `Host` changes. A client sends the version it has. core answers at once if
+it differs, which covers a luned that restarted, and otherwise parks the call
+until the `Host` changes. The handler waits on core for 4s at most, and then
+answers that the version is unchanged. `lune watch --changes --after
+<pid>:<seq>` is the same call from the shell. Without `--changes`, it writes out
+the `Host` even when nothing changed. `Watch`, the call before `WatchChanges`,
+is retired: luned answers it as unimplemented.
 
 The frames of a terminal come another way. For one on this machine, lune asks
 luned which terminals the worktree's views are (`Show`) and then reads their
@@ -293,13 +351,18 @@ same user, and its ID is in the `devices` file. Over the tailnet, luned serves
 only what `luned/src/daemon/over_tailnet.rs` lets through, and refuses the rest
 as not served:
 
-- `Watch`, `Waiting` and `Answer`: what the hosts hold, and the agents waiting
-  on you.
+- `WatchChanges`, `Waiting` and `Answer`: what the hosts hold, and the agents
+  waiting on you.
 - `Frames`: a terminal's frames, with keys, pastes and scrolls typed into it,
   but no mouse or focus.
 - `HoldSize`: take over one terminal's size while the phone shows it.
-- `Ask`, `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and
-  `Rebase`.
+- `Ask`, in a registered project or with no folder. Its agent runs fewer
+  commands than at the ask box: no `lune start`, `luned worktree` or
+  `git worktree add`, and Talk gets no `lune start` or `lune ask`. A session
+  started at the ask box can't be resumed from the phone, nor the other way
+  round; Talk is one session for both. Only Chat, which runs no tools, reaches a
+  bridged machine.
+- `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
   worktree or a terminal, reorder projects or worktrees, or reorder a

@@ -17,6 +17,8 @@ use crate::starts::{
 };
 use crate::worktree::{git, worktree_added};
 
+const NO_PROJECTS: &str = "No projects yet.";
+
 const TYPED: &str = "printf 'own-%s\\n' 42\r";
 
 const PRINTED: &str = "own-42";
@@ -510,8 +512,8 @@ fn lune_started_with_no_worktree_gives_the_sidebar_the_keys() {
     let owned = Owned::new();
     let dir = directory("empty");
     let mut window = Window::open(&owned.host, &dir, &[]);
-    eventually("lune shows no worktree", || {
-        window.shows(UNSHOWN).then_some(())
+    eventually("lune shows no projects", || {
+        window.shows(NO_PROJECTS).then_some(())
     });
     assert!(!window.shows(LEGEND), "no legend shows yet");
     window.send("?");

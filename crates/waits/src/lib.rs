@@ -265,6 +265,12 @@ pub fn never<T: Debug>(what: &str, check: impl FnMut() -> Option<T>) {
     through(QUIETLY, what, check);
 }
 
+pub fn goes_quiet<T>(what: &str, mut check: impl FnMut() -> Option<T>) {
+    eventually(what, || {
+        seen_within(QUIETLY, &mut check).is_none().then_some(())
+    });
+}
+
 pub fn through<T: Debug>(span: Span, what: &str, check: impl FnMut() -> Option<T>) {
     if let Some(found) = seen_within(span, check) {
         panic!("{what}: {found:?}");
@@ -341,6 +347,13 @@ pub fn runs_on(what: &str, child: &mut Child) {
 pub fn apart(gap: Gap) {
     blocks_no_runtime();
     thread::sleep(gap.0);
+}
+
+pub async fn apart_since(gap: Gap, since: Began) {
+    let deadline = since.0 + gap.0;
+    if deadline > Instant::now() {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    }
 }
 
 fn blocks_no_runtime() {

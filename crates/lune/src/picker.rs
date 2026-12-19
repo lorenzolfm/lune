@@ -1355,6 +1355,7 @@ enum FlowSkillsTarget {
     },
     PullLink {
         on: Machine,
+        project: Option<ProjectId>,
         target: PullTarget,
         kind: FlowSkillsKind,
     },
@@ -1636,7 +1637,12 @@ impl FlowSkillsState {
                 },
                 origin,
             },
-            FlowSkillsTarget::PullLink { on, target, kind } => {
+            FlowSkillsTarget::PullLink {
+                on,
+                project,
+                target,
+                kind,
+            } => {
                 let pulls = match kind {
                     FlowSkillsKind::Ship => {
                         Pulls::ship(harness, to_ship(self.checked, self.touched))
@@ -1646,7 +1652,12 @@ impl FlowSkillsState {
                     }
                 };
                 Picked::Done {
-                    done: Done::Pull { on, target, pulls },
+                    done: Done::Pull {
+                        on,
+                        project,
+                        target,
+                        pulls,
+                    },
                     origin,
                 }
             }
@@ -1892,6 +1903,49 @@ enum GitHubLookup {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Dirty {
+    worktrees: Option<bool>,
+    agents: Option<bool>,
+    projects: Option<bool>,
+    actions: Option<bool>,
+}
+
+impl Dirty {
+    fn mark(slot: &mut Option<bool>, snap: bool) {
+        *slot = Some(slot.unwrap_or(false) || snap);
+    }
+
+    fn mark_all(&mut self, snap: bool) {
+        Self::mark(&mut self.worktrees, snap);
+        Self::mark(&mut self.agents, snap);
+        Self::mark(&mut self.projects, snap);
+        Self::mark(&mut self.actions, snap);
+    }
+
+    fn mark_worktrees(&mut self, snap: bool) {
+        Self::mark(&mut self.worktrees, snap);
+    }
+
+    fn mark_projects(&mut self, snap: bool) {
+        Self::mark(&mut self.projects, snap);
+    }
+
+    fn mark_actions(&mut self, snap: bool) {
+        Self::mark(&mut self.actions, snap);
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RebuildCounts {
+    worktrees: usize,
+    agents: usize,
+    projects: usize,
+    actions: usize,
+    pick_project: usize,
+}
+
 #[derive(Debug)]
 pub struct Picker {
     number: u64,
@@ -1906,6 +1960,9 @@ pub struct Picker {
     worktrees: Rows,
     agents: Rows,
     projects: Rows<ProjectKey>,
+    dirty: Dirty,
+    #[cfg(test)]
+    rebuild_counts: RebuildCounts,
     peeks: HashMap<Looked, Peek>,
     contents: HashMap<Located, Contents>,
     wanted: Option<(Preview, Instant)>,
@@ -2009,6 +2066,9 @@ impl Picker {
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
+            dirty: Dirty::default(),
+            #[cfg(test)]
+            rebuild_counts: RebuildCounts::default(),
             peeks: HashMap::new(),
             contents: HashMap::new(),
             wanted: None,
@@ -2211,7 +2271,7 @@ impl Picker {
                     Err(why) => Lookup::Failed(why),
                 };
                 self.lookups.insert(on, lookup);
-                self.rebuild(false);
+                self.refresh_projects_after_lookup();
             }
             Heard::GitHubRepositories { on, ask, found } => {
                 if !matches!(
@@ -2225,7 +2285,7 @@ impl Picker {
                     Err(why) => GitHubLookup::Failed(why),
                 };
                 self.github_lookups.insert(on, lookup);
-                self.rebuild(false);
+                self.refresh_projects_after_lookup();
             }
             Heard::Listed { on, path, listed } => {
                 let contents = match listed {
@@ -2308,6 +2368,7 @@ impl Picker {
                 self.browse_key(key, stage)
             }
         };
+        self.rebuild_active_if_dirty();
         self.follow();
         picked
     }
@@ -2507,12 +2568,14 @@ impl Picker {
                         }
                         Done::Pull {
                             on: target_on,
+                            project,
                             target,
                             pulls: Pulls::Ship { .. },
                         } => {
                             self.open_flow_skills(
                                 FlowSkillsTarget::PullLink {
                                     on: target_on,
+                                    project,
                                     target,
                                     kind: FlowSkillsKind::Ship,
                                 },
@@ -2527,12 +2590,14 @@ impl Picker {
                         }
                         Done::Pull {
                             on: target_on,
+                            project,
                             target,
                             pulls: Pulls::Review { .. },
                         } => {
                             self.open_flow_skills(
                                 FlowSkillsTarget::PullLink {
                                     on: target_on,
+                                    project,
                                     target,
                                     kind: FlowSkillsKind::Review,
                                 },
@@ -3951,8 +4016,10 @@ impl Picker {
             self.ask_github_repositories();
         }
         if was_scoped {
-            self.rebuild(true);
+            self.dirty.mark_worktrees(true);
         }
+        self.rebuild_active_if_dirty();
+        self.follow();
     }
 
     fn results_title(&self, active: ActiveList<'_>) -> String {
@@ -4045,12 +4112,18 @@ impl Picker {
     ) -> Spots<Pick> {
         if let Some(full) = layout.full {
             let inner = usize::from(full.width.saturating_sub(2));
+            let harness_error = prompt.harness_error(self.palette.agent.harness());
+            let says = match (prompt.says(), harness_error.as_deref()) {
+                (menu::Says::Wrong(wrong), _) => menu::Says::Wrong(wrong),
+                (_, Some(why)) => menu::Says::Wrong(why),
+                (menu::Says::Hint(hint), None) => menu::Says::Hint(hint),
+            };
             framed(
                 buffer,
                 full,
                 prompt.title(),
                 "",
-                menu::says_lines(prompt.says(), inner),
+                menu::says_lines(says, inner),
             );
         }
         let width = usize::from(layout.input.width.saturating_sub(2));
@@ -4287,9 +4360,11 @@ impl Picker {
                         domain: None,
                         stage: CommandStage::search(),
                     };
-                    self.rebuild(true);
+                    self.dirty.mark_actions(true);
+                    self.rebuild_active_if_dirty();
                     self.actions
                         .light(|key| matches!(key, Key::Domain(at) if *at == domain));
+                    self.follow();
                     return Picked::Nothing;
                 }
                 self.edit_term(SingleLine::pop);
@@ -4313,10 +4388,16 @@ impl Picker {
                 domain: None,
                 stage: CommandStage::search(),
             };
-            self.term.clear();
-            self.rebuild(true);
+            if self.term.is_empty() {
+                self.dirty.mark_actions(true);
+            } else {
+                self.term.clear();
+                self.dirty.mark_all(true);
+            }
+            self.rebuild_active_if_dirty();
             self.actions
                 .light(|key| matches!(key, Key::Domain(at) if *at == domain));
+            self.follow();
             return Picked::Nothing;
         }
         let Mode::Browse {
@@ -4334,9 +4415,9 @@ impl Picker {
         else {
             return Picked::Close;
         };
-        self.switch_browse(kind);
         self.term.clear();
-        self.rebuild(true);
+        self.dirty.mark_all(true);
+        self.switch_browse(kind);
         let row = |key: &Key| matches!(key, Key::Project { on: at, project: row, .. } if *at == on && row.id() == project);
         match &self.mode {
             Mode::Commands { .. } => self.actions.light(row),
@@ -4355,6 +4436,7 @@ impl Picker {
                 matches!(key, ProjectKey::Housed { on: at, goes, .. } if *at == on && goes.project().id() == project)
             }),
         }
+        self.follow();
         Picked::Nothing
     }
 
@@ -4501,8 +4583,14 @@ impl Picker {
                         domain: Some(domain),
                         stage: CommandStage::search(),
                     };
-                    self.term.clear();
-                    self.rebuild(true);
+                    if self.term.is_empty() {
+                        self.dirty.mark_actions(true);
+                    } else {
+                        self.term.clear();
+                        self.dirty.mark_all(true);
+                    }
+                    self.rebuild_active_if_dirty();
+                    self.follow();
                     Picked::Nothing
                 }
             }
@@ -4568,9 +4656,9 @@ impl Picker {
                 Shortcut::Agents => BrowseKind::Agents,
                 other => return Picked::Shortcut(other),
             };
-            self.switch_browse(browse);
             self.term.clear();
-            self.rebuild(true);
+            self.dirty.mark_all(true);
+            self.switch_browse(browse);
             return Picked::Nothing;
         }
         if let Some(why) = self.refused(action) {
@@ -4984,6 +5072,62 @@ impl Picker {
     }
 
     fn rebuild(&mut self, snap: bool) {
+        self.dirty.mark_all(snap);
+        self.rebuild_pick_project(snap);
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
+    fn refresh_projects_after_lookup(&mut self) {
+        self.dirty.mark_projects(false);
+        self.rebuild_pick_project(false);
+        self.rebuild_active_if_dirty();
+        self.follow();
+    }
+
+    fn rebuild_active_if_dirty(&mut self) {
+        match &self.mode {
+            Mode::Commands {
+                stage: CommandStage::PickProject { .. },
+                ..
+            } => {}
+            Mode::Commands { .. } => {
+                if let Some(snap) = self.dirty.actions.take() {
+                    self.rebuild_actions(snap);
+                }
+            }
+            Mode::Browse {
+                browse: Browse::Worktrees { .. },
+                ..
+            } => {
+                if let Some(snap) = self.dirty.worktrees.take() {
+                    self.rebuild_worktrees(snap);
+                }
+            }
+            Mode::Browse {
+                browse: Browse::Agents,
+                ..
+            } => {
+                if let Some(snap) = self.dirty.agents.take() {
+                    self.rebuild_agents(snap);
+                }
+            }
+            Mode::Browse {
+                browse: Browse::Projects,
+                ..
+            } => {
+                if let Some(snap) = self.dirty.projects.take() {
+                    self.rebuild_projects(snap);
+                }
+            }
+        }
+    }
+
+    fn rebuild_agents(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.agents += 1;
+        }
         let ruled = !self.listing.remotes.is_empty();
         let term = self.term.as_str();
         let agents = Typos::found(|typos| {
@@ -4996,6 +5140,20 @@ impl Picker {
             }
             agents
         });
+        let held_agent = self
+            .agents
+            .selected()
+            .map(|row| row.key.clone())
+            .filter(|_| !snap);
+        self.agents.replace(agents, held_agent.as_ref(), 0);
+    }
+
+    fn rebuild_worktrees(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.worktrees += 1;
+        }
+        let term = self.term.as_str();
         let mut worktrees = Typos::found(|typos| {
             let finder = Finder::of(term, typos);
             self.worktree_rows(finder.as_ref())
@@ -5003,25 +5161,41 @@ impl Picker {
         if worktrees.is_empty() && self.worktree_scope().is_none() {
             worktrees = self.typed_rows();
         }
-        let actions = Typos::found(|typos| self.action_rows(Finder::of(term, typos).as_ref()));
         let worktree_start = match worktrees.first().map(|row| &row.key) {
             Some(Key::Worktree { on, place }) if self.is_shown(on, place) => {
                 usize::from(self.term.is_empty())
             }
             Some(_) | None => 0,
         };
-        let held = |rows: &Rows| rows.selected().map(|row| row.key.clone()).filter(|_| !snap);
-        let (held_worktree, held_agent) = (held(&self.worktrees), held(&self.agents));
-        let held_action = held(&self.actions);
-        self.actions.replace(actions, held_action.as_ref(), 0);
+        let held_worktree = self
+            .worktrees
+            .selected()
+            .map(|row| row.key.clone())
+            .filter(|_| !snap);
         self.worktrees
             .replace(worktrees, held_worktree.as_ref(), worktree_start);
-        self.agents.replace(agents, held_agent.as_ref(), 0);
-        self.rebuild_projects(snap);
-        self.follow();
+    }
+
+    fn rebuild_actions(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.actions += 1;
+        }
+        let term = self.term.as_str();
+        let actions = Typos::found(|typos| self.action_rows(Finder::of(term, typos).as_ref()));
+        let held_action = self
+            .actions
+            .selected()
+            .map(|row| row.key.clone())
+            .filter(|_| !snap);
+        self.actions.replace(actions, held_action.as_ref(), 0);
     }
 
     fn rebuild_projects(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.projects += 1;
+        }
         let (projects, aimed) = self.project_rows();
         let held_project = self
             .projects
@@ -5030,7 +5204,6 @@ impl Picker {
             .filter(|_| !snap && !self.aiming);
         self.projects
             .replace(projects, held_project.as_ref(), aimed.unwrap_or(0));
-        self.rebuild_pick_project(snap);
     }
 
     fn rebuild_pick_project(&mut self, snap: bool) {
@@ -5041,6 +5214,10 @@ impl Picker {
         else {
             return;
         };
+        #[cfg(test)]
+        {
+            self.rebuild_counts.pick_project += 1;
+        }
         let term = query.as_str().to_owned();
         match kind {
             PickProjectKind::NewWorktree { .. } => {
@@ -10437,6 +10614,7 @@ mod tests {
             Picked::Done {
                 done: Done::Pull {
                     on: Machine::Local,
+                    project: ProjectId::of(1),
                     target: menu::PullTarget::Work(work),
                     pulls: Pulls::ship(
                         lune_domain::agent::FlowHarness::Pi,
@@ -13031,5 +13209,283 @@ mod tests {
             typed(&mut search, "hands-free");
             assert_eq!(lit_in_palette(&search), expected);
         }
+    }
+
+    #[test]
+    fn typing_rebuilds_only_the_active_list_and_skips_hidden_lists() {
+        let make_listing = || {
+            let mut listing = works();
+            listing.local = agents(vec![
+                seated("lune", 1, 3, "claude", Mark::Waiting),
+                seated("web", 3, 4, "codex", Mark::Waiting),
+            ]);
+            listing
+        };
+
+        for active in [List::Worktrees, List::Agents, List::Projects, List::Actions] {
+            let mut picker = Picker::open(1, active, make_listing(), Machine::Local, at_host());
+            assert_eq!(
+                picker.rebuild_counts,
+                RebuildCounts {
+                    worktrees: usize::from(active == List::Worktrees),
+                    agents: usize::from(active == List::Agents),
+                    projects: usize::from(active == List::Projects),
+                    actions: usize::from(active == List::Actions),
+                    pick_project: 0,
+                }
+            );
+
+            typed(&mut picker, "lu");
+            assert_eq!(
+                picker.rebuild_counts,
+                RebuildCounts {
+                    worktrees: if active == List::Worktrees { 3 } else { 0 },
+                    agents: if active == List::Agents { 3 } else { 0 },
+                    projects: if active == List::Projects { 3 } else { 0 },
+                    actions: if active == List::Actions { 3 } else { 0 },
+                    pick_project: 0,
+                }
+            );
+            assert_eq!(
+                picker.dirty,
+                Dirty {
+                    worktrees: (active != List::Worktrees).then_some(true),
+                    agents: (active != List::Agents).then_some(true),
+                    projects: (active != List::Projects).then_some(true),
+                    actions: (active != List::Actions).then_some(true),
+                }
+            );
+        }
+
+        let mut lazy = Picker::open(
+            1,
+            List::Worktrees,
+            make_listing(),
+            Machine::Local,
+            at_host(),
+        );
+        typed(&mut lazy, "lune");
+        assert_eq!(lazy.rebuild_counts.agents, 0);
+        assert_eq!(lazy.rebuild_counts.projects, 0);
+        assert_eq!(lazy.rebuild_counts.actions, 0);
+
+        press(&mut lazy, KeyCode::Tab);
+        assert_eq!(lazy.rebuild_counts.agents, 1);
+        assert_eq!(lazy.rebuild_counts.projects, 0);
+        let mut eager_agents =
+            Picker::open(2, List::Agents, make_listing(), Machine::Local, at_host());
+        typed(&mut eager_agents, "lune");
+        assert_eq!(rows(&lazy), rows(&eager_agents));
+        assert_eq!(lazy.agents.at, eager_agents.agents.at);
+
+        press(&mut lazy, KeyCode::Tab);
+        assert_eq!(lazy.rebuild_counts.projects, 1);
+        let mut eager_projects =
+            Picker::open(3, List::Projects, make_listing(), Machine::Local, at_host());
+        typed(&mut eager_projects, "lune");
+        assert_eq!(rows(&lazy), rows(&eager_projects));
+        assert_eq!(lazy.projects.at, eager_projects.projects.at);
+    }
+
+    #[test]
+    fn repository_replies_invalidate_only_projects_and_skip_hidden_rebuilds() {
+        let mut picker = Picker::open(1, List::Worktrees, works(), Machine::Local, at_host());
+        let _ = picker.asks();
+        picker.switch_browse(BrowseKind::Projects);
+        let _ = picker.asks();
+        picker.switch_browse(BrowseKind::Agents);
+        picker.switch_browse(BrowseKind::Worktrees);
+        assert_eq!(picker.dirty.worktrees, None);
+        assert_eq!(picker.dirty.agents, None);
+        assert_eq!(picker.dirty.projects, None);
+        let before = picker.rebuild_counts;
+
+        picker.heard(heard_here(Ok(vec![repository("/home/you/code/extra")])));
+        assert_eq!(picker.rebuild_counts, before);
+        assert_eq!(picker.dirty.worktrees, None);
+        assert_eq!(picker.dirty.agents, None);
+        assert_eq!(picker.dirty.projects, Some(false));
+
+        let cdk = gh_repo("cashubtc", "cdk", "cdk", "Cashu Development Kit");
+        picker.heard(Heard::GitHubRepositories {
+            on: Machine::Local,
+            ask: 1,
+            found: Ok(repositories::FoundGitHub::new(vec![cdk], Vec::new())),
+        });
+        assert_eq!(picker.rebuild_counts, before);
+        assert_eq!(picker.dirty.worktrees, None);
+        assert_eq!(picker.dirty.agents, None);
+        assert_eq!(picker.dirty.projects, Some(false));
+
+        picker.switch_browse(BrowseKind::Projects);
+        assert_eq!(picker.rebuild_counts.projects, before.projects + 1);
+        assert_eq!(picker.rebuild_counts.worktrees, before.worktrees);
+        assert_eq!(picker.dirty.projects, None);
+        let shown = rows(&picker);
+        assert!(
+            shown.iter().any(|row| row.contains("extra")),
+            "local repository appears on switch to Projects: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|row| row.contains("cashubtc/cdk")),
+            "GitHub repository appears on switch to Projects: {shown:?}"
+        );
+
+        let mut pick_project = Picker::new_worktree_in(2, works(), Machine::Local, at_host());
+        let _ = pick_project.asks();
+        let before_pick = pick_project.rebuild_counts;
+        assert_eq!(before_pick.pick_project, 1);
+        assert_eq!(before_pick.worktrees, 0);
+        assert_eq!(before_pick.agents, 0);
+        assert_eq!(before_pick.projects, 0);
+        assert_eq!(before_pick.actions, 0);
+
+        pick_project.heard(heard_here(Ok(vec![repository("/home/you/lune/fresh")])));
+        assert_eq!(
+            pick_project.rebuild_counts.pick_project,
+            before_pick.pick_project + 1
+        );
+        assert_eq!(pick_project.rebuild_counts.projects, 0);
+        assert_eq!(pick_project.rebuild_counts.worktrees, 0);
+        assert_eq!(pick_project.rebuild_counts.agents, 0);
+        assert_eq!(pick_project.rebuild_counts.actions, 0);
+    }
+
+    #[test]
+    fn listed_and_mixed_snap_dirty_flags_preserve_sticky_snap_and_selection() {
+        let mut picker = Picker::open(1, List::Projects, works(), Machine::Local, at_host());
+        let _ = picker.asks();
+        press(&mut picker, KeyCode::Down);
+        let selected_before = picker.projects.selected().map(|row| row.key.clone());
+        assert_eq!(picker.projects.at, Some(1));
+
+        picker.switch_browse(BrowseKind::Worktrees);
+        let before_listed = picker.rebuild_counts;
+        picker.listed(works());
+        assert_eq!(picker.rebuild_counts.worktrees, before_listed.worktrees + 1);
+        assert_eq!(picker.rebuild_counts.projects, before_listed.projects);
+        assert_eq!(picker.rebuild_counts.agents, before_listed.agents);
+        assert_eq!(picker.rebuild_counts.actions, before_listed.actions);
+        assert_eq!(picker.dirty.projects, Some(false));
+
+        picker.switch_browse(BrowseKind::Projects);
+        assert_eq!(picker.rebuild_counts.projects, before_listed.projects + 1);
+        assert_eq!(
+            picker.projects.selected().map(|row| row.key.clone()),
+            selected_before,
+            "snap=false invalidation preserves selection on tab return"
+        );
+
+        picker.switch_browse(BrowseKind::Worktrees);
+        typed(&mut picker, "l");
+        assert_eq!(picker.dirty.projects, Some(true));
+        picker.listed(works());
+        assert_eq!(
+            picker.dirty.projects,
+            Some(true),
+            "background listed(snap=false) must not clear sticky snap=true"
+        );
+        picker.heard(heard_here(Ok(vec![repository("/home/you/lune/alpha")])));
+        assert_eq!(
+            picker.dirty.projects,
+            Some(true),
+            "repository reply(snap=false) must not clear sticky snap=true"
+        );
+
+        picker.switch_browse(BrowseKind::Projects);
+        assert_eq!(picker.dirty.projects, None);
+        assert_eq!(
+            picker.projects.at,
+            Some(0),
+            "sticky snap=true snaps selection on tab return"
+        );
+
+        let mut palette = palette(Origin::Views);
+        typed(&mut palette, "worktree");
+        press(&mut palette, KeyCode::Enter);
+        typed(&mut palette, "in");
+        press(&mut palette, KeyCode::Enter);
+        assert!(matches!(
+            palette.mode,
+            Mode::Commands {
+                stage: CommandStage::PickProject { .. },
+                ..
+            }
+        ));
+        let before_pick_listed = palette.rebuild_counts;
+        palette.listed(works());
+        assert_eq!(
+            palette.rebuild_counts.pick_project,
+            before_pick_listed.pick_project + 1
+        );
+        assert_eq!(palette.rebuild_counts.actions, before_pick_listed.actions);
+        assert_eq!(palette.dirty.actions, Some(false));
+
+        press(&mut palette, KeyCode::Esc);
+        assert!(matches!(
+            palette.mode,
+            Mode::Commands {
+                stage: CommandStage::Search { .. },
+                ..
+            }
+        ));
+        assert_eq!(
+            palette.rebuild_counts.actions,
+            before_pick_listed.actions + 1
+        );
+        assert_eq!(palette.dirty.actions, None);
+    }
+
+    #[test]
+    fn lazy_rebuilds_keep_preview_and_scoped_worktree_transitions_in_sync() {
+        let mut listing = works();
+        let old = projects::Dir::parse("/home/you/notes/old").unwrap();
+        set_unopened(
+            &mut listing.shelves[0].projects[1],
+            Unopened::Listed(vec![old]),
+        );
+        let mut picker = opened(listing);
+        down_to(&mut picker, "notes");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(rows(&picker), ["notes › old"]);
+
+        let before_tab = picker.rebuild_counts;
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.rebuild_counts.agents, before_tab.agents + 1);
+        assert_eq!(
+            picker.rebuild_counts.worktrees, before_tab.worktrees,
+            "leaving scoped worktrees marks worktrees dirty without eager rebuild"
+        );
+        assert_eq!(picker.dirty.worktrees, Some(true));
+
+        picker.key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER));
+        assert_eq!(picker.rebuild_counts.worktrees, before_tab.worktrees + 1);
+        assert_eq!(picker.dirty.worktrees, None);
+        let all = rows(&picker);
+        assert!(
+            all.iter().any(|row| row.contains("fix")),
+            "returning to Worktrees lazily rebuilds unscoped list: {all:?}"
+        );
+        assert!(
+            matches!(picker.wanted, Some((Preview::Screen(_), _))),
+            "returning to Worktrees updates preview immediately"
+        );
+
+        let before_palette = picker.rebuild_counts;
+        picker.key(&KeyEvent::new(actions::PALETTE.0, actions::PALETTE.1));
+        assert_eq!(picker.rebuild_counts.actions, before_palette.actions + 1);
+        assert_eq!(picker.rebuild_counts.worktrees, before_palette.worktrees);
+        assert_eq!(picker.rebuild_counts.agents, before_palette.agents);
+        assert_eq!(picker.rebuild_counts.projects, before_palette.projects);
+        assert!(picker.wanted.is_none());
+
+        typed(&mut picker, "talk");
+        let before_domain = picker.rebuild_counts;
+        press(&mut picker, KeyCode::Enter);
+        assert_eq!(picker.rebuild_counts.actions, before_domain.actions + 1);
+        assert_eq!(picker.rebuild_counts.worktrees, before_domain.worktrees);
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.rebuild_counts.actions, before_domain.actions + 2);
+        assert_eq!(picker.rebuild_counts.worktrees, before_domain.worktrees);
     }
 }

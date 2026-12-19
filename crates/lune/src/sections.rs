@@ -419,16 +419,148 @@ pub trait Entry {
     fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)>;
 }
 
+#[cfg(test)]
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
     pub entries: Vec<Range<usize>>,
     pub sinces: Vec<(usize, SystemTime)>,
 }
 
+pub struct Viewport {
+    pub top: usize,
+    pub lines: Vec<Line<'static>>,
+    pub lit: Option<Range<usize>>,
+    pub sinces: Vec<(usize, SystemTime)>,
+}
+
+struct HeadingSpan {
+    title: &'static str,
+    count: usize,
+    span: Range<usize>,
+}
+
+struct EntrySpan {
+    revealed_start: usize,
+    span: Range<usize>,
+}
+
+impl EntrySpan {
+    fn revealed(&self) -> Range<usize> {
+        self.revealed_start..self.span.end
+    }
+}
+
+struct SheetGeometry {
+    width: usize,
+    total_lines: usize,
+    entries: Vec<EntrySpan>,
+    headings: Vec<HeadingSpan>,
+}
+
+fn group_counts<E: Entry>(entries: &[E]) -> Vec<(E::Group, usize)> {
+    let mut counts: Vec<(E::Group, usize)> = Vec::new();
+    for entry in entries {
+        let this = entry.group();
+        if let Some((_, count)) = counts.last_mut().filter(|(group, _)| *group == this) {
+            *count += 1;
+        } else if let Some((_, count)) = counts.iter_mut().find(|(group, _)| *group == this) {
+            *count += 1;
+        } else {
+            counts.push((this, 1));
+        }
+    }
+    counts
+}
+
+fn count_of<G: PartialEq>(counts: &[(G, usize)], group: &G) -> usize {
+    counts
+        .iter()
+        .find_map(|(seen, count)| (*seen == *group).then_some(*count))
+        .expect("every listed group is counted")
+}
+
+fn fill_shown(
+    lines: &mut [Line<'static>],
+    shown: &Range<usize>,
+    span: &Range<usize>,
+    rendered: Vec<Line<'static>>,
+) {
+    assert_eq!(lines.len(), shown.len(), "each shown line has a slot");
+    assert_eq!(
+        rendered.len(),
+        span.len(),
+        "a cached span keeps its height at any wall time"
+    );
+    for (line, drawn) in span.clone().zip(rendered) {
+        if shown.contains(&line) {
+            lines[line - shown.start] = drawn;
+        }
+    }
+}
+
+impl SheetGeometry {
+    fn build<E: Entry>(entries: &[E], width: usize) -> Self {
+        let counts = group_counts(entries);
+        let mut entry_spans: Vec<EntrySpan> = Vec::with_capacity(entries.len());
+        let mut headings = Vec::new();
+        let mut cursor = 0;
+        let mut group = None;
+        for (at, entry) in entries.iter().enumerate() {
+            let this = entry.group();
+            if group != Some(this)
+                && let Some(title) = E::heading(this)
+            {
+                if group.is_some() {
+                    cursor += 1;
+                }
+                let count = count_of(&counts, &this);
+                let start = cursor;
+                cursor += heading(title, count, width).len();
+                headings.push(HeadingSpan {
+                    title,
+                    count,
+                    span: start..cursor,
+                });
+                group = Some(this);
+            }
+            let start = cursor;
+            let height = entry.lines(width, SystemTime::UNIX_EPOCH).len();
+            assert!(height > 0, "an entry takes a line at least");
+            cursor += height;
+            let headed = at == 0 || entries[at - 1].group() != this;
+            let revealed_start = if headed {
+                entry_spans.last().map_or(0, |before| before.span.end + 1)
+            } else {
+                start
+            };
+            entry_spans.push(EntrySpan {
+                revealed_start,
+                span: start..cursor,
+            });
+        }
+        assert_eq!(entry_spans.len(), entries.len());
+        SheetGeometry {
+            width,
+            total_lines: cursor,
+            entries: entry_spans,
+            headings,
+        }
+    }
+
+    fn entry_at(&self, line: usize) -> Option<usize> {
+        let at = self.entries.partition_point(|it| it.span.end <= line);
+        self.entries
+            .get(at)
+            .filter(|it| it.span.contains(&line))
+            .map(|_| at)
+    }
+}
+
 pub struct Sheet<E: Entry> {
     entries: Vec<E>,
     at: Option<(E::Key, usize)>,
     top: usize,
+    geometry: Option<SheetGeometry>,
 }
 
 impl<E: Entry> Default for Sheet<E> {
@@ -437,6 +569,7 @@ impl<E: Entry> Default for Sheet<E> {
             entries: Vec::new(),
             at: None,
             top: 0,
+            geometry: None,
         }
     }
 }
@@ -446,6 +579,7 @@ impl<E: Entry> Sheet<E> {
         assert!(entries.len() <= E::LIMIT, "a sheet lists a bounded count");
         let was = self.lit_index();
         self.entries = entries;
+        self.geometry = None;
         self.at = match &self.at {
             Some((key, _)) => match self.entries.iter().position(|it| it.key() == *key) {
                 Some(found) => Some((key.clone(), found)),
@@ -497,11 +631,110 @@ impl<E: Entry> Sheet<E> {
         self.light(if last { end } else { 0 });
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn top(&self) -> usize {
         self.top
     }
 
+    fn geometry_at(&mut self, width: usize) -> &SheetGeometry {
+        let geometry = match self.geometry.take() {
+            Some(cached) if cached.width == width => cached,
+            Some(_) | None => SheetGeometry::build(&self.entries, width),
+        };
+        self.geometry.insert(geometry)
+    }
+
+    fn render_in_geometry(
+        &self,
+        geometry: &SheetGeometry,
+        room: usize,
+        wall: SystemTime,
+    ) -> Viewport {
+        assert_eq!(
+            geometry.entries.len(),
+            self.entries.len(),
+            "the geometry spans every listed entry"
+        );
+        let top = self.top;
+        let lit = self.lit_index().map(|at| geometry.entries[at].span.clone());
+        let end = top.saturating_add(room).min(geometry.total_lines);
+        let shown = top.min(end)..end;
+        let mut lines = vec![Line::default(); shown.len()];
+        let first_heading = geometry
+            .headings
+            .partition_point(|heading| heading.span.end <= shown.start);
+        for HeadingSpan { title, count, span } in &geometry.headings[first_heading..] {
+            if span.start >= shown.end {
+                break;
+            }
+            let rendered = heading(title, *count, geometry.width);
+            fill_shown(&mut lines, &shown, span, rendered);
+        }
+        let mut sinces = Vec::new();
+        let first_entry = geometry
+            .entries
+            .partition_point(|it| it.span.end <= shown.start);
+        for (entry, EntrySpan { span, .. }) in self.entries[first_entry..]
+            .iter()
+            .zip(&geometry.entries[first_entry..])
+        {
+            if span.start >= shown.end {
+                break;
+            }
+            let rendered = entry.lines(geometry.width, wall);
+            fill_shown(&mut lines, &shown, span, rendered);
+            sinces.extend(
+                entry
+                    .age_at(span.clone())
+                    .filter(|(line, _)| shown.contains(line)),
+            );
+        }
+        Viewport {
+            top,
+            lines,
+            lit,
+            sinces,
+        }
+    }
+
+    #[must_use]
+    pub fn render_viewport(
+        &self,
+        width: usize,
+        room: usize,
+        wall: SystemTime,
+        empty: &str,
+    ) -> Viewport {
+        if self.entries.is_empty() {
+            let style = Style::new().add_modifier(Modifier::DIM);
+            let lines = pieced(
+                vec![Piece::kept(empty.to_owned(), style)],
+                "",
+                Line::raw(" ".repeat(NAME_INDENT)),
+                width,
+            )
+            .into_iter()
+            .skip(self.top)
+            .take(room)
+            .collect();
+            return Viewport {
+                top: self.top,
+                lines,
+                lit: None,
+                sinces: Vec::new(),
+            };
+        }
+        match &self.geometry {
+            Some(cached) if cached.width == width => self.render_in_geometry(cached, room, wall),
+            Some(_) | None => {
+                let built = SheetGeometry::build(&self.entries, width);
+                self.render_in_geometry(&built, room, wall)
+            }
+        }
+    }
+
+    #[cfg(test)]
     #[must_use]
     pub fn laid(&self, width: usize, wall: SystemTime, empty: &str) -> Laid {
         let mut lines = Vec::new();
@@ -516,6 +749,7 @@ impl<E: Entry> Sheet<E> {
                 width,
             ));
         }
+        let counts = group_counts(&self.entries);
         let mut group = None;
         for entry in &self.entries {
             let this = entry.group();
@@ -525,7 +759,7 @@ impl<E: Entry> Sheet<E> {
                 if group.is_some() {
                     lines.push(Line::default());
                 }
-                let count = self.entries.iter().filter(|it| it.group() == this).count();
+                let count = count_of(&counts, &this);
                 lines.extend(heading(title, count, width));
                 group = Some(this);
             }
@@ -544,70 +778,63 @@ impl<E: Entry> Sheet<E> {
         }
     }
 
-    fn revealed(&self, laid: &Laid, at: usize) -> Range<usize> {
-        let shown = &laid.entries[at];
-        let headed = at == 0 || self.entries[at - 1].group() != self.entries[at].group();
-        let start = if headed {
-            laid.entries
-                .get(at.wrapping_sub(1))
-                .map_or(0, |before| before.end + 1)
-        } else {
-            shown.start
-        };
-        start..shown.end
-    }
-
     pub fn reveal(&mut self, width: usize, room: usize, held: bool) {
-        let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
-        let lines = laid.lines.len();
-        if held && let Some(at) = self.lit_index() {
+        let lit = held.then(|| self.lit_index()).flatten();
+        let (total_lines, revealed) = {
+            let geometry = self.geometry_at(width);
+            (
+                geometry.total_lines,
+                lit.map(|at| (at, geometry.entries[at].revealed())),
+            )
+        };
+        if let Some((at, revealed)) = revealed {
             if self.at.is_none() {
                 self.light(at);
             }
-            let revealed = self.revealed(&laid, at);
             if revealed.start < self.top {
                 self.top = revealed.start;
             } else if revealed.end > self.top + room {
                 self.top = revealed.end.saturating_sub(room).min(revealed.start);
             }
         }
-        self.top = self.top.min(lines.saturating_sub(room.max(1)));
+        self.top = self.top.min(total_lines.saturating_sub(room.max(1)));
     }
 
     pub fn scroll(&mut self, by: isize, width: usize, room: usize, held: bool) {
-        let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
-        let most = laid.lines.len().saturating_sub(room.max(1));
+        let lit = held.then(|| self.lit_index()).flatten();
+        let most = self
+            .geometry_at(width)
+            .total_lines
+            .saturating_sub(room.max(1));
         self.top = self.top.saturating_add_signed(by).min(most);
-        let Some(at) = self.lit_index().filter(|_| held) else {
+        let Some(at) = lit else {
             return;
         };
         let shown = self.top..self.top + room;
-        let inside = |at: usize| {
-            let revealed = self.revealed(&laid, at);
-            shown.start <= revealed.start && revealed.end <= shown.end
-        };
-        if inside(at) {
-            return;
-        }
-        let mut entries = 0..self.entries.len();
-        let follow = if self.revealed(&laid, at).start < shown.start {
-            let below = entries.find(|at| shown.start <= self.revealed(&laid, *at).start);
-            below.unwrap_or(self.entries.len() - 1)
-        } else {
-            let above = entries.rfind(|at| self.revealed(&laid, *at).end <= shown.end);
-            above.unwrap_or(0)
+        let follow = {
+            let geometry = self.geometry_at(width);
+            let current = geometry.entries[at].revealed();
+            if shown.start <= current.start && current.end <= shown.end {
+                return;
+            }
+            if current.start < shown.start {
+                let below = geometry
+                    .entries
+                    .partition_point(|it| it.revealed_start < shown.start);
+                below.min(geometry.entries.len() - 1)
+            } else {
+                let above = geometry
+                    .entries
+                    .partition_point(|it| it.span.end <= shown.end);
+                above.saturating_sub(1)
+            }
         };
         self.light(follow);
     }
 
-    #[must_use]
-    pub fn entry_at(&self, line: usize, width: usize) -> Option<usize> {
-        let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
-        laid.entries.iter().position(|span| span.contains(&line))
-    }
-
     pub fn pick(&mut self, shown: usize, width: usize) -> Option<&E> {
-        let at = self.entry_at(self.top + shown, width)?;
+        let line = self.top + shown;
+        let at = self.geometry_at(width).entry_at(line)?;
         self.light(at);
         Some(&self.entries[at])
     }
@@ -795,7 +1022,14 @@ impl OrchestratorEntry {
         }
     }
 
+    pub fn is_ended(&self) -> bool {
+        self.orchestrator.is_ended() && !matches!(self.terminal, OrchestratorView::Sleeping(_))
+    }
+
     pub fn mark(&self) -> LiveMark {
+        if self.is_ended() {
+            return LiveMark::Ended;
+        }
         match &self.terminal {
             OrchestratorView::Found { status, .. } => LiveMark::of_status(status),
             OrchestratorView::Sleeping(Rest::Asleep) => LiveMark::Sleeping,
@@ -837,6 +1071,7 @@ impl Entry for OrchestratorEntry {
         let mark = self.mark();
         let (_, style) = mark.glyph(SpinnerFrame::REST);
         let status = match &self.terminal {
+            _ if self.is_ended() => sidebar::ENDED.to_owned(),
             OrchestratorView::Found { status, .. } => match status {
                 AgentStatus::Working => "working".to_owned(),
                 AgentStatus::Blocked { .. } => "waits on you".to_owned(),
@@ -1412,7 +1647,7 @@ mod tests {
         let laid = sheet.laid(32, SystemTime::UNIX_EPOCH, "");
         let lit = &laid.entries[9];
         assert!(lit.start >= sheet.top() && lit.end <= sheet.top() + 6);
-        assert_eq!(sheet.entry_at(lit.start, 32), Some(9));
+        assert_eq!(sheet.geometry_at(32).entry_at(lit.start), Some(9));
         sheet.end(false);
         sheet.reveal(32, 6, true);
         assert_eq!(sheet.top(), 0);
@@ -1551,5 +1786,293 @@ mod tests {
         let control_text = text(&control.lines(48, wall)).join("\n");
         assert!(!control_text.contains('\x1b'), "{control_text}");
         assert!(control_text.contains("#1"), "{control_text}");
+    }
+
+    fn orchestrator(id: u64, name: &str, last_pass: Option<u64>) -> OrchestratorEntry {
+        let worktree = WorktreePlace {
+            project: sidebar::ProjectRow::new(name, id),
+            worktree: WorktreeId::of(id).unwrap(),
+        };
+        OrchestratorEntry {
+            on: Machine::Local,
+            worktree,
+            view: ViewId::of(id).unwrap(),
+            terminal: OrchestratorView::Found {
+                key: ViewKey::terminal(u32::try_from(id).unwrap()),
+                status: AgentStatus::Working,
+                dotted: id.is_multiple_of(2),
+            },
+            orchestrator: OrchestratorTerminal {
+                role: if id == 1 {
+                    Role::MainOrchestrator
+                } else {
+                    Role::ProjectOrchestrator
+                },
+                status: Some(lune_domain::rows::OrchestratorStatus {
+                    pacing: false,
+                    last_pass: last_pass
+                        .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+                    state: None,
+                }),
+            },
+            flows: usize::try_from(id % 5).unwrap(),
+        }
+    }
+
+    fn assert_viewport_matches_laid<E: Entry>(
+        sheet: &mut Sheet<E>,
+        widths: &[usize],
+        rooms: &[usize],
+        wall: SystemTime,
+        empty: &str,
+    ) {
+        for &width in widths {
+            for &room in rooms {
+                let laid = sheet.laid(width, wall, empty);
+                let cold = sheet.render_viewport(width, room, wall, empty);
+                let expected_lines: Vec<Line<'static>> = laid
+                    .lines
+                    .iter()
+                    .skip(sheet.top())
+                    .take(room)
+                    .cloned()
+                    .collect();
+                let shown = sheet.top()..sheet.top() + room;
+                let expected_sinces: Vec<(usize, SystemTime)> = laid
+                    .sinces
+                    .iter()
+                    .copied()
+                    .filter(|(line, _)| shown.contains(line))
+                    .collect();
+                let expected_lit = sheet.lit_index().map(|at| laid.entries[at].clone());
+                assert_eq!(cold.lines, expected_lines, "cold width={width} room={room}");
+                assert_eq!(
+                    cold.sinces, expected_sinces,
+                    "cold sinces width={width} room={room}"
+                );
+                assert_eq!(cold.lit, expected_lit, "cold lit width={width} room={room}");
+
+                sheet.reveal(width, room, false);
+                let laid = sheet.laid(width, wall, empty);
+                let max_top = laid.lines.len().saturating_sub(room.max(1));
+                let mut offsets = vec![0, max_top / 2, max_top];
+                offsets.sort_unstable();
+                offsets.dedup();
+                for target in offsets {
+                    let delta =
+                        isize::try_from(target).unwrap() - isize::try_from(sheet.top()).unwrap();
+                    sheet.scroll(delta, width, room, false);
+                    let warm = sheet.render_viewport(width, room, wall, empty);
+                    let expected_lines: Vec<Line<'static>> = laid
+                        .lines
+                        .iter()
+                        .skip(sheet.top())
+                        .take(room)
+                        .cloned()
+                        .collect();
+                    let shown = sheet.top()..sheet.top() + room;
+                    let expected_sinces: Vec<(usize, SystemTime)> = laid
+                        .sinces
+                        .iter()
+                        .copied()
+                        .filter(|(line, _)| shown.contains(line))
+                        .collect();
+                    let expected_lit = sheet.lit_index().map(|at| laid.entries[at].clone());
+                    assert_eq!(
+                        warm.lines,
+                        expected_lines,
+                        "warm width={width} room={room} top={}",
+                        sheet.top()
+                    );
+                    assert_eq!(
+                        warm.sinces,
+                        expected_sinces,
+                        "warm sinces width={width} room={room} top={}",
+                        sheet.top()
+                    );
+                    assert_eq!(
+                        warm.lit,
+                        expected_lit,
+                        "warm lit width={width} room={room} top={}",
+                        sheet.top()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_viewport_matches_laid_across_sheets_widths_and_scroll_offsets() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(7200);
+
+        let mut empty_flows = Sheet::<FlowEntry>::default();
+        assert_viewport_matches_laid(&mut empty_flows, &[8, 24, 60], &[0, 1, 5], wall, "no flows");
+
+        let mut queued = flow(
+            4,
+            "a-very-long-queued-worktree-name-that-wraps-across-lines",
+            FlowStatus::Queued,
+            300,
+        );
+        queued.detail = Some("#1 in queue waiting on capacity".to_owned());
+        let mut landing = flow(3, "landing-flow-name", FlowStatus::Running, 200);
+        landing.landing = true;
+        let mut flows = Sheet::default();
+        flows.set(sorted_flows(
+            vec![
+                flow(1, "paused-worktree-with-long-name", paused(), 100),
+                flow(2, "running-worktree", FlowStatus::Running, 150),
+                landing,
+                queued,
+                flow(5, "done-today", FlowStatus::Merged, 7100),
+            ],
+            wall,
+        ));
+        flows.light(2);
+        assert_viewport_matches_laid(&mut flows, &[12, 22, 48], &[0, 1, 4, 12], wall, "no flows");
+
+        let mut reviews = Sheet::default();
+        reviews.set(
+            sorted_reviews(vec![
+                review(101, ReviewStage::Findings, 6000),
+                review(102, ReviewStage::Findings, 6100),
+                review(103, ReviewStage::ReadyToPost, 6200),
+                review(104, ReviewStage::Posted, 6300),
+                review(105, ReviewStage::Acked, 6400),
+            ])
+            .into_iter()
+            .map(|saved| ReviewEntry {
+                saved,
+                worktree: None,
+            })
+            .collect(),
+        );
+        reviews.light(3);
+        assert_viewport_matches_laid(
+            &mut reviews,
+            &[10, 20, 44],
+            &[0, 2, 5, 16],
+            wall,
+            "no reviews",
+        );
+
+        let mut orchestrators = Sheet::default();
+        orchestrators.set(vec![
+            orchestrator(1, "alpha-workspace-with-long-name", Some(7000)),
+            orchestrator(2, "beta-workspace", Some(6500)),
+            orchestrator(3, "gamma-workspace", None),
+            orchestrator(4, "delta-workspace", Some(7150)),
+        ]);
+        orchestrators.light(1);
+        assert_viewport_matches_laid(
+            &mut orchestrators,
+            &[14, 30, 96],
+            &[0, 1, 3, 10],
+            wall,
+            "no orchestrators",
+        );
+    }
+
+    struct CountingEntry {
+        id: usize,
+        group: u8,
+        height: usize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Entry for CountingEntry {
+        type Key = usize;
+        type Group = u8;
+
+        fn key(&self) -> usize {
+            self.id
+        }
+
+        fn group(&self) -> u8 {
+            self.group
+        }
+
+        fn heading(group: u8) -> Option<&'static str> {
+            Some(match group {
+                0 => "First",
+                _ => "Second",
+            })
+        }
+
+        fn lines(&self, _width: usize, _wall: SystemTime) -> Vec<Line<'static>> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (0..self.height)
+                .map(|line| Line::raw(format!("entry-{}-{line}", self.id)))
+                .collect()
+        }
+
+        fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+            Some((
+                lines.start,
+                SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(self.id).unwrap()),
+            ))
+        }
+    }
+
+    #[test]
+    fn sheet_reuses_cached_geometry_until_entries_or_width_change() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || calls.load(std::sync::atomic::Ordering::Relaxed);
+        let make = |n: usize| -> Vec<CountingEntry> {
+            (0..n)
+                .map(|id| CountingEntry {
+                    id,
+                    group: u8::from(id >= n / 2),
+                    height: 2,
+                    calls: Arc::clone(&calls),
+                })
+                .collect()
+        };
+
+        let mut sheet = Sheet::default();
+        sheet.set(make(40));
+        assert_eq!(count(), 0, "set invalidates without eagerly laying out");
+
+        sheet.reveal(32, 6, true);
+        assert_eq!(count(), 40, "first reveal builds geometry once");
+
+        sheet.reveal(32, 6, true);
+        sheet.scroll(6, 32, 6, true);
+        sheet.scroll(-3, 32, 6, true);
+        assert!(sheet.geometry_at(32).entry_at(2).is_some());
+        assert!(sheet.pick(1, 32).is_some());
+        assert_eq!(
+            count(),
+            40,
+            "reveal, scroll, entry_at, and pick reuse cached geometry with zero Entry::lines calls"
+        );
+
+        let before_viewport = count();
+        let viewport = sheet.render_viewport(32, 6, SystemTime::UNIX_EPOCH, "");
+        assert_eq!(viewport.lines.len(), 6);
+        let formatted = count() - before_viewport;
+        assert!(
+            formatted <= 4,
+            "render_viewport formats only visible entries, got {formatted}"
+        );
+
+        let before_resize = count();
+        sheet.reveal(48, 6, true);
+        assert_eq!(
+            count() - before_resize,
+            40,
+            "changing width rebuilds geometry once"
+        );
+
+        let before_reset = count();
+        sheet.set(make(12));
+        assert_eq!(count(), before_reset, "set invalidates without rebuilding");
+        sheet.reveal(48, 6, true);
+        assert_eq!(
+            count() - before_reset,
+            12,
+            "next reveal rebuilds geometry for updated entries"
+        );
     }
 }

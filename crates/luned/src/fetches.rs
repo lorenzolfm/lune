@@ -128,6 +128,22 @@ impl Wake {
             )),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_wake() -> (Wake, impl FnOnce() -> Vec<(Dir, Said)>) {
+        let (tell, hearing) = mpsc::sync_channel(HEARD_MAX);
+        (Wake(tell), move || {
+            hearing
+                .try_iter()
+                .map(|heard| {
+                    let Heard::HeadMoved { dir, name } = heard else {
+                        panic!("expected a head movement");
+                    };
+                    (dir, name)
+                })
+                .collect()
+        })
+    }
 }
 
 pub fn follow(core: SyncSender<core::Command>, sweep: Duration) -> io::Result<Wake> {

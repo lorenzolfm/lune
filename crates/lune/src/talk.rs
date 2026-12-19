@@ -1,4 +1,5 @@
 use std::io::{self, Read as _};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -140,6 +141,59 @@ fn first(order: &[ProjectId], talk: ProjectId) -> Option<Vec<ProjectId>> {
     wanted.extend(order.iter().copied().filter(|id| *id != talk));
     assert_eq!(wanted.len(), order.len(), "a reorder keeps every project");
     Some(wanted)
+}
+
+#[derive(clap::Subcommand)]
+pub enum Action {
+    #[command(about = "List or edit Talk's overnight ship queue on this machine")]
+    Queue {
+        #[command(subcommand)]
+        change: Option<QueueChange>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum QueueChange {
+    #[command(about = "Ship these GitHub issue numbers tonight, subject to quota and disk limits")]
+    Add {
+        #[arg(
+            long,
+            value_name = "WORKTREE",
+            help = "Absolute path of the repository's main worktree"
+        )]
+        repo: String,
+        #[arg(required = true, value_name = "NUMBER")]
+        issues: Vec<NonZeroU32>,
+    },
+    #[command(about = "Remove an order by issue URL without stopping any flow")]
+    Remove { url: String },
+}
+
+impl Action {
+    pub fn run(&self, path: &Path) -> ExitCode {
+        use luned::talk::queue;
+        let Self::Queue { change } = self;
+        let result = match change {
+            None => queue::list(),
+            Some(QueueChange::Add { repo, issues }) => {
+                match luned::tasks::shared().block_on(crate::daemon::running(path)) {
+                    Ok(_daemon) => queue::add(repo, issues),
+                    Err(why) => Err(why.to_string()),
+                }
+            }
+            Some(QueueChange::Remove { url }) => queue::remove(url),
+        };
+        match result {
+            Ok(lines) => {
+                println!("{lines}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("lune: talk queue: {why}");
+                ExitCode::FAILURE
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

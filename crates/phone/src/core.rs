@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use lune_protocol::turn::{SessionId, Turn};
-use lune_protocol::watch::{HostVersion, VersionedHost, WatchedAfter};
+use lune_protocol::watch::{HostVersion, WatchedAfter};
 use tokio::net::UnixStream;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
@@ -48,14 +48,20 @@ pub trait Observer: Send + Sync {
     fn lost(&self, why: Explained);
 }
 
-struct Workers(Option<Runtime>);
+static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-impl Drop for Workers {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
+fn shared_handle(
+    slot: &Mutex<Option<Runtime>>,
+    build: impl FnOnce() -> Result<Runtime, Unanswered>,
+) -> Result<Handle, Unanswered> {
+    let mut guard = held(slot);
+    if let Some(runtime) = guard.as_ref() {
+        return Ok(runtime.handle().clone());
     }
+    let runtime = build()?;
+    let handle = runtime.handle().clone();
+    *guard = Some(runtime);
+    Ok(handle)
 }
 
 pub type Backoff = fn(failed: NonZeroU32, chance: u64) -> NonZeroDuration;
@@ -193,7 +199,6 @@ pub struct Core {
     handle: Handle,
     backoff: Backoff,
     watching: Mutex<Option<JoinHandle<()>>>,
-    _workers: Workers,
 }
 
 impl Drop for Core {
@@ -411,55 +416,28 @@ fn unreadable(why: &str) -> Explained {
     Explained::plain(format!("{why}, which the core does not read"))
 }
 
-enum WatchCall<T> {
-    Answered(T),
-    Unimplemented,
-    Failed(Explained),
-}
-
 async fn watch_at<T>(
     deadline: Instant,
     within: NonZeroDuration,
     asked: impl Future<Output = Result<Response<T>, Status>>,
-) -> WatchCall<T> {
+) -> Result<T, Explained> {
     match timeout_at(deadline, asked).await {
-        Ok(Ok(answer)) => WatchCall::Answered(answer.into_inner()),
-        Ok(Err(status)) if status.code() == Code::Unimplemented => WatchCall::Unimplemented,
-        Ok(Err(status)) => WatchCall::Failed(Explained::of(&status)),
-        Err(_) => WatchCall::Failed(Explained::watch_timeout(within.get())),
+        Ok(Ok(answer)) => Ok(answer.into_inner()),
+        Ok(Err(status)) => Err(Explained::of(&status)),
+        Err(_) => Err(Explained::watch_timeout(within.get())),
     }
-}
-
-async fn watch_legacy_at(
-    deadline: Instant,
-    within: NonZeroDuration,
-    daemon: &mut Daemon,
-    after: Option<HostVersion>,
-) -> Result<VersionedHost, Explained> {
-    let asked = api::WatchRequest {
-        after: after.map(HostVersion::to_api),
-        kept: None,
-        shown: true,
-    };
-    let host = match timeout_at(deadline, daemon.watch(asked)).await {
-        Ok(Ok(answer)) => answer.into_inner(),
-        Ok(Err(status)) => return Err(Explained::of(&status)),
-        Err(_) => return Err(Explained::watch_timeout(within.get())),
-    };
-    VersionedHost::of_api(Box::new(host)).map_err(unreadable)
 }
 
 impl Core {
     fn of(
         luned: String,
-        runtime: Runtime,
+        handle: Handle,
         patience: NonZeroDuration,
         backoff: Backoff,
         channel: impl FnOnce() -> Channel,
     ) -> Arc<Core> {
-        let handle = runtime.handle().clone();
         let channel = {
-            let _entered = runtime.enter();
+            let _entered = handle.enter();
             channel()
         };
         let daemon = DaemonClient::new(channel)
@@ -471,7 +449,6 @@ impl Core {
             handle,
             backoff,
             watching: Mutex::new(None),
-            _workers: Workers(Some(runtime)),
         })
     }
 
@@ -482,6 +459,10 @@ impl Core {
             .enable_all()
             .build()
             .map_err(|error| Unanswered::refused(format!("no runtime: {error}")))
+    }
+
+    fn shared_handle() -> Result<Handle, Unanswered> {
+        shared_handle(&RUNTIME, Core::runtime)
     }
 
     pub fn over_socket(
@@ -501,7 +482,7 @@ impl Core {
         let luned = luned.to_owned();
         Ok(Core::of(
             luned,
-            Core::runtime()?,
+            Core::shared_handle()?,
             patience,
             backoff,
             connect,
@@ -566,7 +547,7 @@ impl Core {
         let endpoint = tailnet(host)?;
         Ok(Core::of(
             tailnet_name(host)?,
-            Core::runtime()?,
+            Core::shared_handle()?,
             positive::ANSWER_WAIT,
             waits::again,
             move || endpoint.connect_lazy(),
@@ -814,6 +795,7 @@ impl Core {
             on: self::on(on),
             worktree,
             control: control.to_api().into(),
+            harness: None,
         };
         self.on_runtime(async move {
             rpc.unary(Refusals::Changes, |mut daemon| async move {
@@ -824,28 +806,31 @@ impl Core {
         })
         .await
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WatchMode {
-    Changes,
-    Legacy,
+    pub async fn need_done(&self, on: Option<String>, id: u32) -> Result<(), Unanswered> {
+        let rpc = self.rpc.clone();
+        let id =
+            NonZeroU32::new(id).ok_or_else(|| Unanswered::refused("a need has a positive id"))?;
+        let request = api::NeedDoneRequest {
+            id: id.get(),
+            on: self::on(on),
+        };
+        self.on_runtime(async move {
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.need_done(request).await
+                })
+                .await?;
+            lune_protocol::needs::confirmed(&reply, id).map_err(Unanswered::unread)
+        })
+        .await
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Poll {
     Immediate,
-    Long { after: HostVersion, mode: WatchMode },
-}
-
-enum PollOutcome {
-    Host {
-        host: VersionedHost,
-        mode: WatchMode,
-    },
-    Unchanged {
-        mode: WatchMode,
-    },
+    Long { after: HostVersion },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -881,7 +866,6 @@ enum Watch {
     Fresh,
     Heard {
         after: HostVersion,
-        mode: WatchMode,
         shown: Arc<Telling>,
     },
     Lost {
@@ -896,20 +880,12 @@ enum Watch {
 impl Watch {
     fn poll(&self) -> Poll {
         match self {
-            Watch::Heard { after, mode, .. } => Poll::Long {
-                after: *after,
-                mode: *mode,
-            },
+            Watch::Heard { after, .. } => Poll::Long { after: *after },
             Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => Poll::Immediate,
         }
     }
 
-    fn heard(
-        self,
-        after: HostVersion,
-        mode: WatchMode,
-        telling: Telling,
-    ) -> (Watch, Option<Arc<Telling>>) {
+    fn heard(self, after: HostVersion, telling: Telling) -> (Watch, Option<Arc<Telling>>) {
         let (shown, changed) = match self {
             Watch::Heard { shown, .. } if *shown == telling => (shown, false),
             Watch::Heard { .. } | Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => {
@@ -917,16 +893,7 @@ impl Watch {
             }
         };
         let told = changed.then(|| Arc::clone(&shown));
-        (Watch::Heard { after, mode, shown }, told)
-    }
-
-    fn unchanged(self, mode: WatchMode) -> Watch {
-        match self {
-            Watch::Heard { after, shown, .. } => Watch::Heard { after, mode, shown },
-            Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => {
-                unreachable!("an unchanged watch follows a long poll")
-            }
-        }
+        (Watch::Heard { after, shown }, told)
     }
 
     fn lost(self, why: Explained) -> BackedOff {
@@ -948,84 +915,21 @@ async fn poll_watch(
     deadline: Instant,
     patience: NonZeroDuration,
     poll: Poll,
-) -> Result<PollOutcome, Explained> {
-    match poll {
-        Poll::Immediate => {
-            let asked = api::WatchChangesRequest {
-                after: None,
-                waiter: api::ClientWaiter::Window.into(),
-            };
-            match watch_at(deadline, patience, daemon.watch_changes(asked)).await {
-                WatchCall::Answered(response) => {
-                    let host = response.read_host().map_err(unreadable)?;
-                    Ok(PollOutcome::Host {
-                        host,
-                        mode: WatchMode::Changes,
-                    })
-                }
-                WatchCall::Unimplemented => {
-                    let host = watch_legacy_at(deadline, patience, daemon, None).await?;
-                    Ok(PollOutcome::Host {
-                        host,
-                        mode: WatchMode::Legacy,
-                    })
-                }
-                WatchCall::Failed(why) => Err(why),
-            }
-        }
-        Poll::Long {
-            after,
-            mode: WatchMode::Changes,
-        } => {
-            let asked = api::WatchChangesRequest {
-                after: Some(after.to_api()),
-                waiter: api::ClientWaiter::Window.into(),
-            };
-            match watch_at(deadline, patience, daemon.watch_changes(asked)).await {
-                WatchCall::Answered(response) => {
-                    match response.read_after(after).map_err(unreadable)? {
-                        WatchedAfter::Host(host) => Ok(PollOutcome::Host {
-                            host,
-                            mode: WatchMode::Changes,
-                        }),
-                        WatchedAfter::Unchanged => Ok(PollOutcome::Unchanged {
-                            mode: WatchMode::Changes,
-                        }),
-                    }
-                }
-                WatchCall::Unimplemented => {
-                    let host = watch_legacy_at(deadline, patience, daemon, Some(after)).await?;
-                    if host.version() == after {
-                        Ok(PollOutcome::Unchanged {
-                            mode: WatchMode::Legacy,
-                        })
-                    } else {
-                        Ok(PollOutcome::Host {
-                            host,
-                            mode: WatchMode::Legacy,
-                        })
-                    }
-                }
-                WatchCall::Failed(why) => Err(why),
-            }
-        }
-        Poll::Long {
-            after,
-            mode: WatchMode::Legacy,
-        } => {
-            let host = watch_legacy_at(deadline, patience, daemon, Some(after)).await?;
-            if host.version() == after {
-                Ok(PollOutcome::Unchanged {
-                    mode: WatchMode::Legacy,
-                })
-            } else {
-                Ok(PollOutcome::Host {
-                    host,
-                    mode: WatchMode::Legacy,
-                })
-            }
-        }
+) -> Result<WatchedAfter, Explained> {
+    let after = match poll {
+        Poll::Immediate => None,
+        Poll::Long { after } => Some(after),
+    };
+    let asked = api::WatchChangesRequest {
+        after: after.map(HostVersion::to_api),
+        waiter: api::ClientWaiter::Window.into(),
+    };
+    let response = watch_at(deadline, patience, daemon.watch_changes(asked)).await?;
+    match after {
+        None => response.read_host().map(WatchedAfter::Host),
+        Some(after) => response.read_after(after),
     }
+    .map_err(unreadable)
 }
 
 async fn watched(
@@ -1045,9 +949,8 @@ async fn watched(
             woken.mark_unchanged();
         }
         let why = match poll_watch(&mut daemon, deadline, patience, poll).await {
-            Ok(PollOutcome::Host { host, mode }) => {
-                let (next, telling) =
-                    watch.heard(host.version(), mode, Telling::of(&luned, host.host()));
+            Ok(WatchedAfter::Host(host)) => {
+                let (next, telling) = watch.heard(host.version(), Telling::of(&luned, host.host()));
                 watch = next;
                 if let Some(telling) = telling {
                     observer.changed(telling);
@@ -1055,8 +958,7 @@ async fn watched(
                 sleep_until(asked_at + waits::PACE).await;
                 continue;
             }
-            Ok(PollOutcome::Unchanged { mode }) => {
-                watch = watch.unchanged(mode);
+            Ok(WatchedAfter::Unchanged) => {
                 sleep_until(asked_at + waits::PACE).await;
                 continue;
             }
@@ -1195,6 +1097,7 @@ impl Conversation {
         });
         Ok(Arc::new(Asking {
             listening,
+            stopped: watch::Sender::new(false),
             conversation: self,
             turn: turn.key(),
         }))
@@ -1370,6 +1273,7 @@ struct Listening {
 #[derive(uniffi::Object)]
 pub struct Asking {
     listening: tokio::sync::Mutex<Listening>,
+    stopped: watch::Sender<bool>,
     conversation: Arc<Conversation>,
     turn: u64,
 }
@@ -1384,10 +1288,31 @@ impl Asking {
         listening.over = true;
         self.talked().end(self.turn, ending);
     }
+
+    async fn told(&self, listening: &mut Listening, until: &str) -> Told {
+        let mut stopped = self.stopped.subscribe();
+        let why = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => {
+                listening.told.close();
+                format!("the phone stopped the turn before {until}")
+            }
+            told = listening.told.recv() => match told {
+                Some(told) => return told,
+                None => format!("the core's talk ended before {until}"),
+            },
+        };
+        let why = Explained::plain(why);
+        Told::Failed(Unanswered::InDoubt { why })
+    }
 }
 
 #[uniffi::export]
 impl Asking {
+    pub fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
     pub async fn arrived(&self) -> Result<(), Unanswered> {
         let mut listening = self.listening.lock().await;
         if listening.accepted {
@@ -1397,17 +1322,13 @@ impl Asking {
             let why = Explained::plain("the turn ended before luned took the words");
             return Err(Unanswered::InDoubt { why });
         }
-        let failed = match listening.told.recv().await {
-            Some(Told::Accepted) => {
+        let failed = match self.told(&mut listening, "luned took the words").await {
+            Told::Accepted => {
                 listening.accepted = true;
                 return Ok(());
             }
-            Some(Told::Failed(unanswered)) => unanswered,
-            None => {
-                let why = Explained::plain("the core's talk ended before luned took the words");
-                Unanswered::InDoubt { why }
-            }
-            Some(Told::Session(_) | Told::Step(_) | Told::Ended) => {
+            Told::Failed(unanswered) => unanswered,
+            Told::Session(_) | Told::Step(_) | Told::Ended => {
                 unreachable!("the core tells that luned took the words before what it heard")
             }
         };
@@ -1421,25 +1342,21 @@ impl Asking {
             if listening.over {
                 return Ok(None);
             }
-            let ended = match listening.told.recv().await {
-                Some(Told::Accepted) => {
+            let ended = match self.told(&mut listening, "the turn ended").await {
+                Told::Accepted => {
                     listening.accepted = true;
                     continue;
                 }
-                Some(Told::Session(session)) => {
+                Told::Session(session) => {
                     self.talked().heard(self.turn, Some(session));
                     continue;
                 }
-                Some(Told::Step(step)) => {
+                Told::Step(step) => {
                     self.talked().heard(self.turn, None);
                     return Ok(Some(step));
                 }
-                Some(Told::Ended) => Ok(None),
-                Some(Told::Failed(unanswered)) => Err(unanswered),
-                None => {
-                    let why = Explained::plain("the core's talk ended before the turn did");
-                    Err(Unanswered::InDoubt { why })
-                }
+                Told::Ended => Ok(None),
+                Told::Failed(unanswered) => Err(unanswered),
             };
             let ending = ended.as_ref().map_or_else(Ending::of, |_| Ending::Read);
             self.over(&mut listening, ending);
@@ -1564,7 +1481,7 @@ mod tests {
     async fn a_watch_deadline_explains_the_timeout_and_keeps_the_wait_duration() {
         let within = positive::ANSWER_WAIT;
         let pending = std::future::pending::<Result<Response<()>, Status>>();
-        let WatchCall::Failed(why) = watch_at(Instant::now(), within, pending).await else {
+        let Err(why) = watch_at(Instant::now(), within, pending).await else {
             panic!("a watch with no answer must reach its deadline")
         };
         assert!(why.summary.contains("timed out"));
@@ -1665,32 +1582,12 @@ mod tests {
         let telling = || Telling::of("nixos", &api::Host::default());
         let watch = Watch::Fresh;
         assert_eq!(watch.poll(), Poll::Immediate);
-        let (watch, shown) = watch.heard(version(1), WatchMode::Changes, telling());
+        let (watch, shown) = watch.heard(version(1), telling());
         assert_eq!(shown, Some(Arc::new(telling())));
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(1),
-                mode: WatchMode::Changes
-            }
-        );
-        let watch = watch.unchanged(WatchMode::Legacy);
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(1),
-                mode: WatchMode::Legacy
-            }
-        );
-        let (watch, shown) = watch.heard(version(2), WatchMode::Legacy, telling());
+        assert_eq!(watch.poll(), Poll::Long { after: version(1) });
+        let (watch, shown) = watch.heard(version(2), telling());
         assert_eq!(shown, None, "an unchanged model is not told twice");
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(2),
-                mode: WatchMode::Legacy
-            }
-        );
+        assert_eq!(watch.poll(), Poll::Long { after: version(2) });
 
         let first = watch.lost(Explained::plain("down"));
         assert_eq!(
@@ -1720,21 +1617,13 @@ mod tests {
             (other.tell(), other.failed().get()),
             (Some(&Explained::plain("other")), 1)
         );
-        let (watch, shown) = other
-            .wake()
-            .heard(version(3), WatchMode::Changes, telling());
+        let (watch, shown) = other.wake().heard(version(3), telling());
         assert_eq!(
             shown,
             Some(Arc::new(telling())),
             "even the same model as before brings Tree and Inbox back",
         );
-        assert_eq!(
-            watch.poll(),
-            Poll::Long {
-                after: version(3),
-                mode: WatchMode::Changes
-            }
-        );
+        assert_eq!(watch.poll(), Poll::Long { after: version(3) });
     }
 
     #[test]
@@ -1800,5 +1689,183 @@ mod tests {
                 "a gRPC Aborted from local luned still proves luned was reached and wakes the watch",
             );
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lune_phone_thread_count() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("comm"))
+                    .is_ok_and(|name| name.trim() == "lune-phone")
+            })
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lune_phone_threads_once_every_worker_is_up() -> usize {
+        lune_waits::eventually("every worker of the runtime is up", || {
+            let threads = lune_phone_thread_count();
+            (threads >= WORKERS).then_some(threads)
+        })
+    }
+
+    #[test]
+    fn all_cores_share_one_runtime_with_constant_workers() {
+        let patience = NonZeroDuration::new(Duration::from_millis(50)).unwrap();
+        let network_cores: Vec<_> = (0..crate::gather::MACHINES_MAX)
+            .map(|index| Core::new(&format!("host-{index}")).unwrap())
+            .collect();
+        let socket_cores: Vec<_> = (0..crate::gather::MACHINES_MAX)
+            .map(|index| {
+                Core::over_socket(
+                    &format!("sock-{index}"),
+                    PathBuf::from(format!("/nonexistent/lune-{index}.sock")),
+                    patience,
+                    waits::again,
+                )
+                .unwrap()
+            })
+            .collect();
+        let shared_id = network_cores[0].handle.id();
+        for core in network_cores.iter().chain(socket_cores.iter()) {
+            assert_eq!(core.handle.id(), shared_id);
+            assert_eq!(core.handle.metrics().num_workers(), WORKERS);
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(lune_phone_threads_once_every_worker_is_up(), WORKERS);
+
+        drop(network_cores);
+        drop(socket_cores);
+
+        let recreated: Vec<_> = (0..crate::gather::MACHINES_MAX)
+            .map(|index| Core::new(&format!("reconnect-{index}")).unwrap())
+            .collect();
+        for core in &recreated {
+            assert_eq!(core.handle.id(), shared_id);
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(lune_phone_threads_once_every_worker_is_up(), WORKERS);
+    }
+
+    #[test]
+    fn shared_runtime_failure_refuses_without_poisoning_retries() {
+        let slot = Mutex::new(None);
+        let refused = shared_handle(&slot, || Err(Unanswered::refused("no runtime: simulated")));
+        assert!(matches!(refused, Err(Unanswered::Refused { .. })));
+        assert!(held(&slot).is_none());
+
+        let first = shared_handle(&slot, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| Unanswered::refused(format!("no runtime: {error}")))
+        })
+        .unwrap();
+        let second = shared_handle(&slot, || {
+            Err(Unanswered::refused("cached runtime must not rebuild"))
+        })
+        .unwrap();
+        assert_eq!(first.id(), second.id());
+    }
+
+    #[test]
+    fn dropping_one_core_aborts_its_watch_while_another_keeps_running() {
+        use std::sync::mpsc as std_mpsc;
+
+        struct WatchProbe {
+            lost: Mutex<std_mpsc::Sender<()>>,
+            dropped: Mutex<Option<std_mpsc::Sender<()>>>,
+        }
+
+        impl Observer for WatchProbe {
+            fn changed(&self, _telling: Arc<Telling>) {}
+
+            fn lost(&self, _why: Explained) {
+                let _ = held(&self.lost).send(());
+            }
+        }
+
+        impl Drop for WatchProbe {
+            fn drop(&mut self) {
+                if let Some(sender) = held(&self.dropped).take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let patience = NonZeroDuration::new(Duration::from_millis(50)).unwrap();
+        let fast_backoff: Backoff = |_, _| NonZeroDuration::new(Duration::from_millis(20)).unwrap();
+        let first = Core::over_socket(
+            "first",
+            PathBuf::from("/nonexistent/lune-first.sock"),
+            patience,
+            fast_backoff,
+        )
+        .unwrap();
+        let second = Core::over_socket(
+            "second",
+            PathBuf::from("/nonexistent/lune-second.sock"),
+            patience,
+            fast_backoff,
+        )
+        .unwrap();
+        assert_eq!(first.handle.id(), second.handle.id());
+
+        let (first_lost_tx, first_lost_rx) = std_mpsc::channel();
+        let (first_drop_tx, first_drop_rx) = std_mpsc::channel();
+        first.watch(Arc::new(WatchProbe {
+            lost: Mutex::new(first_lost_tx),
+            dropped: Mutex::new(Some(first_drop_tx)),
+        }));
+
+        let (second_lost_tx, second_lost_rx) = std_mpsc::channel();
+        let (second_drop_tx, _second_drop_rx) = std_mpsc::channel();
+        second.watch(Arc::new(WatchProbe {
+            lost: Mutex::new(second_lost_tx),
+            dropped: Mutex::new(Some(second_drop_tx)),
+        }));
+
+        let () = lune_waits::heard(
+            "the first core's watch runs on the shared runtime",
+            &first_lost_rx,
+        );
+        let () = lune_waits::heard(
+            "the second core's watch runs on the shared runtime",
+            &second_lost_rx,
+        );
+
+        drop(first);
+        let () = lune_waits::heard("dropping the first core ends its watch", &first_drop_rx);
+
+        let rpc_result = second
+            .handle
+            .block_on(second.on_runtime(async { Ok(42_u32) }));
+        assert_eq!(rpc_result, Ok(42));
+        let brief = second.handle.block_on(second.talk_brief(None));
+        assert!(matches!(brief, Err(Unanswered::InDoubt { .. })));
+        assert!(
+            held(&second.watching)
+                .as_ref()
+                .is_some_and(|task| !task.is_finished()),
+            "second core watch must remain active on shared runtime"
+        );
+
+        let (restarted_lost_tx, restarted_lost_rx) = std_mpsc::channel();
+        let (restarted_drop_tx, restarted_drop_rx) = std_mpsc::channel();
+        second.watch(Arc::new(WatchProbe {
+            lost: Mutex::new(restarted_lost_tx),
+            dropped: Mutex::new(Some(restarted_drop_tx)),
+        }));
+        let () = lune_waits::heard(
+            "the second core watches again after the first is dropped",
+            &restarted_lost_rx,
+        );
+        second.stop();
+        let () = lune_waits::heard(
+            "stopping the second core ends its watch",
+            &restarted_drop_rx,
+        );
     }
 }

@@ -288,7 +288,7 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
 
     let down = cursor.motion(Motion::Down, &paged).unwrap();
     assert_eq!(down.pos(), Pos::new(1, 0));
-    assert_eq!(down.scroll_delta(), 0);
+    assert_eq!(down.scroll(), None);
     let right = cursor.motion(Motion::Right, &paged).unwrap();
     assert_eq!(right.pos(), Pos::new(1, 1));
     let left = cursor.motion(Motion::Left, &paged).unwrap();
@@ -333,7 +333,7 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     );
     assert_eq!(live.row_text(cursor.screen_pos().row), "row05 needle alpha");
 
-    cursor.start_selection(SelectionKind::Char);
+    cursor.toggle_selection(SelectionKind::Char);
     let jumped_next = cursor.search_next(&paged).unwrap().unwrap();
     sync_scroll(
         jumped_next.scroll_event(),
@@ -369,7 +369,8 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         &mut live,
     );
     assert!(live.scrollback.back() > 0);
-    let reset = cursor.to_bottom();
+    cursor.clear_selection();
+    let reset = cursor.motion(Motion::Bottom, &paged).unwrap();
     sync_scroll(reset.scroll_event(), reset.scrolled_back(), &mut live);
     assert_eq!(live.scrollback.back(), 0);
     assert_eq!(cursor.selection(), None);

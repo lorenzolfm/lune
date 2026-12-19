@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_diff::viewer::{
-    CommentAnchor, CommentBuffer, InlineComment, LOCAL_COMMENT_BODY_BYTES_MAX,
+    CommentAnchor, CommentBuffer, InlineComment, LOCAL_COMMENT_BODY_BYTES_MAX, LOCAL_COMMENTS_MAX,
 };
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
@@ -318,6 +319,18 @@ fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -
     (out, truncated)
 }
 
+pub const COMMENT_DELETED_NOTICE: &str = "comment deleted — press u to undo";
+pub const COMMENT_RESTORED_NOTICE: &str = "comment restored";
+pub const WORKTREE_COMMENTS_LIMIT_NOTICE: &str =
+    "Worktree limit reached. Send or delete notes in another worktree first.";
+
+#[must_use]
+pub fn comment_buffer_full_notice() -> String {
+    format!(
+        "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or d to delete"
+    )
+}
+
 #[derive(Debug)]
 pub enum CommentDialog {
     Browse {
@@ -331,6 +344,9 @@ pub enum CommentOutcome {
     Continue,
     Cancel,
     Changed,
+    Deleted,
+    Restored,
+    Notice(String),
 }
 
 impl CommentDialog {
@@ -378,10 +394,27 @@ impl CommentDialog {
                     KeyCode::Enter | KeyCode::Char('i') => {
                         *self = Self::draft(LocalDraft::Edit(selected.clone()));
                     }
-                    KeyCode::Delete if key.kind == KeyEventKind::Press => {
+                    KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                        if key.kind == KeyEventKind::Press =>
+                    {
                         let removed = comments.delete(selected.id());
                         assert!(removed);
-                        return CommentOutcome::Changed;
+                        return CommentOutcome::Deleted;
+                    }
+                    KeyCode::Char('u') if key.kind == KeyEventKind::Press => {
+                        match comments.undo_delete() {
+                            Ok(Some(id)) => {
+                                *snapshot = comments.clone();
+                                *cursor = snapshot
+                                    .comments()
+                                    .iter()
+                                    .position(|comment| comment.id() == id)
+                                    .expect("a restored comment is in the buffer");
+                                return CommentOutcome::Restored;
+                            }
+                            Ok(None) => {}
+                            Err(err) => return CommentOutcome::Notice(err.to_string()),
+                        }
                     }
                     _ => {}
                 }
@@ -415,8 +448,7 @@ impl CommentDialog {
                         Style::new().fg(moonlight::TEXT)
                     };
                     let label = format!(
-                        "{marker} {} {} · {}",
-                        note.id(),
+                        "{marker} {} · {}",
                         note.anchor().location_label(),
                         note.body()
                     );
@@ -425,14 +457,21 @@ impl CommentDialog {
                         style,
                     ));
                 }
-                lines.push(menu::keys_line(
-                    room.inner(),
+                let hints: &[(Hint, &str)] = if snapshot.can_undo() {
                     &[
                         (Hint::Enter, "Edit"),
-                        (Hint::Delete, "Delete"),
+                        (Hint::Char('d'), "Delete"),
+                        (Hint::Char('u'), "Undo"),
                         (Hint::Esc, "Cancel"),
-                    ],
-                ));
+                    ]
+                } else {
+                    &[
+                        (Hint::Enter, "Edit"),
+                        (Hint::Char('d'), "Delete"),
+                        (Hint::Esc, "Cancel"),
+                    ]
+                };
+                lines.push(menu::keys_line(room.inner(), hints));
                 room.draw(
                     buffer,
                     "Pending comments",
@@ -509,10 +548,7 @@ impl DraftEditor {
             EditorOutcome::Save(body) => body,
         };
         if !has_capacity {
-            self.error = Some(
-                "Worktree limit reached. Send or delete notes in another worktree first."
-                    .to_owned(),
-            );
+            self.error = Some(WORKTREE_COMMENTS_LIMIT_NOTICE.to_owned());
             return CommentOutcome::Continue;
         }
         let DraftTarget::LocalComment(draft) = &self.target else {
@@ -2295,23 +2331,13 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
         }
         rows.push(format_draft_ack_row(head, ack, active, width));
         if let Some(note) = ack.note_str() {
-            let note_width = width.saturating_sub(9).max(1);
-            let row_bg = if active {
-                moonlight::LIFTED
-            } else {
-                moonlight::INK
-            };
+            let bg = row_bg(active);
             let body_fg = if ack.is_posted() {
                 moonlight::MUTE
             } else {
                 moonlight::TEXT
             };
-            for wrapped in wrap_box_text(note, note_width).into_iter().take(4) {
-                rows.push(Line::from(vec![
-                    Span::styled("         ", Style::new().bg(row_bg)),
-                    Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
-                ]));
-            }
+            push_wrapped_body_rows(&mut rows, note, width, 4, bg, moonlight::on(body_fg, bg));
         }
         if active {
             selected_end_row = rows.len().saturating_sub(1);
@@ -2338,23 +2364,13 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
             }
             rows.push(format_thread_reply_row(reply, active, width));
             if let Some(body) = reply.body_str() {
-                let note_width = width.saturating_sub(9).max(1);
-                let row_bg = if active {
-                    moonlight::LIFTED
-                } else {
-                    moonlight::INK
-                };
+                let bg = row_bg(active);
                 let body_fg = if reply.is_posted() {
                     moonlight::MUTE
                 } else {
                     moonlight::TEXT
                 };
-                for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
-                    rows.push(Line::from(vec![
-                        Span::styled("         ", Style::new().bg(row_bg)),
-                        Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
-                    ]));
-                }
+                push_wrapped_body_rows(&mut rows, body, width, 4, bg, moonlight::on(body_fg, bg));
             }
             if active {
                 selected_end_row = rows.len().saturating_sub(1);
@@ -2395,40 +2411,31 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
                 }
                 rows.push(format_finding_header_row(finding, active, width));
                 if let Some(body) = finding.body_str() {
-                    let note_width = width.saturating_sub(9).max(1);
-                    let row_bg = if active {
-                        moonlight::LIFTED
-                    } else {
-                        moonlight::INK
-                    };
+                    let bg = row_bg(active);
                     let body_fg = if finding.is_terminal() {
                         moonlight::MUTE
                     } else {
                         moonlight::TEXT
                     };
-                    for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
-                        rows.push(Line::from(vec![
-                            Span::styled("         ", Style::new().bg(row_bg)),
-                            Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
-                        ]));
-                    }
+                    push_wrapped_body_rows(
+                        &mut rows,
+                        body,
+                        width,
+                        4,
+                        bg,
+                        moonlight::on(body_fg, bg),
+                    );
                 }
                 if let Some(url) = finding.issue_url() {
-                    let url_width = width.saturating_sub(9).max(1);
-                    let row_bg = if active {
-                        moonlight::LIFTED
-                    } else {
-                        moonlight::INK
-                    };
-                    for wrapped in wrap_box_text(&format!("Issue: {}", url.url()), url_width)
-                        .into_iter()
-                        .take(2)
-                    {
-                        rows.push(Line::from(vec![
-                            Span::styled("         ", Style::new().bg(row_bg)),
-                            Span::styled(wrapped, Style::new().fg(moonlight::GREEN).bg(row_bg)),
-                        ]));
-                    }
+                    let bg = row_bg(active);
+                    push_wrapped_body_rows(
+                        &mut rows,
+                        &format!("Issue: {}", url.url()),
+                        width,
+                        2,
+                        bg,
+                        Style::new().fg(moonlight::GREEN).bg(bg),
+                    );
                 }
                 if active {
                     selected_end_row = rows.len().saturating_sub(1);
@@ -2572,137 +2579,80 @@ fn format_draft_ack_row(
     Line::from(spans)
 }
 
-fn format_thread_reply_row(reply: &ThreadReply, active: bool, width: usize) -> Line<'static> {
-    let bg = if active {
+const fn row_bg(active: bool) -> Color {
+    if active {
         moonlight::LIFTED
     } else {
         moonlight::INK
-    };
-    let marker = if active { " ▸ " } else { "   " };
-    let (checkbox, check_color) = if reply.is_posted() {
-        ("[✓]", moonlight::GREEN)
-    } else if reply.is_picked() {
-        ("[x]", ACCENT)
-    } else {
-        ("[ ]", moonlight::MUTE)
-    };
-    let loc = format!(" {}  {}", reply.id(), reply.location_label());
-    let (status_label, status_color) = match reply.status() {
-        ThreadStatus::Addressed => (" [addressed]", moonlight::GREEN),
-        ThreadStatus::Answered => (" [answered]", moonlight::CYAN),
-        ThreadStatus::Ignored => (" [ignored]", moonlight::YELLOW),
-        ThreadStatus::Open => (" [open]", moonlight::MUTE),
-    };
-    let mut outcome_badges: Vec<(&'static str, Color)> = vec![(status_label, status_color)];
-    if reply.is_posted() {
-        outcome_badges.push((" [posted]", moonlight::GREEN));
     }
-    if reply.is_edited() {
-        outcome_badges.push((" [edited]", moonlight::CYAN));
-    }
-    let badge_width: usize = outcome_badges.iter().map(|(text, _)| text.width()).sum();
-    let fixed_width = marker.width() + checkbox.width() + loc.width() + badge_width + 2;
-    let reason_room = width.saturating_sub(fixed_width);
-    let reason = if reason_room > 0 {
-        format!(
-            "  {}",
-            sidebar::cut(reply.reason().as_str().trim(), reason_room)
-        )
-    } else {
-        String::new()
-    };
-    let text_fg = if reply.is_posted() || !reply.is_picked() {
-        moonlight::MUTE
-    } else {
-        moonlight::TEXT
-    };
-    let mut spans = vec![
-        Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
-        Span::styled(
-            checkbox,
-            moonlight::on(check_color, bg).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            loc,
-            moonlight::on(if active { ACCENT } else { moonlight::BLUE }, bg).add_modifier(
-                if active {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                },
-            ),
-        ),
-    ];
-    for (badge, color) in outcome_badges {
-        spans.push(Span::styled(badge, moonlight::on(color, bg)));
-    }
-    if !reason.is_empty() {
-        spans.push(Span::styled(reason, moonlight::on(text_fg, bg)));
-    }
-    Line::from(spans)
 }
 
-fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize) -> Line<'static> {
-    let bg = if active {
-        moonlight::LIFTED
-    } else {
-        moonlight::INK
-    };
-    let marker = if active { " ▸ " } else { "   " };
-    let (checkbox, check_color) = if finding.is_terminal() {
+fn push_wrapped_body_rows(
+    rows: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    max_lines: usize,
+    bg: Color,
+    text_style: Style,
+) {
+    let wrap_width = width.saturating_sub(9).max(1);
+    for wrapped in wrap_box_text(text, wrap_width).into_iter().take(max_lines) {
+        rows.push(Line::from(vec![
+            Span::styled("         ", Style::new().bg(bg)),
+            Span::styled(wrapped, text_style),
+        ]));
+    }
+}
+
+struct SelectableHeaderRow<'a> {
+    loc: String,
+    skill_badge: Option<String>,
+    outcome_badges: Vec<(Cow<'static, str>, Color)>,
+    trailing: &'a str,
+    done: bool,
+    picked: bool,
+    active: bool,
+    width: usize,
+}
+
+fn format_selectable_header_row(row: SelectableHeaderRow<'_>) -> Line<'static> {
+    let bg = row_bg(row.active);
+    let marker = if row.active { " ▸ " } else { "   " };
+    let (checkbox, check_color) = if row.done {
         ("[✓]", moonlight::GREEN)
-    } else if finding.is_picked() {
+    } else if row.picked {
         ("[x]", ACCENT)
     } else {
         ("[ ]", moonlight::MUTE)
     };
-    let loc = format!(" {}  {}", finding.id(), finding.location_label());
-    let raw_skill = format!(" ({})", finding.skill());
-    let mut outcome_badges: Vec<(String, Color)> = Vec::new();
-    if let Some(sha) = finding.fixed_sha() {
-        outcome_badges.push((format!(" [fixed in {}]", short_sha(sha)), moonlight::GREEN));
-    }
-    if let Some(reason) = finding.not_fixed_reason() {
-        outcome_badges.push((
-            format!(" [not fixed: {}]", sidebar::cut(reason.as_str(), 32)),
-            moonlight::YELLOW,
-        ));
-    }
-    if finding.is_posted() {
-        outcome_badges.push((" [posted]".to_owned(), moonlight::GREEN));
-    }
-    if let Some(url) = finding.issue_url() {
-        outcome_badges.push((
-            format!(" [filed: {}]", url.issue_number()),
-            moonlight::GREEN,
-        ));
-    }
-    if finding.is_edited() {
-        outcome_badges.push((" [edited]".to_owned(), moonlight::CYAN));
-    }
-
-    let badge_width: usize = outcome_badges.iter().map(|(text, _)| text.width()).sum();
-    let fixed_width = marker.width() + checkbox.width() + loc.width() + badge_width;
-    let skill_room = width.saturating_sub(fixed_width);
-    let skill_cap = (width / 3).max(16).min(skill_room);
-    let skill_badge = if raw_skill.width() > skill_cap && skill_cap >= 4 {
-        sidebar::cut(&raw_skill, skill_cap)
-    } else if raw_skill.width() <= skill_room {
-        raw_skill
-    } else {
-        String::new()
+    let badge_width: usize = row
+        .outcome_badges
+        .iter()
+        .map(|(text, _)| text.width())
+        .sum();
+    let fixed_width = marker.width() + checkbox.width() + row.loc.width() + badge_width;
+    let skill_badge = match row.skill_badge {
+        Some(raw_skill) => {
+            let skill_room = row.width.saturating_sub(fixed_width);
+            let skill_cap = (row.width / 3).max(16).min(skill_room);
+            if raw_skill.width() > skill_cap && skill_cap >= 4 {
+                sidebar::cut(&raw_skill, skill_cap)
+            } else if raw_skill.width() <= skill_room {
+                raw_skill
+            } else {
+                String::new()
+            }
+        }
+        None => String::new(),
     };
     let prefix_width = fixed_width + skill_badge.width() + 2;
-    let summary_room = width.saturating_sub(prefix_width);
-    let summary = if summary_room > 0 {
-        format!(
-            "  {}",
-            sidebar::cut(finding.summary().as_str().trim(), summary_room)
-        )
+    let trailing_room = row.width.saturating_sub(prefix_width);
+    let trailing = if trailing_room > 0 {
+        format!("  {}", sidebar::cut(row.trailing.trim(), trailing_room))
     } else {
         String::new()
     };
-    let text_fg = if finding.is_terminal() || !finding.is_picked() {
+    let text_fg = if row.done || !row.picked {
         moonlight::MUTE
     } else {
         moonlight::TEXT
@@ -2714,9 +2664,9 @@ fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize
             moonlight::on(check_color, bg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            loc,
-            moonlight::on(if active { ACCENT } else { moonlight::BLUE }, bg).add_modifier(
-                if active {
+            row.loc,
+            moonlight::on(if row.active { ACCENT } else { moonlight::BLUE }, bg).add_modifier(
+                if row.active {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
@@ -2730,13 +2680,80 @@ fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize
             moonlight::on(moonlight::MUTE, bg),
         ));
     }
-    for (badge, color) in outcome_badges {
+    for (badge, color) in row.outcome_badges {
         spans.push(Span::styled(badge, moonlight::on(color, bg)));
     }
-    if !summary.is_empty() {
-        spans.push(Span::styled(summary, moonlight::on(text_fg, bg)));
+    if !trailing.is_empty() {
+        spans.push(Span::styled(trailing, moonlight::on(text_fg, bg)));
     }
     Line::from(spans)
+}
+
+fn format_thread_reply_row(reply: &ThreadReply, active: bool, width: usize) -> Line<'static> {
+    let (status_label, status_color) = match reply.status() {
+        ThreadStatus::Addressed => (" [addressed]", moonlight::GREEN),
+        ThreadStatus::Answered => (" [answered]", moonlight::CYAN),
+        ThreadStatus::Ignored => (" [ignored]", moonlight::YELLOW),
+        ThreadStatus::Open => (" [open]", moonlight::MUTE),
+    };
+    let mut outcome_badges = vec![(Cow::Borrowed(status_label), status_color)];
+    if reply.is_posted() {
+        outcome_badges.push((Cow::Borrowed(" [posted]"), moonlight::GREEN));
+    }
+    if reply.is_edited() {
+        outcome_badges.push((Cow::Borrowed(" [edited]"), moonlight::CYAN));
+    }
+    format_selectable_header_row(SelectableHeaderRow {
+        loc: format!(" {}  {}", reply.id(), reply.location_label()),
+        skill_badge: None,
+        outcome_badges,
+        trailing: reply.reason().as_str(),
+        done: reply.is_posted(),
+        picked: reply.is_picked(),
+        active,
+        width,
+    })
+}
+
+fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize) -> Line<'static> {
+    let mut outcome_badges = Vec::new();
+    if let Some(sha) = finding.fixed_sha() {
+        outcome_badges.push((
+            Cow::Owned(format!(" [fixed in {}]", short_sha(sha))),
+            moonlight::GREEN,
+        ));
+    }
+    if let Some(reason) = finding.not_fixed_reason() {
+        outcome_badges.push((
+            Cow::Owned(format!(
+                " [not fixed: {}]",
+                sidebar::cut(reason.as_str(), 32)
+            )),
+            moonlight::YELLOW,
+        ));
+    }
+    if finding.is_posted() {
+        outcome_badges.push((Cow::Borrowed(" [posted]"), moonlight::GREEN));
+    }
+    if let Some(url) = finding.issue_url() {
+        outcome_badges.push((
+            Cow::Owned(format!(" [filed: {}]", url.issue_number())),
+            moonlight::GREEN,
+        ));
+    }
+    if finding.is_edited() {
+        outcome_badges.push((Cow::Borrowed(" [edited]"), moonlight::CYAN));
+    }
+    format_selectable_header_row(SelectableHeaderRow {
+        loc: format!(" {}  {}", finding.id(), finding.location_label()),
+        skill_badge: Some(format!(" ({})", finding.skill())),
+        outcome_badges,
+        trailing: finding.summary().as_str(),
+        done: finding.is_terminal(),
+        picked: finding.is_picked(),
+        active,
+        width,
+    })
 }
 
 #[must_use]
@@ -3151,6 +3168,139 @@ mod tests {
         assert!(rendered.width() <= 100, "row overflowed width: {rendered}");
         assert!(rendered.contains("[edited]"), "{rendered}");
         assert!(rendered.contains("check bounds"), "{rendered}");
+    }
+
+    #[test]
+    fn finding_header_row_omits_skill_and_summary_on_narrow_width() {
+        let finding = sample_finding("draft");
+        let line = format_finding_header_row(&finding, false, 20);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!rendered.contains("thermo-nuclear-review"), "{rendered}");
+        assert!(!rendered.contains("check bounds"), "{rendered}");
+    }
+
+    #[test]
+    fn thread_reply_row_truncates_reason_and_renders_checkbox_states() {
+        let head = GitOid::parse(&"c".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{
+                "head_sha": "{head}",
+                "next_step": "reply",
+                "findings": [],
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/lib.rs","line":10,"status":"addressed","reason":"a very long explanation that must be truncated to fit within the pane width","body":"thanks","picked":true,"edited":true}},
+                    {{"id":"r2","comment_id":102,"path":"src/lib.rs","line":20,"status":"open","reason":"still waiting on clarification","body":"please confirm","picked":false}},
+                    {{"id":"r3","comment_id":103,"path":"src/lib.rs","line":30,"status":"answered","reason":"explained in commit","body":"done","posted_url":"https://github.com/acme/widget/pull/42#discussion_r103"}}
+                ]
+            }}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        let replies = report.thread_replies();
+
+        let picked_line = format_thread_reply_row(&replies[0], false, 60);
+        let picked_rendered: String = picked_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            picked_rendered.width() <= 60,
+            "row overflowed width: {picked_rendered}"
+        );
+        assert!(picked_rendered.contains("[x]"), "{picked_rendered}");
+        assert!(picked_rendered.contains("[addressed]"), "{picked_rendered}");
+        assert!(picked_rendered.contains("[edited]"), "{picked_rendered}");
+        assert!(
+            !picked_rendered.contains("within the pane width"),
+            "{picked_rendered}"
+        );
+        assert_eq!(
+            picked_line.spans.last().unwrap().style,
+            moonlight::on(moonlight::TEXT, moonlight::INK)
+        );
+
+        let narrow_line = format_thread_reply_row(&replies[0], false, 20);
+        let narrow_rendered: String = narrow_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            !narrow_rendered.contains("a very long"),
+            "{narrow_rendered}"
+        );
+
+        let unpicked_line = format_thread_reply_row(&replies[1], false, 100);
+        let unpicked_rendered: String = unpicked_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(unpicked_rendered.contains("[ ]"), "{unpicked_rendered}");
+        assert!(unpicked_rendered.contains("[open]"), "{unpicked_rendered}");
+        assert_eq!(
+            unpicked_line.spans.last().unwrap().style,
+            moonlight::on(moonlight::MUTE, moonlight::INK)
+        );
+
+        let posted_line = format_thread_reply_row(&replies[2], true, 100);
+        let posted_rendered: String = posted_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(posted_rendered.starts_with(" ▸ [✓]"), "{posted_rendered}");
+        assert!(posted_rendered.contains("[answered]"), "{posted_rendered}");
+        assert!(posted_rendered.contains("[posted]"), "{posted_rendered}");
+        assert_eq!(
+            posted_line.spans.last().unwrap().style,
+            moonlight::on(moonlight::MUTE, moonlight::LIFTED)
+        );
+    }
+
+    #[test]
+    fn wrapped_body_rows_caps_lines_indents_nine_spaces_and_preserves_style() {
+        let mut body_rows = Vec::new();
+        let body_style = moonlight::on(moonlight::TEXT, moonlight::INK);
+        push_wrapped_body_rows(
+            &mut body_rows,
+            "line1\nline2\nline3\nline4\nline5\nline6",
+            40,
+            4,
+            moonlight::INK,
+            body_style,
+        );
+        assert_eq!(body_rows.len(), 4);
+        for (idx, line) in body_rows.iter().enumerate() {
+            assert_eq!(line.spans.len(), 2);
+            assert_eq!(line.spans[0].content.as_ref(), "         ");
+            assert_eq!(line.spans[0].style, Style::new().bg(moonlight::INK));
+            assert_eq!(line.spans[1].content.as_ref(), format!("line{}", idx + 1));
+            assert_eq!(line.spans[1].style, body_style);
+        }
+
+        let mut url_rows = Vec::new();
+        let url_style = Style::new().fg(moonlight::GREEN).bg(moonlight::LIFTED);
+        push_wrapped_body_rows(
+            &mut url_rows,
+            "Issue: https://github.com/acme/widget/issues/1234567890",
+            25,
+            2,
+            moonlight::LIFTED,
+            url_style,
+        );
+        assert_eq!(url_rows.len(), 2);
+        for line in &url_rows {
+            assert_eq!(line.spans.len(), 2);
+            assert_eq!(line.spans[0].content.as_ref(), "         ");
+            assert_eq!(line.spans[0].style, Style::new().bg(moonlight::LIFTED));
+            assert_eq!(line.spans[1].style, url_style);
+        }
+
+        let mut narrow_rows = Vec::new();
+        push_wrapped_body_rows(&mut narrow_rows, "abcd", 5, 4, moonlight::INK, body_style);
+        assert_eq!(narrow_rows.len(), 4);
+        assert_eq!(narrow_rows[0].spans[1].content.as_ref(), "a");
     }
 
     fn sync_from_disk(pane: &mut FindingsPane, target: FindingsSyncTarget, force: bool) -> bool {
@@ -3645,5 +3795,73 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         pane.draw(&mut buffer, area);
         moonlight::assert_buffer_contrast(&buffer, "review_findings loaded pane");
+    }
+
+    #[test]
+    fn comment_dialog_browse_supports_delete_keys_undo_and_omits_raw_note_ids() {
+        use lune_diff::patch::FilePath;
+        use lune_diff::viewer::{CommentSide, ExcerptText, LineRange};
+
+        let mut comments = CommentBuffer::new();
+        for (line, body) in [(10, "first note"), (20, "second note"), (30, "third note")] {
+            let anchor = CommentAnchor::new(
+                FilePath::parse("src/lib.rs").unwrap(),
+                LineRange::single(line),
+                CommentSide::Right,
+                ExcerptText::new(format!("let x = {line};")).unwrap(),
+            );
+            comments.add(anchor, body).unwrap();
+        }
+
+        let mut dialog = CommentDialog::browse(&comments).unwrap();
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buffer = Buffer::empty(area);
+        dialog.draw(&mut buffer, area);
+        let screen: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("src/lib.rs:10 · first note"), "{screen}");
+        assert!(
+            !screen.contains("C1"),
+            "raw note id must not appear:\n{screen}"
+        );
+        assert!(
+            !screen.contains("C2"),
+            "raw note id must not appear:\n{screen}"
+        );
+
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Char('d')), &mut comments, true),
+            CommentOutcome::Deleted
+        ));
+        assert_eq!(comments.len(), 2);
+
+        let mut dialog = CommentDialog::browse(&comments).unwrap();
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Backspace), &mut comments, true),
+            CommentOutcome::Deleted
+        ));
+        assert_eq!(comments.len(), 1);
+
+        let mut dialog = CommentDialog::browse(&comments).unwrap();
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Char('u')), &mut comments, true),
+            CommentOutcome::Restored
+        ));
+        assert_eq!(comments.len(), 2);
+        assert!(
+            matches!(dialog, CommentDialog::Browse { cursor: 0, .. }),
+            "the cursor lands on the restored comment"
+        );
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Delete), &mut comments, true),
+            CommentOutcome::Deleted
+        ));
+        assert_eq!(comments.len(), 1);
     }
 }

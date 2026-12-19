@@ -1,10 +1,13 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::mem;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,67 +16,242 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::watch as tokio_watch;
 
+use crate::statuses::SOURCE_AGENTS_MAX;
 use crate::{log, process};
 
 pub const SETTLE: Duration = Duration::from_millis(25);
 
 pub(crate) const SETTLE_MAX: Duration = Duration::from_millis(250);
 
-const _: () = assert!(SETTLE.as_millis() < SETTLE_MAX.as_millis());
+pub const RECONCILE: Duration = Duration::from_mins(1);
 
-pub fn watch<T: 'static>(
-    name: &str,
-    dir: PathBuf,
-    mode: RecursiveMode,
-    wanted: fn(&Path) -> bool,
-    sweep: Duration,
-    read: impl FnMut() -> T + Send + 'static,
-    tell: impl FnMut(T) -> bool + Send + 'static,
-) -> io::Result<()> {
-    watch_ending(name, dir, mode, wanted, sweep, read, |_| Vec::new(), tell)
+const ANCHOR_TRIES_MAX: usize = 8;
+
+const _: () = assert!(SETTLE.as_millis() < SETTLE_MAX.as_millis());
+const _: () = assert!(!RECONCILE.is_zero());
+const _: () = assert!(ANCHOR_TRIES_MAX > 0);
+
+#[derive(Default)]
+pub struct Repairs {
+    last: Option<Instant>,
+}
+
+impl Repairs {
+    pub fn defer(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < crate::SWEEP)
+        {
+            return true;
+        }
+        self.last = Some(now);
+        false
+    }
+}
+
+pub enum Target {
+    Directory(PathBuf),
+    Files {
+        dir: PathBuf,
+        names: &'static [&'static str],
+    },
 }
 
 pub fn watch_ending<T: 'static>(
     name: &str,
-    dir: PathBuf,
-    mode: RecursiveMode,
-    wanted: fn(&Path) -> bool,
+    primary: Target,
+    extra: Option<Target>,
     sweep: Duration,
-    mut read: impl FnMut() -> T + Send + 'static,
+    mut read: impl FnMut() -> (T, bool) + Send + 'static,
     pids: fn(&T) -> Vec<u32>,
     mut tell: impl FnMut(T) -> bool + Send + 'static,
 ) -> io::Result<()> {
+    assert!(!sweep.is_zero());
     let (changed, heard) = mpsc::sync_channel(1);
     let mut ends = Ends::new(changed.clone());
-    let mut read = move || {
-        let found = read();
+    let mut primary = TargetWatch::new(primary);
+    let mut extra = extra.map(TargetWatch::new);
+    let idle = sweep.max(RECONCILE);
+    let mut scan = move || {
+        let watched = primary.sync(&changed);
+        let extra_watched = extra.as_mut().is_none_or(|extra| extra.sync(&changed));
+        let (found, retry) = read();
         ends.hear(&pids(&found));
-        found
+        if !tell(found) {
+            return None;
+        }
+        if watched && extra_watched && ends.all_watched() && !retry {
+            Some(idle)
+        } else {
+            Some(sweep)
+        }
     };
-    let mut troubles = Troubles::default();
-    let mut watcher = watching(&dir, mode, wanted, &changed, &mut troubles);
-    troubles.done();
-    if !tell(read()) {
+    let Some(mut wait) = scan() else {
         return Ok(());
-    }
+    };
     thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
             loop {
-                if watcher.is_none() {
-                    watcher = watching(&dir, mode, wanted, &changed, &mut troubles);
-                    troubles.done();
-                }
-                match heard.recv_timeout(sweep) {
+                assert!(wait >= sweep);
+                match heard.recv_timeout(wait) {
                     Ok(()) => settle(&heard),
-                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                if !tell(read()) {
+                let Some(next) = scan() else {
                     return;
-                }
+                };
+                wait = next;
             }
         })?;
     Ok(())
+}
+
+struct TargetWatch {
+    target: Target,
+    attached: Option<Attachment>,
+    troubles: Troubles,
+}
+
+struct Attachment {
+    anchor: Anchor,
+    _watcher: RecommendedWatcher,
+    invalid: Arc<AtomicBool>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Anchor {
+    dir: PathBuf,
+    child: Option<OsString>,
+    device: u64,
+    inode: u64,
+}
+
+impl Target {
+    fn anchor(&self) -> io::Result<Option<Anchor>> {
+        let target = match self {
+            Self::Directory(dir) | Self::Files { dir, .. } => dir,
+        };
+        let mut child = None;
+        for dir in target.ancestors() {
+            match fs::metadata(dir) {
+                Ok(meta) if meta.is_dir() => {
+                    return Ok(Some(Anchor {
+                        dir: dir.to_owned(),
+                        child,
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                    }));
+                }
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+                Ok(_) | Err(_) => {}
+            }
+            if matches!(self, Self::Directory(_)) || dir.is_symlink() {
+                return Ok(None);
+            }
+            let Some(name) = dir.file_name() else {
+                return Ok(None);
+            };
+            child = Some(name.to_owned());
+        }
+        Ok(None)
+    }
+
+    fn covered(&self, anchor: &Anchor) -> bool {
+        if anchor.dir.is_symlink() {
+            return false;
+        }
+        match self {
+            Self::Files { dir, names } if anchor.child.is_none() => {
+                names.iter().all(|name| !dir.join(name).is_symlink())
+            }
+            _ => true,
+        }
+    }
+}
+
+impl TargetWatch {
+    fn new(target: Target) -> Self {
+        if let Target::Files { names, .. } = &target {
+            assert_ne!(names.len(), 0);
+            assert!(names.iter().all(|name| is_entry_name(name)));
+        }
+        Self {
+            target,
+            attached: None,
+            troubles: Troubles::default(),
+        }
+    }
+
+    fn sync(&mut self, changed: &SyncSender<()>) -> bool {
+        let result = self.attach(changed);
+        self.troubles.done();
+        result
+    }
+
+    fn attach(&mut self, changed: &SyncSender<()>) -> bool {
+        let mut previous = self.attached.take();
+        for attempt in 0..=ANCHOR_TRIES_MAX {
+            let anchor = match self.target.anchor() {
+                Ok(Some(anchor)) => anchor,
+                Ok(None) => return false,
+                Err(error) => {
+                    self.troubles
+                        .say(format!("finding a directory to watch: {error}"));
+                    return false;
+                }
+            };
+            if let Some(attached) = previous.take()
+                && attached.anchor == anchor
+                && !attached.invalid.load(Ordering::Acquire)
+            {
+                self.attached = Some(attached);
+                return self.target.covered(&anchor);
+            }
+            if attempt == ANCHOR_TRIES_MAX {
+                return false;
+            }
+            let names = match self.target {
+                Target::Files { names, .. } => Some(names),
+                Target::Directory(_) => None,
+            };
+            let child = anchor.child.clone();
+            let wanted = move |path: &Path| match &child {
+                Some(name) => path.file_name() == Some(name.as_os_str()),
+                None => names.is_none_or(|names| {
+                    path.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|name| names.contains(&name))
+                }),
+            };
+            let invalid = Arc::new(AtomicBool::new(false));
+            match watcher(
+                &anchor.dir,
+                RecursiveMode::NonRecursive,
+                wanted,
+                changed.clone(),
+                Arc::clone(&invalid),
+            ) {
+                Ok(watcher) => {
+                    previous = Some(Attachment {
+                        anchor,
+                        _watcher: watcher,
+                        invalid,
+                    });
+                }
+                Err(error) if missing(&error) => {}
+                Err(error) => {
+                    self.troubles.say(format!(
+                        "{} is read on the sweep alone: {error}",
+                        anchor.dir.display()
+                    ));
+                    return false;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub fn watching(
@@ -83,7 +261,7 @@ pub fn watching(
     changed: &SyncSender<()>,
     troubles: &mut Troubles,
 ) -> Option<RecommendedWatcher> {
-    match watcher(dir, mode, wanted, changed.clone()) {
+    match watcher(dir, mode, wanted, changed.clone(), Arc::default()) {
         Ok(watcher) => Some(watcher),
         Err(error) if missing(&error) => None,
         Err(error) => {
@@ -99,12 +277,22 @@ pub fn watching(
 fn watcher(
     dir: &Path,
     mode: RecursiveMode,
-    wanted: fn(&Path) -> bool,
+    wanted: impl Fn(&Path) -> bool + Send + 'static,
     changed: SyncSender<()>,
+    invalid: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
+    let root = dir.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if event.is_ok_and(|event| !worth_a_read(&event, wanted)) {
-            return;
+        match event {
+            Ok(event) if event.need_rescan() => invalid.store(true, Ordering::Release),
+            Ok(event) if event.kind.is_access() => return,
+            Ok(event) if event.paths.contains(&root) => invalid.store(true, Ordering::Release),
+            Ok(event) if event.paths.is_empty() || event.paths.iter().any(|path| wanted(path)) => {}
+            Ok(_) => return,
+            Err(error) => {
+                invalid.store(true, Ordering::Release);
+                log::say(&format!("watching {}: {error}", root.display()));
+            }
         }
         wake(&changed);
     })?;
@@ -118,9 +306,15 @@ fn wake(changed: &SyncSender<()>) {
     }
 }
 
+struct Watching {
+    thread: JoinHandle<()>,
+    ended: Arc<AtomicBool>,
+}
+
 struct Ends {
     changed: SyncSender<()>,
-    hearing: HashMap<u32, JoinHandle<()>>,
+    hearing: HashMap<u32, Watching>,
+    unheard: bool,
     troubles: Troubles,
 }
 
@@ -129,45 +323,62 @@ impl Ends {
         Ends {
             changed,
             hearing: HashMap::new(),
+            unheard: false,
             troubles: Troubles::default(),
         }
     }
 
+    fn all_watched(&self) -> bool {
+        !self.unheard
+            && self
+                .hearing
+                .values()
+                .all(|watching| !watching.ended.load(Ordering::Acquire))
+    }
+
     fn hear(&mut self, pids: &[u32]) {
+        assert!(pids.len() <= SOURCE_AGENTS_MAX);
         self.hearing
-            .retain(|pid, thread| !thread.is_finished() || pids.contains(pid));
+            .retain(|pid, watching| !watching.thread.is_finished() || pids.contains(pid));
+        self.unheard = false;
         for &pid in pids {
+            if self.hearing.len() == SOURCE_AGENTS_MAX && !self.hearing.contains_key(&pid) {
+                self.unheard = true;
+                continue;
+            }
             let Entry::Vacant(place) = self.hearing.entry(pid) else {
                 continue;
             };
             let changed = self.changed.clone();
-            let hearing = move || match process::ends(pid) {
-                Ok(()) => wake(&changed),
-                Err(error) => log::say(&unheard(pid, &error)),
+            let ended = Arc::new(AtomicBool::new(false));
+            let signal = Arc::clone(&ended);
+            let hearing = move || {
+                if let Err(error) = process::ends(pid) {
+                    log::say(&unheard(pid, &error));
+                }
+                signal.store(true, Ordering::Release);
+                wake(&changed);
             };
             match thread::Builder::new()
                 .name("ends".to_owned())
                 .spawn(hearing)
             {
                 Ok(thread) => {
-                    place.insert(thread);
+                    place.insert(Watching { thread, ended });
                 }
-                Err(error) => self.troubles.say(unheard(pid, &error)),
+                Err(error) => {
+                    self.unheard = true;
+                    self.troubles.say(unheard(pid, &error));
+                }
             }
         }
+        assert!(self.hearing.len() <= SOURCE_AGENTS_MAX);
         self.troubles.done();
     }
 }
 
 fn unheard(pid: u32, error: &io::Error) -> String {
     format!("the end of process {pid} is left to the sweep: {error}")
-}
-
-pub fn worth_a_read(event: &Event, wanted: impl Fn(&Path) -> bool) -> bool {
-    if event.kind.is_access() {
-        return false;
-    }
-    event.paths.is_empty() || event.paths.iter().any(|path| wanted(path))
 }
 
 pub fn missing(error: &notify::Error) -> bool {
@@ -365,9 +576,56 @@ fn folder_event(event: &notify::Result<Event>, names: FolderNames) -> bool {
 mod tests {
     use std::process::Command;
 
-    use lune_waits::{OUTLASTING, eventually, never};
+    use lune_waits::{OUTLASTING, eventually, goes_quiet, never};
 
     use super::*;
+
+    fn told_folder(within: &Path) -> PathBuf {
+        let folder = within.join("told");
+        let (told, heard) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = told.send(event);
+        })
+        .unwrap();
+        watcher.watch(within, RecursiveMode::NonRecursive).unwrap();
+        fs::create_dir(&folder).unwrap();
+        lune_waits::Patience::begun().heard_first(
+            "the folder's own making is told before a watch on it starts",
+            &heard,
+            |event: notify::Result<Event>| {
+                let paths = event.unwrap().paths;
+                let made = paths.iter().any(|path| path.ends_with("told"));
+                made.then_some(folder.clone())
+            },
+        )
+    }
+
+    #[test]
+    fn repeated_hook_repairs_wait_for_a_sweep_without_postponing_it() {
+        let now = Instant::now();
+        let mut repairs = Repairs::default();
+        assert!(!repairs.defer(now));
+        assert!(repairs.defer(now));
+        let before = crate::SWEEP.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(repairs.defer(now + before));
+        assert!(!repairs.defer(now + crate::SWEEP));
+    }
+
+    #[test]
+    fn a_linked_settings_file_needs_sweeps_until_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::os::unix::fs::symlink("../elsewhere", &file).unwrap();
+        let (changed, _heard) = mpsc::sync_channel(1);
+        let mut watch = TargetWatch::new(Target::Files {
+            dir: dir.path().to_owned(),
+            names: &["settings.json"],
+        });
+        assert!(!watch.sync(&changed));
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "{}").unwrap();
+        assert!(watch.sync(&changed));
+    }
 
     #[test]
     fn a_process_wakes_the_reader_as_it_ends_and_no_more() {
@@ -383,9 +641,10 @@ mod tests {
         child.wait().unwrap();
         let () = lune_waits::heard("it ended", &heard);
         eventually("its hearing ends", || {
-            ends.hearing[&pid].is_finished().then_some(())
+            ends.hearing[&pid].thread.is_finished().then_some(())
         });
         ends.hear(&[pid]);
+        assert!(!ends.all_watched());
         never("one end is heard twice", || heard.try_recv().ok());
 
         ends.hear(&[]);
@@ -399,21 +658,20 @@ mod tests {
         let path = dir.path().to_owned();
         let read = move || fs::read_dir(&path).unwrap().count();
         let made = dir.path().join("made");
-        let (found, heard) = mpsc::channel();
+        let (found, heard) = mpsc::sync_channel(4);
         let tell = move |count| {
             if count == 0 {
                 fs::write(&made, "").unwrap();
             }
             found.send(count).is_ok()
         };
-        let any = |_: &Path| true;
-        watch(
+        watch_ending(
             "test",
-            dir.path().to_owned(),
-            RecursiveMode::NonRecursive,
-            any,
+            Target::Directory(dir.path().to_owned()),
+            None,
             OUTLASTING,
-            read,
+            move || (read(), false),
+            |_| Vec::new(),
             tell,
         )
         .unwrap();
@@ -496,5 +754,255 @@ mod tests {
         assert_eq!(troubles.said.len(), 2);
         troubles.done();
         assert!(troubles.said.is_empty());
+    }
+
+    #[test]
+    fn active_watcher_stays_idle_across_sweeps_and_wakes_on_write_and_exit() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = told_folder(root.path());
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let path = dir.clone();
+        let reads_in = Arc::clone(&reads);
+        let read = move || {
+            reads_in.fetch_add(1, Ordering::SeqCst);
+            let count = fs::read_dir(&path).map_or(0, Iterator::count);
+            let alive = process::start(pid).is_some();
+            (count, alive.then_some(pid))
+        };
+        let (found, heard) = mpsc::sync_channel(4);
+        let tell = move |state| found.send(state).is_ok();
+        let pids = |state: &(usize, Option<u32>)| state.1.into_iter().collect();
+        watch_ending(
+            "test-idle",
+            Target::Directory(dir.clone()),
+            None,
+            Duration::from_millis(50),
+            move || (read(), false),
+            pids,
+            tell,
+        )
+        .unwrap();
+
+        assert_eq!(lune_waits::heard("initial read", &heard), (0, Some(pid)));
+        never("active watcher stays idle across sweep intervals", || {
+            heard.try_recv().ok()
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        fs::write(dir.join("written"), "").unwrap();
+        assert_eq!(
+            lune_waits::heard("file write wakes watcher immediately", &heard),
+            (1, Some(pid))
+        );
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let count = lune_waits::Patience::begun().heard_first(
+            "process exit wakes watcher immediately",
+            &heard,
+            |(count, alive)| alive.is_none().then_some(count),
+        );
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn replacing_a_watched_directory_reattaches_before_the_next_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("primary");
+        fs::create_dir(&dir).unwrap();
+        let (changed, heard) = mpsc::sync_channel(1);
+        let mut watch = TargetWatch::new(Target::Directory(dir.clone()));
+        assert!(watch.sync(&changed));
+        fs::rename(&dir, root.path().join("old")).unwrap();
+        assert!(!watch.sync(&changed));
+        assert!(watch.attached.is_none());
+
+        fs::create_dir(&dir).unwrap();
+        assert!(watch.sync(&changed));
+        fs::rename(&dir, root.path().join("second")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(watch.sync(&changed));
+        let anchor = &watch.attached.as_ref().unwrap().anchor;
+        assert_eq!(anchor.inode, dir.metadata().unwrap().ino());
+        settle(&heard);
+        fs::write(dir.join("probe"), "").unwrap();
+        let () = lune_waits::heard("replacement write", &heard);
+    }
+
+    #[test]
+    fn missing_dir_sweeps_until_created_then_switches_to_slow_reconciliation() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("missing");
+        let path = dir.clone();
+        let read = move || {
+            let exists = path.exists();
+            let count = fs::read_dir(&path).map_or(0, Iterator::count);
+            (exists, count)
+        };
+        let (found, heard) = mpsc::sync_channel(4);
+        let tell = move |state| found.send(state).is_ok();
+        watch_ending(
+            "test-missing",
+            Target::Directory(dir.clone()),
+            None,
+            Duration::from_millis(50),
+            move || (read(), false),
+            |_| Vec::new(),
+            tell,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lune_waits::heard("initial missing read", &heard),
+            (false, 0)
+        );
+        assert_eq!(
+            lune_waits::heard("first fallback sweep", &heard),
+            (false, 0)
+        );
+        assert_eq!(
+            lune_waits::heard("second fallback sweep", &heard),
+            (false, 0)
+        );
+
+        fs::create_dir(&dir).unwrap();
+        let () = lune_waits::Patience::begun().heard_first(
+            "dir creation is observed",
+            &heard,
+            |(exists, _)| exists.then_some(()),
+        );
+
+        fs::write(dir.join("probe"), "").unwrap();
+        let () = lune_waits::Patience::begun().heard_first(
+            "probe write is observed after dir attaches",
+            &heard,
+            |(exists, count)| (exists && count == 1).then_some(()),
+        );
+
+        goes_quiet(
+            "watched dir stops sweeping on the fast interval once attached",
+            || heard.try_recv().ok(),
+        );
+    }
+
+    #[test]
+    fn ends_reports_unwatched_pids_until_they_leave_the_tracked_set() {
+        let (changed, heard) = mpsc::sync_channel(1);
+        let mut ends = Ends::new(changed);
+        assert!(ends.all_watched());
+        let invalid = u32::MAX;
+        ends.hear(&[invalid]);
+        let () = lune_waits::heard("failed process monitor", &heard);
+        assert!(!ends.all_watched());
+        eventually("hearing thread finishes", || {
+            ends.hearing[&invalid].thread.is_finished().then_some(())
+        });
+        ends.hear(&[invalid]);
+        assert!(!ends.all_watched());
+        ends.hear(&[]);
+        assert!(ends.all_watched());
+    }
+
+    #[test]
+    fn pending_work_sweeps_until_it_clears() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = told_folder(root.path());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_in = Arc::clone(&reads);
+        let read = move || {
+            let count = reads_in.fetch_add(1, Ordering::SeqCst) + 1;
+            (count, count < 3)
+        };
+        let (found, heard) = mpsc::sync_channel(4);
+        let tell = move |count| found.send(count).is_ok();
+        watch_ending(
+            "test-retry",
+            Target::Directory(dir),
+            None,
+            Duration::from_millis(50),
+            read,
+            |_| Vec::new(),
+            tell,
+        )
+        .unwrap();
+
+        assert_eq!(lune_waits::heard("initial pending read", &heard), 1);
+        assert_eq!(lune_waits::heard("first retry sweep", &heard), 2);
+        assert_eq!(lune_waits::heard("final retry sweep", &heard), 3);
+
+        never("stops sweeping once retry clears", || heard.try_recv().ok());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_missing_hook_directory_stays_idle_and_wakes_on_nested_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = told_folder(root.path());
+        let extra_target = root.path().join("nested").join("config");
+        let target_in = extra_target.clone();
+        let read = move || {
+            let dir_exists = target_in.is_dir();
+            let hook_exists = target_in.join("settings.json").is_file();
+            ((dir_exists, hook_exists), false)
+        };
+        let (found, heard) = mpsc::sync_channel(4);
+        let tell = move |state| found.send(state).is_ok();
+        let extra = Target::Files {
+            dir: extra_target.clone(),
+            names: &["settings.json"],
+        };
+        watch_ending(
+            "test-extra",
+            Target::Directory(primary),
+            Some(extra),
+            Duration::from_millis(50),
+            read,
+            |_| Vec::new(),
+            tell,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lune_waits::heard("initial read before extra exists", &heard),
+            (false, false)
+        );
+        fs::write(root.path().join("unrelated"), "").unwrap();
+        never(
+            "missing extra target stays idle and ignores unrelated ancestor writes",
+            || heard.try_recv().ok(),
+        );
+
+        fs::create_dir_all(&extra_target).unwrap();
+        let () = lune_waits::Patience::begun().heard_first(
+            "nested extra target creation wakes watcher immediately",
+            &heard,
+            |(dir_exists, _)| dir_exists.then_some(()),
+        );
+        goes_quiet("what made the extra target is heard", || {
+            heard.try_recv().ok()
+        });
+
+        fs::write(extra_target.join("ignored.txt"), "").unwrap();
+        never(
+            "unwanted file in extra target does not wake watcher",
+            || heard.try_recv().ok(),
+        );
+
+        fs::write(extra_target.join("settings.json"), "{}").unwrap();
+        let () = lune_waits::Patience::begun().heard_first(
+            "wanted file in extra target wakes watcher immediately",
+            &heard,
+            |(dir_exists, hook_exists)| (dir_exists && hook_exists).then_some(()),
+        );
+
+        goes_quiet("stays idle after extra target settles", || {
+            heard.try_recv().ok()
+        });
     }
 }

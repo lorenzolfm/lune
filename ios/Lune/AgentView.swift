@@ -26,8 +26,14 @@ extension Answer {
     }
 }
 
+private struct ScreenReading: Equatable {
+    let request: AgentScreenRequest?
+    let active: Bool
+}
+
 struct AgentView: View {
     let terminal: TerminalKey
+    let isActive: Bool
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var scenePhase
     @State private var waiting: Waiting?
@@ -37,7 +43,6 @@ struct AgentView: View {
     @State private var outbox = Outbox()
     @State private var sentOn: UInt64?
     @State private var answering = false
-    @State private var asking: AskPlace?
     @State private var screenDisclosure = ScreenDisclosure.automatic
     @State private var wrapScreen = true
     @State private var isVisible = false
@@ -48,12 +53,21 @@ struct AgentView: View {
     var body: some View {
         let agent = luned.agent(at: terminal)
         MoonList {
-            AgentStatusHeader(agent: agent)
+            AgentStatusHeader(agent: agent, machine: terminal.machine())
             if let unanswered {
-                Section { ErrorNotice(unanswered) }
+                Section {
+                    ErrorNotice(unanswered, dismiss: { self.unanswered = nil })
+                }
             }
             if let unread {
-                Section { ErrorNotice(unread) }
+                Section {
+                    ErrorNotice(
+                        unread,
+                        retry: {
+                            self.unread = nil
+                            Task { await load(hapticOnError: true) }
+                        })
+                }
             }
             waitingSections
         }
@@ -62,11 +76,8 @@ struct AgentView: View {
             TapGesture().onEnded { _ in typing = false },
             including: typing ? .all : .subviews
         )
-        .navigationTitle(agent?.name ?? "Agent")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbarItems(for: agent) }
         .safeAreaInset(edge: .bottom) {
-            if let waiting, acceptsWords(waiting) {
+            if isActive, let waiting, acceptsWords(waiting) {
                 AskComposer(
                     outbox: outbox, dictation: dictation, prompt: "Reply",
                     enabled: !answering, typing: $typing,
@@ -78,23 +89,23 @@ struct AgentView: View {
                 )
             }
         }
-        .sheet(item: $asking) { place in
-            NavigationStack { AskView(place: place, opening: nil) }
-        }
         .onAppear {
-            isVisible = true
-            luned.saw(terminal)
+            isVisible = isActive
         }
         .onDisappear {
             isVisible = false
             typing = false
             dictation.stop()
-            luned.saw(terminal)
         }
-        .onChange(of: typing) { _, focused in
-            if focused {
+        .onChange(of: isActive) { _, active in
+            isVisible = active
+            if !active {
+                typing = false
                 dictation.stop()
             }
+        }
+        .onChange(of: typing) { _, focused in
+            if focused { dictation.stop() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .inactive {
@@ -106,7 +117,14 @@ struct AgentView: View {
             }
         }
         .refreshable { await load(hapticOnError: true) }
-        .task(id: agent.map(AgentScreenRequest.init)) { await load() }
+        .task(
+            id: ScreenReading(
+                request: agent.map(AgentScreenRequest.init),
+                active: isActive && scenePhase == .active)
+        ) {
+            guard isActive, scenePhase == .active else { return }
+            await load()
+        }
         .sensoryCue(sensory)
     }
 
@@ -121,17 +139,13 @@ struct AgentView: View {
             }
             Section {
                 AgentScreenCard(
-                    screen: waiting.screen,
-                    isExpanded: screenExpansionBinding(for: waiting),
-                    wrapScreen: $wrapScreen
-                )
+                    screen: waiting.screen, isExpanded: screenExpansionBinding(for: waiting),
+                    wrapScreen: $wrapScreen)
             }
             answers(to: waiting)
             if !acceptsWords(waiting), hasOutboxNote {
                 Section {
-                    OutboxNote(outbox: outbox, enabled: !answering) {
-                        send(on: waiting.at)
-                    }
+                    OutboxNote(outbox: outbox, enabled: !answering) { send(on: waiting.at) }
                 }
             }
             Section("Actions") {
@@ -144,26 +158,6 @@ struct AgentView: View {
             .disabled(answering || outbox.locked)
         } else if unread == nil {
             LabeledProgressView("Loading agent screen")
-        }
-    }
-
-    @ToolbarContentBuilder
-    private func toolbarItems(for agent: Agent?) -> some ToolbarContent {
-        ToolbarItemGroup {
-            NavigationLink(
-                value: TerminalPlace(terminal: terminal, title: agent?.name ?? "Agent")
-            ) {
-                Label("Terminal", systemImage: "terminal")
-            }
-            if let agent, let placed = agent.placed,
-                let worktree = luned.worktree(placed.worktree, on: agent.machine)
-            {
-                Button("Ask here", systemImage: "bubble.left") {
-                    asking = AskPlace(
-                        machine: agent.machine, target: .folder(worktree.folder),
-                        title: worktree.name)
-                }
-            }
         }
     }
 
@@ -180,9 +174,7 @@ struct AgentView: View {
         case .words:
             EmptyView()
         case .unread(let why):
-            Section("Answer") {
-                Text(why).foregroundStyle(Palette.mute)
-            }
+            Section("Answer") { Text(why).foregroundStyle(Palette.mute) }
         }
     }
 
@@ -239,9 +231,7 @@ struct AgentView: View {
             unread = nil
         case .failure(let error):
             unread = reason(error)
-            if hapticOnError, !Task.isCancelled {
-                sensory.fire(.error)
-            }
+            if hapticOnError, !Task.isCancelled { sensory.fire(.error) }
         }
     }
 
@@ -291,33 +281,39 @@ struct AgentView: View {
 
 private struct AgentStatusHeader: View {
     let agent: Agent?
+    let machine: String
 
     var body: some View {
         if let agent {
             Section {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                     AdaptiveRowHeader {
-                        HStack(spacing: 6) {
+                        HStack(spacing: Palette.Spacing.inline) {
                             StatusDot(tint: agent.mark.tint, status: agent.mark.words)
                                 .accessibilityHidden(agent.mark.words == agent.status.words)
                             Text(agent.status.words)
+                                .font(Palette.Typography.rowSubtitle)
                                 .foregroundStyle(Palette.status(waits: agent.waits))
                         }
                     } trailing: {
                         Label(agent.machine, systemImage: "desktopcomputer")
-                            .font(.footnote)
+                            .font(Palette.Typography.rowSubtitle)
                             .foregroundStyle(Palette.mute)
                     }
                     if let placed = agent.placed {
                         ProjectLabel(project: placed.project, worktree: placed.worktreeName)
-                            .font(.footnote)
+                            .font(Palette.Typography.rowSubtitle)
                             .foregroundStyle(Palette.mute)
                     }
                 }
             }
         } else {
             Section {
-                Text("luned no longer shows this agent").foregroundStyle(Palette.mute)
+                ContentUnavailableView(
+                    "Agent unavailable",
+                    systemImage: "person.crop.circle.badge.questionmark",
+                    description: Text("Lune can’t find this agent on \(machine).")
+                )
             }
         }
     }
@@ -339,13 +335,13 @@ private struct AgentScreenCard: View {
                 }
                 if wrapScreen {
                     Text(screen)
-                        .font(.system(.footnote, design: .monospaced))
+                        .font(Palette.Typography.monoLog)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ScrollView(.horizontal) {
                         Text(screen)
-                            .font(.system(.footnote, design: .monospaced))
+                            .font(Palette.Typography.monoLog)
                             .textSelection(.enabled)
                             .fixedSize()
                     }

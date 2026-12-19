@@ -17,8 +17,8 @@ struct LuneApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                if let model = luned.model {
-                    MainTabs(model: model)
+                if luned.hasModel {
+                    MainTabs()
                 } else {
                     NavigationStack {
                         MachineView()
@@ -43,33 +43,37 @@ struct LuneApp: App {
 }
 
 private struct MainTabs: View {
-    let model: Model
+    @Environment(Luned.self) private var luned
     @State private var asking = false
+    @State private var machines = false
     @State private var chats = ChatHistory()
 
     var body: some View {
         TabView {
             Tab("Inbox", systemImage: "tray") {
-                root("Inbox") { InboxView(model: model) }
+                root("Inbox") { InboxTab() }
             }
-            .badge(model.inbox.filter(\.waits).count)
+            .badge(luned.waitingBadgeCount)
             Tab("Work", systemImage: "folder") {
-                root("Work") { TreeView(model: model) }
+                root("Work") { TreeTab() }
             }
             Tab("Flows", systemImage: "arrow.triangle.branch") {
-                root("Flows") { FlowsView(entries: model.flows) }
+                root("Flows") { FlowsTab() }
             }
-            .badge(model.flows.count { $0.flow.state.waits() })
+            .badge(luned.flowsBadgeCount)
             Tab("Usage", systemImage: "chart.bar") {
-                root("Usage") { UsageView(model: model) }
+                root("Usage") { UsageTab() }
             }
         }
         .sheet(isPresented: $asking) {
+            AskSheet(asking: $asking, chats: $chats)
+        }
+        .sheet(isPresented: $machines) {
             NavigationStack {
-                ChatView(machines: model.machines.map(\.name), chats: $chats)
+                MachineView()
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { asking = false }
+                            Button("Done") { machines = false }
                         }
                     }
             }
@@ -83,11 +87,71 @@ private struct MainTabs: View {
             content()
                 .navigationTitle(title)
                 .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-                .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
+                .navigationDestination(for: TerminalKey.self) { AgentSessionView(terminal: $0) }
                 .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
+                        Button("Machines", systemImage: "desktopcomputer") { machines = true }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button("Ask", systemImage: "square.and.pencil") { asking = true }
+                    }
+                }
+        }
+    }
+}
+
+private struct InboxTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            InboxView(model: model)
+        }
+    }
+}
+
+private struct TreeTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            TreeView(model: model)
+        }
+    }
+}
+
+private struct FlowsTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            FlowsView(model: model)
+        }
+    }
+}
+
+private struct UsageTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            UsageView(model: model)
+        }
+    }
+}
+
+private struct AskSheet: View {
+    @Environment(Luned.self) private var luned
+    @Binding var asking: Bool
+    @Binding var chats: ChatHistory
+
+    var body: some View {
+        NavigationStack {
+            ChatView(machines: luned.machineNames, chats: $chats)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { asking = false }
                     }
                 }
         }

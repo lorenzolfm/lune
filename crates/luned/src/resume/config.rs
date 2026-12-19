@@ -1,14 +1,11 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
-use std::fs::File;
-use std::io::{ErrorKind, Read as _};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use toml::Value;
 
-const CONFIG_BYTES_MAX: usize = 1024 * 1024;
+use crate::config_file::{OwnerPolicy, read_config_file};
 
 const RULES_MAX: usize = 256;
 
@@ -20,7 +17,6 @@ const FLAGS_PER_RULE_MAX: usize = 256;
 
 const DIRS_PER_RULE_MAX: usize = 64;
 
-const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(RULES_MAX >= BuiltinRule::ALL.len());
 const _: () = assert!(CHOICES_PER_ELEMENT_MAX > 0);
 
@@ -384,13 +380,7 @@ impl ConfigState {
 
 #[must_use]
 pub fn config_path() -> Option<PathBuf> {
-    let abs = |name: &str| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let dir = abs("XDG_CONFIG_HOME").or_else(|| abs("HOME").map(|home| home.join(".config")))?;
-    Some(dir.join("lune").join("config.toml"))
+    crate::config_file::config_path()
 }
 
 #[must_use]
@@ -407,13 +397,13 @@ pub fn load_from(path: Option<PathBuf>, home: Option<&Path>) -> ConfigState {
     let Some(path) = path else {
         return ConfigState::Loaded(default_config(None));
     };
-    let text = match read_config_file(&path) {
+    let text = match read_config_file(&path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(text)) => text,
         Ok(None) => return ConfigState::Loaded(default_config(Some(path))),
         Err(error) => {
             return ConfigState::Incomplete {
+                error: error.format_with_path(&path),
                 path: Some(path),
-                error,
                 warnings: Vec::new(),
             };
         }
@@ -573,46 +563,6 @@ fn default_config(path: Option<PathBuf>) -> ResumeConfig {
         disabled: BTreeMap::new(),
         warnings: Vec::new(),
     }
-}
-
-fn read_config_file(path: &Path) -> Result<Option<String>, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let uid = rustix::process::getuid().as_raw();
-    let owner = meta.uid();
-    if owner != uid && owner != 0 {
-        return Err(format!(
-            "{} is owned by another user (uid {owner})",
-            path.display()
-        ));
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!("{} is writable by group or others", path.display()));
-    }
-    let limit = u64::try_from(CONFIG_BYTES_MAX).expect("config byte limit fits u64");
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > CONFIG_BYTES_MAX {
-        return Err(format!(
-            "{} exceeds {CONFIG_BYTES_MAX} bytes",
-            path.display()
-        ));
-    }
-    assert!(bytes.len() <= CONFIG_BYTES_MAX);
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 
 enum RuleOutcome {

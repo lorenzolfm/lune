@@ -92,25 +92,9 @@ impl LocalVersion {
         })
     }
 
-    pub fn of_legacy_api(version: v1::Version) -> Result<Self, &'static str> {
-        let pid = NonZeroU32::new(version.pid).ok_or("a version with pid 0")?;
-        Ok(Self {
-            pid,
-            seq: version.seq,
-        })
-    }
-
     #[must_use]
     pub const fn to_api(self) -> v1::LocalVersion {
         v1::LocalVersion {
-            pid: self.pid.get(),
-            seq: self.seq,
-        }
-    }
-
-    #[must_use]
-    pub const fn to_legacy_api(self) -> v1::Version {
-        v1::Version {
             pid: self.pid.get(),
             seq: self.seq,
         }

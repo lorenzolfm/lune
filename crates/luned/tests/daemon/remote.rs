@@ -1318,9 +1318,11 @@ fn ask(on: &str, cwd: Option<&Path>, words: &str, first: bool) -> AskRequest {
     let turn = Turn::new(255, (!first).then_some(10)).unwrap();
     let row = "The row highlighted is project work.".to_owned();
     let asked = Asked::new(cwd.map(Path::to_owned), words, resumed, row, turn).unwrap();
-    asked.asked(Some(On {
-        destination: on.to_owned(),
-    }))
+    asked
+        .asked(Some(On {
+            destination: on.to_owned(),
+        }))
+        .unwrap()
 }
 
 #[test]
@@ -1443,6 +1445,14 @@ fn a_turn_of_the_ask_box_runs_on_the_machine_it_is_for() {
         let (_steps, refused) = review_turn(&mut daemon, downgrade).await;
         let refused = refused.expect_err("review ask must not resume a general session");
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+
+        let legacy_review = AskRequest {
+            review_only: true,
+            ..ask("far", Some(&dir), "explain", true)
+        };
+        let (_steps, refused) = turn(&mut daemon, legacy_review).await;
+        let refused = refused.expect_err("legacy review_only must be rejected");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
 
         let legacy_marked = AskRequest {
             review_only: true,
@@ -3124,7 +3134,7 @@ fn a_machine_with_none_of_a_link_s_repository_says_so_apart() {
         let by_git = Pasted::new(link.clone(), vec![in_dir(&by_git)]);
         let by_git = pasted_on(&mut daemon, "far", &by_git).await.unwrap_err();
         assert_eq!(by_git.code(), Code::FailedPrecondition, "{by_git:?}");
-        assert!(by_git.message().contains("that git made"), "{by_git:?}");
+        assert!(by_git.message().contains("gh pr view 7"), "{by_git:?}");
 
         let unsaid = Pasted::new(link, vec![in_dir(&unread)]);
         let unsaid = pasted_on(&mut daemon, "far", &unsaid).await.unwrap_err();
@@ -3180,7 +3190,7 @@ fn ssh_says_what_host_a_remote_names_and_is_asked_of_no_option() {
         let link = Work::Link(Link::parse("https://github.com/o/n/pull/7").unwrap());
         let answers = [
             (&option, Code::NotFound, "no session works in o/n"),
-            (&renamed, Code::FailedPrecondition, "that git made"),
+            (&renamed, Code::FailedPrecondition, "gh pr view 7"),
         ];
         for (dir, code, says) in answers {
             let view = view_in(dir);
@@ -3974,15 +3984,17 @@ fn a_file_pasted_on_another_machine_s_row_is_read_and_made_there() {
         fs::write(by_git.join("plan.md"), "written down").unwrap();
         let in_by_git = by_git.join("plan.md").display().to_string();
         let asked = Pasted::new(file(&in_by_git, None), views.clone());
-        assert_eq!(
-            refused_there(&mut daemon, &asked).await,
-            format!(
-                "{} is in a clone git made, and wt would make the worktree in its .git; wt clone \
-                 it first",
-                by_git.display()
-            )
+        let git_ready = pasted_on(&mut daemon, "far", &asked).await.unwrap();
+        let xdg_root = home.join(".local/share/lune/worktrees");
+        assert!(
+            Path::new(git_ready.folder.as_str()).starts_with(&xdg_root),
+            "expected {} under {}",
+            git_ready.folder.as_str(),
+            xdg_root.display()
         );
-        assert_eq!(rev_parse_verify(&by_git, "refs/heads/md-plan"), None);
+        assert_eq!(git_ready.branch.as_deref(), Some("md-plan"));
+        assert!(Path::new(git_ready.folder.as_str()).join(".git").is_file());
+        assert!(!by_git.join(".git").join("md-plan").exists());
 
         let unread = scratch.join("unread");
         git(&scratch, &["init", "-q", &unread.display().to_string()]);
@@ -4423,14 +4435,16 @@ fn port_forwarding_proxies_tcp_over_the_bridge_and_updates_host_forwards() {
         assert_eq!(listed.forwards[0].id, forward.id);
 
         let host = daemon
-            .watch(api::WatchRequest {
+            .watch_changes(api::WatchChangesRequest {
                 after: None,
-                kept: None,
-                shown: false,
+                waiter: api::ClientWaiter::Client.into(),
             })
             .await
             .unwrap()
-            .into_inner();
+            .into_inner()
+            .read_host()
+            .unwrap()
+            .into_host();
         assert_eq!(host.forwards.len(), 1);
         assert_eq!(host.forwards[0].local_port, u32::from(local_port));
 
