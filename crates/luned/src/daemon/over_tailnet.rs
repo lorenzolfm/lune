@@ -385,6 +385,34 @@ impl Daemon for OverTailnet {
         Daemon::talk_brief(&*self.0, request).await
     }
 
+    async fn list_overnight_queue(
+        &self,
+        request: Request<api::ListOvernightQueueRequest>,
+    ) -> Result<Response<api::ListOvernightQueueResponse>, Status> {
+        Daemon::list_overnight_queue(&*self.0, request).await
+    }
+
+    async fn add_overnight_queue(
+        &self,
+        _: Request<api::AddOvernightQueueRequest>,
+    ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
+        Err(unserved("AddOvernightQueue").into())
+    }
+
+    async fn remove_overnight_queue(
+        &self,
+        request: Request<api::RemoveOvernightQueueRequest>,
+    ) -> Result<Response<api::RemoveOvernightQueueResponse>, Status> {
+        Daemon::remove_overnight_queue(&*self.0, request).await
+    }
+
+    async fn prune_overnight_queue(
+        &self,
+        request: Request<api::PruneOvernightQueueRequest>,
+    ) -> Result<Response<api::PruneOvernightQueueResponse>, Status> {
+        Daemon::prune_overnight_queue(&*self.0, request).await
+    }
+
     async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
         Err(unserved("NoteInput").into())
     }
@@ -1694,6 +1722,30 @@ mod tests {
                 &self,
                 _: Request<ListWorkRequest>,
             ) -> Result<Response<Self::ListWorkStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_overnight_queue(
+                &self,
+                _: Request<api::ListOvernightQueueRequest>,
+            ) -> Result<Response<api::ListOvernightQueueResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn add_overnight_queue(
+                &self,
+                _: Request<api::AddOvernightQueueRequest>,
+            ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn remove_overnight_queue(
+                &self,
+                _: Request<api::RemoveOvernightQueueRequest>,
+            ) -> Result<Response<api::RemoveOvernightQueueResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn prune_overnight_queue(
+                &self,
+                _: Request<api::PruneOvernightQueueRequest>,
+            ) -> Result<Response<api::PruneOvernightQueueResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn read_diff(

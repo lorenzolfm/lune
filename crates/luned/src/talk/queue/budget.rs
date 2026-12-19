@@ -1,16 +1,135 @@
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::projects::Dir;
-use lune_protocol::telemetry::{AgentUsage, freshest_windows, parse_rfc3339_utc};
+use lune_protocol::telemetry::{
+    AgentUsage, TelemetryText, USAGE_WINDOWS_MAX, UsageWindow, UsedPermille, freshest_windows,
+    parse_rfc3339_utc,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::QueueLimits;
-use crate::{api, program};
+use crate::talk::store::{read_private_file, write_private_atomic};
+use crate::{api, log, program};
 
 const GIB: u64 = 1 << 30;
-const PER_BUILD: u64 = 20 * GIB;
+pub(super) const PER_BUILD_GIB: u32 = 20;
+const PER_BUILD: u64 = (PER_BUILD_GIB as u64) * GIB;
+const CLAUDE_USAGE_FILE: &str = "claude-usage.json";
+const CLAUDE_USAGE_BYTES_MAX: usize = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedClaudeUsage {
+    windows: Vec<CachedUsageWindow>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedUsageWindow {
+    label: String,
+    used_permille: u16,
+    resets_at_unix_secs: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct ClaudeUsageCache {
+    path: PathBuf,
+    kept: Vec<UsageWindow>,
+}
+
+impl ClaudeUsageCache {
+    pub(crate) fn open() -> Result<Self, String> {
+        Ok(Self::open_at(
+            crate::talk::folder()?.join(CLAUDE_USAGE_FILE),
+        ))
+    }
+
+    fn open_at(path: PathBuf) -> Self {
+        let kept = read_windows(&path).unwrap_or_else(|why| {
+            log::say(&format!("Claude Code usage starts empty: {why}"));
+            Vec::new()
+        });
+        Self { path, kept }
+    }
+
+    pub(super) fn read() -> Option<AgentUsage> {
+        let path = crate::talk::folder().ok()?.join(CLAUDE_USAGE_FILE);
+        AgentUsage::new(read_windows(&path).ok()?, None)
+    }
+
+    pub(crate) fn keep<'a>(
+        &mut self,
+        live: impl IntoIterator<Item = &'a AgentUsage>,
+    ) -> Result<(), String> {
+        let kept = AgentUsage::new(self.kept.clone(), None);
+        let mut usages: Vec<&AgentUsage> = live.into_iter().collect();
+        usages.extend(&kept);
+        let mut freshest = freshest_windows(usages);
+        freshest.retain(|window| window.resets_at.is_some());
+        if freshest == self.kept {
+            return Ok(());
+        }
+        write_windows(&self.path, &freshest)?;
+        self.kept = freshest;
+        Ok(())
+    }
+}
+
+fn write_windows(path: &Path, windows: &[UsageWindow]) -> Result<(), String> {
+    assert!(windows.len() <= USAGE_WINDOWS_MAX);
+    let windows = windows
+        .iter()
+        .map(|window| {
+            let resets_at = window.resets_at.expect("only a resetting window is kept");
+            let since = resets_at
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| format!("the {} window resets before 1970", window.label.as_str()))?;
+            Ok(CachedUsageWindow {
+                label: window.label.as_str().to_owned(),
+                used_permille: window.used_permille.get(),
+                resets_at_unix_secs: since.as_secs(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let bytes =
+        serde_json::to_vec(&CachedClaudeUsage { windows }).map_err(|error| error.to_string())?;
+    assert!(bytes.len() <= CLAUDE_USAGE_BYTES_MAX);
+    write_private_atomic(path, &bytes)
+}
+
+fn read_windows(path: &Path) -> Result<Vec<UsageWindow>, String> {
+    let Some(bytes) = read_private_file(path, CLAUDE_USAGE_BYTES_MAX)? else {
+        return Ok(Vec::new());
+    };
+    let invalid = |why: &str| format!("{}: {why}", path.display());
+    let cached: CachedClaudeUsage =
+        serde_json::from_slice(&bytes).map_err(|error| invalid(&error.to_string()))?;
+    if cached.windows.len() > USAGE_WINDOWS_MAX {
+        return Err(invalid("too many usage windows"));
+    }
+    cached
+        .windows
+        .into_iter()
+        .map(|window| {
+            let resets_at = Duration::from_secs(window.resets_at_unix_secs);
+            Ok(UsageWindow {
+                label: TelemetryText::parse(&window.label)
+                    .ok_or_else(|| invalid("invalid window label"))?,
+                used_permille: UsedPermille::try_new(window.used_permille)
+                    .ok_or_else(|| invalid("invalid window usage"))?,
+                resets_at: Some(
+                    UNIX_EPOCH
+                        .checked_add(resets_at)
+                        .ok_or_else(|| invalid("invalid window reset"))?,
+                ),
+            })
+        })
+        .collect()
+}
 
 pub(super) fn disk(dir: &Dir) -> Option<u64> {
     let stat = rustix::fs::statvfs(dir.as_path()).ok()?;
@@ -96,12 +215,15 @@ fn gemini(bytes: &[u8], now: SystemTime) -> Option<Balance> {
     Some(read("gemini-5h")?.both(read("gemini-weekly")?))
 }
 
-fn claude(agents: &[api::Agent], now: SystemTime) -> Option<Balance> {
-    let usage: Vec<_> = agents
+fn claude(agents: &[api::Agent], cached: Option<&AgentUsage>, now: SystemTime) -> Option<Balance> {
+    let mut usage: Vec<_> = agents
         .iter()
         .filter(|agent| agent.runs_in() == api::Harness::ClaudeCode)
         .filter_map(|agent| AgentUsage::of_api(agent.telemetry.as_ref()?.usage.as_ref()?))
         .collect();
+    if let Some(cached) = cached {
+        usage.push(cached.clone());
+    }
     let windows = freshest_windows(&usage);
     let read = |label: &str| {
         let window = windows
@@ -121,10 +243,11 @@ pub(super) fn pick(
     running: &[FlowHarness],
     agy: Option<&[u8]>,
     agents: &[api::Agent],
+    cached_claude: Option<&AgentUsage>,
     now: SystemTime,
 ) -> Result<Choice, String> {
     let gemini = agy.and_then(|bytes| gemini(bytes, now));
-    let claude = claude(agents, now);
+    let claude = claude(agents, cached_claude, now);
     let minimum = limits.min_percent * 10;
     let candidates = [
         (FlowHarness::ClaudeCode, claude),
@@ -154,7 +277,7 @@ pub(super) fn pick(
                 )
             };
             format!(
-                "need {}% in both windows: Gemini {}, Claude Code {}",
+                "need {}% in both windows (overnight harnesses: Gemini, Claude Code): Gemini {}, Claude Code {}",
                 limits.min_percent,
                 status(FlowHarness::Antigravity, gemini),
                 status(FlowHarness::ClaudeCode, claude)
@@ -215,19 +338,20 @@ mod tests {
                     &[],
                     Some(&usage(five, week)),
                     &[agent(CLAUDE, 901, 10)],
+                    None,
                     NOW
                 )
                 .is_err()
             );
         }
         assert_eq!(
-            pick(limits, &[], Some(&usage(0.1, 0.9)), &[], NOW)
+            pick(limits, &[], Some(&usage(0.1, 0.9)), &[], None, NOW)
                 .unwrap()
                 .harness,
             AGY
         );
         assert_eq!(
-            pick(limits, &[], None, &[agent(CLAUDE, 10, 900)], NOW)
+            pick(limits, &[], None, &[agent(CLAUDE, 10, 900)], None, NOW)
                 .unwrap()
                 .harness,
             CLAUDE
@@ -243,14 +367,15 @@ mod tests {
             agent(AGY, 0, 0),
         ];
         let choose = |busy: &[FlowHarness], five| {
-            pick(limits, busy, Some(&usage(five, 0.8)), &agents, NOW).map(|choice| choice.harness)
+            pick(limits, busy, Some(&usage(five, 0.8)), &agents, None, NOW)
+                .map(|choice| choice.harness)
         };
         assert_eq!(choose(&[], 0.5), Ok(AGY));
         assert_eq!(choose(&[], 0.3), Ok(CLAUDE));
         assert_eq!(choose(&[AGY], 0.5), Ok(CLAUDE));
         assert_eq!(choose(&[CLAUDE], 0.3), Ok(AGY));
         assert!(choose(&[CLAUDE, AGY], 0.5).is_err());
-        assert!(pick(limits, &[], None, &[agent(AGY, 0, 0)], NOW).is_err());
+        assert!(pick(limits, &[], None, &[agent(AGY, 0, 0)], None, NOW).is_err());
     }
 
     #[test]
@@ -269,11 +394,11 @@ mod tests {
             .resets_at = Some(soon.into());
         let agents = [legacy];
         let limits = QueueLimits::default();
-        let choice = pick(limits, &[], None, &agents, NOW).unwrap();
+        let choice = pick(limits, &[], None, &agents, None, NOW).unwrap();
         assert_eq!(choice.harness, CLAUDE);
         assert_eq!(choice.expires, soon);
-        assert!(pick(limits, &[], None, &agents, soon).is_err());
-        let choice = pick(limits, &[], Some(&usage(0.8, 0.2)), &[], NOW).unwrap();
+        assert!(pick(limits, &[], None, &agents, None, soon).is_err());
+        let choice = pick(limits, &[], Some(&usage(0.8, 0.2)), &[], None, NOW).unwrap();
         assert_eq!(
             choice.expires,
             parse_rfc3339_utc("2026-12-18T11:34:12Z").unwrap()
@@ -285,9 +410,9 @@ mod tests {
         let limits = QueueLimits::default();
         let agents = [agent(CLAUDE, 0, 0)];
         let expired = parse_rfc3339_utc("2026-12-18T11:34:12Z").unwrap();
-        assert!(pick(limits, &[], Some(&usage(1.0, 1.0)), &agents, expired).is_err());
+        assert!(pick(limits, &[], Some(&usage(1.0, 1.0)), &agents, None, expired).is_err());
         for invalid in [b"no JSON".to_vec(), usage(1.1, 1.0), usage(1.0, -0.1)] {
-            assert!(pick(limits, &[], Some(&invalid), &[], NOW).is_err());
+            assert!(pick(limits, &[], Some(&invalid), &[], None, NOW).is_err());
         }
         let mut raw: Value = serde_json::from_slice(&usage(1.0, 1.0)).unwrap();
         let bucket = &mut raw["command"]["data"]["groups"][1]["buckets"][0];
@@ -295,5 +420,77 @@ mod tests {
         assert!(gemini(&serde_json::to_vec(&raw).unwrap(), NOW).is_none());
         raw["command"]["data"]["groups"][1]["buckets"][0] = Value::Null;
         assert!(gemini(&serde_json::to_vec(&raw).unwrap(), NOW).is_none());
+    }
+
+    fn window(label: &str, used: u16, resets_at: SystemTime) -> UsageWindow {
+        UsageWindow {
+            label: TelemetryText::parse(label).unwrap(),
+            used_permille: UsedPermille::try_new(used).unwrap(),
+            resets_at: Some(resets_at),
+        }
+    }
+
+    #[test]
+    fn cached_claude_usage_enables_overnight_pick_without_live_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLAUDE_USAGE_FILE);
+        let reset = NOW + Duration::from_hours(2);
+        let live = AgentUsage::new(
+            vec![window("5h", 200, reset), window("7d", 300, reset)],
+            None,
+        )
+        .unwrap();
+        ClaudeUsageCache::open_at(path.clone())
+            .keep([&live])
+            .unwrap();
+        let loaded = AgentUsage::new(read_windows(&path).unwrap(), None).unwrap();
+        let limits = QueueLimits::default();
+        let choice = pick(limits, &[], None, &[], Some(&loaded), NOW).unwrap();
+        assert_eq!(choice.harness, CLAUDE);
+        assert_eq!(choice.expires, reset);
+        let held = pick(limits, &[], None, &[], Some(&loaded), reset).unwrap_err();
+        assert!(held.contains("Claude Code unknown"));
+        assert!(held.contains("overnight harnesses: Gemini, Claude Code"));
+    }
+
+    #[test]
+    fn an_idle_agent_s_older_reading_never_replaces_the_fresher_kept_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLAUDE_USAGE_FILE);
+        let reset = NOW + Duration::from_hours(2);
+        let usage =
+            |used, resets_at| AgentUsage::new(vec![window("5h", used, resets_at)], None).unwrap();
+        let mut cache = ClaudeUsageCache::open_at(path.clone());
+        cache.keep([&usage(950, reset)]).unwrap();
+        cache.keep([&usage(200, reset)]).unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 950, reset)]);
+
+        let mut reopened = ClaudeUsageCache::open_at(path.clone());
+        reopened.keep([&usage(200, reset)]).unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 950, reset)]);
+
+        let later = reset + Duration::from_hours(5);
+        reopened.keep([&usage(10, later)]).unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 10, later)]);
+    }
+
+    #[test]
+    fn an_unreadable_usage_cache_is_refused_and_then_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLAUDE_USAGE_FILE);
+        for invalid in [
+            "no JSON",
+            r#"{"windows":[{"label":"5h","used_permille":1001,"resets_at_unix_secs":1}]}"#,
+            r#"{"windows":[{"label":"","used_permille":1,"resets_at_unix_secs":1}]}"#,
+        ] {
+            write_private_atomic(&path, invalid.as_bytes()).unwrap();
+            assert!(read_windows(&path).is_err(), "{invalid}");
+        }
+        let reset = NOW + Duration::from_hours(2);
+        let live = AgentUsage::new(vec![window("5h", 200, reset)], None).unwrap();
+        ClaudeUsageCache::open_at(path.clone())
+            .keep([&live])
+            .unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 200, reset)]);
     }
 }

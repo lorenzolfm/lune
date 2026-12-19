@@ -12,6 +12,7 @@ use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
 use lune_domain::rows::OrchestratorTerminal;
 use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::github::GitHubIssuePage;
 use lune_protocol::program_status::Title;
 use luned::flows::review_store::SavedReview;
 use ratatui::style::{Modifier, Style};
@@ -32,6 +33,7 @@ pub const FILE: &str = "section";
 pub const DONE_FOR: Duration = Duration::from_hours(24);
 
 pub const ENTRIES_MAX: usize = 1024;
+pub const CLEAR_LEFT_ORDERS: char = 'P';
 
 const NAME_INDENT: usize = 1;
 
@@ -448,10 +450,20 @@ impl EntrySpan {
     fn revealed(&self) -> Range<usize> {
         self.revealed_start..self.span.end
     }
+
+    fn revealed_in(&self, room: usize) -> Range<usize> {
+        let revealed = self.revealed();
+        if revealed.len() <= room {
+            revealed
+        } else {
+            self.span.clone()
+        }
+    }
 }
 
 struct SheetGeometry {
     width: usize,
+    header: Vec<Line<'static>>,
     total_lines: usize,
     entries: Vec<EntrySpan>,
     headings: Vec<HeadingSpan>,
@@ -499,11 +511,12 @@ fn fill_shown(
 }
 
 impl SheetGeometry {
-    fn build<E: Entry>(entries: &[E], width: usize) -> Self {
+    fn build<E: Entry>(header: &[String], entries: &[E], width: usize) -> Self {
+        let header = header_lines(header, width);
         let counts = group_counts(entries);
         let mut entry_spans: Vec<EntrySpan> = Vec::with_capacity(entries.len());
         let mut headings = Vec::new();
-        let mut cursor = 0;
+        let mut cursor = header.len();
         let mut group = None;
         for (at, entry) in entries.iter().enumerate() {
             let this = entry.group();
@@ -527,8 +540,8 @@ impl SheetGeometry {
             let height = entry.lines(width, SystemTime::UNIX_EPOCH).len();
             assert!(height > 0, "an entry takes a line at least");
             cursor += height;
-            let headed = at == 0 || entries[at - 1].group() != this;
-            let revealed_start = if headed {
+            let opens_group = at == 0 || entries[at - 1].group() != this;
+            let revealed_start = if opens_group {
                 entry_spans.last().map_or(0, |before| before.span.end + 1)
             } else {
                 start
@@ -541,6 +554,7 @@ impl SheetGeometry {
         assert_eq!(entry_spans.len(), entries.len());
         SheetGeometry {
             width,
+            header,
             total_lines: cursor,
             entries: entry_spans,
             headings,
@@ -558,6 +572,7 @@ impl SheetGeometry {
 
 pub struct Sheet<E: Entry> {
     entries: Vec<E>,
+    header: Vec<String>,
     at: Option<(E::Key, usize)>,
     top: usize,
     geometry: Option<SheetGeometry>,
@@ -567,6 +582,7 @@ impl<E: Entry> Default for Sheet<E> {
     fn default() -> Self {
         Sheet {
             entries: Vec::new(),
+            header: Vec::new(),
             at: None,
             top: 0,
             geometry: None,
@@ -575,6 +591,13 @@ impl<E: Entry> Default for Sheet<E> {
 }
 
 impl<E: Entry> Sheet<E> {
+    pub fn set_header(&mut self, header: Vec<String>) {
+        if self.header != header {
+            self.header = header;
+            self.geometry = None;
+        }
+    }
+
     pub fn set(&mut self, entries: Vec<E>) {
         assert!(entries.len() <= E::LIMIT, "a sheet lists a bounded count");
         let was = self.lit_index();
@@ -640,7 +663,7 @@ impl<E: Entry> Sheet<E> {
     fn geometry_at(&mut self, width: usize) -> &SheetGeometry {
         let geometry = match self.geometry.take() {
             Some(cached) if cached.width == width => cached,
-            Some(_) | None => SheetGeometry::build(&self.entries, width),
+            Some(_) | None => SheetGeometry::build(&self.header, &self.entries, width),
         };
         self.geometry.insert(geometry)
     }
@@ -661,6 +684,12 @@ impl<E: Entry> Sheet<E> {
         let end = top.saturating_add(room).min(geometry.total_lines);
         let shown = top.min(end)..end;
         let mut lines = vec![Line::default(); shown.len()];
+        for (line, drawn) in geometry.header.iter().enumerate().skip(shown.start) {
+            if line >= shown.end {
+                break;
+            }
+            lines[line - shown.start] = drawn.clone();
+        }
         let first_heading = geometry
             .headings
             .partition_point(|heading| heading.span.end <= shown.start);
@@ -707,17 +736,9 @@ impl<E: Entry> Sheet<E> {
         empty: &str,
     ) -> Viewport {
         if self.entries.is_empty() {
-            let style = Style::new().add_modifier(Modifier::DIM);
-            let lines = pieced(
-                vec![Piece::kept(empty.to_owned(), style)],
-                "",
-                Line::raw(" ".repeat(NAME_INDENT)),
-                width,
-            )
-            .into_iter()
-            .skip(self.top)
-            .take(room)
-            .collect();
+            let mut lines = header_lines(&self.header, width);
+            lines.extend(empty_lines(empty, width));
+            let lines = lines.into_iter().skip(self.top).take(room).collect();
             return Viewport {
                 top: self.top,
                 lines,
@@ -728,7 +749,7 @@ impl<E: Entry> Sheet<E> {
         match &self.geometry {
             Some(cached) if cached.width == width => self.render_in_geometry(cached, room, wall),
             Some(_) | None => {
-                let built = SheetGeometry::build(&self.entries, width);
+                let built = SheetGeometry::build(&self.header, &self.entries, width);
                 self.render_in_geometry(&built, room, wall)
             }
         }
@@ -737,17 +758,11 @@ impl<E: Entry> Sheet<E> {
     #[cfg(test)]
     #[must_use]
     pub fn laid(&self, width: usize, wall: SystemTime, empty: &str) -> Laid {
-        let mut lines = Vec::new();
+        let mut lines = header_lines(&self.header, width);
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut sinces = Vec::new();
         if self.entries.is_empty() {
-            let style = Style::new().add_modifier(Modifier::DIM);
-            lines.extend(pieced(
-                vec![Piece::kept(empty.to_owned(), style)],
-                "",
-                Line::raw(" ".repeat(NAME_INDENT)),
-                width,
-            ));
+            lines.extend(empty_lines(empty, width));
         }
         let counts = group_counts(&self.entries);
         let mut group = None;
@@ -784,7 +799,7 @@ impl<E: Entry> Sheet<E> {
             let geometry = self.geometry_at(width);
             (
                 geometry.total_lines,
-                lit.map(|at| (at, geometry.entries[at].revealed())),
+                lit.map(|at| (at, geometry.entries[at].revealed_in(room))),
             )
         };
         if let Some((at, revealed)) = revealed {
@@ -845,6 +860,57 @@ impl<E: Entry> Sheet<E> {
             assert_eq!(self.entries[*at].key(), *key, "the cursor keeps its entry");
         }
     }
+}
+
+fn header_lines(header: &[String], width: usize) -> Vec<Line<'static>> {
+    let mute = Style::new().fg(moonlight::MUTE);
+    let mut lines: Vec<Line<'static>> = header
+        .iter()
+        .flat_map(|said| {
+            pieced(
+                vec![Piece::kept(one_line(said), mute)],
+                "",
+                Line::raw(" ".repeat(NAME_INDENT)),
+                width,
+            )
+        })
+        .collect();
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines
+}
+
+fn empty_lines(empty: &str, width: usize) -> Vec<Line<'static>> {
+    let style = Style::new().add_modifier(Modifier::DIM);
+    pieced(
+        vec![Piece::kept(empty.to_owned(), style)],
+        "",
+        Line::raw(" ".repeat(NAME_INDENT)),
+        width,
+    )
+}
+
+fn one_line(said: &str) -> String {
+    let spaced: String = said
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    spaced.trim().to_owned()
+}
+
+fn detail_lines(detail: &str, width: usize) -> Vec<Line<'static>> {
+    let detail = one_line(detail);
+    if detail.is_empty() {
+        return Vec::new();
+    }
+    let mute = Style::new().fg(moonlight::MUTE);
+    pieced(
+        vec![Piece::kept(detail, mute)],
+        DOT,
+        Line::raw(" ".repeat(DETAIL_INDENT)),
+        width,
+    )
 }
 
 fn heading(name: &str, count: usize, width: usize) -> Vec<Line<'static>> {
@@ -1161,6 +1227,7 @@ pub enum FlowGroup {
     Running,
     Landing,
     Queued,
+    Overnight,
     Done,
 }
 
@@ -1234,6 +1301,7 @@ impl Entry for FlowEntry {
             FlowGroup::Running => "Running",
             FlowGroup::Landing => "Landing",
             FlowGroup::Queued => "Queued",
+            FlowGroup::Overnight => "Overnight queue",
             FlowGroup::Done => "Done today",
         })
     }
@@ -1271,19 +1339,7 @@ impl Entry for FlowEntry {
         if self.status == FlowStatus::Queued
             && let Some(detail) = self.detail.as_deref()
         {
-            let clean: String = detail
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect();
-            let clean = clean.trim();
-            if !clean.is_empty() {
-                lines.extend(pieced(
-                    vec![Piece::kept(clean.to_owned(), mute)],
-                    DOT,
-                    Line::raw(" ".repeat(DETAIL_INDENT)),
-                    width,
-                ));
-            }
+            lines.extend(detail_lines(detail, width));
         }
         lines
     }
@@ -1291,6 +1347,261 @@ impl Entry for FlowEntry {
     fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
         Some((lines.start, self.since?))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OvernightOrderState {
+    Queued,
+    Held(String),
+    Starting,
+    Left(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OvernightOrderEntry {
+    pub on: Machine,
+    pub repo: String,
+    pub issue: GitHubIssuePage,
+    pub night: String,
+    pub state: OvernightOrderState,
+}
+
+impl OvernightOrderEntry {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        matches!(self.state, OvernightOrderState::Left(_))
+    }
+
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        matches!(self.state, OvernightOrderState::Starting)
+    }
+
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let (glyph, hue, bold, label, detail) = match &self.state {
+            OvernightOrderState::Queued => ("◦ ", moonlight::MUTE, false, "queued", None),
+            OvernightOrderState::Held(why) => ("⏸ ", moonlight::YELLOW, false, "held", Some(why)),
+            OvernightOrderState::Starting => ("● ", moonlight::ACCENT, true, "starting", None),
+            OvernightOrderState::Left(why) => {
+                ("● ", moonlight::ACCENT, true, "needs you", Some(why))
+            }
+        };
+        let weight = if bold {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
+        let style = Style::new().fg(hue).add_modifier(weight);
+        let name = format!("{} #{}", self.issue.repository(), self.issue.number().get());
+        let mut lines = named_lines(
+            &Span::styled(glyph, style),
+            &name,
+            Style::new().fg(moonlight::TEXT),
+            width,
+        );
+        let mute = Style::new().fg(moonlight::MUTE);
+        let pieces = vec![
+            Piece::kept(label.to_owned(), style),
+            Piece::shed(self.night.clone(), mute),
+        ];
+        lines.extend(pieced(
+            pieces,
+            DOT,
+            Line::raw(" ".repeat(DETAIL_INDENT)),
+            width,
+        ));
+        if let Some(why) = detail {
+            lines.extend(detail_lines(why, width));
+        }
+        lines
+    }
+}
+
+impl OvernightOrderEntry {
+    fn of_api(on: &Machine, order: luned::api::OvernightOrder) -> Result<Self, String> {
+        use luned::api::overnight_order::State;
+        let state = order
+            .state
+            .ok_or_else(|| format!("{} has no known state", order.issue_url))?;
+        Ok(OvernightOrderEntry {
+            on: on.clone(),
+            repo: order.repo,
+            issue: GitHubIssuePage::parse(&order.issue_url)?,
+            night: order.night,
+            state: match state {
+                State::Queued(()) => OvernightOrderState::Queued,
+                State::Held(why) => OvernightOrderState::Held(why),
+                State::Starting(()) => OvernightOrderState::Starting,
+                State::Left(why) => OvernightOrderState::Left(why),
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OvernightQueueView {
+    pub orders: Vec<OvernightOrderEntry>,
+    pub limits: Result<luned::api::OvernightQueueLimits, String>,
+    pub notices: Vec<String>,
+}
+
+impl OvernightQueueView {
+    pub fn of_api(
+        on: &Machine,
+        response: luned::api::ListOvernightQueueResponse,
+    ) -> Result<Self, String> {
+        use luned::api::list_overnight_queue_response::Admission;
+        let admission = response
+            .admission
+            .ok_or("the overnight queue says no limits")?;
+        Ok(OvernightQueueView {
+            orders: response
+                .orders
+                .into_iter()
+                .map(|order| OvernightOrderEntry::of_api(on, order))
+                .collect::<Result<_, _>>()?,
+            limits: match admission {
+                Admission::Limits(limits) => Ok(limits),
+                Admission::Stopped(why) => Err(why),
+            },
+            notices: response.notices,
+        })
+    }
+
+    #[must_use]
+    pub fn header(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match &self.limits {
+            Ok(limits) if !self.orders.is_empty() => lines.push(format!(
+                "Overnight {}–{} · {} GiB floor (+{} GiB/build) · {}% min",
+                limits.from,
+                limits.until,
+                limits.free_gib,
+                limits.per_build_gib,
+                limits.min_percent
+            )),
+            Ok(_) => {}
+            Err(why) => lines.push(format!("Overnight stopped: {why}")),
+        }
+        lines.extend(
+            self.notices
+                .iter()
+                .map(|notice| format!("notice: {notice}")),
+        );
+        if self.orders.iter().any(OvernightOrderEntry::waits) {
+            lines.push(format!(
+                "Del remove order · {CLEAR_LEFT_ORDERS} clear orders that need you"
+            ));
+        } else if !self.orders.is_empty() {
+            lines.push("Del remove order".to_owned());
+        }
+        lines
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowItemKey {
+    Flow(Machine, WorktreeId),
+    Overnight(Machine, GitHubIssuePage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowItem {
+    Flow(FlowEntry),
+    Overnight(OvernightOrderEntry),
+}
+
+impl FlowItem {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        match self {
+            FlowItem::Flow(flow) => flow.waits(),
+            FlowItem::Overnight(order) => order.waits(),
+        }
+    }
+
+    #[must_use]
+    pub fn on(&self) -> &Machine {
+        match self {
+            FlowItem::Flow(flow) => &flow.on,
+            FlowItem::Overnight(order) => &order.on,
+        }
+    }
+
+    #[must_use]
+    pub fn flow(&self) -> Option<&FlowEntry> {
+        match self {
+            FlowItem::Flow(flow) => Some(flow),
+            FlowItem::Overnight(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn overnight(&self) -> Option<&OvernightOrderEntry> {
+        match self {
+            FlowItem::Flow(_) => None,
+            FlowItem::Overnight(order) => Some(order),
+        }
+    }
+}
+
+impl Entry for FlowItem {
+    type Key = FlowItemKey;
+    type Group = FlowGroup;
+
+    fn key(&self) -> FlowItemKey {
+        match self {
+            FlowItem::Flow(flow) => FlowItemKey::Flow(flow.on.clone(), flow.at.worktree),
+            FlowItem::Overnight(order) => {
+                FlowItemKey::Overnight(order.on.clone(), order.issue.clone())
+            }
+        }
+    }
+
+    fn group(&self) -> FlowGroup {
+        match self {
+            FlowItem::Flow(flow) => flow.group(),
+            FlowItem::Overnight(_) => FlowGroup::Overnight,
+        }
+    }
+
+    fn heading(group: FlowGroup) -> Option<&'static str> {
+        FlowEntry::heading(group)
+    }
+
+    fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
+        match self {
+            FlowItem::Flow(flow) => flow.lines(width, wall),
+            FlowItem::Overnight(order) => order.lines(width),
+        }
+    }
+
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        match self {
+            FlowItem::Flow(flow) => flow.age_at(lines),
+            FlowItem::Overnight(_) => None,
+        }
+    }
+}
+
+#[must_use]
+pub fn sorted_flow_items(
+    flows: Vec<FlowEntry>,
+    overnight: Vec<OvernightOrderEntry>,
+    wall: SystemTime,
+) -> Vec<FlowItem> {
+    let mut items: Vec<FlowItem> = sorted_flows(flows, wall)
+        .into_iter()
+        .map(FlowItem::Flow)
+        .collect();
+    let done_at = items
+        .iter()
+        .position(|item| item.group() == FlowGroup::Done)
+        .unwrap_or(items.len());
+    let overnight_items = overnight.into_iter().map(FlowItem::Overnight);
+    items.splice(done_at..done_at, overnight_items);
+    items.truncate(ENTRIES_MAX);
+    items
 }
 
 #[must_use]
@@ -1788,6 +2099,111 @@ mod tests {
         assert!(control_text.contains("#1"), "{control_text}");
     }
 
+    fn overnight_response() -> luned::api::ListOvernightQueueResponse {
+        use luned::api::list_overnight_queue_response::Admission;
+        use luned::api::overnight_order::State;
+        let order = |number: u32, state| luned::api::OvernightOrder {
+            repo: "/tmp/repo".to_owned(),
+            issue_url: format!("https://github.com/o/r/issues/{number}"),
+            night: "2026-06-01".to_owned(),
+            state: Some(state),
+        };
+        luned::api::ListOvernightQueueResponse {
+            orders: vec![
+                order(11, State::Held("low\ndisk".to_owned())),
+                order(12, State::Left("night ended".to_owned())),
+            ],
+            admission: Some(Admission::Limits(luned::api::OvernightQueueLimits {
+                from: "22:00".to_owned(),
+                until: "07:00".to_owned(),
+                free_gib: 10,
+                per_build_gib: 20,
+                min_percent: 25,
+            })),
+            notices: vec!["brief_at\ninvalid".to_owned()],
+        }
+    }
+
+    fn overnight_sheet(view: &OvernightQueueView, flows: Vec<FlowEntry>) -> Sheet<FlowItem> {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let mut sheet = Sheet::default();
+        sheet.set_header(view.header());
+        sheet.set(sorted_flow_items(flows, view.orders.clone(), wall));
+        sheet
+    }
+
+    #[test]
+    fn the_flows_sheet_draws_the_overnight_limits_notices_and_orders() {
+        let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let sheet = overnight_sheet(&view, vec![flow(1, "active-wt", FlowStatus::Running, 3540)]);
+        let rendered = text(&sheet.render_viewport(64, 40, wall, "").lines).join("\n");
+        for said in [
+            "10 GiB floor (+20 GiB/build)",
+            "notice: brief_at invalid",
+            "Overnight queue 2",
+            "o/r #11",
+            "low disk",
+            "o/r #12",
+            "Del remove order",
+            "P clear orders that need you",
+        ] {
+            assert!(rendered.contains(said), "{said} in {rendered}");
+        }
+    }
+
+    #[test]
+    fn an_empty_overnight_queue_only_says_what_is_wrong() {
+        use luned::api::list_overnight_queue_response::Admission;
+        let mut response = overnight_response();
+        response.orders.clear();
+        response.notices.clear();
+        let quiet = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
+        assert_eq!(quiet.header(), Vec::<String>::new());
+
+        response.admission = Some(Admission::Stopped("bad settings".to_owned()));
+        let stopped = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
+        let sheet = overnight_sheet(&stopped, Vec::new());
+        let shown = sheet.render_viewport(64, 40, SystemTime::UNIX_EPOCH, "no flow runs");
+        assert_eq!(
+            text(&shown.lines),
+            [" Overnight stopped: bad settings", "", " no flow runs"]
+        );
+
+        response.admission = None;
+        assert!(OvernightQueueView::of_api(&Machine::Local, response).is_err());
+        let mut unknown = overnight_response();
+        unknown.orders[0].state = None;
+        assert!(OvernightQueueView::of_api(&Machine::Local, unknown).is_err());
+    }
+
+    #[test]
+    fn a_header_scrolls_with_its_sheet_and_comes_back_with_the_first_entry() {
+        let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let mut sheet = overnight_sheet(&view, Vec::new());
+        let header = sheet.geometry_at(64).header.len();
+        assert_eq!(header, 4);
+        assert!(sheet.pick(0, 64).is_none(), "the header picks no order");
+        sheet.end(true);
+        sheet.reveal(64, 8, true);
+        assert!(sheet.top() > 0);
+        sheet.end(false);
+        sheet.reveal(64, 8, true);
+        assert_eq!(sheet.top(), 0);
+        for room in 1..8 {
+            sheet.reveal(64, room, true);
+            let shown = sheet.render_viewport(64, room, wall, "");
+            let lit = shown.lit.unwrap();
+            assert!(
+                lit.start < shown.top + room,
+                "room={room} top={}",
+                shown.top
+            );
+            assert!(lit.end > shown.top, "room={room} top={}", shown.top);
+        }
+    }
+
     fn orchestrator(id: u64, name: &str, last_pass: Option<u64>) -> OrchestratorEntry {
         let worktree = WorktreePlace {
             project: sidebar::ProjectRow::new(name, id),
@@ -1930,6 +2346,22 @@ mod tests {
         ));
         flows.light(2);
         assert_viewport_matches_laid(&mut flows, &[12, 22, 48], &[0, 1, 4, 12], wall, "no flows");
+
+        let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        let mut overnight = overnight_sheet(
+            &view,
+            vec![
+                flow(1, "running-worktree", FlowStatus::Running, 150),
+                flow(2, "done-today", FlowStatus::Merged, 7100),
+            ],
+        );
+        assert_viewport_matches_laid(
+            &mut overnight,
+            &[12, 22, 64],
+            &[0, 1, 4, 12, 40],
+            wall,
+            "no flows",
+        );
 
         let mut reviews = Sheet::default();
         reviews.set(

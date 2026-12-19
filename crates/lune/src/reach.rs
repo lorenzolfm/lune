@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Dir, OwnedFolder, WorktreeId};
-use lune_protocol::github::{GitHubPullPage, NameWithOwner};
+use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, NameWithOwner};
 use lune_protocol::said::Said;
 use luned::ack::{
     self, InspectedAck, Inspection as AckInspection, ReviewLink, Submission as AckSubmission,
@@ -581,6 +581,41 @@ impl Luned {
             on: self.asked_on(),
         };
         self.ask(|daemon, patience| async move { daemon.list_flows(patience, request).await })
+    }
+
+    pub fn list_overnight_queue(
+        &mut self,
+    ) -> Result<luned::api::ListOvernightQueueResponse, String> {
+        let request = luned::api::ListOvernightQueueRequest {
+            on: self.asked_on(),
+        };
+        self.ask(
+            |daemon, patience| async move { daemon.list_overnight_queue(patience, request).await },
+        )
+    }
+
+    pub fn remove_overnight_queue(
+        &mut self,
+        issue: &GitHubIssuePage,
+    ) -> Result<luned::api::RemoveOvernightQueueResponse, String> {
+        let request = luned::api::RemoveOvernightQueueRequest {
+            on: self.asked_on(),
+            issue_urls: vec![issue.url().to_owned()],
+        };
+        self.ask(|daemon, patience| async move {
+            daemon.remove_overnight_queue(patience, request).await
+        })
+    }
+
+    pub fn prune_overnight_queue(
+        &mut self,
+    ) -> Result<luned::api::PruneOvernightQueueResponse, String> {
+        let request = luned::api::PruneOvernightQueueRequest {
+            on: self.asked_on(),
+        };
+        self.ask(
+            |daemon, patience| async move { daemon.prune_overnight_queue(patience, request).await },
+        )
     }
 
     fn answer_if_wanted<T, F>(

@@ -616,7 +616,15 @@ fn follow(
         dir,
         names: claude_status::WATCHED_FILES,
     });
-    let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_path);
+    let claude_usage = match talk::queue::ClaudeUsageCache::open() {
+        Ok(cache) => Some(cache),
+        Err(why) => {
+            log::say(&format!("claude's usage is not kept: {why}"));
+            None
+        }
+    };
+    let mut claude_status_files =
+        claude_status::StatusFiles::new(folder, claude_path, claude_usage);
     let dir = claude_status_files.dir().to_owned();
     let read = move || claude_status_files.scan();
     let tell = {
@@ -2014,6 +2022,116 @@ impl Daemon for Host {
             brief: snapshot.brief,
             preparing: snapshot.preparing,
             error: snapshot.error.map(String::from),
+        }))
+    }
+
+    async fn list_overnight_queue(
+        &self,
+        request: Request<api::ListOvernightQueueRequest>,
+    ) -> Result<Response<api::ListOvernightQueueResponse>, Status> {
+        let api::ListOvernightQueueRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_overnight_queue(api::ListOvernightQueueRequest { on: None })
+                .await;
+        }
+        let snapshot = blocking(talk::queue::snapshot)
+            .await?
+            .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(overnight_queue_to_api(snapshot)))
+    }
+
+    async fn add_overnight_queue(
+        &self,
+        request: Request<api::AddOvernightQueueRequest>,
+    ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
+        let api::AddOvernightQueueRequest { on, repo, issues } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .add_overnight_queue(api::AddOvernightQueueRequest {
+                    on: None,
+                    repo,
+                    issues,
+                })
+                .await;
+        }
+        let mut numbers = Vec::with_capacity(issues.len());
+        for raw in issues {
+            let number = std::num::NonZeroU32::new(raw)
+                .ok_or_else(|| Status::invalid_argument("issue numbers must be positive"))?;
+            numbers.push(number);
+        }
+        let (outcome, snapshot) = blocking(move || {
+            let outcome = talk::queue::add_orders(&repo, &numbers)?;
+            let snapshot = talk::queue::snapshot()?;
+            Ok::<_, String>((outcome, snapshot))
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::AddOvernightQueueResponse {
+            added: outcome
+                .added
+                .into_iter()
+                .map(|issue| issue.url().to_owned())
+                .collect(),
+            skipped: outcome
+                .skipped
+                .into_iter()
+                .map(|issue| issue.url().to_owned())
+                .collect(),
+            queue: Some(overnight_queue_to_api(snapshot)),
+        }))
+    }
+
+    async fn remove_overnight_queue(
+        &self,
+        request: Request<api::RemoveOvernightQueueRequest>,
+    ) -> Result<Response<api::RemoveOvernightQueueResponse>, Status> {
+        let api::RemoveOvernightQueueRequest { on, issue_urls } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .remove_overnight_queue(api::RemoveOvernightQueueRequest {
+                    on: None,
+                    issue_urls,
+                })
+                .await;
+        }
+        let (removed, snapshot) = blocking(move || {
+            let removed = talk::queue::remove_urls(&issue_urls)?;
+            let snapshot = talk::queue::snapshot()?;
+            Ok::<_, String>((removed, snapshot))
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::RemoveOvernightQueueResponse {
+            removed: removed
+                .into_iter()
+                .map(|issue| issue.url().to_owned())
+                .collect(),
+            queue: Some(overnight_queue_to_api(snapshot)),
+        }))
+    }
+
+    async fn prune_overnight_queue(
+        &self,
+        request: Request<api::PruneOvernightQueueRequest>,
+    ) -> Result<Response<api::PruneOvernightQueueResponse>, Status> {
+        let api::PruneOvernightQueueRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .prune_overnight_queue(api::PruneOvernightQueueRequest { on: None })
+                .await;
+        }
+        let (pruned, snapshot) = blocking(|| {
+            let pruned = talk::queue::prune_left()?;
+            let snapshot = talk::queue::snapshot()?;
+            Ok::<_, String>((pruned, snapshot))
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::PruneOvernightQueueResponse {
+            pruned,
+            queue: Some(overnight_queue_to_api(snapshot)),
         }))
     }
 
@@ -4348,6 +4466,50 @@ async fn await_decision<S>(
 enum WatchAnswer<S> {
     Changed(S),
     Unchanged(S),
+}
+
+fn overnight_queue_to_api(
+    snapshot: talk::queue::OvernightQueueSnapshot,
+) -> api::ListOvernightQueueResponse {
+    use api::list_overnight_queue_response::Admission;
+    use api::overnight_order::State;
+    use talk::queue::OvernightOrderState;
+
+    let orders = snapshot
+        .orders
+        .into_iter()
+        .map(|order| api::OvernightOrder {
+            repo: order.repo.as_str().to_owned(),
+            issue_url: order.issue.url().to_owned(),
+            night: format!(
+                "{:04}-{:02}-{:02}",
+                order.night.year(),
+                order.night.month(),
+                order.night.day()
+            ),
+            state: Some(match order.state {
+                OvernightOrderState::Queued => State::Queued(()),
+                OvernightOrderState::Held(why) => State::Held(why),
+                OvernightOrderState::Starting => State::Starting(()),
+                OvernightOrderState::Left(why) => State::Left(why),
+            }),
+        })
+        .collect();
+    let admission = match snapshot.limits {
+        Ok(limits) => Admission::Limits(api::OvernightQueueLimits {
+            from: limits.from.to_string(),
+            until: limits.until.to_string(),
+            free_gib: limits.free_gib,
+            per_build_gib: talk::queue::PER_BUILD_RESERVATION_GIB,
+            min_percent: u32::from(limits.min_percent),
+        }),
+        Err(why) => Admission::Stopped(why),
+    };
+    api::ListOvernightQueueResponse {
+        orders,
+        admission: Some(admission),
+        notices: snapshot.notices,
+    }
 }
 
 #[cfg(test)]

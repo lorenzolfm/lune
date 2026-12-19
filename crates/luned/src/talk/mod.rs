@@ -990,7 +990,7 @@ impl Actor {
         }
         let brief_at = {
             let cfg = self.config.current();
-            for warning in &cfg.warnings {
+            for warning in cfg.warnings() {
                 self.troubles.say(format!("talk config: {warning}"));
             }
             cfg.brief_at
