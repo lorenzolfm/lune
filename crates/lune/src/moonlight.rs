@@ -613,7 +613,11 @@ mod tests {
             for contrast in [Contrast::Standard, Contrast::High] {
                 let theme = Theme::of(scheme, contrast);
                 let floor = floor(contrast);
-                for tint in Tints::of(scheme, contrast).all() {
+                let tints = Tints::of(scheme, contrast);
+                let painted_raw = [tints.deleted, tints.cursor, tints.header];
+                for tint in tints.all() {
+                    let promoted = (scheme, contrast) == (ColorScheme::Dark, Contrast::Standard)
+                        && !painted_raw.contains(&tint);
                     for foreground in [
                         theme.text,
                         theme.mute,
@@ -625,12 +629,11 @@ mod tests {
                         theme.cyan,
                         theme.peach,
                     ] {
-                        let effective =
-                            if (scheme, contrast) == (ColorScheme::Dark, Contrast::Standard) {
-                                theme.readable_on(foreground, tint)
-                            } else {
-                                foreground
-                            };
+                        let effective = if promoted {
+                            theme.readable_on(foreground, tint)
+                        } else {
+                            foreground
+                        };
                         let ratio = effective.contrast(tint);
                         assert!(
                             ratio >= floor,
