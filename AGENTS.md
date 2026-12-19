@@ -49,7 +49,7 @@ docker build site
 ## Repository Lint Rules
 
 - Run `nix build .#checks.x86_64-linux.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
-- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`.
+- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`. It also checks that `.github/workflows/advisories.yml` extracts the pinned base image from `site/Dockerfile`, so run it or `dev lint` when modifying either file.
 - Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
 
 ## Pull Request Platform Validation

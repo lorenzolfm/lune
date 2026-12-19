@@ -973,6 +973,7 @@
                     fileset = pkgs.lib.fileset.unions [
                       ./.github/workflows
                       ./.github/actionlint.yaml
+                      ./site/Dockerfile
                       (pkgs.lib.fileset.fileFilter (file: file.name == "action.yml" || file.name == "action.yaml") ./.)
                     ];
                   };
