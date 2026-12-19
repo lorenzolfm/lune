@@ -662,7 +662,7 @@ pub fn draw(
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 RULE.repeat(gap - 2),
-                Style::new().fg(moonlight::LIFTED),
+                Style::new().fg(moonlight::RULE),
             ));
             spans.push(Span::raw(" "));
         } else if gap > 0 {
@@ -1685,6 +1685,7 @@ mod tests {
         assert!(rendered.contains("⠹ "), "{rendered}");
         assert!(rendered.contains("Implement status bar 3m"), "{rendered}");
         assert!(rendered.contains("───"), "{rendered}");
+        moonlight::assert_buffer_contrast(&buffer, "status bar");
         assert!(
             rendered.contains("1.9%/1M › 5h 35% 2h10m · 7d 82% 2d4h"),
             "{rendered}"

@@ -96,6 +96,7 @@ struct MachineView: View {
                 )
             }
         }
+        .refreshable { await luned.refresh() }
         .navigationTitle("Machines")
         .toolbar {
             if !luned.reaches.isEmpty {
