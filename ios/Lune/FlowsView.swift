@@ -154,7 +154,7 @@ struct FlowsView: View {
             overnightQueues[machine] = queue
             sensory.fire(.success)
         } catch {
-            failed = reason(error)
+            failed = ActionFailure("Couldn’t update overnight queue", detail: reason(error))
             sensory.fire(.error)
             await loadOvernightQueue(on: machine)
         }
