@@ -56,6 +56,8 @@ use crate::resume::{self, trust};
 use crate::shells::Shell;
 use crate::shows::{AskNumber, direction_said};
 use crate::sleep::{self, Asleep, IdleTracker, SleepConfig, SleepStore};
+#[cfg(test)]
+use crate::sleep::{NEGATIVE_SESSION_COOLDOWN, SleepBlocker};
 use crate::statuses::ActiveStatus;
 use crate::transcripts::{self, SessionId};
 use crate::watch::Troubles;
@@ -11811,11 +11813,11 @@ mod tests {
 
         let obs2 = observations.iter().find(|obs| obs.terminal == t2).unwrap();
         assert_eq!(obs2.agent_pid.get(), 2001);
-        assert_eq!(obs2.blocker, Some(sleep::SleepBlocker::SiblingAgentActive));
+        assert_eq!(obs2.blocker, Some(SleepBlocker::SiblingAgentActive));
 
         let obs3 = observations.iter().find(|obs| obs.terminal == t3).unwrap();
         assert_eq!(obs3.agent_pid.get(), 3001);
-        assert_eq!(obs3.blocker, Some(sleep::SleepBlocker::NotForeground));
+        assert_eq!(obs3.blocker, Some(SleepBlocker::NotForeground));
     }
 
     #[test]
@@ -11931,7 +11933,7 @@ mod tests {
             &facts,
             &mut index,
             Some(&projects_dir),
-            t0 + sleep::NEGATIVE_SESSION_COOLDOWN,
+            t0 + NEGATIVE_SESSION_COOLDOWN,
             true,
             |dir| {
                 scans += 1;
@@ -11959,16 +11961,20 @@ mod tests {
         );
 
         let new_proj = projects_dir.join("brand-new-project");
-        std::thread::sleep(Duration::from_millis(20));
         std::fs::create_dir_all(&new_proj).unwrap();
         std::fs::write(new_proj.join(format!("{sid2}.jsonl")), "{}\n").unwrap();
+        let later = projects_dir.metadata().unwrap().modified().unwrap() + Duration::from_secs(2);
+        std::fs::File::open(&projects_dir)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
         let mut index = layouts
             .build_sweep_index_with_parent(&agents, |pid| parents.get(&pid).copied().flatten());
         let obs = layouts.sleep_observations_with_index(
             &facts,
             &mut index,
             Some(&projects_dir),
-            t0 + sleep::NEGATIVE_SESSION_COOLDOWN + Duration::from_secs(2),
+            t0 + NEGATIVE_SESSION_COOLDOWN + Duration::from_secs(2),
             true,
             |dir| {
                 scans += 1;
@@ -12045,7 +12051,7 @@ mod tests {
         let mut baseline_parent_lookups = 0usize;
         let mut baseline_dir_scans = 0usize;
         for _ in 0..ticks {
-            let start = Instant::now();
+            let start = lune_waits::Began::now();
             let projects = layouts.kept().unwrap();
             for _pass in 0..3 {
                 let mut cache = HashMap::new();
@@ -12084,7 +12090,7 @@ mod tests {
                     let _ = transcripts::find_in(&dirs, &id);
                 }
             }
-            baseline_samples.push(start.elapsed());
+            baseline_samples.push(start.lasted());
         }
 
         let t0 = Instant::now();
@@ -12094,7 +12100,7 @@ mod tests {
         for tick in 0..ticks {
             let now = t0 + Duration::from_secs(u64::try_from(tick * 2).unwrap());
             let mut per_pid_counts: HashMap<u32, usize> = HashMap::new();
-            let start = Instant::now();
+            let start = lune_waits::Began::now();
             let mut index = layouts.build_sweep_index_with_parent(&facts.agents, |pid| {
                 *per_pid_counts.entry(pid).or_insert(0) += 1;
                 parents.get(&pid).copied().flatten()
@@ -12111,7 +12117,7 @@ mod tests {
                     transcripts::claude_project_dirs(dir)
                 },
             );
-            unified_samples.push(start.elapsed());
+            unified_samples.push(start.lasted());
             assert!(
                 per_pid_counts.values().all(|&count| count == 1),
                 "each unique PID in ancestor chains must be looked up at most once per tick"
@@ -12122,8 +12128,8 @@ mod tests {
 
         baseline_samples.sort();
         unified_samples.sort();
-        let p50 = |samples: &[Duration]| samples[samples.len() / 2];
-        let p95 = |samples: &[Duration]| samples[(samples.len() * 95) / 100];
+        let p50 = |samples: &[lune_waits::Lasted]| samples[samples.len() / 2];
+        let p95 = |samples: &[lune_waits::Lasted]| samples[(samples.len() * 95) / 100];
         assert_eq!(unified_dir_scans, 1);
         assert!(unified_dir_scans < baseline_dir_scans);
         assert!(max_parent_lookups_per_tick * ticks < baseline_parent_lookups);
