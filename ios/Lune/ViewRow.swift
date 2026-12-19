@@ -3,10 +3,11 @@ import SwiftUI
 
 struct ViewRow: View {
     let view: LuneView
-    @Binding var failed: String?
+    @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var closing = false
-    @State private var sensory = SensoryCue()
+    @State private var confirmation: DestructiveConfirmation?
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
@@ -27,7 +28,7 @@ struct ViewRow: View {
             if let terminal = view.key {
                 Menu {
                     Button("Close", systemImage: "xmark", role: .destructive) {
-                        close(terminal)
+                        confirmClose(terminal)
                     }
                     .disabled(closing)
                 } label: {
@@ -38,15 +39,31 @@ struct ViewRow: View {
                 .buttonStyle(.borderless)
             }
         }
-        .swipeActions {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if let terminal = view.key {
-                Button("Close", role: .destructive) {
-                    close(terminal)
+                Button("Close", systemImage: "xmark") {
+                    confirmClose(terminal)
+                }
+                .tint(Palette.red)
+                .disabled(closing)
+            }
+        }
+        .contextMenu {
+            if let terminal = view.key {
+                Button("Close", systemImage: "xmark", role: .destructive) {
+                    confirmClose(terminal)
                 }
                 .disabled(closing)
             }
         }
-        .sensoryCue(sensory)
+        .destructiveConfirmation($confirmation)
+    }
+
+    private func confirmClose(_ terminal: TerminalKey) {
+        guard !closing else { return }
+        confirmation = DestructiveConfirmation.closeView(view.title) {
+            close(terminal)
+        }
     }
 
     private func close(_ terminal: TerminalKey) {
@@ -56,8 +73,10 @@ struct ViewRow: View {
         Task {
             do {
                 try await luned.close(terminal)
+                sensory.fire(.success)
             } catch {
-                failed = reason(error)
+                failed = ActionFailure("Couldn’t close \(view.title)", detail: reason(error))
+                sensory.fire(.error)
             }
             closing = false
         }
@@ -80,7 +99,9 @@ struct ViewRow: View {
                             .foregroundStyle(waits ? Palette.accent : Palette.text)
                     }
                 } trailing: {
-                    if let lastPass = view.orchestrator?.lastPass {
+                    if closing {
+                        InlineBusyLabel("Closing…")
+                    } else if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(Palette.Typography.metadata)
                             .foregroundStyle(Palette.mute)
