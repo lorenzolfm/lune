@@ -195,9 +195,7 @@ struct AskComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             OutboxNote(outbox: outbox, enabled: enabled, retry: send)
-            if let notice = dictation.notice {
-                dictationNotice(notice)
-            }
+            DictationStatus(dictation: dictation)
             HStack(alignment: .bottom, spacing: 8) {
                 if typing.wrappedValue {
                     Button {
@@ -221,18 +219,8 @@ struct AskComposer: View {
                 .padding(.leading, 12)
                 .padding(.vertical, 10)
                 .typed(into: outbox)
-                Button(action: toggleDictation) {
-                    Label(
-                        dictation.isActive ? "Stop dictation" : "Dictate",
-                        systemImage: dictation.isActive ? "stop.circle.fill" : "mic.fill"
-                    )
-                    .labelStyle(.iconOnly)
-                    .font(.title3)
-                    .foregroundStyle(dictation.isActive ? Palette.red : Palette.accent)
-                    .touchTarget()
-                }
-                .disabled(!dictation.isActive && (outbox.locked || !enabled))
-                .sensoryFeedback(.impact(weight: .light), trigger: dictation.isActive)
+                DictationButton(
+                    dictation: dictation, outbox: outbox, enabled: enabled, start: toggleDictation)
                 SendButton(
                     title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
                     enabled: enabled, touchTarget: true, action: send
@@ -254,23 +242,5 @@ struct AskComposer: View {
                 .accessibilityHidden(true)
         }
         .background(Palette.ink)
-    }
-
-    private func dictationNotice(_ notice: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Label(notice, systemImage: "mic.slash")
-                .font(.caption)
-                .foregroundStyle(Palette.mute)
-            Spacer()
-            Button {
-                dictation.clearNotice()
-            } label: {
-                Label("Dismiss notice", systemImage: "xmark")
-                    .labelStyle(.iconOnly)
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-                    .touchTarget()
-            }
-        }
     }
 }

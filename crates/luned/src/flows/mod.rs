@@ -29,7 +29,7 @@ use lune_domain::flows::{
     StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed,
     TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for, step_and_skill,
 };
-use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
+use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
 use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, PullPage};
@@ -190,7 +190,7 @@ pub enum OvernightStart {
 
 pub enum Command {
     OvernightLoad {
-        root: Dir,
+        project: Option<ProjectId>,
         answer: oneshot::Sender<Result<Vec<FlowHarness>, String>>,
     },
     StartOvernight {
@@ -1908,7 +1908,7 @@ impl Actor {
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
-    fn overnight_load(&self, root: &Dir) -> Result<Vec<FlowHarness>, String> {
+    fn overnight_load(&self, project: Option<ProjectId>) -> Result<Vec<FlowHarness>, String> {
         if self.persist_blocked || self.persist_failure.is_some() {
             return Err("luned cannot save flows".to_owned());
         }
@@ -1916,11 +1916,7 @@ impl Actor {
             return Err("waiting for valid flow limits".to_owned());
         }
         self.config.for_start(FLOW_NAME_DEFAULT)?;
-        let projects = self.worktrees.projects().ok_or("waiting for worktrees")?;
-        let project = projects.into_iter().find_map(|(worktree, project)| {
-            root.subfolder(self.worktrees.folder(worktree)?)
-                .map(|_| project)
-        });
+        self.worktrees.projects().ok_or("waiting for worktrees")?;
         self.registry.check_overnight_capacity(project)?;
         Ok(self.registry.overnight_load().collect())
     }
@@ -2531,9 +2527,9 @@ impl Actor {
 
     fn handle_command(&mut self, command: Command, worker_tx: &SyncSender<WorkerDone>) {
         match command {
-            Command::OvernightLoad { root, answer } => {
+            Command::OvernightLoad { project, answer } => {
                 self.load_config();
-                let _ = answer.send(self.overnight_load(&root));
+                let _ = answer.send(self.overnight_load(project));
             }
             Command::StartOvernight {
                 worktree,
@@ -5450,14 +5446,15 @@ impl Actor {
         self.spawn_tracked_worker(worktree, generation, report, None, tx, work)
     }
 
-    fn spawn_tracked_worker(
+    fn spawn_flow_worker<T>(
         &mut self,
+        thread_name: &'static str,
         worktree: WorktreeId,
         generation: NonZeroU64,
-        report: impl FnOnce(FlowEvent) -> WorkerReport + Send + 'static,
         opens_step: Option<PathBuf>,
         tx: &SyncSender<WorkerDone>,
-        work: impl FnOnce() -> FlowEvent + Send + 'static,
+        work: impl FnOnce() -> T + Send + 'static,
+        to_report: impl FnOnce(Result<T, FlowEvent>) -> WorkerReport + Send + 'static,
     ) -> Vec<FlowEffect> {
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
             self.dirty = true;
@@ -5472,19 +5469,16 @@ impl Actor {
         let worker_tx = tx.clone();
         let named = self.named(worktree);
         let spawned = thread::Builder::new()
-            .name("flow-op".to_owned())
+            .name(thread_name.to_owned())
             .spawn(move || {
-                let event = match panics::contained(work) {
-                    Ok(event) => event,
-                    Err(Panicked) => FlowEvent::WorkerFailed {
-                        why: "flow operation panicked".to_owned(),
-                    },
-                };
+                let outcome = panics::contained(work).map_err(|Panicked| FlowEvent::WorkerFailed {
+                    why: "flow worker panicked".to_owned(),
+                });
                 if worker_tx
                     .send(WorkerDone {
                         worktree,
                         generation,
-                        report: report(event),
+                        report: to_report(outcome),
                         slot: Some(slot),
                     })
                     .is_err()
@@ -5514,6 +5508,26 @@ impl Actor {
         Vec::new()
     }
 
+    fn spawn_tracked_worker(
+        &mut self,
+        worktree: WorktreeId,
+        generation: NonZeroU64,
+        report: impl FnOnce(FlowEvent) -> WorkerReport + Send + 'static,
+        opens_step: Option<PathBuf>,
+        tx: &SyncSender<WorkerDone>,
+        work: impl FnOnce() -> FlowEvent + Send + 'static,
+    ) -> Vec<FlowEffect> {
+        self.spawn_flow_worker(
+            "flow-op",
+            worktree,
+            generation,
+            opens_step,
+            tx,
+            work,
+            move |outcome| report(outcome.unwrap_or_else(std::convert::identity)),
+        )
+    }
+
     fn spawn_github_worker(
         &mut self,
         worktree: WorktreeId,
@@ -5522,51 +5536,19 @@ impl Actor {
         tx: &SyncSender<WorkerDone>,
         work: impl FnOnce() -> Result<FlowEvent, github::RateLimitHit> + Send + 'static,
     ) -> Vec<FlowEffect> {
-        let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            self.dirty = true;
-            return self.registry.handle(
-                worktree,
-                FlowEvent::WorkerFailed {
-                    why: format!("flow worker limit of {WORKERS_MAX} reached"),
-                },
-                unix_now_secs(),
-            );
-        };
-        let worker_tx = tx.clone();
-        let named = self.named(worktree);
-        let spawned = thread::Builder::new()
-            .name("flow-gh".to_owned())
-            .spawn(move || {
-                let report = match panics::contained(work) {
-                    Ok(Ok(event)) => WorkerReport::Operation(event),
-                    Ok(Err(hit)) => WorkerReport::GitHubRateLimited { effect, hit },
-                    Err(Panicked) => WorkerReport::Operation(FlowEvent::WorkerFailed {
-                        why: "flow worker panicked".to_owned(),
-                    }),
-                };
-                if worker_tx
-                    .send(WorkerDone {
-                        worktree,
-                        generation,
-                        report,
-                        slot: Some(slot),
-                    })
-                    .is_err()
-                {
-                    flow_said(&named, "flows actor stopped before worker finished");
-                }
-            });
-        if let Err(error) = spawned {
-            self.dirty = true;
-            return self.registry.handle(
-                worktree,
-                FlowEvent::WorkerFailed {
-                    why: format!("could not spawn flow worker: {error}"),
-                },
-                unix_now_secs(),
-            );
-        }
-        Vec::new()
+        self.spawn_flow_worker(
+            "flow-gh",
+            worktree,
+            generation,
+            None,
+            tx,
+            work,
+            move |outcome| match outcome {
+                Ok(Ok(event)) => WorkerReport::Operation(event),
+                Ok(Err(hit)) => WorkerReport::GitHubRateLimited { effect, hit },
+                Err(failed) => WorkerReport::Operation(failed),
+            },
+        )
     }
 }
 
@@ -5830,7 +5812,6 @@ mod tests {
         FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageGatePass,
         StageKind, StageSpec,
     };
-    use lune_domain::projects::ProjectId;
 
     use super::*;
 
@@ -7521,6 +7502,183 @@ mod tests {
             WORKERS_MAX - 1
         );
         drop(held);
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn worker_limit_exhaustion_fails_without_spawning_or_tracking_step_opening() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        h.actor.dirty = false;
+        let held: Vec<WorkerSlot> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
+            .collect();
+        let _ = h.actor.spawn_tracked_worker(
+            wt(1),
+            generation,
+            WorkerReport::Operation,
+            Some(h.folder.path().join("stop-at-limit")),
+            &h.worker_tx,
+            || panic!("tracked worker must not run at worker limit"),
+        );
+        assert!(h.actor.dirty);
+        assert!(!h.actor.step_openings.contains_key(&wt(1)));
+        assert!(matches!(h.worker_rx.try_recv(), Err(TryRecvError::Empty)));
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("worker limit failure pauses the flow: {:?}", h.phase());
+        };
+        assert_eq!(
+            paused.detail(),
+            Some(format!("flow worker limit of {WORKERS_MAX} reached").as_str())
+        );
+        drop(held);
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+
+        let mut gh = harnessed(spec.clone());
+        gh.start(&spec, FlowMode::Unattended);
+        let _ = gh.open_the_step();
+        let gh_generation = gh.actor.current_generation(wt(1));
+        gh.actor.dirty = false;
+        let gh_held: Vec<WorkerSlot> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&gh.actor.workers_active).unwrap())
+            .collect();
+        let _ = gh.actor.spawn_github_worker(
+            wt(1),
+            gh_generation,
+            RetryableGitHub::RunRebase,
+            &gh.worker_tx,
+            || panic!("github worker must not run at worker limit"),
+        );
+        assert!(gh.actor.dirty);
+        assert!(matches!(gh.worker_rx.try_recv(), Err(TryRecvError::Empty)));
+        let FlowPhase::Paused(gh_paused) = gh.phase() else {
+            panic!(
+                "github worker limit failure pauses the flow: {:?}",
+                gh.phase()
+            );
+        };
+        assert_eq!(
+            gh_paused.detail(),
+            Some(format!("flow worker limit of {WORKERS_MAX} reached").as_str())
+        );
+        drop(gh_held);
+        assert_eq!(gh.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn panicking_tracked_worker_preserves_open_step_report_and_cleans_up_step_opening() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        let stop = h.folder.path().join("stop-panicked-step");
+        let stop_for_report = stop.clone();
+        let (ran_on, thread_names) = mpsc::channel();
+        let _ = h.actor.spawn_tracked_worker(
+            wt(1),
+            generation,
+            move |event| WorkerReport::OpenStep {
+                view_name: "step".to_owned(),
+                agent: StepAgent::Unattended {
+                    stop: stop_for_report,
+                },
+                event,
+            },
+            Some(stop),
+            &h.worker_tx,
+            move || {
+                ran_on
+                    .send(thread::current().name().map(str::to_owned))
+                    .unwrap();
+                panic!("tracked worker boom");
+            },
+        );
+        assert!(h.actor.step_openings.contains_key(&wt(1)));
+        assert_eq!(
+            lune_waits::heard("the tracked worker names its thread", &thread_names).as_deref(),
+            Some("flow-op")
+        );
+        let done = lune_waits::heard("the panicked tracked worker reports", &h.worker_rx);
+        assert!(matches!(
+            &done.report,
+            WorkerReport::OpenStep {
+                agent: StepAgent::Unattended { .. },
+                event: FlowEvent::WorkerFailed { why },
+                ..
+            } if why == "flow worker panicked"
+        ));
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert!(!h.actor.step_openings.contains_key(&wt(1)));
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn panicking_github_worker_reports_worker_failed_and_releases_slot() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        let _ = h.actor.spawn_github_worker(
+            wt(1),
+            generation,
+            RetryableGitHub::RunRebase,
+            &h.worker_tx,
+            || panic!("github worker boom"),
+        );
+        let done = lune_waits::heard("the panicked github worker reports", &h.worker_rx);
+        assert!(matches!(
+            &done.report,
+            WorkerReport::Operation(FlowEvent::WorkerFailed { why }) if why == "flow worker panicked"
+        ));
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn github_worker_reports_rate_limit_hits_with_effect_and_hit() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _ = h.open_the_step();
+        let generation = h.actor.current_generation(wt(1));
+        let hit = github::RateLimitHit {
+            resource: github::Resource::GraphQl,
+            retry_after: Duration::from_secs(30),
+            reset_secs: Some(unix_now_secs() + 600),
+            caller: "flows::test".to_owned(),
+            why: "rate limited".to_owned(),
+        };
+        let _ = h.actor.spawn_github_worker(
+            wt(1),
+            generation,
+            RetryableGitHub::CheckStagePostConditions {
+                require_open_pr: true,
+            },
+            &h.worker_tx,
+            move || {
+                assert_eq!(thread::current().name(), Some("flow-gh"));
+                Err(hit)
+            },
+        );
+        let done = lune_waits::heard("the rate-limited github worker reports", &h.worker_rx);
+        let WorkerReport::GitHubRateLimited {
+            effect: RetryableGitHub::CheckStagePostConditions { require_open_pr },
+            hit,
+        } = &done.report
+        else {
+            panic!("expected GitHubRateLimited report");
+        };
+        assert!(*require_open_pr);
+        assert_eq!(hit.resource, github::Resource::GraphQl);
+        assert_eq!(hit.retry_after, Duration::from_secs(30));
+        assert_eq!(hit.caller, "flows::test");
+        assert_eq!(hit.why, "rate limited");
+        drop(done);
         assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
     }
 
