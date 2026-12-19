@@ -13,10 +13,10 @@ impl Echo {
     pub fn set_cancel(&self, _: bool) {}
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Never {}
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Voiced(Never);
 
 pub enum Hearing {}
@@ -109,6 +109,10 @@ impl Mouth {
     pub fn read(&mut self, _: &str, _: &Quiet, _: impl Fn() -> f32) -> Result<(), String> {
         match self.voiced.0 {}
     }
+}
+
+pub fn microphone_there(voiced: Voiced) -> Result<(), String> {
+    match voiced.0 {}
 }
 
 pub fn speakers_there(voiced: Voiced) -> Result<(), String> {
