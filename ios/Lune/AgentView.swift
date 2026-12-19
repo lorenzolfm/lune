@@ -48,6 +48,7 @@ struct AgentView: View {
     @State private var isVisible = false
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
+    @State private var confirmation: DestructiveConfirmation?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -55,9 +56,7 @@ struct AgentView: View {
         MoonList {
             AgentStatusHeader(agent: agent, machine: terminal.machine())
             if let unanswered {
-                Section {
-                    ErrorNotice(unanswered, dismiss: { self.unanswered = nil })
-                }
+                Section { ErrorNotice(unanswered, dismiss: { self.unanswered = nil }) }
             }
             if let unread {
                 Section {
@@ -127,6 +126,7 @@ struct AgentView: View {
             guard isActive, scenePhase == .active else { return }
             await load()
         }
+        .destructiveConfirmation($confirmation)
         .sensoryCue(sensory)
     }
 
@@ -135,8 +135,7 @@ struct AgentView: View {
         if let waiting {
             if let said = lastMessage(of: waiting) {
                 Section("Last message") {
-                    Text(LocalizedStringKey(said))
-                        .textSelection(.enabled)
+                    Text(LocalizedStringKey(said)).textSelection(.enabled)
                 }
             }
             Section {
@@ -144,15 +143,20 @@ struct AgentView: View {
                     screen: waiting.screen, isExpanded: screenExpansionBinding(for: waiting),
                     wrapScreen: $wrapScreen)
             }
+            if answering {
+                Section { LabeledProgressView("Sending response…") }
+            }
             answers(to: waiting)
             if !acceptsWords(waiting), hasOutboxNote {
-                Section {
-                    OutboxNote(outbox: outbox, enabled: !answering) { send(on: waiting.at) }
-                }
+                Section { OutboxNote(outbox: outbox, enabled: !answering) { send(on: waiting.at) } }
             }
             Section("Actions") {
                 Button("Escape", systemImage: "escape", role: .destructive) {
-                    answer(.escape, on: waiting.at)
+                    let target = luned.agent(at: terminal)?.name ?? "this agent"
+                    confirmation = DestructiveConfirmation.sendEscape(to: target) {
+                        guard !answering, !outbox.locked else { return }
+                        answer(.escape, on: waiting.at)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .touchTarget()
@@ -208,7 +212,9 @@ struct AgentView: View {
     private var busy: Bool {
         if case .busy = luned.agent(at: terminal)?.status { true } else { false }
     }
+}
 
+extension AgentView {
     private func load(hapticOnError: Bool = false) async {
         loads += 1
         let load = loads
@@ -377,11 +383,9 @@ private struct AgentMenuChoices: View {
                         .fontWeight(isChosen ? .semibold : .regular)
                         .foregroundStyle(isChosen ? Palette.accent : Palette.text)
                     Spacer()
-                    Image(
-                        systemName: isChosen ? "checkmark.circle.fill" : "circle"
-                    )
-                    .foregroundStyle(isChosen ? Palette.accent : Palette.mute)
-                    .accessibilityHidden(true)
+                    Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isChosen ? Palette.accent : Palette.mute)
+                        .accessibilityHidden(true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .touchTarget()

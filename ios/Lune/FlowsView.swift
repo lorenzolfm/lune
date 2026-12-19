@@ -25,7 +25,7 @@ struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @State private var flowCoordinator = FlowControlCoordinator()
-    @State private var failed: String?
+    @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -78,7 +78,10 @@ struct FlowsView: View {
                                         on: FlowControlTarget(entry: entry),
                                         in: luned,
                                         onSensory: { sensory.fire($0) },
-                                        onFailure: { failed = $0 }
+                                        onFailure: {
+                                            failed = ActionFailure(
+                                                "Couldn’t update flow", detail: $0)
+                                        }
                                     )
                                 }
                             }
@@ -95,17 +98,9 @@ struct FlowsView: View {
         .flowAbortConfirmation(
             flowCoordinator,
             onSensory: { sensory.fire($0) },
-            onFailure: { failed = $0 }
+            onFailure: { failed = ActionFailure("Couldn’t abort flow", detail: $0) }
         )
-        .alert(
-            "luned did not do it",
-            isPresented: Binding(get: { failed != nil }, set: { if !$0 { failed = nil } }),
-            presenting: failed
-        ) { _ in
-            Button("OK") {}
-        } message: { why in
-            Text(why)
-        }
+        .actionFailureAlert($failed)
         .sensoryCue(sensory)
     }
 }
@@ -170,9 +165,7 @@ private struct FlowRow: View {
                     .font(Palette.Typography.rowTitle)
             } trailing: {
                 if busy {
-                    Text("Updating…")
-                        .font(Palette.Typography.metadata)
-                        .foregroundStyle(Palette.mute)
+                    InlineBusyLabel("Updating…")
                 } else if let since = flow.since {
                     let age = Duration.seconds(max(0, now.timeIntervalSince(since)))
                     Text(
