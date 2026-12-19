@@ -149,7 +149,7 @@ lune calls these programs when it finds them on the `PATH`:
 | `git` | worktrees, branches and their status |
 | `gh`, logged in | pull requests, issues and their checks |
 | `zoxide` | the folders you work in, to open as projects |
-| `eza` | listing a folder's contents |
+| `eza` | listing a folder's contents, which without it lists plain names |
 | `claude`, `pi`, `agy`, `codex` | the agents a terminal runs; the one picked last in lune's menu or palette also answers its ask box, writes its briefs and the issues it files (the ask box that runs lune's commands takes `claude` or `pi` only, as nothing holds `agy` or `codex` to them: with either picked it says so, and `Tab` switches; `codex` answers and writes without your `config.toml`, on its default model) |
 | `ssh` | watching another machine, which needs lune installed there too |
 

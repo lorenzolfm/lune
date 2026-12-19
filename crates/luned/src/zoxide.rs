@@ -1,17 +1,22 @@
-use std::io;
 use std::process::Command;
 use std::time::Duration;
 
 use lune_domain::projects::{Cwd, Dir};
 
+use crate::tools::{self, Tool};
 use crate::{log, program};
 
 const ANSWER: Duration = Duration::from_secs(2);
 
 pub fn visited() -> Result<Vec<Dir>, String> {
-    let mut zoxide = Command::new("zoxide");
+    visited_with("zoxide")
+}
+
+fn visited_with(binary: &str) -> Result<Vec<Dir>, String> {
+    let mut zoxide = Command::new(binary);
     zoxide.args(["query", "--list"]);
-    let ran = program::run(&mut zoxide, ANSWER).map_err(|error| unrun(&error))?;
+    let ran = program::run(&mut zoxide, ANSWER)
+        .map_err(|error| tools::unrun(Tool::Zoxide, "zoxide", &error))?;
     let listed = ran.answer().map_err(|why| format!("zoxide: {why}"))?;
     let (dirs, skipped) = dirs_in(&listed);
     if skipped > 0 {
@@ -42,23 +47,24 @@ fn dirs_in(listed: &[u8]) -> (Vec<Dir>, usize) {
     (dirs, skipped)
 }
 
-fn unrun(error: &io::Error) -> String {
-    if error.kind() == io::ErrorKind::NotFound {
-        return "zoxide is not on the PATH".to_owned();
-    }
-    format!("zoxide: {error}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_line_that_names_no_absolute_utf_8_path_is_left_out() {
-        let dir = |path: &str| Dir::parse(path).unwrap();
+        let dir = |path: &str| Dir::parse(path).expect("valid dir");
         let listed = b"/home/you/lune\n/\n\nlune\n/home/you/caf\xe9\n/home/you/-dash/\n";
         let (dirs, skipped) = dirs_in(listed);
         assert_eq!(dirs, [dir("/home/you/lune"), dir("/home/you/-dash")]);
         assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn missing_zoxide_returns_install_guidance() {
+        let error = visited_with("lune-missing-zoxide-binary")
+            .expect_err("missing zoxide binary should return an error");
+        assert!(error.contains("zoxide"), "{error}");
+        assert!(error.contains("install zoxide"), "{error}");
     }
 }
