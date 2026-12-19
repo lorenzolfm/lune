@@ -4,15 +4,18 @@ import SwiftUI
 struct ErrorNotice: View {
     let message: String
     let retry: (() -> Void)?
+    let retryEnabled: Bool
     let dismiss: (() -> Void)?
 
     init(
         _ message: String,
         retry: (() -> Void)? = nil,
+        retryEnabled: Bool = true,
         dismiss: (() -> Void)? = nil
     ) {
         self.message = message
         self.retry = retry
+        self.retryEnabled = retryEnabled
         self.dismiss = dismiss
     }
 
@@ -28,10 +31,11 @@ struct ErrorNotice: View {
                         Button(action: retry) {
                             Label("Retry", systemImage: "arrow.clockwise")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Palette.accent)
+                                .foregroundStyle(retryEnabled ? Palette.accent : Palette.mute)
                                 .touchTarget()
                         }
                         .buttonStyle(.borderless)
+                        .disabled(!retryEnabled)
                     }
                     if let dismiss {
                         Button(action: dismiss) {
@@ -91,10 +95,11 @@ struct OfflineMachinesSection: View {
         if !away.isEmpty {
             Section {
                 ForEach(away, id: \.name) { machine in
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
                         Label(machine.name, systemImage: "wifi.exclamationmark")
+                            .font(Palette.Typography.rowTitle)
                         ReachWords(reached: machine.reached, via: machine.at.via)
-                            .font(.subheadline)
+                            .font(Palette.Typography.rowSubtitle)
                     }
                 }
             } footer: {

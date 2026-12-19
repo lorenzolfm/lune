@@ -77,11 +77,7 @@ struct OutboxNote: View {
             }
             .accessibilityElement(children: .combine)
         case .failed(_, let why):
-            VStack(alignment: .leading, spacing: 8) {
-                ErrorNotice(why)
-                Button("Retry", systemImage: "arrow.clockwise", action: retry)
-                    .disabled(!enabled || !outbox.ready)
-            }
+            ErrorNotice(why, retry: retry, retryEnabled: enabled && outbox.ready)
         case .typing, .sending:
             EmptyView()
         }

@@ -87,7 +87,7 @@ private struct MainTabs: View {
             content()
                 .navigationTitle(title)
                 .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-                .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
+                .navigationDestination(for: TerminalKey.self) { AgentSessionView(terminal: $0) }
                 .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {

@@ -700,7 +700,9 @@ fn a_lune_whose_terminal_variables_name_no_terminal_opens_nothing() {
 
 #[test]
 fn a_named_lune_says_why_luned_keeps_no_more_projects_rather_than_go_to_another() {
-    let owned = Owned::new();
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    owned.new_terminal(b"keeps luned while the projects are added");
     let kept = directory("kept");
     for at in 0..lune_domain::projects::PROJECTS_MAX {
         let dir = kept.path.join(format!("p{at}"));
@@ -824,17 +826,21 @@ fn keys_typed_before_lune_draws_reach_the_shell_of_its_worktree() {
     assert_eq!(shown.terminals.len(), 1, "{:?}", projects_of(&owned));
 }
 
+pub fn started_again_by_lune(owned: &mut Owned) -> u32 {
+    let was = answering(&owned.host).expect("a daemon answers before it goes away");
+    owned.stop_daemon();
+    eventually("a daemon answers again", || {
+        answering(&owned.host).filter(|answers| *answers != was)
+    })
+}
+
 #[test]
 fn a_daemon_that_goes_away_is_started_again_in_moments() {
     let mut owned = Owned::new();
     let dir = work_in(&owned, "work");
     let _window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
-    let was = answering(&owned.host).unwrap();
-    owned.stop_daemon();
-    let pid = eventually("a daemon answers again", || {
-        answering(&owned.host).filter(|answers| *answers != was)
-    });
+    let pid = started_again_by_lune(&mut owned);
     let _daemon = Detached {
         host: &owned.host,
         pid,
