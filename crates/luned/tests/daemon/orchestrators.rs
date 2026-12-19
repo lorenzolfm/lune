@@ -10,6 +10,7 @@ use luned::api::projects::Held;
 use luned::api::{self, TerminalRole};
 
 use crate::agents::file_of_pid;
+use crate::demand::Detached;
 use crate::host::{Host, LUNE, answered, script};
 use crate::idle_sleep::{
     CLAUDE_UUID, claude_project_slug, enable_esm, installed_node, is_saved, list_resume,
@@ -17,7 +18,7 @@ use crate::idle_sleep::{
 };
 use crate::own::Owned;
 use crate::projects::asked;
-use crate::starts::{NORMAL, Window, work_in};
+use crate::starts::{NORMAL, Window, started_again_by_lune, work_in};
 use crate::worktree::cloned_as_wt;
 
 fn fake_orchestrator_claude(home: &Path) -> String {
@@ -517,8 +518,11 @@ fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again()
     assert_eq!(noted[0]["project"], "lune");
     assert_eq!(noted[0]["agent"], "claude");
 
-    owned.stop_daemon();
-    owned.start_daemon();
+    let pid = started_again_by_lune(&mut owned);
+    let _daemon = Detached {
+        host: &owned.host,
+        pid,
+    };
     listed_as(&owned.host, "lune  ended  claude  ");
 
     window.send(&format!("{NORMAL} lo"));
@@ -567,6 +571,7 @@ fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again()
             .then_some(())
     });
     assert_eq!(claude_pids(&home).len(), 2, "d d starts nothing");
+    drop(window);
 }
 
 #[test]

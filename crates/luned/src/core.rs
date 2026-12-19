@@ -9,9 +9,8 @@ use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::Leaf as _;
 use lune_domain::projects::{
-    Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen, Stage,
-    Subfolder, Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, Worktree, WorktreeId,
-    WorktreeRef,
+    Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Listed, Name, Project, Projects, Seen, Stage, Subfolder,
+    Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, WorktreeId, WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::agent_status::AgentStatus;
@@ -1523,10 +1522,18 @@ impl Known {
             | Located::Looking => None,
         });
         let present = |folder: &Dir| !self.missing.contains(folder);
+        let git_roots = self.projects.iter().flat_map(|projects| {
+            projects
+                .all()
+                .iter()
+                .filter(|project| matches!(project.holds(), Holds::Git(_)))
+                .map(|project| project.dir().clone())
+        });
         let folders = self
             .projects
             .iter()
             .flat_map(Projects::worktree_folders)
+            .chain(git_roots)
             .filter(present);
         FollowDirs::new(listed.chain(folders).collect())
     }
@@ -2312,7 +2319,15 @@ impl Known {
                 api::project::Holds::Folder(worktree(dir.clone(), given, own.as_ref()))
             }
             Holds::Clone(rows) => {
-                let listing = Some(self.listing(project.dir(), rows));
+                let listing = self.listing(project.dir(), |listed| {
+                    let opened: BTreeSet<&Subfolder> = rows.iter().map(|(it, _)| it).collect();
+                    let unopened = listed.subfolders()?.iter();
+                    let unopened = unopened.filter(|it| !opened.contains(it));
+                    Some(api::project::Unopened {
+                        subfolders: unopened.map(|it| it.as_str().to_owned()).collect(),
+                        folders: Vec::new(),
+                    })
+                });
                 let rows = rows.iter().map(|(subfolder, it)| {
                     let folder = project
                         .dir()
@@ -2326,7 +2341,26 @@ impl Known {
                 });
                 let clone = api::project::Clone {
                     worktrees: rows.collect(),
-                    listing,
+                    listing: Some(listing),
+                };
+                api::project::Holds::Clone(clone)
+            }
+            Holds::Git(rows) => {
+                let listing = self.listing(project.dir(), |listed| {
+                    let opened: BTreeSet<&Dir> = rows.iter().map(|(it, _)| it).collect();
+                    let unopened = listed.dirs()?.iter().filter(|it| !opened.contains(it));
+                    Some(api::project::Unopened {
+                        subfolders: Vec::new(),
+                        folders: unopened.map(|it| it.as_str().to_owned()).collect(),
+                    })
+                });
+                let rows = rows.iter().map(|(folder, it)| {
+                    let given = self.branch(folder).unwrap_or_else(|| folder.last());
+                    worktree(folder.clone(), given, it.as_ref())
+                });
+                let clone = api::project::Clone {
+                    worktrees: rows.collect(),
+                    listing: Some(listing),
                 };
                 api::project::Holds::Clone(clone)
             }
@@ -2349,18 +2383,17 @@ impl Known {
     fn listing(
         &self,
         dir: &Dir,
-        rows: &[(Subfolder, Worktree<Laid>)],
+        unopened: impl FnOnce(&Listed) -> Option<api::project::Unopened>,
     ) -> api::project::clone::Listing {
         use api::project::clone::Listing as Said;
-        let listed = match self.listed.get(dir) {
-            None => return Said::Unlisted("not listed yet".to_owned()),
-            Some(Listing::Unlisted(why)) => return Said::Unlisted(why.clone()),
-            Some(Listing::Listed(listed)) => listed,
-        };
-        let opened: BTreeSet<&Subfolder> = rows.iter().map(|(subfolder, _)| subfolder).collect();
-        let unopened = listed.subfolders().iter().filter(|it| !opened.contains(it));
-        let subfolders: Vec<String> = unopened.map(|it| it.as_str().to_owned()).collect();
-        Said::Unopened(api::project::Unopened { subfolders })
+        match self.listed.get(dir) {
+            None => Said::Unlisted("not listed yet".to_owned()),
+            Some(Listing::Unlisted(why)) => Said::Unlisted(why.clone()),
+            Some(Listing::Listed(listed)) => unopened(listed).map_or_else(
+                || Said::Unlisted("it is laid out as another kind of clone now".to_owned()),
+                Said::Unopened,
+            ),
+        }
     }
 
     fn built_terminals(&self, worktree: WorktreeRef<'_>) -> Vec<api::Terminal> {
@@ -2658,6 +2691,9 @@ impl Known {
         };
         let mut places = BTreeMap::new();
         for project in projects.all() {
+            if matches!(project.holds(), Holds::Git(_)) {
+                places.insert(project.dir().clone(), project.name().as_str().to_owned());
+            }
             for (folder, _) in project.placed() {
                 places.insert(folder, project.name().as_str().to_owned());
             }

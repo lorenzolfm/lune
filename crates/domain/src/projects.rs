@@ -22,7 +22,9 @@ mod view;
 pub use kept::{FILE_BYTES_MAX, parse, written};
 pub use layout::{FRAME_CELLS, LAYOUT_VIEWS_MAX, Side, Size};
 pub use spot::CLONE_WORKTREES_MAX;
-pub use spot::{BARE, Bareness, CloneRoot, Listed, Spot, clone_root, porcelain};
+pub use spot::{
+    BARE, Bareness, CloneRoot, GIT, Listed, Spot, clone_root, porcelain, porcelain_git,
+};
 pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
@@ -617,12 +619,14 @@ impl Subfolder {
 pub enum Holds {
     Folder(Worktree<Layout>),
     Clone(Vec<(Subfolder, Worktree<Laid>)>),
+    Git(Vec<(Dir, Worktree<Laid>)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Within {
     Worktree(WorktreeId),
     Unmade(Subfolder),
+    UnmadeGit(Dir),
     Project,
 }
 
@@ -677,23 +681,33 @@ impl Project {
     }
 
     pub fn worktrees(&self) -> impl Iterator<Item = WorktreeRef<'_>> {
-        let (own, rows): (_, &[(Subfolder, Worktree<Laid>)]) = match &self.holds {
-            Holds::Folder(own) => (Some(own.as_ref()), &[]),
-            Holds::Clone(rows) => (None, rows),
+        type CloneRows<'a> = &'a [(Subfolder, Worktree<Laid>)];
+        type GitRows<'a> = &'a [(Dir, Worktree<Laid>)];
+        let (own, clone_rows, git_rows): (_, CloneRows<'_>, GitRows<'_>) = match &self.holds {
+            Holds::Folder(own) => (Some(own.as_ref()), &[], &[]),
+            Holds::Clone(rows) => (None, rows, &[]),
+            Holds::Git(rows) => (None, &[], rows),
         };
         own.into_iter()
-            .chain(rows.iter().map(|(_, it)| it.as_ref()))
+            .chain(clone_rows.iter().map(|(_, it)| it.as_ref()))
+            .chain(git_rows.iter().map(|(_, it)| it.as_ref()))
     }
 
     pub fn placed(&self) -> impl Iterator<Item = (Dir, WorktreeRef<'_>)> {
-        let (own, rows): (_, &[(Subfolder, Worktree<Laid>)]) = match &self.holds {
-            Holds::Folder(own) => (Some((self.dir.clone(), own.as_ref())), &[]),
-            Holds::Clone(rows) => (None, rows),
+        type CloneRows<'a> = &'a [(Subfolder, Worktree<Laid>)];
+        type GitRows<'a> = &'a [(Dir, Worktree<Laid>)];
+        let (own, clone_rows, git_rows): (_, CloneRows<'_>, GitRows<'_>) = match &self.holds {
+            Holds::Folder(own) => (Some((self.dir.clone(), own.as_ref())), &[], &[]),
+            Holds::Clone(rows) => (None, rows, &[]),
+            Holds::Git(rows) => (None, &[], rows),
         };
-        own.into_iter().chain(
-            rows.iter()
-                .map(|(subfolder, it)| (self.dir.at(subfolder), it.as_ref())),
-        )
+        own.into_iter()
+            .chain(
+                clone_rows
+                    .iter()
+                    .map(|(subfolder, it)| (self.dir.at(subfolder), it.as_ref())),
+            )
+            .chain(git_rows.iter().map(|(dir, it)| (dir.clone(), it.as_ref())))
     }
 
     #[must_use]
@@ -750,7 +764,16 @@ impl Project {
                         at == other_at && one.as_ref().alike_but_laid_out(two.as_ref())
                     })
             }
-            (Holds::Folder(_), Holds::Clone(_)) | (Holds::Clone(_), Holds::Folder(_)) => false,
+            (Holds::Git(one), Holds::Git(two)) => {
+                let mut rows = one.iter().zip(two);
+                one.len() == two.len()
+                    && rows.all(|((at, one), (other_at, two))| {
+                        at == other_at && one.as_ref().alike_but_laid_out(two.as_ref())
+                    })
+            }
+            (Holds::Folder(_), Holds::Clone(_) | Holds::Git(_))
+            | (Holds::Clone(_), Holds::Folder(_) | Holds::Git(_))
+            | (Holds::Git(_), Holds::Folder(_) | Holds::Clone(_)) => false,
         };
         *id == other.id && *name == other.name && *dir == other.dir && holds_alike
     }
@@ -760,27 +783,44 @@ impl Project {
     }
 
     fn within(&self, spot: &Spot) -> Option<Within> {
-        self.dir.below(&spot.place())?;
-        let rows = match &self.holds {
-            Holds::Folder(own) => return Some(Within::Worktree(own.id)),
-            Holds::Clone(rows) => rows,
-        };
-        let subfolder = spot.subfolder().filter(|_| *spot.dir() == self.dir);
-        let Some(subfolder) = subfolder else {
-            return Some(Within::Project);
-        };
-        let row = rows
-            .iter()
-            .find(|(it, _)| it == subfolder)
-            .map(|(_, it)| it.id);
-        Some(row.map_or_else(|| Within::Unmade(subfolder.clone()), Within::Worktree))
+        match &self.holds {
+            Holds::Folder(own) => {
+                self.dir.below(&spot.place())?;
+                Some(Within::Worktree(own.id))
+            }
+            Holds::Clone(rows) => {
+                self.dir.below(&spot.place())?;
+                let subfolder = spot.subfolder().filter(|_| *spot.dir() == self.dir);
+                let Some(subfolder) = subfolder else {
+                    return Some(Within::Project);
+                };
+                let row = rows
+                    .iter()
+                    .find(|(it, _)| it == subfolder)
+                    .map(|(_, it)| it.id);
+                Some(row.map_or_else(|| Within::Unmade(subfolder.clone()), Within::Worktree))
+            }
+            Holds::Git(rows) => {
+                if let Some(worktree) = spot.worktree_dir().filter(|_| *spot.dir() == self.dir) {
+                    let row = rows
+                        .iter()
+                        .find(|(it, _)| it == worktree)
+                        .map(|(_, it)| it.id);
+                    return Some(
+                        row.map_or_else(|| Within::UnmadeGit(worktree.clone()), Within::Worktree),
+                    );
+                }
+                self.dir.below(&spot.place())?;
+                Some(Within::Project)
+            }
+        }
     }
 
     fn unplaced(&self, spot: &Spot) -> String {
         let (dir, place) = (&self.dir.0, spot.place());
         match self.holds {
             Holds::Folder(_) => format!("{} is not in {dir}, the project's folder", place.0),
-            Holds::Clone(_) => format!(
+            Holds::Clone(_) | Holds::Git(_) => format!(
                 "{} is in no worktree of {dir}, the project's clone",
                 place.0
             ),
@@ -794,7 +834,7 @@ impl Project {
                 dir: self.dir.clone(),
                 name: self.name.clone(),
             }),
-            Holds::Clone(_) => None,
+            Holds::Clone(_) | Holds::Git(_) => None,
         }
     }
 
@@ -1252,12 +1292,25 @@ pub struct ReviveWorktree {
     pub view: View,
 }
 
+#[derive(Debug)]
+pub struct ReviveGitWorktree {
+    pub project: ProjectId,
+    pub listed: Listed,
+    pub folder: Dir,
+    pub name: Option<Name>,
+    pub view: View,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveTo {
     Worktree(WorktreeId),
     Made {
         project: ProjectId,
         subfolder: Subfolder,
+    },
+    MadeGit {
+        project: ProjectId,
+        folder: Dir,
     },
 }
 
@@ -1752,7 +1805,7 @@ impl Projects {
         let clones = self
             .projects
             .iter()
-            .filter(|project| matches!(project.holds, Holds::Clone(_)));
+            .filter(|project| matches!(project.holds, Holds::Clone(_) | Holds::Git(_)));
         clones.map(|project| {
             let seen = project.worktrees().map(WorktreeRef::id).collect();
             (project.dir.clone(), seen)
@@ -1788,7 +1841,7 @@ impl Projects {
     ) -> Result<CloneTarget, String> {
         if let Some(project) = self.projects.iter().find(|it| it.dir == *root) {
             return match project.holds {
-                Holds::Clone(_) => Ok(CloneTarget::Existing(project.id)),
+                Holds::Clone(_) | Holds::Git(_) => Ok(CloneTarget::Existing(project.id)),
                 Holds::Folder(_) => Err(folder_has_one_worktree(&project.name)),
             };
         }
@@ -1843,9 +1896,23 @@ impl Projects {
     }
 
     fn inside(&self, spot: &Spot) -> Option<(ProjectId, Within)> {
-        self.projects
-            .iter()
-            .find_map(|project| Some((project.id, project.within(spot)?)))
+        let mut nearest: Option<((usize, bool), ProjectId, Within)> = None;
+        for project in &self.projects {
+            let Some(within) = project.within(spot) else {
+                continue;
+            };
+            let folder = match &within {
+                Within::UnmadeGit(folder) => Some(folder.clone()),
+                Within::Worktree(id) => project.folder(*id),
+                Within::Unmade(_) | Within::Project => None,
+            };
+            let depth = folder.as_ref().unwrap_or(&project.dir).as_str().len();
+            let near = (depth, matches!(within, Within::Worktree(_)));
+            if nearest.as_ref().is_none_or(|(held, _, _)| near > *held) {
+                nearest = Some((near, project.id, within));
+            }
+        }
+        nearest.map(|(_, project, within)| (project, within))
     }
 
     fn swallower(&self, spot: &Spot) -> Option<(Dir, Plain)> {
@@ -1972,11 +2039,11 @@ impl Projects {
                 Some(self.join_at(&mut changed, &spot, FirstView::Terminal(opens), &mut draw)?)
             }
             Change::Listed { root, listed, seen } => {
-                changed.worktrees_listed(&root, listed.subfolders(), &seen)?;
+                changed.worktrees_listed(&root, &listed, &seen);
                 None
             }
             Change::Rooted { root, listed } => {
-                changed.rooted(&root, listed.subfolders())?;
+                changed.rooted(&root, &listed)?;
                 None
             }
             Change::RenameProject { project, to } => {
@@ -2007,6 +2074,7 @@ impl Projects {
                         reordered(std::slice::from_mut(own), |it| it.id, asked.0, asked.1)?;
                     }
                     Holds::Clone(rows) => reordered(rows, |(_, it)| it.id, asked.0, asked.1)?,
+                    Holds::Git(rows) => reordered(rows, |(_, it)| it.id, asked.0, asked.1)?,
                 }
                 None
             }
@@ -2178,7 +2246,10 @@ impl Projects {
                 subfolder.as_str()
             ));
         }
-        if !listed.subfolders().contains(&subfolder) {
+        if !listed
+            .subfolders()
+            .is_some_and(|all| all.contains(&subfolder))
+        {
             return Err(format!(
                 "project {project}'s clone holds no worktree at {}",
                 subfolder.as_str()
@@ -2209,6 +2280,71 @@ impl Projects {
         Ok((changed, made))
     }
 
+    pub fn revive_git_worktree(
+        &self,
+        revive: ReviveGitWorktree,
+        mut draw: impl FnMut() -> io::Result<Id>,
+    ) -> Result<(Projects, WorktreeId), String> {
+        let ReviveGitWorktree {
+            project,
+            listed,
+            folder,
+            name,
+            view,
+        } = revive;
+        let id = layout::Leaf::id(&view);
+        if self.holds(id.0) {
+            return Err(format!("the id {id} is taken"));
+        }
+        if self.view_count() >= VIEWS_MAX {
+            let many = format!("there are {VIEWS_MAX} views");
+            return Err(format!("{many}, as many as are kept"));
+        }
+        if let Some(role) = view.terminal().and_then(Terminal::role) {
+            self.role_allowed(project, None, role)?;
+        }
+        let mut changed = self.clone();
+        if changed
+            .git_rows(project)?
+            .iter()
+            .any(|(it, _)| *it == folder)
+        {
+            return Err(format!(
+                "project {project} already holds a worktree at {}",
+                folder.as_str()
+            ));
+        }
+        if !listed.dirs().is_some_and(|dirs| dirs.contains(&folder)) {
+            return Err(format!(
+                "project {project}'s clone holds no worktree at {}",
+                folder.as_str()
+            ));
+        }
+        let made = changed.drawn_excluding(id.0, &mut draw)?;
+        assert_ne!(made.0, id.0, "revived worktree and view have distinct ids");
+        let mut layout = Laid::first(view);
+        layout.focused(id);
+        let worktree = Worktree::laid(made, name, layout);
+        changed.git_rows(project)?.push((folder, worktree));
+        let worktrees_count = changed.worktree_count();
+        assert_eq!(
+            worktrees_count,
+            self.worktree_count() + 1,
+            "reviving a worktree adds one worktree"
+        );
+        assert_eq!(
+            changed.view_count(),
+            self.view_count() + 1,
+            "reviving a worktree adds one view"
+        );
+        assert!(
+            worktrees_count <= WORKTREES_MAX,
+            "{worktrees_count} worktrees are kept, over {WORKTREES_MAX}"
+        );
+        Projects::kept_as(&changed);
+        Ok((changed, made))
+    }
+
     pub fn moved(
         &self,
         terminal: TerminalViewId,
@@ -2220,6 +2356,7 @@ impl Projects {
         enum Destination {
             Existing(WorktreeId),
             Unmade(ProjectId, Subfolder),
+            UnmadeGit(ProjectId, Dir),
         }
         let (held_in, moved) = self
             .holding_terminal(terminal.view())
@@ -2242,13 +2379,24 @@ impl Projects {
                     None => Destination::Unmade(project, subfolder),
                 }
             }
+            MoveTo::MadeGit { project, folder } => {
+                let found = changed
+                    .git_rows(project)?
+                    .iter()
+                    .find(|(it, _)| *it == folder)
+                    .map(|(_, it)| it.id);
+                match found {
+                    Some(found) => Destination::Existing(found),
+                    None => Destination::UnmadeGit(project, folder),
+                }
+            }
         };
         let dest_project = match &destination {
             Destination::Existing(to) => {
                 let (project, _) = changed.find(*to).ok_or_else(|| unknown("worktree", *to))?;
                 project.id()
             }
-            Destination::Unmade(project, _) => *project,
+            Destination::Unmade(project, _) | Destination::UnmadeGit(project, _) => *project,
         };
         if let Some(role) = moved.role() {
             if dest_project != from_project {
@@ -2294,6 +2442,28 @@ impl Projects {
                 changed
                     .rows(project)?
                     .push((subfolder, Worktree::laid(made, None, layout)));
+                let worktrees_count = changed.worktree_count();
+                assert!(
+                    worktrees_count <= WORKTREES_MAX,
+                    "{worktrees_count} worktrees are kept, over {WORKTREES_MAX}"
+                );
+                made
+            }
+            Destination::UnmadeGit(project, folder) => {
+                let made = changed.drawn(&mut draw)?;
+                assert_ne!(
+                    made.0,
+                    terminal.view().0,
+                    "moved terminal and new worktree have distinct ids"
+                );
+                changed.remove_view(terminal.view())?;
+                let mut layout = Laid::first(View::Terminal(moved));
+                if focused {
+                    layout.focused(terminal.view());
+                }
+                changed
+                    .git_rows(project)?
+                    .push((folder, Worktree::laid(made, None, layout)));
                 let worktrees_count = changed.worktree_count();
                 assert!(
                     worktrees_count <= WORKTREES_MAX,
@@ -2362,6 +2532,14 @@ impl Projects {
                         )),
                         Holds::Folder(_) => None,
                         Holds::Clone(rows) => {
+                            assert!(
+                                rows.len() <= WORKTREES_MAX,
+                                "clone worktrees stay within WORKTREES_MAX"
+                            );
+                            let at = rows.iter().position(|(_, it)| it.id == worktree)?;
+                            Some(ClosedWorktree::Clone(rows.remove(at).1.layout))
+                        }
+                        Holds::Git(rows) => {
                             assert!(
                                 rows.len() <= WORKTREES_MAX,
                                 "clone worktrees stay within WORKTREES_MAX"
@@ -2451,9 +2629,12 @@ impl Projects {
             ));
         }
         let id = ProjectId(self.fresh(draw)?);
-        let holds = match spot.listed() {
-            Some(_) => Holds::Clone(Vec::new()),
-            None => Holds::Folder(Worktree::new(self.drawn(draw)?, None)),
+        let holds = if spot.is_git() {
+            Holds::Git(Vec::new())
+        } else if spot.is_clone() {
+            Holds::Clone(Vec::new())
+        } else {
+            Holds::Folder(Worktree::new(self.drawn(draw)?, None))
         };
         self.projects.push(Project {
             id,
@@ -2612,6 +2793,21 @@ impl Projects {
                 );
                 Ok(Some(Landed::Worktree(made)))
             }
+            Within::UnmadeGit(folder) => {
+                let made = changed.worktree_made_git(
+                    project,
+                    &folder,
+                    name,
+                    false,
+                    |dir, view| first.at(dir, view),
+                    draw,
+                )?;
+                assert!(
+                    changed.find(made).is_some(),
+                    "a newly made worktree is held"
+                );
+                Ok(Some(Landed::Worktree(made)))
+            }
             Within::Project => Ok(None),
         }
     }
@@ -2659,6 +2855,48 @@ impl Projects {
         Ok(made)
     }
 
+    fn worktree_made_git(
+        &mut self,
+        project: ProjectId,
+        folder: &Dir,
+        name: Option<Name>,
+        focused: bool,
+        first: impl FnOnce(Dir, ViewId) -> View,
+        draw: &mut impl FnMut() -> io::Result<Id>,
+    ) -> Result<WorktreeId, String> {
+        let rows = self.git_rows(project)?;
+        assert!(
+            !rows.iter().any(|(it, _)| it == folder),
+            "worktree_made_git is called only for an unmade folder"
+        );
+        let made = self.drawn(draw)?;
+        if self.view_count() >= VIEWS_MAX {
+            return Err(format!("there are {VIEWS_MAX} views, as many as are kept"));
+        }
+        let view = ViewId(self.fresh_excluding(made.0, draw)?);
+        assert_ne!(
+            made.0, view.0,
+            "a new worktree and its first view have distinct ids"
+        );
+        let mut layout = Laid::first(first(folder.clone(), view));
+        if focused {
+            layout.focused(view);
+        }
+        self.git_rows(project)?
+            .push((folder.clone(), Worktree::laid(made, name, layout)));
+        let count = self.worktree_count();
+        assert!(
+            count <= WORKTREES_MAX,
+            "{count} worktrees are kept, over {WORKTREES_MAX}"
+        );
+        let views_count = self.view_count();
+        assert!(
+            views_count <= VIEWS_MAX,
+            "{views_count} views are kept, over {VIEWS_MAX}"
+        );
+        Ok(made)
+    }
+
     fn first_opened_folder(
         &mut self,
         worktree: WorktreeId,
@@ -2674,7 +2912,7 @@ impl Projects {
             .iter_mut()
             .find_map(|project| match &mut project.holds {
                 Holds::Folder(own) if own.id == worktree => Some((project.dir.clone(), own)),
-                Holds::Folder(_) | Holds::Clone(_) => None,
+                Holds::Folder(_) | Holds::Clone(_) | Holds::Git(_) => None,
             })
             .expect("a newly made folder worktree is held by its folder");
         assert!(
@@ -2739,7 +2977,7 @@ impl Projects {
         let held = self.project(project)?;
         match &mut held.holds {
             Holds::Clone(rows) => Ok(rows),
-            Holds::Folder(_) => {
+            Holds::Folder(_) | Holds::Git(_) => {
                 let (name, dir) = (held.name.as_str(), &held.dir.0);
                 Err(format!(
                     "project {name} in {dir} is a folder, which holds no worktree"
@@ -2748,37 +2986,85 @@ impl Projects {
         }
     }
 
-    fn worktrees_listed(
-        &mut self,
-        root: &Dir,
-        subfolders: &BTreeSet<Subfolder>,
-        seen: &BTreeSet<WorktreeId>,
-    ) -> Result<(), String> {
-        let clone = |it: &&Project| it.dir == *root && matches!(it.holds, Holds::Clone(_));
-        let Some(project) = self.projects.iter().find(clone).map(Project::id) else {
-            return Ok(());
-        };
-        let rows = self.rows(project)?;
-        let held = |worktree: &Worktree<Laid>| worktree.layout.terminals().count();
-        let terminals: usize = rows.iter().map(|(_, it)| held(it)).sum();
-        rows.retain(|(subfolder, it)| {
-            !seen.contains(&it.id) || subfolders.contains(subfolder) || held(it) > 0
-        });
-        let kept: usize = rows.iter().map(|(_, it)| held(it)).sum();
-        assert_eq!(kept, terminals, "a listing of worktrees drops no terminal");
-        Ok(())
+    fn git_rows(&mut self, project: ProjectId) -> Result<&mut Vec<(Dir, Worktree<Laid>)>, String> {
+        let held = self.project(project)?;
+        match &mut held.holds {
+            Holds::Git(rows) => Ok(rows),
+            Holds::Folder(_) | Holds::Clone(_) => {
+                let (name, dir) = (held.name.as_str(), &held.dir.0);
+                Err(format!(
+                    "project {name} in {dir} is no git clone, which holds no linked worktree"
+                ))
+            }
+        }
     }
 
-    fn rooted(&mut self, root: &Dir, subfolders: &BTreeSet<Subfolder>) -> Result<(), String> {
+    fn worktrees_listed(&mut self, root: &Dir, listed: &Listed, seen: &BTreeSet<WorktreeId>) {
+        let held = |worktree: &Worktree<Laid>| worktree.layout.terminals().count();
+        let Some(project) = self.projects.iter_mut().find(|it| it.dir == *root) else {
+            return;
+        };
+        match &mut project.holds {
+            Holds::Clone(rows) => {
+                let Some(subfolders) = listed.subfolders() else {
+                    return;
+                };
+                let terminals: usize = rows.iter().map(|(_, it)| held(it)).sum();
+                rows.retain(|(subfolder, it)| {
+                    !seen.contains(&it.id) || subfolders.contains(subfolder) || held(it) > 0
+                });
+                let kept: usize = rows.iter().map(|(_, it)| held(it)).sum();
+                assert_eq!(kept, terminals, "a listing of worktrees drops no terminal");
+            }
+            Holds::Git(rows) => {
+                let Some(dirs) = listed.dirs() else {
+                    return;
+                };
+                let terminals: usize = rows.iter().map(|(_, it)| held(it)).sum();
+                rows.retain(|(dir, it)| {
+                    !seen.contains(&it.id) || dirs.contains(dir) || held(it) > 0
+                });
+                let kept: usize = rows.iter().map(|(_, it)| held(it)).sum();
+                assert_eq!(kept, terminals, "a listing of worktrees drops no terminal");
+            }
+            Holds::Folder(_) => {}
+        }
+    }
+
+    fn rooted(&mut self, root: &Dir, listed: &Listed) -> Result<(), String> {
         let Some(project) = self.projects.iter_mut().find(|it| it.dir == *root) else {
             return Ok(());
         };
         let Holds::Folder(own) = &project.holds else {
             return Ok(());
         };
-        if subfolders.is_empty() {
+        if let Some(dirs) = listed.dirs() {
+            if !dirs.contains(root) {
+                return Ok(());
+            }
+            let views = project.view_count();
+            let rows: Vec<(Dir, Worktree<Laid>)> = own
+                .clone()
+                .into_laid()
+                .into_iter()
+                .map(|laid| (root.clone(), laid))
+                .collect();
+            project.holds = Holds::Git(rows);
+            assert_eq!(
+                project.view_count(),
+                views,
+                "a folder rooted keeps every view"
+            );
+            assert_eq!(
+                project.worktrees().count(),
+                usize::from(views > 0),
+                "its own, if it holds any"
+            );
             return Ok(());
         }
+        let Some(subfolders) = listed.subfolders().filter(|all| !all.is_empty()) else {
+            return Ok(());
+        };
         let mut best: Option<(usize, Reverse<usize>, &Subfolder)> = None;
         let mut first_error: Option<String> = None;
         for (at, subfolder) in subfolders.iter().enumerate() {
@@ -2885,9 +3171,14 @@ impl Projects {
         if held.role().is_some() {
             return None;
         }
+        let (project, _) = self.find(from.id)?;
+        if project.folder(from.id).as_ref() == Some(&spot.place()) {
+            return None;
+        }
         match self.inside(spot) {
             Some((_, Within::Worktree(home))) if home != from.id => Some(MoveTo::Worktree(home)),
             Some((project, Within::Unmade(subfolder))) => Some(MoveTo::Made { project, subfolder }),
+            Some((project, Within::UnmadeGit(folder))) => Some(MoveTo::MadeGit { project, folder }),
             Some((_, Within::Worktree(_) | Within::Project)) | None => None,
         }
     }
@@ -3066,6 +3357,38 @@ impl Projects {
                         }
                     }
                 }
+                Holds::Git(rows) => {
+                    assert!(
+                        rows.len() <= WORKTREES_MAX,
+                        "clone worktrees stay within WORKTREES_MAX"
+                    );
+                    let at = rows.iter().position(|(_, row)| row.layout.holds(view))?;
+                    let (folder, row) = rows.remove(at);
+                    let Worktree {
+                        id,
+                        renamed,
+                        layout,
+                        used,
+                    } = row;
+                    match layout.closed(view) {
+                        view::Closed::Last => Some(RemovedFrom::CloneRemoved(id)),
+                        view::Closed::Kept { laid, .. } => {
+                            rows.insert(
+                                at,
+                                (
+                                    folder,
+                                    Worktree {
+                                        id,
+                                        renamed,
+                                        layout: laid,
+                                        used,
+                                    },
+                                ),
+                            );
+                            Some(RemovedFrom::CloneKept)
+                        }
+                    }
+                }
             });
         let outcome = outcome.ok_or_else(|| unknown("view", view))?;
         if let RemovedFrom::CloneRemoved(removed) = outcome {
@@ -3112,6 +3435,15 @@ impl Projects {
                         return Ok(&mut row.layout);
                     }
                 }
+                Holds::Git(rows) => {
+                    assert!(
+                        rows.len() <= WORKTREES_MAX,
+                        "clone worktrees stay within WORKTREES_MAX"
+                    );
+                    if let Some((_, row)) = rows.iter_mut().find(|(_, it)| it.layout.holds(view)) {
+                        return Ok(&mut row.layout);
+                    }
+                }
             }
         }
         Err(unknown("terminal", view))
@@ -3140,6 +3472,15 @@ impl Projects {
                         return Ok(WorktreeMut::Clone(row));
                     }
                 }
+                Holds::Git(rows) => {
+                    assert!(
+                        rows.len() <= WORKTREES_MAX,
+                        "clone worktrees stay within WORKTREES_MAX"
+                    );
+                    if let Some((_, row)) = rows.iter_mut().find(|(_, it)| it.id == id) {
+                        return Ok(WorktreeMut::Clone(row));
+                    }
+                }
             }
         }
         Err(unknown("worktree", id))
@@ -3147,20 +3488,35 @@ impl Projects {
 }
 
 fn shaped(project: &Project) -> Result<(), String> {
-    let Holds::Clone(rows) = &project.holds else {
-        return Ok(());
-    };
-    let mut subfolders = BTreeSet::new();
-    for (subfolder, _) in rows {
-        if !subfolders.insert(subfolder) {
-            let (folder, name) = (project.dir.at(subfolder), project.name.as_str());
-            return Err(format!(
-                "{} holds two of project {name}'s worktrees",
-                folder.0
-            ));
+    match &project.holds {
+        Holds::Folder(_) => Ok(()),
+        Holds::Clone(rows) => {
+            let mut subfolders = BTreeSet::new();
+            for (subfolder, _) in rows {
+                if !subfolders.insert(subfolder) {
+                    let (folder, name) = (project.dir.at(subfolder), project.name.as_str());
+                    return Err(format!(
+                        "{} holds two of project {name}'s worktrees",
+                        folder.0
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Holds::Git(rows) => {
+            let mut dirs = BTreeSet::new();
+            for (folder, _) in rows {
+                if !dirs.insert(folder) {
+                    let name = project.name.as_str();
+                    return Err(format!(
+                        "{} holds two of project {name}'s worktrees",
+                        folder.0
+                    ));
+                }
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5098,6 +5454,77 @@ mod tests {
             gone.unwrap_err().contains("has the id"),
             "a view gone takes no focus"
         );
+    }
+
+    fn git_at(root: &str, dirs: &[&str], at: &str) -> Spot {
+        let dirs = dirs.iter().map(|it| dir(it)).collect();
+        Spot::in_git(dir(root), Listed::of_dirs(dirs).unwrap(), dir(at)).unwrap()
+    }
+
+    #[test]
+    fn a_git_clone_s_linked_worktree_is_its_own_whatever_project_is_around_it() {
+        let linked = "/home/me/.local/lune/app-1/feat";
+        let dirs = ["/w/app", linked];
+        let mut projects = Projects::default();
+        let around = project(&mut projects, "/home/me/.local");
+        let add = |spot: Spot| Change::AddProject { spot, name: None };
+        let change = add(git_at("/w/app", &dirs, "/w/app"));
+        (projects, _) = refused(&projects, change).unwrap();
+        let app = projects.all()[1].id();
+        assert_ne!(app, around);
+
+        let (joined, made) = refused(&projects, joining(git_at("/w/app", &dirs, linked))).unwrap();
+        let Some(Made::Worktree(feat)) = made else {
+            panic!("a worktree is made: {made:?}");
+        };
+        let (held_by, _) = joined.find(feat).unwrap();
+        assert_eq!(held_by.id(), app);
+        assert_eq!(held_by.folder(feat), Some(dir(linked)));
+    }
+
+    #[test]
+    fn a_linked_worktree_kept_as_its_own_project_keeps_its_terminals() {
+        let linked = "/w/app-feat";
+        let dirs = ["/w/app", linked];
+        for legacy_first in [true, false] {
+            let mut projects = Projects::default();
+            let add = |spot: Spot| Change::AddProject { spot, name: None };
+            let app = add(git_at("/w/app", &dirs, "/w/app"));
+            let app = if legacy_first {
+                Some(app)
+            } else {
+                (projects, _) = refused(&projects, app).unwrap();
+                None
+            };
+            let legacy = project(&mut projects, linked);
+            if let Some(app) = app {
+                (projects, _) = refused(&projects, app).unwrap();
+            }
+            let own = own(&projects, legacy);
+            let terminal = opened(&mut projects, own, 90, Placed::Alone);
+            let terminal = TerminalViewId::new(terminal);
+            let there = || git_at("/w/app", &dirs, linked);
+            assert_eq!(projects.home(terminal, &there()), None, "{legacy_first}");
+            let (_, joined) = refused(&projects, joining(there())).unwrap();
+            assert_eq!(joined, Some(Made::Found(own)), "{legacy_first}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_rooted_as_a_git_clone_only_at_its_main_worktree() {
+        let mut projects = Projects::default();
+        project(&mut projects, "/w/app");
+        let rooted = |dirs: &[&str]| {
+            let dirs = dirs.iter().map(|it| dir(it)).collect();
+            let change = Change::Rooted {
+                root: dir("/w/app"),
+                listed: Listed::of_dirs(dirs).unwrap(),
+            };
+            let (changed, _) = refused(&projects, change).unwrap();
+            matches!(changed.all()[0].holds(), Holds::Git(_))
+        };
+        assert!(!rooted(&["/w/app-feat"]));
+        assert!(rooted(&["/w/app", "/w/app-feat"]));
     }
 
     #[test]

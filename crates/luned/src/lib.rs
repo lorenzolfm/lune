@@ -31,6 +31,7 @@ mod github;
 pub mod hardware;
 pub mod headless;
 pub mod helper;
+mod hook;
 pub mod images;
 pub mod issues;
 pub mod journal;

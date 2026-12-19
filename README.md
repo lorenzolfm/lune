@@ -8,8 +8,8 @@ and on the others you watch, and what the agent in each terminal is doing.
 ![lune: a sidebar of three projects, with the lune project's main worktree open in a fish shell](docs/media/lune.png)
 
 - A **project** is a folder: the root of a clone that
-  [`wt clone`](https://github.com/lorenzolfm/wt) made, which holds each of its
-  worktrees, or a plain folder, whose one worktree is the folder itself.
+  [`wt clone`](https://github.com/lorenzolfm/wt) or `git clone` made, which holds
+  each of its worktrees, or a plain folder, whose one worktree is the folder itself.
 - A **worktree** has a row in the sidebar once you open it. Its **terminals** are
   terminals of `lune-mux`, lune's own multiplexer, each running a shell or an
   agent (Claude Code, pi, Antigravity or Codex); a worktree can also hold diff
@@ -152,8 +152,9 @@ lune calls these programs when it finds them on the `PATH`:
 
 lune makes worktrees with [wt](https://github.com/lorenzolfm/wt)'s code, built
 in, and never runs `wt`. You need it yourself for `wt clone`, which lays out a
-clone with a folder per worktree, as lune expects of a project with several
-worktrees.
+clone with a folder per worktree. In a clone `git clone` made, lune uses git
+itself, and keeps the worktrees it makes in
+`$XDG_DATA_HOME/lune/worktrees` (`~/.local/share/lune/worktrees` by default).
 
 When Lune opens or resumes interactive Codex in a managed worktree, it can
 supply folder trust for that launch. Lune defers to folder trust decisions in
@@ -303,7 +304,7 @@ on the list it showed last.
 
 Press `p` on a project, worktree, view, flow or orchestrator to filter the
 sidebar to that project. Press `p` again in any sidebar section to show all
-projects. To switch the filter directly, open Projects (`Super o`), highlight
+projects. `Space p f` does the same when single-key shortcuts are off. To switch the filter directly, open Projects (`Super o`), highlight
 an open project and press `Ctrl f`. While filtered, Reviews shows saved reviews
 whose pull requests are linked to the project's worktrees. Opening a review
 from this list takes you to its matching worktree on the selected machine.
@@ -311,7 +312,9 @@ from this list takes you to its matching worktree on the selected machine.
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen). `v`/`V` enter Visual by character or line, `y` copies the
-selection over OSC52 and returns to Normal, and `Esc` leaves Visual.
+selection and returns to Normal, and `Esc` leaves Visual. Every copy goes over
+OSC52 and, unless lune runs over ssh, to the system clipboard too (`pbcopy`, or
+the first of `wl-copy`, `xclip` and `xsel` that works).
 
 ### Commands
 

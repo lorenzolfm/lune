@@ -347,54 +347,14 @@ impl Luned {
         filing: &Filing,
         wanted: &Wanted,
     ) -> Option<Result<DraftIssue, String>> {
-        if !wanted.still() {
-            return None;
-        }
         let request = filing.asked_draft(self.asked_on());
-        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
-        self.tasks.block_on(async move {
-            let mut given_up = pin!(wanted.given_up());
-            let mut answer = {
-                let ask = daemon.draft_issue(patience, request);
-                let mut ask = pin!(ask);
-                let opened = std::future::poll_fn(|cx| {
-                    if given_up.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(None);
-                    }
-                    if let Poll::Ready(done) = ask.as_mut().poll(cx) {
-                        return Poll::Ready(Some(done));
-                    }
-                    Poll::Pending
-                })
-                .await?;
-                match opened {
-                    Ok(answer) => answer,
-                    Err(unasked) => return Some(Err(unasked.said(on))),
-                }
-            };
-            let deadline = tokio::time::Instant::now() + issues::DRAFTING;
-            let mut until = pin!(tokio::time::sleep_until(deadline));
-            let mut next = pin!(answer.message());
-            let said = std::future::poll_fn(|cx| {
-                if given_up.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
-                }
-                if until.as_mut().poll(cx).is_ready() {
-                    let why = format!("luned said nothing for {}s", issues::DRAFTING.as_secs());
-                    return Poll::Ready(Some(Err(told_by(on, &why))));
-                }
-                if let Poll::Ready(message) = next.as_mut().poll(cx) {
-                    return Poll::Ready(Some(match message {
-                        Ok(Some(draft)) => DraftIssue::of(draft).map_err(|why| told_by(on, &why)),
-                        Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
-                        Err(status) => Err(said_by(on, &status)),
-                    }));
-                }
-                Poll::Pending
-            })
-            .await?;
-            Some(said)
-        })
+        let draft =
+            self.answer_if_wanted(issues::DRAFTING, wanted, |daemon, patience| async move {
+                daemon.draft_issue(patience, request).await
+            })?;
+        Some(draft.and_then(|draft| {
+            DraftIssue::of(draft).map_err(|why| told_by(self.on.destination(), &why))
+        }))
     }
 
     pub fn create_issue(&mut self, creation: &Creation) -> Result<Filed, Unfiled> {
@@ -415,56 +375,16 @@ impl Luned {
         inspection: &AckInspection,
         wanted: &Wanted,
     ) -> Option<Result<InspectedAck, String>> {
-        if !wanted.still() {
-            return None;
-        }
         let expects_local_head = inspection.dir().is_some();
         let request = inspection.asked(self.asked_on());
-        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
-        self.tasks.block_on(async move {
-            let mut given_up = pin!(wanted.given_up());
-            let mut answer = {
-                let ask = daemon.inspect_pull_ack(patience, request);
-                let mut ask = pin!(ask);
-                let opened = std::future::poll_fn(|cx| {
-                    if given_up.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(None);
-                    }
-                    if let Poll::Ready(done) = ask.as_mut().poll(cx) {
-                        return Poll::Ready(Some(done));
-                    }
-                    Poll::Pending
-                })
-                .await?;
-                match opened {
-                    Ok(answer) => answer,
-                    Err(unasked) => return Some(Err(unasked.said(on))),
-                }
-            };
-            let deadline = tokio::time::Instant::now() + ack::INSPECTING;
-            let mut until = pin!(tokio::time::sleep_until(deadline));
-            let mut next = pin!(answer.message());
-            let said = std::future::poll_fn(|cx| {
-                if given_up.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
-                }
-                if until.as_mut().poll(cx).is_ready() {
-                    let why = format!("luned said nothing for {}s", ack::INSPECTING.as_secs());
-                    return Poll::Ready(Some(Err(told_by(on, &why))));
-                }
-                if let Poll::Ready(message) = next.as_mut().poll(cx) {
-                    return Poll::Ready(Some(match message {
-                        Ok(Some(inspected)) => InspectedAck::of(expects_local_head, inspected)
-                            .map_err(|why| told_by(on, &why)),
-                        Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
-                        Err(status) => Err(said_by(on, &status)),
-                    }));
-                }
-                Poll::Pending
-            })
-            .await?;
-            Some(said)
-        })
+        let inspected =
+            self.answer_if_wanted(ack::INSPECTING, wanted, |daemon, patience| async move {
+                daemon.inspect_pull_ack(patience, request).await
+            })?;
+        Some(inspected.and_then(|inspected| {
+            InspectedAck::of(expects_local_head, inspected)
+                .map_err(|why| told_by(self.on.destination(), &why))
+        }))
     }
 
     pub fn post_pull_ack(&mut self, submission: &AckSubmission) -> Result<ReviewLink, Unposted> {
@@ -486,59 +406,17 @@ impl Luned {
         inspection: &ReviewPostInspection,
         wanted: &Wanted,
     ) -> Option<Result<InspectedReviewPost, String>> {
-        if !wanted.still() {
-            return None;
-        }
         let page = inspection.page().clone();
         let request = inspection.asked(self.asked_on());
-        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
-        self.tasks.block_on(async move {
-            let mut given_up = pin!(wanted.given_up());
-            let mut answer = {
-                let ask = daemon.inspect_review_post(patience, request);
-                let mut ask = pin!(ask);
-                let opened = std::future::poll_fn(|cx| {
-                    if given_up.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(None);
-                    }
-                    if let Poll::Ready(done) = ask.as_mut().poll(cx) {
-                        return Poll::Ready(Some(done));
-                    }
-                    Poll::Pending
-                })
-                .await?;
-                match opened {
-                    Ok(answer) => answer,
-                    Err(unasked) => return Some(Err(unasked.said(on))),
-                }
-            };
-            let deadline = tokio::time::Instant::now() + review_post::INSPECTING;
-            let mut until = pin!(tokio::time::sleep_until(deadline));
-            let mut next = pin!(answer.message());
-            let said = std::future::poll_fn(|cx| {
-                if given_up.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
-                }
-                if until.as_mut().poll(cx).is_ready() {
-                    let why = format!(
-                        "luned said nothing for {}s",
-                        review_post::INSPECTING.as_secs()
-                    );
-                    return Poll::Ready(Some(Err(told_by(on, &why))));
-                }
-                if let Poll::Ready(message) = next.as_mut().poll(cx) {
-                    return Poll::Ready(Some(match message {
-                        Ok(Some(inspected)) => InspectedReviewPost::of(page.clone(), &inspected)
-                            .map_err(|why| told_by(on, &why)),
-                        Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
-                        Err(status) => Err(said_by(on, &status)),
-                    }));
-                }
-                Poll::Pending
-            })
-            .await?;
-            Some(said)
-        })
+        let inspected = self.answer_if_wanted(
+            review_post::INSPECTING,
+            wanted,
+            |daemon, patience| async move { daemon.inspect_review_post(patience, request).await },
+        )?;
+        Some(inspected.and_then(|inspected| {
+            InspectedReviewPost::of(page, &inspected)
+                .map_err(|why| told_by(self.on.destination(), &why))
+        }))
     }
 
     pub fn post_review_comments(
@@ -706,6 +584,23 @@ impl Luned {
         self.ask(|daemon, patience| async move { daemon.list_flows(patience, request).await })
     }
 
+    fn answer_if_wanted<T, F>(
+        &mut self,
+        late: Duration,
+        wanted: &Wanted,
+        asking: impl FnOnce(Shared, Answer) -> F,
+    ) -> Option<Result<T, String>>
+    where
+        F: Future<Output = Result<Held<Streaming<T>>, Unasked>>,
+    {
+        if !wanted.still() {
+            return None;
+        }
+        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
+        self.tasks
+            .block_on(answer_wanted(on, late, wanted, asking(daemon, patience)))
+    }
+
     fn answer_of<T, F>(
         &mut self,
         late: Duration,
@@ -847,6 +742,60 @@ impl Luned {
             .block_on(asked(daemon, patience))
             .map_err(|unasked| unasked.said(on))
     }
+}
+
+async fn answer_wanted<T, S, F>(
+    on: Option<&Destination>,
+    late: Duration,
+    wanted: &Wanted,
+    asking: F,
+) -> Option<Result<T, String>>
+where
+    S: Stream<Item = Result<T, Status>> + Unpin,
+    F: Future<Output = Result<S, Unasked>>,
+{
+    if !wanted.still() {
+        return None;
+    }
+    let mut given_up = pin!(wanted.given_up());
+    let mut answer = {
+        let mut ask = pin!(asking);
+        let opened = std::future::poll_fn(|cx| {
+            if given_up.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            if let Poll::Ready(done) = ask.as_mut().poll(cx) {
+                return Poll::Ready(Some(done));
+            }
+            Poll::Pending
+        })
+        .await?;
+        match opened {
+            Ok(answer) => answer,
+            Err(unasked) => return Some(Err(unasked.said(on))),
+        }
+    };
+    let deadline = tokio::time::Instant::now() + late;
+    let mut until = pin!(tokio::time::sleep_until(deadline));
+    let said = std::future::poll_fn(|cx| {
+        if given_up.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        if until.as_mut().poll(cx).is_ready() {
+            let why = format!("luned said nothing for {}s", late.as_secs());
+            return Poll::Ready(Some(Err(told_by(on, &why))));
+        }
+        if let Poll::Ready(message) = Pin::new(&mut answer).poll_next(cx) {
+            return Poll::Ready(Some(match message {
+                Some(Ok(message)) => Ok(message),
+                None => Err(told_by(on, "luned's answer ended with nothing in it")),
+                Some(Err(status)) => Err(said_by(on, &status)),
+            }));
+        }
+        Poll::Pending
+    })
+    .await?;
+    Some(said)
 }
 
 const STEPS_PER_TURN_MAX: usize = 65_536;
@@ -1316,6 +1265,206 @@ mod tests {
             refused,
             Some(Err("nixos: the turn sent more than 3 steps".to_owned()))
         );
+    }
+
+    #[test]
+    fn cancellable_answer_delivers_messages_maps_errors_and_honors_deadlines() {
+        type Replies = Pin<Box<dyn Stream<Item = Result<String, Status>>>>;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let on: Destination = "nixos".parse().unwrap();
+        let always = Wanted::always();
+
+        let delivered = runtime.block_on(answer_wanted(
+            Some(&on),
+            lune_waits::OUTLASTING,
+            &always,
+            async {
+                let stream: Replies = Box::pin(tokio_stream::iter([Ok("ready".to_owned())]));
+                Ok(stream)
+            },
+        ));
+        assert_eq!(delivered, Some(Ok("ready".to_owned())));
+
+        let empty = runtime.block_on(answer_wanted(
+            Some(&on),
+            lune_waits::OUTLASTING,
+            &always,
+            async {
+                let stream: Replies = Box::pin(tokio_stream::empty());
+                Ok(stream)
+            },
+        ));
+        assert_eq!(
+            empty,
+            Some(Err(
+                "nixos: luned's answer ended with nothing in it".to_owned()
+            ))
+        );
+
+        let failed = runtime.block_on(answer_wanted(
+            Some(&on),
+            lune_waits::OUTLASTING,
+            &always,
+            async {
+                let stream: Replies = Box::pin(tokio_stream::iter([Err(
+                    Status::failed_precondition("Not logged in"),
+                )]));
+                Ok(stream)
+            },
+        ));
+        assert_eq!(failed, Some(Err("nixos: Not logged in".to_owned())));
+
+        let open_failed = runtime.block_on(answer_wanted::<String, Replies, _>(
+            Some(&on),
+            lune_waits::OUTLASTING,
+            &always,
+            async { Err(Unasked::Asked(Status::unavailable("daemon gone"))) },
+        ));
+        assert_eq!(open_failed, Some(Err("nixos: daemon gone".to_owned())));
+
+        let started = Began::now();
+        let late = runtime.block_on(answer_wanted(Some(&on), DEADLINE, &always, async {
+            let stream: Replies = Box::pin(tokio_stream::pending());
+            Ok(stream)
+        }));
+        assert_eq!(
+            late,
+            Some(Err("nixos: luned said nothing for 0s".to_owned()))
+        );
+        started
+            .lasted()
+            .at_least(DEADLINE, "a cancellable answer waits until its deadline");
+
+        let expired_over_ready = runtime.block_on(async {
+            use std::task::Context;
+
+            struct ReadyOnSecondPoll {
+                polled: bool,
+            }
+
+            impl Stream for ReadyOnSecondPoll {
+                type Item = Result<String, Status>;
+
+                fn poll_next(
+                    mut self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<Option<Self::Item>> {
+                    if !self.polled {
+                        self.polled = true;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Some(Ok("late".to_owned())))
+                }
+            }
+
+            answer_wanted(None, DEADLINE, &always, async {
+                Ok(ReadyOnSecondPoll { polled: false })
+            })
+            .await
+        });
+        assert_eq!(
+            expired_over_ready,
+            Some(Err("luned said nothing for 0s".to_owned()))
+        );
+    }
+
+    #[test]
+    fn cancellable_answer_stops_before_open_during_open_and_during_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Context;
+
+        struct SignalPending {
+            polled: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+
+        impl Stream for SignalPending {
+            type Item = Result<String, Status>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if let Some(tx) = self.polled.take() {
+                    let _ = tx.send(());
+                }
+                Poll::Pending
+            }
+        }
+
+        type Replies = Pin<Box<dyn Stream<Item = Result<String, Status>>>>;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let on: Destination = "nixos".parse().unwrap();
+
+        let (cancel, wanted) = luned::program::cancel();
+        cancel.give_up();
+        let polled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&polled);
+        let pre_cancelled = runtime.block_on(answer_wanted(
+            Some(&on),
+            lune_waits::OUTLASTING,
+            &wanted,
+            async move {
+                seen.store(true, Ordering::SeqCst);
+                let stream: Replies = Box::pin(tokio_stream::iter([Ok("unused".to_owned())]));
+                Ok(stream)
+            },
+        ));
+        assert_eq!(pre_cancelled, None);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        let (cancel, wanted) = luned::program::cancel();
+        let during_open = runtime.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let ask = answer_wanted::<String, Replies, _>(
+                Some(&on),
+                lune_waits::OUTLASTING,
+                &wanted,
+                async move {
+                    let _ = tx.send(());
+                    std::future::pending().await
+                },
+            );
+            let give_up = async move {
+                let _ = rx.await;
+                cancel.give_up();
+            };
+            let (result, ()) = tokio::join!(ask, give_up);
+            result
+        });
+        assert_eq!(during_open, None);
+
+        let (cancel, wanted) = luned::program::cancel();
+        let during_read = runtime.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let ask = answer_wanted(Some(&on), lune_waits::OUTLASTING, &wanted, async move {
+                Ok(SignalPending { polled: Some(tx) })
+            });
+            let give_up = async move {
+                let _ = rx.await;
+                cancel.give_up();
+            };
+            let (result, ()) = tokio::join!(ask, give_up);
+            result
+        });
+        assert_eq!(during_read, None);
+
+        let (cancel, wanted) = luned::program::cancel();
+        let cancel_beats_ready_and_deadline =
+            runtime.block_on(answer_wanted(Some(&on), Duration::ZERO, &wanted, async {
+                cancel.give_up();
+                let stream: Replies = Box::pin(tokio_stream::iter([Ok("ready".to_owned())]));
+                Ok(stream)
+            }));
+        assert_eq!(cancel_beats_ready_and_deadline, None);
     }
 
     #[test]

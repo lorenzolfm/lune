@@ -256,13 +256,6 @@ jobs:
             echo "collect-nix-caches: GITHUB_OUTPUT must be set" >&2
             exit 1
           fi
-          case "${USE_GARIMPO_CACHE:-true}" in
-            true | false) ;;
-            *)
-              echo "collect-nix-caches: unexpected USE_GARIMPO_CACHE value: ${USE_GARIMPO_CACHE:-}" >&2
-              exit 1
-              ;;
-          esac
           runner_temp="${RUNNER_TEMP%/}"
           cache_dirs=("$runner_temp"/nix-cache-*)
           caches_max=8
@@ -289,9 +282,6 @@ jobs:
             done
           fi
           prefetch_urls+=("https://cache.nixos.org")
-          if [[ ${USE_GARIMPO_CACHE:-true} == true ]]; then
-            urls+=("https://garimpo-cache.tail174781.ts.net/cache/main")
-          fi
           if (( ${#urls[@]} > 0 )); then
             printf 'extra-substituters=%s\n' "${urls[*]}" >> "$GITHUB_OUTPUT"
           else
@@ -349,8 +339,88 @@ jobs:
           oauth-client-id: T7sitKkkpw11CNTRL-k51C6FNh5P11CNTRL
           audience: api.tailscale.com/T7sitKkkpw11CNTRL-k51C6FNh5P11CNTRL
           tags: tag:ci
-          ping: garimpo-cache.tail174781.ts.net
           use-cache: true
+
+      - &garimpo-probe
+        name: Probe Garimpo cache readiness and enable substitution when reachable
+        id: garimpo-probe
+        if: *main-push
+        timeout-minutes: 1
+        env:
+          TAILSCALE: ${{ steps.tailscale.outcome }}
+        run: |
+          set -euo pipefail
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "garimpo-probe: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          case "${USE_GARIMPO_CACHE:-true}" in
+            true | false) ;;
+            *)
+              echo "garimpo-probe: unexpected USE_GARIMPO_CACHE value: ${USE_GARIMPO_CACHE:-}" >&2
+              exit 1
+              ;;
+          esac
+          if [[ -z ${GITHUB_OUTPUT:-} ]]; then
+            echo "garimpo-probe: GITHUB_OUTPUT must be set" >&2
+            exit 1
+          fi
+          if [[ -z ${GITHUB_ENV:-} ]]; then
+            echo "garimpo-probe: GITHUB_ENV must be set" >&2
+            exit 1
+          fi
+          if [[ $TAILSCALE != success ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cache_url="https://garimpo-cache.tail174781.ts.net/cache/main"
+          cache_info="$cache_url/nix-cache-info"
+          now="$(date +%s)"
+          deadline=$((now + 15))
+          attempt=0
+          max_attempts=15
+          ready=false
+          curl_error=""
+          while (( attempt < max_attempts )); do
+            now="$(date +%s)"
+            remaining=$((deadline - now))
+            if (( remaining <= 0 )); then
+              break
+            fi
+            attempt_timeout=3
+            if (( remaining < attempt_timeout )); then
+              attempt_timeout=$remaining
+            fi
+            attempt=$((attempt + 1))
+            if curl_error="$(curl -sSf --connect-timeout "$attempt_timeout" --max-time "$attempt_timeout" -o /dev/null "$cache_info" 2>&1)"; then
+              ready=true
+              break
+            fi
+            now="$(date +%s)"
+            remaining=$((deadline - now))
+            if (( attempt < max_attempts && remaining > 1 )); then
+              sleep 1
+            fi
+          done
+          if [[ $ready == true ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            if [[ ${USE_GARIMPO_CACHE:-true} == true ]]; then
+              {
+                echo "NIX_CONFIG<<__GARIMPO_NIX_CONFIG__"
+                if [[ -n ${NIX_CONFIG:-} ]]; then
+                  printf '%s\n' "$NIX_CONFIG"
+                fi
+                printf 'extra-substituters = %s\n' "$cache_url"
+                echo "__GARIMPO_NIX_CONFIG__"
+              } >> "$GITHUB_ENV"
+            fi
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Garimpo cache was not ready after $attempt attempts in 15s, so this job goes on without it: $curl_error"
+          fi
 
       - name: Build the dev CLI, when what it is built from changed
         id: dev
@@ -500,6 +570,8 @@ jobs:
 
       - *tailscale
 
+      - *garimpo-probe
+
       - name: Clippy for the Mac
         run: nix build -L --keep-going --out-link checks-cross .#checks.x86_64-linux.lints-cross
 
@@ -594,22 +666,24 @@ jobs:
 
       - *tailscale
 
+      - *garimpo-probe
+
       - name: Find tested luned outputs missing from Garimpo
         id: tested
         env:
-          TAILSCALE: ${{ steps.tailscale.outcome }}
+          GARIMPO_READY: ${{ steps.garimpo-probe.outputs.ready }}
         run: |
           set -euo pipefail
-          case "${TAILSCALE:-}" in
-            "" | success | failure | cancelled | skipped) ;;
+          case "${GARIMPO_READY:-}" in
+            "" | true | false) ;;
             *)
-              echo "tested: unexpected TAILSCALE value: $TAILSCALE" >&2
+              echo "tested: unexpected GARIMPO_READY value: $GARIMPO_READY" >&2
               exit 1
               ;;
           esac
           runners_json="$(nix eval --json .#ciRunners)"
           all_untested="$(jq -ce 'if type == "object" and length > 0 then to_entries | map(if (.key | type == "string" and length > 0) and (.value | type == "string" and length > 0) then {runner: .value, system: .key} else error("invalid ciRunners entry") end) else error("ciRunners must be a non-empty object") end' <<<"$runners_json")"
-          if [[ $TAILSCALE != success ]]; then
+          if [[ $GARIMPO_READY != true ]]; then
             echo "untested=$all_untested" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -777,10 +851,8 @@ jobs:
           sudo dscacheutil -flushcache
           sudo killall -HUP mDNSResponder
           curl -sSf --max-time 10 -o /dev/null https://cache.nixos.org/nix-cache-info
-          cache_info=https://garimpo-cache.tail174781.ts.net/cache/main/nix-cache-info
-          if [[ $TAILSCALE == success ]] && ! curl -sSf --max-time 10 -o /dev/null "$cache_info"; then
-            echo "::warning::Garimpo cache did not answer, so this job goes on without it"
-          fi
+
+      - *garimpo-probe
 
       - name: Give the Linux builder the inotify instances its luneds watch with side by side
         if: runner.os == 'Linux'
@@ -917,6 +989,8 @@ jobs:
 
       - *macos-dns
 
+      - *garimpo-probe
+
       - name: Build the release package
         run: nix build -L ".#packages.${{ matrix.system }}.luned"
 
@@ -969,7 +1043,7 @@ jobs:
           HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_RELEASE: ${{ steps.cache-release.outputs.cache-hit }}
-          WARM_CHECKS: ${{ steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true' }}
+          WARM_CHECKS: ${{ steps.garimpo-probe.outputs.ready == 'true' && steps.daemon-cache-check.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
           for flag in "${HIT_INPUTS:-}" "${HIT_TOOLCHAIN:-}" "${HIT_RELEASE:-}" "${WARM_CHECKS:-}"; do
@@ -1036,7 +1110,6 @@ jobs:
       checks: read
     env:
       JOB_TIMEOUT_MINUTES: *ios-timeout
-      USE_GARIMPO_CACHE: "false"
 
     steps:
       - *cache-deadline

@@ -1073,7 +1073,7 @@ fn project_of(
                 .collect();
             let unopened = match &clone.listing {
                 Some(clone::Listing::Unopened(unopened)) => Unopened::Listed {
-                    subfolders: unopened.subfolders.clone(),
+                    subfolders: [&unopened.subfolders[..], &unopened.folders[..]].concat(),
                 },
                 Some(clone::Listing::Unlisted(why)) => Unopened::Unlisted { why: why.clone() },
                 None => Unopened::Untold,
@@ -2506,6 +2506,7 @@ mod tests {
         let unlisted = clone::Listing::Unlisted("/w/lune is missing".to_owned());
         let listed = clone::Listing::Unopened(api::project::Unopened {
             subfolders: vec!["old".to_owned()],
+            folders: vec!["/data/feat".to_owned()],
         });
         let unopened = |listing| {
             let mut project = clone_of(vec![worktree_with(5, "fix", 9)]);
@@ -2532,7 +2533,7 @@ mod tests {
             why: "/w/lune is missing".to_owned(),
         };
         assert_eq!(unopened(Some(unlisted)), (1, why));
-        let subfolders = vec!["old".to_owned()];
+        let subfolders = vec!["old".to_owned(), "/data/feat".to_owned()];
         assert_eq!(unopened(Some(listed)), (1, Unopened::Listed { subfolders }));
         assert_eq!(unopened(None), (1, Unopened::Untold));
     }
