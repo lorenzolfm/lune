@@ -570,6 +570,7 @@ impl Luned {
             on: self.asked_on(),
             target: Some(target.to_api()),
             harness: None,
+            launch_options: None,
         };
         self.ask(
             |daemon, patience| async move { daemon.start_orchestrator(patience, request).await },

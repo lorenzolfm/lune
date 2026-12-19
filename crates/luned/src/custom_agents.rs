@@ -36,7 +36,15 @@ pub const ARG_BYTES_MAX: usize = 256;
 
 const CONFIG_WARNINGS_MAX: usize = 64;
 
-const RESERVED_IDS: [&str; 6] = ["claude", "claude-code", "pi", "agy", "antigravity", "codex"];
+const RESERVED_IDS: [&str; 7] = [
+    "claude",
+    "claude-code",
+    "pi",
+    "agy",
+    "antigravity",
+    "codex",
+    "defaults",
+];
 
 const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(CUSTOM_AGENTS_MAX > 0);
@@ -256,6 +264,9 @@ pub fn parse_agents_toml(content: &str) -> CustomAgentRegistry {
     let mut used_programs: HashSet<String> = HashSet::new();
     let mut used_apps: HashSet<String> = HashSet::new();
     for (seen, (id, value)) in agents_table.iter().enumerate() {
+        if id == "defaults" {
+            continue;
+        }
         if seen >= AGENTS_TABLE_ENTRIES_MAX {
             push_warning(
                 &mut registry.warnings,

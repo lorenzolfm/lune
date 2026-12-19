@@ -8,11 +8,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::Duration;
 
-use lune_domain::agent::Harness;
+use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::projects::{Dir, ProjectId, Role, VIEWS_MAX, ViewId, WorktreeId};
 use lune_domain::rows::OrchestratorState;
 use tokio::sync::oneshot;
 
+use crate::agent_defaults;
 use crate::answers;
 use crate::api;
 use crate::core;
@@ -112,6 +113,7 @@ pub enum Command {
     Start {
         target: Target,
         harness: Option<Harness>,
+        launch_options: LaunchOptions,
         answer: oneshot::Sender<Result<api::StartOrchestratorResponse, String>>,
     },
     Stop {
@@ -221,9 +223,10 @@ impl Actor {
             Command::Start {
                 target,
                 harness,
+                launch_options,
                 answer,
             } => {
-                let result = self.start_orchestrator(target, harness);
+                let result = self.start_orchestrator(target, harness, &launch_options);
                 let _ = answer.send(result);
             }
             Command::Stop { target, answer } => {
@@ -262,18 +265,24 @@ impl Actor {
         &mut self,
         target: Target,
         harness: Option<Harness>,
+        launch_options: &LaunchOptions,
     ) -> Result<api::StartOrchestratorResponse, String> {
         let facts = self.facts()?;
         let held = find_target(&facts.views, &target);
         let harness = harness
             .or_else(|| held.and_then(|fact| self.harness_of(fact)))
             .unwrap_or(Harness::ClaudeCode);
+        launch_options
+            .validate(harness)
+            .map_err(|why| format!("launch_options: {why}"))?;
+        let merged_launch = launch_options.with_defaults(&agent_defaults::load_for(harness));
         let ended = held
             .filter(|fact| fact.standing == Standing::Ended)
             .map(|fact| fact.view_id);
         let opened = layouts::ask(&self.layouts, |answer| layouts::Command::OpenOrchestrator {
             target,
             harness,
+            launch_options: merged_launch,
             ended,
             answer,
         })

@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 pub use lune_domain::agent::Harness;
+use lune_domain::agent::{LaunchOptions, LaunchPresets};
 use lune_domain::projects::Argv;
+use luned::agent_defaults::AgentDefaults;
 use luned::api;
 use luned::skills::NameRef;
 
@@ -14,9 +17,14 @@ use crate::state;
 
 const FILE: &str = "agent";
 
+const LAUNCH_FILE: &str = "agent-launch.json";
+
 const FILE_BYTES_MAX: u64 = 64;
 
+const LAUNCH_FILE_BYTES_MAX: u64 = 4096;
+
 const _: () = assert!(FILE_BYTES_MAX >= 16);
+const _: () = assert!(LAUNCH_FILE_BYTES_MAX >= 256);
 
 pub const fn name(harness: Harness) -> &'static str {
     harness.program()
@@ -107,9 +115,49 @@ enum Backing {
     File(StoreFile),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchChoices {
+    picks: LaunchPresets,
+    defaults: LaunchPresets,
+}
+
+impl LaunchChoices {
+    #[must_use]
+    pub const fn new(picks: LaunchPresets, defaults: LaunchPresets) -> Self {
+        LaunchChoices { picks, defaults }
+    }
+
+    #[must_use]
+    pub const fn picked(&self, harness: Harness) -> &LaunchOptions {
+        self.picks.get(harness)
+    }
+
+    #[must_use]
+    pub const fn default_of(&self, harness: Harness) -> &LaunchOptions {
+        self.defaults.get(harness)
+    }
+
+    #[must_use]
+    pub fn resolved(&self, harness: Harness) -> LaunchOptions {
+        self.picked(harness).with_defaults(self.default_of(harness))
+    }
+
+    pub fn pick(&mut self, harness: Harness, options: LaunchOptions) -> Result<(), String> {
+        self.picks.set(harness, options)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultsFrom {
+    Nowhere,
+    Config,
+}
+
 #[derive(Debug)]
 pub struct Kept {
     harness: Harness,
+    launch: LaunchPresets,
+    defaults_from: DefaultsFrom,
     backing: Backing,
 }
 
@@ -117,6 +165,8 @@ impl Default for Kept {
     fn default() -> Self {
         Kept {
             harness: Harness::ClaudeCode,
+            launch: LaunchPresets::default(),
+            defaults_from: DefaultsFrom::Nowhere,
             backing: Backing::Memory,
         }
     }
@@ -124,10 +174,15 @@ impl Default for Kept {
 
 impl Kept {
     pub fn shared(state_folder: &state::Folder) -> (Self, Option<String>) {
-        match state_folder.path(FILE) {
+        let (kept, unread) = match state_folder.path(FILE) {
             Ok(file) => Kept::within(file),
             Err(unset) => (Kept::default(), Some(unset.to_string())),
-        }
+        };
+        let kept = Kept {
+            defaults_from: DefaultsFrom::Config,
+            ..kept
+        };
+        (kept, unread)
     }
 
     pub fn within(file: PathBuf) -> (Self, Option<String>) {
@@ -139,12 +194,16 @@ impl Kept {
             let why = format!("{}: {error}", store.path.display());
             let kept = Kept {
                 harness: Harness::ClaudeCode,
+                launch: LaunchPresets::default(),
+                defaults_from: DefaultsFrom::Nowhere,
                 backing: Backing::Unready(store),
             };
             return (kept, Some(why));
         }
         let mut kept = Kept {
             harness: Harness::ClaudeCode,
+            launch: LaunchPresets::default(),
+            defaults_from: DefaultsFrom::Nowhere,
             backing: Backing::File(store),
         };
         let unread = kept.reload().err();
@@ -153,6 +212,15 @@ impl Kept {
 
     pub fn harness(&self) -> Harness {
         self.harness
+    }
+
+    #[must_use]
+    pub fn launch_choices(&self) -> (LaunchChoices, Vec<String>) {
+        let AgentDefaults { presets, warnings } = match self.defaults_from {
+            DefaultsFrom::Nowhere => AgentDefaults::default(),
+            DefaultsFrom::Config => luned::agent_defaults::load(),
+        };
+        (LaunchChoices::new(self.launch.clone(), presets), warnings)
     }
 
     pub fn file(&self) -> Option<&Path> {
@@ -167,6 +235,7 @@ impl Kept {
             return Ok(());
         };
         self.harness = read_file(&store.path)?;
+        self.launch = read_launch_file(&store.dir.join(LAUNCH_FILE))?;
         Ok(())
     }
 
@@ -193,11 +262,81 @@ impl Kept {
         self.harness = harness;
         Ok(())
     }
+
+    pub fn keep_launch_options(
+        &mut self,
+        harness: Harness,
+        options: LaunchOptions,
+    ) -> Result<(), String> {
+        self.launch.set(harness, options.clone())?;
+        let store = match &self.backing {
+            Backing::Memory => return Ok(()),
+            Backing::File(store) | Backing::Unready(store) => store,
+        };
+        let target = store.dir.join(LAUNCH_FILE);
+        if let Ok(mut shared) = read_launch_file(&target) {
+            shared.set(harness, options)?;
+            self.launch = shared;
+        }
+        let serialized = serialize_launch(&self.launch)?;
+        let unfinished = store
+            .dir
+            .join(format!("{LAUNCH_FILE}.{}", state::unfinished()));
+        let written = fs::create_dir_all(&store.dir)
+            .and_then(|()| fs::write(&unfinished, serialized))
+            .and_then(|()| fs::rename(&unfinished, &target));
+        if let Err(error) = written {
+            let _ = fs::remove_file(&unfinished);
+            return Err(format!("{}: {error}", target.display()));
+        }
+        Ok(())
+    }
 }
 
 pub fn read_kept(state_folder: &state::Folder) -> Result<Harness, String> {
     let path = state_folder.path(FILE).map_err(|unset| unset.to_string())?;
     read_file(&path)
+}
+
+fn serialize_launch(presets: &LaunchPresets) -> Result<String, String> {
+    let named: BTreeMap<&'static str, &LaunchOptions> = Harness::ALL
+        .into_iter()
+        .map(|harness| (harness.program(), presets.get(harness)))
+        .filter(|(_, options)| !options.is_empty())
+        .collect();
+    serde_json::to_string_pretty(&named)
+        .map_err(|error| format!("launch options did not serialize: {error}"))
+}
+
+fn read_launch_file(path: &Path) -> Result<LaunchPresets, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(LaunchPresets::default()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(LAUNCH_FILE_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let len = u64::try_from(bytes.len()).expect("small bounded file length fits u64");
+    if len > LAUNCH_FILE_BYTES_MAX {
+        return Err(format!(
+            "{}: it holds more than {LAUNCH_FILE_BYTES_MAX} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut parsed: BTreeMap<String, LaunchOptions> =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut presets = LaunchPresets::default();
+    for harness in Harness::ALL {
+        if let Some(options) = parsed.remove(harness.program()) {
+            presets
+                .set(harness, options)
+                .map_err(|why| format!("{}: {why}", path.display()))?;
+        }
+    }
+    Ok(presets)
 }
 
 fn read_file(path: &Path) -> Result<Harness, String> {
@@ -231,6 +370,7 @@ pub fn watch(file: &Path, events: ToLoop) -> notify::Result<RecommendedWatcher> 
 
 #[cfg(test)]
 mod tests {
+    use lune_domain::agent::PermissionMode;
     use lune_domain::projects::{LINE_BYTES_MAX, Line};
 
     use super::*;
@@ -287,25 +427,21 @@ mod tests {
 
     #[test]
     fn an_agent_is_refused_words_that_no_command_line_holds() {
-        use lune_domain::projects::Access;
+        let defaults = LaunchOptions::default();
         let refused = Err(Line::parse(&"x".repeat(LINE_BYTES_MAX + 1)).unwrap_err());
         let fits = "x".repeat(LINE_BYTES_MAX - "pi -- ".len());
-        let argv = Argv::on_words(Harness::Pi, fits.clone(), Access::Prompted(&[]));
+        let argv = Argv::launch(Harness::Pi, &defaults, Some(fits.clone()));
         let argv = argv.expect("pi and the words fill a command line");
         assert_eq!(
             argv.words(),
             ["pi".to_owned(), "--".to_owned(), fits.clone()]
         );
         assert_eq!(
-            Argv::on_words(Harness::Pi, format!("{fits}x"), Access::Prompted(&[])),
+            Argv::launch(Harness::Pi, &defaults, Some(format!("{fits}x"))),
             refused
         );
         assert_eq!(
-            Argv::on_words(
-                Harness::Pi,
-                "x".repeat(LINE_BYTES_MAX),
-                Access::Prompted(&[])
-            ),
+            Argv::launch(Harness::Pi, &defaults, Some("x".repeat(LINE_BYTES_MAX))),
             refused
         );
         assert_eq!(
@@ -316,6 +452,96 @@ mod tests {
             ),
             refused
         );
+    }
+
+    #[test]
+    fn kept_persists_per_harness_launch_options_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let (mut kept, unread) = Kept::within(file.clone());
+        assert_eq!(unread, None);
+        let claude_opts = LaunchOptions {
+            model: Some("claude-opus-4-6".parse().unwrap()),
+            effort: Some("high".parse().unwrap()),
+            permission_mode: Some(PermissionMode::AutoAcceptEdits),
+        };
+        let codex_opts = LaunchOptions {
+            model: Some("gpt-5.4".parse().unwrap()),
+            effort: Some("xhigh".parse().unwrap()),
+            permission_mode: Some(PermissionMode::Auto),
+        };
+        kept.keep_launch_options(Harness::ClaudeCode, claude_opts.clone())
+            .unwrap();
+        kept.keep_launch_options(Harness::Codex, codex_opts.clone())
+            .unwrap();
+        let (reloaded, unread) = Kept::within(file);
+        assert_eq!(unread, None);
+        let (choices, _) = reloaded.launch_choices();
+        assert_eq!(choices.picked(Harness::ClaudeCode), &claude_opts);
+        assert_eq!(choices.picked(Harness::Codex), &codex_opts);
+    }
+
+    #[test]
+    fn two_lunes_keep_the_options_of_different_harnesses_without_losing_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let (mut one, _) = Kept::within(file.clone());
+        let (mut two, _) = Kept::within(file.clone());
+        let supervised = LaunchOptions {
+            permission_mode: Some(PermissionMode::Supervised),
+            ..LaunchOptions::default()
+        };
+        one.keep_launch_options(Harness::ClaudeCode, supervised.clone())
+            .unwrap();
+        two.keep_launch_options(Harness::Codex, supervised.clone())
+            .unwrap();
+        let (choices, _) = Kept::within(file).0.launch_choices();
+        assert_eq!(choices.picked(Harness::ClaudeCode), &supervised);
+        assert_eq!(choices.picked(Harness::Codex), &supervised);
+    }
+
+    #[test]
+    fn options_that_could_not_be_written_still_hold_for_this_lune() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut kept, _) = Kept::within(dir.path().join(FILE));
+        fs::create_dir(dir.path().join(LAUNCH_FILE)).unwrap();
+        let supervised = LaunchOptions {
+            permission_mode: Some(PermissionMode::Supervised),
+            ..LaunchOptions::default()
+        };
+        assert!(
+            kept.keep_launch_options(Harness::ClaudeCode, supervised.clone())
+                .is_err()
+        );
+        let (choices, _) = kept.launch_choices();
+        assert_eq!(choices.picked(Harness::ClaudeCode), &supervised);
+    }
+
+    #[test]
+    fn a_pick_beats_the_config_default_and_the_rest_falls_through() {
+        let mut defaults = LaunchPresets::default();
+        defaults
+            .set(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    model: Some("opus".parse().unwrap()),
+                    effort: None,
+                    permission_mode: Some(PermissionMode::FullAccess),
+                },
+            )
+            .unwrap();
+        let mut choices = LaunchChoices::new(LaunchPresets::default(), defaults);
+        let supervised = LaunchOptions {
+            permission_mode: Some(PermissionMode::Supervised),
+            ..LaunchOptions::default()
+        };
+        choices
+            .pick(Harness::ClaudeCode, supervised.clone())
+            .unwrap();
+        assert_eq!(choices.picked(Harness::ClaudeCode), &supervised);
+        let resolved = choices.resolved(Harness::ClaudeCode);
+        assert_eq!(resolved.permission_mode, Some(PermissionMode::Supervised));
+        assert_eq!(resolved.model, Some("opus".parse().unwrap()));
     }
 
     #[test]

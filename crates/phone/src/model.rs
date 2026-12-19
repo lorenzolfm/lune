@@ -463,6 +463,90 @@ impl From<lune_domain::agent::Harness> for Harness {
     }
 }
 
+impl From<Harness> for lune_domain::agent::Harness {
+    fn from(harness: Harness) -> Self {
+        match harness {
+            Harness::ClaudeCode => Self::ClaudeCode,
+            Harness::Pi => Self::Pi,
+            Harness::Antigravity => Self::Antigravity,
+            Harness::Codex => Self::Codex,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum PermissionMode {
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+impl From<PermissionMode> for lune_domain::agent::PermissionMode {
+    fn from(mode: PermissionMode) -> Self {
+        match mode {
+            PermissionMode::Supervised => Self::Supervised,
+            PermissionMode::AutoAcceptEdits => Self::AutoAcceptEdits,
+            PermissionMode::Auto => Self::Auto,
+            PermissionMode::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct LaunchOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+}
+
+impl LaunchOptions {
+    #[must_use]
+    pub(crate) fn to_api(&self) -> Option<api::LaunchOptions> {
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let effort = self
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let permission_mode = self.permission_mode.map(|mode| {
+            lune_domain::agent::PermissionMode::from(mode)
+                .to_api()
+                .into()
+        });
+        if model.is_none() && effort.is_none() && permission_mode.is_none() {
+            None
+        } else {
+            Some(api::LaunchOptions {
+                model,
+                effort,
+                permission_mode,
+            })
+        }
+    }
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn permission_notice(harness: Harness, mode: PermissionMode) -> Option<String> {
+    lune_domain::agent::PermissionMode::from(mode).notice(harness.into())
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn effort_levels(harness: Harness) -> Vec<String> {
+    lune_domain::agent::Effort::levels_for_harness(harness.into())
+        .iter()
+        .map(|level| (*level).to_owned())
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 #[uniffi::export(Eq, Hash)]
 pub enum Found {

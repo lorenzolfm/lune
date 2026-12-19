@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lune_domain::agent::Harness;
-use lune_domain::projects::PATH_BYTES_MAX;
+use lune_domain::projects::{Cwd, PATH_BYTES_MAX};
 use lune_protocol::said::Said;
 pub use lune_protocol::turn::{SESSION_ID_BYTES_MAX, SessionId};
 use serde_json::Value;
@@ -893,6 +893,17 @@ fn pi_session_id(path: &Path) -> Option<&str> {
 pub const PROJECT_DIRS_MAX: usize = 4096;
 
 const _: () = assert!(PROJECT_DIRS_MAX > 0);
+
+#[must_use]
+pub fn claude_project_dir_name(cwd: &Cwd) -> String {
+    cwd.as_str()
+        .replace(|ch: char| !ch.is_ascii_alphanumeric(), "-")
+}
+
+#[must_use]
+pub fn find_in_expected_dir(projects: &Path, cwd: &Cwd, id: &SessionId) -> Option<PathBuf> {
+    find_in(&[projects.join(claude_project_dir_name(cwd))], id)
+}
 
 #[must_use]
 pub fn claude_project_dirs(projects: &Path) -> Vec<PathBuf> {

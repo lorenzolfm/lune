@@ -82,6 +82,7 @@ fn run_start(target: &Target, harness: Option<Harness>, folder: &Path) -> ExitCo
         on: None,
         target: Some(target.to_api()),
         harness: harness.map(|harness| harness.to_api().into()),
+        launch_options: None,
     };
     let response = match tasks.block_on(daemon.start_orchestrator(ASKING, request)) {
         Ok(response) => response,

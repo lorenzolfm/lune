@@ -610,6 +610,7 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
                     harness: Some(luned::api::Harness::ClaudeCode.into()),
                     talk: false,
                     chat_words: None,
+                    launch_options: None,
                 })
                 .await
                 .unwrap()
