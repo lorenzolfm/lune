@@ -35,6 +35,7 @@ use crate::git;
 use crate::github::Found;
 use crate::journal::{self, Kind, Noted};
 use crate::mux::own::server::{self, Is};
+use crate::orchestrators::pacer::{PublicStatus, RunningAgent, Standing};
 use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
@@ -215,8 +216,51 @@ impl MuxTerminal {
 pub enum Located {
     Shown(Shown),
     Sleeping(crate::sleep::Asleep),
-    Lost,
+    Lost { restores: bool },
     Looking,
+}
+
+fn orchestrator_standing<'a>(
+    located: &Located,
+    agents: &'a [api::Agent],
+) -> (Standing, Option<&'a api::Agent>) {
+    let (key, at_prompt) = match located {
+        Located::Shown(Shown::Listed {
+            key,
+            program: Program::Running { doing, .. },
+            ..
+        }) => {
+            let at_prompt = matches!(doing, Some(Doing::Ready | Doing::Ended { .. }));
+            (*key, at_prompt)
+        }
+        Located::Shown(Shown::Unlisted(key)) => (*key, false),
+        Located::Shown(Shown::Listed {
+            program: Program::Ended,
+            ..
+        })
+        | Located::Lost { restores: false } => return (Standing::Ended, None),
+        Located::Sleeping(asleep) => {
+            let harness = asleep.harness;
+            return (Standing::Asleep { harness }, None);
+        }
+        Located::Looking | Located::Lost { restores: true } => return (Standing::Looking, None),
+    };
+    let api_key = api::TerminalKey::from(key);
+    let agent = agents
+        .iter()
+        .find(|agent| agent.terminal.as_ref() == Some(&api_key));
+    if agent.is_none() && at_prompt {
+        return (Standing::Ended, None);
+    }
+    let running = agent.map(|agent| RunningAgent {
+        harness: Harness::said(agent.harness).ok(),
+        status: AgentStatus::of_api(agent),
+    });
+    let agent_standing = Standing::Running {
+        key,
+        agent: running,
+    };
+    (agent_standing, agent)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -358,7 +402,7 @@ pub enum Command {
     },
     Forwards(ForwardsSnapshot),
     OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
-    OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    OrchestratorStatuses(BTreeMap<ViewId, PublicStatus>),
     Needs {
         needs: Vec<api::Need>,
         said: Option<ToSay>,
@@ -983,7 +1027,7 @@ struct Known {
     forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
-    orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
+    orchestrators: BTreeMap<ViewId, PublicStatus>,
 }
 
 impl Known {
@@ -1281,7 +1325,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     Some(Located::Shown(Shown::Listed { key, .. } | Shown::Unlisted(key))) => {
                         Some(*key)
                     }
-                    Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
+                    Some(Located::Sleeping(_) | Located::Lost { .. } | Located::Looking) | None => {
+                        None
+                    }
                 };
                 let _ = answer.send(key);
             }
@@ -1473,7 +1519,7 @@ impl Known {
                 | Shown::Unlisted(_),
             )
             | Located::Sleeping(_)
-            | Located::Lost
+            | Located::Lost { .. }
             | Located::Looking => None,
         });
         let present = |folder: &Dir| !self.missing.contains(folder);
@@ -1917,29 +1963,12 @@ impl Known {
         let mut views = Vec::new();
         for (project, worktree_id, terminal, role) in projects.orchestrators() {
             let view_id = terminal.id().view();
-            let key = match self.terminals.get(&view_id) {
-                Some(Located::Shown(
-                    Shown::Listed {
-                        key,
-                        program: Program::Running { .. },
-                        ..
-                    }
-                    | Shown::Unlisted(key),
-                )) => Some(*key),
-                _ => None,
-            };
-            let agent = key.and_then(|key| {
-                let api_key = api::TerminalKey::from(key);
-                agents
-                    .iter()
-                    .find(|agent| agent.terminal.as_ref() == Some(&api_key))
-            });
-            let status = agent.map(AgentStatus::of_api);
+            let located = self.terminals.get(&view_id).unwrap_or(&Located::Looking);
+            let (standing, agent) = orchestrator_standing(located, &agents);
             let api_status = agent.and_then(|agent| match agent.status {
                 Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
                 _ => None,
             });
-            let harness = agent.and_then(|agent| Harness::said(agent.harness).ok());
             views.push(crate::orchestrators::OrchestratorFact {
                 project_id: project.id(),
                 project_name: project.name().as_str().to_owned(),
@@ -1947,9 +1976,7 @@ impl Known {
                 worktree_id,
                 view_id,
                 role,
-                key,
-                harness,
-                status,
+                standing,
                 api_status,
             });
         }
@@ -2209,9 +2236,8 @@ impl Known {
                         Some(Located::Shown(Shown::Unlisted(key))) => {
                             (Some(*key), Cwd::Folder(terminal.folder().clone()))
                         }
-                        Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => {
-                            (None, Cwd::Folder(terminal.folder().clone()))
-                        }
+                        Some(Located::Sleeping(_) | Located::Lost { .. } | Located::Looking)
+                        | None => (None, Cwd::Folder(terminal.folder().clone())),
                     };
                     held.push(HeldView {
                         worktree: worktree.id(),
@@ -2422,7 +2448,7 @@ impl Known {
                 None,
                 false,
             ),
-            Located::Lost => (
+            Located::Lost { .. } => (
                 Told::Lost(()),
                 State::StateLost(()),
                 terminal.folder(),
@@ -2443,15 +2469,19 @@ impl Known {
         };
         let role = terminal.role();
         let orchestrator = role.map(|_| {
-            let status = self.orchestrators.get(&id).copied().unwrap_or(
-                crate::orchestrators::pacer::PublicStatus {
-                    pacing: true,
-                    last_pass: None,
-                },
-            );
+            let status = self
+                .orchestrators
+                .get(&id)
+                .copied()
+                .unwrap_or(PublicStatus::UNSEEN);
             api::OrchestratorStatus {
                 pacing: status.pacing,
                 last_pass: status.last_pass.map(prost_types::Timestamp::from),
+                state: status.state.to_api().into(),
+                end_noted_at: status
+                    .state
+                    .end_noted_at()
+                    .map(prost_types::Timestamp::from),
             }
         });
         let built = api::Terminal {
@@ -3191,6 +3221,65 @@ mod tests {
     use super::*;
     use crate::agent::Sighting;
     use crate::statuses::{ActiveStatus, RungUpdate};
+
+    #[test]
+    fn an_orchestrator_stands_by_its_terminal_and_its_agent() {
+        let terminal = TerminalKey::of(&api::TerminalKey {
+            id: 1,
+            made_at: Some(prost_types::Timestamp::default()),
+        })
+        .unwrap();
+        let claude = api::Agent {
+            pid: 9,
+            harness: Some(api::Harness::ClaudeCode.into()),
+            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            terminal: Some(terminal.into()),
+            ..api::Agent::default()
+        };
+        let runs = |doing: Option<Doing>| {
+            Located::Shown(Shown::Listed {
+                key: terminal,
+                cwd: None,
+                titled: None,
+                program: Program::Running {
+                    command: None,
+                    doing,
+                },
+            })
+        };
+        let ended = Located::Shown(Shown::Listed {
+            key: terminal,
+            cwd: None,
+            titled: None,
+            program: Program::Ended,
+        });
+        let at_prompt = runs(Some(Doing::Ready));
+        let stands = |located: &Located, agents: &[api::Agent]| {
+            let (standing, agent) = orchestrator_standing(located, agents);
+            assert!(agent.is_none() || standing.harness() == Some(Harness::ClaudeCode));
+            standing
+        };
+        let none = Standing::Running {
+            key: terminal,
+            agent: None,
+        };
+        assert_eq!(stands(&Located::Looking, &[]), Standing::Looking);
+        let lost = |restores| stands(&Located::Lost { restores }, &[]);
+        assert_eq!(lost(false), Standing::Ended);
+        assert_eq!(lost(true), Standing::Looking, "it is being restored");
+        assert_eq!(stands(&ended, &[]), Standing::Ended);
+        assert_eq!(stands(&at_prompt, &[]), Standing::Ended);
+        assert_eq!(stands(&runs(None), &[]), none);
+        assert_eq!(
+            stands(&Located::Shown(Shown::unlisted(terminal)), &[]),
+            none
+        );
+        let agents = [claude];
+        assert!(matches!(
+            stands(&at_prompt, &agents),
+            Standing::Running { agent: Some(_), .. }
+        ));
+    }
 
     #[test]
     fn agents_are_journaled_as_they_wait_stop_waiting_and_end() {

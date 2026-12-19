@@ -93,11 +93,7 @@ struct TalkBriefContent: View {
             EmptyView()
         case .failed(_, let message, _):
             Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    ErrorNotice(message)
-                    Button("Retry", systemImage: "arrow.clockwise", action: retry)
-                        .touchTarget()
-                }
+                ErrorNotice(message, retry: retry)
             }
         }
     }

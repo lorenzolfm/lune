@@ -388,7 +388,7 @@ fn is_box_drawing_only(symbol: &str) -> bool {
     !trimmed.is_empty()
         && trimmed
             .chars()
-            .all(|ch| matches!(ch, '\u{2500}'..='\u{257F}'))
+            .all(|ch| matches!(ch, '\u{2500}'..='\u{259F}'))
 }
 
 #[cfg(test)]
@@ -600,11 +600,10 @@ mod tests {
         assert_eq!(scheme_of_fgbg(""), None);
     }
 
-    fn floor(scheme: ColorScheme, contrast: Contrast) -> f64 {
-        match (scheme, contrast) {
-            (ColorScheme::Dark, Contrast::Standard) => 2.7,
-            (ColorScheme::Light, Contrast::Standard) => 4.5,
-            (_, Contrast::High) => 5.0,
+    fn floor(contrast: Contrast) -> f64 {
+        match contrast {
+            Contrast::Standard => moonlight::READABLE_CONTRAST_MIN,
+            Contrast::High => 5.0,
         }
     }
 
@@ -613,8 +612,12 @@ mod tests {
         for scheme in [ColorScheme::Dark, ColorScheme::Light] {
             for contrast in [Contrast::Standard, Contrast::High] {
                 let theme = Theme::of(scheme, contrast);
-                let floor = floor(scheme, contrast);
-                for tint in Tints::of(scheme, contrast).all() {
+                let floor = floor(contrast);
+                let tints = Tints::of(scheme, contrast);
+                let painted_raw = [tints.deleted, tints.cursor, tints.header];
+                for tint in tints.all() {
+                    let promoted = (scheme, contrast) == (ColorScheme::Dark, Contrast::Standard)
+                        && !painted_raw.contains(&tint);
                     for foreground in [
                         theme.text,
                         theme.mute,
@@ -626,11 +629,16 @@ mod tests {
                         theme.cyan,
                         theme.peach,
                     ] {
-                        let ratio = foreground.contrast(tint);
+                        let effective = if promoted {
+                            theme.readable_on(foreground, tint)
+                        } else {
+                            foreground
+                        };
+                        let ratio = effective.contrast(tint);
                         assert!(
                             ratio >= floor,
-                            "{foreground:?} on {tint:?} in {scheme:?} {contrast:?} is \
-                             {ratio:.2}:1, below {floor}:1"
+                            "{foreground:?} (effective {effective:?}) on {tint:?} in \
+                             {scheme:?} {contrast:?} is {ratio:.2}:1, below {floor}:1"
                         );
                     }
                 }

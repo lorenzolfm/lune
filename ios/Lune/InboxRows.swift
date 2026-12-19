@@ -19,11 +19,11 @@ struct InboxSectionHeader: View {
             Text(title)
         } trailing: {
             Text("\(count)")
-                .font(.caption.weight(.semibold))
+                .font(Palette.Typography.badge)
                 .monospacedDigit()
                 .foregroundStyle(tint)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
+                .padding(.horizontal, Palette.Spacing.chipHorizontal)
+                .padding(.vertical, Palette.Spacing.chipVertical)
                 .background(tint.opacity(0.16), in: Capsule())
                 .textCase(nil)
         }
@@ -80,27 +80,27 @@ struct NeedRow: View {
         VStack(alignment: .leading, spacing: 2) {
             AdaptiveRowHeader {
                 Text(need.project)
-                    .font(.headline)
+                    .font(Palette.Typography.rowTitle)
                     .foregroundStyle(Palette.accent)
             } trailing: {
                 if let since = need.since {
                     Text(since, style: .relative)
-                        .font(.caption)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .monospacedDigit()
                 }
             }
-            HStack {
+            AdaptiveStack {
                 MachineChip(name: need.machine)
                 Text("need \(need.id)")
             }
-            .font(.caption)
+            .font(Palette.Typography.metadata)
             .foregroundStyle(Palette.mute)
             Text(need.what)
-                .font(.subheadline)
+                .font(Palette.Typography.rowSubtitle)
                 .foregroundStyle(Palette.text)
             Text("Do: \(need.action)")
-                .font(.subheadline)
+                .font(Palette.Typography.rowSubtitle)
                 .foregroundStyle(Palette.mute)
         }
     }
@@ -196,11 +196,11 @@ struct AgentRow: View {
                     systemImage: agent.waits
                         ? "bubble.left.and.exclamationmark.bubble.right" : "bubble.left"
                 )
-                .font(.headline)
+                .font(Palette.Typography.rowTitle)
             } trailing: {
                 if let since = agent.since {
                     Text(since, style: .relative)
-                        .font(.caption)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .monospacedDigit()
                 }
@@ -211,9 +211,9 @@ struct AgentRow: View {
                 Text(agent.status.words).adaptiveLineLimit(2)
                 if agent.mark.isNews { NewDot() }
             }
-            .font(.subheadline)
+            .font(Palette.Typography.rowSubtitle)
             .foregroundStyle(Palette.status(waits: agent.waits))
-            HStack {
+            AdaptiveStack {
                 if showProject { MachineChip(name: agent.machine) }
                 if let placed = agent.placed {
                     Text(
@@ -222,7 +222,7 @@ struct AgentRow: View {
                             : placed.worktreeName)
                 }
             }
-            .font(.caption)
+            .font(Palette.Typography.metadata)
             .foregroundStyle(Palette.mute)
         }
     }
