@@ -122,9 +122,9 @@ use crate::review_findings::{
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst, MakingFocus,
-    Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay,
-    SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
+    self, Asked, FilterToggled, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst,
+    MakingFocus, Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar,
+    SidebarDisplay, SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -8987,6 +8987,11 @@ impl App {
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
             Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
             Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
+            Shortcut::FilterProject => {
+                if self.sidebar.toggle_project_filter(wall) == FilterToggled::NeedsProject {
+                    self.open_picker(List::Projects, wall);
+                }
+            }
         }
     }
 
@@ -31347,6 +31352,28 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(sidebar_text(&mut app, now).contains("Filter · lune"));
         assert!(app.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), now));
         assert!(!sidebar_text(&mut app, now).contains("Filter ·"));
+    }
+
+    #[test]
+    fn the_space_menu_clears_the_project_filter_as_its_banner_says() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let filtered = sidebar_text(&mut app, now);
+        assert!(filtered.contains("Filter ·"), "{filtered}");
+        assert!(filtered.contains("Space p f clears"), "{filtered}");
+
+        for key in [' ', 'p', 'f'] {
+            let _ = app.key(&KeyEvent::from(KeyCode::Char(key)), now);
+        }
+
+        let cleared = sidebar_text(&mut app, now);
+        assert!(!cleared.contains("Filter ·"), "{cleared}");
+        assert!(app.over.is_none(), "clearing opens nothing");
     }
 
     #[test]

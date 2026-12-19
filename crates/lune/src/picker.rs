@@ -1355,6 +1355,7 @@ enum FlowSkillsTarget {
     },
     PullLink {
         on: Machine,
+        project: Option<ProjectId>,
         target: PullTarget,
         kind: FlowSkillsKind,
     },
@@ -1636,7 +1637,12 @@ impl FlowSkillsState {
                 },
                 origin,
             },
-            FlowSkillsTarget::PullLink { on, target, kind } => {
+            FlowSkillsTarget::PullLink {
+                on,
+                project,
+                target,
+                kind,
+            } => {
                 let pulls = match kind {
                     FlowSkillsKind::Ship => {
                         Pulls::ship(harness, to_ship(self.checked, self.touched))
@@ -1646,7 +1652,12 @@ impl FlowSkillsState {
                     }
                 };
                 Picked::Done {
-                    done: Done::Pull { on, target, pulls },
+                    done: Done::Pull {
+                        on,
+                        project,
+                        target,
+                        pulls,
+                    },
                     origin,
                 }
             }
@@ -2507,12 +2518,14 @@ impl Picker {
                         }
                         Done::Pull {
                             on: target_on,
+                            project,
                             target,
                             pulls: Pulls::Ship { .. },
                         } => {
                             self.open_flow_skills(
                                 FlowSkillsTarget::PullLink {
                                     on: target_on,
+                                    project,
                                     target,
                                     kind: FlowSkillsKind::Ship,
                                 },
@@ -2527,12 +2540,14 @@ impl Picker {
                         }
                         Done::Pull {
                             on: target_on,
+                            project,
                             target,
                             pulls: Pulls::Review { .. },
                         } => {
                             self.open_flow_skills(
                                 FlowSkillsTarget::PullLink {
                                     on: target_on,
+                                    project,
                                     target,
                                     kind: FlowSkillsKind::Review,
                                 },
@@ -10435,6 +10450,7 @@ mod tests {
             Picked::Done {
                 done: Done::Pull {
                     on: Machine::Local,
+                    project: ProjectId::of(1),
                     target: menu::PullTarget::Work(work),
                     pulls: Pulls::ship(
                         lune_domain::agent::FlowHarness::Pi,
