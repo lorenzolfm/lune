@@ -715,6 +715,10 @@ fn log_config_warnings(warnings: &[String]) {
     }
 }
 
+fn step_running_refusal(view: ViewId) -> String {
+    format!("the step in view {view} is still running; wait for it to end, or abort the flow")
+}
+
 fn close_flow_view(layouts: &SyncSender<layouts::Command>, view: ViewId) {
     if layouts.send(layouts::Command::CloseFlowView(view)).is_err() {
         log::say(&format!(
@@ -2160,9 +2164,7 @@ impl Actor {
             && let Some(view) = run.active_view()
             && self.step_running(view)
         {
-            return Err(format!(
-                "the step in view {view} is still running; wait for it to end, or abort the flow"
-            ));
+            return Err(step_running_refusal(view));
         }
         let before = run.phase().clone();
         let noted_switch = self.noted(worktree, Kind::FlowSwitched);
@@ -2261,9 +2263,7 @@ impl Actor {
         if let Some(view) = held_view
             && self.step_running(view)
         {
-            return ControlOutcome::done(Err(format!(
-                "the step in view {view} is still running; wait for it to end, or abort the flow"
-            )));
+            return ControlOutcome::done(Err(step_running_refusal(view)));
         }
         if control == FlowControl::TakeOver
             && agy_auth.is_none()
@@ -4662,6 +4662,15 @@ impl Actor {
         }
     }
 
+    fn close_restart_orphan(&mut self, worktree: WorktreeId, view: ViewId, now: Instant) {
+        close_flow_view(&self.layouts, view);
+        self.restart_recovery
+            .as_mut()
+            .expect("only a restart recovery closes the steps left from before it")
+            .closing_orphans
+            .insert(worktree, (view, now));
+    }
+
     fn advance_restart_recovery(&mut self, now: Instant, worker_tx: &SyncSender<WorkerDone>) {
         if self.restart_recovery.is_none() || !self.worktrees.is_known() {
             return;
@@ -4744,12 +4753,7 @@ impl Actor {
                 if let Some(view) = run.active_view()
                     && self.step_running(view)
                 {
-                    close_flow_view(&self.layouts, view);
-                    self.restart_recovery
-                        .as_mut()
-                        .expect("checked above")
-                        .closing_orphans
-                        .insert(worktree, (view, now));
+                    self.close_restart_orphan(worktree, view, now);
                     continue;
                 }
                 self.say(worktree, "luned restarted, so the flow resumes itself");
@@ -4760,13 +4764,21 @@ impl Actor {
                         unreachable!("Resume never asks for Antigravity auth")
                     }
                 };
-                let recovery = self.restart_recovery.as_mut().expect("checked above");
-                match result {
-                    Ok(_) => {
-                        recovery.resumed += 1;
-                    }
-                    Err(why) => {
-                        recovery.record_failure(worktree, why);
+                let appeared_late = match &result {
+                    Ok(_) => None,
+                    Err(why) => self
+                        .registry
+                        .get(worktree)
+                        .and_then(FlowRun::active_view)
+                        .filter(|&view| *why == step_running_refusal(view)),
+                };
+                if let Some(view) = appeared_late {
+                    self.close_restart_orphan(worktree, view, now);
+                } else {
+                    let recovery = self.restart_recovery.as_mut().expect("checked above");
+                    match result {
+                        Ok(_) => recovery.resumed += 1,
+                        Err(why) => recovery.record_failure(worktree, why),
                     }
                 }
                 started_in_batch += 1;
@@ -6466,6 +6478,52 @@ mod tests {
                 "an aborted flow must not be reported as a timed-out orphan"
             );
         }
+    }
+
+    #[test]
+    fn a_step_s_view_that_comes_back_as_its_flow_resumes_is_closed_and_the_flow_resumes() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let dir = h.folder.path().to_str().unwrap().to_owned();
+        h.known(BTreeMap::from([(wt(1), dir)]), revision(1));
+        h.start(&spec, FlowMode::Unattended);
+        let done = h.worker_rx.recv().unwrap();
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        let restart = h.actor.registry.on_daemon_restarted_detailed();
+        assert_eq!(restart.to_resume, [wt(1)]);
+        h.actor
+            .begin_restart_recovery(restart.to_resume, restart.limit_reached);
+        h.actor.mux_probe_override = Some(Ok(()));
+
+        let behind = h.actor.layouts.clone();
+        let (send, commands) = mpsc::sync_channel::<layouts::Command>(16);
+        thread::spawn(move || {
+            let mut asked = 0_u32;
+            for command in commands {
+                match command {
+                    layouts::Command::StepRunning { answer, .. } => {
+                        asked += 1;
+                        let _ = answer.send(asked == 2);
+                    }
+                    other => {
+                        let _ = behind.send(other);
+                    }
+                }
+            }
+        });
+        h.actor.layouts = send;
+
+        let t0 = Instant::now();
+        h.actor.advance_restart_recovery(t0, &h.worker_tx);
+        let recovery = h.actor.restart_recovery.as_ref().unwrap();
+        assert_eq!(recovery.failed, []);
+        assert!(recovery.closing_orphans.contains_key(&wt(1)));
+
+        h.actor
+            .advance_restart_recovery(t0 + h.actor.restart_resume_pace, &h.worker_tx);
+        assert!(h.actor.restart_recovery.is_none());
+        let run = h.actor.registry.get(wt(1)).unwrap();
+        assert!(!matches!(run.phase(), FlowPhase::Paused(_)));
     }
 
     #[test]
