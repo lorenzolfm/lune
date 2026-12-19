@@ -8298,6 +8298,10 @@ impl App {
                     match ask.key(&pressed) {
                         Keyed::Nothing => {}
                         Keyed::Send => self.converse(),
+                        Keyed::SwitchAgent => {
+                            let next = agents::next(self.sidebar.kept_harness());
+                            self.sidebar.keep_agent(next);
+                        }
                         Keyed::Copy(excerpt) => self.copy_excerpt(excerpt),
                         Keyed::Dismiss => {
                             self.give(self.pane.side(), None, now.system);
@@ -14748,7 +14752,7 @@ impl App {
                 Drawn::Nothing
             }
             Some(Over::Ask(ask)) => {
-                cadence.merge(ask.draw(buffer, right, now.system));
+                cadence.merge(ask.draw(buffer, right, self.sidebar.kept_harness(), now.system));
                 Drawn::Nothing
             }
             Some(Over::Issue(issue)) => {
@@ -14786,7 +14790,12 @@ impl App {
             }
             Some(Over::Dictation(dictation, under)) => {
                 match under {
-                    Where::Ask(ask) => cadence.merge(ask.as_mut().draw(buffer, right, now.system)),
+                    Where::Ask(ask) => cadence.merge(ask.as_mut().draw(
+                        buffer,
+                        right,
+                        self.sidebar.kept_harness(),
+                        now.system,
+                    )),
                     Where::Issue(issue) => cadence.merge(issue.draw(buffer, right, now.system)),
                     Where::Session(_) => {}
                 }
@@ -19790,6 +19799,7 @@ mod tests {
             session: session.clone(),
             view: ViewKey::terminal(1).key(),
             name: "claude".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "idle".to_owned(),
             since: None,
             branch: None,
@@ -31205,6 +31215,44 @@ diff --git a/src/lib.rs b/src/lib.rs
             !app.take_effects()
                 .iter()
                 .any(|effect| matches!(effect, Effect::KeepWidth))
+        );
+    }
+
+    #[test]
+    fn tab_in_the_ask_box_keeps_the_next_agent_and_what_was_typed() {
+        let (mut terminal, _written) = test_terminal(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+        };
+        let asking = |app: &App| matches!(&app.over, Some(Over::Ask(ask)) if ask.turning());
+        app.sidebar.keep_agent(agents::Harness::Codex);
+        let ask = Ask::new(
+            AskId::of(1),
+            &menu::Context::of_machine(Machine::Local, Origin::Views),
+            Path::new("/w"),
+        );
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Ask(ask)),
+            now.system,
+        );
+        let mut press = |app: &mut App, code| {
+            press_key(app, &mut terminal, code, KeyModifiers::NONE, now);
+        };
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Enter);
+        assert!(!asking(&app), "codex runs no general ask");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.sidebar.kept_harness(), agents::Harness::ClaudeCode);
+        press(&mut app, KeyCode::Enter);
+        assert!(asking(&app), "what was typed is asked");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(
+            app.sidebar.kept_harness(),
+            agents::Harness::ClaudeCode,
+            "a turn under way switches no agent"
         );
     }
 
