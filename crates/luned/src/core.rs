@@ -578,6 +578,28 @@ impl LocalSnapshot {
             Vec::new(),
         )
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_test_projects(projects: api::projects::Held) -> LocalSnapshot {
+        LocalSnapshot {
+            version: LocalVersion::new(std::num::NonZeroU32::MIN, 0),
+            local: Arc::new(Local {
+                git_statuses: Arc::new(Vec::new()),
+                agents: Arc::new(Vec::new()),
+                unread: 0,
+                pull_requests: Arc::new(Vec::new()),
+                issues: Arc::new(Vec::new()),
+                unread_files: Arc::new(Vec::new()),
+                sayings: Arc::new(Vec::new()),
+                projects: Arc::new(projects),
+                held_views: Arc::new(Ok(Vec::new())),
+                watched_reviews: Arc::new(Vec::new()),
+                needs: Arc::new(Vec::new()),
+                restart_notice: None,
+            }),
+        }
+    }
 }
 
 #[derive(Debug)]
