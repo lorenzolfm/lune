@@ -24,6 +24,8 @@ service Daemon {
   rpc NewProject(NewProjectRequest) returns (stream NewProjectResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
   rpc TranscriptEnds(TranscriptEndsRequest) returns (TranscriptEndsResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc SearchSessions(SearchSessionsRequest) returns (SearchSessionsResponse);
   rpc Ask(AskRequest) returns (stream AskResponse);
   rpc AskReview(AskReviewRequest) returns (stream AskResponse);
   rpc Paste(PasteRequest) returns (stream PasteResponse);
@@ -1411,6 +1413,7 @@ message ShowRequest {
     fixed64 take_back = 17;
     google.protobuf.Empty findings = 18;
     google.protobuf.Empty dashboard = 19;
+    OpenIn open_in = 20;
   }
   fixed64 asked = 16;
   reserved 13 to 15;
@@ -1438,6 +1441,11 @@ message ShowRequest {
       google.protobuf.Empty tab = 6;
     }
     Opens opens = 5;
+  }
+
+  message OpenIn {
+    string folder = 1;
+    Opens opens = 2;
   }
 
   message Focus {
@@ -2606,4 +2614,62 @@ message PruneOvernightQueueRequest {
 message PruneOvernightQueueResponse {
   uint32 pruned = 1;
   ListOvernightQueueResponse queue = 2;
+}
+
+message SessionScope {
+  oneof within {
+    google.protobuf.Empty all = 1;
+    string workspace_dir = 2;
+    string project_dir = 3;
+  }
+}
+
+message SessionSummary {
+  string session_id = 1;
+  Harness harness = 2;
+  optional string cwd = 3;
+  optional string title = 4;
+  optional string first_prompt = 5;
+  optional string latest_reply = 6;
+  google.protobuf.Timestamp last_activity = 7;
+  bool live = 8;
+  Matched matched = 9;
+  Place place = 10;
+
+  message Matched {
+    uint32 count = 1;
+    string snippet = 2;
+  }
+
+  message Place {
+    fixed64 worktree = 1;
+    string worktree_name = 2;
+    fixed64 project = 3;
+    string project_name = 4;
+  }
+}
+
+message ListSessionsRequest {
+  On on = 1;
+  SessionScope scope = 2;
+  optional Harness harness = 3;
+  uint32 limit = 4;
+}
+
+message ListSessionsResponse {
+  repeated SessionSummary sessions = 1;
+  bool truncated = 2;
+}
+
+message SearchSessionsRequest {
+  On on = 1;
+  string query = 2;
+  SessionScope scope = 3;
+  optional Harness harness = 4;
+  uint32 limit = 5;
+}
+
+message SearchSessionsResponse {
+  repeated SessionSummary sessions = 1;
+  bool truncated = 2;
 }

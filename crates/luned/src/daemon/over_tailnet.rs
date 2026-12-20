@@ -20,14 +20,16 @@ use crate::api::{
     ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
     ListGithubRepositoriesRequest, ListListeningPortsRequest, ListListeningPortsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, PasteRequest, PostPullAckRequest,
-    PostReviewCommentsRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
-    ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
-    SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest,
-    UnwatchReviewResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
+    ListWorkRequest, MakeWorktreeRequest, NoteInputRequest, OpenForwardRequest,
+    OpenForwardResponse, PasteRequest, PostPullAckRequest, PostReviewCommentsRequest, PruneRequest,
+    PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
+    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
+    SearchSessionsResponse, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
+    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest,
+    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
@@ -600,6 +602,20 @@ impl Daemon for OverTailnet {
         Err(unserved("TranscriptEnds").into())
     }
 
+    async fn list_sessions(
+        &self,
+        _: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        Err(unserved("ListSessions").into())
+    }
+
+    async fn search_sessions(
+        &self,
+        _: Request<SearchSessionsRequest>,
+    ) -> Result<Response<SearchSessionsResponse>, Status> {
+        Err(unserved("SearchSessions").into())
+    }
+
     async fn paste(&self, _: Request<PasteRequest>) -> Result<Response<Self::PasteStream>, Status> {
         Err(unserved("Paste").into())
     }
@@ -1027,6 +1043,7 @@ mod tests {
                 git_refresher,
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
+                sessions: Arc::default(),
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
@@ -1506,10 +1523,11 @@ mod tests {
             IssueRepositoriesResponse, KeepChecksRequest, KeepPrintedRequest, KeepPrintedResponse,
             ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
             ListFlowsResponse, ListGithubRepositoriesRequest, ListRepositoriesRequest,
-            ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
-            ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, PasteRequest,
-            PostPullAckRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
-            ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
+            ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSessionsRequest,
+            ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+            MakeWorktreeRequest, PasteRequest, PostPullAckRequest, PruneRequest, PrunesRequest,
+            ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
+            SearchSessionsRequest, SearchSessionsResponse, SetFlowLimitsRequest,
             SetFlowLimitsResponse, StartFlowRequest, StartReviewFixFlowRequest,
             StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
             WaitingResponse,
@@ -1912,6 +1930,18 @@ mod tests {
             ) -> Result<Response<TranscriptEndsResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn list_sessions(
+                &self,
+                _: Request<ListSessionsRequest>,
+            ) -> Result<Response<ListSessionsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn search_sessions(
+                &self,
+                _: Request<SearchSessionsRequest>,
+            ) -> Result<Response<SearchSessionsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn paste(
                 &self,
                 _: Request<PasteRequest>,
@@ -2116,6 +2146,7 @@ mod tests {
                     git_refresher: crate::git::Refresher::disconnected(),
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                     hardware: Arc::default(),
+                    sessions: Arc::default(),
                     cloning: Arc::default(),
                     ack_posts: Arc::default(),
                     forwards,
@@ -2293,6 +2324,7 @@ mod tests {
                 git_refresher: crate::git::Refresher::disconnected(),
                 ask_sessions,
                 hardware: Arc::default(),
+                sessions: Arc::default(),
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
@@ -2571,6 +2603,7 @@ mod tests {
                     git_refresher: crate::git::Refresher::disconnected(),
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                     hardware: Arc::default(),
+                    sessions: Arc::default(),
                     cloning: Arc::default(),
                     ack_posts: Arc::default(),
                     forwards,
@@ -2968,6 +3001,7 @@ mod tests {
                 git_refresher: crate::git::Refresher::disconnected(),
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
+                sessions: Arc::default(),
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
@@ -3237,6 +3271,7 @@ mod tests {
                 git_refresher: crate::git::Refresher::disconnected(),
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
+                sessions: Arc::default(),
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,

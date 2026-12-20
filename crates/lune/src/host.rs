@@ -156,6 +156,12 @@ pub enum Made {
         on: Machine,
         made: Result<Landing, String>,
     },
+    Resumable {
+        on: Machine,
+        folder: Dir,
+        argv: Argv,
+        made: Result<Landing, String>,
+    },
     Pulled {
         menu: MenuId,
         made: Result<Pulled, String>,
@@ -2645,6 +2651,11 @@ enum MakeWorktree {
         on: Machine,
         folder: worktrees::Folder,
     },
+    ToResume {
+        on: Machine,
+        folder: Dir,
+        argv: Argv,
+    },
     BranchedAt {
         on: Machine,
         folder: worktrees::Folder,
@@ -2689,6 +2700,7 @@ impl MakeWorktree {
             MakeWorktree::Branch { .. }
             | MakeWorktree::Add { .. }
             | MakeWorktree::At { .. }
+            | MakeWorktree::ToResume { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
             | MakeWorktree::New { .. }
@@ -5175,6 +5187,18 @@ impl Runner {
                         worktrees::made_at(&luned, &on, &folder)
                     });
                     Made::Worktree { on, made }
+                }
+                MakeWorktree::ToResume { on, folder, argv } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::made_at(&luned, &on, &worktrees::Folder::from(&folder))
+                    });
+                    Made::Resumable {
+                        on,
+                        folder,
+                        argv,
+                        made,
+                    }
                 }
                 MakeWorktree::BranchedAt { on, folder, branch } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
@@ -9481,6 +9505,7 @@ impl App {
             Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
             Shortcut::Projects => self.open_picker(List::Projects, wall),
             Shortcut::Agents => self.open_picker(List::Agents, wall),
+            Shortcut::History => self.open_picker(List::History, wall),
             Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
             }
@@ -13262,6 +13287,25 @@ impl App {
                 self.follow(asked, now);
             }
             Picked::Issue(repository) => self.open_issue(repository, wall),
+            Picked::ResumeSession {
+                on,
+                folder,
+                worktree: Some(worktree),
+                argv,
+            } => {
+                self.go_worktree(&on, worktree, None, wall);
+                self.with_shown(|right| right.open_in(folder, Opens::Command(argv)));
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
+            Picked::ResumeSession {
+                on,
+                folder,
+                worktree: None,
+                argv,
+            } => {
+                self.make_worktree(MakeWorktree::ToResume { on, folder, argv });
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
         }
     }
 
@@ -14657,7 +14701,35 @@ impl App {
             Made::Worktree { made: Err(why), .. } => {
                 self.sidebar.notify(Level::Error, why);
             }
+            Made::Resumable {
+                on,
+                folder,
+                argv,
+                made,
+            } => self.resumable_made(&on, folder, argv, made, now),
             Made::Pulled { menu, made } => self.pulled_made(menu, made, now),
+        }
+    }
+
+    fn resumable_made(
+        &mut self,
+        on: &Machine,
+        folder: Dir,
+        argv: Argv,
+        made: Result<Landing, String>,
+        now: SystemTime,
+    ) {
+        match made {
+            Ok(Landing::Worktree(made)) => {
+                self.go_worktree(on, made.worktree(), None, now);
+                self.with_shown(|right| right.open_in(folder, Opens::Command(argv)));
+                self.give_opened(Opener::LetGo, now);
+            }
+            Ok(Landing::Unopened(_)) => self.sidebar.notify(
+                Level::Error,
+                format!("resume: {folder} holds a project's worktrees and is none itself"),
+            ),
+            Err(why) => self.sidebar.notify(Level::Error, format!("resume: {why}")),
         }
     }
 
@@ -20555,6 +20627,58 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    #[test]
+    fn a_past_session_resumes_in_its_open_worktree_or_opens_its_folder_first() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let argv = Argv::resume(
+            agents::Harness::Codex,
+            "22222222-2222-4222-8222-222222222222",
+        );
+        let resuming = |folder: &str, worktree: Option<u64>| Picked::ResumeSession {
+            on: Machine::Local,
+            folder: Dir::parse(folder).unwrap(),
+            worktree: worktree.map(|id| WorktreeId::of(id).unwrap()),
+            argv: argv.clone(),
+        };
+        let making = |app: &mut App| {
+            app.take_effects().into_iter().find_map(|effect| {
+                let Effect::Make(MakeWorktree::ToResume { folder, argv, .. }) = effect else {
+                    return None;
+                };
+                Some((folder, argv))
+            })
+        };
+        let shown = |app: &App| app.viewed().map(Viewed::worktree);
+        let _ = app.take_effects();
+
+        app.picked(resuming("/w/mux/crates", Some(200)), now);
+        assert_eq!(shown(&app), WorktreeId::of(200));
+        assert_eq!(making(&mut app), None);
+
+        app.picked(resuming("/w/lune/closed", None), now);
+        let (folder, made_argv) = making(&mut app).expect("the folder is opened first");
+        assert_eq!((folder.as_str(), &made_argv), ("/w/lune/closed", &argv));
+        assert_eq!(shown(&app), WorktreeId::of(200));
+        let landed = worktrees::Landed::Made(WorktreeId::of(100).unwrap());
+        let made = |made| {
+            Event::Named(Made::Resumable {
+                on: Machine::Local,
+                folder: folder.clone(),
+                argv: made_argv.clone(),
+                made,
+            })
+        };
+        app.handle_at(made(Ok(Landing::Worktree(landed))), now);
+        assert_eq!(shown(&app), WorktreeId::of(100));
+
+        app.picked(resuming("/w/lune/closed", None), now);
+        app.handle_at(made(Err("it is no folder".to_owned())), now);
+        let said = app.sidebar.notices().newest().unwrap_or_default();
+        assert_eq!(said, "resume: it is no folder");
     }
 
     #[test]

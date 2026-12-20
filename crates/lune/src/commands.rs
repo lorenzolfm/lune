@@ -38,6 +38,7 @@ use crate::rebase;
 use crate::resume;
 use crate::review_cli;
 use crate::review_post_cli;
+use crate::search_cli;
 use crate::start;
 use crate::term_cli;
 use crate::terminate;
@@ -684,6 +685,47 @@ pub enum Command {
         #[command(subcommand)]
         action: term_cli::Action,
     },
+    #[command(
+        about = "Search past agent session transcripts across Claude, Codex, Pi, and Antigravity \
+                 (supports case-insensitive keywords and quoted exact phrases), locally or on a \
+                 remote machine with `--on`. Exits 5 where no luned runs"
+    )]
+    Search {
+        #[arg(
+            value_name = "QUERY",
+            help = "Search terms; wrap exact phrases in double quotes"
+        )]
+        query: String,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = search_cli::Scope::All,
+            help = "Limit search to the worktree or the project of this folder, or to neither"
+        )]
+        scope: search_cli::Scope,
+        #[arg(
+            long,
+            value_enum,
+            help = "Filter sessions by harness (claude, pi, agy, or codex)"
+        )]
+        harness: Option<start::StartHarness>,
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 20,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(luned::sessions::SESSIONS_LIMIT_MAX)),
+            help = "Maximum number of matching sessions to return, at most 200"
+        )]
+        limit: u32,
+        #[arg(long, help = "One JSON object a line, for a program to read")]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "MACHINE",
+            help = "Search sessions on this machine of the hosts file"
+        )]
+        on: Option<Destination>,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -868,6 +910,24 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
         Command::Term { action } => term_cli::run(action, folder),
+        Command::Search {
+            query,
+            scope,
+            harness,
+            limit,
+            json,
+            on,
+        } => search_cli::run(
+            &search_cli::SearchArgs {
+                query,
+                scope: *scope,
+                harness: *harness,
+                limit: *limit,
+                json: *json,
+                on: on.as_ref(),
+            },
+            folder,
+        ),
         Command::Journal {
             write: Some(journal_cli::Write::Note { text }),
             ..

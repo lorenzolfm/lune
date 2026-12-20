@@ -308,6 +308,11 @@ impl Argv {
         Ok(Argv { words, line })
     }
 
+    #[must_use]
+    pub fn resume(harness: Harness, session_id: &str) -> Argv {
+        Argv::parse(harness.resume_argv(session_id)).expect("a harness names its program")
+    }
+
     pub fn launch(
         harness: Harness,
         options: &LaunchOptions,
