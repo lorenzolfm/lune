@@ -1080,14 +1080,20 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
         .map(|&control| control_name(control))
         .collect();
     print_past_steps(&listed.past_steps, flow.harness);
-    if flow.status.pause_reason().is_some()
-        && let Some(first) = controls.first()
-    {
-        println!("next: lune flow {first}");
+    if let Some(first) = next_control(flow) {
+        println!("next: lune flow {}", control_name(first));
     }
     if !controls.is_empty() {
         println!("controls: {}", controls.join(", "));
     }
+}
+
+fn next_control(flow: &FlowRow) -> Option<flows::FlowControl> {
+    flow.status.pause_reason()?;
+    flow.controls
+        .first()
+        .copied()
+        .filter(|control| control.awaits_idle())
 }
 
 fn print_past_steps(past_steps: &[flows::PastStep], harness: Option<Harness>) {
@@ -1581,5 +1587,20 @@ mod tests {
         assert_eq!(pending.runs_on(), Some(FlowHarness::Antigravity));
         let settled = listed(1, Harness::ClaudeCode, None, "paused");
         assert_eq!(settled.row.harness_said(), "claude");
+    }
+
+    #[test]
+    fn paused_status_only_suggests_idle_awaiting_controls_as_next() {
+        let mut ending = listed(1, Harness::ClaudeCode, None, "paused");
+        ending.row.controls = vec![flows::FlowControl::DismissNotice, flows::FlowControl::Abort];
+        assert_eq!(next_control(&ending.row), None);
+
+        let mut ready = listed(1, Harness::ClaudeCode, None, "paused");
+        ready.row.controls = vec![
+            flows::FlowControl::Resume,
+            flows::FlowControl::RetryStep,
+            flows::FlowControl::Abort,
+        ];
+        assert_eq!(next_control(&ready.row), Some(flows::FlowControl::Resume));
     }
 }

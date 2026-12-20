@@ -4394,6 +4394,13 @@ impl Layouts {
     }
 
     fn step_running(&self, view: ViewId) -> bool {
+        if !self.looked {
+            return self
+                .store
+                .projects()
+                .and_then(|projects| projects.holding_terminal(view))
+                .is_some();
+        }
         let Some(known) = self
             .known
             .iter()
@@ -10712,8 +10719,14 @@ mod tests {
 
         layouts.store.flush().unwrap();
         drop(layouts);
-        let (restarted, _) = flow_layouts(scratch.path());
+        let (mut restarted, _) = flow_layouts(scratch.path());
         assert_eq!(lone_log(&restarted, worktree), log);
+        assert!(
+            restarted.step_running(log.view()),
+            "a restarted daemon treats a kept log as running until lune-mux lists it"
+        );
+        restarted.looked = true;
+        assert!(!restarted.step_running(log.view()));
     }
 
     #[test]

@@ -2127,6 +2127,19 @@ impl FlowControl {
     }
 
     #[must_use]
+    pub const fn awaits_idle(self) -> bool {
+        match self {
+            FlowControl::Advance
+            | FlowControl::AutoRest
+            | FlowControl::Resume
+            | FlowControl::RetryStep
+            | FlowControl::SkipStep
+            | FlowControl::TakeOver => true,
+            FlowControl::Pause | FlowControl::DismissNotice | FlowControl::Abort => false,
+        }
+    }
+
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             FlowControl::Advance => "Advance",
@@ -6251,6 +6264,45 @@ impl FlowSummary {
         );
         self.badge = badge;
         self.detail = Some(clamped);
+        self
+    }
+
+    #[must_use]
+    pub fn awaiting_idle(mut self, why: &str) -> FlowSummary {
+        let why = why.trim();
+        assert!(!why.is_empty(), "a busy wait says what it waits for");
+        self.controls.retain(|control| !control.awaits_idle());
+        let tail = format!(" · {why}");
+        assert!(
+            tail.len() + ELLIPSIS.len() < REASON_BYTES_MAX,
+            "an awaiting-idle note leaves room for the pause detail"
+        );
+        let detail = match self
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            Some(existing) => {
+                let room = REASON_BYTES_MAX - tail.len();
+                format!("{}{tail}", clamp_bytes(existing, room))
+            }
+            None => clamp_reason(why),
+        };
+        assert!(
+            !detail.is_empty(),
+            "an awaiting-idle summary explains what it waits for"
+        );
+        assert!(
+            detail.len() <= REASON_BYTES_MAX,
+            "a summary detail fits its bound"
+        );
+        assert!(detail.ends_with(why), "an awaiting-idle note stays whole");
+        assert!(
+            self.controls.iter().all(|control| !control.awaits_idle()),
+            "an awaiting-idle summary withholds idle-awaiting controls"
+        );
+        self.detail = Some(detail);
         self
     }
 }
@@ -23595,6 +23647,57 @@ mod tests {
         assert_eq!(
             waiting.detail.as_deref(),
             Some("waiting for GitHub (retry in 45s)")
+        );
+    }
+
+    #[test]
+    fn awaiting_idle_withholds_idle_controls_and_clamps_long_detail_keeping_note() {
+        for control in FlowControl::ALL {
+            let expected = !matches!(
+                control,
+                FlowControl::Pause | FlowControl::DismissNotice | FlowControl::Abort
+            );
+            assert_eq!(control.awaits_idle(), expected, "{control:?}");
+        }
+
+        let mut registry = FlowRegistry::default();
+        let spec = FlowSpec::default_spec();
+        registry
+            .start(
+                wt(1),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+        let mut base = registry.summary(wt(1)).unwrap();
+        base.controls = FlowControl::ALL.to_vec();
+        base.detail = Some("x".repeat(REASON_BYTES_MAX));
+        let busy = base
+            .clone()
+            .awaiting_idle("  the step in view 7 is still ending  ");
+        assert_eq!(
+            busy.controls,
+            vec![
+                FlowControl::Pause,
+                FlowControl::DismissNotice,
+                FlowControl::Abort,
+            ]
+        );
+        let detail = busy.detail.as_deref().unwrap();
+        assert!(detail.len() <= REASON_BYTES_MAX, "{detail}");
+        assert!(
+            detail.ends_with(" · the step in view 7 is still ending"),
+            "{detail}"
+        );
+        assert!(detail.contains(ELLIPSIS), "{detail}");
+
+        base.detail = Some("   ".to_owned());
+        let blank_existing = base.awaiting_idle("a step is still opening");
+        assert_eq!(
+            blank_existing.detail.as_deref(),
+            Some("a step is still opening")
         );
     }
 
