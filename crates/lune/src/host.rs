@@ -2562,7 +2562,7 @@ enum FlowState {
         detail: Option<String>,
     },
     Merged,
-    ReadyToMerge,
+    PrOpen,
     Reviewed,
 }
 
@@ -2582,7 +2582,7 @@ impl FlowState {
                 detail: detail.map(str::to_owned),
             },
             flows::FlowStatus::Merged => FlowState::Merged,
-            flows::FlowStatus::ReadyToMerge => FlowState::ReadyToMerge,
+            flows::FlowStatus::PrOpen => FlowState::PrOpen,
             flows::FlowStatus::Reviewed => FlowState::Reviewed,
         }
     }
@@ -2602,7 +2602,7 @@ enum FlowTransition {
     Merged {
         name: String,
     },
-    ReadyToMerge {
+    PrOpen {
         name: String,
     },
     Reviewed {
@@ -11575,9 +11575,9 @@ impl App {
                     self.sidebar
                         .notify(Level::Info, format!("flow {name}: merged"));
                 }
-                FlowTransition::ReadyToMerge { name } => {
+                FlowTransition::PrOpen { name } => {
                     self.sidebar
-                        .notify(Level::Info, format!("flow {name}: ready to merge"));
+                        .notify(Level::Info, format!("flow {name}: pull request left open"));
                 }
                 FlowTransition::Reviewed { name } => {
                     self.last_reviewed_worktree = Some(key.clone());
@@ -15749,11 +15749,9 @@ fn flow_transition(
                 name: name.to_owned(),
             })
         }
-        flows::FlowStatus::ReadyToMerge => {
-            (!matches!(before, Some(FlowState::ReadyToMerge))).then(|| {
-                FlowTransition::ReadyToMerge {
-                    name: name.to_owned(),
-                }
+        flows::FlowStatus::PrOpen => {
+            (!matches!(before, Some(FlowState::PrOpen))).then(|| FlowTransition::PrOpen {
+                name: name.to_owned(),
             })
         }
         flows::FlowStatus::Reviewed => {
@@ -20498,6 +20496,18 @@ mod tests {
                 badge: "step failed".to_owned(),
                 detail: "another failure".to_owned(),
             })
+        );
+        let pr_open_row = row(flows::FlowStatus::PrOpen, None);
+        let pr_open_state = FlowState::of(pr_open_row.status, pr_open_row.detail.as_deref());
+        assert_eq!(
+            flow_transition(Some(&running_state), "feat", &pr_open_row, &pr_open_state),
+            Some(FlowTransition::PrOpen {
+                name: "feat".to_owned(),
+            })
+        );
+        assert_eq!(
+            flow_transition(Some(&pr_open_state), "feat", &pr_open_row, &pr_open_state),
+            None
         );
     }
 

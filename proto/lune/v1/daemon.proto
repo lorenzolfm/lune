@@ -1857,7 +1857,7 @@ message FlowSummary {
     google.protobuf.Empty confirm_merge = 21;
     FlowPausedStatus paused = 22;
     google.protobuf.Empty merged = 23;
-    google.protobuf.Empty ready_to_merge = 24;
+    google.protobuf.Empty pr_open = 24;
     google.protobuf.Empty stopping_take_over = 27;
     google.protobuf.Empty reviewed = 28;
     google.protobuf.Empty queued = 32;

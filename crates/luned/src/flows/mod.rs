@@ -827,7 +827,7 @@ fn alert_kind(about: Alerted) -> Option<Kind> {
         Alerted::Resumed => Some(Kind::FlowResumed),
         Alerted::Done(lune_domain::flows::FlowDone::Merged) => Some(Kind::FlowLanded),
         Alerted::Done(
-            lune_domain::flows::FlowDone::ReadyToMerge | lune_domain::flows::FlowDone::Reviewed,
+            lune_domain::flows::FlowDone::PrOpen | lune_domain::flows::FlowDone::Reviewed,
         ) => Some(Kind::FlowDone),
         Alerted::Notice => None,
     }

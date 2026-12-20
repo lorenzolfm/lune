@@ -1195,7 +1195,7 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
             notice_dismissed, ..
         } => FlowState::Paused { notice_dismissed },
         FlowStatus::Merged => FlowState::Merged,
-        FlowStatus::ReadyToMerge => FlowState::ReadyToMerge,
+        FlowStatus::PrOpen => FlowState::ReadyToMerge,
         FlowStatus::Reviewed => FlowState::Reviewed,
     };
     assert_eq!(state.waits(), status.needs_you());

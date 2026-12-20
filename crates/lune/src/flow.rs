@@ -525,12 +525,7 @@ impl ListedFlow {
     }
 
     fn finished(&self) -> bool {
-        matches!(
-            self.row.status,
-            flows::FlowStatus::Merged
-                | flows::FlowStatus::ReadyToMerge
-                | flows::FlowStatus::Reviewed
-        )
+        self.row.is_finished()
     }
 
     fn all(said: &[FlowSummary]) -> Result<Vec<ListedFlow>, String> {
@@ -1495,6 +1490,7 @@ mod tests {
     ) -> ListedFlow {
         let status = match badge {
             "merged" => api::flow_summary::Status::Merged(()),
+            "pr open" => api::flow_summary::Status::PrOpen(()),
             "paused" | "taken over" => api::flow_summary::Status::Paused(api::FlowPausedStatus {
                 reason: api::FlowPauseReason::StepFailed.into(),
                 taken_over: badge == "taken over",
@@ -1535,8 +1531,9 @@ mod tests {
             ),
             listed(7, Harness::Antigravity, None, "paused"),
             listed(8, Harness::Antigravity, None, "taken over"),
+            listed(9, Harness::Antigravity, None, "pr open"),
         ];
-        let projects: BTreeMap<WorktreeId, String> = [1, 2, 3, 4, 5, 6, 8]
+        let projects: BTreeMap<WorktreeId, String> = [1, 2, 3, 4, 5, 6, 8, 9]
             .into_iter()
             .map(|id| (wt(id), "garimpo".to_owned()))
             .chain([(wt(7), "lune".to_owned())])

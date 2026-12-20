@@ -1092,7 +1092,7 @@ impl<'a> BoardView<'a> {
                         status: QuietFlowStatus::Paused,
                         machine: machine_name,
                     }),
-                    FlowStatus::ReadyToMerge | FlowStatus::Reviewed | FlowStatus::Merged => {
+                    FlowStatus::PrOpen | FlowStatus::Reviewed | FlowStatus::Merged => {
                         flows.push(FlowItem {
                             flow,
                             status: QuietFlowStatus::Done,

@@ -7014,7 +7014,7 @@ impl SidebarState {
                     | FlowStatus::WaitingInteractive
                     | FlowStatus::StoppingForTakeOver
                     | FlowStatus::Merged
-                    | FlowStatus::ReadyToMerge
+                    | FlowStatus::PrOpen
                     | FlowStatus::Reviewed => continue,
                 };
                 let detail = flow.detail.as_deref().unwrap_or("waiting for you");
@@ -15048,7 +15048,7 @@ pub(crate) const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool)
         FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
         FlowBadgeKind::Paused => ("⏸ ", true),
         FlowBadgeKind::Merged => ("✓ ", false),
-        FlowBadgeKind::ReadyToMerge => ("✓ ", true),
+        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => ("✓ ", true),
     }
 }
 
@@ -15072,7 +15072,7 @@ fn flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, Styl
             let (glyph, style) = Mark::Finished.glyph(spinner_frame);
             (glyph, style, false)
         }
-        FlowBadgeKind::ReadyToMerge => {
+        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => {
             let (glyph, style) = Mark::Finished.glyph(spinner_frame);
             (glyph, style, true)
         }
@@ -31857,7 +31857,7 @@ mod tests {
             (FlowStatus::WaitingInteractive, STATUS_DOT, WAITING),
             (FlowStatus::ConfirmMerge, STATUS_DOT, WAITING),
             (FlowStatus::Merged, STATUS_DOT, moonlight::GREEN),
-            (FlowStatus::ReadyToMerge, STATUS_DOT, moonlight::GREEN),
+            (FlowStatus::PrOpen, STATUS_DOT, moonlight::GREEN),
             (
                 FlowStatus::Paused {
                     reason: PauseReason::UserPaused,
