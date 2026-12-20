@@ -56,7 +56,7 @@ impl ClaudeUsageCache {
         Self { path, kept }
     }
 
-    pub(super) fn read() -> Option<AgentUsage> {
+    pub(crate) fn read() -> Option<AgentUsage> {
         let path = crate::talk::folder().ok()?.join(CLAUDE_USAGE_FILE);
         AgentUsage::new(read_windows(&path).ok()?, None)
     }

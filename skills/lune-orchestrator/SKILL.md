@@ -43,8 +43,10 @@ paused.
 A paused flow's `lune flow status` says why (`pause:` and `detail:`) and which
 control fits (`next:`). lune already heals what it can by itself: a step that
 went quiet, or ended with no pull request open, is nudged once in its own
-session, and GitHub's rate limit is waited out. So a pause you see is one lune
-did not heal.
+session, and GitHub's rate limit is waited out. So is an agent's quota (`pause:
+agent quota limit`): `detail:` says until when, so leave that flow alone, or
+switch its agent as below if the wait is too long. Any other pause you see is
+one lune did not heal.
 
 - A pause of lune's own (luned restarted, a step timed out, flaky CI): run the
   `next:` control, as `lune flow resume --dir <worktree>` or `lune flow retry

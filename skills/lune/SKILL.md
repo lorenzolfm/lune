@@ -171,8 +171,11 @@ lune update [--mux]
   at its next step and shows `agy → claude at its next step`. `--project <name>`
   or `--from <h>` (without `--dir`) switch every unfinished flow of a project or
   on a harness at once, leaving out flows you took over. An effort level the new harness lacks is refused and
-  nothing changes. A step that failed on its agent's quota says `out of quota`
-  and offers `retry`, to run with `--harness`. After `takeover`, `resume` checks the stage and
+  nothing changes. A step that failed on its agent's quota pauses as `agent
+  quota limit` and resumes itself once the quota resets, 3 times a stage at
+  most; `lune flow list` shows "waiting for agent quota until Wed HH:MM UTC",
+  and `pause` cancels that wait. Past that it says `out of quota` and offers
+  `retry`, to run with `--harness`. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
   records a blocker the agent cannot fix and pauses the flow when the step ends.
   In the final message, mention any check deferred to CI because it needs another platform.
