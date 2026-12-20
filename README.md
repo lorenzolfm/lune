@@ -1,5 +1,7 @@
 # lune
 
+[![Build status](https://garimpo-hooks.lorenzo.sh/badges/lune.svg)](https://github.com/lorenzolfm/lune/commits/main)
+
 The terminals of a worktree beside a sidebar of every project, on this machine
 and on the others you watch, and what the agent in each terminal is doing.
 
