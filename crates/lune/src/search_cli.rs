@@ -4,14 +4,15 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
-use lune_domain::agent::Harness;
+use lune_domain::projects::{Dir, quoted};
+use luned::Destination;
 use luned::api::{On, SearchSessionsRequest};
-use luned::sessions::{SessionScope, SessionSummary};
-use luned::{Destination, Shared};
+use luned::sessions::{SessionScope, SessionSummary, SessionsPage};
 use serde::Serialize;
 
 use crate::commands::causes;
 use crate::daemon;
+use crate::start::StartHarness;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Scope {
@@ -21,83 +22,71 @@ pub enum Scope {
 }
 
 impl Scope {
-    #[must_use]
-    const fn to_session_scope(self) -> SessionScope {
-        match self {
+    fn here(self, on: Option<&Destination>) -> Result<SessionScope, String> {
+        let within = match self {
+            Scope::All => return Ok(SessionScope::All),
             Scope::Workspace => SessionScope::Workspace,
             Scope::Project => SessionScope::Project,
-            Scope::All => SessionScope::All,
+        };
+        if let Some(on) = on {
+            return Err(format!(
+                "--scope workspace and project read this folder, which is not on {on}: search {on} with --scope all"
+            ));
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum SearchHarness {
-    Claude,
-    Pi,
-    Agy,
-    Codex,
-}
-
-impl SearchHarness {
-    #[must_use]
-    const fn to_harness(self) -> Harness {
-        match self {
-            SearchHarness::Claude => Harness::ClaudeCode,
-            SearchHarness::Pi => Harness::Pi,
-            SearchHarness::Agy => Harness::Antigravity,
-            SearchHarness::Codex => Harness::Codex,
-        }
+        let here =
+            std::env::current_dir().map_err(|error| format!("no folder to run in: {error}"))?;
+        let here = here
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", here.display()))?;
+        Dir::parse(here).map(within)
     }
 }
 
 #[derive(Debug, Serialize)]
-struct JsonSession {
-    session_id: String,
-    harness: String,
-    cwd: String,
+struct JsonSession<'a> {
+    session_id: &'a str,
+    harness: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    cwd: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    first_prompt: Option<String>,
+    title: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    latest_reply: Option<String>,
+    first_prompt: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    snippet: Option<String>,
+    latest_reply: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippet: Option<&'a str>,
     last_activity_secs: u64,
     match_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    worktree_name: Option<String>,
+    worktree_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    project_name: Option<String>,
+    project_name: Option<&'a str>,
     live: bool,
     resume_command: String,
 }
 
-impl JsonSession {
-    fn from_summary(summary: &SessionSummary) -> Self {
-        let last_activity_secs = summary
-            .last_activity
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |dur| dur.as_secs());
-        let resume_command = summary
-            .harness
-            .resume_argv(summary.session_id.as_str())
-            .join(" ");
+impl<'a> JsonSession<'a> {
+    fn from_summary(summary: &'a SessionSummary) -> Self {
+        let place = summary.place.as_ref();
+        let matched = summary.matched.as_ref();
         Self {
-            session_id: summary.session_id.as_str().to_owned(),
-            harness: summary.harness.program().to_owned(),
-            cwd: summary.cwd.clone(),
-            title: summary.title.clone(),
-            first_prompt: summary.first_prompt.clone(),
-            latest_reply: summary.latest_reply.clone(),
-            snippet: summary.snippet.clone(),
-            last_activity_secs,
-            match_count: summary.match_count,
-            worktree_name: summary.worktree_name.clone(),
-            project_name: summary.project_name.clone(),
+            session_id: summary.session_id.as_str(),
+            harness: summary.harness.program(),
+            cwd: summary.cwd.as_ref().map(Dir::as_str),
+            title: summary.title.as_deref(),
+            first_prompt: summary.first_prompt.as_deref(),
+            latest_reply: summary.latest_reply.as_deref(),
+            snippet: matched.map(|matched| matched.snippet.as_str()),
+            last_activity_secs: summary
+                .last_activity
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+            match_count: matched.map_or(0, |matched| matched.count.get()),
+            worktree_name: place.map(|place| place.worktree_name.as_str()),
+            project_name: place.map(|place| place.project_name.as_str()),
             live: summary.live,
-            resume_command,
+            resume_command: resume_command(summary),
         }
     }
 }
@@ -105,34 +94,31 @@ impl JsonSession {
 pub struct SearchArgs<'a> {
     pub query: &'a str,
     pub scope: Scope,
-    pub harness: Option<SearchHarness>,
+    pub harness: Option<StartHarness>,
     pub limit: u32,
     pub json: bool,
     pub on: Option<&'a Destination>,
 }
 
 pub fn run(args: &SearchArgs<'_>, folder: &Path) -> ExitCode {
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|dir| dir.to_str().map(str::to_owned));
-    let workspace_dir = matches!(args.scope, Scope::Workspace | Scope::Project)
-        .then(|| cwd.clone())
-        .flatten();
-    let project_dir = (args.scope == Scope::Project).then_some(cwd).flatten();
+    let scope = match args.scope.here(args.on) {
+        Ok(scope) => scope,
+        Err(why) => {
+            eprintln!("lune: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
     let request = SearchSessionsRequest {
-        on: args.on.map(|dest| On {
-            destination: dest.as_str().to_owned(),
+        on: args.on.map(|on| On {
+            destination: on.as_str().to_owned(),
         }),
         query: args.query.to_owned(),
-        scope: args.scope.to_session_scope().to_api().into(),
-        workspace_dir,
-        project_dir,
+        scope: Some(scope.to_api()),
         harness: args
             .harness
-            .map(|harness| harness.to_harness().to_api().into()),
+            .map(|harness| harness.into_harness().to_api().into()),
         limit: args.limit,
     };
-
     let tasks = luned::tasks::shared();
     let daemon = match tasks.block_on(daemon::running(folder)) {
         Ok(daemon) => daemon,
@@ -141,46 +127,38 @@ pub fn run(args: &SearchArgs<'_>, folder: &Path) -> ExitCode {
             return unreached.exit_code();
         }
     };
-    let response = match tasks.block_on(async move { ask_search(daemon, request).await }) {
-        Ok(response) => response,
-        Err(why) => {
-            eprintln!("lune: {why}");
+    let found = match tasks.block_on(daemon.search_sessions(luned::ANSWER, request)) {
+        Ok(found) => SessionsPage::of_api(found.sessions, found.truncated),
+        Err(unasked) => {
+            eprintln!("lune: {}", causes(&unasked));
             return ExitCode::FAILURE;
         }
     };
-
-    let sessions: Vec<SessionSummary> = response
-        .sessions
-        .into_iter()
-        .filter_map(|raw| SessionSummary::of_api(raw).ok())
-        .collect();
-
     if args.json {
-        for session in &sessions {
+        for session in &found.sessions {
             let line = serde_json::to_string(&JsonSession::from_summary(session))
                 .expect("json session serializes");
             println!("{line}");
         }
-        return ExitCode::SUCCESS;
+    } else {
+        print!("{}", format_sessions(&found.sessions, SystemTime::now()));
     }
-
-    let formatted = format_sessions(&sessions, response.truncated, SystemTime::now());
-    print!("{formatted}");
+    if found.truncated {
+        eprintln!("lune: not every session was searched or shown; narrow the search");
+    }
     ExitCode::SUCCESS
 }
 
-async fn ask_search(
-    daemon: Shared,
-    request: SearchSessionsRequest,
-) -> Result<luned::api::SearchSessionsResponse, String> {
-    daemon
-        .search_sessions(luned::ANSWER, request)
-        .await
-        .map_err(|error| causes(&error))
+fn resume_command(session: &SessionSummary) -> String {
+    let resume = quoted(&session.harness.resume_argv(session.session_id.as_str()));
+    match &session.cwd {
+        Some(cwd) => format!("cd {} && {resume}", quoted(&[cwd.to_string()])),
+        None => resume,
+    }
 }
 
 #[must_use]
-pub fn format_sessions(sessions: &[SessionSummary], truncated: bool, now: SystemTime) -> String {
+pub fn format_sessions(sessions: &[SessionSummary], now: SystemTime) -> String {
     if sessions.is_empty() {
         return "no matching sessions\n".to_owned();
     }
@@ -188,31 +166,20 @@ pub fn format_sessions(sessions: &[SessionSummary], truncated: bool, now: System
     for session in sessions {
         let harness = session.harness.program();
         let state = if session.live { " [live]" } else { "" };
-        let location = match (&session.project_name, &session.worktree_name) {
-            (Some(project), Some(wt)) => format!("{project}/{wt}"),
-            (_, Some(wt)) => wt.clone(),
-            _ if !session.cwd.is_empty() => session.cwd.clone(),
-            _ => "-".to_owned(),
+        let location = match (&session.place, &session.cwd) {
+            (Some(place), _) => format!("{}/{}", place.project_name, place.worktree_name),
+            (None, Some(cwd)) => cwd.to_string(),
+            (None, None) => "-".to_owned(),
         };
         let age = format_age(session.last_activity, now);
-        let hits = if session.match_count > 0 {
-            format!(" ({} hits)", session.match_count)
-        } else {
-            String::new()
-        };
+        let matched = session.matched.as_ref();
+        let hits = matched.map_or_else(String::new, |matched| format!(" ({})", matched.hits()));
         let title = session.display_title();
-        let resume = session
-            .harness
-            .resume_argv(session.session_id.as_str())
-            .join(" ");
         let _ = writeln!(out, "[{harness}]{state} {title}  {location}  {age}{hits}");
-        if let Some(snippet) = session.snippet.as_deref().filter(|text| !text.is_empty()) {
-            let _ = writeln!(out, "  match: {snippet}");
+        if let Some(matched) = matched {
+            let _ = writeln!(out, "  match: {}", matched.snippet);
         }
-        let _ = writeln!(out, "  resume: {resume}");
-    }
-    if truncated {
-        out.push_str("(results truncated; narrow your query or increase --limit)\n");
+        let _ = writeln!(out, "  resume: {}", resume_command(session));
     }
     out
 }
@@ -242,36 +209,70 @@ pub fn format_age(at: SystemTime, now: SystemTime) -> String {
 mod tests {
     use std::time::Duration;
 
+    use std::num::NonZeroU32;
+
+    use lune_domain::agent::Harness;
+    use lune_domain::projects::{ProjectId, WorktreeId};
+    use luned::sessions::{SessionMatch, SessionPlace};
     use luned::transcripts::SessionId;
 
     use super::*;
 
-    #[test]
-    fn format_sessions_includes_title_snippet_and_resume_command() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_001);
-        let id = SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
-        let summary = SessionSummary {
-            session_id: id,
+    fn session() -> SessionSummary {
+        SessionSummary {
+            session_id: SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
             harness: Harness::ClaudeCode,
-            cwd: "/repo/alpha".to_owned(),
+            cwd: Some(Dir::parse("/repo/alpha beta").unwrap()),
             title: Some("Fix timeout".to_owned()),
             first_prompt: Some("Investigate timeout".to_owned()),
             latest_reply: Some("Done".to_owned()),
-            snippet: Some("...deadline exceeded in daemon...".to_owned()),
-            last_activity: now - Duration::from_secs(7200),
-            match_count: 3,
-            worktree_id: Some(1),
-            worktree_name: Some("alpha".to_owned()),
-            project_id: Some(1),
-            project_name: Some("repo".to_owned()),
+            last_activity: UNIX_EPOCH + Duration::from_hours(500_000),
+            matched: Some(SessionMatch {
+                count: NonZeroU32::new(3).unwrap(),
+                snippet: "deadline exceeded in daemon".to_owned(),
+            }),
+            place: Some(SessionPlace {
+                worktree: WorktreeId::of(1).unwrap(),
+                worktree_name: "alpha".to_owned(),
+                project: ProjectId::of(1).unwrap(),
+                project_name: "repo".to_owned(),
+            }),
             live: false,
+        }
+    }
+
+    #[test]
+    fn a_session_says_its_place_match_and_a_command_that_resumes_it_anywhere() {
+        let later = session().last_activity + Duration::from_hours(2);
+        assert_eq!(
+            format_sessions(&[session()], later),
+            "[claude] Fix timeout  repo/alpha  2h ago (3 hits)\n  \
+             match: deadline exceeded in daemon\n  \
+             resume: cd '/repo/alpha beta' && claude --resume \
+             11111111-1111-4111-8111-111111111111\n"
+        );
+        let nowhere = SessionSummary {
+            cwd: None,
+            place: None,
+            matched: None,
+            live: true,
+            ..session()
         };
-        let rendered = format_sessions(&[summary], false, now);
-        assert!(rendered.contains("[claude] Fix timeout"));
-        assert!(rendered.contains("repo/alpha"));
-        assert!(rendered.contains("2h ago"));
-        assert!(rendered.contains("(3 hits)"));
-        assert!(rendered.contains("match: ...deadline exceeded in daemon..."));
-        assert!(rendered.contains("resume: claude --resume 11111111-1111-4111-8111-111111111111"));
+        assert_eq!(
+            format_sessions(&[nowhere], later),
+            "[claude] [live] Fix timeout  -  2h ago\n  \
+             resume: claude --resume 11111111-1111-4111-8111-111111111111\n"
+        );
+        assert_eq!(format_sessions(&[], later), "no matching sessions\n");
+    }
+
+    #[test]
+    fn a_scope_of_this_folder_is_refused_for_another_machine() {
+        let there: Destination = "you@mac".parse().unwrap();
+        for scope in [Scope::Workspace, Scope::Project] {
+            assert!(scope.here(Some(&there)).is_err());
+            assert!(scope.here(None).is_ok());
+        }
+        assert_eq!(Scope::All.here(Some(&there)), Ok(SessionScope::All));
     }
 }

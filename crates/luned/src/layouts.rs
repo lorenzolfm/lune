@@ -509,6 +509,10 @@ pub enum Asked {
         beside: Beside,
         opens: Opens,
     },
+    OpenIn {
+        folder: Dir,
+        opens: Opens,
+    },
     Welcome,
     Review,
     Findings,
@@ -563,6 +567,12 @@ enum Done {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OpensAt {
+    Focused,
+    Folder(Dir),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Toward {
@@ -599,6 +609,10 @@ impl Asked {
                 let opens = Opens::of_api(opens).map_err(|why| format!("open: {why}"))?;
                 Asked::Open { beside, opens }
             }
+            Event::OpenIn(show_request::OpenIn { folder, opens }) => Asked::OpenIn {
+                folder: Dir::parse(&folder).map_err(|why| format!("open in: {why}"))?,
+                opens: Opens::of_api(opens).map_err(|why| format!("open in: {why}"))?,
+            },
             Event::Welcome(()) => Asked::Welcome,
             Event::Review(()) => Asked::Review,
             Event::Findings(()) => Asked::Findings,
@@ -4529,10 +4543,10 @@ impl Layouts {
                 self.wake_visible_in(to, focus);
             }
             Asked::Open { beside, opens } => {
-                if let Some(opening) = self.open(client, beside, &opens)? {
-                    let then = OnMade::Open(opening.then, Opener::Client(client));
-                    self.awaits_made(opening.call, then);
-                }
+                self.open(client, beside, OpensAt::Focused, &opens)?;
+            }
+            Asked::OpenIn { folder, opens } => {
+                self.open(client, Beside::Tab, OpensAt::Folder(folder), &opens)?;
             }
             Asked::Welcome => self.welcome(client)?,
             Asked::Review => self.review(client)?,
@@ -4714,8 +4728,9 @@ impl Layouts {
         &mut self,
         client: ClientId,
         beside: Beside,
+        at: OpensAt,
         opens: &Opens,
-    ) -> Result<Option<Pending<MakeCall, Opening>>, String> {
+    ) -> Result<(), String> {
         let (worktree, focus) = self.clients[&client]
             .showing()
             .expect("a showing client opens");
@@ -4724,7 +4739,7 @@ impl Layouts {
         let projects = self.kept()?;
         let (project, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
         let (placed, inner) = match (shown.layout().laid(), beside.laid()) {
-            (Some(_), None) => return Ok(None),
+            (Some(_), None) => return Ok(()),
             (None, _) => (Placed::Alone, layout::lone(size)),
             (Some(laid), Some(beside)) => {
                 placement_laid(laid, focus, beside, terminal.view(), size)?
@@ -4733,13 +4748,17 @@ impl Layouts {
         let home = project
             .folder(shown.id())
             .ok_or("its project holds it not")?;
-        let listed_cwd = focus
-            .and_then(|focus| projects.holding_terminal(focus))
-            .and_then(|(_, focused)| self.known.get(&focused.id()))
-            .and_then(|known| self.listed.get(&known.key))
-            .and_then(|listed| listed.cwd.as_ref().and_then(Cwd::folder).cloned())
-            .filter(|cwd| home.below(cwd).is_some());
-        let folder = listed_cwd.unwrap_or(home);
+        let folder = match at {
+            OpensAt::Folder(folder) if home.below(&folder).is_some() => folder,
+            OpensAt::Folder(folder) => return Err(format!("{folder} is not in {home}")),
+            OpensAt::Focused => focus
+                .and_then(|focus| projects.holding_terminal(focus))
+                .and_then(|(_, focused)| self.known.get(&focused.id()))
+                .and_then(|known| self.listed.get(&known.key))
+                .and_then(|listed| listed.cwd.as_ref().and_then(Cwd::folder).cloned())
+                .filter(|cwd| home.below(cwd).is_some())
+                .unwrap_or(home),
+        };
         let cwd = folder.clone();
         let made = Terminal::new(terminal, folder, opens.runs());
         self.changed(Change::Open {
@@ -4755,7 +4774,12 @@ impl Layouts {
             "terminal {terminal} opens focused"
         );
         self.focus_on(Some(client), terminal.view());
-        self.spawned(terminal, &cwd, opens, inner).map(Some)
+        let opening = self.spawned(terminal, &cwd, opens, inner)?;
+        self.awaits_made(
+            opening.call,
+            OnMade::Open(opening.then, Opener::Client(client)),
+        );
+        Ok(())
     }
 
     fn welcome(&mut self, client: ClientId) -> Result<(), String> {

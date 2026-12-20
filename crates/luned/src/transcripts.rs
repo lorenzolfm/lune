@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
-use lune_domain::projects::{Cwd, PATH_BYTES_MAX};
+use lune_domain::projects::{Cwd, Dir, PATH_BYTES_MAX};
 use lune_protocol::said::Said;
 pub use lune_protocol::turn::{SESSION_ID_BYTES_MAX, SessionId};
 use serde_json::Value;
@@ -193,26 +193,12 @@ impl Folders {
         assert!(max_files > 0, "session enumeration scans at least one file");
         let mut files = Vec::new();
         let mut truncated = false;
-        let scan_budget = max_files.saturating_mul(4).max(max_files);
         for harness in TranscriptHarness::ALL {
             if harness_filter.is_some_and(|wanted| wanted != harness) {
                 continue;
             }
-            let Some(root) = self.folder(harness) else {
-                continue;
-            };
-            let hit_cap = enumerate_harness_sessions(
-                harness,
-                root,
-                scan_budget.saturating_sub(files.len()),
-                &mut files,
-            );
-            if hit_cap {
-                truncated = true;
-            }
-            if files.len() >= scan_budget {
-                truncated = true;
-                break;
+            if let Some(root) = self.folder(harness) {
+                truncated |= enumerate_harness_sessions(harness, root, &mut files);
             }
         }
         files.sort_by(|left, right| {
@@ -229,6 +215,10 @@ impl Folders {
     }
 }
 
+pub const HARNESS_SESSIONS_MAX: usize = 8192;
+
+const _: () = assert!(HARNESS_SESSIONS_MAX > 0);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionFile {
     pub harness: TranscriptHarness,
@@ -238,10 +228,62 @@ pub struct SessionFile {
     pub modified: SystemTime,
 }
 
+pub const AGY_HISTORY_BYTES_MAX: u64 = 4 * 1024 * 1024;
+
+const _: () = assert!(AGY_HISTORY_BYTES_MAX > 0);
+
+#[derive(Debug, Default)]
+pub struct AgyWorkspaces {
+    read_at: Option<(u64, SystemTime)>,
+    by_session: HashMap<SessionId, Dir>,
+}
+
+impl AgyWorkspaces {
+    #[must_use]
+    pub fn of(&self, session: &SessionId) -> Option<&Dir> {
+        self.by_session.get(session)
+    }
+
+    pub fn refresh(&mut self, folders: &Folders) {
+        let Some(agy) = folders.folder(TranscriptHarness::Antigravity) else {
+            return;
+        };
+        let path = agy.join("history.jsonl");
+        let Ok(meta) = fs::metadata(&path) else {
+            return;
+        };
+        let read_at = Some((meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)));
+        if self.read_at == read_at {
+            return;
+        }
+        let Ok(history) = agy_history(&path) else {
+            return;
+        };
+        self.by_session = history
+            .lines()
+            .filter_map(|line| {
+                let record: Value = serde_json::from_str(line).ok()?;
+                let session = SessionId::parse(record["conversationId"].as_str()?)?;
+                Some((session, said_cwd(&record["workspace"])?))
+            })
+            .collect();
+        self.read_at = read_at;
+    }
+}
+
+fn agy_history(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(AGY_HISTORY_BYTES_MAX);
+    file.seek(SeekFrom::Start(start))?;
+    let mut history = Vec::new();
+    file.take(AGY_HISTORY_BYTES_MAX).read_to_end(&mut history)?;
+    Ok(String::from_utf8_lossy(&history).into_owned())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ExtractedLine {
     pub title: Option<String>,
-    pub cwd: Option<String>,
+    pub cwd: Option<Dir>,
     pub user_text: Option<String>,
     pub assistant_text: Option<String>,
 }
@@ -261,17 +303,13 @@ pub(crate) fn extract_line(harness: TranscriptHarness, line: &str) -> ExtractedL
     }
 }
 
-fn non_empty_cwd(value: &Value) -> Option<String> {
-    let raw = value.as_str()?.trim();
-    if raw.is_empty() || !Path::new(raw).is_absolute() {
-        return None;
-    }
-    Some(raw.to_owned())
+fn said_cwd(value: &Value) -> Option<Dir> {
+    Dir::parse_normalized(value.as_str()?).ok()
 }
 
 fn extract_claude_line(record: &Value) -> ExtractedLine {
     let mut out = ExtractedLine {
-        cwd: non_empty_cwd(&record["cwd"]),
+        cwd: said_cwd(&record["cwd"]),
         ..ExtractedLine::default()
     };
     match record["type"].as_str() {
@@ -308,10 +346,7 @@ fn extract_claude_line(record: &Value) -> ExtractedLine {
 }
 
 fn extract_agy_line(record: &Value) -> ExtractedLine {
-    let mut out = ExtractedLine {
-        cwd: non_empty_cwd(&record["cwd"]).or_else(|| non_empty_cwd(&record["init"]["cwd"])),
-        ..ExtractedLine::default()
-    };
+    let mut out = ExtractedLine::default();
     match record["type"].as_str() {
         Some("USER_INPUT") => {
             if record["source"].as_str() != Some("SYSTEM") {
@@ -336,7 +371,7 @@ fn extract_agy_line(record: &Value) -> ExtractedLine {
 fn extract_pi_line(record: &Value) -> ExtractedLine {
     let mut out = ExtractedLine::default();
     if record["type"] == "session" {
-        out.cwd = non_empty_cwd(&record["cwd"]);
+        out.cwd = said_cwd(&record["cwd"]);
         return out;
     }
     if record["type"] != "message" {
@@ -369,7 +404,7 @@ fn extract_pi_line(record: &Value) -> ExtractedLine {
 fn extract_codex_line(record: &Value) -> ExtractedLine {
     let mut out = ExtractedLine::default();
     if record["type"] == "session_meta" {
-        out.cwd = non_empty_cwd(&record["payload"]["cwd"]);
+        out.cwd = said_cwd(&record["payload"]["cwd"]);
         return out;
     }
     match codex_record(record) {
@@ -417,20 +452,17 @@ fn push_session_file(
 fn enumerate_harness_sessions(
     harness: TranscriptHarness,
     root: &Folder,
-    cap: usize,
     out: &mut Vec<SessionFile>,
 ) -> bool {
-    if cap == 0 {
-        return true;
-    }
-    let start_len = out.len();
-    let max_len = start_len.saturating_add(cap);
-    match harness {
+    let max_len = out.len() + HARNESS_SESSIONS_MAX;
+    let hit_cap = match harness {
         TranscriptHarness::Claude => enumerate_claude_sessions(root, max_len, out),
         TranscriptHarness::Antigravity => enumerate_agy_sessions(root, max_len, out),
         TranscriptHarness::Pi => enumerate_pi_sessions(root, max_len, out),
         TranscriptHarness::Codex => enumerate_codex_sessions(root, max_len, out),
-    }
+    };
+    assert!(out.len() <= max_len, "a harness keeps to its own cap");
+    hit_cap
 }
 
 fn enumerate_claude_sessions(root: &Path, max_len: usize, out: &mut Vec<SessionFile>) -> bool {
@@ -507,6 +539,8 @@ fn enumerate_pi_sessions(root: &Path, max_len: usize, out: &mut Vec<SessionFile>
     false
 }
 
+const UUID_BYTES: usize = 36;
+
 fn sorted_subdirs_desc(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -523,14 +557,10 @@ fn sorted_subdirs_desc(dir: &Path) -> Vec<PathBuf> {
 fn codex_rollout_session_id(path: &Path) -> Option<SessionId> {
     let name = path.file_name()?.to_str()?;
     let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    if stem.len() >= 36 {
-        let candidate = &stem[stem.len() - 36..];
-        if crate::resume::trust::is_uuid(candidate) {
-            return SessionId::parse(candidate);
-        }
-    }
-    let (_, tail) = stem.rsplit_once('-')?;
-    SessionId::parse(tail)
+    let id = stem.get(stem.len().checked_sub(UUID_BYTES)?..)?;
+    crate::resume::trust::is_uuid(id)
+        .then(|| SessionId::parse(id))
+        .flatten()
 }
 
 fn enumerate_codex_sessions(root: &Path, max_len: usize, out: &mut Vec<SessionFile>) -> bool {
@@ -4127,6 +4157,24 @@ mod tests {
             TranscriptFile::parse(&format!("{longest}a")),
             Err("is longer than PATH_BYTES_MAX bytes")
         );
+    }
+
+    #[test]
+    fn a_rollout_names_its_session_by_the_uuid_it_ends_in() {
+        let id = "019a0000-0000-7000-8000-000000000001";
+        let named = |name: &str| codex_rollout_session_id(Path::new(name));
+        assert_eq!(
+            named(&format!("rollout-2026-12-19T22-23-44-{id}.jsonl")),
+            SessionId::parse(id)
+        );
+        for name in [
+            "rollout-abc.jsonl".to_owned(),
+            format!("rollout-{id}-copy.jsonl"),
+            format!("rollout-é{}.jsonl", &id[1..]),
+            format!("{id}.jsonl"),
+        ] {
+            assert_eq!(named(&name), None, "{name}");
+        }
     }
 
     const TEST_LIMITS: TailLimits =

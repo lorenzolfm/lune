@@ -5,7 +5,7 @@ use std::iter;
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lune_domain::projects::{Grouped, Opens, Size, ViewId, WorktreeId};
 use lune_waits::{Patience, QUIET, Span, eventually, eventually_showing, shell};
@@ -1617,6 +1617,37 @@ fn an_open_beside_the_focused_terminal_splits_it_on_its_longer_side() {
         Some(rect(40, 0, 40, 24)),
         "the largest terminal stays whole"
     );
+}
+
+#[test]
+fn a_view_opens_in_the_folder_asked_for_and_in_none_outside_its_worktree() {
+    let owned = Owned::new();
+    let worktree = worktree_in_home(&owned);
+    let home = work_folder(&owned);
+    let below = home.join("crates/lune");
+    fs::create_dir_all(&below).unwrap();
+    let mut shown = Shown::new(&owned, worktree, 80, 24);
+    let first = shown.open();
+    let open_in = |folder: &Path| {
+        Event::OpenIn(show_request::OpenIn {
+            folder: folder.display().to_string(),
+            opens: Some(running(&WAITS)),
+        })
+    };
+    shown.ask(open_in(&below));
+    let laid = shown.until("a tab more", |laid| laid.tabs.len() == 2);
+    let second = focused_of(&laid).expect("the view opened is focused");
+    assert_ne!(second, first);
+    let folder_of = |id| {
+        let terminals = watched(&owned, worktree);
+        let terminal = terminals.into_iter().find(|it| it.id == id);
+        terminal.expect("the worktree holds the terminal").folder
+    };
+    assert_eq!(folder_of(second), below.display().to_string());
+
+    shown.ask(open_in(&home.with_file_name("work-elsewhere")));
+    assert!(shown.until_refused().contains("is not in"));
+    assert_eq!(watched(&owned, worktree).len(), 2);
 }
 
 #[test]

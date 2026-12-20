@@ -1,16 +1,18 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lune_domain::agent::{FlowHarness, Harness};
+use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{self, FlowMode, FlowSpec, ReviewSkills, ShipReviewSkills, SkillName};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
+use lune_domain::projects::{
+    self, Argv, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId,
+};
 use lune_domain::rows::Unopened;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
@@ -27,7 +29,7 @@ use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
 use luned::screens::{self, ScreenDump};
-use luned::sessions::{SessionScope, SessionSummary, SessionsPage};
+use luned::sessions::{SessionMatch, SessionScope, SessionSummary, SessionsPage};
 use luned::transcripts::SessionId;
 
 use crate::actions::{self, Action, Domain, Pasted, Shortcut, Spec};
@@ -112,6 +114,41 @@ pub struct Listing {
     pub shelves: Vec<Shelved>,
     pub away: Option<String>,
     pub this: String,
+}
+
+impl Listing {
+    fn shelved(&self, on: &Machine) -> Option<&Shelved> {
+        self.shelves.iter().find(|shelved| shelved.on == *on)
+    }
+
+    fn housed(&self, on: &Machine, project: ProjectId) -> Option<&Housed> {
+        let projects = &self.shelved(on)?.projects;
+        projects
+            .iter()
+            .find(|housed| housed.project.id() == project)
+    }
+
+    fn sessions_on<'a>(&'a self, aim: &'a Machine) -> &'a Machine {
+        self.shown.as_ref().map_or(aim, |(on, _)| on)
+    }
+
+    fn session_scopes(&self) -> Vec<SessionScope> {
+        let shown = self.shown.as_ref();
+        let housed = shown.and_then(|(on, place)| self.housed(on, place.project.id()));
+        let worktree = shown.zip(housed).and_then(|((_, place), housed)| {
+            let mut worktrees = housed.worktrees().iter();
+            worktrees.find(|worktree| worktree.id == place.worktree)
+        });
+        let workspace = worktree.map(|worktree| SessionScope::Workspace(worktree.folder.clone()));
+        let project = housed.map(|housed| SessionScope::Project(housed.dir.clone()));
+        let scopes: Vec<SessionScope> = workspace
+            .into_iter()
+            .chain(project)
+            .chain([SessionScope::All])
+            .collect();
+        assert!((1..=3).contains(&scopes.len()));
+        scopes
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -300,18 +337,26 @@ enum Browse {
     Worktrees { scope: Option<Scope> },
     Agents,
     Projects,
-    History { scope: SessionScope },
+    History { on: Machine, scope: SessionScope },
 }
 
 impl Browse {
-    fn of(kind: BrowseKind) -> Browse {
+    fn of(kind: BrowseKind, listing: &Listing, aim: &Machine) -> Browse {
         match kind {
             BrowseKind::Worktrees => Browse::Worktrees { scope: None },
             BrowseKind::Agents => Browse::Agents,
             BrowseKind::Projects => Browse::Projects,
-            BrowseKind::History => Browse::History {
-                scope: SessionScope::Workspace,
-            },
+            BrowseKind::History => Browse::history(listing, aim),
+        }
+    }
+
+    fn history(listing: &Listing, aim: &Machine) -> Browse {
+        let [scope, ..] = &listing.session_scopes()[..] else {
+            unreachable!("every listing has a scope of all its sessions");
+        };
+        Browse::History {
+            on: listing.sessions_on(aim).clone(),
+            scope: scope.clone(),
         }
     }
 
@@ -338,7 +383,7 @@ enum Mode {
 }
 
 impl Mode {
-    fn of(list: List) -> Mode {
+    fn of(list: List, listing: &Listing, aim: &Machine) -> Mode {
         match list {
             List::Actions => Mode::Commands {
                 domain: None,
@@ -357,9 +402,7 @@ impl Mode {
                 stage: BrowseStage::search(),
             },
             List::History => Mode::Browse {
-                browse: Browse::History {
-                    scope: SessionScope::Workspace,
-                },
+                browse: Browse::history(listing, aim),
                 stage: BrowseStage::search(),
             },
         }
@@ -464,10 +507,9 @@ pub enum Picked {
     Issue(issue::Repository),
     ResumeSession {
         on: Machine,
-        cwd: String,
+        folder: projects::Dir,
         worktree: Option<WorktreeId>,
-        harness: Harness,
-        session_id: SessionId,
+        argv: Argv,
     },
 }
 
@@ -489,7 +531,6 @@ pub enum Heard {
         found: Result<repositories::FoundGitHub, String>,
     },
     Sessions {
-        on: Machine,
         ask: u64,
         found: Result<SessionsPage, String>,
     },
@@ -544,13 +585,16 @@ pub enum Ask {
         kind: FlowSkillsKind,
     },
     Sessions {
-        on: Machine,
         ask: u64,
-        query: String,
-        scope: SessionScope,
-        workspace_dir: Option<String>,
-        project_dir: Option<String>,
+        about: SessionsAsk,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionsAsk {
+    pub on: Machine,
+    pub scope: SessionScope,
+    pub query: String,
 }
 
 pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
@@ -587,8 +631,7 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
             skills: Err(why),
             default_skills: Ok(None),
         },
-        Ask::Sessions { on, ask, .. } => Heard::Sessions {
-            on,
+        Ask::Sessions { ask, .. } => Heard::Sessions {
             ask,
             found: Err(why),
         },
@@ -713,32 +756,15 @@ pub fn ask(
                 }
             })
         }
-        Ask::Sessions {
-            on,
-            ask,
-            query,
-            scope,
-            workspace_dir,
-            project_dir,
-        } => {
+        Ask::Sessions { ask, about } => {
             let luned = luned
                 .expect("sessions ask requires a luned folder")
                 .to_owned();
             Box::new(move || {
-                let found = Luned::at(&luned, &on, reach::ANSWER).and_then(|mut client| {
-                    if query.trim().is_empty() {
-                        client.list_sessions(scope, workspace_dir, project_dir, HISTORY_LIMIT)
-                    } else {
-                        client.search_sessions(
-                            query,
-                            scope,
-                            workspace_dir,
-                            project_dir,
-                            HISTORY_LIMIT,
-                        )
-                    }
-                });
-                Heard::Sessions { on, ask, found }
+                let SessionsAsk { on, scope, query } = about;
+                let found = Luned::at(&luned, &on, reach::ANSWER)
+                    .and_then(|mut client| client.sessions(query, &scope, HISTORY_LIMIT));
+                Heard::Sessions { ask, found }
             })
         }
     };
@@ -1810,7 +1836,7 @@ enum ActiveList<'a> {
     },
     Agents(&'a str),
     History {
-        scope: SessionScope,
+        scope: &'a SessionScope,
         term: &'a str,
     },
 }
@@ -2010,9 +2036,24 @@ enum GitHubLookup {
 enum HistoryLookup {
     #[default]
     Idle,
-    Asking(u64),
-    Listed(SessionsPage),
+    Asking {
+        number: u64,
+        about: SessionsAsk,
+    },
+    Listed {
+        about: SessionsAsk,
+        page: SessionsPage,
+    },
     Failed(String),
+}
+
+enum Resumes {
+    Focus(ViewPlace),
+    In {
+        folder: projects::Dir,
+        worktree: Option<WorktreeId>,
+    },
+    Refused(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2078,7 +2119,6 @@ pub struct Picker {
     github_lookups_sent: u64,
     history_lookup: HistoryLookup,
     history_asks_sent: u64,
-    history_query: Option<(Machine, SessionScope, String)>,
     worktrees: Rows,
     agents: Rows,
     projects: Rows<ProjectKey>,
@@ -2166,7 +2206,8 @@ impl Picker {
         aim: Machine,
         palette: Palette,
     ) -> Picker {
-        Picker::open_with(number, Mode::of(list), listing, aim, palette)
+        let mode = Mode::of(list, &listing, &aim);
+        Picker::open_with(number, mode, listing, aim, palette)
     }
 
     fn open_with(
@@ -2188,7 +2229,6 @@ impl Picker {
             github_lookups_sent: 0,
             history_lookup: HistoryLookup::Idle,
             history_asks_sent: 0,
-            history_query: None,
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
@@ -2215,13 +2255,7 @@ impl Picker {
         ) {
             picker.ask_github_repositories();
         }
-        if let Mode::Browse {
-            browse: Browse::History { scope },
-            ..
-        } = picker.mode
-        {
-            picker.ask_sessions(scope);
-        }
+        picker.ask_sessions();
         picker.rebuild(true);
         picker
     }
@@ -2275,10 +2309,7 @@ impl Picker {
     }
 
     fn shelved(&self, on: &Machine) -> Option<&Shelved> {
-        self.listing
-            .shelves
-            .iter()
-            .find(|shelved| shelved.on == *on)
+        self.listing.shelved(on)
     }
 
     fn projects_on(&self, on: &Machine) -> &[Housed] {
@@ -2308,10 +2339,7 @@ impl Picker {
     }
 
     fn housed(&self, on: &Machine, project: &ProjectRow) -> Option<&Housed> {
-        let projects = &self.shelved(on)?.projects;
-        projects
-            .iter()
-            .find(|housed| housed.project.id() == project.id())
+        self.listing.housed(on, project.id())
     }
 
     fn worktree(&self, on: &Machine, place: &WorktreePlace) -> Option<&Worktree> {
@@ -2382,40 +2410,59 @@ impl Picker {
         }
     }
 
-    fn history_context(&self) -> (Machine, Option<String>, Option<String>) {
-        if let Some((on, place)) = &self.listing.shown {
-            let workspace_dir = self
-                .worktree(on, place)
-                .map(|wt| wt.folder.as_str().to_owned());
-            let project_dir = self
-                .housed(on, &place.project)
-                .map(|housed| housed.dir.as_str().to_owned());
-            return (on.clone(), workspace_dir, project_dir);
-        }
-        (self.aim.clone(), None, None)
+    fn sessions_wanted(&self) -> Option<SessionsAsk> {
+        let Mode::Browse {
+            browse: Browse::History { on, scope },
+            ..
+        } = &self.mode
+        else {
+            return None;
+        };
+        Some(SessionsAsk {
+            on: on.clone(),
+            scope: scope.clone(),
+            query: self.term.as_str().to_owned(),
+        })
     }
 
-    fn ask_sessions(&mut self, scope: SessionScope) {
-        let (on, workspace_dir, project_dir) = self.history_context();
-        let query = self.term.as_str().to_owned();
-        let key = (on.clone(), scope, query.clone());
-        if self.history_query.as_ref() == Some(&key)
-            && !matches!(self.history_lookup, HistoryLookup::Idle)
-        {
+    fn ask_sessions(&mut self) {
+        let Some(wanted) = self.sessions_wanted() else {
             return;
+        };
+        match &self.history_lookup {
+            HistoryLookup::Asking { .. } => return,
+            HistoryLookup::Listed { about, .. } if *about == wanted => return,
+            HistoryLookup::Listed { .. } | HistoryLookup::Failed(_) | HistoryLookup::Idle => {}
         }
         self.history_asks_sent += 1;
-        let ask = self.history_asks_sent;
-        self.history_query = Some(key);
-        self.history_lookup = HistoryLookup::Asking(ask);
+        self.history_lookup = HistoryLookup::Asking {
+            number: self.history_asks_sent,
+            about: wanted.clone(),
+        };
+        self.dirty.mark_history(true);
         self.asking.push(Ask::Sessions {
-            on,
-            ask,
-            query,
-            scope,
-            workspace_dir,
-            project_dir,
+            ask: self.history_asks_sent,
+            about: wanted,
         });
+    }
+
+    fn heard_sessions(&mut self, ask: u64, found: Result<SessionsPage, String>) {
+        let about = match &self.history_lookup {
+            HistoryLookup::Asking { number, about } if *number == ask => about.clone(),
+            _ => return,
+        };
+        let superseded = self.sessions_wanted().is_some_and(|wanted| wanted != about);
+        self.history_lookup = match found {
+            _ if superseded => HistoryLookup::Idle,
+            Ok(page) => HistoryLookup::Listed { about, page },
+            Err(why) => HistoryLookup::Failed(why),
+        };
+        self.dirty.mark_history(true);
+        if superseded {
+            self.ask_sessions();
+        }
+        self.rebuild_active_if_dirty();
+        self.follow();
     }
 
     pub fn heard(&mut self, heard: Heard) -> Picked {
@@ -2457,18 +2504,7 @@ impl Picker {
                 self.github_lookups.insert(on, lookup);
                 self.refresh_projects_after_lookup();
             }
-            Heard::Sessions { ask, found, .. } => {
-                if !matches!(self.history_lookup, HistoryLookup::Asking(asked) if asked == ask) {
-                    return Picked::Nothing;
-                }
-                self.history_lookup = match found {
-                    Ok(page) => HistoryLookup::Listed(page),
-                    Err(why) => HistoryLookup::Failed(why),
-                };
-                self.dirty.mark_history(true);
-                self.rebuild_active_if_dirty();
-                self.follow();
-            }
+            Heard::Sessions { ask, found } => self.heard_sessions(ask, found),
             Heard::Listed { on, path, listed } => {
                 let contents = match listed {
                     Ok(listed) => Contents::of(&listed),
@@ -4164,12 +4200,9 @@ impl Picker {
                 ..
             } => ActiveList::Projects(term),
             Mode::Browse {
-                browse: Browse::History { scope },
+                browse: Browse::History { scope, .. },
                 ..
-            } => ActiveList::History {
-                scope: *scope,
-                term,
-            },
+            } => ActiveList::History { scope, term },
         }
     }
 
@@ -4209,19 +4242,13 @@ impl Picker {
     fn switch_browse(&mut self, kind: BrowseKind) {
         let was_scoped = self.worktree_scope().is_some();
         self.mode = Mode::Browse {
-            browse: Browse::of(kind),
+            browse: Browse::of(kind, &self.listing, &self.aim),
             stage: BrowseStage::search(),
         };
         if kind == BrowseKind::Projects {
             self.ask_github_repositories();
         }
-        if let Mode::Browse {
-            browse: Browse::History { scope },
-            ..
-        } = self.mode
-        {
-            self.ask_sessions(scope);
-        }
+        self.ask_sessions();
         if was_scoped {
             self.dirty.mark_worktrees(true);
         }
@@ -4548,15 +4575,7 @@ impl Picker {
                     project: project.id(),
                 }),
             KeyCode::Char('s') if control => {
-                if let Mode::Browse {
-                    browse: Browse::History { scope },
-                    ..
-                } = &mut self.mode
-                {
-                    let next = scope.next();
-                    *scope = next;
-                    self.ask_sessions(next);
-                }
+                self.step_session_scope();
                 Picked::Nothing
             }
             KeyCode::Char('r') if control => {
@@ -4716,51 +4735,78 @@ impl Picker {
         }
     }
 
-    fn live_session(&self, on: &Machine, session_id: &SessionId) -> Option<&Seated> {
-        self.runs(on)?
-            .agents
+    fn step_session_scope(&mut self) {
+        let scopes = self.listing.session_scopes();
+        let Mode::Browse {
+            browse: Browse::History { on, scope },
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        on.clone_from(self.listing.sessions_on(&self.aim));
+        let kind = std::mem::discriminant(&*scope);
+        let at = scopes
             .iter()
-            .find(|seated| seated.transcript.as_ref() == Some(session_id))
+            .position(|scope| std::mem::discriminant(scope) == kind);
+        let next = at.map_or(0, |at| (at + 1) % scopes.len());
+        *scope = scopes[next].clone();
+        self.ask_sessions();
+        self.rebuild_active_if_dirty();
+        self.follow();
     }
 
-    fn worktree_for_session(&self, on: &Machine, session: &SessionSummary) -> Option<WorktreeId> {
-        if let Some(raw) = session.worktree_id
-            && let Some(id) = WorktreeId::of(raw)
-        {
-            return Some(id);
-        }
-        if session.cwd.is_empty() {
-            return None;
-        }
-        let session_path = Path::new(&session.cwd);
-        for housed in self.projects_on(on) {
-            for worktree in housed.worktrees() {
-                if session_path.starts_with(Path::new(worktree.folder.as_str())) {
-                    return Some(worktree.id);
-                }
-            }
-        }
-        None
+    fn live_session(&self, HistoryKey { on, session }: &HistoryKey) -> Option<&Seated> {
+        let agents = &self.runs(on)?.agents;
+        agents
+            .iter()
+            .find(|seated| seated.transcript.as_ref() == Some(&session.session_id))
     }
 
-    fn enter_history(&self) -> Picked {
+    fn resumes(&self, key: &HistoryKey) -> Resumes {
+        if let Some(seated) = self.live_session(key) {
+            return Resumes::Focus(seated.place.view_place());
+        }
+        let HistoryKey { on, session } = key;
+        if session.live {
+            return Resumes::Refused("it runs outside lune's views, so it can't be resumed here");
+        }
+        let Some(folder) = &session.cwd else {
+            return Resumes::Refused("its transcript names no folder to resume it in");
+        };
+        let worktree = self
+            .projects_on(on)
+            .iter()
+            .flat_map(Housed::worktrees)
+            .filter(|worktree| worktree.folder.below(folder).is_some())
+            .max_by_key(|worktree| worktree.folder.as_str().len());
+        Resumes::In {
+            folder: folder.clone(),
+            worktree: worktree.map(|worktree| worktree.id),
+        }
+    }
+
+    fn enter_history(&mut self) -> Picked {
         let Some(row) = self.history.selected() else {
             return Picked::Nothing;
         };
         let HistoryKey { on, session } = &row.key;
-        if let Some(seated) = self.live_session(on, &session.session_id) {
-            return Picked::Go {
+        match self.resumes(&row.key) {
+            Resumes::Focus(view) => Picked::Go {
                 on: on.clone(),
-                place: Place::View(seated.place.view_place()),
-            };
-        }
-        let worktree = self.worktree_for_session(on, session);
-        Picked::ResumeSession {
-            on: on.clone(),
-            cwd: session.cwd.clone(),
-            worktree,
-            harness: session.harness,
-            session_id: session.session_id.clone(),
+                place: Place::View(view),
+            },
+            Resumes::In { folder, worktree } => Picked::ResumeSession {
+                on: on.clone(),
+                folder,
+                worktree,
+                argv: Argv::resume(session.harness, session.session_id.as_str()),
+            },
+            Resumes::Refused(why) => {
+                let error = Some(why.to_owned());
+                self.set_browse_stage(BrowseStage::Search { error });
+                Picked::Nothing
+            }
         }
     }
 
@@ -5350,13 +5396,7 @@ impl Picker {
 
     fn edit_term(&mut self, edit: impl FnOnce(&mut SingleLine<TYPED_BYTES_MAX>) -> bool) {
         if edit(&mut self.term) {
-            if let Mode::Browse {
-                browse: Browse::History { scope },
-                ..
-            } = self.mode
-            {
-                self.ask_sessions(scope);
-            }
+            self.ask_sessions();
             self.rebuild(true);
         }
     }
@@ -5426,27 +5466,21 @@ impl Picker {
         {
             self.rebuild_counts.history += 1;
         }
-        let (on, _, _) = self.history_context();
         let rows = match &self.history_lookup {
-            HistoryLookup::Listed(page) => page
+            HistoryLookup::Listed { about, page } => page
                 .sessions
                 .iter()
                 .map(|session| {
-                    let label = session
-                        .title
-                        .as_deref()
-                        .or(session.first_prompt.as_deref())
-                        .filter(|text| !text.is_empty())
-                        .unwrap_or_else(|| session.session_id.as_str())
-                        .to_owned();
                     let key = HistoryKey {
-                        on: on.clone(),
+                        on: about.on.clone(),
                         session: session.clone(),
                     };
-                    Row::plain(key, label)
+                    Row::plain(key, session.display_title())
                 })
                 .collect(),
-            HistoryLookup::Idle | HistoryLookup::Asking(_) | HistoryLookup::Failed(_) => Vec::new(),
+            HistoryLookup::Idle | HistoryLookup::Asking { .. } | HistoryLookup::Failed(_) => {
+                Vec::new()
+            }
         };
         let held = self
             .history
@@ -6088,11 +6122,13 @@ impl Picker {
                 HistoryLookup::Failed(why) => {
                     notes.extend(menu::wrap(why, width, error));
                 }
-                HistoryLookup::Listed(page) if page.truncated => {
+                HistoryLookup::Listed { page, .. } if page.truncated => {
                     let note = "showing bounded results; narrow query or scope for more";
                     notes.extend(menu::wrap(note, width, Style::new().fg(moonlight::MUTE)));
                 }
-                HistoryLookup::Idle | HistoryLookup::Asking(_) | HistoryLookup::Listed(_) => {}
+                HistoryLookup::Idle
+                | HistoryLookup::Asking { .. }
+                | HistoryLookup::Listed { .. } => {}
             },
         }
         notes
@@ -6220,22 +6256,17 @@ impl Picker {
         width: usize,
         wall: SystemTime,
     ) -> Line<'static> {
-        let HistoryKey { on, session } = &row.key;
-        let live = session.live || self.live_session(on, &session.session_id).is_some();
+        let HistoryKey { session, .. } = &row.key;
+        let live = session.live || self.live_session(&row.key).is_some();
         let harness = session.harness.program();
-        let age = sidebar::age(session.last_activity, wall);
-        let mut right = String::new();
-        if let Some(wt) = session.worktree_name.as_deref() {
-            right.push_str(wt);
-            right.push_str(" · ");
-        } else if let Some(proj) = session.project_name.as_deref() {
-            right.push_str(proj);
-            right.push_str(" · ");
-        }
-        if session.match_count > 0 {
-            let _ = write!(right, "{}m · ", session.match_count);
-        }
-        right.push_str(&age);
+        let place = session.place.as_ref();
+        let right = place
+            .map(|place| place.worktree_name.clone())
+            .into_iter()
+            .chain(session.matched.as_ref().map(SessionMatch::hits))
+            .chain([sidebar::age(session.last_activity, wall)])
+            .collect::<Vec<String>>()
+            .join(" · ");
         let badge = if live {
             format!("● {harness} ")
         } else {
@@ -6685,6 +6716,13 @@ impl Picker {
     }
 
     fn empty(&self, active: ActiveList<'_>) -> String {
+        if matches!(active, ActiveList::History { .. }) {
+            match self.history_lookup {
+                HistoryLookup::Asking { .. } => return "searching sessions…".to_owned(),
+                HistoryLookup::Failed(_) => return "no sessions read".to_owned(),
+                HistoryLookup::Idle | HistoryLookup::Listed { .. } => {}
+            }
+        }
         let term = active.term();
         if !term.is_empty() {
             return format!("no match for \"{term}\"");
@@ -6718,11 +6756,6 @@ impl Picker {
             ActiveList::Agents(_) if self.listing.away.is_some() => "no agents".to_owned(),
             ActiveList::Agents(_) if self.yours().is_some() => "no other agents".to_owned(),
             ActiveList::Agents(_) => "no agents running".to_owned(),
-            ActiveList::History { .. }
-                if matches!(self.history_lookup, HistoryLookup::Asking(_)) =>
-            {
-                "searching sessions…".to_owned()
-            }
             ActiveList::History { scope, .. } => {
                 format!("no sessions in {} scope", scope.label().to_lowercase())
             }
@@ -6968,7 +7001,7 @@ impl Picker {
         let heading = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
         let dim = Style::new().add_modifier(Modifier::DIM);
         let Some(row) = self.history.selected() else {
-            let msg = if matches!(self.history_lookup, HistoryLookup::Asking(_)) {
+            let msg = if matches!(self.history_lookup, HistoryLookup::Asking { .. }) {
                 " searching sessions…"
             } else {
                 " nothing highlighted"
@@ -6977,57 +7010,49 @@ impl Picker {
             return;
         };
         let HistoryKey { on, session } = &row.key;
-        let live = session.live || self.live_session(on, &session.session_id).is_some();
+        let live = session.live || self.live_session(&row.key).is_some();
         let harness = session.harness.program();
         let status = if live { "live" } else { "exited" };
         let right = format!("{harness} · {status}");
         let age = sidebar::age(session.last_activity, wall);
         let mut caption = vec![Span::raw(" ")];
         caption.extend(machined(on, inner));
-        if let Some(wt) = session.worktree_name.as_deref() {
-            caption.push(Span::styled(wt.to_owned(), text));
-            caption.push(Span::styled(" · ", dim));
-        } else if let Some(proj) = session.project_name.as_deref() {
-            caption.push(Span::styled(proj.to_owned(), text));
+        if let Some(place) = &session.place {
+            caption.push(Span::styled(place.worktree_name.clone(), text));
             caption.push(Span::styled(" · ", dim));
         }
         caption.push(Span::styled(age, dim));
         let mut lines = vec![Line::from(caption)];
-        if !session.cwd.is_empty() {
+        if let Some(cwd) = &session.cwd {
             lines.push(Line::styled(
-                format!(" {}", sidebar::tail(&session.cwd, inner.saturating_sub(1))),
+                format!(" {}", sidebar::tail(cwd.as_str(), inner.saturating_sub(1))),
                 grey,
             ));
         }
         lines.push(Line::default());
-        if let Some(prompt) = session.first_prompt.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(prompt) = &session.first_prompt {
             lines.push(Line::styled(" First prompt", heading));
             lines.extend(menu::wrap(prompt, inner, text));
             lines.push(Line::default());
         }
-        if let Some(reply) = session.latest_reply.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(reply) = &session.latest_reply {
             lines.push(Line::styled(" Latest reply", heading));
             lines.extend(menu::wrap(reply, inner, text));
             lines.push(Line::default());
         }
-        if let Some(snippet) = session.snippet.as_deref().filter(|s| !s.is_empty()) {
-            let label = if session.match_count > 1 {
-                format!(" Match ({} hits)", session.match_count)
-            } else {
-                " Match".to_owned()
-            };
-            lines.push(Line::styled(label, heading));
-            lines.extend(menu::wrap(snippet, inner, text));
+        if let Some(matched) = &session.matched {
+            let heading_said = format!(" Match ({})", matched.hits());
+            lines.push(Line::styled(heading_said, heading));
+            lines.extend(menu::wrap(&matched.snippet, inner, text));
             lines.push(Line::default());
         }
-        let footer = if self.live_session(on, &session.session_id).is_some() {
-            "Enter focuses the running agent view".to_owned()
-        } else {
-            let cmd = session
-                .harness
-                .resume_argv(session.session_id.as_str())
-                .join(" ");
-            format!("Enter resumes: {cmd}")
+        let footer = match self.resumes(&row.key) {
+            Resumes::Focus(_) => "Enter focuses the running agent view".to_owned(),
+            Resumes::In { .. } => {
+                let argv = Argv::resume(session.harness, session.session_id.as_str());
+                format!("Enter resumes: {}", projects::quoted(argv.words()))
+            }
+            Resumes::Refused(why) => why.to_owned(),
         };
         lines.extend(menu::wrap(&footer, inner, grey));
         framed(buffer, area, row.shown(), &right, lines);
@@ -7135,14 +7160,15 @@ impl Picker {
             ActiveList::Worktrees { .. } => self.key_prompt(&self.worktrees),
             ActiveList::Agents(_) => self.key_prompt(&self.agents),
             ActiveList::History { .. } => match self.history.selected() {
-                Some(row) => {
-                    let HistoryKey { on, session } = &row.key;
-                    if self.live_session(on, &session.session_id).is_some() {
-                        PromptRight::Enter(Cow::Owned(there("Focus live agent", on)))
-                    } else {
-                        PromptRight::Enter(Cow::Owned(there("Resume", on)))
+                Some(row) => match self.resumes(&row.key) {
+                    Resumes::Focus(_) => {
+                        PromptRight::Enter(Cow::Owned(there("Focus live agent", &row.key.on)))
                     }
-                }
+                    Resumes::In { .. } => {
+                        PromptRight::Enter(Cow::Owned(there("Resume", &row.key.on)))
+                    }
+                    Resumes::Refused(_) => PromptRight::None,
+                },
                 None => PromptRight::None,
             },
         };
@@ -7342,7 +7368,7 @@ impl Picker {
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
-                    Browse::History { scope } => vec![
+                    Browse::History { scope, .. } => vec![
                         (Hint::Moves, "Move"),
                         (Hint::Enter, "Resume"),
                         (Hint::Ctrl('s'), scope.label()),
@@ -9198,7 +9224,7 @@ mod tests {
             folder: NewFolder::parse("zzz").unwrap(),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), zzz);
-        for title in ["Agents", "Worktrees", "History · Workspace", "Projects"] {
+        for title in ["Agents", "Worktrees", "History · All", "Projects"] {
             press(&mut picker, KeyCode::BackTab);
             assert!(titled(&picker, title), "{title}");
         }
@@ -14031,138 +14057,173 @@ mod tests {
         assert_eq!(picker.rebuild_counts.worktrees, before_domain.worktrees);
     }
 
-    #[test]
-    fn history_tab_cycles_scopes_and_resumes_or_focuses_live_agent() {
-        let mut listing = works();
-        let mut live_agent = seated("lune", 1, 3, "claude", Mark::Waiting);
-        live_agent.transcript =
-            Some(SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap());
-        let live_view = live_agent.place.view_place();
-        listing.local = agents(vec![live_agent]);
-
-        let mut picker = Picker::open(1, List::History, listing, Machine::Local, at_host());
-        let initial_asks = picker.asks();
-        assert!(
-            initial_asks.iter().any(|ask| matches!(
-                ask,
-                Ask::Sessions {
-                    scope: SessionScope::Workspace,
-                    query,
-                    ..
-                } if query.is_empty()
-            )),
-            "opening History asks Workspace sessions: {initial_asks:?}"
-        );
-
-        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        picker.key(&ctrl_s);
-        let project_asks = picker.asks();
-        assert!(
-            project_asks.iter().any(|ask| matches!(
-                ask,
-                Ask::Sessions {
-                    scope: SessionScope::Project,
-                    ..
-                }
-            )),
-            "Ctrl+s switches History to Project scope: {project_asks:?}"
-        );
-
-        picker.key(&ctrl_s);
-        let all_asks = picker.asks();
-        let all_ask_id = all_asks
-            .iter()
-            .find_map(|ask| match ask {
-                Ask::Sessions {
-                    ask,
-                    scope: SessionScope::All,
-                    ..
-                } => Some(*ask),
-                _ => None,
-            })
-            .expect("second Ctrl+s switches History to All scope");
-
-        let exited_summary = SessionSummary {
-            session_id: SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap(),
-            harness: Harness::Codex,
-            cwd: "/home/you/code/lune/fix".to_owned(),
+    fn summary(id: &str, cwd: Option<&str>) -> SessionSummary {
+        SessionSummary {
+            session_id: SessionId::parse(id).unwrap(),
+            harness: agents::Harness::Codex,
+            cwd: cwd.map(directory),
             title: Some("Fix session picker".to_owned()),
             first_prompt: Some("Add a history tab to the picker".to_owned()),
-            latest_reply: Some("Implemented the history tab and preview".to_owned()),
-            snippet: Some("…history tab and preview…".to_owned()),
+            latest_reply: Some("Implemented the history tab".to_owned()),
             last_activity: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-            match_count: 2,
-            worktree_id: Some(10),
-            worktree_name: Some("fix".to_owned()),
-            project_id: Some(1),
-            project_name: Some("lune".to_owned()),
+            matched: None,
+            place: None,
             live: false,
-        };
-        let live_summary = SessionSummary {
-            session_id: SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
-            harness: Harness::ClaudeCode,
-            cwd: "/home/you/code/lune/fix".to_owned(),
-            title: Some("Active debugging".to_owned()),
-            first_prompt: Some("Investigate daemon".to_owned()),
-            latest_reply: None,
-            snippet: None,
-            last_activity: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_101),
-            match_count: 0,
-            worktree_id: Some(10),
-            worktree_name: Some("fix".to_owned()),
-            project_id: Some(1),
-            project_name: Some("lune".to_owned()),
-            live: true,
-        };
+        }
+    }
 
-        picker.heard(Heard::Sessions {
-            on: Machine::Local,
-            ask: all_ask_id,
-            found: Ok(SessionsPage {
-                sessions: vec![live_summary, exited_summary],
-                truncated: false,
-            }),
+    fn sessions_asked(picker: &mut Picker) -> Option<(u64, SessionsAsk)> {
+        let mut asked = picker.asks().into_iter().filter_map(|ask| match ask {
+            Ask::Sessions { ask, about } => Some((ask, about)),
+            _ => None,
         });
+        let first = asked.next();
+        assert_eq!(asked.next(), None, "the picker asks for sessions once");
+        first
+    }
 
-        let rendered = said(&picker);
-        assert!(rendered.contains("History · All"), "{rendered}");
-        assert!(rendered.contains("Active debugging"), "{rendered}");
-        assert!(rendered.contains("Investigate daemon"), "{rendered}");
+    fn page(sessions: Vec<SessionSummary>) -> SessionsPage {
+        SessionsPage {
+            sessions,
+            truncated: false,
+        }
+    }
 
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            Picked::Go {
-                on: Machine::Local,
-                place: Place::View(live_view),
-            },
-            "Enter on a live session focuses the running agent view"
-        );
+    fn history_of(listing: Listing, sessions: Vec<SessionSummary>) -> Picker {
+        let mut picker = Picker::open(1, List::History, listing, Machine::Local, at_host());
+        let (ask, _) = sessions_asked(&mut picker).expect("History asks for sessions");
+        let found = Ok(page(sessions));
+        picker.heard(Heard::Sessions { ask, found });
+        picker
+    }
 
-        press(&mut picker, KeyCode::Down);
-        let rendered_exited = said(&picker);
-        assert!(
-            rendered_exited.contains("Add a history tab to the picker"),
-            "{rendered_exited}"
-        );
-        assert!(
-            rendered_exited.contains("Implemented the history tab and preview"),
-            "{rendered_exited}"
-        );
-        assert!(
-            rendered_exited.contains("…history tab and preview…"),
-            "{rendered_exited}"
-        );
+    const PAST: &str = "22222222-2222-4222-8222-222222222222";
 
+    #[test]
+    fn history_resumes_a_past_session_in_its_own_folder() {
+        let matched = SessionMatch {
+            count: std::num::NonZeroU32::new(2).unwrap(),
+            snippet: "…history tab and preview…".to_owned(),
+        };
+        let found = SessionSummary {
+            matched: Some(matched),
+            ..summary(PAST, Some("/home/you/fix/crates/lune"))
+        };
+        let mut picker = history_of(works(), vec![found]);
+        let shown = said(&picker);
+        for part in [
+            "History · Workspace",
+            "Fix session picker",
+            "2 hits",
+            "Add a history tab to the picker",
+            "Implemented the history tab",
+            "…history tab and preview…",
+            "codex resume",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        let argv = Argv::parse(["codex", "resume", PAST].map(str::to_owned).to_vec()).unwrap();
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
             Picked::ResumeSession {
                 on: Machine::Local,
-                cwd: "/home/you/code/lune/fix".to_owned(),
-                worktree: WorktreeId::of(10),
-                harness: Harness::Codex,
-                session_id: SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap(),
-            },
-            "Enter on an exited session emits Picked::ResumeSession"
+                folder: directory("/home/you/fix/crates/lune"),
+                worktree: Some(fix().worktree),
+                argv: argv.clone(),
+            }
         );
+        let elsewhere = summary(PAST, Some("/home/you/fixture"));
+        let mut picker = history_of(works(), vec![elsewhere]);
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::ResumeSession {
+                on: Machine::Local,
+                folder: directory("/home/you/fixture"),
+                worktree: None,
+                argv,
+            },
+            "a folder that only starts with a worktree's name is not in it"
+        );
+    }
+
+    #[test]
+    fn history_focuses_a_running_session_and_never_resumes_it_twice() {
+        let mut listing = works();
+        let mut agent = seated("lune", 1, 3, "claude", Mark::Waiting);
+        agent.transcript = Some(SessionId::parse(PAST).unwrap());
+        let view = agent.place.view_place();
+        listing.local = agents(vec![agent]);
+        let running = SessionSummary {
+            live: true,
+            ..summary(PAST, Some("/home/you/fix"))
+        };
+        let mut picker = history_of(listing, vec![running.clone()]);
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Go {
+                on: Machine::Local,
+                place: Place::View(view),
+            }
+        );
+        let mut picker = history_of(works(), vec![running]);
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(said(&picker).contains("runs outside lune's views"));
+        let mut picker = history_of(works(), vec![summary(PAST, None)]);
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(said(&picker).contains("names no folder"));
+    }
+
+    #[test]
+    fn history_asks_one_search_at_a_time_and_shows_only_the_last_wanted() {
+        let mut picker = Picker::open(1, List::History, works(), Machine::Local, at_host());
+        let (opened, about) = sessions_asked(&mut picker).unwrap();
+        assert_eq!(
+            about,
+            SessionsAsk {
+                on: Machine::Local,
+                scope: SessionScope::Workspace(directory("/home/you/fix")),
+                query: String::new(),
+            }
+        );
+        typed(&mut picker, "pick");
+        control(&mut picker, 's');
+        assert_eq!(sessions_asked(&mut picker), None);
+        assert!(said(&picker).contains("searching sessions…"));
+        let stale = Ok(page(vec![summary(PAST, None)]));
+        let heard = Heard::Sessions {
+            ask: opened,
+            found: stale,
+        };
+        picker.heard(heard);
+        assert_eq!(list(&picker).0, ["searching sessions…"]);
+        let (asked, about) = sessions_asked(&mut picker).unwrap();
+        assert_eq!(
+            (&about.scope, about.query.as_str()),
+            (&SessionScope::Project(directory("/home/you/lune")), "pick")
+        );
+        let found = Ok(page(vec![summary(PAST, None)]));
+        picker.heard(Heard::Sessions { ask: asked, found });
+        assert_eq!(sessions_asked(&mut picker), None);
+        assert!(said(&picker).contains("Fix session picker"));
+        control(&mut picker, 's');
+        assert_eq!(
+            sessions_asked(&mut picker).unwrap().1.scope,
+            SessionScope::All
+        );
+        assert!(!said(&picker).contains("Fix session picker"));
+    }
+
+    #[test]
+    fn history_of_no_worktree_has_the_one_scope_of_all() {
+        let unshown = Listing {
+            shown: None,
+            here: None,
+            ..works()
+        };
+        let mut picker = history_of(unshown, vec![summary(PAST, None)]);
+        assert!(said(&picker).contains("History · All"));
+        control(&mut picker, 's');
+        assert_eq!(sessions_asked(&mut picker), None);
+        assert!(said(&picker).contains("History · All"));
     }
 }

@@ -700,7 +700,7 @@ pub enum Command {
             long,
             value_enum,
             default_value_t = search_cli::Scope::All,
-            help = "Limit search to workspace, project, or all sessions"
+            help = "Limit search to the worktree or the project of this folder, or to neither"
         )]
         scope: search_cli::Scope,
         #[arg(
@@ -708,12 +708,13 @@ pub enum Command {
             value_enum,
             help = "Filter sessions by harness (claude, pi, agy, or codex)"
         )]
-        harness: Option<search_cli::SearchHarness>,
+        harness: Option<start::StartHarness>,
         #[arg(
             long,
             value_name = "N",
             default_value_t = 20,
-            help = "Maximum number of matching sessions to return"
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(luned::sessions::SESSIONS_LIMIT_MAX)),
+            help = "Maximum number of matching sessions to return, at most 200"
         )]
         limit: u32,
         #[arg(long, help = "One JSON object a line, for a program to read")]

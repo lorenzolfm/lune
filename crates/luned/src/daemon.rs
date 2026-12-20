@@ -1326,26 +1326,17 @@ impl Daemon for Host {
         &self,
         request: Request<ListSessionsRequest>,
     ) -> Result<Response<ListSessionsResponse>, Status> {
-        let mut raw = request.into_inner();
-        let on = raw.on.take();
-        let parsed = sessions::ListRequest::of_api(&raw).map_err(InvalidRequest::new)?;
+        let mut asked = request.into_inner();
+        let on = asked.on.take();
+        let parsed = sessions::ListRequest::of_api(&asked).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
-            return daemon.list_sessions(raw).await;
+            return daemon.list_sessions(asked).await;
         }
-        let folders = self.folders.clone();
-        let ctx = self.session_project_context().await;
-        let index = Arc::clone(&self.sessions);
-        let page = blocking(move || {
-            let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.list_sessions(&folders, &ctx, &parsed)
-        })
-        .await?;
+        let page = self
+            .indexed(move |index, folders, context| index.list_sessions(folders, context, &parsed))
+            .await?;
         Ok(Response::new(ListSessionsResponse {
-            sessions: page
-                .sessions
-                .iter()
-                .map(sessions::SessionSummary::to_api)
-                .collect(),
+            sessions: page.to_api(),
             truncated: page.truncated,
         }))
     }
@@ -1354,26 +1345,19 @@ impl Daemon for Host {
         &self,
         request: Request<SearchSessionsRequest>,
     ) -> Result<Response<SearchSessionsResponse>, Status> {
-        let mut raw = request.into_inner();
-        let on = raw.on.take();
-        let parsed = sessions::SearchRequest::of_api(&raw).map_err(InvalidRequest::new)?;
+        let mut asked = request.into_inner();
+        let on = asked.on.take();
+        let parsed = sessions::SearchRequest::of_api(&asked).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
-            return daemon.search_sessions(raw).await;
+            return daemon.search_sessions(asked).await;
         }
-        let folders = self.folders.clone();
-        let ctx = self.session_project_context().await;
-        let index = Arc::clone(&self.sessions);
-        let page = blocking(move || {
-            let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.search_sessions(&folders, &ctx, &parsed)
-        })
-        .await?;
+        let page = self
+            .indexed(move |index, folders, context| {
+                index.search_sessions(folders, context, &parsed)
+            })
+            .await?;
         Ok(Response::new(SearchSessionsResponse {
-            sessions: page
-                .sessions
-                .iter()
-                .map(sessions::SessionSummary::to_api)
-                .collect(),
+            sessions: page.to_api(),
             truncated: page.truncated,
         }))
     }
@@ -4129,50 +4113,52 @@ fn terminal_named(
 }
 
 impl Host {
-    async fn session_project_context(&self) -> sessions::ProjectContext {
-        let mut ctx = sessions::ProjectContext::default();
-        if let Ok(local) = self.host_local().await
-            && let api::projects::Held::Kept(kept) = &*local.into_local().projects
-        {
-            for project in &kept.projects {
-                let project_id = project.id;
-                let project_name = project.name.clone();
-                let project_dir = project.dir.clone();
-                match &project.holds {
-                    Some(api::project::Holds::Folder(wt)) => {
-                        ctx.worktrees.push(sessions::WorktreeInfo {
-                            id: wt.id,
-                            name: wt.name.clone(),
-                            dir: wt.folder.clone(),
-                            project_id,
-                            project_name,
-                            project_dir,
-                        });
-                    }
-                    Some(api::project::Holds::Clone(clone)) => {
-                        for wt in &clone.worktrees {
-                            ctx.worktrees.push(sessions::WorktreeInfo {
-                                id: wt.id,
-                                name: wt.name.clone(),
-                                dir: wt.folder.clone(),
-                                project_id,
-                                project_name: project_name.clone(),
-                                project_dir: project_dir.clone(),
-                            });
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-        if let Ok(agents) = self.ask(Command::AllAgents).await {
-            for agent in agents {
-                if let Some(id) = agent.session_id {
-                    ctx.live.insert((agent.harness, id.as_str().to_owned()));
-                }
-            }
-        }
-        ctx
+    async fn indexed(
+        &self,
+        read: impl FnOnce(
+            &mut sessions::SessionIndex,
+            &transcripts::Folders,
+            &sessions::ProjectContext,
+        ) -> sessions::SessionsPage
+        + Send
+        + 'static,
+    ) -> Result<sessions::SessionsPage, Status> {
+        let context = self.session_context().await?;
+        let folders = self.folders.clone();
+        let index = Arc::clone(&self.sessions);
+        let page = blocking(move || {
+            let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
+            read(&mut index, &folders, &context)
+        })
+        .await?;
+        Ok(page)
+    }
+
+    async fn session_context(&self) -> Result<sessions::ProjectContext, CoreError> {
+        let local = self.host_local().await?.into_local();
+        let worktrees = match &*local.projects {
+            api::projects::Held::Kept(kept) => kept
+                .projects
+                .iter()
+                .flat_map(|project| {
+                    let worktrees = match &project.holds {
+                        Some(api::project::Holds::Folder(own)) => std::slice::from_ref(own),
+                        Some(api::project::Holds::Clone(clone)) => &clone.worktrees[..],
+                        None => &[],
+                    };
+                    worktrees.iter().filter_map(move |worktree| {
+                        sessions::KnownWorktree::of_api(project, worktree)
+                    })
+                })
+                .collect(),
+            api::projects::Held::Unkept(_) => Vec::new(),
+        };
+        let agents = self.ask(Command::AllAgents).await?;
+        let live = agents
+            .into_iter()
+            .filter_map(|agent| Some((agent.harness, agent.session_id?.as_str().to_owned())))
+            .collect();
+        Ok(sessions::ProjectContext { worktrees, live })
     }
 
     fn counted<S>(&self, stream: S) -> Counted<S::Item>

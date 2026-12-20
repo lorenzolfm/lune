@@ -50,7 +50,7 @@ use luned::review_post::{
     self, InspectedReviewPost, Inspection as ReviewPostInspection, PostOutcome,
     Submission as ReviewPostSubmission, Unposted as ReviewUnposted,
 };
-use luned::sessions::{SessionScope, SessionSummary, SessionsPage};
+use luned::sessions::{SessionScope, SessionsPage};
 use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
@@ -170,64 +170,37 @@ impl Luned {
         Ok(listed.listed)
     }
 
-    pub fn list_sessions(
-        &mut self,
-        scope: SessionScope,
-        workspace_dir: Option<String>,
-        project_dir: Option<String>,
-        limit: u32,
-    ) -> Result<SessionsPage, String> {
-        let request = ListSessionsRequest {
-            on: self.asked_on(),
-            scope: scope.to_api().into(),
-            workspace_dir,
-            project_dir,
-            harness: None,
-            limit,
-        };
-        let listed = self
-            .ask(|daemon, patience| async move { daemon.list_sessions(patience, request).await })?;
-        let sessions = listed
-            .sessions
-            .into_iter()
-            .filter_map(|raw| SessionSummary::of_api(raw).ok())
-            .collect();
-        Ok(SessionsPage {
-            sessions,
-            truncated: listed.truncated,
-        })
-    }
-
-    pub fn search_sessions(
+    pub fn sessions(
         &mut self,
         query: String,
-        scope: SessionScope,
-        workspace_dir: Option<String>,
-        project_dir: Option<String>,
+        scope: &SessionScope,
         limit: u32,
     ) -> Result<SessionsPage, String> {
+        let (on, scope) = (self.asked_on(), Some(scope.to_api()));
+        if query.trim().is_empty() {
+            let request = ListSessionsRequest {
+                on,
+                scope,
+                harness: None,
+                limit,
+            };
+            let listed = self.ask(|daemon, patience| async move {
+                daemon.list_sessions(patience, request).await
+            })?;
+            return Ok(SessionsPage::of_api(listed.sessions, listed.truncated));
+        }
         let request = SearchSessionsRequest {
-            on: self.asked_on(),
+            on,
             query,
-            scope: scope.to_api().into(),
-            workspace_dir,
-            project_dir,
+            scope,
             harness: None,
             limit,
         };
-        let listed =
+        let found =
             self.ask(
                 |daemon, patience| async move { daemon.search_sessions(patience, request).await },
             )?;
-        let sessions = listed
-            .sessions
-            .into_iter()
-            .filter_map(|raw| SessionSummary::of_api(raw).ok())
-            .collect();
-        Ok(SessionsPage {
-            sessions,
-            truncated: listed.truncated,
-        })
+        Ok(SessionsPage::of_api(found.sessions, found.truncated))
     }
 
     pub fn hardware(&mut self) -> Result<Use, String> {

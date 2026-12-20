@@ -1413,6 +1413,7 @@ message ShowRequest {
     fixed64 take_back = 17;
     google.protobuf.Empty findings = 18;
     google.protobuf.Empty dashboard = 19;
+    OpenIn open_in = 20;
   }
   fixed64 asked = 16;
   reserved 13 to 15;
@@ -1440,6 +1441,11 @@ message ShowRequest {
       google.protobuf.Empty tab = 6;
     }
     Opens opens = 5;
+  }
+
+  message OpenIn {
+    string folder = 1;
+    Opens opens = 2;
   }
 
   message Focus {
@@ -2610,37 +2616,44 @@ message PruneOvernightQueueResponse {
   ListOvernightQueueResponse queue = 2;
 }
 
-enum SessionScope {
-  SESSION_SCOPE_UNSPECIFIED = 0;
-  SESSION_SCOPE_WORKSPACE = 1;
-  SESSION_SCOPE_PROJECT = 2;
-  SESSION_SCOPE_ALL = 3;
+message SessionScope {
+  oneof within {
+    google.protobuf.Empty all = 1;
+    string workspace_dir = 2;
+    string project_dir = 3;
+  }
 }
 
 message SessionSummary {
   string session_id = 1;
   Harness harness = 2;
-  string cwd = 3;
+  optional string cwd = 3;
   optional string title = 4;
   optional string first_prompt = 5;
   optional string latest_reply = 6;
-  optional string snippet = 7;
-  google.protobuf.Timestamp last_activity = 8;
-  uint32 match_count = 9;
-  optional uint64 worktree_id = 10;
-  optional string worktree_name = 11;
-  optional uint64 project_id = 12;
-  optional string project_name = 13;
-  bool live = 14;
+  google.protobuf.Timestamp last_activity = 7;
+  bool live = 8;
+  Matched matched = 9;
+  Place place = 10;
+
+  message Matched {
+    uint32 count = 1;
+    string snippet = 2;
+  }
+
+  message Place {
+    fixed64 worktree = 1;
+    string worktree_name = 2;
+    fixed64 project = 3;
+    string project_name = 4;
+  }
 }
 
 message ListSessionsRequest {
   On on = 1;
   SessionScope scope = 2;
-  optional string workspace_dir = 3;
-  optional string project_dir = 4;
-  optional Harness harness = 5;
-  uint32 limit = 6;
+  optional Harness harness = 3;
+  uint32 limit = 4;
 }
 
 message ListSessionsResponse {
@@ -2652,10 +2665,8 @@ message SearchSessionsRequest {
   On on = 1;
   string query = 2;
   SessionScope scope = 3;
-  optional string workspace_dir = 4;
-  optional string project_dir = 5;
-  optional Harness harness = 6;
-  uint32 limit = 7;
+  optional Harness harness = 4;
+  uint32 limit = 5;
 }
 
 message SearchSessionsResponse {
