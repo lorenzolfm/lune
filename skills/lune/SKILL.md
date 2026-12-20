@@ -66,6 +66,7 @@ lune term send [--to <key>] [--key <key>...] [--enter] [--on <machine>] [<text>]
 lune term read [--to <key>] [<key>] [--full] [--on <machine>]
 lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
 lune journal note "<text>"
+lune search <query> [--scope <workspace|project|all>] [--harness <claude|pi|agy|codex>] [--limit <n>] [--json] [--on <machine>]
 lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machine>]
 lune say [--now] [<text>]
 lune say --stop
@@ -239,6 +240,11 @@ lune update [--mux]
   `lune journal note "<text>"` writes an `orchestrator_note` for the project of
   the folder it runs in (`main` in any other folder): what a pass started,
   resumed, filed, landed and is blocked on, in at most 1024 bytes.
+- `search` searches past agent session transcripts across Claude, Codex, Pi, and
+  Antigravity on this machine or a remote one (`--on <machine>`): pass keywords
+  or quoted exact phrases, optionally narrow with `--scope` (`workspace`,
+  `project`, or `all`), `--harness`, and `--limit`, or emit one JSON object a
+  line with `--json`. It exits 5 where no luned runs.
 - `needs` asks the user for what only they can do: `lune needs "<what>" --do
   "<exact action>"` opens a need for the project of the folder it runs in
   (`main` elsewhere), journals it as `needs_you`, and reads "<project> needs

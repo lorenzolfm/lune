@@ -71,6 +71,7 @@ pub mod review_guard;
 mod review_post;
 mod review_post_cli;
 mod screen;
+mod search_cli;
 mod sections;
 mod ship;
 mod sidebar;

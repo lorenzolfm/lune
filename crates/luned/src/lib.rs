@@ -65,6 +65,7 @@ pub mod review_watch;
 pub mod sayings;
 pub mod screens;
 pub mod seats;
+pub mod sessions;
 pub mod shells;
 mod shows;
 pub mod skills;

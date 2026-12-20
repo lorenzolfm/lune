@@ -3030,6 +3030,7 @@ impl Context {
                 | Focus::NonTerminal { .. } => return None,
             },
             Action::Agents => Offer::Shortcut(Shortcut::Agents),
+            Action::SessionHistory => Offer::Shortcut(Shortcut::History),
             Action::SearchSkills => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     Offer::SearchSkills(SkillsIn::View(ViewAt { worktree, view }))
@@ -8214,6 +8215,7 @@ mod tests {
                 "─ Agent ─────────── lune/main ─",
                 " n  New",
                 " s  Switch",
+                " h  History",
                 " /  Search skills…",
                 " m  /make-illegal-states-unrep…",
                 " t  /tigerstyle",
@@ -8230,9 +8232,9 @@ mod tests {
         let (menu, _) = stays(opened(view_row(), Some('c')));
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
-        let lines = text(&menu.lines(31, 11, SpinnerFrame::REST).0);
+        let lines = text(&menu.lines(31, 12, SpinnerFrame::REST).0);
         assert_eq!(
-            [lines[0].as_str(), lines[8].as_str()],
+            [lines[0].as_str(), lines[9].as_str()],
             [
                 "─ Agent ─────────── lune/main ─",
                 " \u{f03ff} pi  <TAB> another agent",
@@ -8322,7 +8324,7 @@ mod tests {
         let pi = Picked::ByView(Harness::Pi);
         let (menu, _) = stays(open_menu(view_row(), Some('c'), pi));
         let line = |menu: &InteractiveMenu, width| {
-            text(&menu.lines(width, 11, SpinnerFrame::REST).0)[8].clone()
+            text(&menu.lines(width, 12, SpinnerFrame::REST).0)[9].clone()
         };
         assert_eq!(
             line(&menu, 42),
@@ -10060,11 +10062,12 @@ mod tests {
         let right = "z".repeat(7);
         let rule = format!("─ Agent {} lune/main ─", "─".repeat(21));
         assert_eq!(
-            floated(drawing(&menu), 50, 12)[1..],
+            floated(drawing(&menu), 50, 13)[1..],
             [
                 format!("{right}╭{rule}╮"),
                 format!("{right}│{:<41}│", " n  New"),
                 format!("{right}│{:<41}│", " s  Switch"),
+                format!("{right}│{:<41}│", " h  History"),
                 format!("{right}│{:<41}│", " /  Search skills…"),
                 format!(
                     "{right}│{:<41}│",
@@ -10078,7 +10081,7 @@ mod tests {
                 format!("{right}╰{}╯", "─".repeat(41)),
             ]
         );
-        let narrow = floated(drawing(&menu), 30, 12);
+        let narrow = floated(drawing(&menu), 30, 13);
         assert_eq!(narrow[2], format!("│{:<28}│", " n  New"));
     }
 

@@ -66,20 +66,22 @@ use crate::api::{
     ListForwardsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
     ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
     ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NewProjectRequest,
-    NewProjectResponse, NoteInputRequest, OpenForwardRequest, OpenForwardResponse,
-    OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse, PostPullAckRequest,
-    PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest,
-    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    ListResumeRequest, ListResumeResponse, ListSessionsRequest, ListSessionsResponse,
+    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
+    MakeWorktreeResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest,
+    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
+    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
     RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SendInputRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WaitingResponse, WatchReviewRequest,
+    ReportFlowStepResponse, SayRequest, SearchSessionsRequest, SearchSessionsResponse,
+    SendInputRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse,
+    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
+    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
+    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -107,7 +109,8 @@ use crate::{
     agent, agent_defaults, agy, builds, checks, claude, claude_status, client, codex,
     custom_agents, devices, discovery, eza, fetches, flows, git, github, journal, keeps, log,
     machine, needs, orchestrators, owns, pi, ports, printed, program, projects, release, remote,
-    repositories, review_watch, skills, state, tailnet, talk, terminate, topics, watch, work,
+    repositories, review_watch, sessions, skills, state, tailnet, talk, terminate, topics, watch,
+    work,
 };
 
 mod over_tailnet;
@@ -439,6 +442,7 @@ pub async fn serve(
         cloning: Arc::default(),
         ack_posts: Arc::default(),
         forwards,
+        sessions: Arc::default(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -849,6 +853,7 @@ struct Host {
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
     ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
+    sessions: Arc<Mutex<sessions::SessionIndex>>,
 }
 
 const ACK_POSTS_MAX: usize = 64;
@@ -1314,6 +1319,62 @@ impl Daemon for Host {
             ends,
             typed_ends,
             unread,
+        }))
+    }
+
+    async fn list_sessions(
+        &self,
+        request: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        let mut raw = request.into_inner();
+        let on = raw.on.take();
+        let parsed = sessions::ListRequest::of_api(&raw).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.list_sessions(raw).await;
+        }
+        let folders = self.folders.clone();
+        let ctx = self.session_project_context().await;
+        let index = Arc::clone(&self.sessions);
+        let page = blocking(move || {
+            let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.list_sessions(&folders, &ctx, &parsed)
+        })
+        .await?;
+        Ok(Response::new(ListSessionsResponse {
+            sessions: page
+                .sessions
+                .iter()
+                .map(sessions::SessionSummary::to_api)
+                .collect(),
+            truncated: page.truncated,
+        }))
+    }
+
+    async fn search_sessions(
+        &self,
+        request: Request<SearchSessionsRequest>,
+    ) -> Result<Response<SearchSessionsResponse>, Status> {
+        let mut raw = request.into_inner();
+        let on = raw.on.take();
+        let parsed = sessions::SearchRequest::of_api(&raw).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.search_sessions(raw).await;
+        }
+        let folders = self.folders.clone();
+        let ctx = self.session_project_context().await;
+        let index = Arc::clone(&self.sessions);
+        let page = blocking(move || {
+            let mut guard = index.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.search_sessions(&folders, &ctx, &parsed)
+        })
+        .await?;
+        Ok(Response::new(SearchSessionsResponse {
+            sessions: page
+                .sessions
+                .iter()
+                .map(sessions::SessionSummary::to_api)
+                .collect(),
+            truncated: page.truncated,
         }))
     }
 
@@ -4068,6 +4129,52 @@ fn terminal_named(
 }
 
 impl Host {
+    async fn session_project_context(&self) -> sessions::ProjectContext {
+        let mut ctx = sessions::ProjectContext::default();
+        if let Ok(local) = self.host_local().await
+            && let api::projects::Held::Kept(kept) = &*local.into_local().projects
+        {
+            for project in &kept.projects {
+                let project_id = project.id;
+                let project_name = project.name.clone();
+                let project_dir = project.dir.clone();
+                match &project.holds {
+                    Some(api::project::Holds::Folder(wt)) => {
+                        ctx.worktrees.push(sessions::WorktreeInfo {
+                            id: wt.id,
+                            name: wt.name.clone(),
+                            dir: wt.folder.clone(),
+                            project_id,
+                            project_name,
+                            project_dir,
+                        });
+                    }
+                    Some(api::project::Holds::Clone(clone)) => {
+                        for wt in &clone.worktrees {
+                            ctx.worktrees.push(sessions::WorktreeInfo {
+                                id: wt.id,
+                                name: wt.name.clone(),
+                                dir: wt.folder.clone(),
+                                project_id,
+                                project_name: project_name.clone(),
+                                project_dir: project_dir.clone(),
+                            });
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let Ok(agents) = self.ask(Command::AllAgents).await {
+            for agent in agents {
+                if let Some(id) = agent.session_id {
+                    ctx.live.insert((agent.harness, id.as_str().to_owned()));
+                }
+            }
+        }
+        ctx
+    }
+
     fn counted<S>(&self, stream: S) -> Counted<S::Item>
     where
         S: Stream + Send + 'static,
@@ -4715,6 +4822,7 @@ mod tests {
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
+                sessions: Arc::default(),
             }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5104,6 +5212,7 @@ mod tests {
             cloning: Arc::default(),
             ack_posts: Arc::default(),
             forwards,
+            sessions: Arc::default(),
         };
         let far = || {
             Some(On {

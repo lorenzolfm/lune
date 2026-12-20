@@ -24,6 +24,8 @@ service Daemon {
   rpc NewProject(NewProjectRequest) returns (stream NewProjectResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
   rpc TranscriptEnds(TranscriptEndsRequest) returns (TranscriptEndsResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc SearchSessions(SearchSessionsRequest) returns (SearchSessionsResponse);
   rpc Ask(AskRequest) returns (stream AskResponse);
   rpc AskReview(AskReviewRequest) returns (stream AskResponse);
   rpc Paste(PasteRequest) returns (stream PasteResponse);
@@ -2606,4 +2608,57 @@ message PruneOvernightQueueRequest {
 message PruneOvernightQueueResponse {
   uint32 pruned = 1;
   ListOvernightQueueResponse queue = 2;
+}
+
+enum SessionScope {
+  SESSION_SCOPE_UNSPECIFIED = 0;
+  SESSION_SCOPE_WORKSPACE = 1;
+  SESSION_SCOPE_PROJECT = 2;
+  SESSION_SCOPE_ALL = 3;
+}
+
+message SessionSummary {
+  string session_id = 1;
+  Harness harness = 2;
+  string cwd = 3;
+  optional string title = 4;
+  optional string first_prompt = 5;
+  optional string latest_reply = 6;
+  optional string snippet = 7;
+  google.protobuf.Timestamp last_activity = 8;
+  uint32 match_count = 9;
+  optional uint64 worktree_id = 10;
+  optional string worktree_name = 11;
+  optional uint64 project_id = 12;
+  optional string project_name = 13;
+  bool live = 14;
+}
+
+message ListSessionsRequest {
+  On on = 1;
+  SessionScope scope = 2;
+  optional string workspace_dir = 3;
+  optional string project_dir = 4;
+  optional Harness harness = 5;
+  uint32 limit = 6;
+}
+
+message ListSessionsResponse {
+  repeated SessionSummary sessions = 1;
+  bool truncated = 2;
+}
+
+message SearchSessionsRequest {
+  On on = 1;
+  string query = 2;
+  SessionScope scope = 3;
+  optional string workspace_dir = 4;
+  optional string project_dir = 5;
+  optional Harness harness = 6;
+  uint32 limit = 7;
+}
+
+message SearchSessionsResponse {
+  repeated SessionSummary sessions = 1;
+  bool truncated = 2;
 }

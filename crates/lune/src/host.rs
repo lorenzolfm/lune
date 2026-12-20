@@ -9481,6 +9481,7 @@ impl App {
             Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
             Shortcut::Projects => self.open_picker(List::Projects, wall),
             Shortcut::Agents => self.open_picker(List::Agents, wall),
+            Shortcut::History => self.open_picker(List::History, wall),
             Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
             }
@@ -13262,6 +13263,44 @@ impl App {
                 self.follow(asked, now);
             }
             Picked::Issue(repository) => self.open_issue(repository, wall),
+            Picked::ResumeSession {
+                on,
+                cwd,
+                worktree,
+                harness,
+                session_id,
+            } => {
+                let raw_argv = harness.resume_argv(session_id.as_str());
+                let Ok(argv) = Argv::parse(raw_argv.clone()) else {
+                    self.sidebar.notify(
+                        Level::Error,
+                        "resume: failed to build resume command".to_owned(),
+                    );
+                    self.give(self.pane.side(), None, wall);
+                    return;
+                };
+                if let Some(worktree_id) = worktree {
+                    self.go_worktree(&on, worktree_id, None, wall);
+                    self.with_shown(|right| right.open(Opens::Command(argv), Placing::Tab));
+                    self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+                } else if let Ok(dir) = Dir::parse(&cwd) {
+                    self.make_worktree(MakeWorktree::At {
+                        on,
+                        folder: crate::worktrees::Folder::from(&dir),
+                    });
+                    self.sidebar.notify(
+                        Level::Info,
+                        format!("opened {cwd}; resume with: {}", raw_argv.join(" ")),
+                    );
+                    self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+                } else {
+                    self.sidebar.notify(
+                        Level::Error,
+                        "resume: session has no open worktree or folder".to_owned(),
+                    );
+                    self.give(self.pane.side(), None, wall);
+                }
+            }
         }
     }
 

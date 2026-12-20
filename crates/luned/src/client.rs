@@ -883,6 +883,28 @@ impl Shared {
         .await
     }
 
+    pub async fn list_sessions(
+        &self,
+        answer: Answer,
+        request: api::ListSessionsRequest,
+    ) -> Result<api::ListSessionsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_sessions(request).await
+        })
+        .await
+    }
+
+    pub async fn search_sessions(
+        &self,
+        answer: Answer,
+        request: api::SearchSessionsRequest,
+    ) -> Result<api::SearchSessionsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.search_sessions(request).await
+        })
+        .await
+    }
+
     pub async fn keep_printed(
         &self,
         answer: Answer,
@@ -2246,13 +2268,14 @@ mod tests {
         KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
         KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
         ListContentsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
-        ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse,
-        ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest,
-        PasteResponse, PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse,
-        PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
-        RebaseResponse, SayRequest, ShowRequest, ShowResponse, TranscriptEndsRequest,
-        TranscriptEndsResponse, WaitingRequest, WaitingResponse, WatchChangesRequest,
-        WatchLocalChangesRequest, WatchLocalResponse, WatchRequest,
+        ListRepositoriesRequest, ListRepositoriesResponse, ListSessionsRequest,
+        ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+        ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse,
+        PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse, PrunesRequest,
+        PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
+        SayRequest, SearchSessionsRequest, SearchSessionsResponse, ShowRequest, ShowResponse,
+        TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+        WatchChangesRequest, WatchLocalChangesRequest, WatchLocalResponse, WatchRequest,
     };
     use crate::changes::Unchanged;
     use crate::folder::{self, Folder};
@@ -2637,6 +2660,20 @@ mod tests {
             &self,
             _: GrpcRequest<TranscriptEndsRequest>,
         ) -> Result<GrpcResponse<TranscriptEndsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_sessions(
+            &self,
+            _: GrpcRequest<ListSessionsRequest>,
+        ) -> Result<GrpcResponse<ListSessionsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn search_sessions(
+            &self,
+            _: GrpcRequest<SearchSessionsRequest>,
+        ) -> Result<GrpcResponse<SearchSessionsResponse>, Status> {
             Err(unserved())
         }
 

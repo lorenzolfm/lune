@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lune_domain::agent::FlowHarness;
+use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{self, FlowMode, FlowSpec, ReviewSkills, ShipReviewSkills, SkillName};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
@@ -27,6 +27,7 @@ use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
 use luned::screens::{self, ScreenDump};
+use luned::sessions::{SessionScope, SessionSummary, SessionsPage};
 use luned::transcripts::SessionId;
 
 use crate::actions::{self, Action, Domain, Pasted, Shortcut, Spec};
@@ -61,6 +62,8 @@ use crate::spots::{Drawn, Spots};
 use crate::worktrees::Folder;
 
 const TITLE: &str = "lune";
+
+const HISTORY_LIMIT: u32 = 100;
 
 const PREVIEW_DELAY: Duration = Duration::from_millis(200);
 
@@ -240,6 +243,7 @@ pub enum List {
     Worktrees,
     Agents,
     Projects,
+    History,
 }
 
 impl List {
@@ -259,6 +263,7 @@ enum BrowseKind {
     Worktrees,
     Agents,
     Projects,
+    History,
 }
 
 impl BrowseKind {
@@ -266,15 +271,17 @@ impl BrowseKind {
         match self {
             BrowseKind::Worktrees => BrowseKind::Agents,
             BrowseKind::Agents => BrowseKind::Projects,
-            BrowseKind::Projects => BrowseKind::Worktrees,
+            BrowseKind::Projects => BrowseKind::History,
+            BrowseKind::History => BrowseKind::Worktrees,
         }
     }
 
     fn back(self) -> BrowseKind {
         match self {
-            BrowseKind::Worktrees => BrowseKind::Projects,
+            BrowseKind::Worktrees => BrowseKind::History,
             BrowseKind::Agents => BrowseKind::Worktrees,
             BrowseKind::Projects => BrowseKind::Agents,
+            BrowseKind::History => BrowseKind::Projects,
         }
     }
 
@@ -283,6 +290,7 @@ impl BrowseKind {
             BrowseKind::Worktrees => "Worktrees",
             BrowseKind::Agents => "Agents",
             BrowseKind::Projects => "Projects",
+            BrowseKind::History => "History",
         }
     }
 }
@@ -292,6 +300,7 @@ enum Browse {
     Worktrees { scope: Option<Scope> },
     Agents,
     Projects,
+    History { scope: SessionScope },
 }
 
 impl Browse {
@@ -300,6 +309,9 @@ impl Browse {
             BrowseKind::Worktrees => Browse::Worktrees { scope: None },
             BrowseKind::Agents => Browse::Agents,
             BrowseKind::Projects => Browse::Projects,
+            BrowseKind::History => Browse::History {
+                scope: SessionScope::Workspace,
+            },
         }
     }
 
@@ -308,6 +320,7 @@ impl Browse {
             Browse::Worktrees { .. } => BrowseKind::Worktrees,
             Browse::Agents => BrowseKind::Agents,
             Browse::Projects => BrowseKind::Projects,
+            Browse::History { .. } => BrowseKind::History,
         }
     }
 }
@@ -343,6 +356,12 @@ impl Mode {
                 browse: Browse::Projects,
                 stage: BrowseStage::search(),
             },
+            List::History => Mode::Browse {
+                browse: Browse::History {
+                    scope: SessionScope::Workspace,
+                },
+                stage: BrowseStage::search(),
+            },
         }
     }
 
@@ -372,6 +391,10 @@ impl Mode {
                 browse: Browse::Projects,
                 ..
             } => List::Projects,
+            Mode::Browse {
+                browse: Browse::History { .. },
+                ..
+            } => List::History,
         }
     }
 }
@@ -439,6 +462,13 @@ pub enum Picked {
         origin: Origin,
     },
     Issue(issue::Repository),
+    ResumeSession {
+        on: Machine,
+        cwd: String,
+        worktree: Option<WorktreeId>,
+        harness: Harness,
+        session_id: SessionId,
+    },
 }
 
 pub enum Heard {
@@ -457,6 +487,11 @@ pub enum Heard {
         on: Machine,
         ask: u64,
         found: Result<repositories::FoundGitHub, String>,
+    },
+    Sessions {
+        on: Machine,
+        ask: u64,
+        found: Result<SessionsPage, String>,
     },
     Listed {
         on: Machine,
@@ -508,6 +543,14 @@ pub enum Ask {
         ask: skills::AskId,
         kind: FlowSkillsKind,
     },
+    Sessions {
+        on: Machine,
+        ask: u64,
+        query: String,
+        scope: SessionScope,
+        workspace_dir: Option<String>,
+        project_dir: Option<String>,
+    },
 }
 
 pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
@@ -544,6 +587,11 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
             skills: Err(why),
             default_skills: Ok(None),
         },
+        Ask::Sessions { on, ask, .. } => Heard::Sessions {
+            on,
+            ask,
+            found: Err(why),
+        },
     }
 }
 
@@ -561,6 +609,7 @@ pub fn ask(
             | Ask::List { .. }
             | Ask::Skills { .. }
             | Ask::FlowSkills { .. }
+            | Ask::Sessions { .. }
     ) && luned.is_none()
     {
         return Some(refused_heard(ask, no_service()));
@@ -664,6 +713,34 @@ pub fn ask(
                 }
             })
         }
+        Ask::Sessions {
+            on,
+            ask,
+            query,
+            scope,
+            workspace_dir,
+            project_dir,
+        } => {
+            let luned = luned
+                .expect("sessions ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let found = Luned::at(&luned, &on, reach::ANSWER).and_then(|mut client| {
+                    if query.trim().is_empty() {
+                        client.list_sessions(scope, workspace_dir, project_dir, HISTORY_LIMIT)
+                    } else {
+                        client.search_sessions(
+                            query,
+                            scope,
+                            workspace_dir,
+                            project_dir,
+                            HISTORY_LIMIT,
+                        )
+                    }
+                });
+                Heard::Sessions { on, ask, found }
+            })
+        }
     };
     slot.run_due(
         events,
@@ -683,7 +760,22 @@ pub enum Pick {
     Key(KeyEvent),
     Row(Key),
     ProjectRow(ProjectKey),
+    HistoryRow(HistoryKey),
     Skill(skills::Name),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryKey {
+    pub on: Machine,
+    pub session: SessionSummary,
+}
+
+impl HistoryKey {
+    fn same(&self, other: &HistoryKey) -> bool {
+        self.on == other.on
+            && self.session.harness == other.session.harness
+            && self.session.session_id == other.session.session_id
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1086,6 +1178,12 @@ impl RowKey for Key {
 impl RowKey for ProjectKey {
     fn same(&self, other: &Self) -> bool {
         ProjectKey::same(self, other)
+    }
+}
+
+impl RowKey for HistoryKey {
+    fn same(&self, other: &Self) -> bool {
+        HistoryKey::same(self, other)
     }
 }
 
@@ -1711,6 +1809,10 @@ enum ActiveList<'a> {
         term: &'a str,
     },
     Agents(&'a str),
+    History {
+        scope: SessionScope,
+        term: &'a str,
+    },
 }
 
 impl<'a> ActiveList<'a> {
@@ -1721,7 +1823,8 @@ impl<'a> ActiveList<'a> {
             | ActiveList::Projects(term)
             | ActiveList::Commands { term, .. }
             | ActiveList::Worktrees { term, .. }
-            | ActiveList::Agents(term) => term,
+            | ActiveList::Agents(term)
+            | ActiveList::History { term, .. } => term,
         }
     }
 }
@@ -1903,12 +2006,22 @@ enum GitHubLookup {
     Failed(String),
 }
 
+#[derive(Debug, Default)]
+enum HistoryLookup {
+    #[default]
+    Idle,
+    Asking(u64),
+    Listed(SessionsPage),
+    Failed(String),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Dirty {
     worktrees: Option<bool>,
     agents: Option<bool>,
     projects: Option<bool>,
     actions: Option<bool>,
+    history: Option<bool>,
 }
 
 impl Dirty {
@@ -1921,6 +2034,7 @@ impl Dirty {
         Self::mark(&mut self.agents, snap);
         Self::mark(&mut self.projects, snap);
         Self::mark(&mut self.actions, snap);
+        Self::mark(&mut self.history, snap);
     }
 
     fn mark_worktrees(&mut self, snap: bool) {
@@ -1934,6 +2048,10 @@ impl Dirty {
     fn mark_actions(&mut self, snap: bool) {
         Self::mark(&mut self.actions, snap);
     }
+
+    fn mark_history(&mut self, snap: bool) {
+        Self::mark(&mut self.history, snap);
+    }
 }
 
 #[cfg(test)]
@@ -1943,6 +2061,7 @@ struct RebuildCounts {
     agents: usize,
     projects: usize,
     actions: usize,
+    history: usize,
     pick_project: usize,
 }
 
@@ -1957,9 +2076,13 @@ pub struct Picker {
     skills_asked: Option<skills::AskId>,
     github_lookups: HashMap<Machine, GitHubLookup>,
     github_lookups_sent: u64,
+    history_lookup: HistoryLookup,
+    history_asks_sent: u64,
+    history_query: Option<(Machine, SessionScope, String)>,
     worktrees: Rows,
     agents: Rows,
     projects: Rows<ProjectKey>,
+    history: Rows<HistoryKey>,
     dirty: Dirty,
     #[cfg(test)]
     rebuild_counts: RebuildCounts,
@@ -2063,9 +2186,13 @@ impl Picker {
             skills_asked: None,
             github_lookups: HashMap::new(),
             github_lookups_sent: 0,
+            history_lookup: HistoryLookup::Idle,
+            history_asks_sent: 0,
+            history_query: None,
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
+            history: Rows::default(),
             dirty: Dirty::default(),
             #[cfg(test)]
             rebuild_counts: RebuildCounts::default(),
@@ -2087,6 +2214,13 @@ impl Picker {
             }
         ) {
             picker.ask_github_repositories();
+        }
+        if let Mode::Browse {
+            browse: Browse::History { scope },
+            ..
+        } = picker.mode
+        {
+            picker.ask_sessions(scope);
         }
         picker.rebuild(true);
         picker
@@ -2248,6 +2382,42 @@ impl Picker {
         }
     }
 
+    fn history_context(&self) -> (Machine, Option<String>, Option<String>) {
+        if let Some((on, place)) = &self.listing.shown {
+            let workspace_dir = self
+                .worktree(on, place)
+                .map(|wt| wt.folder.as_str().to_owned());
+            let project_dir = self
+                .housed(on, &place.project)
+                .map(|housed| housed.dir.as_str().to_owned());
+            return (on.clone(), workspace_dir, project_dir);
+        }
+        (self.aim.clone(), None, None)
+    }
+
+    fn ask_sessions(&mut self, scope: SessionScope) {
+        let (on, workspace_dir, project_dir) = self.history_context();
+        let query = self.term.as_str().to_owned();
+        let key = (on.clone(), scope, query.clone());
+        if self.history_query.as_ref() == Some(&key)
+            && !matches!(self.history_lookup, HistoryLookup::Idle)
+        {
+            return;
+        }
+        self.history_asks_sent += 1;
+        let ask = self.history_asks_sent;
+        self.history_query = Some(key);
+        self.history_lookup = HistoryLookup::Asking(ask);
+        self.asking.push(Ask::Sessions {
+            on,
+            ask,
+            query,
+            scope,
+            workspace_dir,
+            project_dir,
+        });
+    }
+
     pub fn heard(&mut self, heard: Heard) -> Picked {
         match heard {
             Heard::Peek {
@@ -2286,6 +2456,18 @@ impl Picker {
                 };
                 self.github_lookups.insert(on, lookup);
                 self.refresh_projects_after_lookup();
+            }
+            Heard::Sessions { ask, found, .. } => {
+                if !matches!(self.history_lookup, HistoryLookup::Asking(asked) if asked == ask) {
+                    return Picked::Nothing;
+                }
+                self.history_lookup = match found {
+                    Ok(page) => HistoryLookup::Listed(page),
+                    Err(why) => HistoryLookup::Failed(why),
+                };
+                self.dirty.mark_history(true);
+                self.rebuild_active_if_dirty();
+                self.follow();
             }
             Heard::Listed { on, path, listed } => {
                 let contents = match listed {
@@ -3067,6 +3249,15 @@ impl Picker {
                                     return Picked::Nothing;
                                 };
                                 self.agents.at = Some(at);
+                            }
+                            (Browse::History { .. }, Pick::HistoryRow(row)) => {
+                                let Some(at) =
+                                    self.history.rows.iter().position(|it| it.key.same(&row))
+                                else {
+                                    self.set_browse_stage(BrowseStage::Search { error });
+                                    return Picked::Nothing;
+                                };
+                                self.history.at = Some(at);
                             }
                             _ => {
                                 self.set_browse_stage(BrowseStage::Search { error });
@@ -3872,6 +4063,7 @@ impl Picker {
             ActiveList::Worktrees { .. } => BrowseKind::Worktrees.title().to_owned(),
             ActiveList::Agents(_) => BrowseKind::Agents.title().to_owned(),
             ActiveList::Projects(_) => BrowseKind::Projects.title().to_owned(),
+            ActiveList::History { .. } => BrowseKind::History.title().to_owned(),
         };
         let input_right = self
             .palette_uses_agent()
@@ -3971,6 +4163,13 @@ impl Picker {
                 browse: Browse::Projects,
                 ..
             } => ActiveList::Projects(term),
+            Mode::Browse {
+                browse: Browse::History { scope },
+                ..
+            } => ActiveList::History {
+                scope: *scope,
+                term,
+            },
         }
     }
 
@@ -3982,6 +4181,7 @@ impl Picker {
             ActiveList::Commands { .. } => count(self.actions.at, self.actions.rows.len()),
             ActiveList::Worktrees { .. } => count(self.worktrees.at, self.worktrees.rows.len()),
             ActiveList::Agents(_) => count(self.agents.at, self.agents.rows.len()),
+            ActiveList::History { .. } => count(self.history.at, self.history.rows.len()),
         }
     }
 
@@ -4000,7 +4200,7 @@ impl Picker {
             } => scope.as_ref(),
             Mode::Commands { .. }
             | Mode::Browse {
-                browse: Browse::Agents | Browse::Projects,
+                browse: Browse::Agents | Browse::Projects | Browse::History { .. },
                 ..
             } => None,
         }
@@ -4014,6 +4214,13 @@ impl Picker {
         };
         if kind == BrowseKind::Projects {
             self.ask_github_repositories();
+        }
+        if let Mode::Browse {
+            browse: Browse::History { scope },
+            ..
+        } = self.mode
+        {
+            self.ask_sessions(scope);
         }
         if was_scoped {
             self.dirty.mark_worktrees(true);
@@ -4034,6 +4241,9 @@ impl Picker {
             ActiveList::Worktrees { .. } => BrowseKind::Worktrees.title().to_owned(),
             ActiveList::Agents(_) => BrowseKind::Agents.title().to_owned(),
             ActiveList::Projects(_) => BrowseKind::Projects.title().to_owned(),
+            ActiveList::History { scope, .. } => {
+                format!("{} · {}", BrowseKind::History.title(), scope.label())
+            }
         }
     }
 
@@ -4273,6 +4483,10 @@ impl Picker {
                 browse: Browse::Agents,
                 ..
             } => self.agents.step(by),
+            Mode::Browse {
+                browse: Browse::History { .. },
+                ..
+            } => self.history.step(by),
         }
     }
 
@@ -4333,6 +4547,18 @@ impl Picker {
                     on: on.clone(),
                     project: project.id(),
                 }),
+            KeyCode::Char('s') if control => {
+                if let Mode::Browse {
+                    browse: Browse::History { scope },
+                    ..
+                } = &mut self.mode
+                {
+                    let next = scope.next();
+                    *scope = next;
+                    self.ask_sessions(next);
+                }
+                Picked::Nothing
+            }
             KeyCode::Char('r') if control => {
                 if let Some(stage) = self.rename_stage() {
                     self.set_browse_stage(stage);
@@ -4435,6 +4661,10 @@ impl Picker {
             } => self.projects.light(|key| {
                 matches!(key, ProjectKey::Housed { on: at, goes, .. } if *at == on && goes.project().id() == project)
             }),
+            Mode::Browse {
+                browse: Browse::History { .. },
+                ..
+            } => {}
         }
         self.follow();
         Picked::Nothing
@@ -4486,6 +4716,54 @@ impl Picker {
         }
     }
 
+    fn live_session(&self, on: &Machine, session_id: &SessionId) -> Option<&Seated> {
+        self.runs(on)?
+            .agents
+            .iter()
+            .find(|seated| seated.transcript.as_ref() == Some(session_id))
+    }
+
+    fn worktree_for_session(&self, on: &Machine, session: &SessionSummary) -> Option<WorktreeId> {
+        if let Some(raw) = session.worktree_id
+            && let Some(id) = WorktreeId::of(raw)
+        {
+            return Some(id);
+        }
+        if session.cwd.is_empty() {
+            return None;
+        }
+        let session_path = Path::new(&session.cwd);
+        for housed in self.projects_on(on) {
+            for worktree in housed.worktrees() {
+                if session_path.starts_with(Path::new(worktree.folder.as_str())) {
+                    return Some(worktree.id);
+                }
+            }
+        }
+        None
+    }
+
+    fn enter_history(&self) -> Picked {
+        let Some(row) = self.history.selected() else {
+            return Picked::Nothing;
+        };
+        let HistoryKey { on, session } = &row.key;
+        if let Some(seated) = self.live_session(on, &session.session_id) {
+            return Picked::Go {
+                on: on.clone(),
+                place: Place::View(seated.place.view_place()),
+            };
+        }
+        let worktree = self.worktree_for_session(on, session);
+        Picked::ResumeSession {
+            on: on.clone(),
+            cwd: session.cwd.clone(),
+            worktree,
+            harness: session.harness,
+            session_id: session.session_id.clone(),
+        }
+    }
+
     fn enter(&mut self) -> Picked {
         let rows = match &self.mode {
             Mode::Commands { .. } => &self.actions,
@@ -4501,6 +4779,10 @@ impl Picker {
                 browse: Browse::Projects,
                 ..
             } => return self.enter_project(),
+            Mode::Browse {
+                browse: Browse::History { .. },
+                ..
+            } => return self.enter_history(),
         };
         let Some(row) = rows.selected() else {
             return Picked::Nothing;
@@ -4654,6 +4936,7 @@ impl Picker {
                 Shortcut::Worktrees => BrowseKind::Worktrees,
                 Shortcut::Projects => BrowseKind::Projects,
                 Shortcut::Agents => BrowseKind::Agents,
+                Shortcut::History => BrowseKind::History,
                 other => return Picked::Shortcut(other),
             };
             self.term.clear();
@@ -4925,7 +5208,7 @@ impl Picker {
                 ..
             } => &self.agents,
             Mode::Browse {
-                browse: Browse::Projects,
+                browse: Browse::Projects | Browse::History { .. },
                 ..
             } => return Picked::Nothing,
         };
@@ -5024,7 +5307,7 @@ impl Picker {
             },
             Mode::Commands { .. }
             | Mode::Browse {
-                browse: Browse::Agents,
+                browse: Browse::Agents | Browse::History { .. },
                 ..
             } => None,
         }
@@ -5067,6 +5350,13 @@ impl Picker {
 
     fn edit_term(&mut self, edit: impl FnOnce(&mut SingleLine<TYPED_BYTES_MAX>) -> bool) {
         if edit(&mut self.term) {
+            if let Mode::Browse {
+                browse: Browse::History { scope },
+                ..
+            } = self.mode
+            {
+                self.ask_sessions(scope);
+            }
             self.rebuild(true);
         }
     }
@@ -5120,7 +5410,50 @@ impl Picker {
                     self.rebuild_projects(snap);
                 }
             }
+            Mode::Browse {
+                browse: Browse::History { .. },
+                ..
+            } => {
+                if let Some(snap) = self.dirty.history.take() {
+                    self.rebuild_history(snap);
+                }
+            }
         }
+    }
+
+    fn rebuild_history(&mut self, snap: bool) {
+        #[cfg(test)]
+        {
+            self.rebuild_counts.history += 1;
+        }
+        let (on, _, _) = self.history_context();
+        let rows = match &self.history_lookup {
+            HistoryLookup::Listed(page) => page
+                .sessions
+                .iter()
+                .map(|session| {
+                    let label = session
+                        .title
+                        .as_deref()
+                        .or(session.first_prompt.as_deref())
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| session.session_id.as_str())
+                        .to_owned();
+                    let key = HistoryKey {
+                        on: on.clone(),
+                        session: session.clone(),
+                    };
+                    Row::plain(key, label)
+                })
+                .collect(),
+            HistoryLookup::Idle | HistoryLookup::Asking(_) | HistoryLookup::Failed(_) => Vec::new(),
+        };
+        let held = self
+            .history
+            .selected()
+            .map(|row| row.key.clone())
+            .filter(|_| !snap);
+        self.history.replace(rows, held.as_ref(), 0);
     }
 
     fn rebuild_agents(&mut self, snap: bool) {
@@ -5610,6 +5943,10 @@ impl Picker {
             | Mode::Browse {
                 stage: BrowseStage::Prompt { .. },
                 ..
+            }
+            | Mode::Browse {
+                browse: Browse::History { .. },
+                ..
             } => None,
             Mode::Browse {
                 browse: Browse::Projects,
@@ -5747,6 +6084,16 @@ impl Picker {
                     notes.extend(menu::wrap(&why, width, error));
                 }
             }
+            ActiveList::History { .. } => match &self.history_lookup {
+                HistoryLookup::Failed(why) => {
+                    notes.extend(menu::wrap(why, width, error));
+                }
+                HistoryLookup::Listed(page) if page.truncated => {
+                    let note = "showing bounded results; narrow query or scope for more";
+                    notes.extend(menu::wrap(note, width, Style::new().fg(moonlight::MUTE)));
+                }
+                HistoryLookup::Idle | HistoryLookup::Asking(_) | HistoryLookup::Listed(_) => {}
+            },
         }
         notes
     }
@@ -5847,8 +6194,87 @@ impl Picker {
                     &mut cadence,
                 );
             }
+            ActiveList::History { .. } => {
+                self.render_rows(
+                    &self.history,
+                    active,
+                    width,
+                    room,
+                    &mut lines,
+                    &mut spots,
+                    |shown| {
+                        (
+                            self.history_row_line(shown, width, wall),
+                            Pick::HistoryRow(shown.key.clone()),
+                        )
+                    },
+                );
+            }
         }
         (lines, spots, cadence)
+    }
+
+    fn history_row_line(
+        &self,
+        row: &Row<HistoryKey>,
+        width: usize,
+        wall: SystemTime,
+    ) -> Line<'static> {
+        let HistoryKey { on, session } = &row.key;
+        let live = session.live || self.live_session(on, &session.session_id).is_some();
+        let harness = session.harness.program();
+        let age = sidebar::age(session.last_activity, wall);
+        let mut right = String::new();
+        if let Some(wt) = session.worktree_name.as_deref() {
+            right.push_str(wt);
+            right.push_str(" · ");
+        } else if let Some(proj) = session.project_name.as_deref() {
+            right.push_str(proj);
+            right.push_str(" · ");
+        }
+        if session.match_count > 0 {
+            let _ = write!(right, "{}m · ", session.match_count);
+        }
+        right.push_str(&age);
+        let badge = if live {
+            format!("● {harness} ")
+        } else {
+            format!("  {harness} ")
+        };
+        let badge_width = badge.width();
+        let right_width = right.width();
+        let reserved = badge_width + right_width + 2;
+        let label_room = width.saturating_sub(reserved);
+        let title = if row.shown().width() > label_room {
+            let mut clipped = String::new();
+            let mut used = 0;
+            for ch in row.shown().chars() {
+                let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used + w + 1 > label_room {
+                    clipped.push('…');
+                    break;
+                }
+                clipped.push(ch);
+                used += w;
+            }
+            clipped
+        } else {
+            row.shown().to_owned()
+        };
+        let gap = width
+            .saturating_sub(badge_width + title.width() + right_width + 1)
+            .max(1);
+        let badge_style = if live {
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(moonlight::MUTE)
+        };
+        Line::from(vec![
+            Span::styled(badge, badge_style),
+            Span::styled(title, Style::new().fg(moonlight::TEXT)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(right, Style::new().fg(moonlight::MUTE)),
+        ])
     }
 
     fn render_key_rows(
@@ -6292,6 +6718,14 @@ impl Picker {
             ActiveList::Agents(_) if self.listing.away.is_some() => "no agents".to_owned(),
             ActiveList::Agents(_) if self.yours().is_some() => "no other agents".to_owned(),
             ActiveList::Agents(_) => "no agents running".to_owned(),
+            ActiveList::History { .. }
+                if matches!(self.history_lookup, HistoryLookup::Asking(_)) =>
+            {
+                "searching sessions…".to_owned()
+            }
+            ActiveList::History { scope, .. } => {
+                format!("no sessions in {} scope", scope.label().to_lowercase())
+            }
         }
     }
 
@@ -6379,6 +6813,13 @@ impl Picker {
                 browse: Browse::Agents,
                 ..
             } => &self.agents,
+            Mode::Browse {
+                browse: Browse::History { .. },
+                ..
+            } => {
+                self.draw_history_preview(buffer, area, wall);
+                return cadence;
+            }
         };
         let Some(row) = rows.selected() else {
             let mut lines = vec![Line::styled(" nothing highlighted", grey)];
@@ -6520,6 +6961,78 @@ impl Picker {
         cadence
     }
 
+    fn draw_history_preview(&self, buffer: &mut Buffer, area: Rect, wall: SystemTime) {
+        let inner = usize::from(area.width.saturating_sub(2));
+        let grey = Style::new().fg(moonlight::MUTE);
+        let text = Style::new().fg(moonlight::TEXT);
+        let heading = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let Some(row) = self.history.selected() else {
+            let msg = if matches!(self.history_lookup, HistoryLookup::Asking(_)) {
+                " searching sessions…"
+            } else {
+                " nothing highlighted"
+            };
+            framed(buffer, area, "Preview", "", vec![Line::styled(msg, grey)]);
+            return;
+        };
+        let HistoryKey { on, session } = &row.key;
+        let live = session.live || self.live_session(on, &session.session_id).is_some();
+        let harness = session.harness.program();
+        let status = if live { "live" } else { "exited" };
+        let right = format!("{harness} · {status}");
+        let age = sidebar::age(session.last_activity, wall);
+        let mut caption = vec![Span::raw(" ")];
+        caption.extend(machined(on, inner));
+        if let Some(wt) = session.worktree_name.as_deref() {
+            caption.push(Span::styled(wt.to_owned(), text));
+            caption.push(Span::styled(" · ", dim));
+        } else if let Some(proj) = session.project_name.as_deref() {
+            caption.push(Span::styled(proj.to_owned(), text));
+            caption.push(Span::styled(" · ", dim));
+        }
+        caption.push(Span::styled(age, dim));
+        let mut lines = vec![Line::from(caption)];
+        if !session.cwd.is_empty() {
+            lines.push(Line::styled(
+                format!(" {}", sidebar::tail(&session.cwd, inner.saturating_sub(1))),
+                grey,
+            ));
+        }
+        lines.push(Line::default());
+        if let Some(prompt) = session.first_prompt.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(Line::styled(" First prompt", heading));
+            lines.extend(menu::wrap(prompt, inner, text));
+            lines.push(Line::default());
+        }
+        if let Some(reply) = session.latest_reply.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(Line::styled(" Latest reply", heading));
+            lines.extend(menu::wrap(reply, inner, text));
+            lines.push(Line::default());
+        }
+        if let Some(snippet) = session.snippet.as_deref().filter(|s| !s.is_empty()) {
+            let label = if session.match_count > 1 {
+                format!(" Match ({} hits)", session.match_count)
+            } else {
+                " Match".to_owned()
+            };
+            lines.push(Line::styled(label, heading));
+            lines.extend(menu::wrap(snippet, inner, text));
+            lines.push(Line::default());
+        }
+        let footer = if self.live_session(on, &session.session_id).is_some() {
+            "Enter focuses the running agent view".to_owned()
+        } else {
+            let cmd = session
+                .harness
+                .resume_argv(session.session_id.as_str())
+                .join(" ");
+            format!("Enter resumes: {cmd}")
+        };
+        lines.extend(menu::wrap(&footer, inner, grey));
+        framed(buffer, area, row.shown(), &right, lines);
+    }
+
     fn draw_contents(&self, buffer: &mut Buffer, area: Rect, name: &str, on: &Machine, path: &Dir) {
         let inner = usize::from(area.width.saturating_sub(2));
         let grey = Style::new().fg(moonlight::MUTE);
@@ -6621,6 +7134,17 @@ impl Picker {
             ActiveList::Commands { .. } => self.key_prompt(&self.actions),
             ActiveList::Worktrees { .. } => self.key_prompt(&self.worktrees),
             ActiveList::Agents(_) => self.key_prompt(&self.agents),
+            ActiveList::History { .. } => match self.history.selected() {
+                Some(row) => {
+                    let HistoryKey { on, session } = &row.key;
+                    if self.live_session(on, &session.session_id).is_some() {
+                        PromptRight::Enter(Cow::Owned(there("Focus live agent", on)))
+                    } else {
+                        PromptRight::Enter(Cow::Owned(there("Resume", on)))
+                    }
+                }
+                None => PromptRight::None,
+            },
         };
         typed(self.term.as_str(), action, width)
     }
@@ -6818,6 +7342,13 @@ impl Picker {
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
+                    Browse::History { scope } => vec![
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Resume"),
+                        (Hint::Ctrl('s'), scope.label()),
+                        (Hint::Tab, BrowseKind::History.next().title()),
+                        (Hint::Esc, "Close"),
+                    ],
                 },
             },
         }
@@ -8333,7 +8864,7 @@ mod tests {
         let mut picker = Picker::opening(1, none_open(), (Machine::Local, lune), at_host());
         assert_eq!(rows(&picker), ["lune › old", "lune › spike"]);
         assert_eq!(press(&mut picker, KeyCode::BackTab), Picked::Nothing);
-        assert!(said(&picker).contains("─ Projects"), "{}", said(&picker));
+        assert!(said(&picker).contains("─ History"), "{}", said(&picker));
         assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
         assert_eq!(
             rows(&picker),
@@ -8667,7 +9198,7 @@ mod tests {
             folder: NewFolder::parse("zzz").unwrap(),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), zzz);
-        for title in ["Agents", "Worktrees", "Projects"] {
+        for title in ["Agents", "Worktrees", "History · Workspace", "Projects"] {
             press(&mut picker, KeyCode::BackTab);
             assert!(titled(&picker, title), "{title}");
         }
@@ -10057,6 +10588,8 @@ mod tests {
             found: Ok(repositories::FoundGitHub::new(vec![cdk], Vec::new())),
         });
         press(&mut picker, KeyCode::Tab);
+        let _ = picker.asks();
+        press(&mut picker, KeyCode::Tab);
         press(&mut picker, KeyCode::Tab);
         press(&mut picker, KeyCode::Tab);
         assert_eq!(
@@ -10859,7 +11392,7 @@ mod tests {
         );
         let aimed = at_fix(Origin::Views);
         let mut picker = Picker::open(1, List::Worktrees, works(), Machine::Local, aimed);
-        for list in ["Agents", "Projects", "Worktrees"] {
+        for list in ["Agents", "Projects", "History", "Worktrees"] {
             press(&mut picker, KeyCode::Tab);
             assert!(
                 said(&picker).contains(&format!("─ {list}")),
@@ -13237,6 +13770,7 @@ mod tests {
                     agents: usize::from(active == List::Agents),
                     projects: usize::from(active == List::Projects),
                     actions: usize::from(active == List::Actions),
+                    history: usize::from(active == List::History),
                     pick_project: 0,
                 }
             );
@@ -13249,6 +13783,7 @@ mod tests {
                     agents: if active == List::Agents { 3 } else { 0 },
                     projects: if active == List::Projects { 3 } else { 0 },
                     actions: if active == List::Actions { 3 } else { 0 },
+                    history: if active == List::History { 3 } else { 0 },
                     pick_project: 0,
                 }
             );
@@ -13259,6 +13794,7 @@ mod tests {
                     agents: (active != List::Agents).then_some(true),
                     projects: (active != List::Projects).then_some(true),
                     actions: (active != List::Actions).then_some(true),
+                    history: (active != List::History).then_some(true),
                 }
             );
         }
@@ -13493,5 +14029,140 @@ mod tests {
         press(&mut picker, KeyCode::Backspace);
         assert_eq!(picker.rebuild_counts.actions, before_domain.actions + 2);
         assert_eq!(picker.rebuild_counts.worktrees, before_domain.worktrees);
+    }
+
+    #[test]
+    fn history_tab_cycles_scopes_and_resumes_or_focuses_live_agent() {
+        let mut listing = works();
+        let mut live_agent = seated("lune", 1, 3, "claude", Mark::Waiting);
+        live_agent.transcript =
+            Some(SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap());
+        let live_view = live_agent.place.view_place();
+        listing.local = agents(vec![live_agent]);
+
+        let mut picker = Picker::open(1, List::History, listing, Machine::Local, at_host());
+        let initial_asks = picker.asks();
+        assert!(
+            initial_asks.iter().any(|ask| matches!(
+                ask,
+                Ask::Sessions {
+                    scope: SessionScope::Workspace,
+                    query,
+                    ..
+                } if query.is_empty()
+            )),
+            "opening History asks Workspace sessions: {initial_asks:?}"
+        );
+
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        picker.key(&ctrl_s);
+        let project_asks = picker.asks();
+        assert!(
+            project_asks.iter().any(|ask| matches!(
+                ask,
+                Ask::Sessions {
+                    scope: SessionScope::Project,
+                    ..
+                }
+            )),
+            "Ctrl+s switches History to Project scope: {project_asks:?}"
+        );
+
+        picker.key(&ctrl_s);
+        let all_asks = picker.asks();
+        let all_ask_id = all_asks
+            .iter()
+            .find_map(|ask| match ask {
+                Ask::Sessions {
+                    ask,
+                    scope: SessionScope::All,
+                    ..
+                } => Some(*ask),
+                _ => None,
+            })
+            .expect("second Ctrl+s switches History to All scope");
+
+        let exited_summary = SessionSummary {
+            session_id: SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap(),
+            harness: Harness::Codex,
+            cwd: "/home/you/code/lune/fix".to_owned(),
+            title: Some("Fix session picker".to_owned()),
+            first_prompt: Some("Add a history tab to the picker".to_owned()),
+            latest_reply: Some("Implemented the history tab and preview".to_owned()),
+            snippet: Some("…history tab and preview…".to_owned()),
+            last_activity: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            match_count: 2,
+            worktree_id: Some(10),
+            worktree_name: Some("fix".to_owned()),
+            project_id: Some(1),
+            project_name: Some("lune".to_owned()),
+            live: false,
+        };
+        let live_summary = SessionSummary {
+            session_id: SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
+            harness: Harness::ClaudeCode,
+            cwd: "/home/you/code/lune/fix".to_owned(),
+            title: Some("Active debugging".to_owned()),
+            first_prompt: Some("Investigate daemon".to_owned()),
+            latest_reply: None,
+            snippet: None,
+            last_activity: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_101),
+            match_count: 0,
+            worktree_id: Some(10),
+            worktree_name: Some("fix".to_owned()),
+            project_id: Some(1),
+            project_name: Some("lune".to_owned()),
+            live: true,
+        };
+
+        picker.heard(Heard::Sessions {
+            on: Machine::Local,
+            ask: all_ask_id,
+            found: Ok(SessionsPage {
+                sessions: vec![live_summary, exited_summary],
+                truncated: false,
+            }),
+        });
+
+        let rendered = said(&picker);
+        assert!(rendered.contains("History · All"), "{rendered}");
+        assert!(rendered.contains("Active debugging"), "{rendered}");
+        assert!(rendered.contains("Investigate daemon"), "{rendered}");
+
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Go {
+                on: Machine::Local,
+                place: Place::View(live_view),
+            },
+            "Enter on a live session focuses the running agent view"
+        );
+
+        press(&mut picker, KeyCode::Down);
+        let rendered_exited = said(&picker);
+        assert!(
+            rendered_exited.contains("Add a history tab to the picker"),
+            "{rendered_exited}"
+        );
+        assert!(
+            rendered_exited.contains("Implemented the history tab and preview"),
+            "{rendered_exited}"
+        );
+        assert!(
+            rendered_exited.contains("…history tab and preview…"),
+            "{rendered_exited}"
+        );
+
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::ResumeSession {
+                on: Machine::Local,
+                cwd: "/home/you/code/lune/fix".to_owned(),
+                worktree: WorktreeId::of(10),
+                harness: Harness::Codex,
+                session_id: SessionId::parse("22222222-2222-4222-8222-222222222222").unwrap(),
+            },
+            "Enter on an exited session emits Picked::ResumeSession"
+        );
     }
 }

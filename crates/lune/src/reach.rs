@@ -23,11 +23,11 @@ use luned::api::{
     FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest, On,
-    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
-    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
-    answer_request, waiting_response,
+    ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
+    NeedDoneRequest, On, SearchSessionsRequest, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -50,6 +50,7 @@ use luned::review_post::{
     self, InspectedReviewPost, Inspection as ReviewPostInspection, PostOutcome,
     Submission as ReviewPostSubmission, Unposted as ReviewUnposted,
 };
+use luned::sessions::{SessionScope, SessionSummary, SessionsPage};
 use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
@@ -167,6 +168,66 @@ impl Luned {
         let listed = self
             .ask(|daemon, patience| async move { daemon.list_contents(patience, request).await })?;
         Ok(listed.listed)
+    }
+
+    pub fn list_sessions(
+        &mut self,
+        scope: SessionScope,
+        workspace_dir: Option<String>,
+        project_dir: Option<String>,
+        limit: u32,
+    ) -> Result<SessionsPage, String> {
+        let request = ListSessionsRequest {
+            on: self.asked_on(),
+            scope: scope.to_api().into(),
+            workspace_dir,
+            project_dir,
+            harness: None,
+            limit,
+        };
+        let listed = self
+            .ask(|daemon, patience| async move { daemon.list_sessions(patience, request).await })?;
+        let sessions = listed
+            .sessions
+            .into_iter()
+            .filter_map(|raw| SessionSummary::of_api(raw).ok())
+            .collect();
+        Ok(SessionsPage {
+            sessions,
+            truncated: listed.truncated,
+        })
+    }
+
+    pub fn search_sessions(
+        &mut self,
+        query: String,
+        scope: SessionScope,
+        workspace_dir: Option<String>,
+        project_dir: Option<String>,
+        limit: u32,
+    ) -> Result<SessionsPage, String> {
+        let request = SearchSessionsRequest {
+            on: self.asked_on(),
+            query,
+            scope: scope.to_api().into(),
+            workspace_dir,
+            project_dir,
+            harness: None,
+            limit,
+        };
+        let listed =
+            self.ask(
+                |daemon, patience| async move { daemon.search_sessions(patience, request).await },
+            )?;
+        let sessions = listed
+            .sessions
+            .into_iter()
+            .filter_map(|raw| SessionSummary::of_api(raw).ok())
+            .collect();
+        Ok(SessionsPage {
+            sessions,
+            truncated: listed.truncated,
+        })
     }
 
     pub fn hardware(&mut self) -> Result<Use, String> {

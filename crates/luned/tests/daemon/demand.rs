@@ -18,10 +18,11 @@ use luned::api::{
     FileIssueResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
     KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
     KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse,
-    PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse,
-    RebaseRequest, RebaseResponse, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
-    WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListSessionsRequest, ListSessionsResponse,
+    ListSkillsRequest, ListSkillsResponse, PasteRequest, PasteResponse, PruneRequest,
+    PruneResponse, PrunesRequest, PrunesResponse, RebaseRequest, RebaseResponse,
+    SearchSessionsRequest, SearchSessionsResponse, TranscriptEndsRequest, TranscriptEndsResponse,
+    WaitingRequest, WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
 };
 use luned::{ALONE, Claim, DRAIN, SWEEP, folder, release};
 use prost::Message as _;
@@ -1304,6 +1305,20 @@ impl Daemon for StandIn {
         _: Request<TranscriptEndsRequest>,
     ) -> Result<Response<TranscriptEndsResponse>, Status> {
         Err(Status::unimplemented("a stand-in reads no transcripts"))
+    }
+
+    async fn list_sessions(
+        &self,
+        _: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no sessions"))
+    }
+
+    async fn search_sessions(
+        &self,
+        _: Request<SearchSessionsRequest>,
+    ) -> Result<Response<SearchSessionsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in searches no sessions"))
     }
 
     async fn waiting(
