@@ -21,21 +21,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort, FLOW_NAME_DEFAULT,
-    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry,
-    FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus,
-    FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LateView, MergeMethod, MergeOutcome,
-    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason,
-    RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
-    ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember,
-    StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
-    TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for,
-    step_and_skill,
+    AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort,
+    FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl,
+    FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
+    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LateView,
+    MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome, ReportStepEffect, ReviewContext,
+    ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId,
+    ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
+    StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
+    review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
 use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, PullPage};
+use lune_protocol::telemetry::{AgentUsage, freshest_windows};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -72,6 +73,18 @@ const LAND_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const LAND_STREAMED_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 const GITHUB_WATCH_INTERVAL: Duration = Duration::from_secs(60);
+
+const AGENT_QUOTA_RESET_SPARE_SECS: u64 = 15;
+
+const AGENT_QUOTA_FALLBACK_WAIT_SECS: u64 = 15 * 60;
+
+const AGENT_QUOTA_WAIT_SECS_MAX: u64 = 7 * 24 * 60 * 60 + AGENT_QUOTA_RESET_SPARE_SECS;
+
+const AGENT_QUOTA_EXHAUSTED_PERMILLE: u16 = 950;
+
+const _: () = assert!(AGENT_QUOTA_RESET_SPARE_SECS > 0);
+const _: () = assert!(AGENT_QUOTA_FALLBACK_WAIT_SECS <= AGENT_QUOTA_WAIT_SECS_MAX);
+const _: () = assert!(AGENT_QUOTA_EXHAUSTED_PERMILLE <= 1000);
 
 pub(crate) const ASK_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -3356,9 +3369,9 @@ impl Actor {
         let worktrees: Vec<WorktreeId> = self.registry.iter().map(|(id, _)| id).collect();
         let registry = &self.registry;
         self.limit_resumes_tried.retain(|worktree, _| {
-            registry
-                .get(*worktree)
-                .is_some_and(|run| run.github_limit().is_some())
+            registry.get(*worktree).is_some_and(|run| {
+                run.github_limit().is_some() || run.agent_quota_limit().is_some()
+            })
         });
         let mut due_polls = Vec::new();
         let mut due_trust_checks = Vec::new();
@@ -3407,6 +3420,19 @@ impl Actor {
                     self.resume_after_github_limit(worktree, worker_tx);
                 }
                 Some(GitHubLimit::Resets { .. }) | None => {}
+            }
+            match self
+                .registry
+                .get(worktree)
+                .and_then(FlowRun::agent_quota_limit)
+            {
+                Some(AgentQuotaLimit::Unread) => {
+                    self.dispatch_agent_quota_read(worktree, worker_tx);
+                }
+                Some(AgentQuotaLimit::Resets { at_secs }) if at_secs <= now_secs => {
+                    self.resume_after_agent_quota(worktree, worker_tx);
+                }
+                Some(AgentQuotaLimit::Resets { .. }) | None => {}
             }
             if self.github_waits.contains_key(&worktree)
                 || self.pr_poll_in_flight.contains_key(&worktree)
@@ -4531,6 +4557,28 @@ impl Actor {
         );
     }
 
+    fn resume_after_agent_quota(
+        &mut self,
+        worktree: WorktreeId,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
+        let tried_lately = self
+            .limit_resumes_tried
+            .get(&worktree)
+            .is_some_and(|at| at.elapsed() < GITHUB_WATCH_INTERVAL);
+        if tried_lately {
+            return;
+        }
+        self.limit_resumes_tried.insert(worktree, Instant::now());
+        assert!(self.limit_resumes_tried.len() <= FLOWS_MAX);
+        self.say(worktree, "agent quota reset, so the flow resumes itself");
+        let outcome = self.control_request(worktree, ControlRequest::Resume, worker_tx);
+        assert!(
+            !matches!(outcome, ControlOutcome::NeedsAgyAuth),
+            "Resume never asks for Antigravity auth"
+        );
+    }
+
     fn short_worktree_name(&self, worktree: WorktreeId) -> String {
         match self.worktrees.folder(worktree) {
             Some(dir) => Path::new(dir.as_str())
@@ -4950,6 +4998,78 @@ impl Actor {
             self.say(
                 worktree,
                 &format!("could not spawn rate limit worker: {error}"),
+            );
+        }
+    }
+
+    fn dispatch_agent_quota_read(
+        &mut self,
+        worktree: WorktreeId,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
+        if self.pr_poll_in_flight.contains_key(&worktree) {
+            return;
+        }
+        let Some(run) = self.registry.get(worktree) else {
+            return;
+        };
+        if run.agent_quota_limit() != Some(AgentQuotaLimit::Unread) {
+            return;
+        }
+        let harness = run.harness();
+        let Ok(dir) = self.worktree_dir(worktree) else {
+            return;
+        };
+        let Some(slot) = try_acquire_worker(&self.workers_active) else {
+            return;
+        };
+        let generation = self.current_generation(worktree);
+        self.pr_poll_in_flight.insert(worktree, generation);
+        let core = self.core.clone();
+        let tx = worker_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("flow-quota".to_owned())
+            .spawn(move || {
+                let agents = core::ask(&core, core::Command::List)
+                    .map(|listed| listed.agents)
+                    .unwrap_or_default();
+                let cached_claude = (harness == FlowHarness::ClaudeCode)
+                    .then(crate::talk::queue::ClaudeUsageCache::read)
+                    .flatten();
+                let resets_at_secs = agent_quota_resets_at(
+                    harness,
+                    &agents,
+                    cached_claude.as_ref(),
+                    unix_now_secs(),
+                );
+                flow_said(
+                    dir.as_str(),
+                    &format!(
+                        "waits for agent quota until {} UTC",
+                        lune_domain::flows::utc_clock(resets_at_secs)
+                    ),
+                );
+                let event = FlowEvent::AgentQuotaLimitRead { resets_at_secs };
+                if tx
+                    .send(WorkerDone {
+                        worktree,
+                        generation,
+                        report: WorkerReport::PrPoll(Some(event)),
+                        slot: Some(slot),
+                    })
+                    .is_err()
+                {
+                    flow_said(
+                        dir.as_str(),
+                        "flows actor stopped before the agent quota reset was read",
+                    );
+                }
+            });
+        if let Err(error) = spawned {
+            self.pr_poll_in_flight.remove(&worktree);
+            self.say(
+                worktree,
+                &format!("could not spawn agent quota worker: {error}"),
             );
         }
     }
@@ -5875,6 +5995,56 @@ fn wait_for_step_end(
     Err(format!(
         "the step in view {view} did not stop; take over again once it ends"
     ))
+}
+
+fn agent_quota_resets_at(
+    harness: FlowHarness,
+    agents: &[api::Agent],
+    cached_claude: Option<&AgentUsage>,
+    now_secs: u64,
+) -> u64 {
+    let want = harness.harness().to_api();
+    let mut usages: Vec<AgentUsage> = agents
+        .iter()
+        .filter(|agent| agent.runs_in() == want)
+        .filter_map(|agent| AgentUsage::of_api(agent.telemetry.as_ref()?.usage.as_ref()?))
+        .collect();
+    if harness == FlowHarness::ClaudeCode
+        && let Some(cached) = cached_claude
+    {
+        usages.push(cached.clone());
+    }
+    let windows = freshest_windows(&usages);
+    let future: Vec<(u16, u64)> = windows
+        .iter()
+        .filter_map(|window| {
+            let secs = window.resets_at?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+            (secs > now_secs).then_some((window.used_permille.get(), secs))
+        })
+        .collect();
+    let raw_reset = future
+        .iter()
+        .filter(|(used, _)| *used >= AGENT_QUOTA_EXHAUSTED_PERMILLE)
+        .map(|(_, secs)| *secs)
+        .max()
+        .or_else(|| {
+            future
+                .iter()
+                .max_by(|(used_a, secs_a), (used_b, secs_b)| {
+                    used_a.cmp(used_b).then_with(|| secs_b.cmp(secs_a))
+                })
+                .map(|(_, secs)| *secs)
+        });
+    let at = match raw_reset {
+        Some(secs) => secs.saturating_add(AGENT_QUOTA_RESET_SPARE_SECS),
+        None => now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS),
+    };
+    let at = at.clamp(
+        now_secs.saturating_add(1),
+        now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX),
+    );
+    assert!(at > now_secs, "an agent quota wait ends after it starts");
+    at
 }
 
 fn unix_now_secs() -> u64 {
@@ -10866,5 +11036,181 @@ mod tests {
         assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
         let resumed = lune_waits::heard("resumed check worker finishes", &h.worker_rx);
         drop(resumed);
+    }
+
+    #[test]
+    fn agent_quota_resets_at_reads_exhausted_windows_cached_claude_and_bounds_fallback() {
+        let now = 1_700_000_000u64;
+        let window = |label: &str, used_permille: u32, resets_at: i64| api::UsageWindow {
+            label: label.to_owned(),
+            used_permille,
+            resets_at: Some(prost_types::Timestamp {
+                seconds: resets_at,
+                nanos: 0,
+            }),
+        };
+        let agent_with = |harness: api::Harness, windows: Vec<api::UsageWindow>| api::Agent {
+            runs_in: harness.into(),
+            telemetry: Some(api::AgentTelemetry {
+                usage: Some(api::AgentUsage {
+                    windows,
+                    session_cost_micro_usd: None,
+                }),
+                ..api::AgentTelemetry::default()
+            }),
+            ..api::Agent::default()
+        };
+
+        let claude_5h = agent_with(
+            api::Harness::ClaudeCode,
+            vec![
+                window("5h", 1000, (now + 1_800) as i64),
+                window("7d", 400, (now + 3 * 86_400) as i64),
+            ],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[claude_5h], None, now),
+            now + 1_800 + AGENT_QUOTA_RESET_SPARE_SECS
+        );
+
+        let claude_both = agent_with(
+            api::Harness::ClaudeCode,
+            vec![
+                window("5h", 1000, (now + 1_800) as i64),
+                window("7d", 980, (now + 2 * 86_400) as i64),
+            ],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[claude_both], None, now),
+            now + 2 * 86_400 + AGENT_QUOTA_RESET_SPARE_SECS
+        );
+
+        let cached = AgentUsage::new(
+            vec![lune_protocol::telemetry::UsageWindow {
+                label: lune_protocol::telemetry::TelemetryText::parse("5h").unwrap(),
+                used_permille: lune_protocol::telemetry::UsedPermille::try_new(1000).unwrap(),
+                resets_at: Some(UNIX_EPOCH + Duration::from_secs(now + 2_400)),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[], Some(&cached), now),
+            now + 2_400 + AGENT_QUOTA_RESET_SPARE_SECS
+        );
+
+        let codex = agent_with(
+            api::Harness::Codex,
+            vec![window("5h", 960, (now + 3_600) as i64)],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::Codex, &[codex], Some(&cached), now),
+            now + 3_600 + AGENT_QUOTA_RESET_SPARE_SECS
+        );
+
+        let agy = agent_with(
+            api::Harness::Antigravity,
+            vec![window("5h", 1000, (now + 7_200) as i64)],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::Antigravity, &[agy], None, now),
+            now + 7_200 + AGENT_QUOTA_RESET_SPARE_SECS
+        );
+
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::Codex, &[], None, now),
+            now + AGENT_QUOTA_FALLBACK_WAIT_SECS
+        );
+
+        let absurd = agent_with(
+            api::Harness::ClaudeCode,
+            vec![window("7d", 1000, (now + 30 * 86_400) as i64)],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[absurd], None, now),
+            now + AGENT_QUOTA_WAIT_SECS_MAX
+        );
+    }
+
+    #[test]
+    fn agent_quota_pause_auto_resumes_on_tick_after_reset_and_survives_restart() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        let failure = Some(StepFailure::Said(StepSaid::folded(
+            "5-hour limit reached ∙ resets 3pm",
+        )));
+        h.actor
+            .handle_terminal_exited(step_view, TerminalExit::Code(1), failure, &h.worker_tx);
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Unread)
+        );
+
+        let now_secs = unix_now_secs();
+        let reset_at = now_secs + 600;
+        let gen_id = h.actor.current_generation(wt(1));
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: gen_id,
+                report: WorkerReport::PrPoll(Some(FlowEvent::AgentQuotaLimitRead {
+                    resets_at_secs: reset_at,
+                })),
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+        h.actor.flush_dirty();
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Resets { at_secs: reset_at })
+        );
+
+        let reloaded = h.actor.store.load().unwrap().registry;
+        assert_eq!(
+            reloaded.get(wt(1)).and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Resets { at_secs: reset_at })
+        );
+
+        h.actor.tick_at(reset_at - 1, &h.worker_tx);
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Resets { at_secs: reset_at })
+        );
+
+        h.actor.tick_at(reset_at, &h.worker_tx);
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            None
+        );
+        assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
     }
 }

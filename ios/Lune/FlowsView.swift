@@ -12,7 +12,8 @@ private enum FlowGroup: String, CaseIterable {
 extension FlowEntry {
     fileprivate var group: FlowGroup {
         switch flow.state {
-        case .paused, .waitingForGithub, .waitingInteractive, .confirmMerge: .needsYou
+        case .paused, .waitingForGithub, .waitingForAgentQuota, .waitingInteractive, .confirmMerge:
+            .needsYou
         case .running: .running
         case .landing: .landing
         case .queued: .queued
