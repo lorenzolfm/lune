@@ -2212,7 +2212,7 @@ fn a_new_project_is_made_with_wt_in_lune_here_and_on_another_machine() {
             "[user]\nname = t\nemail = t@t\n[core]\nhooksPath = ~/.hooks\n",
         )
         .unwrap();
-        let mut daemon = host.vars().command(LUNED);
+        let mut daemon = host.vars().command(&LUNED);
         daemon.env("GIT_CONFIG_GLOBAL", config);
         start_as(daemon).unwrap()
     };
@@ -3754,7 +3754,7 @@ fn r_keeps_the_git_config_of_the_daemon_s_environment() {
     let (up, bare) = (scratch.join("up"), clone.join(".bare"));
     let ssh = git_said(&bare, &["config", "core.sshCommand"]);
     git(&bare, &["config", "--unset", "core.sshCommand"]);
-    let mut luned = host.vars().command(LUNED);
+    let mut luned = host.vars().command(&LUNED);
     luned
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "core.sshCommand")
@@ -4281,7 +4281,7 @@ fn a_worktree_where_a_pull_request_s_would_go_is_taken_off_its_head_branch() {
             refused.message().ends_with("feat is already present"),
             "{refused:?}"
         );
-        let mut luned = far.vars().command(LUNED);
+        let mut luned = far.vars().command(&LUNED);
         luned::local_git(&mut luned);
         let made = luned
             .args(["worktree", "--repo"])

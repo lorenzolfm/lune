@@ -1,0 +1,32 @@
+id: built-paths-through-lune-waits
+snapshots:
+  "const LUNED: &str = env!(\"CARGO_BIN_EXE_luned\");":
+    labels:
+    - source: "\"CARGO_BIN_EXE_luned\""
+      style: primary
+      start: 25
+      end: 46
+  "fn f() { let lune = env::var(\"CARGO_BIN_EXE_lune\"); }":
+    labels:
+    - source: "\"CARGO_BIN_EXE_lune\""
+      style: primary
+      start: 29
+      end: 49
+  "fn f() { let lune = option_env!(\"CARGO_BIN_EXE_lune\"); }":
+    labels:
+    - source: "\"CARGO_BIN_EXE_lune\""
+      style: primary
+      start: 32
+      end: 52
+  "fn f() { let root = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\"); }":
+    labels:
+    - source: "\"CARGO_MANIFEST_DIR\""
+      style: primary
+      start: 35
+      end: 55
+  "fn f() { let scratch = tempfile::tempdir_in(env!(\"CARGO_TARGET_TMPDIR\")); }":
+    labels:
+    - source: "\"CARGO_TARGET_TMPDIR\""
+      style: primary
+      start: 49
+      end: 70

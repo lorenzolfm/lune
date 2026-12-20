@@ -66,20 +66,22 @@ use crate::api::{
     ListForwardsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
     ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
     ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NewProjectRequest,
-    NewProjectResponse, NoteInputRequest, OpenForwardRequest, OpenForwardResponse,
-    OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse, PostPullAckRequest,
-    PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest,
-    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    ListResumeRequest, ListResumeResponse, ListSessionsRequest, ListSessionsResponse,
+    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
+    MakeWorktreeResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest,
+    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
+    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
     RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SendInputRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WaitingResponse, WatchReviewRequest,
+    ReportFlowStepResponse, SayRequest, SearchSessionsRequest, SearchSessionsResponse,
+    SendInputRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse,
+    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
+    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
+    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -107,7 +109,8 @@ use crate::{
     agent, agent_defaults, agy, builds, checks, claude, claude_status, client, codex,
     custom_agents, devices, discovery, eza, fetches, flows, git, github, journal, keeps, log,
     machine, needs, orchestrators, owns, pi, ports, printed, program, projects, release, remote,
-    repositories, review_watch, skills, state, tailnet, talk, terminate, topics, watch, work,
+    repositories, review_watch, sessions, skills, state, tailnet, talk, terminate, topics, watch,
+    work,
 };
 
 mod over_tailnet;
@@ -439,6 +442,7 @@ pub async fn serve(
         cloning: Arc::default(),
         ack_posts: Arc::default(),
         forwards,
+        sessions: Arc::default(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -849,6 +853,7 @@ struct Host {
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
     ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
+    sessions: Arc<Mutex<sessions::SessionIndex>>,
 }
 
 const ACK_POSTS_MAX: usize = 64;
@@ -1314,6 +1319,46 @@ impl Daemon for Host {
             ends,
             typed_ends,
             unread,
+        }))
+    }
+
+    async fn list_sessions(
+        &self,
+        request: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        let mut asked = request.into_inner();
+        let on = asked.on.take();
+        let parsed = sessions::ListRequest::of_api(&asked).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.list_sessions(asked).await;
+        }
+        let page = self
+            .indexed(move |index, folders, context| index.list_sessions(folders, context, &parsed))
+            .await?;
+        Ok(Response::new(ListSessionsResponse {
+            sessions: page.to_api(),
+            truncated: page.truncated,
+        }))
+    }
+
+    async fn search_sessions(
+        &self,
+        request: Request<SearchSessionsRequest>,
+    ) -> Result<Response<SearchSessionsResponse>, Status> {
+        let mut asked = request.into_inner();
+        let on = asked.on.take();
+        let parsed = sessions::SearchRequest::of_api(&asked).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.search_sessions(asked).await;
+        }
+        let page = self
+            .indexed(move |index, folders, context| {
+                index.search_sessions(folders, context, &parsed)
+            })
+            .await?;
+        Ok(Response::new(SearchSessionsResponse {
+            sessions: page.to_api(),
+            truncated: page.truncated,
         }))
     }
 
@@ -4068,6 +4113,54 @@ fn terminal_named(
 }
 
 impl Host {
+    async fn indexed(
+        &self,
+        read: impl FnOnce(
+            &mut sessions::SessionIndex,
+            &transcripts::Folders,
+            &sessions::ProjectContext,
+        ) -> sessions::SessionsPage
+        + Send
+        + 'static,
+    ) -> Result<sessions::SessionsPage, Status> {
+        let context = self.session_context().await?;
+        let folders = self.folders.clone();
+        let index = Arc::clone(&self.sessions);
+        let page = blocking(move || {
+            let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
+            read(&mut index, &folders, &context)
+        })
+        .await?;
+        Ok(page)
+    }
+
+    async fn session_context(&self) -> Result<sessions::ProjectContext, CoreError> {
+        let local = self.host_local().await?.into_local();
+        let worktrees = match &*local.projects {
+            api::projects::Held::Kept(kept) => kept
+                .projects
+                .iter()
+                .flat_map(|project| {
+                    let worktrees = match &project.holds {
+                        Some(api::project::Holds::Folder(own)) => std::slice::from_ref(own),
+                        Some(api::project::Holds::Clone(clone)) => &clone.worktrees[..],
+                        None => &[],
+                    };
+                    worktrees.iter().filter_map(move |worktree| {
+                        sessions::KnownWorktree::of_api(project, worktree)
+                    })
+                })
+                .collect(),
+            api::projects::Held::Unkept(_) => Vec::new(),
+        };
+        let agents = self.ask(Command::AllAgents).await?;
+        let live = agents
+            .into_iter()
+            .filter_map(|agent| Some((agent.harness, agent.session_id?.as_str().to_owned())))
+            .collect();
+        Ok(sessions::ProjectContext { worktrees, live })
+    }
+
     fn counted<S>(&self, stream: S) -> Counted<S::Item>
     where
         S: Stream + Send + 'static,
@@ -4715,6 +4808,7 @@ mod tests {
                 cloning: Arc::default(),
                 ack_posts: Arc::default(),
                 forwards,
+                sessions: Arc::default(),
             }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5104,6 +5198,7 @@ mod tests {
             cloning: Arc::default(),
             ack_posts: Arc::default(),
             forwards,
+            sessions: Arc::default(),
         };
         let far = || {
             Some(On {

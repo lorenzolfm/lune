@@ -262,7 +262,7 @@ mod tests {
     }
 
     fn dev_s_lune_folder() -> String {
-        let nix = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nix/dev/installed.nix");
+        let nix = lune_waits::built::crate_dir().join("../../nix/dev/installed.nix");
         let nix =
             fs::read_to_string(nix).expect("dev's shell is in the source, as the build has it");
         let (head, tail) = ("    lune_folder() {\n", "\n    }\n");

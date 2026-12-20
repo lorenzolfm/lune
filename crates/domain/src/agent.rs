@@ -139,6 +139,15 @@ impl Harness {
     }
 
     #[must_use]
+    pub fn resume_argv(self, session_id: &str) -> Vec<String> {
+        vec![
+            self.program().to_owned(),
+            self.resumes().to_owned(),
+            session_id.to_owned(),
+        ]
+    }
+
+    #[must_use]
     pub const fn skip_permissions(self) -> Option<&'static str> {
         match self {
             Harness::ClaudeCode | Harness::Antigravity => Some("--dangerously-skip-permissions"),
@@ -1621,5 +1630,20 @@ mod tests {
         assert!(TopicSource::TerminalTitle.unread_why().is_some());
         assert!(!TopicSource::No { why: "" }.gap_explained());
         assert!(!TopicSource::No { why: "   \t\n" }.gap_explained());
+    }
+
+    #[test]
+    fn each_harness_builds_its_resume_argv() {
+        let id = "019a0000-0000-7000-8000-000000000001";
+        assert_eq!(
+            Harness::ClaudeCode.resume_argv(id),
+            vec!["claude", "--resume", id]
+        );
+        assert_eq!(
+            Harness::Antigravity.resume_argv(id),
+            vec!["agy", "--resume", id]
+        );
+        assert_eq!(Harness::Pi.resume_argv(id), vec!["pi", "--session", id]);
+        assert_eq!(Harness::Codex.resume_argv(id), vec!["codex", "resume", id]);
     }
 }

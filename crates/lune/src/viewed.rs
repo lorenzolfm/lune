@@ -13,7 +13,7 @@ use lune_diff::viewer::CommentBuffer;
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    Arranged, Grouped, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
+    Arranged, Dir, Grouped, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
 };
 use lune_protocol::ReadRowsCount;
 use lune_protocol::copy::{CatalogEntry, PaneState, ServiceState, format as copy_format};
@@ -3199,6 +3199,7 @@ impl Viewed {
             FocusAsked::Go(_)
             | FocusAsked::Tab(_)
             | FocusAsked::Open { .. }
+            | FocusAsked::OpenIn { .. }
             | FocusAsked::Close(_)
             | FocusAsked::Focus(_) => WaitKind::Focus,
         };
@@ -3378,6 +3379,11 @@ impl Viewed {
             Placing::Tab => Beside::Tab,
         };
         self.ask_focus(FocusAsked::Open { beside, opens });
+    }
+
+    pub fn open_in(&mut self, folder: Dir, opens: Opens) {
+        self.mark_opening();
+        self.ask_focus(FocusAsked::OpenIn { folder, opens });
     }
 
     pub fn step_tab(&mut self, order: Order) {

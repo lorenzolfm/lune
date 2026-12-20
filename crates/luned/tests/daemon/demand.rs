@@ -18,10 +18,11 @@ use luned::api::{
     FileIssueResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
     KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
     KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse,
-    PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse,
-    RebaseRequest, RebaseResponse, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
-    WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListSessionsRequest, ListSessionsResponse,
+    ListSkillsRequest, ListSkillsResponse, PasteRequest, PasteResponse, PruneRequest,
+    PruneResponse, PrunesRequest, PrunesResponse, RebaseRequest, RebaseResponse,
+    SearchSessionsRequest, SearchSessionsResponse, TranscriptEndsRequest, TranscriptEndsResponse,
+    WaitingRequest, WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
 };
 use luned::{ALONE, Claim, DRAIN, SWEEP, folder, release};
 use prost::Message as _;
@@ -231,8 +232,9 @@ fn lune_info_says_luned_runs_older_than_installed_and_lune_update_restarts_it_on
     let installed = host.bin().join("luned");
     let says = format!(
         "if [ \"$1\" = --version ]; then echo 'luned 99.0.0'; exit 0; fi\n\
-         echo \"$@\" >> '{}'\nexec '{LUNED}' \"$@\"\n",
-        host.bin().join("started").display()
+         echo \"$@\" >> '{}'\nexec '{luned}' \"$@\"\n",
+        host.bin().join("started").display(),
+        luned = LUNED.as_str()
     );
     shared_script(&installed, &says);
     let first = watch(&host, Path::new(LUNE.as_str()));
@@ -273,7 +275,7 @@ fn lune_info_says_luned_runs_older_than_installed_and_lune_update_restarts_it_on
 fn lune_starts_a_fresh_daemon_in_the_place_of_one_that_aborted() {
     let host = Host::new();
     let mut undumped = host.vars().command("sh");
-    undumped.args(["-c", "ulimit -c 0 && exec \"$0\"", LUNED]);
+    undumped.args(["-c", "ulimit -c 0 && exec \"$0\"", &LUNED]);
     let mut aborted = start_as(undumped).unwrap();
     let aborting = Pid::from_raw(i32::try_from(aborted.pid()).unwrap()).unwrap();
     rustix::process::kill_process(aborting, Signal::ABORT).unwrap();
@@ -306,8 +308,9 @@ fn lunes_that_start_a_daemon_at_once_reach_the_same_one() {
          \x20   sleep 0.01\n\
          \x20   waited=$((waited + 1))\n\
          done\n\
-         exec '{LUNED}' \"$@\"\n",
-        spawned = spawned.display()
+         exec '{luned}' \"$@\"\n",
+        spawned = spawned.display(),
+        luned = LUNED.as_str()
     );
     script(&elsewhere.path().join("luned"), &stand_in);
     let lune = elsewhere.path().join("lune");
@@ -343,9 +346,10 @@ fn a_lune_whose_daemon_finds_the_folder_held_waits_for_it() {
         elsewhere.path().join("spawned"),
     );
     let stand_in = format!(
-        "echo >> '{}'\nwhile [ -e '{}' ]; do sleep 0.01; done\nexec '{LUNED}' \"$@\"\n",
+        "echo >> '{}'\nwhile [ -e '{}' ]; do sleep 0.01; done\nexec '{luned}' \"$@\"\n",
         spawned.display(),
-        hold.display()
+        hold.display(),
+        luned = LUNED.as_str()
     );
     script(&elsewhere.path().join("luned"), &stand_in);
     fs::write(&hold, "").unwrap();
@@ -527,9 +531,10 @@ fn a_lune_whose_luned_is_stopped_with_none_in_its_place_starts_another() {
     let spawned = elsewhere.path().join("spawned");
     let stand_in = format!(
         "echo $$ >> '{0}'\n\
-         [ $(wc -l < '{0}') -gt 1 ] && exec '{LUNED}' \"$@\"\n\
+         [ $(wc -l < '{0}') -gt 1 ] && exec '{luned}' \"$@\"\n\
          echo 'luned: listening on it' >&2\nkill -TERM $$\n",
-        spawned.display()
+        spawned.display(),
+        luned = LUNED.as_str()
     );
     script(&elsewhere.path().join("luned"), &stand_in);
     let lune = elsewhere.path().join("lune");
@@ -579,8 +584,9 @@ fn lune_starts_the_luned_beside_it_or_else_the_one_on_the_path() {
     let started = elsewhere.path().join("started");
     let stand_in = |name: &str| {
         format!(
-            "echo {name} >> '{}'\nexec '{LUNED}' \"$@\"\n",
-            started.display()
+            "echo {name} >> '{}'\nexec '{luned}' \"$@\"\n",
+            started.display(),
+            luned = LUNED.as_str()
         )
     };
     script(&elsewhere.path().join("luned"), &stand_in("beside"));
@@ -678,7 +684,7 @@ fn lune_watch_replaces_a_daemon_of_no_level_only_with_a_newer_stamp() {
 #[test]
 fn lune_and_luned_say_their_build_alike() {
     lune_protocol::stamp!();
-    for (program, name) in [(LUNE.as_str(), "lune"), (LUNED, "luned")] {
+    for (program, name) in [(LUNE.as_str(), "lune"), (LUNED.as_str(), "luned")] {
         let said = Command::new(program).arg("--version").output().unwrap();
         assert!(said.status.success(), "{name} --version failed");
         assert_eq!(
@@ -1299,6 +1305,20 @@ impl Daemon for StandIn {
         _: Request<TranscriptEndsRequest>,
     ) -> Result<Response<TranscriptEndsResponse>, Status> {
         Err(Status::unimplemented("a stand-in reads no transcripts"))
+    }
+
+    async fn list_sessions(
+        &self,
+        _: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no sessions"))
+    }
+
+    async fn search_sessions(
+        &self,
+        _: Request<SearchSessionsRequest>,
+    ) -> Result<Response<SearchSessionsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in searches no sessions"))
     }
 
     async fn waiting(

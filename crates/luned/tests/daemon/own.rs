@@ -8,7 +8,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
 use hyper_util::rt::TokioIo;
-use lune_waits::{Awaited, Span, awaited, eventually, eventually_showing};
+use lune_waits::{Awaited, Span, awaited, built, eventually, eventually_showing};
 use luned::mux::own::api::mux_client::MuxClient;
 use luned::mux::own::api::{self as mux_api, InfoRequest, InfoResponse, ListRequest, Listing};
 use luned::mux::own::server;
@@ -28,7 +28,7 @@ use tonic::transport::{Channel, Endpoint, Server, Uri};
 use tonic_prost::ProstCodec;
 
 use crate::demand::{self, says};
-use crate::host::{Daemon, Host, LUNE, LUNED, Running, Slot, script, start, start_as};
+use crate::host::{Daemon, Host, LUNE, LUNED, Running, Slot, scratch, script, start, start_as};
 
 const STAND_IN_MUX: &str = "LUNE_TEST_STAND_IN_MUX_FOLDER";
 
@@ -39,12 +39,12 @@ const LOCK: &str = "mux.lock";
 const WAITS: [&str; 2] = ["sleep", "600"];
 
 pub fn built_server() -> PathBuf {
-    let program = Path::new(LUNED).with_file_name("lune-mux");
+    let program = Path::new(&*LUNED).with_file_name("lune-mux");
     let shown = program.display();
     let rebuild = "dev test builds it, and so does cargo build -p lune-mux";
     let built = fs::metadata(&program).and_then(|it| it.modified());
     let built = built.unwrap_or_else(|error| panic!("{shown}: {error}: {rebuild}"));
-    let root = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let root = fs::canonicalize(built::crate_dir().join("../..")).unwrap();
     let mut sources = Vec::new();
     let built_from = [
         "crates/mux/src",
@@ -480,8 +480,8 @@ impl Owned {
 }
 
 pub fn beside_a_stand_in_mux(says: &str) -> TempDir {
-    let beside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    fs::hard_link(LUNED, beside.path().join("luned")).unwrap();
+    let beside = tempfile::tempdir_in(scratch()).unwrap();
+    fs::hard_link(&*LUNED, beside.path().join("luned")).unwrap();
     let test = env::current_exe().unwrap();
     let test = test.display();
     let runs = format!(

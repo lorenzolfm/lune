@@ -122,7 +122,7 @@ pub fn merged(number: u32, head: &str, author: &str) -> serde_json::Value {
 }
 
 pub fn serving(host: &Host, dir: &Path) -> (Daemon, u64) {
-    serving_as(host, dir, host.vars().command(LUNED))
+    serving_as(host, dir, host.vars().command(&LUNED))
 }
 
 fn serving_as(host: &Host, dir: &Path, luned: Command) -> (Daemon, u64) {
@@ -751,7 +751,7 @@ fn a_plan_does_not_need_the_directory_it_runs_in() {
     host.gh.open("one", &merged(1, &head, "me"));
     let gone = scratch.join("gone");
     fs::create_dir(&gone).unwrap();
-    let mut from_there = host.vars().command(LUNED);
+    let mut from_there = host.vars().command(&LUNED);
     from_there.current_dir(&gone);
     let main = repository.at("main").display().to_string();
     let _serving = serving_as(&host, &repository.at("main"), from_there);
@@ -809,7 +809,7 @@ fn a_plan_keeps_each_worktree_a_lune_runs_from_and_not_luned_s() {
     host.gh.open("one", &merged(1, &head, "me"));
     let head = repository.pushed("two");
     host.gh.open("two", &merged(2, &head, "me"));
-    let mut from_one = host.vars().command(LUNED);
+    let mut from_one = host.vars().command(&LUNED);
     from_one.current_dir(repository.at("one"));
     let _serving = serving_as(&host, &repository.at("main"), from_one);
 

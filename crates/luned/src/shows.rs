@@ -5,7 +5,7 @@ use std::pin::pin;
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Arranged, Opens, Size, ViewId, WorktreeId};
+use lune_domain::projects::{Arranged, Dir, Opens, Size, ViewId, WorktreeId};
 use lune_domain::projects::{FRAME_CELLS, LAYOUT_VIEWS_MAX};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::StreamExt as _;
@@ -611,6 +611,10 @@ pub enum FocusAsked {
         beside: Beside,
         opens: Opens,
     },
+    OpenIn {
+        folder: Dir,
+        opens: Opens,
+    },
     Welcome,
     Review,
     Findings,
@@ -684,6 +688,10 @@ impl Outgoing {
                         let (beside, opens) = (Some(beside), Some(opens.to_api()));
                         Event::Open(show_request::Open { beside, opens })
                     }
+                    FocusAsked::OpenIn { folder, opens } => Event::OpenIn(show_request::OpenIn {
+                        folder: folder.to_string(),
+                        opens: Some(opens.to_api()),
+                    }),
                     FocusAsked::Welcome => Event::Welcome(()),
                     FocusAsked::Review => Event::Review(()),
                     FocusAsked::Findings => Event::Findings(()),

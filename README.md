@@ -498,7 +498,7 @@ ready-for-review pull request runs the `x86_64-linux` ones, and merging to
 `main` requires `garimpo / all`. Pushes to `main` repeat the
 checks and build the `luned` package for Garimpo's cache on `x86_64-linux` and
 `aarch64-darwin`. On a Mac that takes one job at a time, `macos` builds the
-package and runs the daemon tests in one step so Garimpo only caches the
+package and runs the tests in one step so Garimpo only caches the
 package if the tests pass. The `ios` step builds the simulator app on the same
 Mac, for pull requests and pushes to `main` that change its inputs. No CI runs
 the `aarch64-linux` tests.
@@ -520,7 +520,7 @@ dev fmt --check      # check Rust, Nix, and Proto formatting (`dev fmt` fixes it
 dev install          # build this checkout into ~/.cargo/bin, and end luned for lune to start yours
 dev test             # the tests, on nextest
 dev clippy && dev lint
-nix build .#checks.<system>.luned  # build and test the daemon for your platform
+nix build .#packages.<system>.tests  # every test for your platform, as CI runs them
 dev ios              # build the iOS simulator app on macOS
 dev ci               # check `garimpo / all`, and the release build on main
 ```

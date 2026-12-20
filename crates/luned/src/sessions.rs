@@ -1,0 +1,1428 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::num::NonZeroU32;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use lune_domain::agent::Harness;
+use lune_domain::projects::{Dir, ProjectId, WorktreeId};
+use prost_types::Timestamp;
+
+use crate::api;
+use crate::log;
+use crate::transcripts::{
+    AgyWorkspaces, Folders, SessionFile, SessionId, TITLE_CHARS, TranscriptHarness, extract_line,
+    one_line,
+};
+
+pub const SESSIONS_LIMIT_DEFAULT: u32 = 50;
+pub const SESSIONS_LIMIT_MAX: u32 = 200;
+pub const SESSIONS_SCAN_MAX: usize = 1024;
+pub const SESSION_CACHE_MAX: usize = 2048;
+pub const METADATA_HEAD_BYTES: u64 = 128 * 1024;
+pub const METADATA_TAIL_BYTES: u64 = 128 * 1024;
+pub const SEARCH_FILE_BYTES_MAX: u64 = 1024 * 1024;
+pub const SEARCH_TOTAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+pub const SCAN_TIME_BUDGET: Duration = Duration::from_millis(1500);
+pub const SNIPPET_CHARS_MAX: usize = 180;
+pub const PROMPT_CHARS_MAX: usize = 240;
+pub const REPLY_CHARS_MAX: usize = 240;
+pub const QUERY_BYTES_MAX: usize = 512;
+
+const _: () = assert!(SESSIONS_LIMIT_DEFAULT > 0);
+const _: () = assert!(SESSIONS_LIMIT_DEFAULT <= SESSIONS_LIMIT_MAX);
+const _: () = assert!(SESSIONS_SCAN_MAX >= SESSIONS_LIMIT_MAX as usize);
+const _: () = assert!(SESSION_CACHE_MAX >= SESSIONS_SCAN_MAX);
+const _: () = assert!(METADATA_HEAD_BYTES > 0);
+const _: () = assert!(METADATA_TAIL_BYTES > 0);
+const _: () = assert!(SEARCH_FILE_BYTES_MAX > 0);
+const _: () = assert!(SEARCH_TOTAL_BYTES_MAX >= SEARCH_FILE_BYTES_MAX);
+const _: () = assert!(SNIPPET_CHARS_MAX > 16);
+const _: () = assert!(QUERY_BYTES_MAX > 0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionScope {
+    Workspace(Dir),
+    Project(Dir),
+    All,
+}
+
+impl SessionScope {
+    #[must_use]
+    pub fn to_api(&self) -> api::SessionScope {
+        use api::session_scope::Within;
+        let within = match self {
+            SessionScope::Workspace(dir) => Within::WorkspaceDir(dir.to_string()),
+            SessionScope::Project(dir) => Within::ProjectDir(dir.to_string()),
+            SessionScope::All => Within::All(()),
+        };
+        api::SessionScope {
+            within: Some(within),
+        }
+    }
+
+    pub fn of_api(raw: Option<api::SessionScope>) -> Result<SessionScope, String> {
+        use api::session_scope::Within;
+        match raw.and_then(|raw| raw.within) {
+            None => Err("it says no scope".to_owned()),
+            Some(Within::All(())) => Ok(SessionScope::All),
+            Some(Within::WorkspaceDir(dir)) => Dir::parse_normalized(&dir)
+                .map(SessionScope::Workspace)
+                .map_err(|why| format!("workspace_dir: {why}")),
+            Some(Within::ProjectDir(dir)) => Dir::parse_normalized(&dir)
+                .map(SessionScope::Project)
+                .map_err(|why| format!("project_dir: {why}")),
+        }
+    }
+
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            SessionScope::Workspace(_) => "Workspace",
+            SessionScope::Project(_) => "Project",
+            SessionScope::All => "All",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryTerm {
+    Keyword(String),
+    Phrase(String),
+}
+
+impl QueryTerm {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            QueryTerm::Keyword(text) | QueryTerm::Phrase(text) => text.as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    terms: Vec<QueryTerm>,
+}
+
+impl Query {
+    pub fn parse(raw: &str) -> Result<Query, String> {
+        if raw.len() > QUERY_BYTES_MAX {
+            return Err(format!("query exceeds {QUERY_BYTES_MAX} bytes"));
+        }
+        let mut terms = Vec::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                chars.next();
+                continue;
+            }
+            if ch == '"' {
+                chars.next();
+                let mut phrase = String::new();
+                for next in chars.by_ref() {
+                    if next == '"' {
+                        break;
+                    }
+                    phrase.push(next);
+                }
+                let normalized = plain(&phrase).to_lowercase();
+                if !normalized.is_empty() {
+                    terms.push(QueryTerm::Phrase(normalized));
+                }
+            } else {
+                let mut word = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() || next == '"' {
+                        break;
+                    }
+                    word.push(next);
+                    chars.next();
+                }
+                let normalized = plain(&word).to_lowercase();
+                if !normalized.is_empty() {
+                    terms.push(QueryTerm::Keyword(normalized));
+                }
+            }
+        }
+        Ok(Query { terms })
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    #[must_use]
+    pub fn terms(&self) -> &[QueryTerm] {
+        &self.terms
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownWorktree {
+    pub dir: Dir,
+    pub project_dir: Dir,
+    pub place: SessionPlace,
+}
+
+impl KnownWorktree {
+    #[must_use]
+    pub fn of_api(project: &api::Project, worktree: &api::Worktree) -> Option<KnownWorktree> {
+        Some(KnownWorktree {
+            dir: Dir::parse(&worktree.folder).ok()?,
+            project_dir: Dir::parse(&project.dir).ok()?,
+            place: SessionPlace {
+                worktree: WorktreeId::of(worktree.id)?,
+                worktree_name: worktree.name.clone(),
+                project: ProjectId::of(project.id)?,
+                project_name: project.name.clone(),
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProjectContext {
+    pub worktrees: Vec<KnownWorktree>,
+    pub live: HashSet<(Harness, String)>,
+}
+
+impl ProjectContext {
+    fn worktree_of(&self, dir: &Dir) -> Option<&KnownWorktree> {
+        self.worktrees
+            .iter()
+            .filter(|worktree| holds(&worktree.dir, dir))
+            .max_by_key(|worktree| worktree.dir.as_str().len())
+    }
+
+    fn project_of(&self, dir: &Dir) -> Option<(ProjectId, &Dir)> {
+        self.worktrees
+            .iter()
+            .flat_map(|worktree| {
+                [&worktree.dir, &worktree.project_dir]
+                    .map(|holder| (holder, worktree.place.project, &worktree.project_dir))
+            })
+            .filter(|(holder, ..)| holds(holder, dir))
+            .max_by_key(|(holder, ..)| holder.as_str().len())
+            .map(|(_, project, project_dir)| (project, project_dir))
+    }
+
+    fn fitting<'a>(&'a self, scope: &'a SessionScope) -> Fitting<'a> {
+        match scope {
+            SessionScope::All => Fitting::All,
+            SessionScope::Workspace(dir) => match self.worktree_of(dir) {
+                Some(worktree) => Fitting::Worktree(worktree.place.worktree),
+                None => Fitting::Below(dir),
+            },
+            SessionScope::Project(dir) => match self.project_of(dir) {
+                Some((project, dir)) => Fitting::Project { project, dir },
+                None => Fitting::Below(dir),
+            },
+        }
+    }
+
+    fn fits(&self, fitting: &Fitting<'_>, cwd: Option<&Dir>) -> bool {
+        if matches!(fitting, Fitting::All) {
+            return true;
+        }
+        let Some(cwd) = cwd else {
+            return false;
+        };
+        let place = self.worktree_of(cwd).map(|worktree| &worktree.place);
+        match fitting {
+            Fitting::All => true,
+            Fitting::Worktree(id) => place.is_some_and(|place| place.worktree == *id),
+            Fitting::Project { project, dir } => {
+                place.map_or_else(|| holds(dir, cwd), |place| place.project == *project)
+            }
+            Fitting::Below(dir) => holds(dir, cwd),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Fitting<'a> {
+    All,
+    Worktree(WorktreeId),
+    Project { project: ProjectId, dir: &'a Dir },
+    Below(&'a Dir),
+}
+
+fn holds(dir: &Dir, folder: &Dir) -> bool {
+    dir.below(folder).is_some()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPlace {
+    pub worktree: WorktreeId,
+    pub worktree_name: String,
+    pub project: ProjectId,
+    pub project_name: String,
+}
+
+impl SessionPlace {
+    fn to_api(&self) -> api::session_summary::Place {
+        api::session_summary::Place {
+            worktree: self.worktree.get(),
+            worktree_name: self.worktree_name.clone(),
+            project: self.project.get(),
+            project_name: self.project_name.clone(),
+        }
+    }
+
+    fn of_api(raw: api::session_summary::Place) -> Result<SessionPlace, String> {
+        Ok(SessionPlace {
+            worktree: WorktreeId::of(raw.worktree).ok_or("a session in worktree 0")?,
+            worktree_name: raw.worktree_name,
+            project: ProjectId::of(raw.project).ok_or("a session in project 0")?,
+            project_name: raw.project_name,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionMatch {
+    pub count: NonZeroU32,
+    pub snippet: String,
+}
+
+impl SessionMatch {
+    fn to_api(&self) -> api::session_summary::Matched {
+        api::session_summary::Matched {
+            count: self.count.get(),
+            snippet: self.snippet.clone(),
+        }
+    }
+
+    fn of_api(raw: api::session_summary::Matched) -> Result<SessionMatch, String> {
+        Ok(SessionMatch {
+            count: NonZeroU32::new(raw.count).ok_or("a session matched 0 times")?,
+            snippet: raw.snippet,
+        })
+    }
+
+    #[must_use]
+    pub fn hits(&self) -> String {
+        match self.count.get() {
+            1 => "1 hit".to_owned(),
+            count => format!("{count} hits"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub session_id: SessionId,
+    pub harness: Harness,
+    pub cwd: Option<Dir>,
+    pub title: Option<String>,
+    pub first_prompt: Option<String>,
+    pub latest_reply: Option<String>,
+    pub last_activity: SystemTime,
+    pub matched: Option<SessionMatch>,
+    pub place: Option<SessionPlace>,
+    pub live: bool,
+}
+
+impl SessionSummary {
+    #[must_use]
+    pub fn to_api(&self) -> api::SessionSummary {
+        api::SessionSummary {
+            session_id: self.session_id.as_str().to_owned(),
+            harness: self.harness.to_api().into(),
+            cwd: self.cwd.as_ref().map(Dir::to_string),
+            title: self.title.clone(),
+            first_prompt: self.first_prompt.clone(),
+            latest_reply: self.latest_reply.clone(),
+            last_activity: Some(Timestamp::from(self.last_activity)),
+            live: self.live,
+            matched: self.matched.as_ref().map(SessionMatch::to_api),
+            place: self.place.as_ref().map(SessionPlace::to_api),
+        }
+    }
+
+    pub fn of_api(raw: api::SessionSummary) -> Result<SessionSummary, String> {
+        let session_id = SessionId::parse(&raw.session_id)
+            .ok_or_else(|| format!("invalid session id {:?}", raw.session_id))?;
+        let last_activity = raw
+            .last_activity
+            .ok_or("a session says no last activity")?
+            .try_into()
+            .map_err(|error| format!("a session's last activity: {error}"))?;
+        Ok(SessionSummary {
+            session_id,
+            harness: Harness::said(Some(raw.harness))?,
+            cwd: raw.cwd.as_deref().map(Dir::parse).transpose()?,
+            title: raw.title,
+            first_prompt: raw.first_prompt,
+            latest_reply: raw.latest_reply,
+            last_activity,
+            matched: raw.matched.map(SessionMatch::of_api).transpose()?,
+            place: raw.place.map(SessionPlace::of_api).transpose()?,
+            live: raw.live,
+        })
+    }
+
+    #[must_use]
+    pub fn display_title(&self) -> String {
+        self.title
+            .clone()
+            .or_else(|| plain_line(self.first_prompt.as_deref()?, TITLE_CHARS))
+            .unwrap_or_else(|| self.session_id.as_str().to_owned())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRequest {
+    pub scope: SessionScope,
+    pub harness: Option<Harness>,
+    pub limit: usize,
+}
+
+impl ListRequest {
+    pub fn of_api(raw: &api::ListSessionsRequest) -> Result<ListRequest, String> {
+        ListRequest::parse(raw.scope.clone(), raw.harness, raw.limit)
+    }
+
+    fn parse(
+        scope: Option<api::SessionScope>,
+        harness: Option<i32>,
+        limit: u32,
+    ) -> Result<ListRequest, String> {
+        let harness = harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()?;
+        Ok(ListRequest {
+            scope: SessionScope::of_api(scope)?,
+            harness,
+            limit: bounded_limit(limit),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchRequest {
+    pub query: Query,
+    pub list: ListRequest,
+}
+
+impl SearchRequest {
+    pub fn of_api(raw: &api::SearchSessionsRequest) -> Result<SearchRequest, String> {
+        Ok(SearchRequest {
+            query: Query::parse(&raw.query)?,
+            list: ListRequest::parse(raw.scope.clone(), raw.harness, raw.limit)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionsPage {
+    pub sessions: Vec<SessionSummary>,
+    pub truncated: bool,
+}
+
+impl SessionsPage {
+    #[must_use]
+    pub fn of_api(raw: Vec<api::SessionSummary>, truncated: bool) -> SessionsPage {
+        let mut page = SessionsPage {
+            sessions: Vec::with_capacity(raw.len()),
+            truncated,
+        };
+        for summary in raw {
+            match SessionSummary::of_api(summary) {
+                Ok(session) => page.sessions.push(session),
+                Err(why) => {
+                    log::say(&format!("a listed session is unread: {why}"));
+                    page.truncated = true;
+                }
+            }
+        }
+        page
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> Vec<api::SessionSummary> {
+        self.sessions.iter().map(SessionSummary::to_api).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionMeta {
+    cwd: Option<Dir>,
+    title: Option<String>,
+    first_prompt: Option<String>,
+    latest_reply: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    size: u64,
+    modified: SystemTime,
+    meta: SessionMeta,
+}
+
+#[derive(Debug, Default)]
+pub struct SessionIndex {
+    entries: HashMap<PathBuf, CacheEntry>,
+    agy_workspaces: AgyWorkspaces,
+}
+
+impl SessionIndex {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn cached_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn list_sessions(
+        &mut self,
+        folders: &Folders,
+        ctx: &ProjectContext,
+        req: &ListRequest,
+    ) -> SessionsPage {
+        assert!(req.limit > 0, "a list asks for at least one session");
+        let mut sessions = Vec::new();
+        let truncated = self.scan(folders, ctx, req, |file, meta| {
+            if sessions.len() >= req.limit {
+                return ControlFlow::Break(());
+            }
+            sessions.push(summary(file, meta, ctx, None));
+            ControlFlow::Continue(())
+        });
+        assert!(sessions.len() <= req.limit);
+        SessionsPage {
+            sessions,
+            truncated,
+        }
+    }
+
+    pub fn search_sessions(
+        &mut self,
+        folders: &Folders,
+        ctx: &ProjectContext,
+        req: &SearchRequest,
+    ) -> SessionsPage {
+        if req.query.is_empty() {
+            return self.list_sessions(folders, ctx, &req.list);
+        }
+        let mut bytes_left = SEARCH_TOTAL_BYTES_MAX;
+        let mut unsearched = false;
+        let mut hits: Vec<(SessionMatch, SessionSummary)> = Vec::new();
+        let stopped = self.scan(folders, ctx, &req.list, |file, meta| {
+            if bytes_left == 0 {
+                return ControlFlow::Break(());
+            }
+            let bytes_max = bytes_left.min(SEARCH_FILE_BYTES_MAX);
+            let Ok(tail) = read_tail(&file.path, bytes_max) else {
+                unsearched = true;
+                return ControlFlow::Continue(());
+            };
+            bytes_left -= tail.bytes_read;
+            match search_tail(file.harness, meta, &req.query, &tail) {
+                Some(matched) => {
+                    let found = summary(file, meta, ctx, Some(matched.clone()));
+                    hits.push((matched, found));
+                }
+                None => unsearched |= tail.cut,
+            }
+            ControlFlow::Continue(())
+        });
+        hits.sort_by(|(left_match, left), (right_match, right)| {
+            right_match
+                .count
+                .cmp(&left_match.count)
+                .then_with(|| right.last_activity.cmp(&left.last_activity))
+                .then_with(|| left.session_id.as_str().cmp(right.session_id.as_str()))
+        });
+        let over = hits.len() > req.list.limit;
+        hits.truncate(req.list.limit);
+        SessionsPage {
+            sessions: hits.into_iter().map(|(_, found)| found).collect(),
+            truncated: stopped || unsearched || over,
+        }
+    }
+
+    fn scan(
+        &mut self,
+        folders: &Folders,
+        ctx: &ProjectContext,
+        req: &ListRequest,
+        mut visit: impl FnMut(&SessionFile, &SessionMeta) -> ControlFlow<()>,
+    ) -> bool {
+        let started = Instant::now();
+        let wanted = req.harness.and_then(TranscriptHarness::of);
+        let (files, mut truncated) = folders.enumerate_sessions(wanted, SESSIONS_SCAN_MAX);
+        assert!(files.len() <= SESSIONS_SCAN_MAX);
+        self.agy_workspaces.refresh(folders);
+        let fitting = ctx.fitting(&req.scope);
+        for file in &files {
+            if started.elapsed() >= SCAN_TIME_BUDGET {
+                truncated = true;
+                break;
+            }
+            let meta = match self.meta(file) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    truncated |= error.kind() != io::ErrorKind::NotFound;
+                    continue;
+                }
+            };
+            if !ctx.fits(&fitting, meta.cwd.as_ref()) {
+                continue;
+            }
+            if visit(file, &meta).is_break() {
+                truncated = true;
+                break;
+            }
+        }
+        self.evict_if_needed();
+        truncated
+    }
+
+    fn meta(&mut self, file: &SessionFile) -> io::Result<SessionMeta> {
+        let cached = self
+            .entries
+            .get(&file.path)
+            .filter(|entry| entry.size == file.size && entry.modified == file.modified);
+        let mut meta = if let Some(entry) = cached {
+            entry.meta.clone()
+        } else {
+            let meta = extract_file_metadata(file)?;
+            let entry = CacheEntry {
+                size: file.size,
+                modified: file.modified,
+                meta: meta.clone(),
+            };
+            self.entries.insert(file.path.clone(), entry);
+            meta
+        };
+        if file.harness == TranscriptHarness::Antigravity {
+            meta.cwd = self.agy_workspaces.of(&file.session_id).cloned();
+        }
+        Ok(meta)
+    }
+
+    fn evict_if_needed(&mut self) {
+        let excess = self.entries.len().saturating_sub(SESSION_CACHE_MAX);
+        if excess > 0 {
+            let mut by_age: Vec<(SystemTime, PathBuf)> = self
+                .entries
+                .iter()
+                .map(|(path, entry)| (entry.modified, path.clone()))
+                .collect();
+            by_age.sort_unstable();
+            for (_, path) in by_age.into_iter().take(excess) {
+                self.entries.remove(&path);
+            }
+        }
+        assert!(self.entries.len() <= SESSION_CACHE_MAX);
+    }
+}
+
+fn bounded_limit(asked: u32) -> usize {
+    let limit = match asked {
+        0 => SESSIONS_LIMIT_DEFAULT,
+        asked => asked.min(SESSIONS_LIMIT_MAX),
+    };
+    usize::try_from(limit).expect("a session limit is a usize")
+}
+
+fn summary(
+    file: &SessionFile,
+    meta: &SessionMeta,
+    ctx: &ProjectContext,
+    matched: Option<SessionMatch>,
+) -> SessionSummary {
+    let harness = file.harness.harness();
+    let worktree = meta.cwd.as_ref().and_then(|cwd| ctx.worktree_of(cwd));
+    SessionSummary {
+        session_id: file.session_id.clone(),
+        harness,
+        cwd: meta.cwd.clone(),
+        title: meta.title.clone(),
+        first_prompt: meta.first_prompt.clone(),
+        latest_reply: meta.latest_reply.clone(),
+        last_activity: file.modified,
+        matched,
+        place: worktree.map(|worktree| worktree.place.clone()),
+        live: ctx
+            .live
+            .contains(&(harness, file.session_id.as_str().to_owned())),
+    }
+}
+
+fn plain(text: &str) -> String {
+    let shown: String = text
+        .chars()
+        .filter(|ch| ch.is_whitespace() || !ch.is_control())
+        .collect();
+    let words: Vec<&str> = shown.split_whitespace().collect();
+    words.join(" ")
+}
+
+fn plain_line(text: &str, chars_max: usize) -> Option<String> {
+    let line = one_line(&plain(text), chars_max);
+    (!line.is_empty()).then_some(line)
+}
+
+struct Tail {
+    text: String,
+    bytes_read: u64,
+    cut: bool,
+}
+
+fn read_tail(path: &Path, bytes_max: u64) -> io::Result<Tail> {
+    assert!(bytes_max > 0, "a tail holds at least one byte");
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(bytes_max);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(bytes_max).read_to_end(&mut bytes)?;
+    let bytes_read = u64::try_from(bytes.len()).expect("a tail's length is a u64");
+    assert!(bytes_read <= bytes_max);
+    let cut = start > 0;
+    let whole = match bytes.iter().position(|&byte| byte == b'\n') {
+        Some(end) if cut => &bytes[end + 1..],
+        _ => &bytes[..],
+    };
+    Ok(Tail {
+        text: String::from_utf8_lossy(whole).into_owned(),
+        bytes_read,
+        cut,
+    })
+}
+
+fn read_head(path: &Path, bytes_max: u64) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(bytes_max).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn extract_file_metadata(file: &SessionFile) -> io::Result<SessionMeta> {
+    let tail = read_tail(&file.path, METADATA_HEAD_BYTES + METADATA_TAIL_BYTES)?;
+    let head = if tail.cut {
+        read_head(&file.path, METADATA_HEAD_BYTES)?
+    } else {
+        String::new()
+    };
+    let mut cwd = None;
+    let mut title = None;
+    let mut first_prompt = None;
+    let mut latest_reply = None;
+    for line in head.lines().chain(tail.text.lines()) {
+        let extracted = extract_line(file.harness, line);
+        cwd = cwd.or(extracted.cwd);
+        title = extracted.title.or(title);
+        if first_prompt.is_none() {
+            first_prompt = extracted
+                .user_text
+                .and_then(|prompt| plain_line(&prompt, PROMPT_CHARS_MAX));
+        }
+        let reply = extracted
+            .assistant_text
+            .and_then(|reply| plain_line(&reply, REPLY_CHARS_MAX));
+        latest_reply = reply.or(latest_reply);
+    }
+    Ok(SessionMeta {
+        cwd,
+        title: title.and_then(|title| plain_line(&title, TITLE_CHARS)),
+        first_prompt,
+        latest_reply,
+    })
+}
+
+struct Tally<'a> {
+    terms: &'a [QueryTerm],
+    seen: Vec<bool>,
+    count: u32,
+    snippet: Option<String>,
+}
+
+impl<'a> Tally<'a> {
+    fn new(query: &'a Query) -> Tally<'a> {
+        assert!(!query.is_empty(), "a search has terms to count");
+        let terms = query.terms();
+        Tally {
+            terms,
+            seen: vec![false; terms.len()],
+            count: 0,
+            snippet: None,
+        }
+    }
+
+    fn read(&mut self, text: &str) {
+        let shown = plain(text);
+        let lower = shown.to_lowercase();
+        let mut first: Option<usize> = None;
+        for (term, seen) in self.terms.iter().zip(&mut self.seen) {
+            for (at, _) in lower.match_indices(term.as_str()) {
+                *seen = true;
+                self.count = self.count.saturating_add(1);
+                first = Some(first.map_or(at, |first| first.min(at)));
+            }
+        }
+        if self.snippet.is_none()
+            && let Some(at) = first
+        {
+            self.snippet = Some(snippet_around(&shown, chars_lowered_before(&shown, at)));
+        }
+    }
+
+    fn matched(self) -> Option<SessionMatch> {
+        if !self.seen.iter().all(|&seen| seen) {
+            return None;
+        }
+        Some(SessionMatch {
+            count: NonZeroU32::new(self.count)?,
+            snippet: self.snippet?,
+        })
+    }
+}
+
+fn search_tail(
+    harness: TranscriptHarness,
+    meta: &SessionMeta,
+    query: &Query,
+    tail: &Tail,
+) -> Option<SessionMatch> {
+    let mut tally = Tally::new(query);
+    for line in tail.text.lines() {
+        let extracted = extract_line(harness, line);
+        for text in [extracted.user_text, extracted.assistant_text]
+            .into_iter()
+            .flatten()
+        {
+            tally.read(&text);
+        }
+    }
+    if tail.cut
+        && let Some(prompt) = &meta.first_prompt
+    {
+        tally.read(prompt);
+    }
+    if let Some(title) = &meta.title {
+        tally.read(title);
+    }
+    if let Some(cwd) = &meta.cwd {
+        tally.read(cwd.as_str());
+    }
+    tally.matched()
+}
+
+fn chars_lowered_before(line: &str, lowered_bytes: usize) -> usize {
+    line.chars()
+        .scan(0, |end, ch| {
+            *end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            Some(*end)
+        })
+        .take_while(|&end| end <= lowered_bytes)
+        .count()
+}
+
+fn snippet_around(line: &str, chars_before: usize) -> String {
+    let total = line.chars().count();
+    if total <= SNIPPET_CHARS_MAX {
+        return line.to_owned();
+    }
+    let start = chars_before
+        .saturating_sub(SNIPPET_CHARS_MAX / 2)
+        .min(total - SNIPPET_CHARS_MAX);
+    let shown: String = line.chars().skip(start).take(SNIPPET_CHARS_MAX).collect();
+    let before = if start > 0 { "…" } else { "" };
+    let after = if start + SNIPPET_CHARS_MAX < total {
+        "…"
+    } else {
+        ""
+    };
+    format!("{before}{}{after}", shown.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::transcripts::Folder;
+
+    fn write_lines(path: &Path, lines: &[String]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    fn dir_at(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
+    }
+
+    fn known(dir: &str, project_dir: &str, worktree: u64, project: u64) -> KnownWorktree {
+        KnownWorktree {
+            dir: dir_at(dir),
+            project_dir: dir_at(project_dir),
+            place: SessionPlace {
+                worktree: WorktreeId::of(worktree).unwrap(),
+                worktree_name: dir_at(dir).last().to_owned(),
+                project: ProjectId::of(project).unwrap(),
+                project_name: dir_at(project_dir).last().to_owned(),
+            },
+        }
+    }
+
+    fn listing(scope: SessionScope) -> ListRequest {
+        ListRequest {
+            scope,
+            harness: None,
+            limit: 50,
+        }
+    }
+
+    fn searching(query: &str) -> SearchRequest {
+        SearchRequest {
+            query: Query::parse(query).unwrap(),
+            list: listing(SessionScope::All),
+        }
+    }
+
+    fn claude_user(cwd: &str, text: &str) -> String {
+        json!({"type": "user", "cwd": cwd, "message": {"content": text}}).to_string()
+    }
+
+    fn claude_reply(text: &str) -> String {
+        let content = [json!({"type": "text", "text": text})];
+        json!({"type": "assistant", "message": {"content": content}}).to_string()
+    }
+
+    fn claude_file(dir: &tempfile::TempDir, number: u32) -> PathBuf {
+        dir.path()
+            .join("claude/projects/p")
+            .join(format!("{number:08}-1111-4111-8111-111111111111.jsonl"))
+    }
+
+    fn temp_folders() -> (tempfile::TempDir, Folders) {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let agy = dir.path().join("agy");
+        let pi = dir.path().join("pi");
+        let codex = dir.path().join("codex");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&agy).unwrap();
+        fs::create_dir_all(&pi).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        let folders = Folders {
+            claude: Folder::parse(claude),
+            agy: Folder::parse(agy),
+            pi: Folder::parse(pi),
+            codex: Folder::parse(codex),
+        };
+        (dir, folders)
+    }
+
+    #[test]
+    fn query_parses_keywords_and_quoted_exact_phrases() {
+        let query = Query::parse(r#"  "connection refused"  TLS   "exit code 5" "#).unwrap();
+        assert_eq!(
+            query.terms(),
+            &[
+                QueryTerm::Phrase("connection refused".to_owned()),
+                QueryTerm::Keyword("tls".to_owned()),
+                QueryTerm::Phrase("exit code 5".to_owned()),
+            ]
+        );
+        assert!(Query::parse("   \"\"  ").unwrap().is_empty());
+        assert!(Query::parse(&"a".repeat(QUERY_BYTES_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn list_and_search_cover_all_four_harness_formats_and_scopes() {
+        let (dir, folders) = temp_folders();
+        let wt_a = "/repo/worktrees/alpha";
+        let wt_b = "/repo/worktrees/beta";
+        let wt_other = "/other/project";
+
+        let claude_id = "11111111-1111-4111-8111-111111111111";
+        write_lines(
+            &dir.path()
+                .join("claude/projects/-repo-worktrees-alpha")
+                .join(format!("{claude_id}.jsonl")),
+            &[
+                "not valid json {{{".to_owned(),
+                json!({
+                    "type": "ai-title",
+                    "aiTitle": "Fix gRPC timeout"
+                })
+                .to_string(),
+                json!({
+                    "type": "user",
+                    "cwd": wt_a,
+                    "message": {"content": "Investigate deadline exceeded error in daemon"}
+                })
+                .to_string(),
+                json!({
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "Found a slow lock in transport."}]}
+                })
+                .to_string(),
+            ],
+        );
+
+        let codex_id = "019a0000-0000-7000-8000-000000000002";
+        write_lines(
+            &dir.path()
+                .join("codex/sessions/2026/12/19")
+                .join(format!("rollout-2026-12-19-{codex_id}.jsonl")),
+            &[
+                json!({
+                    "type": "session_meta",
+                    "payload": {"id": codex_id, "cwd": wt_b}
+                })
+                .to_string(),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Refactor picker preview rendering"}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "phase": "final_answer",
+                        "content": [{"type": "output_text", "text": "Updated preview layout with snippet support."}]
+                    }
+                })
+                .to_string(),
+            ],
+        );
+
+        let pi_id = "22222222-2222-4222-8222-222222222222";
+        write_lines(
+            &dir.path()
+                .join("pi/sessions/proj")
+                .join(format!("20261219_{pi_id}.jsonl")),
+            &[
+                json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": pi_id,
+                    "cwd": wt_other
+                })
+                .to_string(),
+                json!({
+                    "type": "message",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Add exact phrase matching for transcripts"}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Implemented quoted phrase parsing."}]
+                    }
+                })
+                .to_string(),
+            ],
+        );
+
+        let agy_id = "33333333-3333-4333-8333-333333333333";
+        write_lines(
+            &dir.path()
+                .join("agy/brain")
+                .join(agy_id)
+                .join(".system_generated/logs/transcript.jsonl"),
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "<USER_REQUEST>\nCheck panic in terminal bridge\n</USER_REQUEST>"
+                })
+                .to_string(),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Resolved the bridge panic on EOF."
+                })
+                .to_string(),
+            ],
+        );
+
+        write_lines(
+            &dir.path().join("agy/history.jsonl"),
+            &[
+                json!({"display": "/usage", "workspace": wt_other}).to_string(),
+                json!({"display": "Check panic", "workspace": wt_a, "conversationId": agy_id})
+                    .to_string(),
+            ],
+        );
+
+        let mut live = HashSet::new();
+        live.insert((Harness::ClaudeCode, claude_id.to_owned()));
+        let ctx = ProjectContext {
+            worktrees: vec![
+                known(wt_a, "/repo", 10, 1),
+                known(wt_b, "/repo", 11, 1),
+                known(wt_other, wt_other, 20, 2),
+            ],
+            live,
+        };
+
+        let mut index = SessionIndex::new();
+        let all = index.list_sessions(
+            &folders,
+            &ctx,
+            &ListRequest {
+                scope: SessionScope::All,
+                harness: None,
+                limit: 50,
+            },
+        );
+        assert_eq!(all.sessions.len(), 4);
+        assert_eq!(index.cached_len(), 4);
+        let claude = all
+            .sessions
+            .iter()
+            .find(|s| s.harness == Harness::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.title.as_deref(), Some("Fix gRPC timeout"));
+        assert_eq!(
+            claude.first_prompt.as_deref(),
+            Some("Investigate deadline exceeded error in daemon")
+        );
+        assert_eq!(
+            claude.latest_reply.as_deref(),
+            Some("Found a slow lock in transport.")
+        );
+        assert!(claude.live);
+        assert_eq!(claude.place.as_ref().unwrap().worktree.get(), 10);
+        assert_eq!(claude.place.as_ref().unwrap().project.get(), 1);
+
+        let workspace = index.list_sessions(
+            &folders,
+            &ctx,
+            &ListRequest {
+                scope: SessionScope::Workspace(dir_at(wt_a)),
+                harness: None,
+                limit: 50,
+            },
+        );
+        assert_eq!(workspace.sessions.len(), 2);
+        assert!(
+            workspace
+                .sessions
+                .iter()
+                .all(|s| s.cwd == Some(dir_at(wt_a)))
+        );
+
+        let project = index.list_sessions(
+            &folders,
+            &ctx,
+            &ListRequest {
+                scope: SessionScope::Project(dir_at(wt_a)),
+                harness: None,
+                limit: 50,
+            },
+        );
+        assert_eq!(project.sessions.len(), 3);
+        assert!(
+            project
+                .sessions
+                .iter()
+                .all(|s| s.place.as_ref().unwrap().project.get() == 1)
+        );
+
+        let phrase = index.search_sessions(
+            &folders,
+            &ctx,
+            &SearchRequest {
+                query: Query::parse(r#""deadline exceeded" daemon"#).unwrap(),
+                list: ListRequest {
+                    scope: SessionScope::All,
+                    harness: None,
+                    limit: 50,
+                },
+            },
+        );
+        assert_eq!(phrase.sessions.len(), 1);
+        assert_eq!(phrase.sessions[0].session_id.as_str(), claude_id);
+        let matched = phrase.sessions[0].matched.as_ref().unwrap();
+        assert!(matched.count.get() >= 2);
+        assert!(matched.snippet.contains("deadline exceeded"));
+
+        let no_phrase_match = index.search_sessions(
+            &folders,
+            &ctx,
+            &SearchRequest {
+                query: Query::parse(r#""exceeded deadline""#).unwrap(),
+                list: ListRequest {
+                    scope: SessionScope::All,
+                    harness: None,
+                    limit: 50,
+                },
+            },
+        );
+        assert_eq!(no_phrase_match.sessions, []);
+
+        let pi_only = index.search_sessions(
+            &folders,
+            &ctx,
+            &SearchRequest {
+                query: Query::parse("quoted phrase").unwrap(),
+                list: ListRequest {
+                    scope: SessionScope::All,
+                    harness: Some(Harness::Pi),
+                    limit: 50,
+                },
+            },
+        );
+        assert_eq!(pi_only.sessions.len(), 1);
+        assert_eq!(pi_only.sessions[0].harness, Harness::Pi);
+    }
+
+    #[test]
+    fn cache_invalidates_when_transcript_file_changes() {
+        let (dir, folders) = temp_folders();
+        let id = "44444444-4444-4444-8444-444444444444";
+        let path = dir
+            .path()
+            .join("claude/projects/p")
+            .join(format!("{id}.jsonl"));
+        write_lines(
+            &path,
+            &[json!({
+                "type": "user",
+                "cwd": "/w",
+                "message": {"content": "first version prompt"}
+            })
+            .to_string()],
+        );
+        let mut index = SessionIndex::new();
+        let req = ListRequest {
+            scope: SessionScope::All,
+            harness: None,
+            limit: 10,
+        };
+        let before = index.list_sessions(&folders, &ProjectContext::default(), &req);
+        assert_eq!(
+            before.sessions[0].first_prompt.as_deref(),
+            Some("first version prompt")
+        );
+        assert_eq!(before.sessions[0].latest_reply, None);
+
+        write_lines(
+            &path,
+            &[
+                json!({
+                    "type": "user",
+                    "cwd": "/w",
+                    "message": {"content": "first version prompt"}
+                })
+                .to_string(),
+                json!({
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "updated reply text"}]}
+                })
+                .to_string(),
+            ],
+        );
+        let after = index.list_sessions(&folders, &ProjectContext::default(), &req);
+        assert_eq!(
+            after.sessions[0].latest_reply.as_deref(),
+            Some("updated reply text")
+        );
+    }
+
+    #[test]
+    fn a_nested_worktree_keeps_its_sessions_out_of_the_one_around_it() {
+        let context = ProjectContext {
+            worktrees: vec![
+                known("/repo", "/repo", 1, 1),
+                known("/repo/.worktrees/topic", "/repo", 2, 1),
+                known("/repo/vendor/other", "/repo/vendor/other", 3, 2),
+            ],
+            live: HashSet::new(),
+        };
+        let fits = |scope: &SessionScope, cwd: &str| {
+            context.fits(&context.fitting(scope), Some(&dir_at(cwd)))
+        };
+        let around = SessionScope::Workspace(dir_at("/repo/crates"));
+        assert!(fits(&around, "/repo"));
+        assert!(fits(&around, "/repo/docs"));
+        assert!(!fits(&around, "/repo/.worktrees/topic"));
+        let project = SessionScope::Project(dir_at("/repo"));
+        assert!(fits(&project, "/repo/.worktrees/topic/src"));
+        assert!(!fits(&project, "/repo/vendor/other"));
+        assert!(!fits(&project, "/repository"));
+        let unknown = SessionScope::Workspace(dir_at("/else"));
+        assert!(fits(&unknown, "/else/where"));
+        assert!(!fits(&unknown, "/elsewhere"));
+        assert!(!context.fits(&context.fitting(&unknown), None));
+    }
+
+    #[test]
+    fn a_request_says_its_scope_and_a_folder_is_absolute() {
+        for scope in [
+            SessionScope::All,
+            SessionScope::Workspace(dir_at("/w")),
+            SessionScope::Project(dir_at("/p")),
+        ] {
+            assert_eq!(SessionScope::of_api(Some(scope.to_api())), Ok(scope));
+        }
+        assert!(SessionScope::of_api(None).is_err());
+        let relative = api::session_scope::Within::WorkspaceDir("repo".to_owned());
+        let relative = api::SessionScope {
+            within: Some(relative),
+        };
+        assert!(SessionScope::of_api(Some(relative)).is_err());
+    }
+
+    #[test]
+    fn a_snippet_shows_its_match_behind_letters_that_lowercase_longer() {
+        let (dir, folders) = temp_folders();
+        let text = format!(
+            "{} connection\n\trefused {}",
+            "İé ".repeat(150),
+            "z ".repeat(300)
+        );
+        write_lines(&claude_file(&dir, 1), &[claude_user("/w", &text)]);
+        let page = SessionIndex::new().search_sessions(
+            &folders,
+            &ProjectContext::default(),
+            &searching("\"connection refused\""),
+        );
+        let matched = page.sessions[0].matched.as_ref().unwrap();
+        assert!(
+            matched.snippet.contains("connection refused"),
+            "{matched:?}"
+        );
+        assert!(matched.snippet.chars().count() <= SNIPPET_CHARS_MAX + 2);
+    }
+
+    #[test]
+    fn a_transcript_searched_only_in_its_tail_says_so_where_nothing_matched() {
+        let (dir, folders) = temp_folders();
+        let filler = "x".repeat(64 * 1024);
+        let mut lines = vec![
+            claude_user("/w", "opening words"),
+            claude_reply("buried treasure"),
+        ];
+        lines.extend((0..20).map(|_| claude_reply(&filler)));
+        write_lines(&claude_file(&dir, 1), &lines);
+        let mut index = SessionIndex::new();
+        let context = ProjectContext::default();
+        let buried = index.search_sessions(&folders, &context, &searching("treasure"));
+        assert_eq!(buried.sessions, []);
+        assert!(buried.truncated);
+        let opening = index.search_sessions(&folders, &context, &searching("opening"));
+        assert_eq!(opening.sessions.len(), 1);
+    }
+
+    #[test]
+    fn a_reply_across_the_head_s_end_is_still_the_latest() {
+        let (dir, folders) = temp_folders();
+        let head = usize::try_from(METADATA_HEAD_BYTES).unwrap();
+        let reply = format!("latest {}", "y".repeat(4096));
+        write_lines(
+            &claude_file(&dir, 1),
+            &[
+                claude_user("/w", &"x".repeat(head - 1024)),
+                claude_reply(&reply),
+            ],
+        );
+        let listed = SessionIndex::new().list_sessions(
+            &folders,
+            &ProjectContext::default(),
+            &listing(SessionScope::All),
+        );
+        let latest = listed.sessions[0].latest_reply.as_deref().unwrap();
+        assert!(latest.starts_with("latest yyy"), "{latest}");
+    }
+
+    #[test]
+    fn a_session_with_no_title_shows_its_prompt_and_counts_it_once() {
+        let (dir, folders) = temp_folders();
+        write_lines(
+            &claude_file(&dir, 1),
+            &[
+                claude_user("/w", "Investigate the walrus timeout"),
+                claude_reply("The walrus deadline was exceeded"),
+            ],
+        );
+        let page = SessionIndex::new().search_sessions(
+            &folders,
+            &ProjectContext::default(),
+            &searching("walrus"),
+        );
+        let found = &page.sessions[0];
+        assert_eq!(found.title, None);
+        assert_eq!(found.display_title(), "Investigate the walrus timeout");
+        assert_eq!(found.matched.as_ref().unwrap().count.get(), 2);
+    }
+
+    #[test]
+    fn control_characters_never_reach_a_listed_session() {
+        let (dir, folders) = temp_folders();
+        write_lines(
+            &claude_file(&dir, 1),
+            &[
+                claude_user("/w", "red \u{1b}[31malert\u{7}"),
+                claude_reply("done\u{1b}]0;title\u{7}"),
+            ],
+        );
+        let page = SessionIndex::new().search_sessions(
+            &folders,
+            &ProjectContext::default(),
+            &searching("alert"),
+        );
+        let found = &page.sessions[0];
+        let title = found.display_title();
+        let shown = [
+            title.as_str(),
+            found.first_prompt.as_deref().unwrap(),
+            found.latest_reply.as_deref().unwrap(),
+            found.matched.as_ref().unwrap().snippet.as_str(),
+        ];
+        for text in shown {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_drops_and_owns_up_to_a_session_it_cannot_read() {
+        let summary = SessionSummary {
+            session_id: SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
+            harness: Harness::Pi,
+            cwd: Some(dir_at("/w")),
+            title: None,
+            first_prompt: None,
+            latest_reply: None,
+            last_activity: SystemTime::UNIX_EPOCH,
+            matched: None,
+            place: None,
+            live: false,
+        };
+        let whole = SessionsPage::of_api(vec![summary.to_api()], false);
+        assert_eq!(whole.sessions, std::slice::from_ref(&summary));
+        assert!(!whole.truncated);
+        let undated = api::SessionSummary {
+            last_activity: None,
+            ..summary.to_api()
+        };
+        let part = SessionsPage::of_api(vec![undated, summary.to_api()], false);
+        assert_eq!(part.sessions, [summary]);
+        assert!(part.truncated);
+    }
+}

@@ -1,0 +1,14 @@
+id: built-paths-through-lune-waits
+language: rust
+files:
+  - crates/*/src/**
+  - crates/*/tests/**
+ignores:
+  - crates/waits/src/built.rs
+message: >-
+  Ask lune_waits::built where a program or the crate is: CI builds the tests
+  once and runs them from other folders, so a path that env! or option_env!
+  puts in a test when it is compiled is not there when it runs.
+rule:
+  kind: string_literal
+  regex: ^"CARGO_(BIN_EXE_.*|MANIFEST_DIR|TARGET_TMPDIR)"$

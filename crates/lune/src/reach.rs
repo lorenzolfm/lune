@@ -23,11 +23,11 @@ use luned::api::{
     FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest, On,
-    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
-    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
-    answer_request, waiting_response,
+    ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
+    NeedDoneRequest, On, SearchSessionsRequest, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -50,6 +50,7 @@ use luned::review_post::{
     self, InspectedReviewPost, Inspection as ReviewPostInspection, PostOutcome,
     Submission as ReviewPostSubmission, Unposted as ReviewUnposted,
 };
+use luned::sessions::{SessionScope, SessionsPage};
 use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
@@ -167,6 +168,39 @@ impl Luned {
         let listed = self
             .ask(|daemon, patience| async move { daemon.list_contents(patience, request).await })?;
         Ok(listed.listed)
+    }
+
+    pub fn sessions(
+        &mut self,
+        query: String,
+        scope: &SessionScope,
+        limit: u32,
+    ) -> Result<SessionsPage, String> {
+        let (on, scope) = (self.asked_on(), Some(scope.to_api()));
+        if query.trim().is_empty() {
+            let request = ListSessionsRequest {
+                on,
+                scope,
+                harness: None,
+                limit,
+            };
+            let listed = self.ask(|daemon, patience| async move {
+                daemon.list_sessions(patience, request).await
+            })?;
+            return Ok(SessionsPage::of_api(listed.sessions, listed.truncated));
+        }
+        let request = SearchSessionsRequest {
+            on,
+            query,
+            scope,
+            harness: None,
+            limit,
+        };
+        let found =
+            self.ask(
+                |daemon, patience| async move { daemon.search_sessions(patience, request).await },
+            )?;
+        Ok(SessionsPage::of_api(found.sessions, found.truncated))
     }
 
     pub fn hardware(&mut self) -> Result<Use, String> {

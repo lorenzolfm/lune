@@ -14,7 +14,7 @@ use lune_domain::projects::{Dir, Size};
 use lune_protocol::ReadRowsCount;
 use lune_protocol::env::MuxEnv;
 use lune_protocol::tag::Tag;
-use lune_waits::Patience;
+use lune_waits::{Patience, built};
 use luned::mux::Runs;
 use luned::mux::own::api::typed;
 use luned::mux::own::frames::{Frame, Line, Rows, Scrollback};
@@ -24,7 +24,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 fn lune_mux_bin() -> PathBuf {
-    let program = Path::new(env!("CARGO_BIN_EXE_lune")).with_file_name("lune-mux");
+    let program = Path::new(&built::program("lune")).with_file_name("lune-mux");
     let shown = program.display();
     let rebuild = "dev test builds it, and so does cargo build -p lune-mux";
     let built_result = fs::metadata(&program).and_then(|it| it.modified());
@@ -35,8 +35,8 @@ fn lune_mux_bin() -> PathBuf {
         .unwrap_or_default();
     assert!(built_result.is_ok(), "{shown}: {err_text}: {rebuild}");
     let built = built_result.expect("lune-mux binary metadata checked above");
-    let root = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .expect("canonicalize workspace root");
+    let root =
+        fs::canonicalize(built::crate_dir().join("../..")).expect("canonicalize workspace root");
     let mut sources = Vec::new();
     let built_from = [
         "crates/mux/src",

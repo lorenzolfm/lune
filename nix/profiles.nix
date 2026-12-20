@@ -183,7 +183,8 @@ let
           ];
     in
     checkDrv "checksDeps" checksProfile
-    ++ checkDrv "tested" checksProfile
+    ++ checkDrv "testBuild" checksProfile
+    ++ checkDrv "testedVoiceless" checksProfile
     ++ checkDrv "clippy" checksProfile
     ++ checkDrv "clippyRelease" "release"
     ++ checkDrv "clippyCrossRelease" "release"
@@ -317,7 +318,7 @@ let
       ]
     else if checks == null then
       [
-        "Cargo.toml: [profile.${checksProfile}] is missing; flake.nix builds checks.<system>.luned and clippy in it"
+        "Cargo.toml: [profile.${checksProfile}] is missing; flake.nix builds the cargo-tests checks and clippy in it"
       ]
     else
       (
