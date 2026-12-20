@@ -203,26 +203,26 @@ pub enum ControlRefused {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PausedBusy {
+enum BusyWait {
     Opening,
     NetworkRetry,
     StepRunning(ViewId),
 }
 
-impl PausedBusy {
+impl BusyWait {
     fn refusal(self) -> ControlRefused {
         match self {
-            PausedBusy::Opening => ControlRefused::Said(STEP_OPENING_REFUSAL.to_owned()),
-            PausedBusy::NetworkRetry => ControlRefused::Said(NETWORK_RETRY_REFUSAL.to_owned()),
-            PausedBusy::StepRunning(view) => ControlRefused::StepRunning(view),
+            BusyWait::Opening => ControlRefused::Said(STEP_OPENING_REFUSAL.to_owned()),
+            BusyWait::NetworkRetry => ControlRefused::Said(NETWORK_RETRY_REFUSAL.to_owned()),
+            BusyWait::StepRunning(view) => ControlRefused::StepRunning(view),
         }
     }
 
     fn status_note(self) -> String {
         match self {
-            PausedBusy::Opening => "a step is still opening".to_owned(),
-            PausedBusy::NetworkRetry => "a network retry is still in flight".to_owned(),
-            PausedBusy::StepRunning(view) => format!("the step in view {view} is still ending"),
+            BusyWait::Opening => "a step is still opening".to_owned(),
+            BusyWait::NetworkRetry => "a network retry is still in flight".to_owned(),
+            BusyWait::StepRunning(view) => format!("the step in view {view} is still ending"),
         }
     }
 }
@@ -1581,11 +1581,15 @@ impl Actor {
     }
 
     fn summaries_at(&self, now_secs: u64) -> BTreeMap<WorktreeId, FlowSummary> {
-        let mut summaries = self.registry.summaries();
-        for (&worktree, summary) in &mut summaries {
-            *summary = self.decorate_summary(worktree, summary.clone(), now_secs);
-        }
+        let summaries = self.registry.summaries();
+        assert!(summaries.len() <= FLOWS_MAX);
         summaries
+            .into_iter()
+            .map(|(worktree, summary)| {
+                let decorated = self.decorate_summary(worktree, summary, now_secs);
+                (worktree, decorated)
+            })
+            .collect()
     }
 
     fn summary_for(&self, worktree: WorktreeId, now_secs: u64) -> Option<FlowSummary> {
@@ -1599,6 +1603,14 @@ impl Actor {
         mut summary: FlowSummary,
         now_secs: u64,
     ) -> FlowSummary {
+        assert_eq!(
+            summary.worktree, worktree,
+            "a flow summary matches its worktree"
+        );
+        let run = self
+            .registry
+            .get(worktree)
+            .expect("a flow summary comes from a tracked flow");
         if let Some(pending) = self.github_waits.get(&worktree)
             && self.generation(worktree) == Some(pending.generation)
         {
@@ -1612,7 +1624,7 @@ impl Actor {
                 format!("waiting for GitHub: {}", pending.why)
             };
             summary = summary.waiting_for_github(&detail);
-        } else if let Some(wait) = self.registry.get(worktree).and_then(FlowRun::network_wait) {
+        } else if let Some(wait) = run.network_wait() {
             let remaining = wait.retry_at_secs().saturating_sub(now_secs);
             let detail = if remaining > 0 {
                 format!(
@@ -1625,30 +1637,39 @@ impl Actor {
             };
             summary = summary.waiting_for_network(&detail);
         }
-        if let Some(run) = self.registry.get(worktree)
-            && let Some(busy) = self.paused_busy(worktree, run)
-        {
+        if let Some(busy) = self.paused_busy(worktree, run) {
             summary = summary.awaiting_idle(&busy.status_note());
+            assert!(
+                summary
+                    .controls
+                    .iter()
+                    .all(|control| !control.awaits_idle()),
+                "a busy paused flow withholds idle-awaiting controls"
+            );
         }
         summary
     }
 
-    fn paused_busy(&self, worktree: WorktreeId, run: &FlowRun) -> Option<PausedBusy> {
-        if !matches!(run.phase(), FlowPhase::Paused(_)) {
-            return None;
-        }
+    fn busy_wait(&self, worktree: WorktreeId, run: &FlowRun) -> Option<BusyWait> {
         if self.opens_a_step(worktree) {
-            return Some(PausedBusy::Opening);
+            return Some(BusyWait::Opening);
         }
         if self.network_retry_in_flight.contains_key(&worktree) {
-            return Some(PausedBusy::NetworkRetry);
+            return Some(BusyWait::NetworkRetry);
         }
-        if let Some(view) = run.active_view()
+        if matches!(run.phase(), FlowPhase::Paused(_))
+            && let Some(view) = run.active_view()
             && self.step_running(view)
         {
-            return Some(PausedBusy::StepRunning(view));
+            return Some(BusyWait::StepRunning(view));
         }
         None
+    }
+
+    fn paused_busy(&self, worktree: WorktreeId, run: &FlowRun) -> Option<BusyWait> {
+        matches!(run.phase(), FlowPhase::Paused(_))
+            .then(|| self.busy_wait(worktree, run))
+            .flatten()
     }
 
     fn sync_watched_pulls(&self) {
@@ -2102,8 +2123,7 @@ impl Actor {
         self.dirty = true;
         self.dispatch(effects, worker_tx);
         self.flush_dirty();
-        self.registry
-            .summary(worktree)
+        self.summary_for(worktree, unix_now_secs())
             .map(|summary| summary_to_api(&summary))
             .ok_or_else(|| "flow ended immediately on start".to_owned())
     }
@@ -2266,8 +2286,7 @@ impl Actor {
             );
         }
         let summary = self
-            .registry
-            .summary(worktree)
+            .summary_for(worktree, unix_now_secs())
             .expect("a flow whose running step just reported is active");
         Ok(api::ReportFlowStepResponse {
             flow: Some(summary_to_api(&summary)),
@@ -2337,8 +2356,7 @@ impl Actor {
         self.settle_ended(worktree);
         self.flush_dirty();
         Ok(self
-            .registry
-            .summary(worktree)
+            .summary_for(worktree, unix_now_secs())
             .map(|summary| summary_to_api(&summary)))
     }
 
@@ -2361,16 +2379,10 @@ impl Actor {
             touches_execution && !stops_the_step,
             "idle-awaiting controls touch execution without stopping the step"
         );
-        if awaits_idle && self.opens_a_step(worktree) {
-            return ControlOutcome::refused(STEP_OPENING_REFUSAL.to_owned());
-        }
-        if awaits_idle && self.network_retry_in_flight.contains_key(&worktree) {
-            return ControlOutcome::refused(NETWORK_RETRY_REFUSAL.to_owned());
-        }
-        let network_retry = control == FlowControl::RetryStep && run.is_waiting_for_network();
-        if awaits_idle && let Some(busy) = self.paused_busy(worktree, run) {
+        if awaits_idle && let Some(busy) = self.busy_wait(worktree, run) {
             return ControlOutcome::done(Err(busy.refusal()));
         }
+        let network_retry = control == FlowControl::RetryStep && run.is_waiting_for_network();
         if control == FlowControl::TakeOver
             && agy_auth.is_none()
             && run.harness() == FlowHarness::Antigravity
@@ -9813,6 +9825,16 @@ mod tests {
             listed.flows[0].badge.ends_with("waiting for GitHub"),
             "listed flow must show waiting for GitHub"
         );
+        let switched = h
+            .actor
+            .applied_switch(wt(1), FlowHarness::Codex, FlowControl::Resume, &h.worker_tx)
+            .unwrap()
+            .unwrap();
+        assert!(
+            switched.badge.ends_with("waiting for GitHub"),
+            "switched flow summary must stay decorated: {}",
+            switched.badge
+        );
 
         h.actor.github_waits.get_mut(&wt(1)).unwrap().retry_at =
             Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
@@ -11074,9 +11096,40 @@ mod tests {
         assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
         let stale = lune_waits::heard("in-flight retry worker completes", &h.worker_rx);
 
-        h.control_at(FlowControl::Pause, Revision::default())
+        let paused_summary = h
+            .control_at(FlowControl::Pause, Revision::default())
+            .unwrap()
             .unwrap();
         assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert!(
+            !paused_summary
+                .controls
+                .contains(&api::FlowControl::Resume.into()),
+            "pause withholds resume while a network retry is in flight: {paused_summary:?}"
+        );
+        assert!(
+            paused_summary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("a network retry is still in flight")),
+            "{:?}",
+            paused_summary.detail
+        );
+        let listed_while_retrying = &h.actor.summaries()[&wt(1)];
+        assert!(
+            !listed_while_retrying
+                .controls
+                .contains(&FlowControl::Resume)
+        );
+        assert!(listed_while_retrying.controls.contains(&FlowControl::Abort));
+        assert!(
+            listed_while_retrying
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("a network retry is still in flight")),
+            "{:?}",
+            listed_while_retrying.detail
+        );
         assert!(
             !h.actor
                 .registry
@@ -11120,6 +11173,16 @@ mod tests {
             h.phase(),
             FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
         ));
+        let listed_after_retry = &h.actor.summaries()[&wt(1)];
+        assert!(listed_after_retry.controls.contains(&FlowControl::Resume));
+        assert!(
+            listed_after_retry
+                .detail
+                .as_deref()
+                .is_none_or(|detail| !detail.contains("a network retry is still in flight")),
+            "{:?}",
+            listed_after_retry.detail
+        );
 
         h.control_at(FlowControl::Resume, Revision::default())
             .unwrap();
