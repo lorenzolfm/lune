@@ -28,8 +28,33 @@ command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.tests",
 
 [[steps]]
 name = "ios"
-when.event = ["push"]
-when.branch = ["main"]
+when.event = ["pull_request", "push"]
+when.paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "clippy.toml",
+  "rust-toolchain.toml",
+  "flake.nix",
+  "flake.lock",
+  "ci.toml",
+  "nix/ios.nix",
+  "nix/dev/default.nix",
+  "nix/dev/commands/ios.nix",
+  "skills/correctness-review/SKILL.md",
+  "skills/state-invariants-review/SKILL.md",
+  "ios/**",
+  "!ios/**/*.md",
+  "proto/**",
+  "!proto/**/*.md",
+  "crates/phone/**",
+  "!crates/phone/**/*.md",
+  "crates/phone-bindgen/**",
+  "!crates/phone-bindgen/**/*.md",
+  "crates/domain/**",
+  "!crates/domain/**/*.md",
+  "crates/protocol/**",
+  "!crates/protocol/**/*.md",
+]
 arch = "aarch64-darwin"
 labels = ["aarch64-darwin"]
 timeout_secs = 2400

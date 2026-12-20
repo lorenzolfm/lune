@@ -54,14 +54,14 @@ docker build site
 
 ## Platform Validation
 
-Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux` only. Garimpo skips drafts. Pushes to `main` also build `packages.x86_64-linux.luned` in `package-linux`. They run the `macos` step (`packages.aarch64-darwin.tests` and `packages.aarch64-darwin.luned`) and the `ios` step in `ci.toml`, on a Mac that takes work only while it is idle. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
+Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux`. Garimpo skips drafts. If a pull request or a push to `main` changes what the iOS app is built from, the `ios` step in `ci.toml` also builds the simulator app. Pushes to `main` also build `packages.x86_64-linux.luned` in `package-linux`, and run the `macos` step (`packages.aarch64-darwin.tests` and `packages.aarch64-darwin.luned`). Both Mac steps run on one Mac that takes one job at a time, so a pull request that needs `ios` stays pending while that Mac is asleep or offline. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
 
-No pull request check builds for macOS or iOS, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
+No pull request check builds the daemon for macOS or runs the iOS tests, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
 
 - Run `nix build .#packages.<system>.tests` (for example `nix build .#packages.aarch64-darwin.tests` or `nix build .#packages.aarch64-linux.tests`) to build and run every test for your platform. It holds the `cargo-tests-*` checks: `cargo-tests-1` and `cargo-tests-2` each run half of the tests from one shared build, which also runs the doctests, and `cargo-tests-voiceless` runs the `lune` library's tests without default features.
 - Run `dev ios` on macOS to verify the iOS simulator build locally.
 - Run `dev ci` to inspect `garimpo / all`, and on `main` the release build too.
-- `nix/ios-inputs.nix` lists what the app is built from, and the `ios` step skips a push that changes none of it. The crates come from the Cargo manifests; add any other new input by hand.
+- `when.paths` of the `ios` step in `ci.toml` lists what the app is built from. `nix/ios-inputs.nix` takes the crates from the Cargo manifests and holds the other inputs. `dev lint` and the `ios-inputs` check name each path to add to or remove from `ci.toml`. Add a new input that isn't a crate to both files by hand.
 
 ## `lune-comments` Guardrails
 
