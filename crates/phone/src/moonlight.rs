@@ -128,7 +128,8 @@ pub fn flow_hue(state: FlowState) -> MoonlightHue {
         FlowState::Paused {
             notice_dismissed: true,
         }
-        | FlowState::WaitingForGithub => Hue::Mute,
+        | FlowState::WaitingForGithub
+        | FlowState::WaitingForAgentQuota => Hue::Mute,
         FlowState::Merged => FlowBadgeKind::Merged.hue(),
         FlowState::ReadyToMerge | FlowState::Reviewed => FlowBadgeKind::ReadyToMerge.hue(),
     };
@@ -219,6 +220,10 @@ mod tests {
             MoonlightHue::Mute
         );
         assert_eq!(flow_hue(FlowState::WaitingForGithub), MoonlightHue::Mute);
+        assert_eq!(
+            flow_hue(FlowState::WaitingForAgentQuota),
+            MoonlightHue::Mute
+        );
         assert_eq!(flow_hue(FlowState::Landing), MoonlightHue::Cyan);
         assert_eq!(flow_hue(FlowState::Reviewed), MoonlightHue::Green);
     }

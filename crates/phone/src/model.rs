@@ -340,6 +340,7 @@ pub enum FlowState {
     Running,
     Landing,
     WaitingForGithub,
+    WaitingForAgentQuota,
     WaitingInteractive,
     ConfirmMerge,
     Paused { notice_dismissed: bool },
@@ -359,6 +360,7 @@ impl FlowState {
             | Self::Running
             | Self::Landing
             | Self::WaitingForGithub
+            | Self::WaitingForAgentQuota
             | Self::Merged
             | Self::ReadyToMerge
             | Self::Reviewed => false,
@@ -1186,6 +1188,10 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
             ..
         } if status.waits_for_github_limit() => FlowState::WaitingForGithub,
         FlowStatus::Paused {
+            notice_dismissed: false,
+            ..
+        } if status.waits_for_agent_quota() => FlowState::WaitingForAgentQuota,
+        FlowStatus::Paused {
             notice_dismissed, ..
         } => FlowState::Paused { notice_dismissed },
         FlowStatus::Merged => FlowState::Merged,
@@ -1266,6 +1272,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
             FlowState::Paused {
                 notice_dismissed: false
             } | FlowState::WaitingForGithub
+                | FlowState::WaitingForAgentQuota
         )
     {
         return Err(
@@ -2042,6 +2049,35 @@ mod tests {
             let state = flow_of(5, &summary).unwrap().state;
             assert_eq!(state.waits(), taken_over);
             assert_eq!(state == FlowState::WaitingForGithub, !taken_over);
+        }
+    }
+
+    #[test]
+    fn an_agent_quota_limited_flow_waits_only_when_taken_over() {
+        for taken_over in [false, true] {
+            let mut summary = paused(5);
+            summary.badge = "agent quota limit".to_owned();
+            summary.detail =
+                Some("waiting for agent quota until 18:20 UTC: 5-hour limit reached".to_owned());
+            summary.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::AgentQuotaLimited.into(),
+                taken_over,
+                notice_dismissed: false,
+            }));
+            summary.controls = vec![
+                api::FlowControl::RetryStep.into(),
+                api::FlowControl::Resume.into(),
+                api::FlowControl::Pause.into(),
+                api::FlowControl::DismissNotice.into(),
+                api::FlowControl::Abort.into(),
+            ];
+            let flow = flow_of(5, &summary).unwrap();
+            assert_eq!(flow.state.waits(), taken_over);
+            assert_eq!(flow.state == FlowState::WaitingForAgentQuota, !taken_over);
+            assert!(flow.controls.contains(&FlowControl::Pause));
+            assert!(flow.controls.contains(&FlowControl::Resume));
+            assert!(flow.controls.contains(&FlowControl::RetryStep));
+            assert!(flow.controls.contains(&FlowControl::Abort));
         }
     }
 
