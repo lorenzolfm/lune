@@ -566,6 +566,9 @@
               installPhaseCommand = ''
                 mkdir "$out"
                 ${pkgs.lib.getExe pkgs.zstd} -dc "$archive" | tar -x -C "$out" --strip-components=1
+              ''
+              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                find "$out/${checksProfile}" -maxdepth 2 -type f -executable -exec "$STRIP" --strip-debug {} +
               '';
             }
           );
