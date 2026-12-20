@@ -497,8 +497,9 @@ ready-for-review pull request runs the `x86_64-linux` ones, and merging to
 checks and build the `luned` package for Garimpo's cache on `x86_64-linux` and
 `aarch64-darwin`. On a Mac that takes work only while idle, `macos` builds the
 package and runs the daemon tests in one step so Garimpo only caches the
-package if the tests pass. The `ios` step builds the simulator app when its
-inputs change. No CI runs the `aarch64-linux` tests.
+package if the tests pass. The `ios` step builds the simulator app on the same
+Mac, for pull requests and pushes to `main` that change its inputs. No CI runs
+the `aarch64-linux` tests.
 
 GitHub Actions (`.github/workflows/ci.yml`) builds, checksums and attests the
 release packages for all three systems on every push to `main` that changes more
