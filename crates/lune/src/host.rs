@@ -2556,6 +2556,9 @@ enum FlowState {
     Queued,
     Running,
     WaitingInteractive,
+    Held {
+        notice_dismissed: bool,
+    },
     ConfirmMerge,
     Paused {
         notice_dismissed: bool,
@@ -2574,6 +2577,7 @@ impl FlowState {
                 FlowState::Running
             }
             flows::FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
+            flows::FlowStatus::Held { notice_dismissed } => FlowState::Held { notice_dismissed },
             flows::FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
             flows::FlowStatus::Paused {
                 notice_dismissed, ..
@@ -2596,6 +2600,10 @@ enum FlowTransition {
         detail: String,
     },
     ConfirmMerge {
+        name: String,
+        detail: String,
+    },
+    Held {
         name: String,
         detail: String,
     },
@@ -11571,6 +11579,14 @@ impl App {
                     self.desktop
                         .tell(Told::flow(format!("Flow ready to merge — {name}"), detail));
                 }
+                FlowTransition::Held { name, detail } => {
+                    self.sidebar
+                        .notify(Level::Info, format!("flow {name}: held — {detail}"));
+                    self.desktop.tell(Told::flow(
+                        format!("Flow held before land — {name}"),
+                        detail,
+                    ));
+                }
                 FlowTransition::Merged { name } => {
                     self.sidebar
                         .notify(Level::Info, format!("flow {name}: merged"));
@@ -15729,10 +15745,22 @@ fn flow_transition(
             notice_dismissed: true,
             ..
         }
+        | flows::FlowStatus::Held {
+            notice_dismissed: true,
+        }
         | flows::FlowStatus::Queued
         | flows::FlowStatus::Running
         | flows::FlowStatus::StoppingForTakeOver
         | flows::FlowStatus::WaitingInteractive => None,
+        flows::FlowStatus::Held {
+            notice_dismissed: false,
+        } => (!matches!(before, Some(FlowState::Held { .. }))).then(|| FlowTransition::Held {
+            name: name.to_owned(),
+            detail: flow
+                .detail
+                .clone()
+                .unwrap_or_else(|| "waiting before land".to_owned()),
+        }),
         flows::FlowStatus::ConfirmMerge => {
             (!matches!(before, Some(FlowState::ConfirmMerge))).then(|| {
                 FlowTransition::ConfirmMerge {

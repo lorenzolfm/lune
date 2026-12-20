@@ -24,8 +24,8 @@ use lune_domain::flows::{
     AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort,
     FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
-    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LateView,
-    MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LandAfter,
+    LandHold, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
     PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome, ReportStepEffect, ReviewContext,
     ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId,
     ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
@@ -280,7 +280,12 @@ pub enum Command {
         entry: FlowEntry,
         review_skills: ShipReviewSkills,
         effort: Option<Effort>,
+        land_hold: Option<LandHold>,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
+    HasFlow {
+        worktree: WorktreeId,
+        answer: oneshot::Sender<bool>,
     },
     StartReview {
         worktree: WorktreeId,
@@ -403,6 +408,9 @@ enum RetryableGitHub {
         riders: Vec<StackedMember>,
     },
     PollPr,
+    CheckLandAfter {
+        pr: PullPage,
+    },
     PushIfAhead {
         mark_ready: Option<PullPage>,
     },
@@ -1570,6 +1578,10 @@ impl Actor {
                     | FlowEffect::RunRebase { .. }
                     | FlowEffect::PushIfAhead { .. }
                     | FlowEffect::PushForceWithLease { .. }
+                    | FlowEffect::Alert {
+                        about: Alerted::Paused(PauseReason::LandAfterFailed),
+                        ..
+                    }
             ) {
                 self.bump_generation(target);
             }
@@ -1934,6 +1946,76 @@ impl Actor {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "flow start carries worktree, config overrides, entry, optional hold, and worker channel"
+    )]
+    fn start_flow_with_hold(
+        &mut self,
+        worktree: WorktreeId,
+        folder: Rooted,
+        flow_name: Option<&str>,
+        mode: FlowMode,
+        harness: FlowHarness,
+        entry: FlowEntry,
+        review_skills: &ShipReviewSkills,
+        effort: Option<Effort>,
+        land_hold: Option<LandHold>,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<api::FlowSummary, String> {
+        self.check_start(worktree, folder)?;
+        if let Some(LandHold::After(LandAfter::Worktree {
+            worktree: dep,
+            label,
+        })) = &land_hold
+            && self.registry.get(*dep).is_none()
+        {
+            return Err(format!("worktree {label} has no active flow to land after"));
+        }
+        let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
+        let mut spec = self
+            .config
+            .for_start(name)?
+            .with_review_skills(review_skills)?;
+        spec.effort_override = effort;
+        let stage_labels: Vec<&str> = spec
+            .stages
+            .iter()
+            .map(|stage| stage.label.as_str())
+            .collect();
+        let hold_said = land_hold
+            .as_ref()
+            .map(|hold| format!("; {}", hold.describe_for_start()))
+            .unwrap_or_default();
+        let started = format!(
+            "{name} starts {} {}, on {}, through {}{hold_said}; a step without you stops when it \
+             prints nothing for {}s, or after {}s",
+            mode_word(mode),
+            entry_said(&entry),
+            harness.program(),
+            stage_labels.join(", "),
+            spec.policy.step_idle.secs(),
+            spec.policy.step_timeout.secs(),
+        );
+        let queued = self.registry.queued();
+        let effects = self.registry.start_at_with_hold(
+            worktree,
+            spec,
+            mode,
+            harness,
+            entry,
+            unix_now_secs(),
+            land_hold,
+        )?;
+        self.say_admitted(&queued);
+        self.finish_started(worktree, &started, effects, worker_tx)
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "convenience wrapper for unheld flow starts in tests"
+    )]
     fn start_flow(
         &mut self,
         worktree: WorktreeId,
@@ -1946,34 +2028,18 @@ impl Actor {
         effort: Option<Effort>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        self.check_start(worktree, folder)?;
-        let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
-        let mut spec = self
-            .config
-            .for_start(name)?
-            .with_review_skills(review_skills)?;
-        spec.effort_override = effort;
-        let stage_labels: Vec<&str> = spec
-            .stages
-            .iter()
-            .map(|stage| stage.label.as_str())
-            .collect();
-        let started = format!(
-            "{name} starts {} {}, on {}, through {}; a step without you stops when it prints \
-             nothing for {}s, or after {}s",
-            mode_word(mode),
-            entry_said(&entry),
-            harness.program(),
-            stage_labels.join(", "),
-            spec.policy.step_idle.secs(),
-            spec.policy.step_timeout.secs(),
-        );
-        let queued = self.registry.queued();
-        let effects =
-            self.registry
-                .start_at(worktree, spec, mode, harness, entry, unix_now_secs())?;
-        self.say_admitted(&queued);
-        self.finish_started(worktree, &started, effects, worker_tx)
+        self.start_flow_with_hold(
+            worktree,
+            folder,
+            flow_name,
+            mode,
+            harness,
+            entry,
+            review_skills,
+            effort,
+            None,
+            worker_tx,
+        )
     }
 
     fn start_review_flow(
@@ -2702,11 +2768,12 @@ impl Actor {
                 entry,
                 review_skills,
                 effort,
+                land_hold,
                 answer,
             } => {
                 self.load_config();
                 log_config_warnings(&self.config.warnings);
-                let result = self.start_flow(
+                let result = self.start_flow_with_hold(
                     worktree,
                     folder,
                     flow_name.as_deref(),
@@ -2715,6 +2782,7 @@ impl Actor {
                     entry,
                     &review_skills,
                     effort,
+                    land_hold,
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -2722,6 +2790,9 @@ impl Actor {
                     self.note_unstarted(worktree, why);
                 }
                 let _ = answer.send(result);
+            }
+            Command::HasFlow { worktree, answer } => {
+                let _ = answer.send(self.registry.get(worktree).is_some());
             }
             Command::ShipUnstarted { worktree, why } => {
                 self.say(worktree, &format!("does not start: {why}"));
@@ -2935,6 +3006,22 @@ impl Actor {
                 self.review_watch = Some(watch);
             }
             Command::GitHubEvent(page) => {
+                let matching_after: Vec<(WorktreeId, PullPage)> = self
+                    .registry
+                    .iter()
+                    .filter_map(|(worktree, _)| {
+                        let watched = self.registry.watched_land_after_pr(worktree)?;
+                        (watched.same_repository(&page) && watched.number() == page.number())
+                            .then_some((worktree, watched))
+                    })
+                    .collect();
+                for (worktree, watched) in matching_after {
+                    if !self.pr_poll_in_flight.contains_key(&worktree)
+                        && !self.github_waits.contains_key(&worktree)
+                    {
+                        self.dispatch_land_after_check(worktree, watched, worker_tx, None);
+                    }
+                }
                 let matching: Vec<WorktreeId> = self
                     .registry
                     .iter()
@@ -3038,7 +3125,7 @@ impl Actor {
             report,
             WorkerReport::PrPoll(_)
                 | WorkerReport::GitHubRateLimited {
-                    effect: RetryableGitHub::PollPr,
+                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckLandAfter { .. },
                     ..
                 }
         );
@@ -3128,7 +3215,7 @@ impl Actor {
             if matches!(
                 self.github_waits.get(&worktree),
                 Some(PendingGitHubRetry {
-                    effect: RetryableGitHub::PollPr,
+                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckLandAfter { .. },
                     ..
                 })
             ) {
@@ -3440,6 +3527,7 @@ impl Actor {
             })
         });
         let mut due_polls = Vec::new();
+        let mut due_land_after = Vec::new();
         let mut due_trust_checks = Vec::new();
         let mut due_selector_checks = Vec::new();
         for worktree in worktrees {
@@ -3513,6 +3601,24 @@ impl Actor {
             {
                 continue;
             }
+            if let Some(pr) = self.registry.watched_land_after_pr(worktree) {
+                let interval = if github::client().is_stream_listening(&pr) {
+                    LAND_STREAMED_POLL_INTERVAL
+                } else {
+                    LAND_POLL_INTERVAL
+                };
+                if self
+                    .last_pr_poll
+                    .get(&worktree)
+                    .is_none_or(|at| at.elapsed() >= interval)
+                {
+                    let max_age = github::client()
+                        .pr_cache_ttl()
+                        .min(interval.saturating_sub(Duration::from_secs(1)));
+                    due_land_after.push((worktree, pr, max_age));
+                }
+                continue;
+            }
             if self.registry.awaits_turn_behind_another(worktree, now_secs) {
                 if !self.selector_check_in_flight.contains_key(&worktree)
                     && let Ok(dir) = self.worktree_dir(worktree)
@@ -3552,6 +3658,9 @@ impl Actor {
         }
         self.dispatch_selector_checks(due_selector_checks, worker_tx);
         self.dispatch_due_pr_polls(&due_polls, worker_tx);
+        for (worktree, pr, max_age) in due_land_after {
+            self.dispatch_land_after_check(worktree, pr, worker_tx, Some(max_age));
+        }
     }
 
     fn retry_github_wait(
@@ -3609,6 +3718,15 @@ impl Actor {
             },
             RetryableGitHub::PollPr => {
                 self.dispatch_pr_poll(worktree, worker_tx, Some(github::client().pr_cache_ttl()));
+                return;
+            }
+            RetryableGitHub::CheckLandAfter { pr } => {
+                self.dispatch_land_after_check(
+                    worktree,
+                    pr,
+                    worker_tx,
+                    Some(github::client().pr_cache_ttl()),
+                );
                 return;
             }
             RetryableGitHub::PushIfAhead { mark_ready } => FlowEffect::PushIfAhead {
@@ -4288,6 +4406,11 @@ impl Actor {
             FlowEffect::PollPr { worktree } => {
                 let _ = self.wake_github.try_send(());
                 self.dispatch_pr_poll(worktree, worker_tx, None);
+                Vec::new()
+            }
+            FlowEffect::CheckLandAfter { worktree, pr } => {
+                let _ = self.wake_github.try_send(());
+                self.dispatch_land_after_check(worktree, pr, worker_tx, None);
                 Vec::new()
             }
             FlowEffect::RunRebase { worktree } => {
@@ -5169,6 +5292,70 @@ impl Actor {
             self.say(
                 worktree,
                 &format!("could not spawn PR poll worker: {error}"),
+            );
+        } else {
+            self.last_pr_poll.insert(worktree, Instant::now());
+        }
+    }
+
+    fn dispatch_land_after_check(
+        &mut self,
+        worktree: WorktreeId,
+        pr: PullPage,
+        worker_tx: &SyncSender<WorkerDone>,
+        cache_max_age: Option<Duration>,
+    ) {
+        if self.pr_poll_in_flight.contains_key(&worktree) {
+            return;
+        }
+        let Some(slot) = try_acquire_worker(&self.workers_active) else {
+            return;
+        };
+        let generation = self.current_generation(worktree);
+        self.pr_poll_in_flight.insert(worktree, generation);
+        let tx = worker_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("flow-land-after".to_owned())
+            .spawn(move || {
+                let checked = panics::contained(|| {
+                    github::pull_state_checked(&pr, "flows::land_after", cache_max_age)
+                })
+                .unwrap_or_else(|Panicked| {
+                    Err(github::GitHubError::Failed(
+                        "land-after PR check panicked".to_owned(),
+                    ))
+                });
+                let report = match checked {
+                    Ok(Some(state)) => {
+                        WorkerReport::PrPoll(Some(FlowEvent::LandAfterChecked { pr, state }))
+                    }
+                    Ok(None) => WorkerReport::PrPoll(Some(FlowEvent::LandAfterMissing { pr })),
+                    Err(github::GitHubError::RateLimited(hit)) => WorkerReport::GitHubRateLimited {
+                        effect: RetryableGitHub::CheckLandAfter { pr },
+                        hit,
+                    },
+                    Err(github::GitHubError::Failed(why)) => {
+                        log::say(&format!("land-after check for {} failed: {why}", pr.url()));
+                        WorkerReport::PrPoll(None)
+                    }
+                };
+                if tx
+                    .send(WorkerDone {
+                        worktree,
+                        generation,
+                        report,
+                        slot: Some(slot),
+                    })
+                    .is_err()
+                {
+                    log::say("flows actor stopped before land-after check finished");
+                }
+            });
+        if let Err(error) = spawned {
+            self.pr_poll_in_flight.remove(&worktree);
+            self.say(
+                worktree,
+                &format!("could not spawn land-after check worker: {error}"),
             );
         } else {
             self.last_pr_poll.insert(worktree, Instant::now());

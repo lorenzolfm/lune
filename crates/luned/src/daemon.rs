@@ -2898,7 +2898,11 @@ impl Daemon for Host {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
-        use api::start_flow_request::Entry;
+        use api::start_flow_request::{Entry, held_start};
+        use lune_domain::flows::{
+            FlowLabel, HoldReason, LandAfter, LandHold, NAME_BYTES_MAX, PrState, StartLandHold,
+        };
+        use lune_protocol::github::PullPage;
         let StartFlowRequest {
             on,
             worktree,
@@ -2926,13 +2930,55 @@ impl Daemon for Host {
             }
         };
         let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
-        let (prompt, effort) = match &entry {
-            Some(Entry::ImplementPrompt(prompt)) => (Some(prompt), None),
-            Some(Entry::PullRequest(())) => (None, None),
-            Some(Entry::ImplementWithEffort(implementation)) => {
-                (Some(&implementation.prompt), Some(&implementation.effort))
+        let (prompt, effort, parsed_hold) = match &entry {
+            Some(Entry::ImplementPrompt(prompt)) => (Some(prompt.as_str()), None, None),
+            Some(Entry::PullRequest(())) => (None, None, None),
+            Some(Entry::ImplementWithEffort(implementation)) => (
+                Some(implementation.prompt.as_str()),
+                Some(implementation.effort.as_str()),
+                None,
+            ),
+            Some(Entry::PullRequestWithEffort(level)) => (None, Some(level.as_str()), None),
+            Some(Entry::HeldStart(held)) => {
+                let start_hold = match &held.hold {
+                    Some(held_start::Hold::Manual(manual)) => {
+                        let reason = manual
+                            .reason
+                            .as_deref()
+                            .map(HoldReason::parse)
+                            .transpose()
+                            .map_err(|why| InvalidRequest::new(format!("hold: {why}")))?;
+                        StartLandHold::Manual(reason)
+                    }
+                    Some(held_start::Hold::AfterPrUrl(url)) => {
+                        let pr = PullPage::parse(url)
+                            .map_err(|why| InvalidRequest::new(format!("after_pr_url: {why}")))?;
+                        StartLandHold::AfterPr(pr)
+                    }
+                    Some(held_start::Hold::AfterPrNumber(number)) => {
+                        let number = std::num::NonZeroU32::new(*number).ok_or_else(|| {
+                            InvalidRequest::new("after_pr_number: pull request number must be > 0")
+                        })?;
+                        StartLandHold::AfterPrNumber(number)
+                    }
+                    Some(held_start::Hold::AfterWorktree(raw)) => {
+                        let after_wt = layouts::id("after_worktree", *raw)
+                            .map(WorktreeId::new)
+                            .map_err(InvalidRequest::new)?;
+                        StartLandHold::AfterWorktree(after_wt)
+                    }
+                    None => {
+                        return Err(
+                            InvalidRequest::new("held_start: specify how to hold land").into()
+                        );
+                    }
+                };
+                (
+                    held.implement_prompt.as_deref(),
+                    held.effort.as_deref(),
+                    Some(start_hold),
+                )
             }
-            Some(Entry::PullRequestWithEffort(level)) => (None, Some(level)),
             None => {
                 return Err(InvalidRequest::new(
                     "entry: say whether the flow implements a prompt or starts from the pull request",
@@ -2941,7 +2987,7 @@ impl Daemon for Host {
             }
         };
         let parsed_effort = effort
-            .map(|level| level.parse::<lune_domain::flows::Effort>())
+            .map(str::parse::<lune_domain::flows::Effort>)
             .transpose()
             .map_err(InvalidRequest::new)?;
         if let Some(level) = parsed_effort {
@@ -2969,7 +3015,7 @@ impl Daemon for Host {
         }
         let parsed_entry = match prompt {
             Some(prompt) => FlowEntry::Implement {
-                prompt: prompt.clone(),
+                prompt: prompt.to_owned(),
                 pr: PrOpening::Draft,
             },
             None => FlowEntry::PullRequest,
@@ -2988,6 +3034,130 @@ impl Daemon for Host {
                     return Err(PreconditionFailed::new(why).into());
                 }
             };
+            let land_hold = match parsed_hold {
+                None => None,
+                Some(StartLandHold::Manual(reason)) => Some(LandHold::Manual { reason }),
+                Some(StartLandHold::AfterPr(pr)) => {
+                    if matches!(parsed_entry, FlowEntry::PullRequest)
+                        && let Ok(flows::ops::PrPoll::Found(own)) = flows::ops::poll_pr_checked(
+                            &folder.dir,
+                            "flows::land_after",
+                            Some(github::client().pr_cache_ttl()),
+                        )
+                        && own.url.same_repository(&pr)
+                        && own.url.number() == pr.number()
+                    {
+                        return Err(PreconditionFailed::new(
+                            "a flow cannot land after its own pull request",
+                        )
+                        .into());
+                    }
+                    Some(LandHold::After(LandAfter::PullRequest { pr }))
+                }
+                Some(StartLandHold::AfterPrNumber(number)) => {
+                    let pr = github::pull_page_of_number(&folder.dir, number)
+                        .map_err(PreconditionFailed::new)?;
+                    if matches!(parsed_entry, FlowEntry::PullRequest)
+                        && let Ok(flows::ops::PrPoll::Found(own)) = flows::ops::poll_pr_checked(
+                            &folder.dir,
+                            "flows::land_after",
+                            Some(github::client().pr_cache_ttl()),
+                        )
+                        && own.url.same_repository(&pr)
+                        && own.url.number() == pr.number()
+                    {
+                        return Err(PreconditionFailed::new(
+                            "a flow cannot land after its own pull request",
+                        )
+                        .into());
+                    }
+                    Some(LandHold::After(LandAfter::PullRequest { pr }))
+                }
+                Some(StartLandHold::AfterWorktree(after_wt)) => {
+                    if after_wt == worktree_id {
+                        return Err(
+                            PreconditionFailed::new("a flow cannot land after itself").into()
+                        );
+                    }
+                    let after_folder = worktree_folder(&layouts, after_wt)?;
+                    let has_flow = flows::ask(&flows, |answer| flows::Command::HasFlow {
+                        worktree: after_wt,
+                        answer,
+                    })?;
+                    if has_flow {
+                        let raw_name = after_folder
+                            .dir
+                            .as_path()
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_else(|| after_folder.dir.as_str())
+                            .trim();
+                        let cleaned: String =
+                            raw_name.chars().filter(|c| !c.is_control()).collect();
+                        let end = cleaned.floor_char_boundary(cleaned.len().min(NAME_BYTES_MAX));
+                        let label_text = cleaned[..end].trim();
+                        let label = FlowLabel::parse(
+                            "worktree",
+                            if label_text.is_empty() {
+                                "worktree"
+                            } else {
+                                label_text
+                            },
+                        )
+                        .map_err(PreconditionFailed::new)?;
+                        Some(LandHold::After(LandAfter::Worktree {
+                            worktree: after_wt,
+                            label,
+                        }))
+                    } else {
+                        match flows::ops::poll_pr_checked(
+                            &after_folder.dir,
+                            "flows::land_after",
+                            None,
+                        ) {
+                            Ok(flows::ops::PrPoll::Found(pr)) => match pr.state {
+                                PrState::Merged => None,
+                                PrState::Closed => {
+                                    return Err(PreconditionFailed::new(format!(
+                                        "{} is already closed without merging",
+                                        pr.url.url()
+                                    ))
+                                    .into());
+                                }
+                                PrState::Open | PrState::Draft => {
+                                    Some(LandHold::After(LandAfter::PullRequest { pr: pr.url }))
+                                }
+                            },
+                            Ok(
+                                flows::ops::PrPoll::NoPullRequest | flows::ops::PrPoll::Detached,
+                            ) => {
+                                return Err(PreconditionFailed::new(format!(
+                                    "worktree {} has no active flow or pull request to land after",
+                                    after_folder.dir
+                                ))
+                                .into());
+                            }
+                            Ok(
+                                flows::ops::PrPoll::Moved
+                                | flows::ops::PrPoll::UnreadableSelector { .. },
+                            ) => {
+                                return Err(PreconditionFailed::new(format!(
+                                    "cannot read pull request for worktree {}",
+                                    after_folder.dir
+                                ))
+                                .into());
+                            }
+                            Err(why) => {
+                                return Err(PreconditionFailed::new(format!(
+                                    "cannot check pull request on {}: {why}",
+                                    after_folder.dir
+                                ))
+                                .into());
+                            }
+                        }
+                    }
+                }
+            };
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -2997,6 +3167,7 @@ impl Daemon for Host {
                 entry: parsed_entry,
                 review_skills: parsed_review_skills,
                 effort: parsed_effort,
+                land_hold,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -5140,6 +5311,7 @@ mod tests {
                     prompt.clone(),
                     &ShipReviewSkills::Default,
                     effort,
+                    None,
                 );
                 let bytes = request.encode_to_vec();
                 assert_eq!(
@@ -5153,6 +5325,41 @@ mod tests {
                     assert_eq!(legacy.implement_prompt, prompt);
                     assert_eq!(legacy.pull_request.is_some(), prompt.is_none());
                 }
+            }
+            for hold in [
+                lune_domain::flows::StartLandHold::Manual(None),
+                lune_domain::flows::StartLandHold::Manual(Some(
+                    lune_domain::flows::HoldReason::parse("waiting for deploy").unwrap(),
+                )),
+                lune_domain::flows::StartLandHold::AfterPr(
+                    lune_protocol::github::PullPage::parse("https://github.com/acme/repo/pull/7")
+                        .unwrap(),
+                ),
+                lune_domain::flows::StartLandHold::AfterPrNumber(
+                    std::num::NonZeroU32::new(7).unwrap(),
+                ),
+                lune_domain::flows::StartLandHold::AfterWorktree(WorktreeId::of(2).unwrap()),
+            ] {
+                let held = start_request(
+                    WorktreeId::of(1).unwrap(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    None,
+                    prompt.clone(),
+                    &ShipReviewSkills::Default,
+                    Some("high".parse().unwrap()),
+                    Some(&hold),
+                );
+                let bytes = held.encode_to_vec();
+                assert_eq!(
+                    api::StartFlowRequest::decode(bytes.as_slice()).unwrap(),
+                    held
+                );
+                assert_eq!(
+                    LegacyStart::decode(bytes.as_slice()).unwrap(),
+                    LegacyStart::default(),
+                    "older daemon must refuse held starts instead of landing without holding"
+                );
             }
         }
     }

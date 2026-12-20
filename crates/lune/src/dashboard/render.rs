@@ -1075,12 +1075,14 @@ fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
     }
     let mut running = 0usize;
     let mut queued = 0usize;
+    let mut held = 0usize;
     let mut paused = 0usize;
     let mut done = 0usize;
     for item in flows {
         match item.status {
             QuietFlowStatus::Running => running += 1,
             QuietFlowStatus::Queued => queued += 1,
+            QuietFlowStatus::Held => held += 1,
             QuietFlowStatus::Paused => paused += 1,
             QuietFlowStatus::Done => done += 1,
         }
@@ -1091,6 +1093,9 @@ fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
     }
     if queued > 0 {
         parts.push(format!("{queued} queued"));
+    }
+    if held > 0 {
+        parts.push(format!("{held} held"));
     }
     if paused > 0 {
         parts.push(format!("{paused} paused"));
@@ -1472,17 +1477,17 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
         segs.push(Seg::new(switch_cell(item.flow.harness_next), mute()));
-        if item.status == QuietFlowStatus::Queued {
-            const QUEUED_LABEL: &str = "queued";
+        if let Some((label, style)) = match item.status {
+            QuietFlowStatus::Queued => Some(("queued", Style::new().fg(moonlight::YELLOW))),
+            QuietFlowStatus::Held => Some(("held", mute())),
+            QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done => None,
+        } {
             const DETAIL_SEP_CELLS: usize = 3;
             let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
             let avail = inner.saturating_sub(used).saturating_sub(2);
-            if avail >= QUEUED_LABEL.len() {
-                segs.push(Seg::new(
-                    format!("  {QUEUED_LABEL}"),
-                    Style::new().fg(moonlight::YELLOW),
-                ));
-                let rest = avail - QUEUED_LABEL.len();
+            if avail >= label.len() {
+                segs.push(Seg::new(format!("  {label}"), style));
+                let rest = avail - label.len();
                 if let Some(detail) = item
                     .flow
                     .detail

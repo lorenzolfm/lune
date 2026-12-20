@@ -342,6 +342,7 @@ pub enum FlowState {
     WaitingForGithub,
     WaitingForAgentQuota,
     WaitingInteractive,
+    Held { notice_dismissed: bool },
     ConfirmMerge,
     Paused { notice_dismissed: bool },
     Merged,
@@ -354,7 +355,9 @@ impl FlowState {
     #[must_use]
     pub fn waits(&self) -> bool {
         match self {
-            Self::Paused { notice_dismissed } => !notice_dismissed,
+            Self::Paused { notice_dismissed } | Self::Held { notice_dismissed } => {
+                !notice_dismissed
+            }
             Self::WaitingInteractive | Self::ConfirmMerge => true,
             Self::Queued
             | Self::Running
@@ -1182,6 +1185,7 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
         FlowStatus::Running if said.landing => FlowState::Landing,
         FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowState::Running,
         FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
+        FlowStatus::Held { notice_dismissed } => FlowState::Held { notice_dismissed },
         FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
         FlowStatus::Paused {
             notice_dismissed: false,
@@ -1270,6 +1274,8 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         && !matches!(
             state,
             FlowState::Paused {
+                notice_dismissed: false
+            } | FlowState::Held {
                 notice_dismissed: false
             } | FlowState::WaitingForGithub
                 | FlowState::WaitingForAgentQuota

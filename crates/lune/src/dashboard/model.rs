@@ -839,6 +839,7 @@ pub(super) struct NeedsItem<'a> {
 pub(super) enum QuietFlowStatus {
     Running,
     Queued,
+    Held,
     Paused,
     Done,
 }
@@ -1062,6 +1063,24 @@ impl<'a> BoardView<'a> {
                             machine: machine_name,
                         });
                     }
+                    FlowStatus::Held {
+                        notice_dismissed: false,
+                    } => {
+                        needs_flows += 1;
+                        let wide = match flow_detail(flow) {
+                            Some(text) => format!("held before land: {text}"),
+                            None => "held before land".to_owned(),
+                        };
+                        needs.push(NeedsItem {
+                            kind: NeedsKind::Flow(flow),
+                            name: flow.name.as_str(),
+                            place: flow.place.named(),
+                            why_wide: wide,
+                            why_narrow: "held".to_owned(),
+                            since: flow.since,
+                            machine: machine_name,
+                        });
+                    }
                     FlowStatus::ConfirmMerge => {
                         needs_flows += 1;
                         needs.push(NeedsItem {
@@ -1082,6 +1101,13 @@ impl<'a> BoardView<'a> {
                     FlowStatus::Queued => flows.push(FlowItem {
                         flow,
                         status: QuietFlowStatus::Queued,
+                        machine: machine_name,
+                    }),
+                    FlowStatus::Held {
+                        notice_dismissed: true,
+                    } => flows.push(FlowItem {
+                        flow,
+                        status: QuietFlowStatus::Held,
                         machine: machine_name,
                     }),
                     FlowStatus::Paused {

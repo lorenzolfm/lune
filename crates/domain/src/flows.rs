@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use lune_protocol::github::{
@@ -81,6 +81,10 @@ pub const PROMPT_BYTES_MAX: usize = 64 * 1024;
 pub const STEP_PROMPT_BYTES_MAX: usize = 1024 * 1024;
 
 pub const REASON_BYTES_MAX: usize = 512;
+
+pub const HOLD_REASON_BYTES_MAX: usize = 256;
+
+const HELD_MANUAL_DEFAULT_DETAIL: &str = "waiting before land; advance to land";
 
 pub const SESSION_ID_BYTES_MAX: usize = 512;
 
@@ -184,6 +188,15 @@ const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(STEP_PROMPT_BYTES_MAX >= PROMPT_BYTES_MAX);
 const _: () = assert!(REASON_BYTES_MAX > 0);
+const _: () = assert!(HOLD_REASON_BYTES_MAX > 0);
+const _: () = assert!(HOLD_REASON_BYTES_MAX <= REASON_BYTES_MAX);
+const _: () = assert!(HELD_MANUAL_DEFAULT_DETAIL.len() <= REASON_BYTES_MAX);
+const _: () =
+    assert!("waiting for ".len() + PULL_PAGE_BYTES_MAX + " to merge".len() <= REASON_BYTES_MAX);
+const _: () = assert!("waiting for ".len() + NAME_BYTES_MAX + " to land".len() <= REASON_BYTES_MAX);
+const _: () =
+    assert!(PULL_PAGE_BYTES_MAX + " was closed without merging".len() <= REASON_BYTES_MAX);
+const _: () = assert!(NAME_BYTES_MAX + " was aborted".len() <= REASON_BYTES_MAX);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(STEP_SAID_BYTES_MAX > ELLIPSIS.len());
 const _: () = assert!(STEP_SAID_BYTES_MAX >= STEP_SAID_NOTHING.len());
@@ -1979,6 +1992,186 @@ impl FlowMode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HoldReason(String);
+
+impl HoldReason {
+    pub fn parse(raw: &str) -> Result<HoldReason, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("hold reason must not be empty".to_owned());
+        }
+        if trimmed.len() > HOLD_REASON_BYTES_MAX {
+            return Err(format!("hold reason exceeds {HOLD_REASON_BYTES_MAX} bytes"));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("hold reason must not contain control characters".to_owned());
+        }
+        Ok(HoldReason(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for HoldReason {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<HoldReason, String> {
+        HoldReason::parse(&raw)
+    }
+}
+
+impl From<HoldReason> for String {
+    fn from(reason: HoldReason) -> String {
+        reason.0
+    }
+}
+
+impl fmt::Display for HoldReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LandAfter {
+    PullRequest {
+        #[serde(with = "pull_page")]
+        pr: PullPage,
+    },
+    Worktree {
+        #[serde(with = "worktree_id")]
+        worktree: WorktreeId,
+        label: FlowLabel,
+    },
+}
+
+impl LandAfter {
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            LandAfter::PullRequest { pr } => pr.url().to_owned(),
+            LandAfter::Worktree { label, .. } => label.as_str().to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn waiting_detail(&self) -> String {
+        match self {
+            LandAfter::PullRequest { pr } => format!("waiting for {} to merge", pr.url()),
+            LandAfter::Worktree { label, .. } => format!("waiting for {label} to land"),
+        }
+    }
+
+    #[must_use]
+    pub fn matches_pr(&self, page: &PullPage) -> bool {
+        match self {
+            LandAfter::PullRequest { pr } => {
+                pr.same_repository(page) && pr.number() == page.number()
+            }
+            LandAfter::Worktree { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn worktree(&self) -> Option<WorktreeId> {
+        match self {
+            LandAfter::Worktree { worktree, .. } => Some(*worktree),
+            LandAfter::PullRequest { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn pr(&self) -> Option<&PullPage> {
+        match self {
+            LandAfter::PullRequest { pr } => Some(pr),
+            LandAfter::Worktree { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum HeldLand {
+    Manual {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<HoldReason>,
+    },
+    After(LandAfter),
+}
+
+impl HeldLand {
+    #[must_use]
+    pub fn detail(&self) -> String {
+        match self {
+            HeldLand::Manual { reason: Some(why) } => why.as_str().to_owned(),
+            HeldLand::Manual { reason: None } => HELD_MANUAL_DEFAULT_DETAIL.to_owned(),
+            HeldLand::After(after) => after.waiting_detail(),
+        }
+    }
+
+    #[must_use]
+    pub const fn after(&self) -> Option<&LandAfter> {
+        match self {
+            HeldLand::After(after) => Some(after),
+            HeldLand::Manual { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LandHold {
+    Manual {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<HoldReason>,
+    },
+    After(LandAfter),
+    AfterFailed {
+        target: LandAfter,
+        why: String,
+    },
+}
+
+impl LandHold {
+    #[must_use]
+    pub const fn after_target(&self) -> Option<&LandAfter> {
+        match self {
+            LandHold::After(after) | LandHold::AfterFailed { target: after, .. } => Some(after),
+            LandHold::Manual { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn describe_for_start(&self) -> String {
+        match self {
+            LandHold::Manual { reason: Some(why) } => {
+                format!("held before land ({})", why.as_str())
+            }
+            LandHold::Manual { reason: None } => "held before land".to_owned(),
+            LandHold::After(after) => format!("held before land until {}", after.describe()),
+            LandHold::AfterFailed { why, .. } => format!("held before land ({why})"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartLandHold {
+    Manual(Option<HoldReason>),
+    AfterPr(PullPage),
+    AfterPrNumber(NonZeroU32),
+    AfterWorktree(WorktreeId),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps all CLI start options onto one StartFlowRequest"
+)]
 #[must_use]
 pub fn start_request(
     worktree: WorktreeId,
@@ -1988,16 +2181,38 @@ pub fn start_request(
     prompt: Option<String>,
     review_skills: &ShipReviewSkills,
     effort: Option<Effort>,
+    land_hold: Option<&StartLandHold>,
 ) -> api::StartFlowRequest {
-    use api::start_flow_request::{Entry, ImplementWithEffort};
-    let entry = match (prompt, effort) {
-        (Some(prompt), None) => Entry::ImplementPrompt(prompt),
-        (None, None) => Entry::PullRequest(()),
-        (Some(prompt), Some(level)) => Entry::ImplementWithEffort(ImplementWithEffort {
-            prompt,
-            effort: level.as_str().to_owned(),
-        }),
-        (None, Some(level)) => Entry::PullRequestWithEffort(level.as_str().to_owned()),
+    use api::start_flow_request::{Entry, HeldStart, ImplementWithEffort, ManualHold, held_start};
+    let entry = match land_hold {
+        None => match (prompt, effort) {
+            (Some(prompt), None) => Entry::ImplementPrompt(prompt),
+            (None, None) => Entry::PullRequest(()),
+            (Some(prompt), Some(level)) => Entry::ImplementWithEffort(ImplementWithEffort {
+                prompt,
+                effort: level.as_str().to_owned(),
+            }),
+            (None, Some(level)) => Entry::PullRequestWithEffort(level.as_str().to_owned()),
+        },
+        Some(hold) => {
+            let hold = match hold {
+                StartLandHold::Manual(reason) => held_start::Hold::Manual(ManualHold {
+                    reason: reason.as_ref().map(|why| why.as_str().to_owned()),
+                }),
+                StartLandHold::AfterPr(pr) => held_start::Hold::AfterPrUrl(pr.url().to_owned()),
+                StartLandHold::AfterPrNumber(number) => {
+                    held_start::Hold::AfterPrNumber(number.get())
+                }
+                StartLandHold::AfterWorktree(after_wt) => {
+                    held_start::Hold::AfterWorktree(after_wt.get())
+                }
+            };
+            Entry::HeldStart(HeldStart {
+                implement_prompt: prompt,
+                effort: effort.map(|level| level.as_str().to_owned()),
+                hold: Some(hold),
+            })
+        }
     };
     api::StartFlowRequest {
         on: None,
@@ -2769,6 +2984,13 @@ pub enum FlowEvent {
     AgentQuotaLimitRead {
         resets_at_secs: u64,
     },
+    LandAfterChecked {
+        pr: PullPage,
+        state: PrState,
+    },
+    LandAfterMissing {
+        pr: PullPage,
+    },
     DaemonRestarted,
 }
 
@@ -2876,6 +3098,10 @@ pub enum FlowEffect {
     PollPr {
         worktree: WorktreeId,
     },
+    CheckLandAfter {
+        worktree: WorktreeId,
+        pr: PullPage,
+    },
     RunRebase {
         worktree: WorktreeId,
     },
@@ -2949,6 +3175,7 @@ impl FlowEffect {
             | FlowEffect::PushForceWithLease { worktree, .. }
             | FlowEffect::ReconcileRemoteHead { worktree, .. }
             | FlowEffect::PollPr { worktree }
+            | FlowEffect::CheckLandAfter { worktree, .. }
             | FlowEffect::RunRebase { worktree }
             | FlowEffect::CheckRebasePostConditions { worktree, .. }
             | FlowEffect::StackBatch { worktree, .. }
@@ -4127,10 +4354,11 @@ pub enum PauseReason {
     NetworkFailed,
     DaemonRestartAttemptsExhausted,
     AgentQuotaLimited,
+    LandAfterFailed,
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 27] = [
+    pub const ALL: [PauseReason; 28] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
@@ -4158,6 +4386,7 @@ impl PauseReason {
         PauseReason::NetworkFailed,
         PauseReason::DaemonRestartAttemptsExhausted,
         PauseReason::AgentQuotaLimited,
+        PauseReason::LandAfterFailed,
     ];
 
     #[must_use]
@@ -4190,6 +4419,7 @@ impl PauseReason {
             PauseReason::NetworkFailed => "network failed",
             PauseReason::DaemonRestartAttemptsExhausted => "restart limit reached",
             PauseReason::AgentQuotaLimited => "agent quota limit",
+            PauseReason::LandAfterFailed => "dependency closed",
         }
     }
 
@@ -4276,6 +4506,7 @@ impl PauseReason {
                 Remedy::RetryStep,
                 "retry or switch harness; it resumes itself once quota resets",
             ),
+            PauseReason::LandAfterFailed => (Remedy::Resume, "resume to land anyway, or abort"),
         }
     }
 
@@ -4361,6 +4592,7 @@ impl PauseReason {
                 api::FlowPauseReason::DaemonRestartAttemptsExhausted
             }
             PauseReason::AgentQuotaLimited => api::FlowPauseReason::AgentQuotaLimited,
+            PauseReason::LandAfterFailed => api::FlowPauseReason::LandAfterFailed,
         }
     }
 
@@ -4409,7 +4641,8 @@ impl PauseReason {
             | PauseReason::MergeFailed
             | PauseReason::TrustPrompt
             | PauseReason::NetworkFailed
-            | PauseReason::DaemonRestartAttemptsExhausted => true,
+            | PauseReason::DaemonRestartAttemptsExhausted
+            | PauseReason::LandAfterFailed => true,
         }
     }
 }
@@ -4836,6 +5069,7 @@ impl PauseState {
                 | PauseReason::AgentQuotaLimited
                 | PauseReason::NetworkFailed
                 | PauseReason::DaemonRestartAttemptsExhausted
+                | PauseReason::LandAfterFailed
         );
         !bidden && !self.holds_paused_view() && is_github_rate_limit(text)
     }
@@ -5691,6 +5925,11 @@ pub enum FlowPhase {
         session_id: Option<SessionId>,
     },
     Landing(LandState),
+    HeldLand {
+        hold: HeldLand,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notice_dismissed: bool,
+    },
     ConfirmingMerge {
         turn: TurnTicket,
         #[serde(with = "git_oid")]
@@ -5741,6 +5980,7 @@ impl FlowPhase {
             | FlowPhase::CheckingStage(_)
             | FlowPhase::StoppingForTakeOver { .. }
             | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::HeldLand { .. }
             | FlowPhase::Paused(_)
             | FlowPhase::Done(_) => None,
         }
@@ -5812,6 +6052,7 @@ impl FlowPhase {
             | FlowPhase::CheckingStage(_)
             | FlowPhase::StoppingForTakeOver { .. }
             | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::HeldLand { .. }
             | FlowPhase::Paused(_)
             | FlowPhase::Done(_) => None,
         }
@@ -5823,6 +6064,7 @@ pub enum FlowBadgeKind {
     Queued,
     Running,
     WaitingInteractive,
+    Held,
     ConfirmMerge,
     Paused,
     Merged,
@@ -5837,9 +6079,10 @@ impl FlowBadgeKind {
             FlowBadgeKind::Queued => Hue::Mute,
             FlowBadgeKind::Running => Hue::Cyan,
             FlowBadgeKind::WaitingInteractive => Hue::Accent,
-            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => {
-                Hue::Green
-            }
+            FlowBadgeKind::Held
+            | FlowBadgeKind::ConfirmMerge
+            | FlowBadgeKind::PrOpen
+            | FlowBadgeKind::Reviewed => Hue::Green,
             FlowBadgeKind::Paused => Hue::Red,
             FlowBadgeKind::Merged => Hue::Mauve,
         }
@@ -5848,6 +6091,7 @@ impl FlowBadgeKind {
     const fn needs_you(self) -> bool {
         match self {
             FlowBadgeKind::WaitingInteractive
+            | FlowBadgeKind::Held
             | FlowBadgeKind::ConfirmMerge
             | FlowBadgeKind::Paused => true,
             FlowBadgeKind::Queued
@@ -5865,6 +6109,9 @@ pub enum FlowStatus {
     Running,
     StoppingForTakeOver,
     WaitingInteractive,
+    Held {
+        notice_dismissed: bool,
+    },
     ConfirmMerge,
     Paused {
         reason: PauseReason,
@@ -5883,6 +6130,7 @@ impl FlowStatus {
             FlowStatus::Queued => FlowBadgeKind::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowBadgeKind::Running,
             FlowStatus::WaitingInteractive => FlowBadgeKind::WaitingInteractive,
+            FlowStatus::Held { .. } => FlowBadgeKind::Held,
             FlowStatus::ConfirmMerge => FlowBadgeKind::ConfirmMerge,
             FlowStatus::Paused { .. } => FlowBadgeKind::Paused,
             FlowStatus::Merged => FlowBadgeKind::Merged,
@@ -5900,6 +6148,9 @@ impl FlowStatus {
             FlowStatus::Paused {
                 notice_dismissed: true,
                 ..
+            }
+            | FlowStatus::Held {
+                notice_dismissed: true,
             } => Hue::Mute,
             _ => self.kind().hue(),
         }
@@ -5914,6 +6165,9 @@ impl FlowStatus {
             FlowStatus::Paused {
                 notice_dismissed: true,
                 ..
+            }
+            | FlowStatus::Held {
+                notice_dismissed: true,
             } => false,
             _ => self.kind().needs_you(),
         }
@@ -5956,6 +6210,7 @@ impl FlowStatus {
             | FlowStatus::Running
             | FlowStatus::StoppingForTakeOver
             | FlowStatus::WaitingInteractive
+            | FlowStatus::Held { .. }
             | FlowStatus::ConfirmMerge
             | FlowStatus::Merged
             | FlowStatus::PrOpen
@@ -5981,6 +6236,8 @@ impl FlowStatus {
             FlowStatus::Paused {
                 notice_dismissed: true,
                 ..
+            } | FlowStatus::Held {
+                notice_dismissed: true,
             }
         )
     }
@@ -5997,6 +6254,9 @@ impl FlowStatus {
             FlowStatus::Running => api::flow_summary::Status::Running(()),
             FlowStatus::StoppingForTakeOver => api::flow_summary::Status::StoppingTakeOver(()),
             FlowStatus::WaitingInteractive => api::flow_summary::Status::WaitingInteractive(()),
+            FlowStatus::Held { notice_dismissed } => {
+                api::flow_summary::Status::Held(api::FlowHeldStatus { notice_dismissed })
+            }
             FlowStatus::ConfirmMerge => api::flow_summary::Status::ConfirmMerge(()),
             FlowStatus::Paused {
                 reason,
@@ -6022,6 +6282,9 @@ impl FlowStatus {
             api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
             api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowStatus::StoppingForTakeOver),
             api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowStatus::WaitingInteractive),
+            api::flow_summary::Status::Held(held) => Ok(FlowStatus::Held {
+                notice_dismissed: held.notice_dismissed,
+            }),
             api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
             api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
                 reason: PauseReason::of_api(paused.reason)?,
@@ -6420,6 +6683,8 @@ pub struct FlowRun {
     harness_next: Option<FlowHarness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<Handoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    land_hold: Option<LandHold>,
 }
 
 #[expect(
@@ -6478,6 +6743,8 @@ struct FlowRunOnDisk {
     harness_next: Option<FlowHarness>,
     #[serde(default)]
     handoff: Option<Handoff>,
+    #[serde(default)]
+    land_hold: Option<LandHold>,
     #[serde(default, rename = "landing_checkout")]
     _unlocated_checkout: Option<serde::de::IgnoredAny>,
 }
@@ -6554,6 +6821,7 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             opened_draft: said.opened_draft,
             harness_next: said.harness_next,
             handoff: said.handoff,
+            land_hold: said.land_hold,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -6716,6 +6984,7 @@ impl FlowRun {
             opened_draft: None,
             harness_next: None,
             handoff: None,
+            land_hold: None,
         };
         run.assert_invariants();
         run
@@ -6728,6 +6997,7 @@ impl FlowRun {
         harness: FlowHarness,
         entry: FlowEntry,
         order: u64,
+        land_hold: Option<LandHold>,
     ) -> Result<FlowRun, String> {
         let asked = match &entry {
             FlowEntry::Implement { pr, .. } => *pr,
@@ -6735,6 +7005,25 @@ impl FlowRun {
         };
         let mut stages = spec.effective_stages(entry)?;
         validate_efforts(harness, &stages)?;
+        let has_land = stages
+            .iter()
+            .any(|stage| matches!(stage.kind, RunStageKind::Land));
+        if let Some(hold) = &land_hold {
+            if !has_land {
+                return Err(format!("flow {}: has no land stage to hold", spec.name));
+            }
+            if mode == FlowMode::Interactive
+                && spec.policy.interactive_land == InteractiveLandPolicy::StopWithPrOpen
+            {
+                return Err(format!(
+                    "flow {}: interactive_land = stop leaves the pull request open and has no land to hold",
+                    spec.name
+                ));
+            }
+            if hold.after_target().and_then(LandAfter::worktree) == Some(worktree) {
+                return Err("a flow cannot land after itself".to_owned());
+            }
+        }
         let opening = PrOpening::for_run(asked, mode, &stages);
         if let Some(RunStage {
             kind: RunStageKind::Agent(AgentStage::Implement { pr, .. }),
@@ -6745,7 +7034,7 @@ impl FlowRun {
         }
         let FlowSpec { name, policy, .. } = spec;
         let flow_name = FlowLabel::parse("flow name", &name)?;
-        Ok(FlowRun::queued_with(
+        let mut run = FlowRun::queued_with(
             worktree,
             flow_name,
             policy,
@@ -6754,7 +7043,11 @@ impl FlowRun {
             harness,
             FlowContext::Ship,
             order,
-        ))
+        );
+        run.land_hold = land_hold;
+        run.validate()?;
+        run.assert_invariants();
+        Ok(run)
     }
 
     fn queued_review(
@@ -6818,11 +7111,15 @@ impl FlowRun {
         assert_eq!(self.stage_index, 0, "a queued flow has not entered a stage");
         let mut effects = Vec::new();
         self.settle_harness_at_step();
-        let handoff = self
-            .handoff
-            .take()
-            .filter(|handoff| handoff.stage_index == 0);
-        self.phase = self.entering(handoff).phase(0, &mut effects);
+        if matches!(self.stages[0].kind, RunStageKind::Land) {
+            self.enter_land(&mut effects);
+        } else {
+            let handoff = self
+                .handoff
+                .take()
+                .filter(|handoff| handoff.stage_index == 0);
+            self.phase = self.entering(handoff).phase(0, &mut effects);
+        }
         self.assert_invariants();
         effects
     }
@@ -6835,7 +7132,7 @@ impl FlowRun {
         harness: FlowHarness,
         entry: FlowEntry,
     ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
-        let mut run = FlowRun::queued(worktree, spec, mode, harness, entry, 0)?;
+        let mut run = FlowRun::queued(worktree, spec, mode, harness, entry, 0, None)?;
         let effects = run.leave_queue();
         Ok((run, effects))
     }
@@ -7312,6 +7609,41 @@ impl FlowRun {
         if self.network_wait.is_some() && !self.phase_can_wait_for_network() {
             return Err("only a network operation phase can wait for the network".to_owned());
         }
+        if let Some(hold) = &self.land_hold {
+            if self.context.kind() != FlowKind::Ship {
+                return Err("only a ship flow can hold land".to_owned());
+            }
+            if !self.has_land_stage() {
+                return Err("a flow without a land stage cannot hold land".to_owned());
+            }
+            if self.mode == FlowMode::Interactive
+                && self.policy.interactive_land == InteractiveLandPolicy::StopWithPrOpen
+            {
+                return Err(
+                    "an interactive flow with interactive_land = stop cannot hold land".to_owned(),
+                );
+            }
+            if hold.after_target().and_then(LandAfter::worktree) == Some(self.worktree) {
+                return Err("a flow cannot land after itself".to_owned());
+            }
+            if let LandHold::AfterFailed { why, .. } = hold
+                && (why.trim().is_empty() || why.len() > REASON_BYTES_MAX)
+            {
+                return Err(format!(
+                    "a land-after failure reason must be 1..={REASON_BYTES_MAX} bytes"
+                ));
+            }
+            if matches!(
+                self.phase,
+                FlowPhase::Landing(_)
+                    | FlowPhase::HeldLand { .. }
+                    | FlowPhase::ConfirmingMerge { .. }
+                    | FlowPhase::Done(_)
+            ) || (landing && matches!(self.phase, FlowPhase::Paused(_)))
+            {
+                return Err("a pending land hold belongs only before the land stage".to_owned());
+            }
+        }
         match &self.phase {
             FlowPhase::Queued { .. } => self.validate_queued(),
             FlowPhase::OpeningInteractive { .. }
@@ -7358,6 +7690,17 @@ impl FlowRun {
                 Err("a land phase is on a stage that does not land".to_owned())
             }
             FlowPhase::Landing(land) => self.validate_land(land),
+            FlowPhase::HeldLand { .. } if !landing => {
+                Err("a held land is on a stage that does not land".to_owned())
+            }
+            FlowPhase::HeldLand { .. } if self.context.kind() != FlowKind::Ship => {
+                Err("only a ship flow can be held before land".to_owned())
+            }
+            FlowPhase::HeldLand { hold, .. }
+                if hold.after().and_then(LandAfter::worktree) == Some(self.worktree) =>
+            {
+                Err("a flow cannot land after itself".to_owned())
+            }
             FlowPhase::ConfirmingMerge { .. } if !landing => {
                 Err("a merge confirmation is on a stage that does not land".to_owned())
             }
@@ -7380,6 +7723,7 @@ impl FlowRun {
             | FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
             | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::HeldLand { .. }
             | FlowPhase::ConfirmingMerge { .. }
             | FlowPhase::Done(_) => Ok(()),
         }
@@ -7774,6 +8118,37 @@ impl FlowRun {
         matches!(self.current_stage().kind, RunStageKind::Land)
     }
 
+    #[must_use]
+    pub fn has_land_stage(&self) -> bool {
+        self.stages
+            .iter()
+            .any(|stage| matches!(stage.kind, RunStageKind::Land))
+    }
+
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        matches!(self.phase, FlowPhase::HeldLand { .. })
+    }
+
+    #[must_use]
+    pub fn held_land(&self) -> Option<&HeldLand> {
+        match &self.phase {
+            FlowPhase::HeldLand { hold, .. } => Some(hold),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn land_after_worktree(&self) -> Option<WorktreeId> {
+        if let FlowPhase::HeldLand { hold, .. } = &self.phase {
+            return hold.after().and_then(LandAfter::worktree);
+        }
+        self.land_hold
+            .as_ref()
+            .and_then(LandHold::after_target)
+            .and_then(LandAfter::worktree)
+    }
+
     fn opens_draft(&self) -> bool {
         matches!(
             self.stages.first().map(|stage| &stage.kind),
@@ -7852,7 +8227,7 @@ impl FlowRun {
     #[must_use]
     pub fn holds_slot(&self) -> bool {
         match &self.phase {
-            FlowPhase::Queued { .. } | FlowPhase::Done(_) => false,
+            FlowPhase::Queued { .. } | FlowPhase::HeldLand { .. } | FlowPhase::Done(_) => false,
             FlowPhase::Paused(paused) => !paused.notice_dismissed,
             FlowPhase::OpeningInteractive { .. }
             | FlowPhase::RunningStage(_)
@@ -7937,6 +8312,7 @@ impl FlowRun {
             FlowPhase::Queued { .. }
             | FlowPhase::WaitingInteractive { .. }
             | FlowPhase::Landing(_)
+            | FlowPhase::HeldLand { .. }
             | FlowPhase::ConfirmingMerge { .. }
             | FlowPhase::Done(_) => None,
         }
@@ -8073,6 +8449,16 @@ impl FlowRun {
                 FlowControl::Resume,
                 FlowControl::Abort,
             ],
+            FlowPhase::HeldLand {
+                notice_dismissed, ..
+            } => {
+                let mut controls = vec![FlowControl::Advance];
+                if !notice_dismissed {
+                    controls.push(FlowControl::DismissNotice);
+                }
+                controls.push(FlowControl::Abort);
+                controls
+            }
             FlowPhase::OpeningInteractive { .. } => vec![FlowControl::Pause, FlowControl::Abort],
             FlowPhase::RunningStage(_)
             | FlowPhase::Landing(
@@ -8207,6 +8593,16 @@ impl FlowRun {
                     "the pull request is clean and ready to merge · {}",
                     turn.pr.url()
                 ))),
+            ),
+            FlowPhase::HeldLand {
+                hold,
+                notice_dismissed,
+            } => (
+                "held".to_owned(),
+                FlowStatus::Held {
+                    notice_dismissed: *notice_dismissed,
+                },
+                Some(clamp_reason(&hold.detail())),
             ),
             FlowPhase::Paused(paused) => (
                 paused.reason.label().to_owned(),
@@ -8419,6 +8815,12 @@ impl FlowRun {
                     paused.read_agent_quota_limit(resets_at_secs);
                 }
             }
+            FlowEvent::LandAfterChecked { pr, state } => {
+                self.on_land_after_checked(&pr, state, &mut effects);
+            }
+            FlowEvent::LandAfterMissing { pr } => {
+                self.on_land_after_missing(&pr, &mut effects);
+            }
             FlowEvent::DaemonRestarted => self.on_daemon_restarted(&mut effects),
         }
         self.retire_shown(shown, &mut effects);
@@ -8585,7 +8987,7 @@ impl FlowRun {
 
     fn switches_now(&self) -> bool {
         match &self.phase {
-            FlowPhase::Queued { .. } => true,
+            FlowPhase::Queued { .. } | FlowPhase::HeldLand { .. } => true,
             FlowPhase::Paused(paused) => {
                 !paused.holds_paused_view()
                     && !matches!(
@@ -8799,6 +9201,12 @@ impl FlowRun {
             self.agent_quota_attempts = 0;
         }
         self.settle_harness_at_step();
+        if matches!(self.stages[offset].kind, RunStageKind::Land) {
+            self.stage_index = index;
+            self.heals = Heals::default();
+            self.enter_land(effects);
+            return;
+        }
         let handoff = self
             .handoff
             .take()
@@ -8807,6 +9215,123 @@ impl FlowRun {
         self.stage_index = index;
         self.phase = phase;
         self.heals = Heals::default();
+    }
+
+    fn enter_land(&mut self, effects: &mut Vec<FlowEffect>) {
+        assert!(self.landing(), "enter_land runs only on the land stage");
+        self.network_wait = None;
+        self.merge_race_repolls = 0;
+        match self.land_hold.take() {
+            Some(LandHold::Manual { reason }) => {
+                let hold = HeldLand::Manual { reason };
+                let detail = clamp_reason(&hold.detail());
+                self.phase = FlowPhase::HeldLand {
+                    hold,
+                    notice_dismissed: false,
+                };
+                effects.push(FlowEffect::Alert {
+                    worktree: self.worktree,
+                    title: "Flow held before land".to_owned(),
+                    detail,
+                    urgent: false,
+                    about: Alerted::Notice,
+                });
+            }
+            Some(LandHold::After(after)) => {
+                if let Some(pr) = after.pr() {
+                    effects.push(FlowEffect::CheckLandAfter {
+                        worktree: self.worktree,
+                        pr: pr.clone(),
+                    });
+                }
+                let hold = HeldLand::After(after);
+                let detail = clamp_reason(&hold.detail());
+                self.phase = FlowPhase::HeldLand {
+                    hold,
+                    notice_dismissed: false,
+                };
+                effects.push(FlowEffect::Alert {
+                    worktree: self.worktree,
+                    title: "Flow held before land".to_owned(),
+                    detail,
+                    urgent: false,
+                    about: Alerted::Notice,
+                });
+            }
+            Some(LandHold::AfterFailed { why, .. }) => {
+                let paused = PauseState::bare_restart(PauseReason::LandAfterFailed, why);
+                self.pause(paused, effects, true);
+            }
+            None => {
+                self.phase = self.entering(None).land(effects);
+            }
+        }
+    }
+
+    fn release_held_land(&mut self, detail: &str, effects: &mut Vec<FlowEffect>) {
+        assert!(
+            matches!(self.phase, FlowPhase::HeldLand { .. }),
+            "only a held land flow can be released"
+        );
+        assert!(self.land_hold.is_none());
+        effects.push(FlowEffect::Alert {
+            worktree: self.worktree,
+            title: "Flow released into land".to_owned(),
+            detail: clamp_reason(detail),
+            urgent: false,
+            about: Alerted::Resumed,
+        });
+        self.enter_stage(self.stage_index, effects);
+    }
+
+    fn on_land_after_checked(
+        &mut self,
+        pr: &PullPage,
+        state: PrState,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let FlowPhase::HeldLand {
+            hold: HeldLand::After(target),
+            ..
+        } = &self.phase
+        else {
+            return;
+        };
+        if let LandAfter::PullRequest { pr: want } = target
+            && (!want.same_repository(pr) || want.number() != pr.number())
+        {
+            return;
+        }
+        match state {
+            PrState::Merged => {
+                let detail = format!("{} merged", pr.url());
+                self.release_held_land(&detail, effects);
+            }
+            PrState::Closed => {
+                let detail = format!("{} was closed without merging", pr.url());
+                let paused = PauseState::bare_restart(PauseReason::LandAfterFailed, detail);
+                self.pause(paused, effects, true);
+            }
+            PrState::Open | PrState::Draft => {}
+        }
+    }
+
+    fn on_land_after_missing(&mut self, pr: &PullPage, effects: &mut Vec<FlowEffect>) {
+        let FlowPhase::HeldLand {
+            hold: HeldLand::After(target),
+            ..
+        } = &self.phase
+        else {
+            return;
+        };
+        if let LandAfter::PullRequest { pr: want } = target
+            && (!want.same_repository(pr) || want.number() != pr.number())
+        {
+            return;
+        }
+        let detail = format!("{} was not found on GitHub", pr.url());
+        let paused = PauseState::bare_restart(PauseReason::LandAfterFailed, detail);
+        self.pause(paused, effects, true);
     }
 
     fn confirm_merge(
@@ -9117,6 +9642,7 @@ impl FlowRun {
             | FlowPhase::Done(_)
             | FlowPhase::Paused(_)
             | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::HeldLand { .. }
             | FlowPhase::ConfirmingMerge { .. } => {
                 return;
             }
@@ -10611,6 +11137,9 @@ impl FlowRun {
                         turn,
                         expected_head,
                     } => self.confirm_merge(turn, expected_head, effects),
+                    FlowPhase::HeldLand { .. } if control == FlowControl::Advance => {
+                        self.enter_stage(self.stage_index, effects);
+                    }
                     FlowPhase::Paused(paused) if control != FlowControl::Advance => {
                         self.resumed = Some(Resumed {
                             reason: paused.reason,
@@ -10670,12 +11199,19 @@ impl FlowRun {
                 self.enter_stage(self.stage_index + 1, effects);
             }
             FlowControl::TakeOver => self.on_take_over(effects),
-            FlowControl::DismissNotice => {
-                let FlowPhase::Paused(paused) = &mut self.phase else {
-                    unreachable!("Dismiss notice is only available while paused");
-                };
-                paused.dismiss_notice();
-            }
+            FlowControl::DismissNotice => match &mut self.phase {
+                FlowPhase::Paused(paused) => paused.dismiss_notice(),
+                FlowPhase::HeldLand {
+                    notice_dismissed, ..
+                } => {
+                    assert!(
+                        !*notice_dismissed,
+                        "Dismiss notice is only offered while the notice is shown"
+                    );
+                    *notice_dismissed = true;
+                }
+                _ => unreachable!("Dismiss notice is only available while paused or held"),
+            },
         }
     }
 
@@ -10946,10 +11482,16 @@ impl FlowRun {
 
     pub fn revert_dismiss_notice(&mut self) {
         self.assert_invariants();
-        let FlowPhase::Paused(paused) = &mut self.phase else {
-            unreachable!("only a paused flow can revert a notice dismissal");
-        };
-        paused.revert_dismiss_notice();
+        match &mut self.phase {
+            FlowPhase::Paused(paused) => paused.revert_dismiss_notice(),
+            FlowPhase::HeldLand {
+                notice_dismissed, ..
+            } => {
+                assert!(*notice_dismissed, "only a dismissed notice can be reverted");
+                *notice_dismissed = false;
+            }
+            _ => unreachable!("only a paused or held flow can revert a notice dismissal"),
+        }
         self.assert_invariants();
     }
 
@@ -11292,6 +11834,7 @@ impl FlowRun {
         let step_reported = match &self.phase {
             FlowPhase::Queued { .. }
             | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::HeldLand { .. }
             | FlowPhase::ConfirmingMerge { .. }
             | FlowPhase::Paused(_)
             | FlowPhase::Done(_) => {
@@ -11324,6 +11867,7 @@ impl FlowRun {
         let paused = match &self.phase {
             FlowPhase::Queued { .. }
             | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::HeldLand { .. }
             | FlowPhase::ConfirmingMerge { .. }
             | FlowPhase::Paused(_)
             | FlowPhase::Done(_) => {
@@ -11603,7 +12147,30 @@ impl FlowRegistry {
             run.validate()?;
         }
         self.validate_turns()?;
+        self.validate_land_after()?;
         self.validate_active_reviews()
+    }
+
+    fn validate_land_after(&self) -> Result<(), String> {
+        for &start in self.flows.keys() {
+            let mut cursor = self
+                .flows
+                .get(&start)
+                .and_then(FlowRun::land_after_worktree);
+            for _ in 0..=FLOWS_MAX {
+                let Some(next) = cursor else {
+                    break;
+                };
+                if next == start {
+                    return Err(format!("flow {start} has a cyclic --land-after dependency"));
+                }
+                cursor = self.flows.get(&next).and_then(FlowRun::land_after_worktree);
+            }
+            if cursor.is_some() {
+                return Err(format!("flow {start} has a cyclic --land-after dependency"));
+            }
+        }
+        Ok(())
     }
 
     fn validate_active_reviews(&self) -> Result<(), String> {
@@ -12003,11 +12570,32 @@ impl FlowRegistry {
     }
 
     #[must_use]
+    pub fn watched_land_after_pr(&self, worktree: WorktreeId) -> Option<PullPage> {
+        let run = self.flows.get(&worktree)?;
+        let FlowPhase::HeldLand {
+            hold: HeldLand::After(target),
+            ..
+        } = &run.phase
+        else {
+            return None;
+        };
+        match target {
+            LandAfter::PullRequest { pr } => Some(pr.clone()),
+            LandAfter::Worktree { worktree: dep, .. } => {
+                self.flows.get(dep).and_then(FlowRun::last_pr_url).cloned()
+            }
+        }
+    }
+
+    #[must_use]
     pub fn watched_pulls(&self) -> Vec<(PullPage, bool)> {
         let mut watched = Vec::new();
-        for run in self.flows.values() {
+        for (&worktree, run) in &self.flows {
             if let Some(entry) = run.watched_pull_page() {
                 watched.push(entry);
+            }
+            if let Some(pr) = self.watched_land_after_pr(worktree) {
+                watched.push((pr, false));
             }
         }
         watched
@@ -12247,9 +12835,12 @@ impl FlowRegistry {
                     .expect("a queued flow is in the registry");
                 run.leave_queue()
             };
+            self.emit_worktree_land_after_check(worktree, &mut admitted);
             self.defer_push_if_turn_taken(worktree, now_secs, &mut admitted);
             effects.extend(admitted);
-            running.take(project);
+            if self.flows.get(&worktree).is_some_and(FlowRun::holds_slot) {
+                running.take(project);
+            }
         }
         assert!(self.flows.len() <= FLOWS_MAX);
         self.assert_turns();
@@ -12293,7 +12884,7 @@ impl FlowRegistry {
         harness: FlowHarness,
         entry: FlowEntry,
     ) -> Result<Vec<FlowEffect>, String> {
-        self.start_impl(worktree, spec, mode, harness, entry, None)
+        self.start_impl(worktree, spec, mode, harness, entry, None, None)
     }
 
     pub fn start_at(
@@ -12305,7 +12896,32 @@ impl FlowRegistry {
         entry: FlowEntry,
         now_secs: u64,
     ) -> Result<Vec<FlowEffect>, String> {
-        self.start_impl(worktree, spec, mode, harness, entry, Some(now_secs))
+        self.start_impl(worktree, spec, mode, harness, entry, Some(now_secs), None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adds optional land hold alongside existing start_at arguments"
+    )]
+    pub fn start_at_with_hold(
+        &mut self,
+        worktree: WorktreeId,
+        spec: FlowSpec,
+        mode: FlowMode,
+        harness: FlowHarness,
+        entry: FlowEntry,
+        now_secs: u64,
+        land_hold: Option<LandHold>,
+    ) -> Result<Vec<FlowEffect>, String> {
+        self.start_impl(
+            worktree,
+            spec,
+            mode,
+            harness,
+            entry,
+            Some(now_secs),
+            land_hold,
+        )
     }
 
     pub fn check_overnight_capacity(&self, project: Option<ProjectId>) -> Result<(), String> {
@@ -12414,6 +13030,10 @@ impl FlowRegistry {
         Some(effects)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal start helper passing optional timestamp and land hold"
+    )]
     fn start_impl(
         &mut self,
         worktree: WorktreeId,
@@ -12422,6 +13042,7 @@ impl FlowRegistry {
         harness: FlowHarness,
         entry: FlowEntry,
         now_secs: Option<u64>,
+        land_hold: Option<LandHold>,
     ) -> Result<Vec<FlowEffect>, String> {
         if self.flows.get(&worktree).is_some_and(FlowRun::is_active) {
             return Err("worktree already has an active flow".to_owned());
@@ -12429,11 +13050,180 @@ impl FlowRegistry {
         if !self.flows.contains_key(&worktree) && self.flows.len() >= FLOWS_MAX {
             return Err(format!("active flow limit of {FLOWS_MAX} reached"));
         }
+        let land_hold = match land_hold {
+            Some(LandHold::After(LandAfter::Worktree {
+                worktree: dep,
+                label,
+            })) => {
+                if dep == worktree {
+                    return Err("a flow cannot land after itself".to_owned());
+                }
+                let mut cursor = Some(dep);
+                for _ in 0..=FLOWS_MAX {
+                    let Some(next) = cursor else {
+                        break;
+                    };
+                    if next == worktree {
+                        return Err("--land-after would form a cycle".to_owned());
+                    }
+                    cursor = self.flows.get(&next).and_then(FlowRun::land_after_worktree);
+                }
+                if cursor.is_some() {
+                    return Err("--land-after would form a cycle".to_owned());
+                }
+                match self.flows.get(&dep) {
+                    Some(other) if matches!(other.phase, FlowPhase::Done(FlowDone::Merged)) => None,
+                    Some(other) if !other.is_ship() => {
+                        return Err(format!(
+                            "worktree {label} runs a review flow, which does not land"
+                        ));
+                    }
+                    _ => Some(LandHold::After(LandAfter::Worktree {
+                        worktree: dep,
+                        label,
+                    })),
+                }
+            }
+            Some(LandHold::After(LandAfter::PullRequest { pr })) => {
+                let already_merged = self.flows.values().any(|other| {
+                    matches!(other.phase, FlowPhase::Done(FlowDone::Merged))
+                        && other.last_pr_url().is_some_and(|other_pr| {
+                            other_pr.same_repository(&pr) && other_pr.number() == pr.number()
+                        })
+                });
+                if already_merged {
+                    None
+                } else {
+                    Some(LandHold::After(LandAfter::PullRequest { pr }))
+                }
+            }
+            other => other,
+        };
         let order = self.next_queue_order();
-        let run = FlowRun::queued(worktree, spec, mode, harness, entry, order)?;
+        let run = FlowRun::queued(worktree, spec, mode, harness, entry, order, land_hold)?;
         self.flows.insert(worktree, run);
         assert!(self.flows.len() <= FLOWS_MAX);
         Ok(self.admit_impl(now_secs))
+    }
+
+    fn emit_worktree_land_after_check(&self, worktree: WorktreeId, effects: &mut Vec<FlowEffect>) {
+        let Some(pr) = self.watched_land_after_pr(worktree) else {
+            return;
+        };
+        let already = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                FlowEffect::CheckLandAfter {
+                    worktree: target,
+                    ..
+                } if *target == worktree
+            )
+        });
+        if !already {
+            effects.push(FlowEffect::CheckLandAfter { worktree, pr });
+        }
+    }
+
+    fn merged_worktrees(&self) -> BTreeSet<WorktreeId> {
+        self.flows
+            .iter()
+            .filter_map(|(&id, run)| {
+                matches!(run.phase, FlowPhase::Done(FlowDone::Merged)).then_some(id)
+            })
+            .collect()
+    }
+
+    fn notify_newly_merged(
+        &mut self,
+        merged_before: &BTreeSet<WorktreeId>,
+        now_secs: u64,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let newly_merged: Vec<(WorktreeId, Option<PullPage>)> = self
+            .flows
+            .iter()
+            .filter(|&(&id, run)| {
+                !merged_before.contains(&id)
+                    && matches!(run.phase, FlowPhase::Done(FlowDone::Merged))
+            })
+            .map(|(&id, run)| (id, run.last_pr_url().cloned()))
+            .collect();
+        for (merged_wt, merged_pr) in newly_merged {
+            let waiting_ids: Vec<WorktreeId> = self.flows.keys().copied().collect();
+            for id in waiting_ids {
+                if id == merged_wt {
+                    continue;
+                }
+                let mut released = false;
+                if let Some(other) = self.flows.get_mut(&id) {
+                    let matches_after = |after: &LandAfter| {
+                        after.worktree() == Some(merged_wt)
+                            || merged_pr.as_ref().is_some_and(|pr| after.matches_pr(pr))
+                    };
+                    if let FlowPhase::HeldLand {
+                        hold: HeldLand::After(after),
+                        ..
+                    } = &other.phase
+                        && matches_after(after)
+                    {
+                        let detail = match after {
+                            LandAfter::PullRequest { pr } => format!("{} merged", pr.url()),
+                            LandAfter::Worktree { label, .. } => format!("{label} landed"),
+                        };
+                        other.release_held_land(&detail, effects);
+                        other.assert_invariants();
+                        released = true;
+                    } else if let Some(LandHold::After(after)) = &other.land_hold
+                        && matches_after(after)
+                    {
+                        other.land_hold = None;
+                        other.assert_invariants();
+                    }
+                }
+                if released {
+                    self.defer_push_if_turn_taken(id, Some(now_secs), effects);
+                }
+            }
+        }
+    }
+
+    fn notify_aborted_dependency(
+        &mut self,
+        gone_wt: WorktreeId,
+        verb: &str,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let waiting_ids: Vec<WorktreeId> = self.flows.keys().copied().collect();
+        for id in waiting_ids {
+            if id == gone_wt {
+                continue;
+            }
+            let Some(other) = self.flows.get_mut(&id) else {
+                continue;
+            };
+            if let FlowPhase::HeldLand {
+                hold: HeldLand::After(LandAfter::Worktree { worktree, label }),
+                ..
+            } = &other.phase
+                && *worktree == gone_wt
+            {
+                let detail = format!("{label} {verb}");
+                let paused = PauseState::bare_restart(PauseReason::LandAfterFailed, detail);
+                other.pause(paused, effects, true);
+                other.assert_invariants();
+            } else if let Some(LandHold::After(LandAfter::Worktree { worktree, label })) =
+                &other.land_hold
+                && *worktree == gone_wt
+            {
+                let target = LandAfter::Worktree {
+                    worktree: *worktree,
+                    label: label.clone(),
+                };
+                let why = format!("{label} {verb}");
+                other.land_hold = Some(LandHold::AfterFailed { target, why });
+                other.assert_invariants();
+            }
+        }
     }
 
     fn start_review_impl<T>(
@@ -12554,6 +13344,9 @@ impl FlowRegistry {
         let mut effects = Vec::new();
         if let Some(ref run) = removed {
             self.cleanup_removed_from_batch(worktree, &run.phase, &mut effects);
+            if !matches!(run.phase, FlowPhase::Done(FlowDone::Merged)) {
+                self.notify_aborted_dependency(worktree, "was removed", &mut effects);
+            }
         }
         self.assert_turns();
         (removed, effects)
@@ -13695,6 +14488,7 @@ impl FlowRegistry {
         let Some(phase_before) = self.flows.get(&worktree).map(|run| run.phase.clone()) else {
             return Vec::new();
         };
+        let merged_before = self.merged_worktrees();
         if let FlowEvent::BatchStacked {
             outcome,
             now_secs: stacked_at,
@@ -13704,6 +14498,7 @@ impl FlowRegistry {
             if let Some(run) = self.flows.get_mut(&worktree) {
                 run.mark_repeated(now_secs, &mut effects);
             }
+            self.notify_newly_merged(&merged_before, now_secs, &mut effects);
             assert!(self.flows.len() <= FLOWS_MAX);
             self.assert_turns();
             return effects;
@@ -13720,6 +14515,7 @@ impl FlowRegistry {
             if let Some(run) = self.flows.get_mut(&worktree) {
                 run.mark_repeated(now_secs, &mut effects);
             }
+            self.notify_newly_merged(&merged_before, now_secs, &mut effects);
             assert!(self.flows.len() <= FLOWS_MAX);
             self.assert_turns();
             return effects;
@@ -13736,6 +14532,7 @@ impl FlowRegistry {
             if let Some(run) = self.flows.get_mut(&worktree) {
                 run.mark_repeated(now_secs, &mut effects);
             }
+            self.notify_newly_merged(&merged_before, now_secs, &mut effects);
             assert!(self.flows.len() <= FLOWS_MAX);
             self.assert_turns();
             return effects;
@@ -13754,6 +14551,7 @@ impl FlowRegistry {
             if let Some(run) = self.flows.get_mut(&worktree) {
                 run.mark_repeated(now_secs, &mut effects);
             }
+            self.notify_newly_merged(&merged_before, now_secs, &mut effects);
             assert!(self.flows.len() <= FLOWS_MAX);
             self.assert_turns();
             return effects;
@@ -13778,6 +14576,7 @@ impl FlowRegistry {
             if let Some(run) = self.flows.get_mut(&worktree) {
                 run.mark_repeated(now_secs, &mut effects);
             }
+            self.notify_newly_merged(&merged_before, now_secs, &mut effects);
             assert!(self.flows.len() <= FLOWS_MAX);
             self.assert_turns();
             return effects;
@@ -13793,6 +14592,11 @@ impl FlowRegistry {
             run.mark_repeated(now_secs, &mut effects);
             effects
         };
+        if !matches!(phase_before, FlowPhase::HeldLand { .. })
+            && self.flows.get(&worktree).is_some_and(FlowRun::is_held)
+        {
+            self.emit_worktree_land_after_check(worktree, &mut effects);
+        }
         if !prior_riders.is_empty()
             && self
                 .flows
@@ -13810,6 +14614,7 @@ impl FlowRegistry {
             self.detach_rider_from_leader(worktree, leader_wt, &mut effects);
         }
         self.defer_push_if_turn_taken(worktree, Some(now_secs), &mut effects);
+        self.notify_newly_merged(&merged_before, now_secs, &mut effects);
         assert!(self.flows.len() <= FLOWS_MAX);
         self.assert_turns();
         effects
@@ -13892,8 +14697,10 @@ impl FlowRegistry {
                 return Err("worktree has no active flow".to_owned());
             };
             run.available(control)?;
-            if !matches!(control, FlowControl::Abort | FlowControl::Pause)
-                && matches!(run.phase, FlowPhase::Paused(_))
+            if !matches!(
+                control,
+                FlowControl::Abort | FlowControl::Pause | FlowControl::DismissNotice
+            ) && matches!(run.phase, FlowPhase::Paused(_) | FlowPhase::HeldLand { .. })
                 && !run.holds_slot()
             {
                 self.room_for(worktree)?;
@@ -13928,7 +14735,13 @@ impl FlowRegistry {
             run.control_at(control, now_secs, turn_access)?
         };
         if control == FlowControl::Abort {
-            self.flows.remove(&worktree);
+            let removed = self.flows.remove(&worktree);
+            if removed
+                .as_ref()
+                .is_some_and(|run| !matches!(run.phase, FlowPhase::Done(FlowDone::Merged)))
+            {
+                self.notify_aborted_dependency(worktree, "was aborted", &mut effects);
+            }
         }
         if !prior_riders.is_empty()
             && self
@@ -13947,6 +14760,9 @@ impl FlowRegistry {
             self.detach_rider_from_leader(worktree, leader_wt, &mut effects);
         }
         if control != FlowControl::Abort {
+            if self.flows.get(&worktree).is_some_and(FlowRun::is_held) {
+                self.emit_worktree_land_after_check(worktree, &mut effects);
+            }
             self.defer_push_if_turn_taken(worktree, Some(now_secs), &mut effects);
         }
         assert!(self.flows.len() <= FLOWS_MAX);
@@ -14069,6 +14885,9 @@ impl FlowRegistry {
         let mut effects = Vec::new();
         for (id, phase) in removed {
             self.cleanup_removed_from_batch(id, &phase, &mut effects);
+            if !matches!(phase, FlowPhase::Done(FlowDone::Merged)) {
+                self.notify_aborted_dependency(id, "was removed", &mut effects);
+            }
         }
         assert!(self.flows.len() <= FLOWS_MAX);
         self.assert_turns();
@@ -16133,6 +16952,7 @@ mod tests {
                 pr: PrOpening::Ready,
             },
             0,
+            None,
         )
         .unwrap();
         let mut on_disk: serde_json::Value = serde_json::to_value(&queued).unwrap();
@@ -25439,5 +26259,519 @@ mod tests {
             registry.get(wt(3)).unwrap().phase(),
             FlowPhase::Landing(LandState::WaitingPush { .. })
         ));
+    }
+
+    fn land_only_spec() -> FlowSpec {
+        FlowSpec {
+            effort_override: None,
+            name: "land".to_owned(),
+            stages: vec![StageSpec {
+                effort: None,
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            }],
+            policy: FlowPolicy::default_policy(),
+        }
+    }
+
+    fn pull_url(num: u32) -> PullPage {
+        PullPage::parse(&format!("https://github.com/acme/repo/pull/{num}")).unwrap()
+    }
+
+    #[test]
+    fn manual_hold_stops_before_land_survives_restart_and_advances_in_one_flow() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        let project = ProjectId::of(1).unwrap();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+
+        let reason = HoldReason::parse("waiting for deploy").unwrap();
+        let spec = FlowSpec {
+            effort_override: None,
+            name: FLOW_NAME_DEFAULT.to_owned(),
+            stages: vec![
+                StageSpec {
+                    effort: None,
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        };
+
+        let effects = registry
+            .start_at_with_hold(
+                wt(1),
+                spec.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                100,
+                Some(LandHold::Manual {
+                    reason: Some(reason.clone()),
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            effects.as_slice(),
+            [FlowEffect::OpenUnattendedStage { .. }]
+        ));
+        assert!(registry.get(wt(1)).unwrap().holds_slot());
+
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) }, 101);
+        registry.handle(
+            wt(1),
+            FlowEvent::TerminalExited {
+                view: view(10),
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+            102,
+        );
+        let held_effects = registry.handle(
+            wt(1),
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+            103,
+        );
+        assert!(held_effects.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::Alert {
+                title,
+                detail,
+                urgent: false,
+                about: Alerted::Notice,
+                ..
+            } if title == "Flow held before land" && detail == "waiting for deploy"
+        )));
+        assert!(
+            !held_effects
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::PushIfAhead { .. })),
+            "holding before land must not push or start landing"
+        );
+
+        let run = registry.get(wt(1)).unwrap();
+        assert!(run.is_held());
+        assert!(!run.holds_slot());
+        assert!(!run.expects_pr_snapshots());
+        assert_eq!(run.active_view(), None);
+        assert_eq!(run.phase().held_turn(), None);
+
+        let summary = registry.summary(wt(1)).unwrap();
+        assert_eq!(summary.badge, "held");
+        assert_eq!(
+            summary.status,
+            FlowStatus::Held {
+                notice_dismissed: false
+            }
+        );
+        assert_eq!(summary.detail.as_deref(), Some("waiting for deploy"));
+        assert!(!summary.landing);
+        assert_eq!(
+            summary.controls,
+            vec![
+                FlowControl::Advance,
+                FlowControl::DismissNotice,
+                FlowControl::Abort,
+            ]
+        );
+        assert_eq!(
+            registry.log_line(wt(1)).unwrap().said(),
+            "Held before land · waiting for deploy"
+        );
+
+        let admitted = registry
+            .start_at(
+                wt(2),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                104,
+            )
+            .unwrap();
+        assert!(
+            admitted
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::PushIfAhead { worktree, .. } if *worktree == wt(2))),
+            "a held flow frees its slot and takes no landing turn, so another flow can land"
+        );
+        registry.control(wt(2), FlowControl::Abort, 105).unwrap();
+
+        let restart = registry.on_daemon_restarted_detailed();
+        assert!(!restart.changed);
+        assert!(registry.get(wt(1)).unwrap().is_held());
+
+        let saved = serde_json::to_string(&registry).unwrap();
+        let mut reloaded: FlowRegistry = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.summary(wt(1)).unwrap().badge, "held");
+
+        let dismissed = reloaded
+            .control(wt(1), FlowControl::DismissNotice, 106)
+            .unwrap();
+        assert_eq!(dismissed, []);
+        let after_dismiss = reloaded.summary(wt(1)).unwrap();
+        assert_eq!(
+            after_dismiss.status,
+            FlowStatus::Held {
+                notice_dismissed: true
+            }
+        );
+        assert_eq!(
+            after_dismiss.controls,
+            vec![FlowControl::Advance, FlowControl::Abort]
+        );
+        reloaded.revert_dismiss_notice(wt(1));
+        assert!(
+            !reloaded
+                .summary(wt(1))
+                .unwrap()
+                .status
+                .is_notice_dismissed()
+        );
+
+        let released = reloaded.control(wt(1), FlowControl::Advance, 107).unwrap();
+        assert!(
+            released
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::PushIfAhead { worktree, .. } if *worktree == wt(1)))
+        );
+        assert!(matches!(
+            reloaded.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
+    }
+
+    #[test]
+    fn land_after_pr_releases_on_merge_and_pauses_on_close() {
+        let dep_pr = pull_url(99);
+        let mut registry = FlowRegistry::default();
+        let effects = registry
+            .start_at_with_hold(
+                wt(1),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                200,
+                Some(LandHold::After(LandAfter::PullRequest {
+                    pr: dep_pr.clone(),
+                })),
+            )
+            .unwrap();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::CheckLandAfter { worktree, pr } if *worktree == wt(1) && *pr == dep_pr
+        )));
+        assert_eq!(registry.watched_pulls(), vec![(dep_pr.clone(), false)]);
+        assert_eq!(registry.summary(wt(1)).unwrap().badge, "held");
+
+        let still_open = registry.handle(
+            wt(1),
+            FlowEvent::LandAfterChecked {
+                pr: dep_pr.clone(),
+                state: PrState::Open,
+            },
+            201,
+        );
+        assert_eq!(still_open, []);
+        assert!(registry.get(wt(1)).unwrap().is_held());
+
+        let merged = registry.handle(
+            wt(1),
+            FlowEvent::LandAfterChecked {
+                pr: dep_pr.clone(),
+                state: PrState::Merged,
+            },
+            202,
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::PushIfAhead { worktree, .. } if *worktree == wt(1)))
+        );
+        assert!(matches!(
+            registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
+
+        let closed_pr = pull_url(100);
+        registry
+            .start_at_with_hold(
+                wt(2),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                203,
+                Some(LandHold::After(LandAfter::PullRequest {
+                    pr: closed_pr.clone(),
+                })),
+            )
+            .unwrap();
+        let paused = registry.handle(
+            wt(2),
+            FlowEvent::LandAfterChecked {
+                pr: closed_pr.clone(),
+                state: PrState::Closed,
+            },
+            204,
+        );
+        assert!(paused.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::Alert {
+                urgent: true,
+                about: Alerted::Paused(PauseReason::LandAfterFailed),
+                ..
+            }
+        )));
+        let summary = registry.summary(wt(2)).unwrap();
+        assert_eq!(
+            summary.status.pause_reason(),
+            Some(PauseReason::LandAfterFailed)
+        );
+        assert!(
+            summary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("was closed without merging"))
+        );
+
+        let resumed = registry.control(wt(2), FlowControl::Resume, 205).unwrap();
+        assert!(
+            resumed
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::PushIfAhead { worktree, .. } if *worktree == wt(2)))
+        );
+    }
+
+    #[test]
+    fn land_after_worktree_releases_on_land_and_pauses_on_abort_even_while_earlier_stage_runs() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start_at(
+                wt(1),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                300,
+            )
+            .unwrap();
+        let label = FlowLabel::parse("worktree", "issue-41").unwrap();
+        registry
+            .start_at_with_hold(
+                wt(2),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                301,
+                Some(LandHold::After(LandAfter::Worktree {
+                    worktree: wt(1),
+                    label: label.clone(),
+                })),
+            )
+            .unwrap();
+        assert!(registry.get(wt(2)).unwrap().is_held());
+
+        registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('a'))),
+                now_secs: 302,
+            },
+            302,
+        );
+        let mut clean = pr(
+            'a',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Clean,
+            0,
+            0,
+            1,
+        );
+        clean.url = pull_url(41);
+        registry.handle(
+            wt(1),
+            FlowEvent::PrSnapshot {
+                snapshot: clean,
+                now_secs: 303,
+            },
+            303,
+        );
+        let released = registry.handle(
+            wt(1),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Merged,
+                now_secs: 304,
+            },
+            304,
+        );
+        assert!(
+            released
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::PushIfAhead { worktree, .. } if *worktree == wt(2)))
+        );
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
+
+        let mut reg_abort = FlowRegistry::default();
+        reg_abort
+            .start_at(
+                wt(3),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                400,
+            )
+            .unwrap();
+        let two_stage = FlowSpec {
+            effort_override: None,
+            name: FLOW_NAME_DEFAULT.to_owned(),
+            stages: vec![
+                StageSpec {
+                    effort: None,
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        };
+        reg_abort
+            .start_at_with_hold(
+                wt(4),
+                two_stage,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                401,
+                Some(LandHold::After(LandAfter::Worktree {
+                    worktree: wt(3),
+                    label: FlowLabel::parse("worktree", "dep-wt").unwrap(),
+                })),
+            )
+            .unwrap();
+        reg_abort.handle(wt(4), FlowEvent::ViewOpened { view: view(40) }, 402);
+        reg_abort.control(wt(3), FlowControl::Abort, 403).unwrap();
+        reg_abort.handle(
+            wt(4),
+            FlowEvent::TerminalExited {
+                view: view(40),
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+            404,
+        );
+        reg_abort.handle(
+            wt(4),
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+            405,
+        );
+        let paused = reg_abort.summary(wt(4)).unwrap();
+        assert_eq!(
+            paused.status.pause_reason(),
+            Some(PauseReason::LandAfterFailed)
+        );
+        assert!(
+            paused
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("dep-wt was aborted"))
+        );
+    }
+
+    #[test]
+    fn hold_rejects_no_land_stage_self_dependency_and_cycles() {
+        let mut registry = FlowRegistry::default();
+        let no_land = FlowSpec {
+            effort_override: None,
+            name: "review-only".to_owned(),
+            stages: vec![StageSpec {
+                effort: None,
+                label: "review".to_owned(),
+                kind: StageKind::ReviewSkill(ReviewSkills::single(
+                    SkillName::parse("tigerstyle").unwrap(),
+                )),
+            }],
+            policy: FlowPolicy::default_policy(),
+        };
+        assert!(
+            registry
+                .start_at_with_hold(
+                    wt(1),
+                    no_land,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    500,
+                    Some(LandHold::Manual { reason: None }),
+                )
+                .is_err()
+        );
+        assert!(
+            registry
+                .start_at_with_hold(
+                    wt(1),
+                    land_only_spec(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    501,
+                    Some(LandHold::After(LandAfter::Worktree {
+                        worktree: wt(1),
+                        label: FlowLabel::parse("worktree", "self").unwrap(),
+                    })),
+                )
+                .is_err()
+        );
+        registry
+            .start_at_with_hold(
+                wt(1),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                502,
+                Some(LandHold::After(LandAfter::Worktree {
+                    worktree: wt(2),
+                    label: FlowLabel::parse("worktree", "two").unwrap(),
+                })),
+            )
+            .unwrap();
+        assert!(
+            registry
+                .start_at_with_hold(
+                    wt(2),
+                    land_only_spec(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    503,
+                    Some(LandHold::After(LandAfter::Worktree {
+                        worktree: wt(1),
+                        label: FlowLabel::parse("worktree", "one").unwrap(),
+                    })),
+                )
+                .is_err()
+        );
     }
 }
