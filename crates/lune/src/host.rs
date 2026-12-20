@@ -2562,7 +2562,7 @@ enum FlowState {
         detail: Option<String>,
     },
     Merged,
-    ReadyToMerge,
+    PrOpen,
     Reviewed,
 }
 
@@ -2582,7 +2582,7 @@ impl FlowState {
                 detail: detail.map(str::to_owned),
             },
             flows::FlowStatus::Merged => FlowState::Merged,
-            flows::FlowStatus::ReadyToMerge => FlowState::ReadyToMerge,
+            flows::FlowStatus::PrOpen => FlowState::PrOpen,
             flows::FlowStatus::Reviewed => FlowState::Reviewed,
         }
     }
@@ -2602,7 +2602,7 @@ enum FlowTransition {
     Merged {
         name: String,
     },
-    ReadyToMerge {
+    PrOpen {
         name: String,
     },
     Reviewed {
@@ -11575,9 +11575,9 @@ impl App {
                     self.sidebar
                         .notify(Level::Info, format!("flow {name}: merged"));
                 }
-                FlowTransition::ReadyToMerge { name } => {
+                FlowTransition::PrOpen { name } => {
                     self.sidebar
-                        .notify(Level::Info, format!("flow {name}: ready to merge"));
+                        .notify(Level::Info, format!("flow {name}: pull request left open"));
                 }
                 FlowTransition::Reviewed { name } => {
                     self.last_reviewed_worktree = Some(key.clone());
@@ -15749,11 +15749,9 @@ fn flow_transition(
                 name: name.to_owned(),
             })
         }
-        flows::FlowStatus::ReadyToMerge => {
-            (!matches!(before, Some(FlowState::ReadyToMerge))).then(|| {
-                FlowTransition::ReadyToMerge {
-                    name: name.to_owned(),
-                }
+        flows::FlowStatus::PrOpen => {
+            (!matches!(before, Some(FlowState::PrOpen))).then(|| FlowTransition::PrOpen {
+                name: name.to_owned(),
             })
         }
         flows::FlowStatus::Reviewed => {

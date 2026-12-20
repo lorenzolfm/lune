@@ -527,9 +527,7 @@ impl ListedFlow {
     fn finished(&self) -> bool {
         matches!(
             self.row.status,
-            flows::FlowStatus::Merged
-                | flows::FlowStatus::ReadyToMerge
-                | flows::FlowStatus::Reviewed
+            flows::FlowStatus::Merged | flows::FlowStatus::PrOpen | flows::FlowStatus::Reviewed
         )
     }
 

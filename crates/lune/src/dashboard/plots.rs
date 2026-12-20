@@ -283,7 +283,7 @@ pub fn step_tracker(step: StepAt, status: FlowStatus) -> Vec<Seg> {
                     ("■", Style::new().fg(moonlight::BLUE))
                 }
                 FlowStatus::Queued => ("◦", Style::new().fg(moonlight::YELLOW)),
-                FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => {
+                FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => {
                     ("■", Style::new().fg(moonlight::GREEN))
                 }
                 FlowStatus::WaitingInteractive

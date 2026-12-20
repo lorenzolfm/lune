@@ -344,7 +344,7 @@ fn parse_flow_spec(name: &str, value: &Value) -> Result<FlowSpec, String> {
         None => InteractiveLandPolicy::CheckThenConfirmMerge,
         Some(raw) => match raw.as_str() {
             Some("confirm" | "check") => InteractiveLandPolicy::CheckThenConfirmMerge,
-            Some("stop" | "ready") => InteractiveLandPolicy::StopReadyToMerge,
+            Some("stop" | "ready") => InteractiveLandPolicy::StopWithPrOpen,
             _ => {
                 return Err("interactive_land must be \"confirm\" or \"stop\"".to_owned());
             }
@@ -587,7 +587,7 @@ interactive_land = "stop"
         assert_eq!(fast.policy.ci_settle_secs, 15);
         assert_eq!(
             fast.policy.interactive_land,
-            InteractiveLandPolicy::StopReadyToMerge
+            InteractiveLandPolicy::StopWithPrOpen
         );
     }
 

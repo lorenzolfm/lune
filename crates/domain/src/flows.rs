@@ -2053,7 +2053,8 @@ pub fn start_review_fix_request(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InteractiveLandPolicy {
-    StopReadyToMerge,
+    #[serde(rename = "StopReadyToMerge")]
+    StopWithPrOpen,
     CheckThenConfirmMerge,
 }
 
@@ -5651,7 +5652,8 @@ impl From<PauseState> for PauseStateOnDisk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlowDone {
     Merged,
-    ReadyToMerge,
+    #[serde(rename = "ReadyToMerge")]
+    PrOpen,
     Reviewed,
 }
 
@@ -5811,7 +5813,7 @@ pub enum FlowBadgeKind {
     ConfirmMerge,
     Paused,
     Merged,
-    ReadyToMerge,
+    PrOpen,
 }
 
 impl FlowBadgeKind {
@@ -5821,7 +5823,7 @@ impl FlowBadgeKind {
             FlowBadgeKind::Queued => Hue::Mute,
             FlowBadgeKind::Running => Hue::Cyan,
             FlowBadgeKind::WaitingInteractive => Hue::Accent,
-            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::ReadyToMerge => Hue::Green,
+            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::PrOpen => Hue::Green,
             FlowBadgeKind::Paused => Hue::Red,
             FlowBadgeKind::Merged => Hue::Mauve,
         }
@@ -5835,7 +5837,7 @@ impl FlowBadgeKind {
             FlowBadgeKind::Queued
             | FlowBadgeKind::Running
             | FlowBadgeKind::Merged
-            | FlowBadgeKind::ReadyToMerge => false,
+            | FlowBadgeKind::PrOpen => false,
         }
     }
 }
@@ -5853,7 +5855,7 @@ pub enum FlowStatus {
         notice_dismissed: bool,
     },
     Merged,
-    ReadyToMerge,
+    PrOpen,
     Reviewed,
 }
 
@@ -5867,7 +5869,7 @@ impl FlowStatus {
             FlowStatus::ConfirmMerge => FlowBadgeKind::ConfirmMerge,
             FlowStatus::Paused { .. } => FlowBadgeKind::Paused,
             FlowStatus::Merged => FlowBadgeKind::Merged,
-            FlowStatus::ReadyToMerge | FlowStatus::Reviewed => FlowBadgeKind::ReadyToMerge,
+            FlowStatus::PrOpen | FlowStatus::Reviewed => FlowBadgeKind::PrOpen,
         }
     }
 
@@ -5938,7 +5940,7 @@ impl FlowStatus {
             | FlowStatus::WaitingInteractive
             | FlowStatus::ConfirmMerge
             | FlowStatus::Merged
-            | FlowStatus::ReadyToMerge
+            | FlowStatus::PrOpen
             | FlowStatus::Reviewed => None,
         }
     }
@@ -5988,7 +5990,7 @@ impl FlowStatus {
                 notice_dismissed,
             }),
             FlowStatus::Merged => api::flow_summary::Status::Merged(()),
-            FlowStatus::ReadyToMerge => api::flow_summary::Status::ReadyToMerge(()),
+            FlowStatus::PrOpen => api::flow_summary::Status::PrOpen(()),
             FlowStatus::Reviewed => api::flow_summary::Status::Reviewed(()),
         }
     }
@@ -6009,7 +6011,7 @@ impl FlowStatus {
                 notice_dismissed: paused.notice_dismissed,
             }),
             api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
-            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
+            api::flow_summary::Status::PrOpen(()) => Ok(FlowStatus::PrOpen),
             api::flow_summary::Status::Reviewed(()) => Ok(FlowStatus::Reviewed),
         }
     }
@@ -6588,16 +6590,17 @@ impl Entering<'_> {
 
     fn land(&self, effects: &mut Vec<FlowEffect>) -> FlowPhase {
         if self.mode == FlowMode::Interactive
-            && self.policy.interactive_land == InteractiveLandPolicy::StopReadyToMerge
+            && self.policy.interactive_land == InteractiveLandPolicy::StopWithPrOpen
         {
             effects.push(FlowEffect::Alert {
                 worktree: self.worktree,
-                title: "Flow ready to merge".to_owned(),
-                detail: "Review stages finished in interactive mode".to_owned(),
+                title: "Flow left its pull request open".to_owned(),
+                detail: "Review stages finished; interactive_land = stop leaves the merge to you"
+                    .to_owned(),
                 urgent: false,
-                about: Alerted::Done(FlowDone::ReadyToMerge),
+                about: Alerted::Done(FlowDone::PrOpen),
             });
-            return FlowPhase::Done(FlowDone::ReadyToMerge);
+            return FlowPhase::Done(FlowDone::PrOpen);
         }
         effects.push(FlowEffect::PushIfAhead {
             worktree: self.worktree,
@@ -7303,7 +7306,7 @@ impl FlowRun {
             FlowPhase::Done(FlowDone::Reviewed) if self.context.kind() == FlowKind::Ship => {
                 Err("a non-review flow cannot finish as reviewed".to_owned())
             }
-            FlowPhase::Done(FlowDone::Merged | FlowDone::ReadyToMerge)
+            FlowPhase::Done(FlowDone::Merged | FlowDone::PrOpen)
                 if self.context.kind() != FlowKind::Ship =>
             {
                 Err(
@@ -8126,9 +8129,7 @@ impl FlowRun {
         let (badge, status, detail) = match &self.phase {
             FlowPhase::Queued { .. } => ("queued".to_owned(), FlowStatus::Queued, None),
             FlowPhase::Done(FlowDone::Merged) => ("merged".to_owned(), FlowStatus::Merged, None),
-            FlowPhase::Done(FlowDone::ReadyToMerge) => {
-                ("ready".to_owned(), FlowStatus::ReadyToMerge, None)
-            }
+            FlowPhase::Done(FlowDone::PrOpen) => ("pr open".to_owned(), FlowStatus::PrOpen, None),
             FlowPhase::Done(FlowDone::Reviewed) => {
                 let badge = match self.context {
                     FlowContext::ReviewFix(_) => "fixed",
@@ -8710,13 +8711,15 @@ impl FlowRun {
                     });
                 }
                 FlowContext::Ship => {
-                    self.phase = FlowPhase::Done(FlowDone::ReadyToMerge);
+                    self.phase = FlowPhase::Done(FlowDone::PrOpen);
                     effects.push(FlowEffect::Alert {
                         worktree: self.worktree,
                         title: "Flow complete".to_owned(),
-                        detail: "All stages finished; PR is ready to merge".to_owned(),
+                        detail:
+                            "All stages finished; with no land stage, the pull request stays open"
+                                .to_owned(),
                         urgent: false,
-                        about: Alerted::Done(FlowDone::ReadyToMerge),
+                        about: Alerted::Done(FlowDone::PrOpen),
                     });
                 }
             }
@@ -15311,7 +15314,7 @@ mod tests {
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
-        stop_spec.policy.interactive_land = InteractiveLandPolicy::StopReadyToMerge;
+        stop_spec.policy.interactive_land = InteractiveLandPolicy::StopWithPrOpen;
         let (run, _) = FlowRun::start(
             wt(4),
             stop_spec,
@@ -15320,8 +15323,13 @@ mod tests {
             FlowEntry::PullRequest,
         )
         .unwrap();
-        assert_eq!(run.phase, FlowPhase::Done(FlowDone::ReadyToMerge));
-        assert_eq!(run.summary().badge, "ready");
+        assert_eq!(run.phase, FlowPhase::Done(FlowDone::PrOpen));
+        assert_eq!(run.summary().badge, "pr open");
+        let saved = serde_json::to_string(&run).unwrap();
+        assert!(saved.contains("\"ReadyToMerge\""));
+        assert!(saved.contains("\"StopReadyToMerge\""));
+        let loaded: FlowRun = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.phase, FlowPhase::Done(FlowDone::PrOpen));
 
         let mut confirm_spec = FlowSpec::default_spec();
         confirm_spec.stages = vec![StageSpec {
@@ -16359,7 +16367,7 @@ mod tests {
                 notice_dismissed: true,
             },
             FlowStatus::Merged,
-            FlowStatus::ReadyToMerge,
+            FlowStatus::PrOpen,
             FlowStatus::Reviewed,
         ] {
             let wire = api::FlowSummary {
@@ -20808,7 +20816,7 @@ mod tests {
         assert_eq!(kept, unchanged);
 
         let mut done = failed_on_agy(None);
-        done.phase = FlowPhase::Done(FlowDone::ReadyToMerge);
+        done.phase = FlowPhase::Done(FlowDone::PrOpen);
         assert!(done.switch_harness(FlowHarness::ClaudeCode).is_err());
     }
 
@@ -21392,7 +21400,7 @@ mod tests {
             &default_skills,
         )
         .unwrap();
-        review_run.phase = FlowPhase::Done(FlowDone::ReadyToMerge);
+        review_run.phase = FlowPhase::Done(FlowDone::PrOpen);
         assert!(review_run.validate().is_err());
 
         review_run.phase = FlowPhase::RunningStage(RunningStep::fresh(

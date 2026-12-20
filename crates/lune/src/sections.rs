@@ -1287,7 +1287,7 @@ impl Entry for FlowEntry {
             FlowStatus::Paused { .. }
             | FlowStatus::WaitingInteractive
             | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
-            FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => FlowGroup::Done,
+            FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => FlowGroup::Done,
             FlowStatus::Queued => FlowGroup::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
                 FlowGroup::Landing
