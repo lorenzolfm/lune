@@ -2127,6 +2127,14 @@ impl FlowControl {
     }
 
     #[must_use]
+    pub const fn awaits_idle(self) -> bool {
+        !matches!(
+            self,
+            FlowControl::Pause | FlowControl::DismissNotice | FlowControl::Abort
+        )
+    }
+
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             FlowControl::Advance => "Advance",
@@ -6251,6 +6259,31 @@ impl FlowSummary {
         );
         self.badge = badge;
         self.detail = Some(clamped);
+        self
+    }
+
+    #[must_use]
+    pub fn awaiting_idle(mut self, why: &str) -> FlowSummary {
+        assert!(!why.is_empty(), "a busy wait says what it waits for");
+        self.controls.retain(|control| !control.awaits_idle());
+        let tail = format!(" · {why}");
+        assert!(
+            tail.len() + ELLIPSIS.len() < REASON_BYTES_MAX,
+            "an awaiting-idle note leaves room for the pause detail"
+        );
+        self.detail = Some(match self.detail.as_deref() {
+            Some(existing) if !existing.is_empty() => {
+                let room = REASON_BYTES_MAX - tail.len();
+                format!("{}{tail}", clamp_bytes(existing, room))
+            }
+            _ => clamp_reason(why),
+        });
+        assert!(
+            self.detail
+                .as_ref()
+                .is_none_or(|text| text.len() <= REASON_BYTES_MAX),
+            "a summary detail fits its bound"
+        );
         self
     }
 }

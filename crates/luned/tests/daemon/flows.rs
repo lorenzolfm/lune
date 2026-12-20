@@ -26,6 +26,13 @@ pub fn said(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+pub fn offers_control(status: &str, control: &str) -> bool {
+    status.lines().any(|line| {
+        line.strip_prefix("controls: ")
+            .is_some_and(|listed| listed.split(", ").any(|item| item == control))
+    })
+}
+
 fn fake_claude(bin: &Path) {
     let lines = [
         r#"{"type":"system","subtype":"init","session_id":"sess-955"}"#.to_owned(),
@@ -163,6 +170,10 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     let second = lune(&owned.host, &feat, &["flow", "dismiss"]);
     assert!(!second.status.success(), "a second dismiss is refused");
 
+    eventually("implement is ready for takeover", || {
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        offers_control(&out, "takeover").then_some(out)
+    });
     let taken = said(&lune(&owned.host, &feat, &["flow", "takeover"]));
     assert!(taken.contains("stage: 1/3 implement"), "{taken}");
     assert!(taken.contains("step 1/3 implement:"), "{taken}");
@@ -221,24 +232,28 @@ exit 1
     fs::write(&config, spec).unwrap();
     let started = said(&lune(&owned.host, &feat, &start));
     assert!(started.contains("effort: medium"), "{started}");
-    let paused = |host: &Host, level: &str| {
+    let paused = |host: &Host, level: &str, control: &str| {
         eventually("the step pauses with its saved effort", || {
             let out = said(&lune(host, &feat, &["flow", "status"]));
-            (out.contains("pause: ") && out.contains(&format!("effort: {level}"))).then_some(out)
+            (out.contains("pause: ")
+                && out.contains(&format!("effort: {level}"))
+                && offers_control(&out, control))
+            .then_some(out)
         })
     };
-    paused(&owned.host, "medium");
+    paused(&owned.host, "medium", "skip");
     owned.stop_daemon();
     fs::write(&config, spec.replace("high", "low")).unwrap();
     owned.start_daemon();
-    for action in ["skip", "resume", "retry"] {
+    paused(&owned.host, "medium", "skip");
+    for (action, next) in [("skip", "resume"), ("resume", "retry"), ("retry", "resume")] {
         said(&lune(&owned.host, &feat, &["flow", action]));
-        paused(&owned.host, "high");
+        paused(&owned.host, "high", next);
     }
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
     let flags = [start.as_slice(), &["--effort", "low"]].concat();
     said(&lune(&owned.host, &feat, &flags));
-    paused(&owned.host, "low");
+    paused(&owned.host, "low", "resume");
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
     let log = fs::read_to_string(&calls).unwrap();
     let lines: Vec<_> = log.lines().collect();
@@ -289,7 +304,11 @@ fn taking_over_a_review_skill_step_reports_its_step_and_skill() {
     let flow_said = |what: &str| format!("flow {dir}: {what}");
     eventually("implement pauses without a pull request", || {
         let log = logged(&owned.host);
-        log.contains(&flow_said("Flow paused")).then_some(log)
+        if !log.contains(&flow_said("Flow paused")) {
+            return None;
+        }
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        offers_control(&out, "skip").then_some(log)
     });
     fs::write(feat.join("dirty.txt"), "wip").unwrap();
     said(&lune(&owned.host, &feat, &["flow", "skip"]));
@@ -297,7 +316,8 @@ fn taking_over_a_review_skill_step_reports_its_step_and_skill() {
         let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
         (out.contains("stage: 2/3 illegal-states")
             && out.contains("skill: make-illegal-states-unrepresentable")
-            && out.contains("status: uncommitted changes"))
+            && out.contains("status: uncommitted changes")
+            && offers_control(&out, "takeover"))
         .then_some(out)
     });
 
@@ -373,7 +393,7 @@ fn taking_over_a_step_and_resuming_starts_the_next_stage_not_the_same_one() {
     ));
     eventually("implement pauses without a pull request", || {
         let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
-        out.contains("status: no pull request").then_some(out)
+        (out.contains("status: no pull request") && offers_control(&out, "skip")).then_some(out)
     });
 
     said(&lune(&owned.host, &feat, &["flow", "skip"]));
@@ -397,8 +417,9 @@ fn taking_over_a_step_and_resuming_starts_the_next_stage_not_the_same_one() {
                 return None;
             }
             let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
-            out.contains("you took over at step 2/4 tigerstyle (skill tigerstyle)")
-                .then_some(out)
+            (out.contains("you took over at step 2/4 tigerstyle (skill tigerstyle)")
+                && offers_control(&out, "resume"))
+            .then_some(out)
         },
     );
 
@@ -490,7 +511,7 @@ fn a_step_that_runs_past_its_limit_raises_its_limit_and_resumes_the_same_session
 
     let paused = eventually("implement runs past its 30s limit", || {
         let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
-        out.contains("implement ran past its 30s limit")
+        (out.contains("implement ran past its 30s limit") && offers_control(&out, "resume"))
             .then_some(out)
     });
     assert!(
@@ -906,8 +927,9 @@ fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase
         "second hits a rebase conflict and pauses on ResolveRebase",
         || {
             let out = said(&lune(&owned.host, &second, &["flow", "status"]));
-            out.contains("rebase state (.git/rebase-merge or rebase-apply) still remains")
-                .then_some(out)
+            (out.contains("rebase state (.git/rebase-merge or rebase-apply) still remains")
+                && offers_control(&out, "resume"))
+            .then_some(out)
         },
         || flow_stood(&owned.host, &second),
     );
@@ -1114,8 +1136,9 @@ fn waiting_flows_pause_and_release_turn_on_unreadable_selector_or_detached_head(
         "numeric hits a rebase conflict and pauses on ResolveRebase",
         || {
             let out = said(&lune(&owned.host, &numeric, &["flow", "status"]));
-            out.contains("rebase state (.git/rebase-merge or rebase-apply) still remains")
-                .then_some(out)
+            (out.contains("rebase state (.git/rebase-merge or rebase-apply) still remains")
+                && offers_control(&out, "resume"))
+            .then_some(out)
         },
     );
 
@@ -1608,8 +1631,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     let paused = eventually("triage pauses on invalid review.json", || {
         let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
-        (status.contains("stage: 3/3 triage") && status.contains("non-empty draft body"))
-            .then_some(status)
+        (status.contains("stage: 3/3 triage")
+            && status.contains("non-empty draft body")
+            && offers_control(&status, "resume"))
+        .then_some(status)
     });
     assert!(paused.contains("status: step failed"), "{paused}");
     assert!(
@@ -1728,7 +1753,7 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
         "implement pauses with the agent's report instead of dirty tree or no pull request",
         || {
             let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
-            out.contains("status: step failed").then_some(out)
+            (out.contains("status: step failed") && offers_control(&out, "skip")).then_some(out)
         },
     );
     assert!(paused.contains("pause: step failed"), "{paused}");
@@ -1919,12 +1944,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     ));
     let paused_one = eventually("ship-one pauses after implement with no PR yet", || {
         let out = said(&lune(&owned.host, &one, &["flow", "status"]));
-        out.contains("status: no pull request").then_some(out)
+        (out.contains("status: no pull request") && offers_control(&out, "skip")).then_some(out)
     });
     assert!(paused_one.contains("stage: 1/3 implement"), "{paused_one}");
 
     owned.stop_daemon();
     owned.start_daemon();
+    eventually("ship-one is ready to skip after restart", || {
+        let out = said(&lune(&owned.host, &one, &["flow", "status"]));
+        offers_control(&out, "skip").then_some(out)
+    });
     open_draft_pr(&owned.host, &one, "ship-one", 101);
     said(&lune(&owned.host, &one, &["flow", "skip"]));
     let landed_one = eventually("ship-one runs 1-skill review and reaches land", || {

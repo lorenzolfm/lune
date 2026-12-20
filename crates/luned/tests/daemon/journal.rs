@@ -140,8 +140,16 @@ fn a_flow_s_life_is_journaled_and_lune_journal_filters_it() {
     assert_eq!(reported["detail"], "gh login expired", "{reported}");
     assert_eq!(reported["step"], "implement", "{reported}");
 
+    eventually("implement is ready to retry", || {
+        let out = flow(&["status"]);
+        crate::flows::offers_control(&out, "retry").then_some(out)
+    });
     flow(&["retry"]);
     journaled(vars, "the retried step pauses again", "flow_paused", 2);
+    eventually("implement is ready to skip", || {
+        let out = flow(&["status"]);
+        crate::flows::offers_control(&out, "skip").then_some(out)
+    });
     flow(&["skip"]);
     eventually("tigerstyle starts and captures its session", || {
         let out = flow(&["status"]);
@@ -151,8 +159,9 @@ fn a_flow_s_life_is_journaled_and_lune_journal_filters_it() {
     flow(&["takeover"]);
     eventually("the takeover opens", || {
         let out = flow(&["status"]);
-        out.contains("you took over at step 2/3 tigerstyle")
-            .then_some(out)
+        (out.contains("you took over at step 2/3 tigerstyle")
+            && crate::flows::offers_control(&out, "resume"))
+        .then_some(out)
     });
     flow(&["resume"]);
     journaled(vars, "land pauses", "flow_paused", 3);
