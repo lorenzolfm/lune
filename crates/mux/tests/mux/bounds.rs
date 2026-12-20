@@ -101,7 +101,7 @@ fn ctrl_c_ends_a_program_asked_by(asked_bytes: &str) {
         let asks = format!(
             "stty -icanon -echo; \
             yes \"$(printf '\\033[6n')\" | tr -d '\\n' | head -c {asked_bytes}; \
-            echo; echo drawn; sleep 1000"
+            echo; echo drawn; exec sleep 1000"
         );
         let opens = script(&asks, api::Ends::Holds);
         let key = new_terminal(&mut mux, opens, b"asks", size(80, 24)).await;
