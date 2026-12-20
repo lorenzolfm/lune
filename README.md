@@ -495,7 +495,7 @@ Garimpo runs lune's checks, as [`ci.toml`](ci.toml) sets them up. Every
 ready-for-review pull request runs the `x86_64-linux` ones, and merging to
 `main` requires `garimpo / all`. Pushes to `main` repeat the
 checks and build the `luned` package for Garimpo's cache on `x86_64-linux` and
-`aarch64-darwin`. On a Mac that takes work only while idle, `macos` builds the
+`aarch64-darwin`. On a Mac that takes one job at a time, `macos` builds the
 package and runs the daemon tests in one step so Garimpo only caches the
 package if the tests pass. The `ios` step builds the simulator app on the same
 Mac, for pull requests and pushes to `main` that change its inputs. No CI runs
