@@ -547,24 +547,25 @@
             esac
           '';
 
-          testArchiveFile = "tests.tar.zst";
-
-          testArchive = craneLib.mkCargoDerivation (
+          testBuild = craneLib.mkCargoDerivation (
             testArgs
             // {
-              pnameSuffix = "-test-archive";
+              pnameSuffix = "-test-build";
               cargoArtifacts = checksDeps;
+              disallowedRequisites = [ ];
+              dontFixup = true;
 
               buildPhaseCargoCommand = ''
                 ${requireChecksProfile}
                 ${testPath}
+                archive="$NIX_BUILD_TOP/tests.tar.zst"
                 cargo nextest archive --locked --cargo-profile "${checksProfile}" ${devPackages} \
-                  --archive-file "$NIX_BUILD_TOP/${testArchiveFile}"
+                  --archive-file "$archive"
                 cargoWithProfile test --doc --locked ${devPackages}
               '';
               installPhaseCommand = ''
                 mkdir "$out"
-                mv "$NIX_BUILD_TOP/${testArchiveFile}" "$out/"
+                ${pkgs.lib.getExe pkgs.zstd} -dc "$archive" | tar -x -C "$out" --strip-components=1
               '';
             }
           );
@@ -582,9 +583,8 @@
                 buildPhaseCargoCommand = ''
                   ${setTestThreads}
                   ${testPath}
-                  ${pkgs.lib.getExe nextest} --archive-file "${testArchive}/${testArchiveFile}" \
-                    --profile ci --partition "slice:${toString part}/${toString testPartsCount}" \
-                    --test-threads "$test_threads"
+                  ${pkgs.lib.getExe nextest} --built "${testBuild}" --profile ci \
+                    --partition "slice:${toString part}/${toString testPartsCount}" --test-threads "$test_threads"
                 '';
               }
             );
@@ -923,7 +923,7 @@
                   inherit checksProfile;
                   derivationProfiles = {
                     checksDeps = checksDeps.CARGO_PROFILE or null;
-                    testArchive = testArchive.CARGO_PROFILE or null;
+                    testBuild = testBuild.CARGO_PROFILE or null;
                     testedVoiceless = testedVoiceless.CARGO_PROFILE or null;
                     clippy = clippy.CARGO_PROFILE or null;
                     clippyRelease = clippyRelease.CARGO_PROFILE or null;

@@ -183,7 +183,7 @@ let
           ];
     in
     checkDrv "checksDeps" checksProfile
-    ++ checkDrv "testArchive" checksProfile
+    ++ checkDrv "testBuild" checksProfile
     ++ checkDrv "testedVoiceless" checksProfile
     ++ checkDrv "clippy" checksProfile
     ++ checkDrv "clippyRelease" "release"
