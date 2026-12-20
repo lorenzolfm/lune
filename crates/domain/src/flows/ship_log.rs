@@ -105,9 +105,10 @@ impl FlowRun {
             ),
             FlowPhase::Landing(land) => return self.landing_line(land, in_line, agent),
             FlowPhase::Done(FlowDone::Merged) => (LogTone::Done, self.with_page("Landed")),
-            FlowPhase::Done(FlowDone::ReadyToMerge) => {
-                (LogTone::Done, self.with_page("Done, and ready to merge"))
-            }
+            FlowPhase::Done(FlowDone::PrOpen) => (
+                LogTone::Done,
+                self.with_page("Done, pull request left open"),
+            ),
             FlowPhase::Done(FlowDone::Reviewed) => return None,
         };
         Some(LogLine::of(tone, &said))

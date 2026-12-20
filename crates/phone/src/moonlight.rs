@@ -131,7 +131,8 @@ pub fn flow_hue(state: FlowState) -> MoonlightHue {
         | FlowState::WaitingForGithub
         | FlowState::WaitingForAgentQuota => Hue::Mute,
         FlowState::Merged => FlowBadgeKind::Merged.hue(),
-        FlowState::ReadyToMerge | FlowState::Reviewed => FlowBadgeKind::PrOpen.hue(),
+        FlowState::ReadyToMerge => FlowBadgeKind::PrOpen.hue(),
+        FlowState::Reviewed => FlowBadgeKind::Reviewed.hue(),
     };
     hue.into()
 }

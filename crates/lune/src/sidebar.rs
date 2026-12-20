@@ -15048,7 +15048,7 @@ pub(crate) const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool)
         FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
         FlowBadgeKind::Paused => ("⏸ ", true),
         FlowBadgeKind::Merged => ("✓ ", false),
-        FlowBadgeKind::PrOpen => ("✓ ", true),
+        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => ("✓ ", true),
     }
 }
 
@@ -15072,7 +15072,7 @@ fn flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, Styl
             let (glyph, style) = Mark::Finished.glyph(spinner_frame);
             (glyph, style, false)
         }
-        FlowBadgeKind::PrOpen => {
+        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => {
             let (glyph, style) = Mark::Finished.glyph(spinner_frame);
             (glyph, style, true)
         }

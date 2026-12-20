@@ -5814,6 +5814,7 @@ pub enum FlowBadgeKind {
     Paused,
     Merged,
     PrOpen,
+    Reviewed,
 }
 
 impl FlowBadgeKind {
@@ -5823,7 +5824,9 @@ impl FlowBadgeKind {
             FlowBadgeKind::Queued => Hue::Mute,
             FlowBadgeKind::Running => Hue::Cyan,
             FlowBadgeKind::WaitingInteractive => Hue::Accent,
-            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::PrOpen => Hue::Green,
+            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => {
+                Hue::Green
+            }
             FlowBadgeKind::Paused => Hue::Red,
             FlowBadgeKind::Merged => Hue::Mauve,
         }
@@ -5837,7 +5840,8 @@ impl FlowBadgeKind {
             FlowBadgeKind::Queued
             | FlowBadgeKind::Running
             | FlowBadgeKind::Merged
-            | FlowBadgeKind::PrOpen => false,
+            | FlowBadgeKind::PrOpen
+            | FlowBadgeKind::Reviewed => false,
         }
     }
 }
@@ -5869,7 +5873,8 @@ impl FlowStatus {
             FlowStatus::ConfirmMerge => FlowBadgeKind::ConfirmMerge,
             FlowStatus::Paused { .. } => FlowBadgeKind::Paused,
             FlowStatus::Merged => FlowBadgeKind::Merged,
-            FlowStatus::PrOpen | FlowStatus::Reviewed => FlowBadgeKind::PrOpen,
+            FlowStatus::PrOpen => FlowBadgeKind::PrOpen,
+            FlowStatus::Reviewed => FlowBadgeKind::Reviewed,
         }
     }
 
@@ -6589,9 +6594,14 @@ impl Entering<'_> {
     }
 
     fn land(&self, effects: &mut Vec<FlowEffect>) -> FlowPhase {
+        assert_eq!(self.context.kind(), FlowKind::Ship);
         if self.mode == FlowMode::Interactive
             && self.policy.interactive_land == InteractiveLandPolicy::StopWithPrOpen
         {
+            assert!(
+                self.opened_draft.is_none(),
+                "an interactive flow never opens its own draft pull request"
+            );
             effects.push(FlowEffect::Alert {
                 worktree: self.worktree,
                 title: "Flow left its pull request open".to_owned(),
@@ -7310,7 +7320,7 @@ impl FlowRun {
                 if self.context.kind() != FlowKind::Ship =>
             {
                 Err(
-                    "a pull request review or fix flow cannot finish as merged or ready to merge"
+                    "a pull request review or fix flow cannot finish as merged or with an open pull request"
                         .to_owned(),
                 )
             }
@@ -8711,6 +8721,10 @@ impl FlowRun {
                     });
                 }
                 FlowContext::Ship => {
+                    assert!(
+                        self.opened_draft.is_none(),
+                        "a ship flow with no land stage never opens its own draft pull request"
+                    );
                     self.phase = FlowPhase::Done(FlowDone::PrOpen);
                     effects.push(FlowEffect::Alert {
                         worktree: self.worktree,
@@ -15307,7 +15321,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_land_supports_both_stop_ready_and_confirm_merge() {
+    fn interactive_land_supports_both_stop_with_pr_open_and_confirm_merge() {
         let mut stop_spec = FlowSpec::default_spec();
         stop_spec.stages = vec![StageSpec {
             effort: None,
@@ -15315,7 +15329,7 @@ mod tests {
             kind: StageKind::Land,
         }];
         stop_spec.policy.interactive_land = InteractiveLandPolicy::StopWithPrOpen;
-        let (run, _) = FlowRun::start(
+        let (run, effects) = FlowRun::start(
             wt(4),
             stop_spec,
             FlowMode::Interactive,
@@ -15325,11 +15339,68 @@ mod tests {
         .unwrap();
         assert_eq!(run.phase, FlowPhase::Done(FlowDone::PrOpen));
         assert_eq!(run.summary().badge, "pr open");
+        assert_eq!(run.summary().status, FlowStatus::PrOpen);
+        assert_eq!(run.summary().status.kind(), FlowBadgeKind::PrOpen);
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(4), run.clone());
+        assert_eq!(
+            logged(&registry, 4),
+            (LogTone::Done, "Done, pull request left open".to_owned())
+        );
+        assert_eq!(
+            effects,
+            vec![FlowEffect::Alert {
+                worktree: wt(4),
+                title: "Flow left its pull request open".to_owned(),
+                detail: "Review stages finished; interactive_land = stop leaves the merge to you"
+                    .to_owned(),
+                urgent: false,
+                about: Alerted::Done(FlowDone::PrOpen),
+            }]
+        );
         let saved = serde_json::to_string(&run).unwrap();
         assert!(saved.contains("\"ReadyToMerge\""));
         assert!(saved.contains("\"StopReadyToMerge\""));
         let loaded: FlowRun = serde_json::from_str(&saved).unwrap();
-        assert_eq!(loaded.phase, FlowPhase::Done(FlowDone::PrOpen));
+        assert_eq!(loaded, run);
+
+        let mut no_land_spec = FlowSpec::default_spec();
+        no_land_spec
+            .stages
+            .retain(|stage| stage.kind != StageKind::Land);
+        let (mut unlanded, _) = FlowRun::start(
+            wt(5),
+            no_land_spec,
+            FlowMode::Interactive,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        unlanded.handle(FlowEvent::ViewOpened { view: view(5) });
+        let _ = unlanded.control(FlowControl::Advance).unwrap();
+        let finished = unlanded.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
+        assert_eq!(unlanded.phase, FlowPhase::Done(FlowDone::PrOpen));
+        assert_eq!(unlanded.summary().badge, "pr open");
+        assert_eq!(unlanded.summary().status, FlowStatus::PrOpen);
+        assert_eq!(
+            finished,
+            vec![
+                FlowEffect::Alert {
+                    worktree: wt(5),
+                    title: "Flow complete".to_owned(),
+                    detail: "All stages finished; with no land stage, the pull request stays open"
+                        .to_owned(),
+                    urgent: false,
+                    about: Alerted::Done(FlowDone::PrOpen),
+                },
+                FlowEffect::CloseStepView {
+                    worktree: wt(5),
+                    view: view(5),
+                },
+            ]
+        );
 
         let mut confirm_spec = FlowSpec::default_spec();
         confirm_spec.stages = vec![StageSpec {
@@ -16377,6 +16448,8 @@ mod tests {
             assert_eq!(FlowStatus::of_api_summary(&wire), Ok(status));
         }
         assert!(FlowStatus::of_api_summary(&api::FlowSummary::default()).is_err());
+        assert_eq!(FlowStatus::PrOpen.kind(), FlowBadgeKind::PrOpen);
+        assert_eq!(FlowStatus::Reviewed.kind(), FlowBadgeKind::Reviewed);
     }
 
     #[test]

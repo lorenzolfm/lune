@@ -20497,6 +20497,18 @@ mod tests {
                 detail: "another failure".to_owned(),
             })
         );
+        let pr_open_row = row(flows::FlowStatus::PrOpen, None);
+        let pr_open_state = FlowState::of(pr_open_row.status, pr_open_row.detail.as_deref());
+        assert_eq!(
+            flow_transition(Some(&running_state), "feat", &pr_open_row, &pr_open_state),
+            Some(FlowTransition::PrOpen {
+                name: "feat".to_owned(),
+            })
+        );
+        assert_eq!(
+            flow_transition(Some(&pr_open_state), "feat", &pr_open_row, &pr_open_state),
+            None
+        );
     }
 
     #[test]
