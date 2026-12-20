@@ -80,11 +80,16 @@ const AGENT_QUOTA_FALLBACK_WAIT_SECS: u64 = 15 * 60;
 
 const AGENT_QUOTA_WAIT_SECS_MAX: u64 = 7 * 24 * 60 * 60 + AGENT_QUOTA_RESET_SPARE_SECS;
 
-const AGENT_QUOTA_EXHAUSTED_PERMILLE: u16 = 950;
+const AGENT_QUOTA_GUESS_WAIT_SECS_MAX: u64 = 5 * 60 * 60;
+
+const AGENT_QUOTA_SPENT_PERMILLE: u16 = 1000;
+
+const AGENT_QUOTA_NEARLY_SPENT_PERMILLE: u16 = 950;
 
 const _: () = assert!(AGENT_QUOTA_RESET_SPARE_SECS > 0);
-const _: () = assert!(AGENT_QUOTA_FALLBACK_WAIT_SECS <= AGENT_QUOTA_WAIT_SECS_MAX);
-const _: () = assert!(AGENT_QUOTA_EXHAUSTED_PERMILLE <= 1000);
+const _: () = assert!(AGENT_QUOTA_FALLBACK_WAIT_SECS <= AGENT_QUOTA_GUESS_WAIT_SECS_MAX);
+const _: () = assert!(AGENT_QUOTA_GUESS_WAIT_SECS_MAX <= AGENT_QUOTA_WAIT_SECS_MAX);
+const _: () = assert!(AGENT_QUOTA_NEARLY_SPENT_PERMILLE < AGENT_QUOTA_SPENT_PERMILLE);
 
 pub(crate) const ASK_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -3417,7 +3422,11 @@ impl Actor {
             match self.registry.get(worktree).and_then(FlowRun::github_limit) {
                 Some(GitHubLimit::Unread) => self.dispatch_limit_read(worktree, worker_tx),
                 Some(GitHubLimit::Resets { at_secs }) if at_secs <= now_secs => {
-                    self.resume_after_github_limit(worktree, worker_tx);
+                    self.resume_after_limit(
+                        worktree,
+                        "GitHub's rate limit reset, so the flow resumes itself",
+                        worker_tx,
+                    );
                 }
                 Some(GitHubLimit::Resets { .. }) | None => {}
             }
@@ -3430,7 +3439,11 @@ impl Actor {
                     self.dispatch_agent_quota_read(worktree, worker_tx);
                 }
                 Some(AgentQuotaLimit::Resets { at_secs }) if at_secs <= now_secs => {
-                    self.resume_after_agent_quota(worktree, worker_tx);
+                    self.resume_after_limit(
+                        worktree,
+                        "the wait for agent quota ended, so the flow resumes itself",
+                        worker_tx,
+                    );
                 }
                 Some(AgentQuotaLimit::Resets { .. }) | None => {}
             }
@@ -4532,9 +4545,10 @@ impl Actor {
         }
     }
 
-    fn resume_after_github_limit(
+    fn resume_after_limit(
         &mut self,
         worktree: WorktreeId,
+        said: &str,
         worker_tx: &SyncSender<WorkerDone>,
     ) {
         let tried_lately = self
@@ -4546,32 +4560,7 @@ impl Actor {
         }
         self.limit_resumes_tried.insert(worktree, Instant::now());
         assert!(self.limit_resumes_tried.len() <= FLOWS_MAX);
-        self.say(
-            worktree,
-            "GitHub's rate limit reset, so the flow resumes itself",
-        );
-        let outcome = self.control_request(worktree, ControlRequest::Resume, worker_tx);
-        assert!(
-            !matches!(outcome, ControlOutcome::NeedsAgyAuth),
-            "Resume never asks for Antigravity auth"
-        );
-    }
-
-    fn resume_after_agent_quota(
-        &mut self,
-        worktree: WorktreeId,
-        worker_tx: &SyncSender<WorkerDone>,
-    ) {
-        let tried_lately = self
-            .limit_resumes_tried
-            .get(&worktree)
-            .is_some_and(|at| at.elapsed() < GITHUB_WATCH_INTERVAL);
-        if tried_lately {
-            return;
-        }
-        self.limit_resumes_tried.insert(worktree, Instant::now());
-        assert!(self.limit_resumes_tried.len() <= FLOWS_MAX);
-        self.say(worktree, "agent quota reset, so the flow resumes itself");
+        self.say(worktree, said);
         let outcome = self.control_request(worktree, ControlRequest::Resume, worker_tx);
         assert!(
             !matches!(outcome, ControlOutcome::NeedsAgyAuth),
@@ -5046,7 +5035,7 @@ impl Actor {
                     dir.as_str(),
                     &format!(
                         "waits for agent quota until {} UTC",
-                        lune_domain::flows::utc_clock(resets_at_secs)
+                        lune_domain::flows::utc_day_clock(resets_at_secs)
                     ),
                 );
                 let event = FlowEvent::AgentQuotaLimitRead { resets_at_secs };
@@ -6022,19 +6011,23 @@ fn agent_quota_resets_at(
             (secs > now_secs).then_some((window.used_permille.get(), secs))
         })
         .collect();
-    let raw_reset = future
+    let spent = future
         .iter()
-        .filter(|(used, _)| *used >= AGENT_QUOTA_EXHAUSTED_PERMILLE)
+        .filter(|(used, _)| *used >= AGENT_QUOTA_SPENT_PERMILLE)
         .map(|(_, secs)| *secs)
-        .max()
-        .or_else(|| {
-            future
-                .iter()
-                .max_by(|(used_a, secs_a), (used_b, secs_b)| {
-                    used_a.cmp(used_b).then_with(|| secs_b.cmp(secs_a))
-                })
-                .map(|(_, secs)| *secs)
-        });
+        .max();
+    let nearly_spent = future
+        .iter()
+        .filter(|(used, _)| *used >= AGENT_QUOTA_NEARLY_SPENT_PERMILLE)
+        .map(|(_, secs)| *secs)
+        .min();
+    let guess_until = now_secs.saturating_add(AGENT_QUOTA_GUESS_WAIT_SECS_MAX);
+    let guessed = future
+        .iter()
+        .map(|(_, secs)| *secs)
+        .filter(|secs| *secs <= guess_until)
+        .min();
+    let raw_reset = spent.or(nearly_spent).or(guessed);
     let at = match raw_reset {
         Some(secs) => secs.saturating_add(AGENT_QUOTA_RESET_SPARE_SECS),
         None => now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS),
@@ -11039,7 +11032,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_quota_resets_at_reads_exhausted_windows_cached_claude_and_bounds_fallback() {
+    fn agent_quota_waits_for_the_spent_window_and_never_days_on_a_guess() {
         let now = 1_700_000_000u64;
         let window = |label: &str, used_permille: u32, resets_at: i64| api::UsageWindow {
             label: label.to_owned(),
@@ -11050,7 +11043,7 @@ mod tests {
             }),
         };
         let agent_with = |harness: api::Harness, windows: Vec<api::UsageWindow>| api::Agent {
-            runs_in: harness.into(),
+            harness: Some(harness.into()),
             telemetry: Some(api::AgentTelemetry {
                 usage: Some(api::AgentUsage {
                     windows,
@@ -11073,7 +11066,7 @@ mod tests {
             now + 1_800 + AGENT_QUOTA_RESET_SPARE_SECS
         );
 
-        let claude_both = agent_with(
+        let weekly_nearly_spent = agent_with(
             api::Harness::ClaudeCode,
             vec![
                 window("5h", 1000, (now + 1_800) as i64),
@@ -11081,8 +11074,46 @@ mod tests {
             ],
         );
         assert_eq!(
-            agent_quota_resets_at(FlowHarness::ClaudeCode, &[claude_both], None, now),
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[weekly_nearly_spent], None, now),
+            now + 1_800 + AGENT_QUOTA_RESET_SPARE_SECS,
+            "a weekly window with quota left does not hold back a spent 5h one"
+        );
+
+        let both_spent = agent_with(
+            api::Harness::ClaudeCode,
+            vec![
+                window("5h", 1000, (now + 1_800) as i64),
+                window("7d", 1000, (now + 2 * 86_400) as i64),
+            ],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[both_spent], None, now),
             now + 2 * 86_400 + AGENT_QUOTA_RESET_SPARE_SECS
+        );
+
+        let stale = agent_with(
+            api::Harness::ClaudeCode,
+            vec![
+                window("5h", 500, (now + 1_800) as i64),
+                window("7d", 600, (now + 4 * 86_400) as i64),
+            ],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[stale], None, now),
+            now + 1_800 + AGENT_QUOTA_RESET_SPARE_SECS
+        );
+
+        let only_weekly = agent_with(
+            api::Harness::ClaudeCode,
+            vec![
+                window("5h", 1000, (now - 60) as i64),
+                window("7d", 600, (now + 4 * 86_400) as i64),
+            ],
+        );
+        assert_eq!(
+            agent_quota_resets_at(FlowHarness::ClaudeCode, &[only_weekly], None, now),
+            now + AGENT_QUOTA_FALLBACK_WAIT_SECS,
+            "a weekly window with quota left never holds a flow for days"
         );
 
         let cached = AgentUsage::new(
@@ -11136,26 +11167,16 @@ mod tests {
     fn agent_quota_pause_auto_resumes_on_tick_after_reset_and_survives_restart() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
-        let folder = h.folder_at(Revision::default());
-        h.actor
-            .start_flow(
-                wt(1),
-                folder,
-                Some(&spec.name),
-                FlowMode::Unattended,
-                FlowHarness::ClaudeCode,
-                FlowEntry::PullRequest,
-                &ShipReviewSkills::Default,
-                None,
-                &h.worker_tx,
-            )
-            .unwrap();
+        h.start(&spec, FlowMode::Unattended);
         let step_view = h.open_the_step();
-        let failure = Some(StepFailure::Said(StepSaid::folded(
-            "5-hour limit reached ∙ resets 3pm",
-        )));
-        h.actor
-            .handle_terminal_exited(step_view, TerminalExit::Code(1), failure, &h.worker_tx);
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::said("5-hour limit reached ∙ resets 3pm").encoded(),
+        )
+        .unwrap();
+        h.step_ended(step_view, TerminalExit::Code(1));
         assert_eq!(
             h.actor
                 .registry
@@ -11164,6 +11185,7 @@ mod tests {
             Some(AgentQuotaLimit::Unread)
         );
 
+        let now = Instant::now();
         let now_secs = unix_now_secs();
         let reset_at = now_secs + 600;
         let gen_id = h.actor.current_generation(wt(1));
@@ -11188,13 +11210,13 @@ mod tests {
             Some(AgentQuotaLimit::Resets { at_secs: reset_at })
         );
 
-        let reloaded = h.actor.store.load().unwrap().registry;
+        let reloaded = h.actor.store.load().unwrap();
         assert_eq!(
             reloaded.get(wt(1)).and_then(FlowRun::agent_quota_limit),
             Some(AgentQuotaLimit::Resets { at_secs: reset_at })
         );
 
-        h.actor.tick_at(reset_at - 1, &h.worker_tx);
+        h.actor.sweep_at(now, reset_at - 1, &h.worker_tx);
         assert_eq!(
             h.actor
                 .registry
@@ -11203,7 +11225,7 @@ mod tests {
             Some(AgentQuotaLimit::Resets { at_secs: reset_at })
         );
 
-        h.actor.tick_at(reset_at, &h.worker_tx);
+        h.actor.sweep_at(now, reset_at, &h.worker_tx);
         assert_eq!(
             h.actor
                 .registry

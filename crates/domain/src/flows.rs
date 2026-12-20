@@ -132,6 +132,8 @@ const AGENT_QUOTA_SAID: [&str; 5] = [
     "hit your limit",
 ];
 
+const DISK_QUOTA_SAID: &str = "disk quota exceeded";
+
 const REPORT_HINT: &str = "`lune flow report \"<why>\"` and stop";
 
 const NUDGE_BYTES_MAX: usize = REASON_BYTES_MAX + 256;
@@ -2213,6 +2215,11 @@ impl StepFailure {
     }
 
     #[must_use]
+    pub fn is_agent_quota(&self) -> bool {
+        matches!(self, StepFailure::Said(why) if names_an_agent_quota(why.as_str()))
+    }
+
+    #[must_use]
     pub fn encoded(&self) -> String {
         let encoded = serde_json::to_string(self).expect("a step failure encodes as JSON");
         assert!(
@@ -4068,6 +4075,15 @@ pub fn utc_clock(unix_secs: u64) -> String {
     clock
 }
 
+#[must_use]
+pub fn utc_day_clock(unix_secs: u64) -> String {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    const DAYS_FROM_EPOCH: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let epoch_day = unix_secs / DAY_SECS;
+    let weekday = usize::try_from(epoch_day % 7).expect("a weekday fits usize");
+    format!("{} {}", DAYS_FROM_EPOCH[weekday], utc_clock(unix_secs))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     UserPaused,
@@ -4810,14 +4826,6 @@ impl PauseState {
         !bidden && !self.holds_paused_view() && is_github_rate_limit(text)
     }
 
-    fn hits_agent_quota(&self) -> bool {
-        let failed = matches!(
-            self.reason,
-            PauseReason::StepFailed | PauseReason::AuthFailed
-        );
-        failed && !self.is_taken_over() && self.detail().is_some_and(names_an_agent_quota)
-    }
-
     fn into_github_limit_wait(self) -> PauseState {
         assert!(
             self.hits_github_limit(),
@@ -4831,10 +4839,12 @@ impl PauseState {
     }
 
     fn into_agent_quota_wait(self) -> PauseState {
-        assert!(
-            self.hits_agent_quota(),
-            "only an agent quota failure waits for quota"
+        assert_eq!(
+            self.reason,
+            PauseReason::StepFailed,
+            "only a failed step waits for its agent's quota"
         );
+        assert!(!self.is_taken_over(), "a taken-over step waits for you");
         PauseState {
             reason: PauseReason::AgentQuotaLimited,
             limit_resets_at_secs: None,
@@ -4854,8 +4864,11 @@ impl PauseState {
         }
     }
 
-    fn cancel_limit_wait(self, detail: String) -> PauseState {
-        assert_eq!(self.reason, PauseReason::AgentQuotaLimited);
+    fn cancel_agent_quota_wait(self, detail: String) -> PauseState {
+        assert!(
+            self.agent_quota_limit().is_some(),
+            "only an agent quota wait is cancelled"
+        );
         let body = match self.body {
             PauseBody::Continuing { step, target, .. } => PauseBody::Continuing {
                 detail,
@@ -4871,24 +4884,21 @@ impl PauseState {
         PauseState {
             reason: PauseReason::UserPaused,
             body,
-            notice_dismissed: false,
+            notice_dismissed: self.notice_dismissed,
             repeated: false,
             limit_resets_at_secs: None,
         }
     }
 
     fn said_waiting(&self, text: &str) -> String {
-        let what = match self.reason {
-            PauseReason::GitHubRateLimited => "GitHub's rate limit",
-            PauseReason::AgentQuotaLimited => "agent quota",
+        let (what, clock): (_, fn(u64) -> String) = match self.reason {
+            PauseReason::GitHubRateLimited => ("GitHub's rate limit", utc_clock),
+            PauseReason::AgentQuotaLimited => ("agent quota", utc_day_clock),
             other => unreachable!("said_waiting called for {other:?}"),
         };
         match self.limit_resets_at_secs {
             None => format!("waiting for {what}: {text}"),
-            Some(at_secs) => format!(
-                "waiting for {what} until {} UTC: {text}",
-                utc_clock(at_secs)
-            ),
+            Some(at_secs) => format!("waiting for {what} until {} UTC: {text}", clock(at_secs)),
         }
     }
 
@@ -8751,19 +8761,44 @@ impl FlowRun {
     }
 
     fn pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>, urgent: bool) {
-        self.network_wait = None;
         let (paused, title, urgent) = if paused.hits_github_limit() {
             let title = "Flow waits for GitHub's rate limit".to_owned();
             (paused.into_github_limit_wait(), title, false)
-        } else if paused.hits_agent_quota() && self.agent_quota_attempts < AGENT_QUOTA_RESUMES_MAX {
-            self.agent_quota_attempts += 1;
-            assert!(self.agent_quota_attempts <= AGENT_QUOTA_RESUMES_MAX);
-            let title = "Flow waits for agent quota".to_owned();
-            (paused.into_agent_quota_wait(), title, false)
         } else {
             let title = format!("Flow paused: {}", paused.reason.label());
             (paused, title, urgent)
         };
+        self.enter_pause(paused, title, effects, urgent);
+    }
+
+    fn pause_failed_step(
+        &mut self,
+        paused: PauseState,
+        failure: Option<&StepFailure>,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let waits_for_quota = failure.is_some_and(StepFailure::is_agent_quota)
+            && !paused.hits_github_limit()
+            && self.harness_next.is_none()
+            && self.agent_quota_attempts < AGENT_QUOTA_RESUMES_MAX;
+        if !waits_for_quota {
+            self.pause(paused, effects, true);
+            return;
+        }
+        self.agent_quota_attempts += 1;
+        assert!(self.agent_quota_attempts <= AGENT_QUOTA_RESUMES_MAX);
+        let title = "Flow waits for agent quota".to_owned();
+        self.enter_pause(paused.into_agent_quota_wait(), title, effects, false);
+    }
+
+    fn enter_pause(
+        &mut self,
+        paused: PauseState,
+        title: String,
+        effects: &mut Vec<FlowEffect>,
+        urgent: bool,
+    ) {
+        self.network_wait = None;
         let paused = paused.clamp_detail();
         let detail = self.pause_said(&paused);
         let about = Alerted::Paused(paused.reason);
@@ -9191,7 +9226,7 @@ impl FlowRun {
                     } else {
                         step.paused_restart_or_reported(reason, detail)
                     };
-                    self.pause(paused, effects, true);
+                    self.pause_failed_step(paused, failure, effects);
                     return;
                 }
                 let (active, reported) = step.split();
@@ -9237,7 +9272,7 @@ impl FlowRun {
                     } else {
                         step.paused_resolve_rebase_or_reported(reason, detail, onto)
                     };
-                    self.pause(paused, effects, true);
+                    self.pause_failed_step(paused, failure, effects);
                     return;
                 }
                 let (active, reported) = step.split();
@@ -9288,7 +9323,7 @@ impl FlowRun {
                     } else {
                         step.paused_restart_or_reported(reason, detail)
                     };
-                    self.pause(paused, effects, true);
+                    self.pause_failed_step(paused, failure, effects);
                     return;
                 }
                 let (active, reported) = step.split();
@@ -10695,7 +10730,7 @@ impl FlowRun {
             ) if self.network_wait.is_some() => PauseState::bare_restart(reason, detail),
             FlowPhase::Paused(paused) if paused.agent_quota_limit().is_some() => {
                 self.agent_quota_attempts = 0;
-                paused.clone().cancel_limit_wait(detail)
+                paused.clone().cancel_agent_quota_wait(detail)
             }
             _ => unreachable!("Pause is only available while a step runs or a PR is awaited"),
         };
@@ -11033,7 +11068,10 @@ impl FlowRun {
         if reason != PauseReason::DaemonRestarted {
             self.daemon_restart_attempts = 0;
         }
-        if reason != PauseReason::AgentQuotaLimited {
+        if !matches!(
+            reason,
+            PauseReason::AgentQuotaLimited | PauseReason::DaemonRestarted
+        ) {
             self.agent_quota_attempts = 0;
         }
         match paused.body {
@@ -13785,7 +13823,7 @@ impl FlowRegistry {
                 return Err("worktree has no active flow".to_owned());
             };
             run.available(control)?;
-            if control != FlowControl::Abort
+            if !matches!(control, FlowControl::Abort | FlowControl::Pause)
                 && matches!(run.phase, FlowPhase::Paused(_))
                 && !run.holds_slot()
             {
@@ -14012,7 +14050,7 @@ fn fix_checks_view_name(attempt: u32) -> FlowLabel {
 }
 
 fn names_an_agent_quota(detail: &str) -> bool {
-    let lowered = detail.to_ascii_lowercase();
+    let lowered = detail.to_ascii_lowercase().replace(DISK_QUOTA_SAID, "");
     AGENT_QUOTA_SAID.iter().any(|said| lowered.contains(said))
 }
 
@@ -20342,14 +20380,122 @@ mod tests {
             "5-hour limit reached ∙ resets 3pm",
             "You've hit your limit · resets 6pm",
         ] {
-            assert!(names_an_agent_quota(said), "{said}");
+            assert!(StepFailure::said(said).is_agent_quota(), "{said}");
         }
         for said in [
             "error: unknown option '--bogus'",
             "claude exited with exit status: 1",
+            "write /tmp/out: Disk quota exceeded (os error 122)",
         ] {
-            assert!(!names_an_agent_quota(said), "{said}");
+            assert!(!StepFailure::said(said).is_agent_quota(), "{said}");
         }
+    }
+
+    #[test]
+    fn only_an_agent_s_own_last_words_start_a_quota_wait() {
+        let ended = |label: &str, failure: StepFailure| {
+            let mut spec = FlowSpec::default_spec();
+            spec.stages[0].label = label.to_owned();
+            let (mut run, _) = FlowRun::start(
+                wt(1),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::Antigravity,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+            run.handle(FlowEvent::ViewOpened { view: view(10) });
+            run.handle(FlowEvent::TerminalExited {
+                view: view(10),
+                exit: TerminalExit::Code(1),
+                failure: Some(failure),
+            });
+            run
+        };
+        let quota = "Individual quota reached";
+        let waiting = ended("review", StepFailure::said(quota));
+        assert_eq!(waiting.agent_quota_limit(), Some(AgentQuotaLimit::Unread));
+        for (label, failure, reason) in [
+            (
+                "review",
+                StepFailure::reported("the deploy quota needs raising").unwrap(),
+                PauseReason::StepFailed,
+            ),
+            (
+                "review",
+                StepFailure::auth("this API requires a quota project"),
+                PauseReason::AuthFailed,
+            ),
+            (
+                "quota",
+                StepFailure::said("cargo test failed"),
+                PauseReason::StepFailed,
+            ),
+        ] {
+            let run = ended(label, failure.clone());
+            assert_eq!(run.agent_quota_limit(), None, "{failure:?}");
+            assert_eq!(run.agent_quota_attempts(), 0, "{failure:?}");
+            let status = run.summary().status;
+            assert_eq!(status.pause_reason(), Some(reason), "{failure:?}");
+            assert!(status.needs_you(), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_pending_harness_switch_is_not_held_back_by_the_old_agent_s_quota() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(10) });
+        run.switch_harness(FlowHarness::ClaudeCode).unwrap();
+        run.handle(FlowEvent::TerminalExited {
+            view: view(10),
+            exit: TerminalExit::Code(1),
+            failure: Some(StepFailure::said("Individual quota reached")),
+        });
+        assert_eq!(run.harness(), FlowHarness::ClaudeCode);
+        assert_eq!(run.agent_quota_limit(), None);
+        assert!(run.summary().status.needs_you());
+    }
+
+    #[test]
+    fn a_daemon_restart_does_not_refill_the_quota_resumes() {
+        let mut run = failed_on_agy(Some("agy-1"));
+        run.control(FlowControl::Resume).unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(11) });
+        run.handle(FlowEvent::DaemonRestarted);
+        assert!(run.paused_for_daemon_restart());
+        run.control(FlowControl::Resume).unwrap();
+        assert_eq!(run.agent_quota_attempts(), 1);
+    }
+
+    #[test]
+    fn a_dismissed_quota_wait_is_cancelled_even_with_no_room_for_another_flow() {
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), failed_on_agy(Some("agy-1")));
+        registry
+            .control(wt(1), FlowControl::DismissNotice, 0)
+            .unwrap();
+        registry.slots = FlowSlots {
+            machine: 0,
+            project: 0,
+        };
+        assert!(registry.control(wt(1), FlowControl::Resume, 1).is_err());
+        registry.control(wt(1), FlowControl::Pause, 1).unwrap();
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(run.agent_quota_limit(), None);
+        assert!(!run.holds_slot(), "a dismissed pause stays dismissed");
+    }
+
+    #[test]
+    fn a_quota_reset_names_its_weekday() {
+        assert_eq!(utc_day_clock(0), "Thu 00:00");
+        assert_eq!(utc_day_clock(1_766_000_000), "Wed 19:33");
     }
 
     #[test]
@@ -20400,7 +20546,7 @@ mod tests {
             assert!(
                 detail.starts_with(&format!(
                     "waiting for agent quota until {} UTC:",
-                    utc_clock(reset_at)
+                    utc_day_clock(reset_at)
                 )),
                 "{detail}"
             );
