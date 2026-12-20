@@ -75,7 +75,7 @@ async fn start_server_with_env(
     envs: &[(&str, String)],
 ) -> (OwnedChild, tempfile::TempDir, MuxClient<Channel>) {
     let runtime = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(LUNE_MUX);
+    let mut cmd = Command::new(&*LUNE_MUX);
     cmd.arg(runtime.path().join("lune"))
         .env_remove("CODEX_EXEC_SERVER_URL")
         .env_remove("CODEX_EXEC_SERVER_NOISE_REGISTRY_URL")

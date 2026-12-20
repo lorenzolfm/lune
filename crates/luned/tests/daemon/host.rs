@@ -12,16 +12,16 @@ use std::sync::LazyLock;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use lune_waits::{PATIENCE, Patience, Span, eventually, eventually_async, goes_quiet};
+use lune_waits::{PATIENCE, Patience, Span, built, eventually, eventually_async, goes_quiet};
 use luned::api;
 use luned::folder::{self, Folder};
 use luned::{Answer, RoundTrip};
 use tempfile::TempDir;
 
-pub const LUNED: &str = env!("CARGO_BIN_EXE_luned");
+pub static LUNED: LazyLock<String> = LazyLock::new(|| built::program("luned"));
 
 pub static LUNE: LazyLock<String> = LazyLock::new(|| {
-    let beside = Path::new(LUNED).with_file_name("lune");
+    let beside = Path::new(&*LUNED).with_file_name("lune");
     let built = beside.is_file();
     assert!(
         built,
@@ -217,11 +217,21 @@ pub fn shared_script(path: &Path, text: &str) {
     symlink(shared_copy(text), path).unwrap();
 }
 
+pub fn scratch() -> PathBuf {
+    let profile = Path::new(&*LUNED).parent();
+    let target = profile.and_then(Path::parent);
+    let scratch = target
+        .expect("cargo builds luned in its profile's folder in target/")
+        .join("tmp");
+    fs::create_dir_all(&scratch).unwrap();
+    scratch
+}
+
 fn shared_copy(text: &str) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     PATH_SH.hash(&mut hasher);
     text.hash(&mut hasher);
-    let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tools");
+    let tools = scratch().join("tools");
     let copy = tools.join(format!("{:016x}", hasher.finish()));
     if copy.exists() {
         return copy;
@@ -1087,7 +1097,7 @@ impl Daemon {
 }
 
 pub fn start(vars: Vars) -> Result<Daemon, (ExitStatus, String)> {
-    start_as(vars.command(LUNED))
+    start_as(vars.command(&LUNED))
 }
 
 pub fn start_as(mut luned: Command) -> Result<Daemon, (ExitStatus, String)> {
@@ -1481,7 +1491,7 @@ fn active_daemon_tests() -> BTreeSet<String> {
 
 #[test]
 fn nextest_toml_names_only_existing_daemon_tests() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.config/nextest.toml");
+    let path = built::crate_dir().join("../../.config/nextest.toml");
     let text = fs::read_to_string(&path).expect("nextest.toml is in the source tree");
     let config: NextestConfig = toml::from_str(&text).expect("nextest.toml matches typed schema");
 

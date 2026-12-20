@@ -104,7 +104,7 @@ struct Recorded {
 const FIXTURES: &str = "src/statuses/fixtures";
 
 fn fixture_path(reads: Declared) -> PathBuf {
-    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURES);
+    let folder = lune_waits::built::crate_dir().join(FIXTURES);
     folder
         .join(reads.harness().program())
         .join(format!("{}.json", reads.rung().name()))

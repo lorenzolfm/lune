@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lune_domain::reviews::{FindingId, ReviewLink, ReviewReport};
+use lune_waits::built;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -50,7 +51,7 @@ fn run_lune_review_post(
     pr_link: &str,
     stdin_text: &str,
 ) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lune"))
+    let mut child = Command::new(built::program("lune"))
         .args(["review", "--post", pr_link])
         .current_dir(work_dir)
         .env("PATH", path_with_fake_gh(fake_bin))

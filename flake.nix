@@ -502,54 +502,124 @@
           testThreadsPerCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else 4;
           testThreadsUncappedMax = 23 / testThreadsPerCore;
 
-          tested = craneLib.mkCargoDerivation (
-            checksArgs
-            // {
-              pnameSuffix = "-tested";
-              src = testSrc;
-              cargoArtifacts = checksDeps;
-              doCheck = false;
-              doInstallCargoArtifacts = false;
-              disallowedRequisites = [
-                toolchain
-                cargoVendorDir
-                src
-                testSrc
-                pkgs.protobuf
-                pkgs.cmake
-              ]
-              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
+          testArgs = checksArgs // {
+            src = testSrc;
+            doCheck = false;
+            doInstallCargoArtifacts = false;
+            disallowedRequisites = [
+              toolchain
+              cargoVendorDir
+              src
+              testSrc
+              pkgs.protobuf
+              pkgs.cmake
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
 
-              LUNE_BUILT = "1";
-              NEXTEST_SHOW_PROGRESS = "counter";
-              NEXTEST_DOUBLE_SPAWN = "0";
+            LUNE_BUILT = "1";
+            NEXTEST_SHOW_PROGRESS = "counter";
+            NEXTEST_DOUBLE_SPAWN = "0";
+          };
+
+          testPath = ''
+            export PATH="${localToolchain}/bin:${pkgs.lib.makeBinPath testTools}:$PATH"
+          '';
+
+          requireChecksProfile = ''
+            if [ "''${CARGO_PROFILE:-}" != "${checksProfile}" ]; then
+              echo "lune-tests: expected CARGO_PROFILE=${checksProfile}, got ''${CARGO_PROFILE:-<unset>}" >&2
+              exit 1
+            fi
+          '';
+
+          setTestThreads = ''
+            case "''${NIX_BUILD_CORES:-}" in
+              "" | *[!0-9]* | 0*)
+                echo "lune-tests: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
+                exit 1
+                ;;
+              [1-${toString testThreadsUncappedMax}])
+                test_threads=$((NIX_BUILD_CORES * ${toString testThreadsPerCore}))
+                ;;
+              *)
+                test_threads=24
+                ;;
+            esac
+          '';
+
+          testBuild = craneLib.mkCargoDerivation (
+            testArgs
+            // {
+              pnameSuffix = "-test-build";
+              cargoArtifacts = checksDeps;
+              disallowedRequisites = [ ];
+              dontFixup = true;
 
               buildPhaseCargoCommand = ''
-                if [ "''${CARGO_PROFILE:-}" != "${checksProfile}" ]; then
-                  echo "luned-tested: expected CARGO_PROFILE=${checksProfile}, got ''${CARGO_PROFILE:-<unset>}" >&2
-                  exit 1
-                fi
-                case "''${NIX_BUILD_CORES:-}" in
-                  "" | *[!0-9]* | 0*)
-                    echo "luned-tested: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
-                    exit 1
-                    ;;
-                  [1-${toString testThreadsUncappedMax}])
-                    test_threads=$((NIX_BUILD_CORES * ${toString testThreadsPerCore}))
-                    ;;
-                  *)
-                    test_threads=24
-                    ;;
-                esac
-                export PATH="${localToolchain}/bin:${pkgs.lib.makeBinPath testTools}:$PATH"
-                ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
-                  --test-threads "$test_threads"
+                ${requireChecksProfile}
+                ${testPath}
+                archive="$NIX_BUILD_TOP/tests.tar.zst"
+                cargo nextest archive --locked --cargo-profile "${checksProfile}" ${devPackages} \
+                  --archive-file "$archive"
                 cargoWithProfile test --doc --locked ${devPackages}
+              '';
+              installPhaseCommand = ''
+                mkdir "$out"
+                ${pkgs.lib.getExe pkgs.zstd} -dc "$archive" | tar -x -C "$out" --strip-components=1
+              ''
+              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                find "$out/${checksProfile}" -maxdepth 2 -type f -executable -exec "$STRIP" --strip-debug {} +
+              '';
+            }
+          );
+
+          testPartsCount = 2;
+
+          testedPart =
+            part:
+            craneLib.mkCargoDerivation (
+              testArgs
+              // {
+                pnameSuffix = "-tested-${toString part}-of-${toString testPartsCount}";
+                cargoArtifacts = null;
+
+                buildPhaseCargoCommand = ''
+                  ${setTestThreads}
+                  ${testPath}
+                  ${pkgs.lib.getExe nextest} --built "${testBuild}" --profile ci \
+                    --partition "slice:${toString part}/${toString testPartsCount}" --test-threads "$test_threads"
+                '';
+              }
+            );
+
+          testedVoiceless = craneLib.mkCargoDerivation (
+            testArgs
+            // {
+              pnameSuffix = "-tested-voiceless";
+              cargoArtifacts = checksDeps;
+
+              buildPhaseCargoCommand = ''
+                ${requireChecksProfile}
+                ${setTestThreads}
+                ${testPath}
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
                   --lib --no-default-features --filter-expr 'package(lune)' --test-threads "$test_threads"
               '';
             }
           );
+
+          testChecks =
+            pkgs.lib.listToAttrs (
+              pkgs.lib.genList (index: {
+                name = "cargo-tests-${toString (index + 1)}";
+                value = testedPart (index + 1);
+              }) testPartsCount
+            )
+            // {
+              cargo-tests-voiceless = testedVoiceless;
+            };
+
+          tests = pkgs.linkFarm "lune-tests" testChecks;
 
           clippyRun = "--all-targets --workspace";
           vendoredClippyRun = "${clippyRun} --exclude ${unvendored}";
@@ -856,7 +926,8 @@
                   inherit checksProfile;
                   derivationProfiles = {
                     checksDeps = checksDeps.CARGO_PROFILE or null;
-                    tested = tested.CARGO_PROFILE or null;
+                    testBuild = testBuild.CARGO_PROFILE or null;
+                    testedVoiceless = testedVoiceless.CARGO_PROFILE or null;
                     clippy = clippy.CARGO_PROFILE or null;
                     clippyRelease = clippyRelease.CARGO_PROFILE or null;
                     clippyCrossRelease = clippyCrossRelease.CARGO_PROFILE or null;
@@ -997,9 +1068,7 @@
 
           cachedArtifactPaths = nixpkgs.lib.concatMap outputsOf cachedArtifacts;
 
-          cachedChecks = lintChecks // {
-            luned = tested;
-          };
+          cachedChecks = lintChecks // testChecks;
 
           cachedDerivations = cachedArtifacts ++ builtins.attrValues cachedChecks;
           rawCachedPaths =
@@ -1108,6 +1177,7 @@
             dev
             libghosttyVt
             luned
+            tests
             checks
             cachedPaths
             ciCache
@@ -1147,6 +1217,7 @@
         inherit (built)
           dev
           luned
+          tests
           ;
         libghostty-vt = built.libghosttyVt.dev;
         default = built.luned;

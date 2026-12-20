@@ -4,10 +4,12 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 
+use lune_waits::built;
 use serde_json::Value;
 
-const LUNE: &str = env!("CARGO_BIN_EXE_lune");
+static LUNE: LazyLock<String> = LazyLock::new(|| built::program("lune"));
 const PR_URL: &str = "https://github.com/owner/repo/pull/42";
 const REVIEW_URL: &str = "https://github.com/owner/repo/pull/42#pullrequestreview-777";
 
@@ -76,7 +78,7 @@ fn run_lune_ack(cwd: &Path, bin: &Path, stdin_text: &str) -> (bool, String, Stri
     let path =
         env::join_paths(std::iter::once(bin.to_path_buf()).chain(env::split_paths(&current_path)))
             .expect("join PATH");
-    let mut child = Command::new(LUNE)
+    let mut child = Command::new(&*LUNE)
         .args(["review", "--ack", PR_URL])
         .current_dir(cwd)
         .env("PATH", path)
@@ -173,7 +175,7 @@ fn review_ack_cli_checks_head_posts_comment_and_handles_moved_head_and_repush() 
     assert_eq!(payloads[1]["commit_id"], repushed_sha);
     assert_eq!(payloads[1]["body"], format!("utACK {repushed_sha}"));
 
-    let ack_with_harness = Command::new(LUNE)
+    let ack_with_harness = Command::new(&*LUNE)
         .args(["review", "--ack", "--harness", "claude", PR_URL])
         .current_dir(&repo)
         .output()

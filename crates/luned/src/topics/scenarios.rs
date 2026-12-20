@@ -173,7 +173,7 @@ mod tests {
     );
 
     fn fixture_path(harness: Harness) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        lune_waits::built::crate_dir()
             .join(FIXTURES)
             .join(format!("{}.json", harness.program()))
     }

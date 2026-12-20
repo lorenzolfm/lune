@@ -2549,7 +2549,8 @@ fn lune_update_refuses_to_restart_terminals_it_was_not_asked_to() {
     let owned = Owned::new();
     let says = format!(
         "if [ \"$1\" = --version ]; then echo 'luned 99.0.0'; exit 0; fi\n\
-         exec '{LUNED}' \"$@\"\n"
+         exec '{}' \"$@\"\n",
+        LUNED.as_str()
     );
     shared_script(&owned.host.bin().join("luned"), &says);
     let worktree = worktree_in_home(&owned);

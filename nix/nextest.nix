@@ -3,6 +3,9 @@ let
   inherit (pkgs) lib;
   awk = lib.getExe pkgs.gawk;
   bash = lib.getExe pkgs.bash;
+  cp = lib.getExe' pkgs.coreutils "cp";
+  ln = lib.getExe' pkgs.coreutils "ln";
+  mkdir = lib.getExe' pkgs.coreutils "mkdir";
   chmod = lib.getExe' pkgs.coreutils "chmod";
   df = lib.getExe' pkgs.coreutils "df";
   jq = lib.getExe pkgs.jq;
@@ -86,6 +89,34 @@ let
         esac
       done
       return 0
+    }
+  '';
+  linkBuildFn = ''
+    link_build() {
+      local built="$1" target="$2" folder entry
+      if [ ! -f "$built/nextest/binaries-metadata.json" ]; then
+        printf 'lune-nextest: %s holds no build of the tests\n' "$built" >&2
+        return 1
+      fi
+      if [ -e "$target" ]; then
+        printf 'lune-nextest: %s is there already, so the build in %s cannot take its place\n' "$target" "$built" >&2
+        return 1
+      fi
+      ${mkdir} -- "$target"
+      for folder in "$built"/*; do
+        if [ "''${folder##*/}" = nextest ]; then
+          ${ln} -s -- "$folder" "$target/nextest"
+          continue
+        fi
+        ${mkdir} -- "$target/''${folder##*/}"
+        for entry in "$folder"/*; do
+          if [ -d "$entry" ]; then
+            ${ln} -s -- "$entry" "$target/''${folder##*/}/"
+          else
+            ${cp} --reflink=auto -- "$entry" "$target/''${folder##*/}/"
+          fi
+        done
+      done
     }
   '';
   inMemory = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
@@ -232,15 +263,38 @@ let
     ! nextest_uses_default_packages --workspace
     ! nextest_uses_default_packages --all
     EOF
+
+    ${bash} -euo pipefail <<'EOF'
+    ${linkBuildFn}
+    work="$(${mktemp} -d)"
+    trap '${rm} -rf -- "$work"' EXIT
+    ${mkdir} -p "$work/built/checks/deps" "$work/built/nextest"
+    touch "$work/built/nextest/binaries-metadata.json" "$work/built/checks/deps/mux-0a1b"
+    printf mux > "$work/built/checks/lune-mux"
+    link_build "$work/built" "$work/target"
+    [ -f "$work/target/nextest/binaries-metadata.json" ]
+    [ -L "$work/target/checks/deps" ]
+    [ -f "$work/target/checks/deps/mux-0a1b" ]
+    [ ! -L "$work/target/checks/lune-mux" ]
+    [ "$(<"$work/target/checks/lune-mux")" = mux ]
+    if link_build "$work/built" "$work/target" 2>/dev/null; then
+      exit 1
+    fi
+    if link_build "$work/target/checks" "$work/other" 2>/dev/null; then
+      exit 1
+    fi
+    [ ! -e "$work/other" ]
+    EOF
     touch "$out"
   '';
 in
 pkgs.writeShellApplication {
   name = "lune-nextest";
   passthru.check = cleanupCheck;
-  meta.description = "cargo nextest run on lune's tests with their temporary folders in memory on Linux, failing if they leave a lune-mux from target/ running";
+  meta.description = "cargo nextest run on lune's tests with their temporary folders in memory on Linux, failing if they leave a lune-mux from target/ running; with --built DIR first, runs the tests an earlier build left in DIR";
   text = ''
-    target="$(cargo metadata --locked --no-deps --format-version 1 | ${jq} -r .target_directory)"
+    metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+    target="$(${jq} -r .target_directory <<<"$metadata")"
     case "$target" in
       /*) ;;
       *)
@@ -264,15 +318,29 @@ pkgs.writeShellApplication {
         }'
     }
     ${mkPackagesFn}
+    ${linkBuildFn}
     before=" $(muxes " ")"
     tested=0
     ${inMemory}
     unset NEXTEST_RETRIES NEXTEST_CONFIG_FILE
-    packages=()
-    if nextest_uses_default_packages "$@"; then
-      packages=(${devPackages})
+    if [ "''${1:-}" = --built ]; then
+      built="''${2:?lune-nextest: --built takes the folder of a build}"
+      shift 2
+      root="$(${jq} -r .workspace_root <<<"$metadata")"
+      link_build "$built" "$target"
+      run=(
+        --binaries-metadata "$target/nextest/binaries-metadata.json"
+        --cargo-metadata "$target/nextest/cargo-metadata.json"
+        --target-dir-remap "$target"
+        --workspace-remap "$root"
+      )
+    else
+      run=(--locked)
+      if nextest_uses_default_packages "$@"; then
+        run+=(${devPackages})
+      fi
     fi
-    cargo nextest run --locked "''${packages[@]}" "$@" || tested=$?
+    cargo nextest run "''${run[@]}" "$@" || tested=$?
     left="$(muxes "$before")"
     for _ in $(${seq} 100); do
       [ -z "$left" ] && break

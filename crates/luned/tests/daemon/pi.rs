@@ -238,7 +238,7 @@ fn a_daemon_takes_the_extension_back_from_one_that_took_it_and_went() {
         home,
         ..host.vars()
     }
-    .command(LUNED);
+    .command(&LUNED);
     other.env("PI_CODING_AGENT_DIR", host.pi_folder());
     let other = start_as(other).unwrap();
     eventually("the other daemon has the extension", || {

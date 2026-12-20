@@ -201,7 +201,7 @@ fn luned_accepts_codex_as_a_flow_harness() {
 #[test]
 fn luned_follows_no_codex_and_says_so_when_no_folder_of_codex_s_is_named_from_the_root() {
     let host = Host::new();
-    let mut luned = host.vars().command(LUNED);
+    let mut luned = host.vars().command(&LUNED);
     luned.env("CODEX_HOME", "codex");
     let _daemon = start_as(luned).unwrap();
     let log = host.home.path().join(".local/state/lune/lune.log");
