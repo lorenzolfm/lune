@@ -23,6 +23,7 @@ let
     ++ [
       pkgs.bash
       pkgs.gawk
+      pkgs.gnugrep
       pkgs.gnused
     ];
 
