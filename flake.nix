@@ -480,10 +480,12 @@
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]
           ++ testTools;
 
-          luned = craneLib.buildPackage (
+          buildSlot = "LUNE_BUILT=____________________";
+          compiled = craneLib.buildPackage (
             releaseArgs
             // {
               cargoArtifacts = releaseDeps;
+              LUNE_BUILD_SLOT = buildSlot;
               disallowedRequisites = lunedDisallowedRequisites;
 
               meta = {
@@ -494,10 +496,48 @@
                 platforms = systems;
               };
             }
-            // pkgs.lib.optionalAttrs (self ? rev) {
-              LUNE_BUILT = toString self.lastModified;
-            }
           );
+
+          luned =
+            let
+              built = if self ? rev then toString self.lastModified else "";
+              said = version + pkgs.lib.optionalString (built != "") "+${built}";
+            in
+            pkgs.runCommand "luned-${version}"
+              {
+                inherit (compiled) meta;
+                passthru = {
+                  inherit compiled;
+                  inherit (compiled) TRANSCRIBE_CMAKE_ARGS;
+                };
+                disallowedRequisites = lunedDisallowedRequisites ++ [ compiled ];
+              }
+              ''
+                mkdir -p "$out/bin"
+                ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+                  source ${pkgs.darwin.signingUtils}
+                ''}
+                for name in lune luned lune-mux; do
+                  bin="$out/bin/$name"
+                  install -m755 "${compiled}/bin/$name" "$bin"
+                  ${pkgs.lib.getExe pkgs.python3} - "$bin" <<'PYTHON'
+                import pathlib, sys
+                path = pathlib.Path(sys.argv[1])
+                slot = b"${buildSlot}"
+                stamp = b"LUNE_BUILT=" + b"${built}".rjust(20, b"_")
+                data = path.read_bytes()
+                if len(slot) != len(stamp) or data.count(slot) != 1:
+                    sys.exit(f"{path}: expected one fixed-width build slot")
+                path.write_bytes(data.replace(slot, stamp))
+                PYTHON
+                  ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''sign "$bin"''}
+                  actual="$("$bin" --version)"
+                  if [[ "$actual" != "$name ${said}" ]]; then
+                    echo "expected $name ${said}, got $actual" >&2
+                    exit 1
+                  fi
+                done
+              '';
 
           testThreadsPerCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else 4;
           testThreadsUncappedMax = 23 / testThreadsPerCore;
@@ -932,7 +972,7 @@
                     clippyRelease = clippyRelease.CARGO_PROFILE or null;
                     clippyCrossRelease = clippyCrossRelease.CARGO_PROFILE or null;
                     releaseDeps = releaseDeps.CARGO_PROFILE or null;
-                    luned = luned.CARGO_PROFILE or null;
+                    luned = compiled.CARGO_PROFILE or null;
                   };
                 };
               in
@@ -1056,6 +1096,7 @@
             cargoVendorDir
             checksDeps
             releaseDeps
+            compiled
             luned
             clippyCrossDeps
             clippyReleaseDeps
@@ -1125,8 +1166,32 @@
             )
           );
 
+          withoutReadme = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.difference ./. ./README.md;
+          };
+          otherCommit = (import "${withoutReadme}/flake.nix").outputs (
+            inputs
+            // {
+              self = {
+                outPath = withoutReadme;
+                rev = "0000000000000000000000000000000000000000";
+                lastModified = self.lastModified + 1;
+              };
+            }
+          );
           releaseEval = markerCheck "lune-release-eval" { } (
-            builtins.deepSeq (map (built: built.luned.drvPath) (builtins.attrValues bySystem)) ''touch "$out"''
+            pkgs.lib.throwIfNot (builtins.all
+              (
+                target:
+                let
+                  package = bySystem.${target}.luned;
+                  other = otherCommit.packages.${target}.luned;
+                in
+                package.compiled.drvPath == other.compiled.drvPath && package.drvPath != other.drvPath
+              )
+              systems
+            ) "changing README.md and the commit time must change only luned packaging" ''touch "$out"''
           );
 
           gateChecks = {

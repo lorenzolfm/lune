@@ -33,6 +33,7 @@ macro_rules! stamp {
                     None => None,
                 }
             },
+            option_env!("LUNE_BUILD_SLOT"),
         )
     };
 }
@@ -45,7 +46,17 @@ struct Stamped {
 static STAMPED: OnceLock<Stamped> = OnceLock::new();
 
 #[doc(hidden)]
-pub fn stamp_from_macro(built: Option<u64>) {
+pub fn stamp_from_macro(built: Option<u64>, slot: Option<&str>) {
+    let built = match slot {
+        Some(slot) => {
+            let seconds = std::hint::black_box(slot)
+                .strip_prefix("LUNE_BUILT=")
+                .expect("a build slot starts with LUNE_BUILT=")
+                .trim_start_matches('_');
+            (!seconds.is_empty()).then(|| seconds.parse().expect("a numeric build time"))
+        }
+        None => built,
+    };
     let stamped = STAMPED.get_or_init(|| {
         let own = Build {
             release: RELEASE,

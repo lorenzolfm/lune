@@ -7,7 +7,7 @@ let
     overlays = [ rust-overlay.overlays.default ];
   };
   inherit (pkgs) lib;
-  inherit (lune.packages.${system}.luned) src cargoVendorDir buildInputs;
+  inherit (lune.packages.${system}.luned.compiled) src cargoVendorDir buildInputs;
   toolchain = pkgs.rust-bin.fromRustupToolchain {
     inherit ((builtins.fromTOML (builtins.readFile ../rust-toolchain.toml)).toolchain) channel;
     profile = "minimal";
