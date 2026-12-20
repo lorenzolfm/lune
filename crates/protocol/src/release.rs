@@ -22,20 +22,28 @@ const RELEASE: Release = match (
 
 #[macro_export]
 macro_rules! stamp {
-    () => {
-        $crate::release::stamp_from_macro(
-            const {
-                match option_env!("LUNE_BUILT") {
-                    Some(seconds) => match u64::from_str_radix(seconds, 10) {
-                        Ok(seconds) => Some(seconds),
-                        Err(_) => panic!("LUNE_BUILT is no number of seconds"),
-                    },
-                    None => None,
-                }
+    () => {{
+        const BUILT: Option<u64> = match option_env!("LUNE_BUILT") {
+            Some(seconds) => match u64::from_str_radix(seconds, 10) {
+                Ok(seconds) => Some(seconds),
+                Err(_) => panic!("LUNE_BUILT is no number of seconds"),
             },
-            option_env!("LUNE_BUILD_SLOT"),
-        )
-    };
+            None => None,
+        };
+        const SLOT: Option<&str> = option_env!("LUNE_BUILD_SLOT");
+        const _: () = if let Some(slot) = SLOT {
+            assert!(BUILT.is_none(), "LUNE_BUILD_SLOT conflicts with LUNE_BUILT");
+            assert!(
+                matches!(slot.as_bytes(), b"LUNE_BUILT=____________________"),
+                "invalid LUNE_BUILD_SLOT"
+            );
+        };
+        let built = match SLOT {
+            Some(slot) => $crate::release::build_slot(std::hint::black_box(slot)),
+            None => BUILT,
+        };
+        $crate::release::stamp_from_macro(built)
+    }};
 }
 
 struct Stamped {
@@ -46,17 +54,18 @@ struct Stamped {
 static STAMPED: OnceLock<Stamped> = OnceLock::new();
 
 #[doc(hidden)]
-pub fn stamp_from_macro(built: Option<u64>, slot: Option<&str>) {
-    let built = match slot {
-        Some(slot) => {
-            let seconds = std::hint::black_box(slot)
-                .strip_prefix("LUNE_BUILT=")
-                .expect("a build slot starts with LUNE_BUILT=")
-                .trim_start_matches('_');
-            (!seconds.is_empty()).then(|| seconds.parse().expect("a numeric build time"))
-        }
-        None => built,
-    };
+#[must_use]
+pub fn build_slot(slot: &str) -> Option<u64> {
+    let field = slot
+        .strip_prefix("LUNE_BUILT=")
+        .expect("a build slot starts with LUNE_BUILT=");
+    assert_eq!(field.len(), 20, "packaging preserves the build slot width");
+    let seconds = field.trim_start_matches('_');
+    (!seconds.is_empty()).then(|| seconds.parse().expect("a numeric build time"))
+}
+
+#[doc(hidden)]
+pub fn stamp_from_macro(built: Option<u64>) {
     let stamped = STAMPED.get_or_init(|| {
         let own = Build {
             release: RELEASE,
@@ -269,6 +278,20 @@ pub fn spelled(version: &str, built: Option<u64>) -> String {
 mod tests {
     use super::*;
     use crate::{PROTOCOL, PROTOCOL_MIN};
+
+    #[test]
+    fn packaging_distinguishes_an_empty_slot_from_zero_and_fits_every_build_time() {
+        assert_eq!(build_slot("LUNE_BUILT=____________________"), None);
+        assert_eq!(build_slot("LUNE_BUILT=___________________0"), Some(0));
+        assert_eq!(
+            build_slot("LUNE_BUILT=__________1793301121"),
+            Some(1793301121)
+        );
+        assert_eq!(
+            build_slot("LUNE_BUILT=18446744073709551615"),
+            Some(u64::MAX)
+        );
+    }
 
     #[test]
     fn a_build_reads_back_as_it_is_spelled() {

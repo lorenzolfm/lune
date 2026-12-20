@@ -505,7 +505,7 @@
             in
             pkgs.runCommand "luned-${version}"
               {
-                inherit (compiled) meta;
+                inherit (compiled) meta pname version;
                 passthru = {
                   inherit compiled;
                   inherit (compiled) TRANSCRIBE_CMAKE_ARGS;
