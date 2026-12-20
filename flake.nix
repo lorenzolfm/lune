@@ -876,15 +876,11 @@
               );
             ios-inputs =
               let
-                iosInputs = import ./nix/ios-inputs.nix { root = ./.; };
-                failures = iosInputs.errors;
+                failures = (import ./nix/ios-inputs.nix { root = ./.; }).errors;
               in
               markerCheck "lune-ios-inputs" { } (
                 if failures == [ ] then
-                  ''
-                    ${(import ./nix/ios-changed.nix { inherit pkgs iosInputs; }).check}
-                    touch "$out"
-                  ''
+                  ''touch "$out"''
                 else
                   ''
                     printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2

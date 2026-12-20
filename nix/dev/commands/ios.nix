@@ -65,10 +65,6 @@ let
   toolchainFor = targets: toolchain.override { inherit targets; };
   xcode = import ../../ios.nix { inherit pkgs; };
   swift = import ../../swift.nix { inherit pkgs; };
-  iosChanged = import ../../ios-changed.nix {
-    inherit pkgs;
-    iosInputs = import ../../ios-inputs.nix { root = ../../..; };
-  };
   noXcode = label: ''
     printf '%s: the app is built with Xcode, which only a Mac has\n' ${lib.escapeShellArg label} >&2
     exit 2
@@ -253,7 +249,6 @@ in
     tools = lib.optionals onMac (
       [
         (toolchainFor [ platforms.simulator.target ])
-        iosChanged.command
       ]
       ++ buildKit
     );
@@ -265,15 +260,6 @@ in
       ${
         if onMac then
           ''
-            base="''${GARIMPO_BASE_SHA:-}"
-            if [ -n "$base" ]; then
-              changed="$(ios-inputs-changed "$base")"
-              if [ -z "$changed" ]; then
-                echo "dev-ios-build: nothing the app is built from changed since $base, so there is nothing to build" >&2
-                exit 0
-              fi
-              printf 'dev-ios-build: changed since %s:\n%s\n' "$base" "$changed" >&2
-            fi
             require-xcode
             ${buildApp {
               label = "dev-ios-build";
