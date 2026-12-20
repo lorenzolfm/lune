@@ -58,7 +58,7 @@ Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux` 
 
 No pull request check builds for macOS or iOS, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
 
-- Run `nix build .#packages.<system>.tests` (for example `nix build .#packages.aarch64-darwin.tests` or `nix build .#packages.aarch64-linux.tests`) to build and run every test for your platform. It holds the `cargo-tests-*` checks: `cargo-tests-1` to `cargo-tests-3` each run a third of the tests from one shared build, which also runs the doctests, and `cargo-tests-voiceless` runs the `lune` library's tests without default features.
+- Run `nix build .#packages.<system>.tests` (for example `nix build .#packages.aarch64-darwin.tests` or `nix build .#packages.aarch64-linux.tests`) to build and run every test for your platform. It holds the `cargo-tests-*` checks: `cargo-tests-1` and `cargo-tests-2` each run half of the tests from one shared build, which also runs the doctests, and `cargo-tests-voiceless` runs the `lune` library's tests without default features.
 - Run `dev ios` on macOS to verify the iOS simulator build locally.
 - Run `dev ci` to inspect `garimpo / all`, and on `main` the release build too.
 - `nix/ios-inputs.nix` lists what the app is built from, and the `ios` step skips a push that changes none of it. The crates come from the Cargo manifests; add any other new input by hand.

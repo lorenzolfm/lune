@@ -570,7 +570,7 @@
             }
           );
 
-          testPartsCount = 3;
+          testPartsCount = 2;
 
           testedPart =
             part:
