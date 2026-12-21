@@ -62,10 +62,11 @@ struct ErrorBanner: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 8) {
+        AdaptiveRowHeader(alignment: .center) {
             ErrorNotice(message)
                 .font(.caption)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        } trailing: {
             Button(action: dismiss) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))

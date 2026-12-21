@@ -12,7 +12,8 @@ private enum FlowGroup: String, CaseIterable {
 extension FlowEntry {
     fileprivate var group: FlowGroup {
         switch flow.state {
-        case .paused, .waitingForGithub, .waitingForAgentQuota, .waitingInteractive, .confirmMerge:
+        case .paused, .waitingForGithub, .waitingForAgentQuota, .waitingInteractive, .held,
+            .confirmMerge:
             .needsYou
         case .running: .running
         case .landing: .landing
@@ -25,6 +26,7 @@ extension FlowEntry {
 struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
@@ -32,6 +34,7 @@ struct FlowsView: View {
     @State private var overnightChanges: [String: Int] = [:]
     @State private var busyOvernight: Set<OvernightOrderKey> = []
     @State private var pruningOvernight: Set<String> = []
+    @State private var isVisible = false
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
@@ -88,11 +91,7 @@ struct FlowsView: View {
                                         harness: harness,
                                         on: FlowControlTarget(entry: entry),
                                         in: luned,
-                                        onSensory: { sensory.fire($0) },
-                                        onFailure: {
-                                            failed = ActionFailure(
-                                                "Couldn’t update flow", detail: $0)
-                                        }
+                                        feedback: flowFeedback(failureTitle: "Couldn’t update flow")
                                     )
                                 }
                             }
@@ -116,16 +115,25 @@ struct FlowsView: View {
                 await loadOvernightQueues()
             }
         }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
         .task(id: reachedMachines) {
             await loadOvernightQueues()
         }
         .flowAbortConfirmation(
             flowCoordinator,
-            onSensory: { sensory.fire($0) },
-            onFailure: { failed = ActionFailure("Couldn’t abort flow", detail: $0) }
+            feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
+    }
+
+    private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
+        FlowControlFeedback(
+            announcements: announcements,
+            onSensory: { sensory.fire($0) },
+            onFailure: { failed = ActionFailure(failureTitle, detail: $0) }
+        )
     }
 
     private var reachedMachines: [String] {
@@ -144,20 +152,40 @@ struct FlowsView: View {
         let changes = overnightChanges[machine]
         guard let queue = try? await luned.overnightQueue(on: machine) else { return }
         guard !Task.isCancelled, overnightChanges[machine] == changes else { return }
+        let previous = overnightQueues[machine]
         overnightQueues[machine] = queue
+        announceOvernightChanges(on: machine, from: previous, to: queue)
     }
 
-    private func changeOvernightQueue(on machine: String, _ change: OvernightChange) async {
+    private func changeOvernightQueue(
+        on machine: String, _ change: OvernightChange, busy: Spoken, completed: Spoken
+    ) async {
         sensory.fire(.impact(weight: .light))
+        let pending = announcements.post(busy, settles: AnnouncementBus.busySettle)
         do {
             let queue = try await luned.changeOvernightQueue(on: machine, change)
+            let previous = overnightQueues[machine]
             overnightChanges[machine, default: 0] += 1
             overnightQueues[machine] = queue
+            announcements.post(completed)
+            announceOvernightChanges(on: machine, from: previous, to: queue)
             sensory.fire(.success)
         } catch {
+            announcements.cancel(pending)
             failed = ActionFailure("Couldn’t update overnight queue", detail: reason(error))
             sensory.fire(.error)
             await loadOvernightQueue(on: machine)
+        }
+    }
+
+    private func announceOvernightChanges(
+        on machine: String, from previous: OvernightQueue?, to current: OvernightQueue
+    ) {
+        guard isVisible else { return }
+        let before = previous.map { OvernightQueueEntry(machine: machine, queue: $0) }
+        let after = OvernightQueueEntry(machine: machine, queue: current)
+        for spoken in after.spoken(since: before) {
+            announcements.post(spoken)
         }
     }
 
@@ -166,7 +194,12 @@ struct FlowsView: View {
         let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
         guard busyOvernight.insert(key).inserted else { return }
         Task {
-            await changeOvernightQueue(on: machine, .remove(issueUrl: order.issueUrl))
+            await changeOvernightQueue(
+                on: machine,
+                .remove(issueUrl: order.issueUrl),
+                busy: Spoken.removingOvernightOrder(order),
+                completed: Spoken.removedOvernightOrder(order)
+            )
             busyOvernight.remove(key)
         }
     }
@@ -174,7 +207,12 @@ struct FlowsView: View {
     private func pruneOvernight(on machine: String) {
         guard pruningOvernight.insert(machine).inserted else { return }
         Task {
-            await changeOvernightQueue(on: machine, .clearNeedingYou)
+            await changeOvernightQueue(
+                on: machine,
+                .clearNeedingYou,
+                busy: Spoken.clearingOvernightOrders(on: machine),
+                completed: Spoken.clearedOvernightOrders(on: machine)
+            )
             pruningOvernight.remove(machine)
         }
     }
@@ -185,12 +223,24 @@ private struct FlowRow: View {
     let now: Date
     let busy: Bool
     let perform: (FlowControl, Harness?) -> Void
+    @Environment(Luned.self) private var luned
 
     var body: some View {
         HStack {
             Group {
-                if let terminal = entry.terminal {
-                    NavigationLink(value: terminal) { row }
+                if let target = entry.terminal {
+                    let terminal = target.key
+                    if luned.agent(at: terminal) != nil {
+                        NavigationLink(value: terminal) { row }
+                    } else {
+                        NavigationLink(
+                            value: TerminalPlace(
+                                terminal: terminal,
+                                title: target.title)
+                        ) {
+                            row
+                        }
+                    }
                 } else {
                     NavigationLink(
                         value: ProjectSeat(machine: entry.machine, project: entry.project.id)
@@ -239,7 +289,7 @@ private struct FlowRow: View {
                     .font(Palette.Typography.rowTitle)
             } trailing: {
                 if busy {
-                    InlineBusyLabel("Updating…")
+                    InlineBusyLabel("Updating…", announces: false)
                 } else if let since = flow.since {
                     let age = Duration.seconds(max(0, now.timeIntervalSince(since)))
                     Text(

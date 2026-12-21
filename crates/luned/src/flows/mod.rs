@@ -24,8 +24,8 @@ use lune_domain::flows::{
     AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort,
     FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
-    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LateView,
-    MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LandHold,
+    LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
     PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome, ReportStepEffect, ReviewContext,
     ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId,
     ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
@@ -259,6 +259,14 @@ pub enum OvernightStart {
     Held(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandAfterWorktreeState {
+    ActiveLanding,
+    ActiveNonLanding,
+    Merged,
+    NoActiveFlow,
+}
+
 pub enum Command {
     OvernightLoad {
         project: Option<ProjectId>,
@@ -280,7 +288,12 @@ pub enum Command {
         entry: FlowEntry,
         review_skills: ShipReviewSkills,
         effort: Option<Effort>,
+        land_hold: Option<LandHold>,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
+    LandAfterWorktree {
+        worktree: WorktreeId,
+        answer: oneshot::Sender<LandAfterWorktreeState>,
     },
     StartReview {
         worktree: WorktreeId,
@@ -403,6 +416,9 @@ enum RetryableGitHub {
         riders: Vec<StackedMember>,
     },
     PollPr,
+    CheckLandAfter {
+        pr: PullPage,
+    },
     PushIfAhead {
         mark_ready: Option<PullPage>,
     },
@@ -1570,6 +1586,10 @@ impl Actor {
                     | FlowEffect::RunRebase { .. }
                     | FlowEffect::PushIfAhead { .. }
                     | FlowEffect::PushForceWithLease { .. }
+                    | FlowEffect::Alert {
+                        about: Alerted::Resumed | Alerted::Paused(PauseReason::LandAfterFailed),
+                        ..
+                    }
             ) {
                 self.bump_generation(target);
             }
@@ -1718,6 +1738,32 @@ impl Actor {
         }
     }
 
+    fn persist_transactional(&mut self, was_dirty: bool) -> Result<(), String> {
+        if self.persist_blocked {
+            self.dirty = was_dirty;
+            return Err(
+                "flows state cannot be saved until the unreadable flows file is moved".to_owned(),
+            );
+        }
+        match self.store.save(&self.registry) {
+            Ok(()) => {
+                self.dirty = false;
+                self.persist_failure = None;
+                Ok(())
+            }
+            Err(why) => {
+                if was_dirty {
+                    if self.persist_failure.as_ref() != Some(&why) {
+                        log::say(&format!("flows state not saved, retrying: {why}"));
+                    }
+                    self.persist_failure = Some(why.clone());
+                }
+                self.dirty = was_dirty;
+                Err(format!("flows state not saved: {why}"))
+            }
+        }
+    }
+
     fn warnings(&self) -> Vec<String> {
         let mut warnings = self.config.warnings.clone();
         warnings.extend(self.load_warning.clone());
@@ -1810,7 +1856,7 @@ impl Actor {
     }
 
     fn reload_config_if_changed(&mut self) {
-        if self.registry.queued().is_empty() {
+        if self.registry.queued().is_empty() && self.registry.waiting_for_slot().is_empty() {
             return;
         }
         let stamp = self
@@ -1832,11 +1878,13 @@ impl Actor {
             return;
         }
         let queued = self.registry.queued();
-        if queued.is_empty() {
+        let waiting_slot = self.registry.waiting_for_slot();
+        if queued.is_empty() && waiting_slot.is_empty() {
             return;
         }
         let effects = self.registry.admit_at(unix_now_secs());
-        let admitted = self.registry.queued() != queued;
+        let admitted =
+            self.registry.queued() != queued || self.registry.waiting_for_slot() != waiting_slot;
         self.say_admitted(&queued);
         if admitted {
             self.dirty = true;
@@ -1845,6 +1893,7 @@ impl Actor {
             return;
         }
         self.dirty = true;
+        self.bump_for_cross_worktree_effects(None, &effects);
         self.dispatch(effects, worker_tx);
     }
 
@@ -1934,7 +1983,11 @@ impl Actor {
         Ok(())
     }
 
-    fn start_flow(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "flow start carries worktree, config overrides, entry, optional hold, and worker channel"
+    )]
+    fn start_flow_with_hold(
         &mut self,
         worktree: WorktreeId,
         folder: Rooted,
@@ -1944,6 +1997,7 @@ impl Actor {
         entry: FlowEntry,
         review_skills: &ShipReviewSkills,
         effort: Option<Effort>,
+        land_hold: Option<LandHold>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
@@ -1958,9 +2012,13 @@ impl Actor {
             .iter()
             .map(|stage| stage.label.as_str())
             .collect();
+        let hold_said = land_hold
+            .as_ref()
+            .map(|hold| format!("; {}", hold.describe_for_start()))
+            .unwrap_or_default();
         let started = format!(
-            "{name} starts {} {}, on {}, through {}; a step without you stops when it prints \
-             nothing for {}s, or after {}s",
+            "{name} starts {} {}, on {}, through {}{hold_said}; a step without you stops when it \
+             prints nothing for {}s, or after {}s",
             mode_word(mode),
             entry_said(&entry),
             harness.program(),
@@ -1969,11 +2027,48 @@ impl Actor {
             spec.policy.step_timeout.secs(),
         );
         let queued = self.registry.queued();
-        let effects =
-            self.registry
-                .start_at(worktree, spec, mode, harness, entry, unix_now_secs())?;
+        let effects = self.registry.start_at_with_hold(
+            worktree,
+            spec,
+            mode,
+            harness,
+            entry,
+            unix_now_secs(),
+            land_hold,
+        )?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "convenience wrapper for unheld flow starts in tests"
+    )]
+    fn start_flow(
+        &mut self,
+        worktree: WorktreeId,
+        folder: Rooted,
+        flow_name: Option<&str>,
+        mode: FlowMode,
+        harness: FlowHarness,
+        entry: FlowEntry,
+        review_skills: &ShipReviewSkills,
+        effort: Option<Effort>,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<api::FlowSummary, String> {
+        self.start_flow_with_hold(
+            worktree,
+            folder,
+            flow_name,
+            mode,
+            harness,
+            entry,
+            review_skills,
+            effort,
+            None,
+            worker_tx,
+        )
     }
 
     fn start_review_flow(
@@ -2225,32 +2320,8 @@ impl Actor {
         };
         if reported.effect == ReportStepEffect::Recorded {
             let was_dirty = self.dirty;
-            let persist_error = if self.persist_blocked {
-                Some(
-                    "flows state cannot be saved until the unreadable flows file is moved"
-                        .to_owned(),
-                )
-            } else {
-                match self.store.save(&self.registry) {
-                    Ok(()) => {
-                        self.dirty = false;
-                        self.persist_failure = None;
-                        None
-                    }
-                    Err(why) => {
-                        if was_dirty {
-                            if self.persist_failure.as_ref() != Some(&why) {
-                                log::say(&format!("flows state not saved, retrying: {why}"));
-                            }
-                            self.persist_failure = Some(why.clone());
-                        }
-                        Some(format!("flows state not saved: {why}"))
-                    }
-                }
-            };
-            if let Some(why) = persist_error {
+            if let Err(why) = self.persist_transactional(was_dirty) {
                 self.registry.revert_report_step(worktree);
-                self.dirty = was_dirty;
                 self.say(worktree, &format!("report not saved: {why}"));
                 return Err(why);
             }
@@ -2404,35 +2475,11 @@ impl Actor {
             );
         }
         self.dirty = true;
-        if control == FlowControl::DismissNotice {
-            let persist_error = if self.persist_blocked {
-                Some(
-                    "flows state cannot be saved until the unreadable flows file is moved"
-                        .to_owned(),
-                )
-            } else {
-                match self.store.save(&self.registry) {
-                    Ok(()) => {
-                        self.dirty = false;
-                        self.persist_failure = None;
-                        None
-                    }
-                    Err(why) => {
-                        if was_dirty {
-                            if self.persist_failure.as_ref() != Some(&why) {
-                                log::say(&format!("flows state not saved, retrying: {why}"));
-                            }
-                            self.persist_failure = Some(why.clone());
-                        }
-                        Some(format!("flows state not saved: {why}"))
-                    }
-                }
-            };
-            if let Some(why) = persist_error {
-                self.registry.revert_dismiss_notice(worktree);
-                self.dirty = was_dirty;
-                return ControlOutcome::refused(why);
-            }
+        if control == FlowControl::DismissNotice
+            && let Err(why) = self.persist_transactional(was_dirty)
+        {
+            self.registry.revert_dismiss_notice(worktree);
+            return ControlOutcome::refused(why);
         }
         let after = self.registry.get(worktree);
         let moved = after.is_none_or(|run| *run.phase() != before);
@@ -2480,7 +2527,7 @@ impl Actor {
                 Some(summary) if control == FlowControl::DismissNotice => {
                     assert!(
                         summary.status.is_notice_dismissed(),
-                        "DismissNotice leaves the flow paused with its notice dismissed"
+                        "DismissNotice leaves the flow paused or held with its notice dismissed"
                     );
                     summary.badge
                 }
@@ -2702,11 +2749,12 @@ impl Actor {
                 entry,
                 review_skills,
                 effort,
+                land_hold,
                 answer,
             } => {
                 self.load_config();
                 log_config_warnings(&self.config.warnings);
-                let result = self.start_flow(
+                let result = self.start_flow_with_hold(
                     worktree,
                     folder,
                     flow_name.as_deref(),
@@ -2715,6 +2763,7 @@ impl Actor {
                     entry,
                     &review_skills,
                     effort,
+                    land_hold,
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -2722,6 +2771,23 @@ impl Actor {
                     self.note_unstarted(worktree, why);
                 }
                 let _ = answer.send(result);
+            }
+            Command::LandAfterWorktree { worktree, answer } => {
+                let state = match self.registry.get(worktree) {
+                    Some(run)
+                        if matches!(
+                            run.phase(),
+                            FlowPhase::Done(lune_domain::flows::FlowDone::Merged)
+                        ) =>
+                    {
+                        LandAfterWorktreeState::Merged
+                    }
+                    Some(run) if !run.is_active() => LandAfterWorktreeState::NoActiveFlow,
+                    Some(run) if run.can_land() => LandAfterWorktreeState::ActiveLanding,
+                    Some(_) => LandAfterWorktreeState::ActiveNonLanding,
+                    None => LandAfterWorktreeState::NoActiveFlow,
+                };
+                let _ = answer.send(state);
             }
             Command::ShipUnstarted { worktree, why } => {
                 self.say(worktree, &format!("does not start: {why}"));
@@ -2935,6 +3001,22 @@ impl Actor {
                 self.review_watch = Some(watch);
             }
             Command::GitHubEvent(page) => {
+                let matching_after: Vec<(WorktreeId, PullPage)> = self
+                    .registry
+                    .iter()
+                    .filter_map(|(worktree, _)| {
+                        let watched = self.registry.watched_land_after_pr(worktree)?;
+                        (watched.same_repository(&page) && watched.number() == page.number())
+                            .then_some((worktree, watched))
+                    })
+                    .collect();
+                for (worktree, watched) in matching_after {
+                    if !self.pr_poll_in_flight.contains_key(&worktree)
+                        && !self.github_waits.contains_key(&worktree)
+                    {
+                        self.dispatch_land_after_check(worktree, watched, worker_tx, None);
+                    }
+                }
                 let matching: Vec<WorktreeId> = self
                     .registry
                     .iter()
@@ -3038,7 +3120,7 @@ impl Actor {
             report,
             WorkerReport::PrPoll(_)
                 | WorkerReport::GitHubRateLimited {
-                    effect: RetryableGitHub::PollPr,
+                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckLandAfter { .. },
                     ..
                 }
         );
@@ -3128,7 +3210,7 @@ impl Actor {
             if matches!(
                 self.github_waits.get(&worktree),
                 Some(PendingGitHubRetry {
-                    effect: RetryableGitHub::PollPr,
+                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckLandAfter { .. },
                     ..
                 })
             ) {
@@ -3440,6 +3522,7 @@ impl Actor {
             })
         });
         let mut due_polls = Vec::new();
+        let mut due_land_after = Vec::new();
         let mut due_trust_checks = Vec::new();
         let mut due_selector_checks = Vec::new();
         for worktree in worktrees {
@@ -3513,6 +3596,24 @@ impl Actor {
             {
                 continue;
             }
+            if let Some(pr) = self.registry.watched_land_after_pr(worktree) {
+                let interval = if github::client().is_stream_listening(&pr) {
+                    LAND_STREAMED_POLL_INTERVAL
+                } else {
+                    LAND_POLL_INTERVAL
+                };
+                if self
+                    .last_pr_poll
+                    .get(&worktree)
+                    .is_none_or(|at| at.elapsed() >= interval)
+                {
+                    let max_age = github::client()
+                        .pr_cache_ttl()
+                        .min(interval.saturating_sub(Duration::from_secs(1)));
+                    due_land_after.push((worktree, pr, max_age));
+                }
+                continue;
+            }
             if self.registry.awaits_turn_behind_another(worktree, now_secs) {
                 if !self.selector_check_in_flight.contains_key(&worktree)
                     && let Ok(dir) = self.worktree_dir(worktree)
@@ -3552,6 +3653,9 @@ impl Actor {
         }
         self.dispatch_selector_checks(due_selector_checks, worker_tx);
         self.dispatch_due_pr_polls(&due_polls, worker_tx);
+        for (worktree, pr, max_age) in due_land_after {
+            self.dispatch_land_after_check(worktree, pr, worker_tx, Some(max_age));
+        }
     }
 
     fn retry_github_wait(
@@ -3609,6 +3713,15 @@ impl Actor {
             },
             RetryableGitHub::PollPr => {
                 self.dispatch_pr_poll(worktree, worker_tx, Some(github::client().pr_cache_ttl()));
+                return;
+            }
+            RetryableGitHub::CheckLandAfter { pr } => {
+                self.dispatch_land_after_check(
+                    worktree,
+                    pr,
+                    worker_tx,
+                    Some(github::client().pr_cache_ttl()),
+                );
                 return;
             }
             RetryableGitHub::PushIfAhead { mark_ready } => FlowEffect::PushIfAhead {
@@ -4288,6 +4401,11 @@ impl Actor {
             FlowEffect::PollPr { worktree } => {
                 let _ = self.wake_github.try_send(());
                 self.dispatch_pr_poll(worktree, worker_tx, None);
+                Vec::new()
+            }
+            FlowEffect::CheckLandAfter { worktree, pr } => {
+                let _ = self.wake_github.try_send(());
+                self.dispatch_land_after_check(worktree, pr, worker_tx, None);
                 Vec::new()
             }
             FlowEffect::RunRebase { worktree } => {
@@ -5169,6 +5287,70 @@ impl Actor {
             self.say(
                 worktree,
                 &format!("could not spawn PR poll worker: {error}"),
+            );
+        } else {
+            self.last_pr_poll.insert(worktree, Instant::now());
+        }
+    }
+
+    fn dispatch_land_after_check(
+        &mut self,
+        worktree: WorktreeId,
+        pr: PullPage,
+        worker_tx: &SyncSender<WorkerDone>,
+        cache_max_age: Option<Duration>,
+    ) {
+        if self.pr_poll_in_flight.contains_key(&worktree) {
+            return;
+        }
+        let Some(slot) = try_acquire_worker(&self.workers_active) else {
+            return;
+        };
+        let generation = self.current_generation(worktree);
+        self.pr_poll_in_flight.insert(worktree, generation);
+        let tx = worker_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("flow-land-after".to_owned())
+            .spawn(move || {
+                let checked = panics::contained(|| {
+                    github::pull_state_checked(&pr, "flows::land_after", cache_max_age)
+                })
+                .unwrap_or_else(|Panicked| {
+                    Err(github::GitHubError::Failed(
+                        "land-after PR check panicked".to_owned(),
+                    ))
+                });
+                let report = match checked {
+                    Ok(Some(state)) => {
+                        WorkerReport::PrPoll(Some(FlowEvent::LandAfterChecked { pr, state }))
+                    }
+                    Ok(None) => WorkerReport::PrPoll(Some(FlowEvent::LandAfterMissing { pr })),
+                    Err(github::GitHubError::RateLimited(hit)) => WorkerReport::GitHubRateLimited {
+                        effect: RetryableGitHub::CheckLandAfter { pr },
+                        hit,
+                    },
+                    Err(github::GitHubError::Failed(why)) => {
+                        log::say(&format!("land-after check for {} failed: {why}", pr.url()));
+                        WorkerReport::PrPoll(None)
+                    }
+                };
+                if tx
+                    .send(WorkerDone {
+                        worktree,
+                        generation,
+                        report,
+                        slot: Some(slot),
+                    })
+                    .is_err()
+                {
+                    log::say("flows actor stopped before land-after check finished");
+                }
+            });
+        if let Err(error) = spawned {
+            self.pr_poll_in_flight.remove(&worktree);
+            self.say(
+                worktree,
+                &format!("could not spawn land-after check worker: {error}"),
             );
         } else {
             self.last_pr_poll.insert(worktree, Instant::now());
@@ -9740,6 +9922,101 @@ mod tests {
     }
 
     #[test]
+    fn report_flow_step_reverts_without_stale_warning_when_store_save_fails_clean() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _step_view = h.open_the_step();
+        h.actor.flush_dirty();
+        let (report_path, stamp) = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
+            .unwrap();
+        assert!(!h.actor.dirty);
+        assert!(h.actor.persist_failure.is_none());
+        assert!(h.actor.warnings().iter().all(|w| !w.contains("not saved")));
+
+        let blocker = h.folder.path().join(store::FILE);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+
+        let err = h
+            .actor
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
+            .unwrap_err();
+        assert!(err.contains("flows state not saved"), "{err}");
+        assert!(!h.actor.dirty, "reverted report leaves no unsaved state");
+        assert!(h.actor.persist_failure.is_none());
+        assert!(
+            h.actor.warnings().iter().all(|w| !w.contains("not saved")),
+            "reverted report does not stick a stale save warning: {:?}",
+            h.actor.warnings()
+        );
+        assert!(!report_path.exists());
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed store save must revert in-memory report"
+        );
+    }
+
+    #[test]
+    fn report_flow_step_reverts_and_preserves_dirty_state_when_store_save_fails_dirty() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _step_view = h.open_the_step();
+        let (report_path, stamp) = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
+            .unwrap();
+        h.actor.dirty = true;
+
+        let blocker = h.folder.path().join(store::FILE);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+
+        let err = h
+            .actor
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
+            .unwrap_err();
+        assert!(err.contains("flows state not saved"), "{err}");
+        assert!(
+            h.actor.dirty,
+            "failed report save must preserve prior dirty state"
+        );
+        let first_failure = h
+            .actor
+            .persist_failure
+            .clone()
+            .expect("dirty save failure must record persist_failure");
+        assert!(
+            h.actor
+                .warnings()
+                .iter()
+                .any(|w| w.contains("flows state not saved:")),
+            "dirty save failure must surface a persistence warning: {:?}",
+            h.actor.warnings()
+        );
+        assert!(!report_path.exists());
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed store save must revert in-memory report"
+        );
+
+        let repeat_err = h
+            .actor
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
+            .unwrap_err();
+        assert!(repeat_err.contains("flows state not saved"), "{repeat_err}");
+        assert!(h.actor.dirty);
+        assert_eq!(h.actor.persist_failure.as_ref(), Some(&first_failure));
+    }
+
+    #[test]
     fn github_rate_limit_keeps_flow_in_current_step_and_shows_waiting_for_github() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
@@ -11394,5 +11671,51 @@ mod tests {
             None
         );
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn dismiss_notice_on_land_after_held_flow_succeeds_in_actor() {
+        let spec = FlowSpec {
+            effort_override: None,
+            name: "land".to_owned(),
+            stages: vec![StageSpec {
+                effort: None,
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            }],
+            policy: FlowPolicy::default_policy(),
+        };
+        let mut h = harnessed(spec);
+        let folder = h.folder_at(Revision::default());
+        let dep_pr = PullPage::parse("https://github.com/acme/repo/pull/55").unwrap();
+        let summary = h
+            .actor
+            .start_flow_with_hold(
+                wt(1),
+                folder,
+                Some("land"),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                Some(LandHold::After(
+                    lune_domain::flows::LandAfter::PullRequest { pr: dep_pr },
+                )),
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(summary.badge, "held");
+        let dismissed = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dismissed.badge, "held");
+        assert!(
+            FlowStatus::of_api_summary(&dismissed)
+                .unwrap()
+                .is_notice_dismissed()
+        );
     }
 }

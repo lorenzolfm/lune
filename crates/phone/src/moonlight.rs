@@ -79,6 +79,7 @@ pub struct Moonlight {
     pub accent: Rgb,
     pub fill_accent: Rgb,
     pub fill_blue: Rgb,
+    pub fill_red: Rgb,
     pub border: Rgb,
 }
 
@@ -103,6 +104,7 @@ impl From<Theme> for Moonlight {
             accent: theme.accent().into(),
             fill_accent: theme.fill_accent.into(),
             fill_blue: theme.fill_blue.into(),
+            fill_red: theme.fill_red.into(),
             border: theme.border.into(),
         }
     }
@@ -121,11 +123,17 @@ pub fn flow_hue(state: FlowState) -> MoonlightHue {
         FlowState::Queued => FlowBadgeKind::Queued.hue(),
         FlowState::Running | FlowState::Landing => FlowBadgeKind::Running.hue(),
         FlowState::WaitingInteractive => FlowBadgeKind::WaitingInteractive.hue(),
+        FlowState::Held {
+            notice_dismissed: false,
+        } => FlowBadgeKind::Held.hue(),
         FlowState::ConfirmMerge => FlowBadgeKind::ConfirmMerge.hue(),
         FlowState::Paused {
             notice_dismissed: false,
         } => FlowBadgeKind::Paused.hue(),
-        FlowState::Paused {
+        FlowState::Held {
+            notice_dismissed: true,
+        }
+        | FlowState::Paused {
             notice_dismissed: true,
         }
         | FlowState::WaitingForGithub
@@ -164,6 +172,7 @@ mod tests {
             accent,
             fill_accent,
             fill_blue,
+            fill_red,
             border,
         } = moonlight(MoonlightScheme::Dark, MoonlightContrast::Standard);
         let named = [
@@ -174,6 +183,7 @@ mod tests {
         assert_eq!(accent, Rgb::from(moonlight::ACCENT));
         assert_eq!(fill_accent, Rgb::from(moonlight::DARK.fill_accent));
         assert_eq!(fill_blue, Rgb::from(moonlight::DARK.fill_blue));
+        assert_eq!(fill_red, Rgb::from(moonlight::DARK.fill_red));
         assert_eq!(border, Rgb::from(moonlight::DARK.border));
     }
 
@@ -227,5 +237,17 @@ mod tests {
         );
         assert_eq!(flow_hue(FlowState::Landing), MoonlightHue::Cyan);
         assert_eq!(flow_hue(FlowState::Reviewed), MoonlightHue::Green);
+        assert_eq!(
+            flow_hue(FlowState::Held {
+                notice_dismissed: false
+            }),
+            MoonlightHue::Green
+        );
+        assert_eq!(
+            flow_hue(FlowState::Held {
+                notice_dismissed: true
+            }),
+            MoonlightHue::Mute
+        );
     }
 }

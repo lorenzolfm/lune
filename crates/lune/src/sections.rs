@@ -1287,6 +1287,7 @@ impl Entry for FlowEntry {
         match self.status {
             FlowStatus::Paused { .. }
             | FlowStatus::WaitingInteractive
+            | FlowStatus::Held { .. }
             | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
             FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => FlowGroup::Done,
             FlowStatus::Queued => FlowGroup::Queued,
@@ -1338,7 +1339,7 @@ impl Entry for FlowEntry {
         indent.push_span(Span::raw(" ".repeat(gap)));
         assert!(indent.width() >= DETAIL_INDENT);
         lines.extend(pieced(pieces, DOT, indent, width));
-        if self.status == FlowStatus::Queued
+        if matches!(self.status, FlowStatus::Queued | FlowStatus::Held { .. })
             && let Some(detail) = self.detail.as_deref()
         {
             lines.extend(detail_lines(detail, width));
