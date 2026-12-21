@@ -2536,45 +2536,66 @@ pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed
 }
 
 pub fn diff_for_commit_draft(dir: &Dir, max_bytes: u64) -> Result<String, String> {
-    let mut staged = Git::at(dir, "diff");
-    staged.args(["--cached", "--no-color", "--no-ext-diff"]);
+    let head_oid = commit_oid(dir, "HEAD")?;
+    let tree_ref = head_oid.as_ref().map_or(EMPTY_TREE, GitOid::as_str);
+    let mut staged = Git::at(dir, "diff-index");
+    staged
+        .args([
+            "--cached",
+            "-p",
+            "-M",
+            "--no-textconv",
+            "--no-color",
+            "--no-ext-diff",
+        ])
+        .fetching_nothing_lazily();
     let (ran, _) = staged
-        .named(std::iter::empty::<&str>())
+        .named([tree_ref])
         .run_prefix(LIMIT, max_bytes)
-        .map_err(|error| format!("git diff --cached in {dir} could not be run: {error}"))?;
+        .map_err(|error| format!("git diff-index --cached in {dir} could not be run: {error}"))?;
     let bytes = ran
         .answer()
-        .map_err(|why| format!("git diff --cached in {dir}: {why}"))?;
+        .map_err(|why| format!("git diff-index --cached in {dir}: {why}"))?;
     if !bytes.is_empty() {
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
-    let mut worktree = Git::at(dir, "diff");
-    worktree.args(["--no-color", "--no-ext-diff"]);
+    let mut worktree = Git::at(dir, "diff-index");
+    worktree
+        .args(["-p", "-M", "--no-textconv", "--no-color", "--no-ext-diff"])
+        .fetching_nothing_lazily();
     let (ran, _) = worktree
-        .named(std::iter::empty::<&str>())
+        .named([tree_ref])
         .run_prefix(LIMIT, max_bytes)
-        .map_err(|error| format!("git diff in {dir} could not be run: {error}"))?;
+        .map_err(|error| format!("git diff-index in {dir} could not be run: {error}"))?;
     let bytes = ran
         .answer()
-        .map_err(|why| format!("git diff in {dir}: {why}"))?;
+        .map_err(|why| format!("git diff-index in {dir}: {why}"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn diff_for_pr_draft(dir: &Dir, max_bytes: u64) -> Result<(Option<String>, String), String> {
     let base = default_base_branch_name(dir);
-    let base_ref = base.as_deref().and_then(|name| {
+    let base_target = base.as_deref().and_then(|name| {
         let remote = format!("refs/remotes/origin/{name}");
-        if commit_oid(dir, &remote).ok().flatten().is_some() {
-            Some(remote)
+        if let Some(oid) = commit_oid(dir, &remote).ok().flatten() {
+            Some((remote, oid))
         } else {
             let local = format!("refs/heads/{name}");
-            commit_oid(dir, &local).ok().flatten().map(|_| local)
+            commit_oid(dir, &local)
+                .ok()
+                .flatten()
+                .map(|oid| (local, oid))
         }
     });
-    let Some(base_ref) = base_ref else {
+    let Some((base_ref, base_oid)) = base_target else {
         let diff = diff_for_commit_draft(dir, max_bytes)?;
         return Ok((base, diff));
     };
+    let Some(head_oid) = commit_oid(dir, "HEAD")? else {
+        let diff = diff_for_commit_draft(dir, max_bytes)?;
+        return Ok((base, diff));
+    };
+    let fork_oid = merge_base(dir, &base_oid, &head_oid).unwrap_or(base_oid);
     let range = format!("{base_ref}...HEAD");
     let mut log_cmd = Git::at(dir, "log");
     log_cmd.args(["--oneline", "--no-decorate", "-n", "30"]);
@@ -2585,15 +2606,25 @@ pub fn diff_for_pr_draft(dir: &Dir, max_bytes: u64) -> Result<(Option<String>, S
         .and_then(|ran| ran.answer().ok())
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
-    let mut diff_cmd = Git::at(dir, "diff");
-    diff_cmd.args(["--no-color", "--no-ext-diff"]);
+    let mut diff_cmd = Git::at(dir, "diff-tree");
+    diff_cmd
+        .args([
+            "-p",
+            "-r",
+            "-M",
+            "--no-commit-id",
+            "--no-textconv",
+            "--no-color",
+            "--no-ext-diff",
+        ])
+        .fetching_nothing_lazily();
     let (ran, _) = diff_cmd
-        .named([range.as_str()])
+        .named([fork_oid.as_str(), head_oid.as_str()])
         .run_prefix(LIMIT, max_bytes)
-        .map_err(|error| format!("git diff {range} in {dir} could not be run: {error}"))?;
+        .map_err(|error| format!("git diff-tree {range} in {dir} could not be run: {error}"))?;
     let diff_bytes = ran
         .answer()
-        .map_err(|why| format!("git diff {range} in {dir}: {why}"))?;
+        .map_err(|why| format!("git diff-tree {range} in {dir}: {why}"))?;
     let diff = String::from_utf8_lossy(&diff_bytes);
     let combined = if commits.trim().is_empty() {
         diff.into_owned()

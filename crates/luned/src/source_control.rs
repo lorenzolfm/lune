@@ -838,17 +838,23 @@ mod tests {
         assert_eq!(https.to_string(), "github.com/lorenzolfm/lune");
     }
 
-    fn run_git(dir: &std::path::Path, args: &[&str]) {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("-C").arg(dir).args(args);
-        git::local(&mut cmd);
-        let out = cmd.output().expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+    fn run_git(
+        dir: &std::path::Path,
+        command: &'static str,
+        flags: &[&'static str],
+        names: &[&str],
+    ) {
+        let mut cmd = git::Git::at(dir, command);
+        cmd.args(flags.iter().copied());
+        let ran = if names.is_empty() {
+            cmd.run(Duration::from_secs(10))
+        } else {
+            cmd.named(names.iter().copied())
+                .run(Duration::from_secs(10))
+        }
+        .expect("git runs");
+        ran.answer()
+            .unwrap_or_else(|why| panic!("git {command} {flags:?} {names:?} failed: {why}"));
     }
 
     fn init_repo_with_remote() -> (tempfile::TempDir, Dir, std::path::PathBuf) {
@@ -856,28 +862,25 @@ mod tests {
         let bare = root.path().join("origin.git");
         let work = root.path().join("work");
         std::fs::create_dir_all(&bare).expect("bare dir");
-        run_git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        run_git(&bare, "init", &["--bare", "-q", "-b", "main"], &[]);
         run_git(
             root.path(),
-            &[
-                "clone",
-                "-q",
-                bare.to_str().expect("utf8"),
-                work.to_str().expect("utf8"),
-            ],
+            "clone",
+            &["-q"],
+            &[bare.to_str().expect("utf8"), work.to_str().expect("utf8")],
         );
         for (k, v) in [
             ("user.name", "Test"),
             ("user.email", "test@example.com"),
             ("commit.gpgsign", "false"),
         ] {
-            run_git(&work, &["config", k, v]);
+            run_git(&work, "config", &[k, v], &[]);
         }
         std::fs::write(work.join("README.md"), "init\n").expect("write");
-        run_git(&work, &["add", "README.md"]);
-        run_git(&work, &["commit", "-q", "-m", "initial"]);
-        run_git(&work, &["push", "-q", "-u", "origin", "main"]);
-        run_git(&work, &["switch", "-q", "-c", "feat"]);
+        run_git(&work, "add", &["README.md"], &[]);
+        run_git(&work, "commit", &["-q", "-m", "initial"], &[]);
+        run_git(&work, "push", &["-q", "-u", "origin", "main"], &[]);
+        run_git(&work, "switch", &["-q", "-c", "feat"], &[]);
         let canonical = std::fs::canonicalize(&work).expect("canonicalize");
         let dir = Dir::parse(canonical.to_str().expect("utf8")).expect("dir");
         (root, dir, bare)
@@ -925,7 +928,7 @@ mod tests {
         let work = dir.as_path();
         let hooks = work.join(".git/hooks");
         std::fs::create_dir_all(&hooks).expect("hooks dir");
-        run_git(work, &["config", "core.hooksPath", ".git/hooks"]);
+        run_git(work, "config", &["core.hooksPath", ".git/hooks"], &[]);
         let hook = hooks.join("pre-commit");
         std::fs::write(&hook, "#!/bin/sh\necho 'hook lint failure' >&2\nexit 1\n")
             .expect("write hook");
@@ -1005,28 +1008,23 @@ mod tests {
         let peer = root.path().join("peer");
         run_git(
             root.path(),
-            &[
-                "clone",
-                "-q",
-                "-b",
-                "feat",
-                bare.to_str().expect("utf8"),
-                peer.to_str().expect("utf8"),
-            ],
+            "clone",
+            &["-q", "-b", "feat"],
+            &[bare.to_str().expect("utf8"), peer.to_str().expect("utf8")],
         );
         for (k, v) in [
             ("user.name", "Peer"),
             ("user.email", "peer@example.com"),
             ("commit.gpgsign", "false"),
         ] {
-            run_git(&peer, &["config", k, v]);
+            run_git(&peer, "config", &[k, v], &[]);
         }
         std::fs::write(peer.join("peer.txt"), "peer\n").expect("peer write");
-        run_git(&peer, &["add", "peer.txt"]);
-        run_git(&peer, &["commit", "-q", "-m", "peer commit"]);
-        run_git(&peer, &["push", "-q", "origin", "feat"]);
+        run_git(&peer, "add", &["peer.txt"], &[]);
+        run_git(&peer, "commit", &["-q", "-m", "peer commit"], &[]);
+        run_git(&peer, "push", &["-q", "origin", "feat"], &[]);
 
-        run_git(work, &["fetch", "-q", "origin"]);
+        run_git(work, "fetch", &["-q", "origin"], &[]);
         std::fs::write(work.join("local.txt"), "local\n").expect("local write");
         let _ = stage_at(&dir, &[], true, false).expect("stage local");
         let _ = commit_at(&dir, "local commit", false).expect("commit local");
@@ -1035,6 +1033,38 @@ mod tests {
         assert!(
             blocked.contains("never integrated"),
             "unexpected error: {blocked}"
+        );
+    }
+
+    #[test]
+    fn draft_diffs_return_unstaged_staged_and_pr_patches() {
+        let (_root, dir, _bare) = init_repo_with_remote();
+        let work = dir.as_path();
+
+        std::fs::write(work.join("README.md"), "init\nunstaged line\n").expect("write unstaged");
+        let unstaged_diff = git::diff_for_commit_draft(&dir, 64 * 1024).expect("unstaged diff");
+        assert!(
+            unstaged_diff.contains("+unstaged line"),
+            "expected unstaged diff, got: {unstaged_diff}"
+        );
+
+        let _ = stage_at(&dir, &["README.md".to_owned()], false, false).expect("stage");
+        let staged_diff = git::diff_for_commit_draft(&dir, 64 * 1024).expect("staged diff");
+        assert!(
+            staged_diff.contains("+unstaged line"),
+            "expected staged diff, got: {staged_diff}"
+        );
+
+        let _ = commit_at(&dir, "Update README for PR", false).expect("commit");
+        let (base, pr_diff) = git::diff_for_pr_draft(&dir, 64 * 1024).expect("pr diff");
+        assert_eq!(base.as_deref(), Some("main"));
+        assert!(
+            pr_diff.contains("Update README for PR"),
+            "expected commit summary in PR diff, got: {pr_diff}"
+        );
+        assert!(
+            pr_diff.contains("+unstaged line"),
+            "expected patch hunk in PR diff, got: {pr_diff}"
         );
     }
 }
