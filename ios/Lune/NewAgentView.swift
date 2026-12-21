@@ -33,8 +33,106 @@ struct NewAgentDestinationView: View {
     }
 }
 
+struct NewAgentLaunchState: Equatable {
+    let machine: String
+    let isMachineOffline: Bool
+    let hasBranch: Bool
+    let hasPrompt: Bool
+    let isLocked: Bool
+    let isLanded: Bool
+
+    init(
+        machine: String,
+        targetMachine: Machine?,
+        branch: String,
+        prompt: String,
+        isLocked: Bool,
+        isLanded: Bool
+    ) {
+        self.machine = machine
+        self.isMachineOffline = !Self.isReached(targetMachine)
+        self.hasBranch = !branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.hasPrompt = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.isLocked = isLocked
+        self.isLanded = isLanded
+    }
+
+    static func isReached(_ targetMachine: Machine?) -> Bool {
+        targetMachine?.reached.isReached ?? false
+    }
+
+    var ready: Bool {
+        !isLanded && !isMachineOffline && hasBranch
+    }
+
+    var canStart: Bool {
+        ready && !isLocked && hasPrompt
+    }
+
+    var canDictate: Bool {
+        !isLanded && !isLocked && !isMachineOffline
+    }
+
+    var bottomBarHint: String? {
+        guard !isLanded, !isLocked else { return nil }
+        if isMachineOffline {
+            return "\(machine) is offline. Reconnect to start."
+        }
+        switch (hasBranch, hasPrompt) {
+        case (false, false):
+            return "Enter a branch name and prompt to start."
+        case (false, true):
+            return "Enter a branch name to start."
+        case (true, false):
+            return "Enter or dictate a prompt to start."
+        case (true, true):
+            return nil
+        }
+    }
+}
+
+enum NewAgentHandoffStatus: Equatable {
+    case ready(NewAgentDestination)
+    case waiting
+    case offline(machine: String)
+
+    init(destination: NewAgentDestination?, machine: String, isMachineOffline: Bool) {
+        if let destination {
+            self = .ready(destination)
+        } else if isMachineOffline {
+            self = .offline(machine: machine)
+        } else {
+            self = .waiting
+        }
+    }
+
+    var destination: NewAgentDestination? {
+        if case .ready(let destination) = self { destination } else { nil }
+    }
+
+    var showsPendingSection: Bool {
+        if case .ready = self { false } else { true }
+    }
+
+    var showsProgress: Bool {
+        if case .waiting = self { true } else { false }
+    }
+
+    var statusMessage: String? {
+        switch self {
+        case .ready:
+            nil
+        case .waiting:
+            "Waiting for the terminal to appear…"
+        case .offline(let machine):
+            "\(machine) is offline. Refresh once it reconnects to open the terminal."
+        }
+    }
+}
+
 struct NewAgentView: View {
     private enum Field: Hashable {
+        case model
         case branch
         case prompt
     }
@@ -53,16 +151,22 @@ struct NewAgentView: View {
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
     @State private var landed: Landed?
+    @State private var isRefreshingHandoff = false
+    @State private var refreshTask: Task<Void, Never>?
     @FocusState private var focusedField: Field?
 
     var body: some View {
         MoonList {
+            if let targetMachine {
+                OfflineMachinesSection(machines: [targetMachine])
+            }
             if let landed {
                 confirmationSections(for: landed)
             } else {
                 formSections
             }
         }
+        .refreshable { await luned.refresh() }
         .announce(landed.map { Spoken($0.words) })
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
@@ -78,6 +182,9 @@ struct NewAgentView: View {
         .onDisappear {
             focusedField = nil
             dictation.stop()
+            refreshTask?.cancel()
+            refreshTask = nil
+            isRefreshingHandoff = false
         }
         .onChange(of: focusedField) { _, focused in
             if focused != nil {
@@ -86,6 +193,11 @@ struct NewAgentView: View {
         }
         .onChange(of: outbox.locked) { _, locked in
             if locked {
+                dictation.stop()
+            }
+        }
+        .onChange(of: isMachineOffline) { _, offline in
+            if offline {
                 dictation.stop()
             }
         }
@@ -138,11 +250,11 @@ struct NewAgentView: View {
                         .focused($focusedField, equals: .prompt)
                         .opacity(outbox.locked ? 0.5 : 1)
                     DictationButton(
-                        dictation: dictation, outbox: outbox, enabled: landed == nil,
+                        dictation: dictation, outbox: outbox, enabled: launchState.canDictate,
                         start: startDictation)
                 }
                 DictationStatus(dictation: dictation)
-                OutboxNote(outbox: outbox, enabled: ready, retry: start)
+                OutboxNote(outbox: outbox, enabled: launchState.ready, retry: start)
             }
         }
         .disabled(outbox.locked)
@@ -159,6 +271,7 @@ struct NewAgentView: View {
             PromptedTextField("Model", text: $model, prompt: "default")
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .focused($focusedField, equals: .model)
             Picker("Reasoning effort", selection: $effort) {
                 Text("Default").tag("")
                 ForEach(effortLevels(harness: harness), id: \.self) { level in
@@ -218,9 +331,28 @@ struct NewAgentView: View {
                 }
             }
         }
-        if handoffDestination(for: landed) == nil {
+        let handoff = handoffStatus(for: landed)
+        if let message = handoff.statusMessage {
             Section {
-                LabeledProgressView("Waiting for the terminal to appear…")
+                if isRefreshingHandoff {
+                    LabeledProgressView("Refreshing…")
+                } else if handoff.showsProgress {
+                    LabeledProgressView(LocalizedStringKey(message))
+                } else {
+                    Label(message, systemImage: "wifi.exclamationmark")
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button(action: refreshHandoff) {
+                    Label(
+                        isRefreshingHandoff ? "Refreshing…" : "Refresh",
+                        systemImage: "arrow.clockwise"
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .touchTarget()
+                }
+                .disabled(isRefreshingHandoff)
             }
         }
     }
@@ -231,7 +363,7 @@ extension NewAgentView {
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let landed {
-                if let destination = handoffDestination(for: landed) {
+                if let destination = handoffStatus(for: landed).destination {
                     Button {
                         onOpen(destination)
                     } label: {
@@ -252,7 +384,7 @@ extension NewAgentView {
                 }
                 .buttonStyle(.bordered)
             } else {
-                if let hint = missingFieldHint {
+                if let hint = launchState.bottomBarHint {
                     Text(hint)
                         .font(.caption)
                         .foregroundStyle(Palette.mute)
@@ -288,7 +420,7 @@ extension NewAgentView {
                         .touchTarget()
                     }
                     .prominentAction()
-                    .disabled(!canStart)
+                    .disabled(!launchState.canStart)
                 }
             }
         }
@@ -301,41 +433,51 @@ extension NewAgentView {
         return outbox.locked ? "Close" : "Cancel"
     }
 
+    private var targetMachine: Machine? {
+        luned.model?.machines.first { $0.name == machine }
+    }
+
+    private var isMachineOffline: Bool {
+        !NewAgentLaunchState.isReached(targetMachine)
+    }
+
+    private var launchState: NewAgentLaunchState {
+        NewAgentLaunchState(
+            machine: machine,
+            targetMachine: targetMachine,
+            branch: branch,
+            prompt: outbox.typed,
+            isLocked: outbox.locked,
+            isLanded: landed != nil
+        )
+    }
+
     private var trimmedBranch: String {
         branch.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var hasBranch: Bool {
-        !trimmedBranch.isEmpty
-    }
-
-    private var hasPrompt: Bool {
-        !outbox.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var ready: Bool {
-        landed == nil && hasBranch
-    }
-
-    private var canStart: Bool {
-        ready && outbox.ready
     }
 
     private var sentPrompt: String? {
         if case .sent(let words) = outbox.outgoing { words } else { nil }
     }
 
-    private var missingFieldHint: String? {
-        guard landed == nil, !outbox.locked else { return nil }
-        switch (hasBranch, hasPrompt) {
-        case (false, false):
-            return "Enter a branch name and prompt to start."
-        case (false, true):
-            return "Enter a branch name to start."
-        case (true, false):
-            return "Enter or dictate a prompt to start."
-        case (true, true):
-            return nil
+    private func handoffStatus(for landed: Landed) -> NewAgentHandoffStatus {
+        NewAgentHandoffStatus(
+            destination: handoffDestination(for: landed),
+            machine: machine,
+            isMachineOffline: isMachineOffline
+        )
+    }
+
+    private func refreshHandoff() {
+        guard !isRefreshingHandoff else { return }
+        isRefreshingHandoff = true
+        refreshTask?.cancel()
+        refreshTask = Task {
+            await luned.refresh()
+            if !Task.isCancelled {
+                isRefreshingHandoff = false
+                refreshTask = nil
+            }
         }
     }
 
@@ -359,7 +501,7 @@ extension NewAgentView {
     }
 
     private func startDictation() {
-        guard landed == nil, !outbox.locked else { return }
+        guard launchState.canDictate else { return }
         focusedField = nil
         dictation.toggle(into: outbox)
     }
@@ -379,7 +521,7 @@ extension NewAgentView {
     }
 
     private func start() {
-        guard canStart else { return }
+        guard launchState.canStart else { return }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil
