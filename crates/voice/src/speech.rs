@@ -63,9 +63,9 @@ pub enum Ends {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechTiming {
-    pub pause: Option<Duration>,
-    pub unspoken: Option<Duration>,
-    pub max_turn: Option<Duration>,
+    pause: Option<Duration>,
+    unspoken: Option<Duration>,
+    max_turn: Option<Duration>,
 }
 
 impl SpeechTiming {
@@ -74,6 +74,69 @@ impl SpeechTiming {
         unspoken: Some(UNSPOKEN),
         max_turn: Some(LONGEST),
     };
+
+    pub const OFF: Self = Self {
+        pause: None,
+        unspoken: None,
+        max_turn: None,
+    };
+
+    pub fn with_pause(mut self, pause: Option<Duration>) -> Result<Self, String> {
+        if let Some(limit) = pause
+            && limit <= TAIL
+        {
+            return Err("speech pause limit must exceed the microphone tail".to_owned());
+        }
+        self.pause = pause;
+        Ok(self)
+    }
+
+    pub fn with_unspoken(mut self, unspoken: Option<Duration>) -> Result<Self, String> {
+        if let Some(limit) = unspoken
+            && limit.is_zero()
+        {
+            return Err("speech unspoken limit must be greater than zero".to_owned());
+        }
+        self.unspoken = unspoken;
+        Ok(self)
+    }
+
+    pub fn with_max_turn(mut self, max_turn: Option<Duration>) -> Result<Self, String> {
+        if let Some(limit) = max_turn
+            && limit.is_zero()
+        {
+            return Err("speech max turn limit must be greater than zero".to_owned());
+        }
+        self.max_turn = max_turn;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn pause(self) -> Option<Duration> {
+        self.pause
+    }
+
+    #[must_use]
+    pub const fn unspoken(self) -> Option<Duration> {
+        self.unspoken
+    }
+
+    #[must_use]
+    pub const fn max_turn(self) -> Option<Duration> {
+        self.max_turn
+    }
+
+    fn assert_valid(self) {
+        if let Some(limit) = self.pause {
+            assert!(limit > TAIL, "speech pause limit exceeds microphone tail");
+        }
+        if let Some(limit) = self.unspoken {
+            assert!(!limit.is_zero(), "speech unspoken limit is non-zero");
+        }
+        if let Some(limit) = self.max_turn {
+            assert!(!limit.is_zero(), "speech max turn limit is non-zero");
+        }
+    }
 
     #[must_use]
     fn turn_over(self, started: Instant, now: Instant) -> bool {
@@ -144,6 +207,7 @@ fn heard(
     timing: SpeechTiming,
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
+    timing.assert_valid();
     let (sender, heard) = mpsc::channel();
     let (mic, mode) = Mic::open_for(sender, echo, ends == Ends::Over)?;
     let session = if let Some(session) = loaded {
@@ -508,11 +572,8 @@ mod tests {
         let started = Instant::now();
         let after = |past: Duration| started + past;
 
-        let off = SpeechTiming {
-            pause: None,
-            unspoken: None,
-            max_turn: None,
-        };
+        let off = SpeechTiming::OFF;
+        off.assert_valid();
         let mut pause = Pause::default();
         assert!(!pause.over(Ends::Paused, off, started, after(Duration::from_hours(1))));
         assert!(!off.turn_over(started, after(Duration::from_hours(1))));
@@ -520,11 +581,14 @@ mod tests {
         assert!(!pause.over(Ends::Paused, off, started, after(Duration::from_hours(1))));
         assert!(!pause.over(Ends::Over, off, started, after(Duration::from_hours(1))));
 
-        let ten_x = SpeechTiming {
-            pause: Some(Duration::from_secs(15)),
-            unspoken: Some(Duration::from_mins(5)),
-            max_turn: Some(Duration::from_mins(50)),
-        };
+        let ten_x = SpeechTiming::DEFAULT
+            .with_pause(Some(Duration::from_secs(15)))
+            .expect("15s pause is valid")
+            .with_unspoken(Some(Duration::from_mins(5)))
+            .expect("5m unspoken is valid")
+            .with_max_turn(Some(Duration::from_mins(50)))
+            .expect("50m max turn is valid");
+        ten_x.assert_valid();
         let mut extended = Pause::default();
         assert!(!extended.over(
             Ends::Paused,
@@ -556,6 +620,31 @@ mod tests {
             started,
             heard_at + Duration::from_secs(15)
         ));
+    }
+
+    #[test]
+    fn speech_timing_rejects_zero_and_sub_tail_limits() {
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_pause(Some(Duration::ZERO))
+                .is_err()
+        );
+        assert!(SpeechTiming::DEFAULT.with_pause(Some(TAIL)).is_err());
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_pause(Some(TAIL + Duration::from_millis(1)))
+                .is_ok()
+        );
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_unspoken(Some(Duration::ZERO))
+                .is_err()
+        );
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_max_turn(Some(Duration::ZERO))
+                .is_err()
+        );
     }
 
     #[test]

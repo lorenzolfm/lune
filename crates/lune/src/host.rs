@@ -9992,7 +9992,12 @@ impl App {
                 let _ = self.control_aloud(control);
             }
             Shortcut::Dictate => {
-                let _ = self.dictate_toggle(now);
+                if !self.dictate_toggle(now) {
+                    self.sidebar.notify(
+                        Level::Info,
+                        "focus an unlocked terminal to dictate".to_owned(),
+                    );
+                }
             }
             Shortcut::Collapse => self.toggle_collapse(wall),
             Shortcut::Swap => self.swap_focus(wall),
@@ -10047,6 +10052,7 @@ impl App {
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
         context
             .with_hands_free(self.hands_free.talk.on())
+            .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
     }
 
@@ -14067,19 +14073,20 @@ impl App {
         self.queue_effect(Effect::InspectReviewPost(inspecting));
     }
 
+    fn has_session_dictation_target(&self) -> bool {
+        matches!(
+            self.pane.side(),
+            SplitSide::Session(_) | SplitSide::Collapsed(_)
+        ) && self.overlay() == PanelOverlay::None
+            && self.right_insert_target().is_some()
+            && !self.is_focused_view_locked()
+    }
+
     fn take_dictation_target(&mut self) -> Option<Where> {
-        let waiting_on_session = self.overlay() == PanelOverlay::None
-            && matches!(
-                (self.holder(), self.pane.side()),
-                (
-                    Holder::Sidebar(Holding::Afloat),
-                    SplitSide::Session(_) | SplitSide::Collapsed(_)
-                )
-            )
+        let waiting_on_session = matches!(self.holder(), Holder::Sidebar(Holding::Afloat))
             && self.sidebar.floating_waits();
         let on_session = (matches!(self.holder(), Holder::Terminal(_)) || waiting_on_session)
-            && self.right_insert_target().is_some()
-            && !self.is_focused_view_locked();
+            && self.has_session_dictation_target();
         match self.over.take() {
             None if on_session => {
                 if waiting_on_session {
@@ -14111,17 +14118,23 @@ impl App {
         }
     }
 
+    fn dictation_trigger(&self) -> dictation::Trigger {
+        if self.releases && self.dictation_mode == luned::accessibility::DictationMode::Auto {
+            dictation::Trigger::HoldOrTap
+        } else {
+            dictation::Trigger::Toggle
+        }
+    }
+
     fn dictate(&mut self, now: Moment) -> bool {
-        let releases =
-            self.releases && self.dictation_mode == luned::accessibility::DictationMode::Auto;
-        self.dictate_with_releases(now, releases)
+        self.dictate_with_trigger(now, self.dictation_trigger())
     }
 
     fn dictate_toggle(&mut self, now: Moment) -> bool {
-        self.dictate_with_releases(now, false)
+        self.dictate_with_trigger(now, dictation::Trigger::Toggle)
     }
 
-    fn dictate_with_releases(&mut self, now: Moment, releases: bool) -> bool {
+    fn dictate_with_trigger(&mut self, now: Moment, trigger: dictation::Trigger) -> bool {
         let Some(under) = self.take_dictation_target() else {
             return false;
         };
@@ -14155,7 +14168,7 @@ impl App {
                     self.speech_timing,
                     &self.events,
                 );
-                Dictation::hearing(number, listening, skills, stopping, releases, now.steady)
+                Dictation::hearing(number, listening, skills, stopping, trigger, now.steady)
             }
             Ok(voiced) => {
                 if let Some(fetch) = &mut self.fetching {
@@ -17353,7 +17366,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            true,
+            dictation::Trigger::HoldOrTap,
             now.steady,
         );
         app.over = Some(Over::Dictation(dictation, Where::Session(None)));
@@ -20688,7 +20701,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            false,
+            dictation::Trigger::Toggle,
             now.steady,
         );
         app.give(
@@ -33539,16 +33552,19 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.dictation_mode,
             luned::accessibility::DictationMode::Auto
         );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::HoldOrTap);
         assert_eq!(
             app.speech_timing,
             luned::accessibility::SpeechTiming::DEFAULT
         );
 
-        let timing = luned::accessibility::SpeechTiming {
-            pause: Some(Duration::from_secs(15)),
-            unspoken: None,
-            max_turn: Some(Duration::from_mins(50)),
-        };
+        let timing = luned::accessibility::SpeechTiming::DEFAULT
+            .with_pause_ms(Some(15_000))
+            .expect("15s pause is valid")
+            .with_unspoken_s(None)
+            .expect("unlimited unspoken is valid")
+            .with_max_turn_s(Some(3_000))
+            .expect("50m max turn is valid");
         app.apply_accessibility(&luned::accessibility::Setting::Read(
             luned::accessibility::AccessibilityConfig {
                 dictation_mode: luned::accessibility::DictationMode::Toggle,
@@ -33560,6 +33576,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.dictation_mode,
             luned::accessibility::DictationMode::Toggle
         );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::Toggle);
         assert_eq!(app.speech_timing, timing);
 
         let now = Moment::now();
@@ -33577,7 +33594,33 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             now,
         );
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while sidebar has focus"
+        );
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(app.over.is_none());
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("focus an unlocked terminal to dictate")
+        );
+
         app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert!(
+            app.context().fits(crate::actions::Action::Dictate),
+            "dictate is offered on an unlocked terminal"
+        );
+
+        let locked = app.focused_terminal_view().expect("focused terminal");
+        assert_eq!(app.locked.try_lock(locked.clone()), LockOutcome::Locked);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while focused terminal is locked"
+        );
+        assert!(app.locked.unlock(&locked));
+
         app.run_shortcut(Shortcut::Dictate, now);
         assert!(matches!(app.over, Some(Over::Dictation(..))));
     }

@@ -131,10 +131,71 @@ pub enum DictationMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeechLimitUnit {
+    Millis,
+    Secs,
+}
+
+impl SpeechLimitUnit {
+    const fn duration(self, amount: u64) -> Duration {
+        match self {
+            Self::Millis => Duration::from_millis(amount),
+            Self::Secs => Duration::from_secs(amount),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpeechLimitSpec {
+    key: &'static str,
+    min: u64,
+    max: u64,
+    unit: SpeechLimitUnit,
+}
+
+impl SpeechLimitSpec {
+    fn validate(self, amount: u64) -> Result<Duration, String> {
+        assert!(self.min > 0);
+        assert!(self.min <= self.max);
+        if (self.min..=self.max).contains(&amount) {
+            let duration = self.unit.duration(amount);
+            assert!(!duration.is_zero());
+            Ok(duration)
+        } else {
+            Err(format!(
+                "accessibility.{} must be between {} and {}, or \"off\"",
+                self.key, self.min, self.max
+            ))
+        }
+    }
+}
+
+const SPEECH_PAUSE_SPEC: SpeechLimitSpec = SpeechLimitSpec {
+    key: "speech_pause_ms",
+    min: SPEECH_PAUSE_MS_MIN,
+    max: SPEECH_PAUSE_MS_MAX,
+    unit: SpeechLimitUnit::Millis,
+};
+
+const SPEECH_UNSPOKEN_SPEC: SpeechLimitSpec = SpeechLimitSpec {
+    key: "speech_unspoken_s",
+    min: SPEECH_UNSPOKEN_S_MIN,
+    max: SPEECH_UNSPOKEN_S_MAX,
+    unit: SpeechLimitUnit::Secs,
+};
+
+const SPEECH_MAX_TURN_SPEC: SpeechLimitSpec = SpeechLimitSpec {
+    key: "speech_max_turn_s",
+    min: SPEECH_MAX_TURN_S_MIN,
+    max: SPEECH_MAX_TURN_S_MAX,
+    unit: SpeechLimitUnit::Secs,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechTiming {
-    pub pause: Option<Duration>,
-    pub unspoken: Option<Duration>,
-    pub max_turn: Option<Duration>,
+    pause: Option<Duration>,
+    unspoken: Option<Duration>,
+    max_turn: Option<Duration>,
 }
 
 impl SpeechTiming {
@@ -143,6 +204,48 @@ impl SpeechTiming {
         unspoken: Some(Duration::from_secs(SPEECH_UNSPOKEN_S_DEFAULT)),
         max_turn: Some(Duration::from_secs(SPEECH_MAX_TURN_S_DEFAULT)),
     };
+
+    pub const OFF: Self = Self {
+        pause: None,
+        unspoken: None,
+        max_turn: None,
+    };
+
+    pub fn with_pause_ms(mut self, pause_ms: Option<u64>) -> Result<Self, String> {
+        self.pause = pause_ms
+            .map(|amount| SPEECH_PAUSE_SPEC.validate(amount))
+            .transpose()?;
+        Ok(self)
+    }
+
+    pub fn with_unspoken_s(mut self, unspoken_s: Option<u64>) -> Result<Self, String> {
+        self.unspoken = unspoken_s
+            .map(|amount| SPEECH_UNSPOKEN_SPEC.validate(amount))
+            .transpose()?;
+        Ok(self)
+    }
+
+    pub fn with_max_turn_s(mut self, max_turn_s: Option<u64>) -> Result<Self, String> {
+        self.max_turn = max_turn_s
+            .map(|amount| SPEECH_MAX_TURN_SPEC.validate(amount))
+            .transpose()?;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn pause(self) -> Option<Duration> {
+        self.pause
+    }
+
+    #[must_use]
+    pub const fn unspoken(self) -> Option<Duration> {
+        self.unspoken
+    }
+
+    #[must_use]
+    pub const fn max_turn(self) -> Option<Duration> {
+        self.max_turn
+    }
 }
 
 impl Default for SpeechTiming {
@@ -241,31 +344,16 @@ fn read_settings(text: &str) -> Result<AccessibilityConfig, String> {
             "reduced_motion" => reduced_motion = parse_flag(key, value)?,
             "dictation_mode" => dictation_mode = parse_dictation_mode(value)?,
             "speech_pause_ms" => {
-                speech_timing.pause = parse_speech_limit(
-                    "speech_pause_ms",
-                    value,
-                    SPEECH_PAUSE_MS_MIN,
-                    SPEECH_PAUSE_MS_MAX,
-                    Duration::from_millis,
-                )?;
+                let amount = parse_speech_limit(SPEECH_PAUSE_SPEC, value)?;
+                speech_timing = speech_timing.with_pause_ms(amount)?;
             }
             "speech_unspoken_s" => {
-                speech_timing.unspoken = parse_speech_limit(
-                    "speech_unspoken_s",
-                    value,
-                    SPEECH_UNSPOKEN_S_MIN,
-                    SPEECH_UNSPOKEN_S_MAX,
-                    Duration::from_secs,
-                )?;
+                let amount = parse_speech_limit(SPEECH_UNSPOKEN_SPEC, value)?;
+                speech_timing = speech_timing.with_unspoken_s(amount)?;
             }
             "speech_max_turn_s" => {
-                speech_timing.max_turn = parse_speech_limit(
-                    "speech_max_turn_s",
-                    value,
-                    SPEECH_MAX_TURN_S_MIN,
-                    SPEECH_MAX_TURN_S_MAX,
-                    Duration::from_secs,
-                )?;
+                let amount = parse_speech_limit(SPEECH_MAX_TURN_SPEC, value)?;
+                speech_timing = speech_timing.with_max_turn_s(amount)?;
             }
             other => return Err(format!("unknown setting accessibility.{other}")),
         }
@@ -332,31 +420,31 @@ fn parse_dictation_mode(value: &Value) -> Result<DictationMode, String> {
     }
 }
 
-fn parse_speech_limit(
-    key: &str,
-    value: &Value,
-    min: u64,
-    max: u64,
-    unit: fn(u64) -> Duration,
-) -> Result<Option<Duration>, String> {
+fn parse_speech_limit(spec: SpeechLimitSpec, value: &Value) -> Result<Option<u64>, String> {
+    assert!(spec.min > 0);
+    assert!(spec.min <= spec.max);
     if let Some(word) = value.as_str() {
         return if word == "off" {
             Ok(None)
         } else {
             Err(format!(
-                "accessibility.{key} must be between {min} and {max}, or \"off\""
+                "accessibility.{} must be between {} and {}, or \"off\"",
+                spec.key, spec.min, spec.max
             ))
         };
     }
     let Some(raw) = value.as_integer() else {
-        return Err(format!("accessibility.{key} must be an integer or \"off\""));
+        return Err(format!(
+            "accessibility.{} must be an integer or \"off\"",
+            spec.key
+        ));
     };
-    match u64::try_from(raw) {
-        Ok(amount) if (min..=max).contains(&amount) => Ok(Some(unit(amount))),
-        _ => Err(format!(
-            "accessibility.{key} must be between {min} and {max}, or \"off\""
-        )),
-    }
+    u64::try_from(raw).map(Some).map_err(|_| {
+        format!(
+            "accessibility.{} must be between {} and {}, or \"off\"",
+            spec.key, spec.min, spec.max
+        )
+    })
 }
 
 #[cfg(test)]
@@ -607,5 +695,57 @@ mod tests {
         assert!(!window.allows(Duration::from_millis(3_001)));
 
         assert!(EscAgainPolicy::Unlimited.allows(Duration::from_secs(3_600)));
+    }
+
+    #[test]
+    fn speech_timing_builders_enforce_bounds() {
+        assert_eq!(SpeechTiming::OFF.pause(), None);
+        assert_eq!(SpeechTiming::OFF.unspoken(), None);
+        assert_eq!(SpeechTiming::OFF.max_turn(), None);
+
+        let timing = SpeechTiming::DEFAULT
+            .with_pause_ms(Some(SPEECH_PAUSE_MS_MIN))
+            .expect("min pause is valid")
+            .with_unspoken_s(Some(SPEECH_UNSPOKEN_S_MAX))
+            .expect("max unspoken is valid")
+            .with_max_turn_s(None)
+            .expect("unlimited turn is valid");
+        assert_eq!(
+            timing.pause(),
+            Some(Duration::from_millis(SPEECH_PAUSE_MS_MIN))
+        );
+        assert_eq!(
+            timing.unspoken(),
+            Some(Duration::from_secs(SPEECH_UNSPOKEN_S_MAX))
+        );
+        assert_eq!(timing.max_turn(), None);
+
+        assert!(SpeechTiming::DEFAULT.with_pause_ms(Some(0)).is_err());
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_pause_ms(Some(SPEECH_PAUSE_MS_MIN - 1))
+                .is_err()
+        );
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_pause_ms(Some(SPEECH_PAUSE_MS_MAX + 1))
+                .is_err()
+        );
+        assert!(SpeechTiming::DEFAULT.with_unspoken_s(Some(0)).is_err());
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_unspoken_s(Some(SPEECH_UNSPOKEN_S_MAX + 1))
+                .is_err()
+        );
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_max_turn_s(Some(SPEECH_MAX_TURN_S_MIN - 1))
+                .is_err()
+        );
+        assert!(
+            SpeechTiming::DEFAULT
+                .with_max_turn_s(Some(SPEECH_MAX_TURN_S_MAX + 1))
+                .is_err()
+        );
     }
 }
