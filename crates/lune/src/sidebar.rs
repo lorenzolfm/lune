@@ -15877,6 +15877,7 @@ mod tests {
                     state: None,
                     role: None,
                     orchestrator: None,
+                    ship_log: false,
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {

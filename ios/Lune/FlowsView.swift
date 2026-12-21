@@ -223,12 +223,23 @@ private struct FlowRow: View {
     let now: Date
     let busy: Bool
     let perform: (FlowControl, Harness?) -> Void
+    @Environment(Luned.self) private var luned
 
     var body: some View {
         HStack {
             Group {
                 if let terminal = entry.terminal {
-                    NavigationLink(value: terminal) { row }
+                    if luned.agent(at: terminal) != nil {
+                        NavigationLink(value: terminal) { row }
+                    } else {
+                        NavigationLink(
+                            value: TerminalPlace(
+                                terminal: terminal,
+                                title: entry.terminalTitle ?? entry.worktreeName)
+                        ) {
+                            row
+                        }
+                    }
                 } else {
                     NavigationLink(
                         value: ProjectSeat(machine: entry.machine, project: entry.project.id)

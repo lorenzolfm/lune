@@ -110,7 +110,10 @@ struct LunePerformanceTests {
         #expect(agentA.identity != agentOther.identity)
 
         let needA = sampleNeed(terminal: terminalA)
-        let flowA = sampleFlowEntry(detail: "initial", terminal: terminalA)
+        let flowA = sampleFlowEntry(
+            detail: "initial", terminal: terminalA, terminalTitle: "Ship log")
+        let flowRenamed = sampleFlowEntry(
+            detail: "initial", terminal: terminalA, terminalTitle: "claude")
         let modelA = Model(
             machines: [], inbox: [agentA], flows: [flowA], needs: [needA], subscriptions: [])
         let costAgent = sampleAgent(
@@ -118,10 +121,13 @@ struct LunePerformanceTests {
             mark: .busy, since: Date(timeIntervalSince1970: 100))
         let modelCostChanged = Model(
             machines: [], inbox: [costAgent], flows: [flowA], needs: [needA], subscriptions: [])
+        let modelFlowTitleChanged = Model(
+            machines: [], inbox: [agentA], flows: [flowRenamed], needs: [needA], subscriptions: [])
         let modelNeedsChanged = Model(
             machines: [], inbox: [agentA], flows: [flowA], needs: [], subscriptions: [])
         #expect(sameModel(modelA, modelA))
         #expect(!sameModel(modelA, modelCostChanged))
+        #expect(!sameModel(modelA, modelFlowTitleChanged))
         #expect(!sameModel(modelA, modelNeedsChanged))
     }
 
