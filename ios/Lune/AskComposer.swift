@@ -2,6 +2,27 @@ import Foundation
 import LunePhone
 import SwiftUI
 
+nonisolated final class AskListener {
+    var listening: Task<Void, Never>?
+    var sending: Task<Void, Never>?
+
+    func cancelAll() {
+        listening?.cancel()
+        listening = nil
+        sending?.cancel()
+        sending = nil
+    }
+
+    deinit {
+        cancelAll()
+    }
+}
+
+enum TalkPollKey: Equatable {
+    case inactive
+    case active(machine: String?, epoch: UInt64, reached: Bool, retryCount: UInt64)
+}
+
 enum AskTarget: Hashable {
     case talk
     case folder(String)
@@ -20,6 +41,13 @@ struct AskPlace: Identifiable, Hashable {
         switch target {
         case .talk: nil
         case .folder(let path): path
+        }
+    }
+
+    var emptyHint: String {
+        switch target {
+        case .talk: "Talk to lune"
+        case .folder(let path): "Claude answers in \(path)"
         }
     }
 }
@@ -130,47 +158,39 @@ struct TalkBriefContent: View {
 }
 
 struct TalkHostMenu: View {
-    let machines: [Machine]
-    let current: String
+    let machines: [MachineReach]
+    let current: MachineReach
     let select: (String) -> Void
 
-    init(machines: [Machine], current: String, select: @escaping (String) -> Void) {
+    init(machines: [MachineReach], current: String, select: @escaping (String) -> Void) {
         precondition(machines.count > 1, "talk host menu requires multiple machines")
-        precondition(
-            machines.contains { $0.name == current },
-            "current machine must be among available machines")
+        guard let found = machines.first(where: { $0.name == current }) else {
+            preconditionFailure("current machine must be among available machines")
+        }
         self.machines = machines
-        self.current = current
+        self.current = found
         self.select = select
     }
 
-    private var currentMachine: Machine? {
-        machines.first { $0.name == current }
-    }
-
     var body: some View {
-        let reached = currentMachine?.reached
-        let hostColor = reached?.hostLabelColor(online: Palette.text) ?? Palette.text
+        let away = current.away?.status
         Menu {
             MachineReachabilityPicker(
                 machines: machines,
                 selection: Binding(
-                    get: { current },
+                    get: { current.name },
                     set: { select($0) }
                 )
             )
         } label: {
             HStack(spacing: 4) {
-                if let reached, !reached.isReached {
-                    Image(systemName: reached.toolbarIndicatorSymbol)
-                        .font(.caption2)
-                        .foregroundStyle(reached.toolbarIndicatorColor)
-                        .accessibilityHidden(true)
+                if let away {
+                    AwayIndicatorIcon(status: away)
                 }
-                Text(current)
+                Text(current.name)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .foregroundStyle(hostColor)
+                    .foregroundStyle(away?.indicatorColor ?? Palette.text)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2)
                     .accessibilityHidden(true)
@@ -180,11 +200,9 @@ struct TalkHostMenu: View {
         }
         .accessibilityLabel("Machine")
         .accessibilityValue(
-            Text(
-                verbatim: MachineReachability.selectorAccessibilityValue(
-                    host: current,
-                    reached: reached
-                )
+            MachineReachability.selectorAccessibilityValue(
+                host: current.name,
+                away: away
             )
         )
     }

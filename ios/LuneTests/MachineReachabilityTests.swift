@@ -8,48 +8,47 @@ private struct OfflineSendError: Error {}
 
 @MainActor
 struct MachineReachabilityTests {
-    private func machine(_ name: String, reached: Reached = .reached) -> Machine {
-        Machine(
-            name: name,
-            at: At(via: name, on: nil),
-            reached: reached,
-            mainOrchestrator: nil,
-            held: .kept(projects: []),
-            tally: Tally(waiting: 0, dots: 0, busy: 0)
-        )
+    private func reach(_ name: String, via: String? = nil, reached: Reached = .reached)
+        -> MachineReach
+    {
+        MachineReach(name: name, via: via ?? name, reached: reached)
     }
 
     private var offline: Reached {
         .unreached(why: Explained("offline"), since: nil)
     }
 
+    private var offlineAway: AwayReach {
+        .unreached(why: Explained("offline"), since: nil)
+    }
+
     @Test func defaultHostSelectsFirstOnlineOrFallsBackToFirstConfigured() {
         #expect(MachineReachability.defaultHost(in: []) == nil)
 
-        let allOnline = [machine("mac"), machine("linux")]
+        let allOnline = [reach("mac"), reach("linux")]
         #expect(MachineReachability.defaultHost(in: allOnline) == "mac")
 
-        let firstOffline = [machine("mac", reached: offline), machine("linux", reached: .reached)]
+        let firstOffline = [reach("mac", reached: offline), reach("linux", reached: .reached)]
         #expect(MachineReachability.defaultHost(in: firstOffline) == "linux")
 
         let firstReaching = [
-            machine("mac", reached: .reaching),
-            machine("linux", reached: .reached),
+            reach("mac", reached: .reaching),
+            reach("linux", reached: .reached),
         ]
         #expect(MachineReachability.defaultHost(in: firstReaching) == "linux")
 
         let allOffline = [
-            machine("mac", reached: offline),
-            machine("linux", reached: .reaching),
+            reach("mac", reached: offline),
+            reach("linux", reached: .reaching),
         ]
         #expect(MachineReachability.defaultHost(in: allOffline) == "mac")
     }
 
-    @Test func preferredHostHonorsExplicitSelectionThenReachedFallbackThenDefault() {
+    @Test func preferredHostHonorsSelectionThenOnlineFallbackThenOnlineThenOfflineFallback() {
         let mixed = [
-            machine("mac", reached: offline),
-            machine("linux", reached: .reached),
-            machine("workstation", reached: .reached),
+            reach("mac", reached: offline),
+            reach("linux", reached: .reached),
+            reach("workstation", reached: .reached),
         ]
 
         #expect(
@@ -75,11 +74,19 @@ struct MachineReachabilityTests {
         )
 
         let allOffline = [
-            machine("mac", reached: offline),
-            machine("linux", reached: .reaching),
+            reach("mac", reached: offline),
+            reach("linux", reached: .reaching),
         ]
         #expect(
             MachineReachability.preferredHost(in: allOffline, selected: nil, fallback: "linux")
+                == "linux"
+        )
+        #expect(
+            MachineReachability.preferredHost(in: allOffline, selected: nil, fallback: "missing")
+                == "mac"
+        )
+        #expect(
+            MachineReachability.preferredHost(in: allOffline, selected: nil, fallback: nil)
                 == "mac"
         )
         #expect(
@@ -88,11 +95,48 @@ struct MachineReachabilityTests {
         )
     }
 
+    @Test func latchedTalkHostStaysPinnedAcrossReachabilityFlipsUntilRemoved() {
+        let initial = [
+            reach("mac", reached: offline),
+            reach("linux", reached: .reached),
+        ]
+        let latched = MachineReachability.preferredHost(
+            in: initial, selected: nil, fallback: "mac")
+        #expect(latched == "linux")
+
+        let macCameOnline = [
+            reach("mac", reached: .reached),
+            reach("linux", reached: .reached),
+        ]
+        #expect(
+            MachineReachability.preferredHost(
+                in: macCameOnline, selected: latched, fallback: "mac")
+                == "linux"
+        )
+
+        let linuxWentOffline = [
+            reach("mac", reached: .reached),
+            reach("linux", reached: offline),
+        ]
+        #expect(
+            MachineReachability.preferredHost(
+                in: linuxWentOffline, selected: latched, fallback: "mac")
+                == "linux"
+        )
+
+        let linuxRemoved = [reach("mac", reached: .reached)]
+        #expect(
+            MachineReachability.preferredHost(
+                in: linuxRemoved, selected: latched, fallback: "mac")
+                == "mac"
+        )
+    }
+
     @Test func alternateOnlineHostFindsAnotherReachedMachine() {
         let mixed = [
-            machine("mac", reached: offline),
-            machine("linux", reached: .reached),
-            machine("workstation", reached: .reached),
+            reach("mac", reached: offline),
+            reach("linux", reached: .reached),
+            reach("workstation", reached: .reached),
         ]
 
         #expect(MachineReachability.alternateOnlineHost(in: mixed, excluding: "mac") == "linux")
@@ -102,72 +146,97 @@ struct MachineReachabilityTests {
         )
 
         let onlyCurrentOnline = [
-            machine("mac", reached: .reached),
-            machine("linux", reached: offline),
+            reach("mac", reached: .reached),
+            reach("linux", reached: offline),
         ]
         #expect(
             MachineReachability.alternateOnlineHost(in: onlyCurrentOnline, excluding: "mac") == nil
         )
 
         let allOffline = [
-            machine("mac", reached: offline),
-            machine("linux", reached: .reaching),
+            reach("mac", reached: offline),
+            reach("linux", reached: .reaching),
         ]
         #expect(MachineReachability.alternateOnlineHost(in: allOffline, excluding: "mac") == nil)
     }
 
-    @Test func selectorAccessibilityValueOmitsSuffixWhenReachedAndAnnouncesOfflineStates() {
+    @Test func awayReachRepresentsOnlyNonReachedStatesWithMatchingIndicators() {
+        #expect(reach("mac", reached: .reached).away == nil)
+
+        let reaching = reach("mac", via: "hub", reached: .reaching).away
+        #expect(reaching == AwayMachine(name: "mac", via: "hub", status: .reaching))
+        #expect(reaching?.status.indicatorSymbol == "arrow.clockwise")
+        #expect(reaching?.status.accessibilityStatus == "reaching")
+
+        let unreached = reach("mac", via: "hub", reached: offline).away
+        #expect(unreached == AwayMachine(name: "mac", via: "hub", status: offlineAway))
+        #expect(unreached?.status.indicatorSymbol == "wifi.exclamationmark")
+        #expect(unreached?.status.accessibilityStatus == "offline")
+    }
+
+    @Test func selectorAccessibilityValueOmitsSuffixWhenReachedAndAnnouncesAwayStates() {
         #expect(
             MachineReachability.selectorAccessibilityValue(
                 prefix: "Claude",
                 host: "localhost",
-                reached: .reached
-            ) == "Claude, localhost"
-        )
-        #expect(
-            MachineReachability.selectorAccessibilityValue(
-                prefix: "Claude",
-                host: "localhost",
-                reached: nil
+                away: nil
             ) == "Claude, localhost"
         )
         #expect(
             MachineReachability.selectorAccessibilityValue(
                 prefix: "Claude",
                 host: "mac",
-                reached: .reaching
+                away: .reaching
             ) == "Claude, mac, reaching"
         )
         #expect(
             MachineReachability.selectorAccessibilityValue(
                 prefix: "Claude",
                 host: "mac",
-                reached: offline
+                away: offlineAway
             ) == "Claude, mac, offline"
         )
         #expect(
-            MachineReachability.selectorAccessibilityValue(host: "mac", reached: .reached)
+            MachineReachability.selectorAccessibilityValue(host: "mac", away: nil)
                 == "mac"
         )
         #expect(
-            MachineReachability.selectorAccessibilityValue(host: "mac", reached: .reaching)
+            MachineReachability.selectorAccessibilityValue(host: "mac", away: .reaching)
                 == "mac, reaching"
         )
         #expect(
-            MachineReachability.selectorAccessibilityValue(host: "mac", reached: offline)
+            MachineReachability.selectorAccessibilityValue(host: "mac", away: offlineAway)
                 == "mac, offline"
         )
     }
 
-    @Test func outboxUnsentDraftPreservesTypingAndFailedDrafts() async {
+    @Test func outboxTypedPreservesUnsentDraftAcrossFailedCancelledAndFollowUpStates() async {
         let outbox = Outbox()
         outbox.typed = "draft message"
-        #expect(outbox.unsentDraft == "draft message")
+        #expect(outbox.typed == "draft message")
 
         await outbox.send { _ in throw OfflineSendError() }
-        #expect(outbox.unsentDraft == "draft message")
+        #expect(outbox.typed == "draft message")
+
+        let (entered, enter) = AsyncStream<Void>.makeStream()
+        let inFlight = Task {
+            await outbox.send { _ in
+                enter.yield()
+                try? await Task.sleep(for: .seconds(600))
+                throw OfflineSendError()
+            }
+        }
+        for await _ in entered { break }
+        #expect(outbox.locked)
+        #expect(outbox.typed == "draft message")
+        inFlight.cancel()
+        await inFlight.value
+        #expect(outbox.typed == "draft message")
 
         await outbox.send { _ in }
-        #expect(outbox.unsentDraft.isEmpty)
+        #expect(outbox.typed.isEmpty)
+
+        outbox.typed = "follow-up while sent"
+        #expect(outbox.typed == "follow-up while sent")
     }
 }

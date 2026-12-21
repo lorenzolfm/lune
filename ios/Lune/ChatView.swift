@@ -28,13 +28,9 @@ struct HarnessPicker: View {
 }
 
 struct ChatView: View {
-    let machines: [Machine]
+    let machines: [MachineReach]
     @Binding var chats: ChatHistory
     @State private var brief: AskPlace?
-
-    private var machineStates: [MachineReachState] {
-        machines.map { MachineReachState(name: $0.name, reached: $0.reached) }
-    }
 
     var body: some View {
         Group {
@@ -48,7 +44,7 @@ struct ChatView: View {
         }
         .navigationTitle("Chat")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: machineStates, initial: true) { _, _ in
+        .onChange(of: machines, initial: true) { _, _ in
             if let thread = chats.current, machines.contains(where: { $0.name == thread.machine }) {
                 return
             }
@@ -86,55 +82,11 @@ struct ChatView: View {
 
     @ToolbarContentBuilder
     private func controls(_ current: ChatThread) -> some ToolbarContent {
-        let currentMachine = machines.first { $0.name == current.machine }
-        let reached = currentMachine?.reached
-        let hostColor = reached?.hostLabelColor(online: Palette.mute) ?? Palette.mute
         ToolbarItem(placement: .topBarLeading) {
             history(current)
         }
         ToolbarItem(placement: .principal) {
-            Menu {
-                HarnessPicker(
-                    selection: Binding(
-                        get: { current.harness },
-                        set: { pick(current.machine, $0) }
-                    ))
-                MachineReachabilityPicker(
-                    machines: machines,
-                    selection: Binding(
-                        get: { current.machine },
-                        set: { pick($0, current.harness) }
-                    )
-                )
-            } label: {
-                VStack(spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(current.harness.title).font(.headline)
-                        Image(systemName: "chevron.down").font(.caption2).accessibilityHidden(true)
-                    }
-                    HStack(spacing: 4) {
-                        if let reached, !reached.isReached {
-                            Image(systemName: reached.toolbarIndicatorSymbol)
-                                .font(.caption2)
-                                .foregroundStyle(reached.toolbarIndicatorColor)
-                                .accessibilityHidden(true)
-                        }
-                        Text(current.machine).font(.caption).foregroundStyle(hostColor)
-                    }
-                }
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(Palette.text)
-                .touchTarget()
-            }
-            .accessibilityLabel("Choose agent and machine")
-            .accessibilityValue(
-                MachineReachability.selectorAccessibilityValue(
-                    prefix: current.harness.title,
-                    host: current.machine,
-                    reached: reached
-                )
-            )
+            ChatHostMenu(current: current, machines: machines, pick: pick)
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button("New chat", systemImage: "square.and.pencil") {
@@ -175,7 +127,7 @@ struct ChatView: View {
 
 private struct ChatTranscript: View {
     let thread: ChatThread
-    let machines: [Machine]
+    let machines: [MachineReach]
     let pick: (String, Harness) -> Void
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var phase
@@ -243,11 +195,10 @@ private struct ChatTranscript: View {
         .refreshable { await luned.refresh() }
         .background(Palette.ink.ignoresSafeArea())
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let machine = activeMachine, !machine.reached.isReached {
+            if let away = activeMachine?.away {
                 OfflineHostBanner(
-                    machine: machine,
-                    switchTarget: alternateOnlineHost,
-                    onSwitch: { pick($0, thread.harness) }
+                    away: away,
+                    switchAction: switchAction
                 )
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
@@ -289,12 +240,16 @@ private struct ChatTranscript: View {
         }
     }
 
-    private var activeMachine: Machine? {
+    private var activeMachine: MachineReach? {
         machines.first { $0.name == thread.machine }
     }
 
-    private var alternateOnlineHost: String? {
-        MachineReachability.alternateOnlineHost(in: machines, excluding: thread.machine)
+    private var switchAction: HostSwitchAction? {
+        guard
+            let target = MachineReachability.alternateOnlineHost(
+                in: machines, excluding: thread.machine)
+        else { return nil }
+        return HostSwitchAction(target: target) { pick(target, thread.harness) }
     }
 
     private var waiting: Bool { thread.busy && !thread.outbox.locked }

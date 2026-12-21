@@ -16,7 +16,7 @@ final class Luned {
     private(set) var hasModel = false
     private(set) var waitingBadgeCount = 0
     private(set) var flowsBadgeCount = 0
-    private(set) var machineNames: [String] = []
+    private(set) var machineReaches: [MachineReach] = []
     private let defaults: UserDefaults
     private let visitsPersistence: VisitsPersistence
     private let gatherCompute: @Sendable (GatherInput) -> Model?
@@ -257,7 +257,7 @@ extension Luned {
         assignIfChanged(
             &waitingBadgeCount, (next?.needs.count ?? 0) + (next?.inbox.count { $0.waits } ?? 0))
         assignIfChanged(&flowsBadgeCount, next?.flows.count { $0.flow.state.waits() } ?? 0)
-        assignIfChanged(&machineNames, next?.machines.map(\.name) ?? [])
+        assignIfChanged(&machineReaches, next?.machines.map(MachineReach.init) ?? [])
     }
 
     private func gatherNow() {

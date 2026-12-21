@@ -2,27 +2,6 @@ import GameController
 import LunePhone
 import SwiftUI
 
-nonisolated private final class Listener {
-    var listening: Task<Void, Never>?
-    var sending: Task<Void, Never>?
-
-    func cancelAll() {
-        listening?.cancel()
-        listening = nil
-        sending?.cancel()
-        sending = nil
-    }
-
-    deinit {
-        cancelAll()
-    }
-}
-
-private enum TalkPollKey: Equatable {
-    case inactive
-    case active(machine: String?, epoch: UInt64, reached: Bool, retryCount: UInt64)
-}
-
 struct AskView: View {
     let place: AskPlace
     let opening: Opening?
@@ -40,35 +19,21 @@ struct AskView: View {
     @State private var asking: Asking?
     @State private var resending = false
     @State private var pendingEdit: String?
-    @State private var listener = Listener()
+    @State private var listener = AskListener()
     @FocusState private var typing: Bool
 
     var body: some View {
         MoonList {
-            if let machine = activeMachineModel, !machine.reached.isReached {
+            if let away = activeMachineReach?.away {
                 Section {
-                    OfflineHostBanner(
-                        machine: machine,
-                        switchTarget: place.isTalk ? alternateOnlineHost : nil,
-                        onSwitch: place.isTalk ? { selectedHost = $0 } : nil,
-                        framed: false
-                    )
+                    OfflineHostBanner(away: away, switchAction: talkSwitchAction, style: .inline)
                 }
             }
             if place.isTalk {
-                TalkBriefContent(
-                    status: briefStatus,
-                    retry: retryBrief
-                )
+                TalkBriefContent(status: briefStatus, retry: retryBrief)
             }
             if showEmptyHint {
-                Text(
-                    place.isTalk
-                        ? "Talk to lune"
-                        : (place.cwd.map { "Claude answers in \($0)" }
-                            ?? "Claude answers in your home folder")
-                )
-                .foregroundStyle(Palette.mute)
+                Text(place.emptyHint).foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
                 TurnSection(turn: turn, retry: retrying(turn), edit: editing(turn))
@@ -89,10 +54,10 @@ struct AskView: View {
         .navigationTitle(place.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if place.isTalk, talkMachines.count > 1, let current = activeMachine {
+            if place.isTalk, machines.count > 1, let current = activeMachine {
                 ToolbarItem(placement: .topBarTrailing) {
                     TalkHostMenu(
-                        machines: talkMachines,
+                        machines: machines,
                         current: current,
                         select: { selectedHost = $0 }
                     )
@@ -132,11 +97,15 @@ struct AskView: View {
         .onChange(of: busy) { _, active in
             if active { dictation.stop() }
         }
+        .onChange(of: machines, initial: true) { _, _ in
+            latchTalkHost()
+        }
         .onChange(of: activeMachine) { _, _ in
             resetForHostChange()
         }
         .refreshable {
-            if activeMachineModel?.reached.isReached != true {
+            let isReached = activeMachineReach?.isReached ?? false
+            if !isReached {
                 await luned.refresh()
             }
             if place.isTalk {
@@ -155,27 +124,29 @@ struct AskView: View {
 }
 
 extension AskView {
-    private var talkMachines: [Machine] {
-        luned.model?.machines ?? []
+    private var machines: [MachineReach] {
+        luned.machineReaches
     }
 
     private var activeMachine: String? {
         guard place.isTalk else { return place.machine }
         return MachineReachability.preferredHost(
-            in: talkMachines,
+            in: machines,
             selected: selectedHost,
             fallback: place.machine
         )
     }
 
-    private var activeMachineModel: Machine? {
+    private var activeMachineReach: MachineReach? {
         guard let name = activeMachine else { return nil }
-        return talkMachines.first { $0.name == name }
+        return machines.first { $0.name == name }
     }
 
-    private var alternateOnlineHost: String? {
-        guard let name = activeMachine else { return nil }
-        return MachineReachability.alternateOnlineHost(in: talkMachines, excluding: name)
+    private var talkSwitchAction: HostSwitchAction? {
+        guard place.isTalk, let name = activeMachine,
+            let target = MachineReachability.alternateOnlineHost(in: machines, excluding: name)
+        else { return nil }
+        return HostSwitchAction(target: target) { selectedHost = target }
     }
 
     private var busy: Bool {
@@ -189,9 +160,15 @@ extension AskView {
     private var talkPollKey: TalkPollKey {
         guard place.isTalk, scenePhase == .active else { return .inactive }
         let machine = activeMachine
-        let reached = activeMachineModel?.reached.isReached == true
+        let reached = activeMachineReach?.isReached ?? false
         return .active(
             machine: machine, epoch: hostEpoch, reached: reached, retryCount: briefRetryCount)
+    }
+
+    private func latchTalkHost() {
+        guard place.isTalk else { return }
+        let resolved = activeMachine
+        if selectedHost != resolved { selectedHost = resolved }
     }
 
     private func retryBrief() {
@@ -204,14 +181,14 @@ extension AskView {
     private func resetForHostChange() {
         guard place.isTalk else { return }
         hostEpoch &+= 1
-        if selectedHost != activeMachine { selectedHost = nil }
+        if selectedHost != activeMachine { selectedHost = activeMachine }
         dictation.stop()
         dictation.clearNotice()
         listener.cancelAll()
         asking = nil
         resending = false
         pendingEdit = nil
-        let draft = outbox.unsentDraft
+        let draft = outbox.typed
         let nextOutbox = Outbox()
         nextOutbox.typed = draft
         outbox = nextOutbox
