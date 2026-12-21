@@ -20799,7 +20799,7 @@ mod tests {
     #[test]
     fn take_over_notice_names_the_step_and_skill() {
         let summary =
-            |step_number, stage_label: &str, stage_skill: Option<&str>| luned::api::FlowSummary {
+            |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
                 worktree: 1,
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
@@ -20814,8 +20814,7 @@ mod tests {
                 resume_session: None,
                 controls: vec![luned::api::FlowControl::Resume.into()],
                 past_steps: Vec::new(),
-                stage_skill: stage_skill.map(str::to_owned),
-                stage_skills: stage_skill
+                stage_skills: skill
                     .map(|skill| vec![skill.to_owned()])
                     .unwrap_or_default(),
                 status: Some(luned::api::flow_summary::Status::Paused(

@@ -6325,11 +6325,6 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
                 harness: Some(step.ran_on(summary.harness).harness().to_api().into()),
             })
             .collect(),
-        stage_skill: summary
-            .stage_skills
-            .as_ref()
-            .and_then(|skills| skills.single_skill())
-            .map(|skill| skill.as_str().to_owned()),
         stage_skills: summary
             .stage_skills
             .as_ref()
