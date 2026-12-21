@@ -3912,10 +3912,12 @@ enum TurnAccess {
     Taken,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LandPushKind {
-    Standard,
-    Rebase,
+enum LandPush {
+    Standard(PushTurn),
+    Rebase {
+        expected_head: GitOid,
+        turn: TurnTicket,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -8834,13 +8836,26 @@ impl FlowRun {
                 result,
                 now_secs: pushed_at,
             } => {
-                self.on_land_push_finished(LandPushKind::Standard, result, pushed_at, &mut effects);
+                if let FlowPhase::Landing(LandState::Pushing { turn }) = &self.phase {
+                    let push = LandPush::Standard(turn.clone());
+                    self.on_land_push_finished(push, result, pushed_at, &mut effects);
+                }
             }
             FlowEvent::LeasePushFinished {
                 result,
                 now_secs: pushed_at,
             } => {
-                self.on_land_push_finished(LandPushKind::Rebase, result, pushed_at, &mut effects);
+                if let FlowPhase::Landing(LandState::PushingRebase {
+                    expected_head,
+                    turn,
+                }) = &self.phase
+                {
+                    let push = LandPush::Rebase {
+                        expected_head: expected_head.clone(),
+                        turn: turn.clone(),
+                    };
+                    self.on_land_push_finished(push, result, pushed_at, &mut effects);
+                }
             }
             FlowEvent::RemoteHeadReconciled {
                 outcome,
@@ -10181,36 +10196,23 @@ impl FlowRun {
 
     fn on_land_push_finished(
         &mut self,
-        kind: LandPushKind,
+        push: LandPush,
         result: Result<LandingCheckout, String>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
-        let (turn, clears_draft, rebase_head) = match (kind, &self.phase) {
-            (LandPushKind::Standard, FlowPhase::Landing(LandState::Pushing { turn })) => {
-                (turn.clone().into_wait(), true, None)
-            }
-            (
-                LandPushKind::Rebase,
-                FlowPhase::Landing(LandState::PushingRebase {
-                    expected_head,
-                    turn,
-                }),
-            ) => (
-                WaitTurn::Held(turn.clone()),
-                false,
-                Some(expected_head.clone()),
-            ),
-            _ => return,
-        };
         match result {
             Ok(checkout) => {
                 let head = checkout.head.clone();
                 self.local_checkout = Some(checkout);
                 self.batch_pushed_head = None;
-                if clears_draft {
-                    self.opened_draft = None;
-                }
+                let turn = match push {
+                    LandPush::Standard(turn) => {
+                        self.opened_draft = None;
+                        turn.into_wait()
+                    }
+                    LandPush::Rebase { turn, .. } => WaitTurn::Held(turn),
+                };
                 self.wait_for_pr(head, now_secs, turn, effects);
             }
             Err(why) => {
@@ -10222,12 +10224,12 @@ impl FlowRun {
                 } else {
                     (PauseReason::PushFailed, why)
                 };
-                let paused = match rebase_head {
-                    Some(expected_head) => {
+                let paused = match push {
+                    LandPush::Standard(_) => PauseState::bare_restart(reason, detail),
+                    LandPush::Rebase { expected_head, .. } => {
                         let resumes = StoppedResumes::PushRebase { expected_head };
                         PauseState::stopped(reason, detail, resumes)
                     }
-                    None => PauseState::bare_restart(reason, detail),
                 };
                 self.pause(paused, effects, true);
             }
@@ -25017,6 +25019,14 @@ mod tests {
             })
         );
 
+        let waiting = run.clone();
+        let stale = run.handle(FlowEvent::LeasePushFinished {
+            result: Ok(pushed(oid('c'))),
+            now_secs: 2003,
+        });
+        assert_eq!(stale, []);
+        assert_eq!(run, waiting);
+
         let after_push = run.handle_at(
             FlowEvent::PushFinished {
                 result: Ok(pushed(oid('a'))),
@@ -25080,6 +25090,14 @@ mod tests {
                 expected_head: oid('b'),
             })
         );
+
+        let waiting = run.clone();
+        let stale = run.handle(FlowEvent::PushFinished {
+            result: Ok(pushed(oid('c'))),
+            now_secs: 2023,
+        });
+        assert_eq!(stale, []);
+        assert_eq!(run, waiting);
 
         let after_lease = run.handle_at(
             FlowEvent::LeasePushFinished {
