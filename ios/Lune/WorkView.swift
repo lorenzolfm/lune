@@ -65,48 +65,56 @@ struct WorkView: View {
 
     @ViewBuilder
     private var content: some View {
-        if let listing, !listing.hasSelectableItems, request.failure == nil {
-            emptyState(for: listing.listed)
-        } else if let filtered = listing?.filtered(by: searchText),
-            filtered.isFiltering,
-            !filtered.hasMatches,
-            request.failure == nil
-        {
-            ContentUnavailableView.search(text: searchText)
-                .moonlit()
-        } else {
-            MoonList {
-                if case .failed(let failed) = request {
+        MoonList {
+            if case .failed(let failed) = request {
+                Section {
+                    ErrorNotice(failed, retry: { Task { await load() } })
+                }
+            }
+            if let current = listing {
+                if !current.hasSelectableItems {
                     Section {
-                        ErrorNotice(failed, retry: { Task { await load() } })
+                        emptyState(for: current.listed)
+                    }
+                } else if let filtered = current.filtered(by: searchText) {
+                    if case .filtered(let query) = filtered.mode, !filtered.hasMatches {
+                        Section {
+                            ContentUnavailableView.search(text: query)
+                        }
+                    } else {
+                        issuesSection(
+                            filtered.issues,
+                            isFiltering: filtered.isFiltering,
+                            current: current
+                        )
+                        pullsSection(
+                            filtered.pulls,
+                            morePulls: filtered.morePulls,
+                            isFiltering: filtered.isFiltering,
+                            current: current
+                        )
                     }
                 }
-                if let filtered = listing?.filtered(by: searchText) {
-                    issuesSection(filtered.issues, isFiltering: filtered.isFiltering)
-                    pullsSection(
-                        filtered.pulls,
-                        morePulls: filtered.morePulls,
-                        isFiltering: filtered.isFiltering
-                    )
-                } else if case .loading = request {
-                    LabeledProgressView("Loading issues and pull requests")
-                }
+            } else if case .loading = request {
+                LabeledProgressView("Loading issues and pull requests")
             }
         }
     }
 
-    @ViewBuilder
     private func emptyState(for listed: Listed) -> some View {
         switch listed {
         case .unhosted:
-            ContentUnavailableView(
+            return ContentUnavailableView(
                 "No GitHub repository",
                 systemImage: "folder.badge.questionmark",
                 description: Text("\(project.tag.name) has no repository on GitHub.")
             )
-            .moonlit()
-        case .work(let open, _, _):
-            ContentUnavailableView(
+        case .work(let open, let pulls, _):
+            if case .open(let shown, _) = open {
+                assert(shown.isEmpty, "empty state must not render with open issues")
+            }
+            assert(pulls.isEmpty, "empty state must not render with open pull requests")
+            return ContentUnavailableView(
                 "No open work",
                 systemImage: "checkmark.circle",
                 description: Text(
@@ -115,28 +123,32 @@ struct WorkView: View {
                         : "There are no open issues or pull requests in \(project.tag.name)."
                 )
             )
-            .moonlit()
         }
     }
 
-    private func issuesSection(_ open: Issues, isFiltering: Bool) -> some View {
+    private func issuesSection(
+        _ open: Issues,
+        isFiltering: Bool,
+        current: Listing
+    ) -> some View {
         Section("Issues") {
             switch open {
             case .open(let shown, let more):
                 ForEach(shown, id: \.number) { issue in
                     Marking(
-                        number: issue.number,
+                        label: issue.number.label(),
                         title: issue.title,
                         subtitle: nil,
                         badges: issue.badges,
-                        marked: marks(\.issues)
+                        isMarked: current.isSelected(issue: issue.number),
+                        toggle: { _ = listing?.toggle(issue: issue.number) }
                     )
                 }
                 if shown.isEmpty {
                     Text(isFiltering ? "No matching issues" : "No open issues")
                         .foregroundStyle(Palette.mute)
                 }
-                if more, !isFiltering {
+                if more {
                     Text(
                         shown.count == 1
                             ? "Showing 1 open issue; more are on GitHub."
@@ -154,24 +166,26 @@ struct WorkView: View {
     private func pullsSection(
         _ shownPulls: [LunePhone.Pull],
         morePulls: Bool,
-        isFiltering: Bool
+        isFiltering: Bool,
+        current: Listing
     ) -> some View {
         Section("Pull requests") {
             ForEach(shownPulls, id: \.number) { pull in
                 let author = pull.author.map { " by \($0)" } ?? ""
                 Marking(
-                    number: pull.number,
+                    label: pull.number.label(),
                     title: pull.title,
                     subtitle: "\(pull.branch)\(author)",
                     badges: pull.badges,
-                    marked: marks(\.pulls)
+                    isMarked: current.isSelected(pull: pull.number),
+                    toggle: { _ = listing?.toggle(pull: pull.number) }
                 )
             }
             if shownPulls.isEmpty {
                 Text(isFiltering ? "No matching pull requests" : "No open pull requests")
                     .foregroundStyle(Palette.mute)
             }
-            if morePulls, !isFiltering {
+            if morePulls {
                 Text(
                     shownPulls.count == 1
                         ? "Showing 1 open pull request; more are on GitHub."
@@ -183,19 +197,15 @@ struct WorkView: View {
         }
     }
 
-    private func marks<Number: Hashable>(
-        _ kind: WritableKeyPath<Listing, Set<Number>>
-    ) -> Binding<Set<Number>> {
-        Binding(
-            get: { listing?[keyPath: kind] ?? [] },
-            set: { listing?[keyPath: kind] = $0 })
-    }
-
     private func load() async {
         if case .loading = request { return }
         request = .loading
         do {
             let listed = try await luned.work(on: machine, project: project.tag.id)
+            guard !Task.isCancelled else {
+                request = .idle
+                return
+            }
             let updated = Listing(listed, keeping: listing)
             listing = updated
             if !updated.hasSelectableItems {
@@ -203,6 +213,10 @@ struct WorkView: View {
             }
             request = .idle
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else {
+                request = .idle
+                return
+            }
             request = .failed(reason(error))
         }
     }
@@ -249,18 +263,16 @@ private struct TackleBar: View {
     }
 }
 
-private struct Marking<Number: WorkItemNumber>: View {
-    let number: Number
+private struct Marking: View {
+    let label: String
     let title: String
     let subtitle: String?
     let badges: [WorkBadge]
-    @Binding var marked: Set<Number>
+    let isMarked: Bool
+    let toggle: () -> Void
 
     var body: some View {
-        let isMarked = marked.contains(number)
-        Button {
-            marked.formSymmetricDifference([number])
-        } label: {
+        Button(action: toggle) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: isMarked ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(isMarked ? Palette.accent : Palette.mute)
@@ -268,7 +280,7 @@ private struct Marking<Number: WorkItemNumber>: View {
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 6) {
                     AdaptiveStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(number.label())
+                        Text(label)
                             .font(.subheadline.monospaced())
                             .foregroundStyle(Palette.mute)
                             .adaptiveLineLimit(1)

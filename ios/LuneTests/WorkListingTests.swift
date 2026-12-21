@@ -36,7 +36,7 @@ private nonisolated final class FakePullNumber: PullNumber, @unchecked Sendable 
 
     override func raw() -> UInt32 { value }
 
-    override func label() -> String { "#\(value)" }
+    override func label() -> String { "!\(value)" }
 }
 
 @MainActor
@@ -74,18 +74,26 @@ struct WorkListingTests {
         let listing = sampleListing()
         let unfiltered = try #require(listing.filtered(by: "   \n "))
 
+        #expect(unfiltered.mode == .unfiltered)
         #expect(!unfiltered.isFiltering)
+        #expect(unfiltered.query == nil)
         #expect(unfiltered.hasMatches)
         #expect(issueNumbers(in: unfiltered) == [12, 45])
+        #expect(hasMoreIssues(in: unfiltered))
         #expect(unfiltered.pulls.map { $0.number.raw() } == [7, 88])
+        #expect(unfiltered.morePulls)
     }
 
-    @Test func filtersIssuesByNumberTitleAndLabels() throws {
+    @Test func filtersIssuesByNumberTitleAndLabelsAndSuppressesMoreFlag() throws {
         let listing = sampleListing()
 
-        let byNumber = try #require(listing.filtered(by: "#45"))
+        let byNumber = try #require(listing.filtered(by: "  #45  "))
+        #expect(byNumber.mode == .filtered(query: "#45"))
         #expect(byNumber.isFiltering)
+        #expect(byNumber.query == "#45")
         #expect(issueNumbers(in: byNumber) == [45])
+        #expect(!hasMoreIssues(in: byNumber))
+        #expect(!byNumber.morePulls)
         #expect(byNumber.pulls.isEmpty)
 
         let byRawNumber = try #require(listing.filtered(by: "12"))
@@ -100,6 +108,10 @@ struct WorkListingTests {
 
     @Test func filtersPullsByNumberTitleBranchAuthorAndBadges() throws {
         let listing = sampleListing()
+
+        let byLabel = try #require(listing.filtered(by: "!88"))
+        #expect(byLabel.pulls.map { $0.number.raw() } == [88])
+        #expect(issueNumbers(in: byLabel).isEmpty)
 
         let byNumber = try #require(listing.filtered(by: "88"))
         #expect(byNumber.pulls.map { $0.number.raw() } == [88])
@@ -129,34 +141,84 @@ struct WorkListingTests {
         #expect(issueNumbers(in: matched).isEmpty)
 
         let unmatched = try #require(listing.filtered(by: "maria conflicts"))
+        #expect(unmatched.mode == .filtered(query: "maria conflicts"))
         #expect(unmatched.isFiltering)
         #expect(!unmatched.hasMatches)
         #expect(issueNumbers(in: unmatched).isEmpty)
         #expect(unmatched.pulls.isEmpty)
     }
 
-    @Test func selectionPreservesCheckedItemsAndClearsAllAtOnce() {
-        var selection = WorkSelection<UInt32, UInt32>(issues: [12, 45], pulls: [7])
-        #expect(selection.selectedCount == 3)
+    @Test func oversizedQueryWithManyTermsStaysBounded() throws {
+        let listing = sampleListing()
+        let repeated = Array(repeating: "a", count: 120).joined(separator: " ") + "   "
 
-        let kept = selection.intersecting(issues: [45, 99], pulls: [7, 88])
-        #expect(kept.issues == [45])
-        #expect(kept.pulls == [7])
-        #expect(kept.selectedCount == 2)
-
-        selection.clear()
-        #expect(selection.issues.isEmpty)
-        #expect(selection.pulls.isEmpty)
-        #expect(selection.selectedCount == 0)
+        let result = try #require(listing.filtered(by: repeated))
+        #expect(result.isFiltering)
+        #expect(!result.hasMatches)
     }
 
-    @Test func listingClearResetsSelectionAndMarked() {
+    @Test func listingTogglesFormatsMarkedPreservesValidSelectionAndClears() throws {
         var listing = sampleListing()
+        let issue45 = FakeIssueNumber(45)
+        let issue12 = FakeIssueNumber(12)
+        let pull7 = FakePullNumber(7)
+
+        #expect(listing.toggle(issue: issue45))
+        #expect(listing.toggle(issue: issue12))
+        #expect(listing.toggle(pull: pull7))
+        #expect(listing.selectedCount == 3)
+        #expect(listing.isSelected(issue: issue12))
+        #expect(listing.isSelected(issue: issue45))
+        #expect(listing.isSelected(pull: pull7))
+
+        let marked = try #require(listing.marked)
+        #expect(marked.issues.map { $0.raw() } == [12, 45])
+        #expect(marked.pulls.map { $0.raw() } == [7])
+        #expect(marked.asked == "Tackle #12, #45, !7")
+
+        let refreshed = Listing(
+            .work(
+                issues: .open(issues: [sampleIssues()[1]], more: false),
+                pulls: [samplePulls()[0]],
+                morePulls: false
+            ),
+            keeping: listing
+        )
+        #expect(refreshed.selectedCount == 2)
+        #expect(!refreshed.isSelected(issue: issue12))
+        #expect(refreshed.isSelected(issue: issue45))
+        #expect(refreshed.isSelected(pull: pull7))
+
+        let unhosted = Listing(.unhosted, keeping: listing)
+        #expect(unhosted.selectedCount == 0)
+        #expect(unhosted.marked == nil)
+
         listing.clear()
-        #expect(listing.issues.isEmpty)
-        #expect(listing.pulls.isEmpty)
+        #expect(listing.selectedCount == 0)
+        #expect(!listing.isSelected(issue: issue12))
+        #expect(!listing.isSelected(issue: issue45))
+        #expect(!listing.isSelected(pull: pull7))
+        #expect(listing.marked == nil)
+    }
+
+    @Test func listingRejectsTogglingItemsAbsentFromListed() {
+        var listing = sampleListing()
+        #expect(!listing.toggle(issue: FakeIssueNumber(999)))
+        #expect(!listing.toggle(pull: FakePullNumber(999)))
         #expect(listing.selectedCount == 0)
         #expect(listing.marked == nil)
+
+        var unhosted = Listing(.unhosted, keeping: nil)
+        #expect(!unhosted.toggle(issue: FakeIssueNumber(12)))
+        #expect(!unhosted.toggle(pull: FakePullNumber(7)))
+        #expect(unhosted.selectedCount == 0)
+
+        var issuesOff = Listing(
+            .work(issues: .off, pulls: samplePulls(), morePulls: false),
+            keeping: nil
+        )
+        #expect(!issuesOff.toggle(issue: FakeIssueNumber(12)))
+        #expect(issuesOff.selectedCount == 0)
     }
 
     private func sampleListing() -> Listing {
@@ -164,7 +226,7 @@ struct WorkListingTests {
             .work(
                 issues: .open(issues: sampleIssues(), more: true),
                 pulls: samplePulls(),
-                morePulls: false
+                morePulls: true
             ),
             keeping: nil
         )
@@ -209,5 +271,10 @@ struct WorkListingTests {
     private func issueNumbers(in filtered: FilteredWork) -> [UInt32] {
         guard case .open(let shown, _) = filtered.issues else { return [] }
         return shown.map { $0.number.raw() }
+    }
+
+    private func hasMoreIssues(in filtered: FilteredWork) -> Bool {
+        guard case .open(_, let more) = filtered.issues else { return false }
+        return more
     }
 }
