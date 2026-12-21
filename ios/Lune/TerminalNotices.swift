@@ -3,25 +3,39 @@ import SwiftUI
 struct SizeNotice: View {
     let notice: String
     let fitPhone: () -> Void
+    let dismiss: () -> Void
 
-    init(_ notice: String, fitPhone: @escaping () -> Void) {
+    init(_ notice: String, fitPhone: @escaping () -> Void, dismiss: @escaping () -> Void) {
         self.notice = notice
         self.fitPhone = fitPhone
+        self.dismiss = dismiss
     }
 
     var body: some View {
-        HStack {
+        AdaptiveRowHeader(alignment: .center) {
             Text(notice)
                 .font(.caption)
                 .foregroundStyle(Palette.mute)
-            Spacer()
-            Button(action: fitPhone) {
-                Text("Fit phone")
-                    .font(.caption.bold())
-                    .touchTarget()
+                .fixedSize(horizontal: false, vertical: true)
+        } trailing: {
+            AdaptiveStack(alignment: .center, spacing: 8) {
+                Button(action: fitPhone) {
+                    Text("Fit phone")
+                        .font(.caption.bold())
+                        .touchTarget()
+                }
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Palette.mute)
+                        .accessibilityLabel("Dismiss notice")
+                        .touchTarget()
+                }
             }
+            .buttonStyle(.borderless)
         }
         .padding(.horizontal)
+        .padding(.vertical, 4)
         .background(Palette.surface)
     }
 }
@@ -55,14 +69,14 @@ struct ReconnectNotice: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        AdaptiveRowHeader(alignment: .center) {
             Label(reason, systemImage: "exclamationmark.triangle")
                 .font(.caption)
                 .foregroundStyle(Palette.red)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Disconnected: \(reason)")
+        } trailing: {
             Button(action: retry) {
                 Text("Retry")
                     .font(.caption.bold())
