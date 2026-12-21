@@ -28,14 +28,30 @@ extension FlowEntry {
     }
 }
 
+func staleOfflineFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {
+    switch (hasStaleFlows, hasStaleOvernight) {
+    case (true, true):
+        "Flows and overnight queues from offline machines may be out of date until they reconnect."
+    case (true, false):
+        "Flows from offline machines may be out of date until they reconnect."
+    case (false, true):
+        "Overnight queues from offline machines may be out of date until they reconnect."
+    case (false, false):
+        nil
+    }
+}
+
 struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
     @State private var flowCoordinator = FlowControlCoordinator()
+    @State private var confirmation: DestructiveConfirmation?
     @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
     @State private var overnightQueues: [String: OvernightQueue] = [:]
+    @State private var overnightErrors: [String: String] = [:]
+    @State private var loadingOvernight: Set<String> = []
     @State private var overnightChanges: [String: Int] = [:]
     @State private var busyOvernight: Set<OvernightOrderKey> = []
     @State private var pruningOvernight: Set<String> = []
@@ -48,23 +64,32 @@ struct FlowsView: View {
                 guard entry.group == .done, let since = entry.flow.since else { return true }
                 return clock.date.timeIntervalSince(since) <= 86_400
             }
-            let hasStaleFlows = visible.contains { entry in
-                away.contains { $0.name == entry.machine }
-            }
             let groups = Dictionary(grouping: visible, by: \.group)
             let overnight = model.machines.compactMap { machine in
                 overnightQueues[machine.name].map {
                     OvernightQueueEntry(machine: machine.name, queue: $0)
                 }
             }.filter(\.hasContent)
+            let overnightFailures = model.machines.filter(\.reached.isReached).compactMap {
+                machine in
+                overnightErrors[machine.name].map {
+                    OvernightQueueFailure(machine: machine.name, message: $0)
+                }
+            }
+            let hasStaleFlows = visible.contains { entry in
+                away.contains { $0.name == entry.machine }
+            }
+            let hasStaleOvernight = overnight.contains { entry in
+                away.contains { $0.name == entry.machine }
+            }
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
-                    staleFooter: hasStaleFlows
-                        ? "Flows from offline machines may be out of date until they reconnect."
-                        : nil
+                    staleFooter: staleOfflineFooter(
+                        hasStaleFlows: hasStaleFlows,
+                        hasStaleOvernight: hasStaleOvernight)
                 )
-                if visible.isEmpty && overnight.isEmpty {
+                if visible.isEmpty && overnight.isEmpty && overnightFailures.isEmpty {
                     Section {
                         ContentUnavailableView {
                             if away.isEmpty {
@@ -109,10 +134,27 @@ struct FlowsView: View {
                 }
                 OvernightQueueSection(
                     entries: overnight,
+                    failures: overnightFailures,
+                    loadingMachines: loadingOvernight,
                     busyOrders: busyOvernight,
                     pruningMachines: pruningOvernight,
-                    onRemove: { machine, order in removeOvernight(order, on: machine) },
-                    onPrune: { machine in pruneOvernight(on: machine) }
+                    onRemove: { machine, order in
+                        guard order.state != .starting else { return }
+                        confirmation = .removeOvernightOrder(
+                            "#\(order.issueNumber) · \(order.repository)",
+                            on: machine
+                        ) {
+                            removeOvernight(order, on: machine)
+                        }
+                    },
+                    onPrune: { machine, count in
+                        confirmation = .clearOvernightOrders(count: count, on: machine) {
+                            pruneOvernight(on: machine)
+                        }
+                    },
+                    onRetry: { machine in
+                        Task { await loadOvernightQueue(on: machine) }
+                    }
                 )
             }
             .refreshable {
@@ -125,6 +167,7 @@ struct FlowsView: View {
         .task(id: reachedMachines) {
             await loadOvernightQueues()
         }
+        .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
             feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
@@ -154,12 +197,24 @@ struct FlowsView: View {
     }
 
     private func loadOvernightQueue(on machine: String) async {
+        guard loadingOvernight.insert(machine).inserted else { return }
+        defer { loadingOvernight.remove(machine) }
         let changes = overnightChanges[machine]
-        guard let queue = try? await luned.overnightQueue(on: machine) else { return }
-        guard !Task.isCancelled, overnightChanges[machine] == changes else { return }
-        let previous = overnightQueues[machine]
-        overnightQueues[machine] = queue
-        announceOvernightChanges(on: machine, from: previous, to: queue)
+        do {
+            let queue = try await luned.overnightQueue(on: machine)
+            guard !Task.isCancelled, overnightChanges[machine] == changes else { return }
+            overnightErrors.removeValue(forKey: machine)
+            if let queue {
+                let previous = overnightQueues[machine]
+                overnightQueues[machine] = queue
+                announceOvernightChanges(on: machine, from: previous, to: queue)
+            } else {
+                overnightQueues.removeValue(forKey: machine)
+            }
+        } catch {
+            guard !Task.isCancelled, overnightChanges[machine] == changes else { return }
+            overnightErrors[machine] = reason(error)
+        }
     }
 
     private func changeOvernightQueue(
@@ -171,6 +226,7 @@ struct FlowsView: View {
             let queue = try await luned.changeOvernightQueue(on: machine, change)
             let previous = overnightQueues[machine]
             overnightChanges[machine, default: 0] += 1
+            overnightErrors.removeValue(forKey: machine)
             overnightQueues[machine] = queue
             announcements.post(completed)
             announceOvernightChanges(on: machine, from: previous, to: queue)

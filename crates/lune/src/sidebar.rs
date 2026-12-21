@@ -90,9 +90,9 @@ use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
     self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint,
     InteractiveDid, InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu,
-    MenuId, Origin, PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls,
-    Ran, Rename, ShelvedTerminal, SidebarChord, SweptDid, Top, ViewRow, WaitingMenu, WaitingWants,
-    Watched, WorktreeRow,
+    MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid,
+    Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord, SweptDid, Top, ViewRow,
+    WaitingMenu, WaitingWants, Watched, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
@@ -3131,8 +3131,12 @@ pub enum Asked {
         on: Machine,
         issue: GitHubIssuePage,
     },
-    PruneOvernightQueue {
+    RemoveOvernightOrders {
         on: Machine,
+        issues: Vec<GitHubIssuePage>,
+    },
+    PruneOvernightQueues {
+        machines: Vec<Machine>,
     },
     Pull {
         menu: MenuId,
@@ -4291,7 +4295,7 @@ pub struct SidebarState {
     showing: Showing,
     project_filter: Option<(Machine, ProjectId)>,
     all_reviews: Vec<Arc<SavedReview>>,
-    overnight_queue: Option<OvernightQueueView>,
+    overnight_queues: BTreeMap<Machine, OvernightQueueView>,
     flows: Sheet<FlowItem>,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
@@ -5208,8 +5212,13 @@ impl Sidebar {
         self.edit(|state| state.listed_reviews(saved));
     }
 
-    pub fn overnight_queue_listed(&mut self, queue: OvernightQueueView, wall: SystemTime) {
-        self.edit(|state| state.listed_overnight_queue(queue, wall));
+    pub fn overnight_queue_listed(
+        &mut self,
+        on: Machine,
+        queue: OvernightQueueView,
+        wall: SystemTime,
+    ) {
+        self.edit(|state| state.listed_overnight_queue(on, queue, wall));
     }
 
     #[must_use]
@@ -5687,7 +5696,7 @@ impl SidebarState {
             showing: Showing::Work,
             project_filter: None,
             all_reviews: Vec::new(),
-            overnight_queue: None,
+            overnight_queues: BTreeMap::new(),
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
@@ -7259,12 +7268,12 @@ impl SidebarState {
 
     fn reflow(&mut self, wall: SystemTime) {
         let overnight = self.overnight_shown();
-        self.flows.set_header(
-            overnight
-                .as_ref()
-                .map_or_else(Vec::new, OvernightQueueView::header),
-        );
-        let overnight = overnight.map_or_else(Vec::new, |queue| queue.orders);
+        self.flows
+            .set_header(sections::overnight_headers(&overnight));
+        let overnight: Vec<_> = overnight
+            .into_iter()
+            .flat_map(|(_, queue)| queue.orders)
+            .collect();
         let Some(host) = self.host.as_ref() else {
             self.flows
                 .set(sections::sorted_flow_items(Vec::new(), overnight, wall));
@@ -7408,14 +7417,16 @@ impl SidebarState {
         self.refresh_reviews();
     }
 
-    fn listed_overnight_queue(&mut self, queue: OvernightQueueView, wall: SystemTime) {
-        self.overnight_queue = Some(queue);
+    fn listed_overnight_queue(&mut self, on: Machine, queue: OvernightQueueView, wall: SystemTime) {
+        self.overnight_queues.insert(on, queue);
         self.reflow(wall);
     }
 
-    fn overnight_shown(&self) -> Option<OvernightQueueView> {
-        let mut queue = self.overnight_queue.clone()?;
+    fn overnight_shown(&self) -> Vec<(Machine, OvernightQueueView)> {
         if let Some((on, project)) = &self.project_filter {
+            let Some(mut queue) = self.overnight_queues.get(on).cloned() else {
+                return Vec::new();
+            };
             let seen = self.seen(on);
             let known = seen
                 .as_ref()
@@ -7426,12 +7437,16 @@ impl SidebarState {
                         std::path::Path::new(&order.repo).starts_with(known.dir.as_path())
                     })
             });
+            return vec![(on.clone(), queue)];
         }
-        Some(queue)
+        self.overnight_queues
+            .iter()
+            .map(|(on, queue)| (on.clone(), queue.clone()))
+            .collect()
     }
 
     fn remove_overnight_order(&mut self) -> Asked {
-        let Some(order) = self.flows.lit().and_then(FlowItem::overnight) else {
+        let Some(order) = self.flows.lit().and_then(FlowItem::overnight).cloned() else {
             return Asked::Nothing;
         };
         if order.is_starting() {
@@ -7439,24 +7454,66 @@ impl SidebarState {
             self.notify(Level::Warn, starting);
             return Asked::Nothing;
         }
-        Asked::RemoveOvernightOrder {
-            on: order.on.clone(),
-            issue: order.issue.clone(),
-        }
+        let context = Context::of_machine(order.on.clone(), Origin::Sidebar);
+        let confirm = OvernightConfirm::Remove {
+            on: order.on,
+            issue: order.issue,
+        };
+        let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
+            InteractiveMenu::overnight_confirm(number, context, confirm)
+        });
+        Asked::Nothing
     }
 
     fn clear_left_orders(&mut self) -> Asked {
-        let left = self
-            .overnight_queue
+        let shown = self.overnight_shown();
+        let waiting: Vec<_> = shown
             .iter()
-            .flat_map(|queue| &queue.orders)
-            .find(|order| order.waits());
-        if let Some(order) = left {
-            return Asked::PruneOvernightQueue {
-                on: order.on.clone(),
-            };
+            .flat_map(|(_, queue)| &queue.orders)
+            .filter(|order| order.waits())
+            .cloned()
+            .collect();
+        if waiting.is_empty() {
+            self.notify(Level::Info, "No overnight order needs you".to_owned());
+            return Asked::Nothing;
         }
-        self.notify(Level::Info, "No overnight order needs you".to_owned());
+        let (context_machine, confirm) = if let Some((on, project)) = &self.project_filter {
+            let scope = self
+                .seen(on)
+                .and_then(|seen| seen.projects.iter().find(|it| it.project.id() == *project))
+                .map_or_else(
+                    || "this project".to_owned(),
+                    |known| known.project.listed().name().to_string(),
+                );
+            let issues = waiting.into_iter().map(|order| order.issue).collect();
+            (
+                on.clone(),
+                OvernightConfirm::ClearFiltered {
+                    on: on.clone(),
+                    issues,
+                    scope,
+                },
+            )
+        } else {
+            let mut machines = Vec::new();
+            for order in &waiting {
+                if !machines.contains(&order.on) {
+                    machines.push(order.on.clone());
+                }
+            }
+            let context_machine = machines.first().cloned().unwrap_or_default();
+            (
+                context_machine,
+                OvernightConfirm::Prune {
+                    machines,
+                    count: waiting.len(),
+                },
+            )
+        };
+        let context = Context::of_machine(context_machine, Origin::Sidebar);
+        let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
+            InteractiveMenu::overnight_confirm(number, context, confirm)
+        });
         Asked::Nothing
     }
 
@@ -7636,11 +7693,15 @@ impl SidebarState {
     fn go_section(&mut self) -> Asked {
         match self.showing {
             Showing::Work => Asked::Nothing,
-            Showing::Flows => match self.flows.lit().and_then(FlowItem::flow) {
-                Some(flow) => Asked::Go {
+            Showing::Flows => match self.flows.lit() {
+                Some(FlowItem::Flow(flow)) => Asked::Go {
                     on: flow.on.clone(),
                     place: flow.go.clone(),
                 },
+                Some(FlowItem::Overnight(order)) => Asked::Browse(PageLink::GitHub(Link::issue(
+                    order.issue.repository().clone(),
+                    order.issue.number(),
+                ))),
                 None => Asked::Nothing,
             },
             Showing::Orchestrators => match self.orchestrators.lit() {
@@ -7754,14 +7815,16 @@ impl SidebarState {
                 };
                 match self.showing {
                     Showing::Work => Asked::Take,
-                    Showing::Flows => self
-                        .flows
-                        .pick(shown, width)
-                        .and_then(FlowItem::flow)
-                        .map_or(Asked::Take, |flow| Asked::Show {
+                    Showing::Flows => match self.flows.pick(shown, width) {
+                        Some(FlowItem::Flow(flow)) => Asked::Show {
                             on: flow.on.clone(),
                             place: flow.go.clone(),
-                        }),
+                        },
+                        Some(FlowItem::Overnight(order)) => Asked::Browse(PageLink::GitHub(
+                            Link::issue(order.issue.repository().clone(), order.issue.number()),
+                        )),
+                        None => Asked::Take,
+                    },
                     Showing::Reviews => self
                         .reviews
                         .pick(shown, width)
@@ -9567,7 +9630,14 @@ impl SidebarState {
 
     fn yank_lit(&mut self) -> Asked {
         let link = match self.showing {
-            Showing::Work | Showing::Flows | Showing::Orchestrators => self.row_context().link(),
+            Showing::Work | Showing::Orchestrators => self.row_context().link(),
+            Showing::Flows => match self.flows.lit() {
+                Some(FlowItem::Overnight(order)) => Ok(PageLink::GitHub(Link::issue(
+                    order.issue.repository().clone(),
+                    order.issue.number(),
+                ))),
+                _ => self.row_context().link(),
+            },
             Showing::Reviews => match self.reviews.lit() {
                 Some(review) => {
                     let pr = &review.saved.pr;
@@ -9989,6 +10059,15 @@ impl SidebarState {
     }
 
     fn open_menu(&mut self) -> Asked {
+        if self.showing == Showing::Flows
+            && let Some(order) = self.flows.lit().and_then(FlowItem::overnight).cloned()
+        {
+            let context = self.row_context().with_hands_free(self.hands_free);
+            let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
+                InteractiveMenu::overnight_order(number, context, order)
+            });
+            return Asked::Nothing;
+        }
         let context = self.row_context().with_hands_free(self.hands_free);
         self.open_menu_for(context);
         Asked::Nothing
@@ -10068,9 +10147,15 @@ impl SidebarState {
                 .orchestrators
                 .lit()
                 .and_then(|entry| self.context_at(&entry.on, entry.place()?, Origin::Sidebar)),
-            Showing::Flows => self.flows.lit().and_then(FlowItem::flow).and_then(|flow| {
-                self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
-            }),
+            Showing::Flows => match self.flows.lit() {
+                Some(FlowItem::Flow(flow)) => {
+                    self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
+                }
+                Some(FlowItem::Overnight(order)) => {
+                    Some(Context::of_machine(order.on.clone(), Origin::Sidebar))
+                }
+                None => None,
+            },
             Showing::Reviews => None,
         };
         let context = context.unwrap_or_else(|| {
@@ -11172,6 +11257,11 @@ impl SidebarState {
                 control,
                 harness,
             },
+            Done::RemoveOvernightOrder { on, issue } => Asked::RemoveOvernightOrder { on, issue },
+            Done::RemoveOvernightOrders { on, issues } => {
+                Asked::RemoveOvernightOrders { on, issues }
+            }
+            Done::PruneOvernightQueues { machines } => Asked::PruneOvernightQueues { machines },
             Done::Said(said) => {
                 self.notify(Level::Info, said);
                 Asked::Nothing
@@ -30920,14 +31010,15 @@ mod tests {
         assert!(banner_offline.contains('…'), "{banner_offline}");
     }
 
-    fn overnight_queue(
+    fn overnight_queue_on(
+        on: &Machine,
         orders: &[(&str, u32, sections::OvernightOrderState)],
     ) -> OvernightQueueView {
         OvernightQueueView {
             orders: orders
                 .iter()
                 .map(|(repo, number, state)| sections::OvernightOrderEntry {
-                    on: Machine::Local,
+                    on: on.clone(),
                     repo: (*repo).to_owned(),
                     issue: GitHubIssuePage::parse(&format!(
                         "https://github.com/o/r/issues/{number}"
@@ -30948,41 +31039,110 @@ mod tests {
         }
     }
 
+    fn overnight_queue(
+        orders: &[(&str, u32, sections::OvernightOrderState)],
+    ) -> OvernightQueueView {
+        overnight_queue_on(&Machine::Local, orders)
+    }
+
     #[test]
-    fn overnight_orders_are_drawn_filtered_by_project_and_removed_by_delete_alone() {
+    fn overnight_orders_require_confirmation_scope_bulk_clear_and_support_row_actions() {
         use sections::OvernightOrderState::{Left, Queued, Starting};
         let mut sidebar = fresh();
         sidebar.hear(orchestrator_host());
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "2");
         sidebar.overnight_queue_listed(
+            Machine::Local,
             overnight_queue(&[
                 ("/w/lune/main", 1, Starting),
                 ("/w/lune/main", 2, Queued),
+                ("/w/lune/main", 4, Left("ci failed".to_owned())),
                 ("/w/garimpo/main", 3, Left("night ended".to_owned())),
             ]),
             test_wall(),
         );
         let drawn = drawn_whole(&mut sidebar, 60, 30);
-        for said in ["20:00–08:00", "Overnight queue 3", "o/r #2", "Del remove"] {
+        for said in ["20:00–08:00", "Overnight queue 4", "o/r #2", "Del remove"] {
             assert!(drawn.contains(said), "{said} in {drawn}");
         }
 
         assert_eq!(pressed(&mut sidebar, KeyCode::Delete), Asked::Nothing);
         let _ = pressed(&mut sidebar, KeyCode::Char('j'));
         assert_eq!(pressed(&mut sidebar, KeyCode::Char('x')), Asked::Nothing);
+
+        let expected_issue_2 = GitHubIssuePage::parse("https://github.com/o/r/issues/2").unwrap();
+        let expected_link_2 = PageLink::GitHub(Link::issue(
+            expected_issue_2.repository().clone(),
+            expected_issue_2.number(),
+        ));
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Enter),
+            Asked::Browse(expected_link_2.clone())
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        let menu_drawn = drawn_whole(&mut sidebar, 60, 30);
+        for said in ["o/r #2", "Open issue", "Copy issue URL", "Remove order"] {
+            assert!(menu_drawn.contains(said), "{said} in {menu_drawn}");
+        }
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('y')),
+            Asked::Copy(expected_link_2.clone())
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('o')),
+            Asked::Browse(expected_link_2)
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char(' ')), Asked::Nothing);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('d')), Asked::Nothing);
+        let menu_confirm = drawn_whole(&mut sidebar, 60, 30);
+        assert!(menu_confirm.contains("o/r #2"), "{menu_confirm}");
+        assert_eq!(pressed(&mut sidebar, KeyCode::Backspace), Asked::Nothing);
+        let back_to_menu = drawn_whole(&mut sidebar, 60, 30);
+        assert!(back_to_menu.contains("Open issue"), "{back_to_menu}");
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('d')), Asked::Nothing);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('y')),
+            Asked::RemoveOvernightOrder {
+                on: Machine::Local,
+                issue: expected_issue_2.clone(),
+            }
+        );
+
         for key in [KeyCode::Delete, KeyCode::Backspace] {
+            assert_eq!(pressed(&mut sidebar, key), Asked::Nothing);
+            let confirm_drawn = drawn_whole(&mut sidebar, 60, 30);
+            assert!(confirm_drawn.contains("o/r #2"), "{confirm_drawn}");
+            assert_eq!(pressed(&mut sidebar, KeyCode::Esc), Asked::Nothing);
+
+            assert_eq!(pressed(&mut sidebar, key), Asked::Nothing);
             assert_eq!(
-                pressed(&mut sidebar, key),
+                pressed(&mut sidebar, KeyCode::Char('y')),
                 Asked::RemoveOvernightOrder {
                     on: Machine::Local,
-                    issue: GitHubIssuePage::parse("https://github.com/o/r/issues/2").unwrap(),
+                    issue: expected_issue_2.clone(),
                 }
             );
         }
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('P')), Asked::Nothing);
+        let clear_confirm = drawn_whole(&mut sidebar, 60, 30);
+        assert!(
+            clear_confirm.contains("2 overnight orders"),
+            "{clear_confirm}"
+        );
+        assert_eq!(pressed(&mut sidebar, KeyCode::Esc), Asked::Nothing);
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('P')), Asked::Nothing);
         assert_eq!(
-            pressed(&mut sidebar, KeyCode::Char('P')),
-            Asked::PruneOvernightQueue { on: Machine::Local }
+            pressed(&mut sidebar, KeyCode::Char('y')),
+            Asked::PruneOvernightQueues {
+                machines: vec![Machine::Local],
+            }
         );
 
         sidebar.filter_project(Machine::Local, ProjectId::of(20).unwrap(), test_wall());
@@ -30995,8 +31155,23 @@ mod tests {
                 .map(|order| order.issue.number().get().get())
                 .collect()
         };
-        assert_eq!(numbers(&sidebar), [1, 2]);
-        assert_eq!(sidebar.section_counts().flows, 0);
+        assert_eq!(numbers(&sidebar), [1, 2, 4]);
+        assert_eq!(sidebar.section_counts().flows, 1);
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('P')), Asked::Nothing);
+        let filtered_confirm = drawn_whole(&mut sidebar, 60, 30);
+        assert!(
+            filtered_confirm.contains("1 overnight order"),
+            "{filtered_confirm}"
+        );
+        assert!(filtered_confirm.contains("lune"), "{filtered_confirm}");
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('y')),
+            Asked::RemoveOvernightOrders {
+                on: Machine::Local,
+                issues: vec![GitHubIssuePage::parse("https://github.com/o/r/issues/4").unwrap()],
+            }
+        );
     }
 
     #[test]

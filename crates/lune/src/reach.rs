@@ -739,9 +739,16 @@ impl Luned {
         &mut self,
         issue: &GitHubIssuePage,
     ) -> Result<luned::api::RemoveOvernightQueueResponse, String> {
+        self.remove_overnight_orders(std::slice::from_ref(issue))
+    }
+
+    pub fn remove_overnight_orders(
+        &mut self,
+        issues: &[GitHubIssuePage],
+    ) -> Result<luned::api::RemoveOvernightQueueResponse, String> {
         let request = luned::api::RemoveOvernightQueueRequest {
             on: self.asked_on(),
-            issue_urls: vec![issue.url().to_owned()],
+            issue_urls: issues.iter().map(|issue| issue.url().to_owned()).collect(),
         };
         self.ask(|daemon, patience| async move {
             daemon.remove_overnight_queue(patience, request).await

@@ -14,7 +14,7 @@ use lune_domain::projects::{
     self, Argv, Arranged, CloseTarget, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::{FlowRow, NonTerminalKind};
-use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
+use lune_protocol::github::{self, GitHubIssuePage, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::keys::SingleKeyShortcuts;
@@ -47,7 +47,7 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
-use crate::sections::{CLEAR_LEFT_ORDERS, Section, Showing};
+use crate::sections::{CLEAR_LEFT_ORDERS, OvernightOrderEntry, Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -3863,6 +3863,17 @@ pub enum Done {
         control: FlowControl,
         harness: Option<FlowHarness>,
     },
+    RemoveOvernightOrder {
+        on: Machine,
+        issue: GitHubIssuePage,
+    },
+    RemoveOvernightOrders {
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
+    },
+    PruneOvernightQueues {
+        machines: Vec<Machine>,
+    },
     Said(String),
     Warned(String),
     Rename(Machine, Rename),
@@ -4269,6 +4280,103 @@ fn launch_option_line(key: char, label: &str, value: &str, inner: usize) -> Line
     ])
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OvernightConfirm {
+    Remove {
+        on: Machine,
+        issue: GitHubIssuePage,
+    },
+    ClearFiltered {
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
+        scope: String,
+    },
+    Prune {
+        machines: Vec<Machine>,
+        count: usize,
+    },
+}
+
+impl OvernightConfirm {
+    fn title(&self) -> &'static str {
+        match self {
+            OvernightConfirm::Remove { .. } => "Remove overnight order",
+            OvernightConfirm::ClearFiltered { .. } | OvernightConfirm::Prune { .. } => {
+                "Clear overnight orders"
+            }
+        }
+    }
+
+    fn right(&self) -> String {
+        match self {
+            OvernightConfirm::Remove { on, .. } | OvernightConfirm::ClearFiltered { on, .. } => on
+                .destination()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            OvernightConfirm::Prune { machines, .. } => match machines.as_slice() {
+                [on] => on
+                    .destination()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            },
+        }
+    }
+
+    fn prompt(&self) -> String {
+        match self {
+            OvernightConfirm::Remove { on, issue } => {
+                let name = format!("{} #{}", issue.repository(), issue.number().get());
+                match on.destination() {
+                    Some(dest) => format!("Remove {name} from {dest}'s overnight queue?"),
+                    None => format!("Remove {name} from the overnight queue?"),
+                }
+            }
+            OvernightConfirm::ClearFiltered { on, issues, scope } => {
+                let count = issues.len();
+                let noun = if count == 1 { "order" } else { "orders" };
+                match on.destination() {
+                    Some(dest) => {
+                        format!(
+                            "Clear {count} overnight {noun} that need you in {scope} on {dest}?"
+                        )
+                    }
+                    None => format!("Clear {count} overnight {noun} that need you in {scope}?"),
+                }
+            }
+            OvernightConfirm::Prune { machines, count } => {
+                let noun = if *count == 1 { "order" } else { "orders" };
+                match machines.as_slice() {
+                    [on] => match on.destination() {
+                        Some(dest) => {
+                            format!("Clear {count} overnight {noun} that need you on {dest}?")
+                        }
+                        None => format!("Clear {count} overnight {noun} that need you?"),
+                    },
+                    many => format!(
+                        "Clear {count} overnight {noun} that need you across {} machines?",
+                        many.len()
+                    ),
+                }
+            }
+        }
+    }
+
+    fn done(self) -> Done {
+        match self {
+            OvernightConfirm::Remove { on, issue } => Done::RemoveOvernightOrder { on, issue },
+            OvernightConfirm::ClearFiltered { on, issues, .. } => {
+                Done::RemoveOvernightOrders { on, issues }
+            }
+            OvernightConfirm::Prune { machines, .. } => Done::PruneOvernightQueues { machines },
+        }
+    }
+}
+
+fn overnight_issue_link(issue: &GitHubIssuePage) -> PageLink {
+    PageLink::GitHub(Link::issue(issue.repository().clone(), issue.number()))
+}
+
 enum InteractiveStage {
     Choosing(Keys),
     NewAgent {
@@ -4305,6 +4413,13 @@ enum InteractiveStage {
         worktree: WorktreeId,
         action: FlowHarnessAction,
         state: FlowHarnessState,
+    },
+    OvernightOrder {
+        order: OvernightOrderEntry,
+    },
+    OvernightConfirm {
+        confirm: OvernightConfirm,
+        back: Option<OvernightOrderEntry>,
     },
 }
 
@@ -4490,6 +4605,37 @@ impl InteractiveMenu {
     }
 
     #[must_use]
+    pub fn overnight_order(
+        number: MenuId,
+        context: Context,
+        order: OvernightOrderEntry,
+    ) -> InteractiveMenu {
+        InteractiveMenu {
+            number,
+            context,
+            stage: InteractiveStage::OvernightOrder { order },
+            skills_asked: None,
+        }
+    }
+
+    #[must_use]
+    pub fn overnight_confirm(
+        number: MenuId,
+        context: Context,
+        confirm: OvernightConfirm,
+    ) -> InteractiveMenu {
+        InteractiveMenu {
+            number,
+            context,
+            stage: InteractiveStage::OvernightConfirm {
+                confirm,
+                back: None,
+            },
+            skills_asked: None,
+        }
+    }
+
+    #[must_use]
     pub fn choosing_from(mut self, choices: LaunchChoices) -> InteractiveMenu {
         if let InteractiveStage::PullChoosing { launch, .. } = &mut self.stage {
             *launch = LaunchForm::new(choices);
@@ -4525,7 +4671,9 @@ impl InteractiveMenu {
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Typing { .. }
             | InteractiveStage::Skills { .. }
-            | InteractiveStage::FlowHarness { .. } => None,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm { .. } => None,
         }
     }
 
@@ -4539,7 +4687,9 @@ impl InteractiveMenu {
             | InteractiveStage::Swept { .. }
             | InteractiveStage::Typing { .. }
             | InteractiveStage::Skills { .. }
-            | InteractiveStage::FlowHarness { .. } => None,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm { .. } => None,
         }
     }
 
@@ -4558,7 +4708,9 @@ impl InteractiveMenu {
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
-            | InteractiveStage::FlowHarness { .. } => false,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm { .. } => false,
         }
     }
 
@@ -5166,6 +5318,63 @@ impl InteractiveMenu {
                     )
                 }
             }
+            InteractiveStage::OvernightOrder { order } => {
+                if key.kind == KeyEventKind::Repeat {
+                    stays(
+                        InteractiveStage::OvernightOrder { order },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                } else if closes(key) {
+                    InteractiveDid::Closed(Done::Nothing)
+                } else if bare(key) && matches!(key.code, KeyCode::Char('o') | KeyCode::Enter) {
+                    InteractiveDid::Closed(Done::Browse(overnight_issue_link(&order.issue)))
+                } else if bare(key) && key.code == KeyCode::Char('y') {
+                    InteractiveDid::Closed(Done::Copy(overnight_issue_link(&order.issue)))
+                } else if bare(key)
+                    && matches!(
+                        key.code,
+                        KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                    )
+                    && !order.is_starting()
+                {
+                    let confirm = OvernightConfirm::Remove {
+                        on: order.on.clone(),
+                        issue: order.issue.clone(),
+                    };
+                    stays(
+                        InteractiveStage::OvernightConfirm {
+                            confirm,
+                            back: Some(order),
+                        },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                } else {
+                    stays(
+                        InteractiveStage::OvernightOrder { order },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                }
+            }
+            InteractiveStage::OvernightConfirm { confirm, back } => match answer(key, None) {
+                Answer::Yes => InteractiveDid::Closed(confirm.done()),
+                Answer::Back => match back {
+                    Some(order) => stays(
+                        InteractiveStage::OvernightOrder { order },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    ),
+                    None => InteractiveDid::Closed(Done::Nothing),
+                },
+                Answer::Close => InteractiveDid::Closed(Done::Nothing),
+                Answer::Nothing => stays(
+                    InteractiveStage::OvernightConfirm { confirm, back },
+                    InteractiveWants::Nothing,
+                    skills_asked,
+                ),
+            },
         }
     }
 
@@ -5243,7 +5452,9 @@ impl InteractiveMenu {
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
-            | InteractiveStage::FlowHarness { .. } => false,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm { .. } => false,
         }
     }
 
@@ -5420,6 +5631,50 @@ impl InteractiveMenu {
                     right,
                     body,
                     keyed(width, &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]),
+                )
+            }
+            InteractiveStage::OvernightOrder { order } => {
+                let mut items: Vec<(char, &str)> =
+                    vec![('o', "Open issue"), ('y', "Copy issue URL")];
+                if !order.is_starting() {
+                    items.push(('d', "Remove order"));
+                }
+                let mut body = Vec::with_capacity(items.len());
+                for (row, (key, label)) in items.into_iter().enumerate() {
+                    spots.add(
+                        row,
+                        0..width,
+                        Choice::Key(KeyEvent::from(KeyCode::Char(key))),
+                    );
+                    body.push(keys_line_of(&key.to_string(), 1, label, inner));
+                }
+                let title = format!(
+                    "{} #{}",
+                    order.issue.repository(),
+                    order.issue.number().get()
+                );
+                let right = order
+                    .on
+                    .destination()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                (title, right, body, keyed(width, &[(Hint::Esc, "Close")]))
+            }
+            InteractiveStage::OvernightConfirm { confirm, back } => {
+                let hints: &[(Hint, &str)] = if back.is_some() {
+                    &[
+                        (Hint::Char('y'), "Yes"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Cancel"),
+                    ]
+                } else {
+                    &[(Hint::Char('y'), "Yes"), (Hint::Esc, "Cancel")]
+                };
+                (
+                    confirm.title().to_owned(),
+                    confirm.right(),
+                    wrap(&confirm.prompt(), width, Style::new().fg(NAME)),
+                    keyed(width, hints),
                 )
             }
         };

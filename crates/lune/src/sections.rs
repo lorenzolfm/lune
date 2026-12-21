@@ -1425,10 +1425,13 @@ impl OvernightOrderEntry {
             width,
         );
         let mute = Style::new().fg(moonlight::MUTE);
-        let pieces = vec![
+        let mut pieces = vec![
             Piece::kept(label.to_owned(), style),
             Piece::shed(self.night.clone(), mute),
         ];
+        if let Some(machine) = self.on.destination() {
+            pieces.push(Piece::shed(machine.to_string(), mute));
+        }
         lines.extend(pieced(
             pieces,
             DOT,
@@ -1495,24 +1498,7 @@ impl OvernightQueueView {
 
     #[must_use]
     pub fn header(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        match &self.limits {
-            Ok(limits) if !self.orders.is_empty() => lines.push(format!(
-                "Overnight {}–{} · {} GiB floor (+{} GiB/build) · {}% min",
-                limits.from,
-                limits.until,
-                limits.free_gib,
-                limits.per_build_gib,
-                limits.min_percent
-            )),
-            Ok(_) => {}
-            Err(why) => lines.push(format!("Overnight stopped: {why}")),
-        }
-        lines.extend(
-            self.notices
-                .iter()
-                .map(|notice| format!("notice: {notice}")),
-        );
+        let mut lines = self.status_lines(&Machine::Local);
         if self.orders.iter().any(OvernightOrderEntry::waits) {
             lines.push(format!(
                 "Del remove order · {CLEAR_LEFT_ORDERS} clear orders that need you"
@@ -1522,6 +1508,60 @@ impl OvernightQueueView {
         }
         lines
     }
+
+    #[must_use]
+    fn status_lines(&self, on: &Machine) -> Vec<String> {
+        let mut lines = Vec::new();
+        let label = on.destination().map_or_else(
+            || "Overnight".to_owned(),
+            |dest| format!("Overnight ({dest})"),
+        );
+        match &self.limits {
+            Ok(limits) if !self.orders.is_empty() => lines.push(format!(
+                "{label} {}–{} · {} GiB floor (+{} GiB/build) · {}% min",
+                limits.from,
+                limits.until,
+                limits.free_gib,
+                limits.per_build_gib,
+                limits.min_percent
+            )),
+            Ok(_) => {}
+            Err(why) => lines.push(format!("{label} stopped: {why}")),
+        }
+        let notice_prefix = on
+            .destination()
+            .map_or_else(|| "notice".to_owned(), |dest| format!("{dest} notice"));
+        lines.extend(
+            self.notices
+                .iter()
+                .map(|notice| format!("{notice_prefix}: {notice}")),
+        );
+        lines
+    }
+}
+
+#[must_use]
+pub fn overnight_headers(queues: &[(Machine, OvernightQueueView)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut any_orders = false;
+    let mut any_waits = false;
+    for (on, queue) in queues {
+        lines.extend(queue.status_lines(on));
+        if !queue.orders.is_empty() {
+            any_orders = true;
+        }
+        if queue.orders.iter().any(OvernightOrderEntry::waits) {
+            any_waits = true;
+        }
+    }
+    if any_waits {
+        lines.push(format!(
+            "Enter open · Space menu · Del remove · {CLEAR_LEFT_ORDERS} clear orders that need you"
+        ));
+    } else if any_orders {
+        lines.push("Enter open · Space menu · Del remove order".to_owned());
+    }
+    lines
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
