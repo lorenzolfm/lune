@@ -132,7 +132,7 @@ impl Program {
                 let parts = front
                     .as_ref()
                     .map_or(&[][..], |front| front.argv.as_slice());
-                *doing == *now_doing && matches_joined(command.as_deref(), parts)
+                *doing == *now_doing && matches_joined(command.as_ref(), parts)
             }
             (Program::Ended, Is::Ended { .. }) => true,
             (Program::Running { .. }, Is::Ended { .. }) | (Program::Ended, Is::Running { .. }) => {
@@ -142,20 +142,15 @@ impl Program {
     }
 }
 
-fn matches_joined(expected: Option<&str>, parts: &[String]) -> bool {
-    let total_len = match parts.len() {
-        0 => 0,
-        count => parts.iter().map(String::len).sum::<usize>() + count - 1,
+fn matches_joined(expected: Option<&Said>, parts: &[String]) -> bool {
+    let Some(expected) = expected else {
+        return parts.is_empty() || (parts.len() == 1 && parts[0].is_empty());
     };
-    if total_len == 0 {
-        return expected.is_none();
-    }
-    let Some(mut rest) = expected else {
-        return false;
-    };
-    if rest.len() != total_len {
+    if parts.is_empty() {
         return false;
     }
+    let mut rest = expected.as_str();
+    assert_ne!(rest, "", "a Said command is non-empty");
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {
             let Some(after) = rest.strip_prefix(' ') else {
@@ -5925,5 +5920,119 @@ osc_7501_app = "opencode"
         assert_eq!(from_cache.views.len(), 1);
         assert_eq!(from_cache.views[0].standing, expected_standing);
         assert_eq!(from_cache.views[0].api_status, expected_api_status);
+    }
+
+    #[test]
+    fn shown_matches_listed_agrees_with_listed_equality() {
+        let make_running = |argv: Option<&[&str]>, doing: Option<Doing>| Is::Running {
+            root: AgentPid::new(10).unwrap(),
+            front: argv.map(|words| server::Foreground {
+                pid: AgentPid::new(20).unwrap(),
+                argv: words.iter().map(|word| (*word).to_owned()).collect(),
+            }),
+            doing,
+            resumes: None,
+            statuses: ProgramStatuses::default(),
+            viewers: 0,
+            last_input_at: None,
+        };
+        let make_ended = || Is::Ended {
+            exit: lune_domain::flows::TerminalExit::Code(0),
+            statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+        };
+        let make_terminal = |title: &str, dir: Option<&str>, is: Is| server::Terminal {
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
+            size: None,
+            cwd: dir.map(cwd),
+            title: title.to_owned(),
+            is,
+        };
+        let cases = [
+            (
+                key(1),
+                make_terminal("bash", None, make_running(None, None)),
+            ),
+            (
+                key(1),
+                make_terminal("bash", None, make_running(Some(&[]), None)),
+            ),
+            (
+                key(1),
+                make_terminal("bash", None, make_running(Some(&[""]), None)),
+            ),
+            (
+                key(1),
+                make_terminal("bash", None, make_running(Some(&["", ""]), None)),
+            ),
+            (
+                key(1),
+                make_terminal("bash", None, make_running(Some(&["a", "b"]), None)),
+            ),
+            (
+                key(1),
+                make_terminal("bash", None, make_running(Some(&["a b"]), None)),
+            ),
+            (
+                key(1),
+                make_terminal("bash", None, make_running(Some(&["a", "b", ""]), None)),
+            ),
+            (
+                key(1),
+                make_terminal("bash", None, make_running(Some(&["a", "b", "c"]), None)),
+            ),
+            (
+                key(1),
+                make_terminal(
+                    "⠋ Fixing bugs",
+                    Some("/w/lune/main"),
+                    make_running(Some(&["claude", "--resume"]), Some(Doing::Ready)),
+                ),
+            ),
+            (
+                key(1),
+                make_terminal(
+                    "✳ Fixing bugs",
+                    Some("/w/lune/main"),
+                    make_running(Some(&["claude", "--resume"]), Some(Doing::Ready)),
+                ),
+            ),
+            (
+                key(1),
+                make_terminal(
+                    "✳ Fixing bugs",
+                    Some("/w/lune/main"),
+                    make_running(Some(&["claude", "--resume"]), None),
+                ),
+            ),
+            (
+                key(1),
+                make_terminal(
+                    "✳ Claude Code",
+                    Some("/w/lune/main"),
+                    make_running(Some(&["claude"]), None),
+                ),
+            ),
+            (
+                key(1),
+                make_terminal("✳ Fixing bugs", Some("/w/lune/main"), make_ended()),
+            ),
+            (
+                key(2),
+                make_terminal("✳ Fixing bugs", Some("/w/lune/main"), make_ended()),
+            ),
+        ];
+
+        for (left_key, left_terminal) in &cases {
+            let shown = Shown::listed(*left_key, left_terminal);
+            let unlisted = Shown::unlisted(*left_key);
+            for (right_key, right_terminal) in &cases {
+                let other = Shown::listed(*right_key, right_terminal);
+                assert_eq!(
+                    shown.matches_listed(*right_key, right_terminal),
+                    shown == other
+                );
+                assert!(!unlisted.matches_listed(*right_key, right_terminal));
+            }
+        }
     }
 }

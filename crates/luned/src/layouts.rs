@@ -42,7 +42,7 @@ use crate::api::{self, show_request, show_response};
 use crate::core::{self, Command as Core, Located, Shown, SleepFacts};
 use crate::mux::own::server::{self, Is, TerminalsListed};
 use crate::program::{self, Ran as Looked};
-use crate::projects::{self, Changed, Failed, Outcome, Revision, Store};
+use crate::projects::{self, Changed, Failed, Outcome, Store};
 use crate::restart::{RestartFailure, SideOutcome};
 use crate::resume::config::{self as resume_config, ConfigState};
 use crate::resume::store::{
@@ -866,7 +866,6 @@ pub fn start(
         continue_workers: Arc::new(AtomicUsize::new(0)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
         trust,
-        terminal_index: TerminalIndex::default(),
     };
     let thread = thread::Builder::new().name("layouts".to_owned());
     thread.spawn(move || run(layouts, &commands, sweep))?;
@@ -909,38 +908,6 @@ struct Layouts {
     continue_workers: Arc<AtomicUsize>,
     closed_views: VecDeque<ClosedView>,
     trust: crate::trust::TrustStore,
-    terminal_index: TerminalIndex,
-}
-
-#[derive(Default)]
-struct TerminalIndex {
-    revision: Option<Revision>,
-    worktrees: HashMap<TerminalViewId, WorktreeId>,
-}
-
-impl TerminalIndex {
-    fn clear(&mut self) {
-        self.revision = None;
-        self.worktrees.clear();
-    }
-
-    fn for_projects(
-        &mut self,
-        revision: Revision,
-        projects: &Projects,
-    ) -> &HashMap<TerminalViewId, WorktreeId> {
-        if self.revision != Some(revision) {
-            self.worktrees.clear();
-            self.worktrees.extend(
-                projects
-                    .terminals()
-                    .map(|(worktree, terminal)| (terminal.id(), worktree.id())),
-            );
-            assert!(self.worktrees.len() <= VIEWS_MAX);
-            self.revision = Some(revision);
-        }
-        &self.worktrees
-    }
 }
 
 #[derive(Default)]
@@ -8108,13 +8075,11 @@ impl Layouts {
             troubles,
             awaiting,
             sleep_store,
-            terminal_index,
             ..
         } = self;
         let making =
             |terminal: TerminalViewId| awaiting.makes(terminal) || awaiting.sleeps(terminal);
-        let Some(projects) = store.projects() else {
-            terminal_index.clear();
+        let Some((projects, terminal_worktrees)) = store.kept_terminals() else {
             let why = store.unkept().unwrap_or("no projects are kept").to_owned();
             for client in std::mem::take(clients).into_values() {
                 let _ = client.out.try_send(Err(ShowEnded::Unkept(why.clone())));
@@ -8127,7 +8092,6 @@ impl Layouts {
             }
             return;
         };
-        let terminal_worktrees = terminal_index.for_projects(store.revision(), projects);
         let host_keys: BTreeSet<TerminalKey> = clients
             .values()
             .filter_map(|client| client.runs_in)
@@ -8517,6 +8481,97 @@ fn runs_changed(
     })
 }
 
+enum TerminalState<'a> {
+    Listed(TerminalKey, &'a server::Terminal),
+    Unlisted(TerminalKey),
+    Sleeping(&'a Asleep),
+    Lost { restores: bool },
+    Looking,
+}
+
+impl<'a> TerminalState<'a> {
+    fn of(
+        id: TerminalViewId,
+        known: &BTreeMap<TerminalViewId, Known>,
+        listed: &'a BTreeMap<TerminalKey, server::Terminal>,
+        sleep_store: &'a SleepStore,
+        awaiting: &'a Awaiting,
+        restore_round: &BTreeSet<TerminalViewId>,
+        restore_attempts: &Attempts,
+        looked: bool,
+    ) -> Self {
+        let settling = awaiting.makes(id) || awaiting.sleeps(id) || restore_round.contains(&id);
+        match known.get(&id) {
+            Some(known) => {
+                assert!(
+                    !sleep_store.contains(id.view()),
+                    "terminal {id} must not be both known and sleeping"
+                );
+                match listed.get_key_value(&known.key) {
+                    Some((&key, listed)) => TerminalState::Listed(key, listed),
+                    None => TerminalState::Unlisted(known.key),
+                }
+            }
+            None => match sleep_store
+                .get(id.view())
+                .or_else(|| awaiting.going_to_sleep(id))
+            {
+                Some(asleep) => TerminalState::Sleeping(asleep),
+                None if looked && !settling => TerminalState::Lost {
+                    restores: restore_attempts.wanted(id.view()),
+                },
+                None => TerminalState::Looking,
+            },
+        }
+    }
+
+    fn matches(&self, previous: &Located) -> bool {
+        match (self, previous) {
+            (TerminalState::Listed(key, listed), Located::Shown(shown)) => {
+                shown.matches_listed(*key, listed)
+            }
+            (TerminalState::Unlisted(key), Located::Shown(shown)) => match shown {
+                Shown::Unlisted(prev_key) => prev_key == key,
+                Shown::Listed { .. } => false,
+            },
+            (TerminalState::Sleeping(asleep), Located::Sleeping(was)) => was == *asleep,
+            (
+                TerminalState::Lost { restores },
+                Located::Lost {
+                    restores: prev_restores,
+                },
+            ) => prev_restores == restores,
+            (TerminalState::Looking, Located::Looking) => true,
+            (
+                TerminalState::Listed(_, _) | TerminalState::Unlisted(_),
+                Located::Sleeping(_) | Located::Lost { .. } | Located::Looking,
+            )
+            | (
+                TerminalState::Sleeping(_),
+                Located::Shown(_) | Located::Lost { .. } | Located::Looking,
+            )
+            | (
+                TerminalState::Lost { .. },
+                Located::Shown(_) | Located::Sleeping(_) | Located::Looking,
+            )
+            | (
+                TerminalState::Looking,
+                Located::Shown(_) | Located::Sleeping(_) | Located::Lost { .. },
+            ) => false,
+        }
+    }
+
+    fn into_located(self) -> Located {
+        match self {
+            TerminalState::Listed(key, listed) => Located::Shown(Shown::listed(key, listed)),
+            TerminalState::Unlisted(key) => Located::Shown(Shown::unlisted(key)),
+            TerminalState::Sleeping(asleep) => Located::Sleeping(asleep.clone()),
+            TerminalState::Lost { restores } => Located::Lost { restores },
+            TerminalState::Looking => Located::Looking,
+        }
+    }
+}
+
 fn tell_core_terminals(
     core: &SyncSender<Core>,
     told: &mut Option<BTreeMap<ViewId, Located>>,
@@ -8530,46 +8585,31 @@ fn tell_core_terminals(
     restore_attempts: &Attempts,
     looked: bool,
 ) {
-    let settling = |terminal: TerminalViewId| {
-        awaiting.makes(terminal) || awaiting.sleeps(terminal) || restore_round.contains(&terminal)
+    let state_of = |id: TerminalViewId| {
+        TerminalState::of(
+            id,
+            known,
+            listed,
+            sleep_store,
+            awaiting,
+            restore_round,
+            restore_attempts,
+            looked,
+        )
     };
     if let Some(previous) = told.as_ref() {
+        assert!(previous.len() <= VIEWS_MAX);
         let mut count = 0usize;
         let mut same = true;
         for (_, terminal) in projects.terminals() {
             count += 1;
+            assert!(count <= VIEWS_MAX);
             let id = terminal.id();
             let Some(prev) = previous.get(&id.view()) else {
                 same = false;
                 break;
             };
-            let matches = match known.get(&id) {
-                Some(known) => {
-                    assert!(
-                        !sleep_store.contains(id.view()),
-                        "terminal {id} must not be both known and sleeping"
-                    );
-                    match prev {
-                        Located::Shown(shown) => match listed.get_key_value(&known.key) {
-                            Some((&key, listed)) => shown.matches_listed(key, listed),
-                            None => matches!(shown, Shown::Unlisted(key) if *key == known.key),
-                        },
-                        Located::Sleeping(_) | Located::Lost { .. } | Located::Looking => false,
-                    }
-                }
-                None => match sleep_store
-                    .get(id.view())
-                    .or_else(|| awaiting.going_to_sleep(id))
-                {
-                    Some(asleep) => matches!(prev, Located::Sleeping(was) if was == asleep),
-                    None if looked && !settling(id) => matches!(
-                        prev,
-                        Located::Lost { restores } if *restores == restore_attempts.wanted(id.view())
-                    ),
-                    None => matches!(prev, Located::Looking),
-                },
-            };
-            if !matches {
+            if !state_of(id).matches(prev) {
                 same = false;
                 break;
             }
@@ -8578,33 +8618,19 @@ fn tell_core_terminals(
             return;
         }
     }
-    let located = |(_, terminal): (WorktreeRef<'_>, &Terminal)| {
-        let id = terminal.id();
-        let located = match known.get(&id) {
-            Some(known) => {
-                assert!(
-                    !sleep_store.contains(id.view()),
-                    "terminal {id} must not be both known and sleeping"
-                );
-                Located::Shown(match listed.get_key_value(&known.key) {
-                    Some((&key, listed)) => Shown::listed(key, listed),
-                    None => Shown::unlisted(known.key),
-                })
-            }
-            None => match sleep_store
-                .get(id.view())
-                .or_else(|| awaiting.going_to_sleep(id))
-            {
-                Some(asleep) => Located::Sleeping(asleep.clone()),
-                None if looked && !settling(id) => Located::Lost {
-                    restores: restore_attempts.wanted(id.view()),
-                },
-                None => Located::Looking,
-            },
-        };
-        (id.view(), located)
-    };
-    let now: BTreeMap<ViewId, Located> = projects.terminals().map(located).collect();
+    let now: BTreeMap<ViewId, Located> = projects
+        .terminals()
+        .map(|(_, terminal)| {
+            let id = terminal.id();
+            (id.view(), state_of(id).into_located())
+        })
+        .collect();
+    assert!(now.len() <= VIEWS_MAX);
+    assert_ne!(
+        told.as_ref(),
+        Some(&now),
+        "in-place terminal diff must agree with rebuilt snapshot"
+    );
     if core.send(Core::Terminals(now.clone())).is_err() {
         troubles.say("the core hears the layouts' terminals no more".to_owned());
         return;
@@ -10589,7 +10615,6 @@ mod tests {
             continue_workers: Arc::new(AtomicUsize::new(0)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
             trust: crate::trust::TrustStore::disabled(),
-            terminal_index: TerminalIndex::default(),
         }
     }
 
@@ -12945,6 +12970,7 @@ mod tests {
         let (core, _commands) = mpsc::sync_channel(64);
         let (follower, _woken) = mpsc::sync_channel(1);
         let mut layouts = unkept_layouts(core.clone(), follower);
+        assert!(layouts.store.kept_terminals().is_none());
         layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
 
         let dir = Dir::parse("/w/lune").unwrap();
@@ -13000,16 +13026,17 @@ mod tests {
 
         let rev1 = layouts.store.revision();
         layouts.settle();
-        assert_eq!(layouts.terminal_index.revision, Some(rev1));
-        assert_eq!(layouts.terminal_index.worktrees.get(&t1), Some(&worktree));
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.len(), 1);
         assert!(matches!(
             layouts.known[&t1].sizing,
             TerminalSizing::Phone(_)
         ));
 
         layouts.settle();
-        assert_eq!(layouts.terminal_index.revision, Some(rev1));
-        assert_eq!(layouts.terminal_index.worktrees.len(), 1);
+        assert_eq!(layouts.store.revision(), rev1);
+        assert_eq!(layouts.store.kept_terminals().unwrap().1.len(), 1);
 
         let mut next_id = 100u64;
         let t2 = layouts
@@ -13037,9 +13064,19 @@ mod tests {
         let rev2 = layouts.store.revision();
         assert_ne!(rev2, rev1);
         layouts.settle();
-        assert_eq!(layouts.terminal_index.revision, Some(rev2));
-        assert_eq!(layouts.terminal_index.worktrees.get(&t1), Some(&worktree));
-        assert_eq!(layouts.terminal_index.worktrees.get(&t2), Some(&worktree));
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
+        assert_eq!(indexed.len(), 2);
+
+        layouts
+            .store
+            .relaid(lune_domain::projects::Relaid::Focus { view: t2.view() })
+            .unwrap();
+        assert_eq!(layouts.store.revision(), rev2);
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
 
         layouts
             .store
@@ -13048,9 +13085,9 @@ mod tests {
         let rev3 = layouts.store.revision();
         assert_ne!(rev3, rev2);
         layouts.settle();
-        assert_eq!(layouts.terminal_index.revision, Some(rev3));
-        assert!(!layouts.terminal_index.worktrees.contains_key(&t1));
-        assert_eq!(layouts.terminal_index.worktrees.get(&t2), Some(&worktree));
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert!(!indexed.contains_key(&t1));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
         assert!(matches!(layouts.known[&t1].sizing, TerminalSizing::Desktop));
         assert!(matches!(
             hold_rx.try_recv(),
