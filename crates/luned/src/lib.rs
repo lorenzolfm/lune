@@ -28,6 +28,7 @@ mod fetches;
 pub mod flows;
 pub mod folder;
 pub mod forwards;
+mod fs_atomic;
 mod git;
 mod github;
 pub mod hardware;

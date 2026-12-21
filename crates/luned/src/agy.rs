@@ -15,10 +15,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::agent::{Name, Sighting, Source, terminal_or_trouble};
+use crate::fs_atomic::{FileLock, FileStamp, atomic_write, file_stamp};
 use crate::hook::{
-    self, ChainSource, ExternalCommand, FileLock, FileStamp, HookAction, HookScanner, ScanRead,
-    atomic_write, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs, read_settings,
-    render_script, shell_quote, write_script,
+    self, ChainSource, ExternalCommand, HookAction, HookScanner, ScanRead, dated_since,
+    decide_hook_action, parse_nonneg_secs, read_settings, render_script, shell_quote, write_script,
 };
 use crate::mux;
 use crate::process::AgentId;
