@@ -48,7 +48,7 @@ struct FlowBadge: View {
                     .scaledToFit()
                     .frame(width: iconSize, height: iconSize)
                     .foregroundStyle(Palette.text)
-                    .accessibilityLabel(harness.program)
+                    .accessibilityLabel(harness.title)
             }
             if let next = flow.harnessNext {
                 Text("→")
@@ -60,7 +60,7 @@ struct FlowBadge: View {
                     .scaledToFit()
                     .frame(width: iconSize, height: iconSize)
                     .foregroundStyle(Palette.text)
-                    .accessibilityLabel(next.program)
+                    .accessibilityLabel(next.title)
             }
             StatusPill(flow.badge, hue: flowHue(state: flow.state))
         }

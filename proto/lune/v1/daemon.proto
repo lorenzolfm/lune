@@ -1882,6 +1882,7 @@ message FlowSummary {
   optional uint64 since_secs = 31;
   optional string effort = 33;
   optional Harness harness_next = 34;
+  bool overnight = 36;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }

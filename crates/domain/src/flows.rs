@@ -6573,6 +6573,7 @@ pub struct FlowSummary {
     pub past_steps: Vec<PastStep>,
     pub step_limits: StepLimits,
     pub landing: bool,
+    pub overnight: bool,
 }
 
 impl FlowSummary {
@@ -8652,6 +8653,7 @@ impl FlowRun {
                 effort: stage.effort,
                 step_limits: self.policy.step_limits(),
                 landing: matches!(self.phase, FlowPhase::Landing(_)),
+                overnight: self.overnight.is_some(),
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -8797,6 +8799,7 @@ impl FlowRun {
             effort: stage.effort,
             step_limits: self.policy.step_limits(),
             landing: matches!(self.phase, FlowPhase::Landing(_)),
+            overnight: self.overnight.is_some(),
         }
     }
 
@@ -9067,9 +9070,7 @@ impl FlowRun {
             self.assert_invariants();
             return Ok(HarnessSwitch::Kept);
         }
-        if self.overnight.is_some()
-            && !matches!(to, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
-        {
+        if self.overnight.is_some() && !to.allowed_for_overnight() {
             return Err(format!(
                 "an overnight flow runs on claude or agy, whose quota Talk checks, not on {}",
                 to.program()
@@ -17854,6 +17855,7 @@ mod tests {
             )
         };
         started(&mut registry, 1, false);
+        assert!(!registry.summary(wt(1)).unwrap().overnight);
         assert!(registry.check_overnight_capacity(None).is_err());
         let project = ProjectId::of(1).unwrap();
         registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
@@ -17864,6 +17866,7 @@ mod tests {
         assert_eq!(registry.queued(), [] as [WorktreeId; 0]);
         registry.control(wt(1), FlowControl::Abort, 101).unwrap();
         assert!(opens_its_step(&ship(&mut registry, 2).unwrap().unwrap(), 2));
+        assert!(registry.summary(wt(2)).unwrap().overnight);
         assert!(ship(&mut registry, 2).is_err());
         registry.set_slots(FlowSlots::UNLIMITED);
         assert_eq!(ship(&mut registry, 3), Ok(None));

@@ -48,13 +48,25 @@ struct FlowControlTarget: Equatable {
         expectedTerminal = .any
     }
 
-    func matchesCurrent(in luned: Luned, offering control: FlowControl) -> Bool {
+    func matchesCurrent(
+        in luned: Luned, offering control: FlowControl, harness: Harness? = nil
+    ) -> Bool {
         guard let current = luned.model?.flows.first(where: { $0.seat == seat }) else {
             return false
         }
+        let offered: Bool
+        if let harness {
+            offered =
+                control.supportsHarnessSwitch
+                && current.flow.canSwitchHarness
+                && current.flow.allowsHarness(harness)
+                && (!current.flow.isPaused || current.flow.controls.contains(control))
+        } else {
+            offered = current.flow.controls.contains(control)
+        }
         return current.project.id == project
             && current.flow == flow
-            && current.flow.controls.contains(control)
+            && offered
             && expectedTerminal.matches(current.terminal?.key)
     }
 }
@@ -112,8 +124,14 @@ final class FlowControlCoordinator {
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
-        precondition(target.flow.controls.contains(control))
-        precondition(harness == nil || control.supportsHarnessSwitch)
+        if let harness {
+            precondition(control.supportsHarnessSwitch)
+            precondition(target.flow.canSwitchHarness)
+            precondition(target.flow.allowsHarness(harness))
+            precondition(!target.flow.isPaused || target.flow.controls.contains(control))
+        } else {
+            precondition(target.flow.controls.contains(control))
+        }
         guard busy.insert(target.seat).inserted else { return }
         if control.isDestructive {
             feedback.onSensory(.warning)
@@ -128,7 +146,7 @@ final class FlowControlCoordinator {
                     removed != nil,
                     "the worktree must stay busy until the flow request finishes")
             }
-            guard target.matchesCurrent(in: luned, offering: control) else {
+            guard target.matchesCurrent(in: luned, offering: control, harness: harness) else {
                 feedback.announcements.cancel(pending)
                 feedback.onFailure("The flow changed. Check its current state and try again.")
                 feedback.onSensory(.error)
@@ -184,14 +202,13 @@ final class FlowControlCoordinator {
 }
 
 struct FlowControlButtons: View {
-    let controls: [FlowControl]
-    let state: FlowState
+    let flow: Flow
     let disabled: Bool
     let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
-        ForEach(controls, id: \.self) { control in
-            let title = control.title(for: state)
+        ForEach(flow.controls, id: \.self) { control in
+            let title = control.title(for: flow.state)
             Button(
                 title,
                 systemImage: control.systemImage,
@@ -200,38 +217,32 @@ struct FlowControlButtons: View {
                 perform(control, nil)
             }
             .disabled(disabled)
-            if control.supportsHarnessSwitch {
-                Menu("\(title) with harness", systemImage: control.systemImage) {
-                    ForEach(Harness.choices, id: \.self) { harness in
-                        Button {
-                            perform(control, harness)
-                        } label: {
-                            Label(harness.title, image: "harness-\(harness.program)")
-                        }
-                        .disabled(disabled)
+        }
+        if flow.canSwitchHarness {
+            Menu("Switch harness", systemImage: "arrow.triangle.2.circlepath") {
+                ForEach(flow.harnessOptions, id: \.harness) { option in
+                    Button {
+                        perform(flow.switchHarnessControl, option.harness)
+                    } label: {
+                        Label(option.title, image: "harness-\(option.harness.program)")
                     }
+                    .disabled(disabled || !option.isEnabled)
                 }
-                .disabled(disabled)
             }
+            .disabled(disabled)
         }
     }
 }
 
 struct FlowControlMenu: View {
-    let controls: [FlowControl]
-    let state: FlowState
+    let flow: Flow
     let label: String
     let disabled: Bool
     let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         Menu {
-            FlowControlButtons(
-                controls: controls,
-                state: state,
-                disabled: disabled,
-                perform: perform
-            )
+            FlowControlButtons(flow: flow, disabled: disabled, perform: perform)
         } label: {
             Image(systemName: "ellipsis.circle")
                 .accessibilityLabel(label)

@@ -420,6 +420,7 @@ pub struct Flow {
     pub limit_resets_at: Option<SystemTime>,
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
+    pub overnight: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -1469,6 +1470,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         limit_resets_at,
         controls,
         interactive,
+        overnight: said.overnight,
     })
 }
 
@@ -1916,6 +1918,7 @@ mod tests {
             effort: None,
             step_limits: None,
             landing: false,
+            overnight: false,
             since_secs: None,
         }
     }
@@ -3204,6 +3207,7 @@ mod tests {
             effort: None,
             step_limits: None,
             landing: false,
+            overnight: false,
             since_secs: None,
         };
         let confirming = flow_of(
@@ -4631,5 +4635,26 @@ mod tests {
         let placements = Placements::empty("nixos");
         let far = TerminalKey::of("devbox", &key(7)).unwrap();
         let _ = placements.get(&far);
+    }
+
+    #[test]
+    fn flow_of_maps_overnight() {
+        let mut summary = api::FlowSummary {
+            worktree: 5,
+            harness: api::Harness::ClaudeCode.into(),
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            overnight: true,
+            ..api::FlowSummary::default()
+        };
+        assert!(flow_of(5, &summary).unwrap().overnight);
+
+        summary.overnight = false;
+        assert!(!flow_of(5, &summary).unwrap().overnight);
     }
 }

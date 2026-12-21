@@ -13851,6 +13851,7 @@ mod tests {
             ],
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         }));
         let context = Context::of_worktree(
