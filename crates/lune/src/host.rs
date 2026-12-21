@@ -45,7 +45,7 @@ use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
 use luned::asks::Marked;
 use luned::changes::Unchanged;
-use luned::issues::{DraftIssue, Filed, ListedRemotes, OnGitHub, Unfiled};
+use luned::issues::{DraftIssue, ListedRemotes, OnGitHub};
 use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
@@ -122,8 +122,9 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::review_findings::{
-    FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome, LoadedFindings, PastReviewsOutcome,
-    PastReviewsPicker, ReviewMutation, execute_review_mutation, load_review_dir, wrap_box_text,
+    FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome, LoadedFindings, PastReview,
+    PastReviewsOutcome, PastReviewsPicker, ReviewMutation, ReviewSource, execute_review_mutation,
+    load_review_dir, wrap_box_text,
 };
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
@@ -405,8 +406,7 @@ pub enum Event {
         repository: issue::Repository,
         to: OnGitHub,
         words: Said,
-        followup: Option<issue::FollowUpTarget>,
-        filed: Result<Filed, Unfiled>,
+        outcome: issue::FilingOutcome,
     },
     AckInspected {
         number: AckId,
@@ -502,11 +502,11 @@ pub enum Event {
     },
     PastReviewsListed {
         token: NonZeroU64,
-        listed: Result<Vec<luned::flows::review_store::SavedReview>, String>,
+        listed: Result<Vec<PastReview>, String>,
     },
     ReviewMutated {
         id: NonZeroU64,
-        dir: PathBuf,
+        target: ReviewTargetKey,
         result: Result<luned::flows::review_store::UpdateOutcome, String>,
     },
     Alerted(alerts::Read),
@@ -2010,10 +2010,12 @@ struct DiffFetch {
     git_status: Option<(Machine, WorktreeId, GitStatus)>,
 }
 
+type ReviewTargetKey = (ReviewSource, lune_domain::flows::GitOid);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedFindingsLoad {
     pr: GitHubPullPage,
-    dir: PathBuf,
+    source: ReviewSource,
     head_sha: lune_domain::flows::GitOid,
     pin: bool,
 }
@@ -2032,7 +2034,7 @@ pub struct ReviewSyncTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewSyncOutcome {
     Load {
-        dir: PathBuf,
+        source: ReviewSource,
         head_oid: lune_domain::flows::GitOid,
         outcome: LoadOutcome,
     },
@@ -2043,10 +2045,10 @@ pub enum ReviewSyncOutcome {
 pub enum FindingsSyncOutcome {
     Pinned {
         pr: GitHubPullPage,
-        dir: PathBuf,
+        source: ReviewSource,
         head_sha: lune_domain::flows::GitOid,
         pin: bool,
-        outcome: LoadOutcome,
+        outcome: Result<LoadOutcome, FindingsUnavailableReason>,
     },
     Synced {
         target: FindingsSyncTarget,
@@ -2064,9 +2066,18 @@ enum ReviewSyncFlight {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompletedRemoteSync {
+    viewed: u64,
+    review_views: Vec<ViewId>,
+    findings_views: Vec<ViewId>,
+    target: ReviewSyncTarget,
+}
+
 struct ReviewSyncState {
     last_generation: Option<NonZeroU64>,
     flight: ReviewSyncFlight,
+    last_remote_completed: Option<Box<CompletedRemoteSync>>,
 }
 
 impl ReviewSyncState {
@@ -2074,6 +2085,7 @@ impl ReviewSyncState {
         ReviewSyncState {
             last_generation: None,
             flight: ReviewSyncFlight::Idle,
+            last_remote_completed: None,
         }
     }
 
@@ -2110,7 +2122,7 @@ struct ReviewMutationDirQueue {
 #[derive(Default)]
 struct ReviewMutationQueues {
     last_id: Option<NonZeroU64>,
-    by_dir: HashMap<PathBuf, ReviewMutationDirQueue>,
+    by_target: HashMap<ReviewTargetKey, ReviewMutationDirQueue>,
 }
 
 impl ReviewMutationQueues {
@@ -2126,21 +2138,22 @@ impl ReviewMutationQueues {
     }
 
     fn enqueue(&mut self, mutation: Box<ReviewMutation>) -> Enqueued {
+        let key = (mutation.source.clone(), mutation.head_sha.clone());
         if self
-            .by_dir
-            .get(&mutation.dir)
+            .by_target
+            .get(&key)
             .is_some_and(|queue| queue.queued.len() >= REVIEW_MUTATIONS_QUEUED_MAX)
         {
             return Enqueued::Full(mutation);
         }
         let id = self.next_id();
-        let entry =
-            self.by_dir
-                .entry(mutation.dir.clone())
-                .or_insert_with(|| ReviewMutationDirQueue {
-                    in_flight: None,
-                    queued: VecDeque::new(),
-                });
+        let entry = self
+            .by_target
+            .entry(key)
+            .or_insert_with(|| ReviewMutationDirQueue {
+                in_flight: None,
+                queued: VecDeque::new(),
+            });
         if entry.in_flight.is_none() {
             assert!(entry.queued.is_empty());
             entry.in_flight = Some((id, mutation.clone()));
@@ -2154,11 +2167,11 @@ impl ReviewMutationQueues {
 
     fn complete(
         &mut self,
-        dir: &Path,
+        target: &ReviewTargetKey,
         id: NonZeroU64,
         saved_revision: Option<u64>,
     ) -> Option<CompletedReviewMutation> {
-        let queue = self.by_dir.get_mut(dir)?;
+        let queue = self.by_target.get_mut(target)?;
         let (inflight_id, _) = queue.in_flight.as_ref()?;
         if *inflight_id != id {
             return None;
@@ -2175,25 +2188,67 @@ impl ReviewMutationQueues {
         if let Some((next_id, next_mutation)) = next.as_ref() {
             queue.in_flight = Some((*next_id, next_mutation.clone()));
         } else {
-            self.by_dir.remove(dir);
+            self.by_target.remove(target);
         }
         Some((completed, next))
     }
 
-    fn has_pending_for(&self, dir: &Path) -> bool {
-        self.by_dir.contains_key(dir)
+    fn has_pending_for(
+        &self,
+        source: &ReviewSource,
+        head_sha: &lune_domain::flows::GitOid,
+    ) -> bool {
+        self.by_target
+            .contains_key(&(source.clone(), head_sha.clone()))
+    }
+}
+
+fn load_pinned_source(
+    pin: &PinnedFindingsLoad,
+    luned: Option<&Path>,
+) -> Result<LoadOutcome, FindingsUnavailableReason> {
+    match &pin.source {
+        ReviewSource::Local(dir) => Ok(load_review_dir(dir, &pin.head_sha)),
+        ReviewSource::Remote { on, pr } => {
+            let Some(folder) = luned else {
+                return Err(FindingsUnavailableReason::Unreachable {
+                    machine: on.to_string(),
+                });
+            };
+            let machine = Machine::Remote(on.clone());
+            let mut client = Luned::at_remote_review(folder, &machine, reach::ANSWER)
+                .map_err(|err| FindingsUnavailableReason::from_remote_error(on.as_str(), err))?;
+            let read_target = luned::review_findings::ReadReviewTarget::Exact(pin.head_sha.clone());
+            match client
+                .read_review_findings(pr, &read_target)
+                .map_err(|err| FindingsUnavailableReason::from_remote_error(on.as_str(), err))?
+            {
+                luned::review_findings::ReadReviewOutcome::Absent => Ok(LoadOutcome::Absent),
+                luned::review_findings::ReadReviewOutcome::Failed(error) => {
+                    Ok(LoadOutcome::Failed { error })
+                }
+                luned::review_findings::ReadReviewOutcome::Loaded(loaded) => {
+                    Ok(LoadOutcome::Loaded(Box::new(LoadedFindings {
+                        source: pin.source.clone(),
+                        report: loaded.report,
+                        pr_summary: loaded.pr_summary,
+                    })))
+                }
+            }
+        }
     }
 }
 
 fn run_review_findings_sync(
-    state_dir: &Path,
+    state_dir: Option<&Path>,
+    luned: Option<&Path>,
     target: &ReviewSyncTarget,
 ) -> (Option<ReviewSyncOutcome>, Option<FindingsSyncOutcome>) {
     let pinned_outcome = target.pinned_findings.as_ref().map(|pin| {
-        let outcome = load_review_dir(&pin.dir, &pin.head_sha);
+        let outcome = load_pinned_source(pin, luned);
         FindingsSyncOutcome::Pinned {
             pr: pin.pr.clone(),
-            dir: pin.dir.clone(),
+            source: pin.source.clone(),
             head_sha: pin.head_sha.clone(),
             pin: pin.pin,
             outcome,
@@ -2206,120 +2261,139 @@ fn run_review_findings_sync(
     let Some(pr) = target.pr.as_ref() else {
         return (None, pinned_outcome);
     };
+    if let Machine::Remote(destination) = &target.on {
+        return run_remote_review_findings_sync(
+            luned,
+            destination,
+            pr,
+            target,
+            pinned_outcome,
+            want_unpinned_findings,
+        );
+    }
+    let Some(state_dir) = state_dir else {
+        return (None, pinned_outcome);
+    };
 
     let mut review_outcome = None;
     let mut findings_outcome = pinned_outcome;
 
     if let Some(head_oid) = target.diff_head.as_ref() {
         match lune_domain::reviews::review_dir(state_dir, pr, head_oid) {
-            Ok(dir) => match load_review_dir(&dir, head_oid) {
-                LoadOutcome::Loaded(loaded) => {
-                    if target.want_review {
-                        review_outcome = Some(ReviewSyncOutcome::Load {
-                            dir: dir.clone(),
-                            head_oid: head_oid.clone(),
-                            outcome: LoadOutcome::Loaded(loaded.clone()),
-                        });
-                    }
-                    if want_unpinned_findings {
-                        findings_outcome = Some(FindingsSyncOutcome::Synced {
-                            target: FindingsSyncTarget::Available {
-                                pr: pr.clone(),
-                                dir,
-                                head_sha: head_oid.clone(),
-                                worktree_head: Some(head_oid.clone()),
-                            },
-                            outcome: Some(LoadOutcome::Loaded(loaded)),
-                        });
-                    }
-                }
-                LoadOutcome::Failed { error } => {
-                    if target.want_review {
-                        review_outcome = Some(ReviewSyncOutcome::Load {
-                            dir: dir.clone(),
-                            head_oid: head_oid.clone(),
-                            outcome: LoadOutcome::Failed {
-                                error: error.clone(),
-                            },
-                        });
-                    }
-                    if want_unpinned_findings {
-                        findings_outcome = Some(FindingsSyncOutcome::Synced {
-                            target: FindingsSyncTarget::Available {
-                                pr: pr.clone(),
-                                dir,
-                                head_sha: head_oid.clone(),
-                                worktree_head: Some(head_oid.clone()),
-                            },
-                            outcome: Some(LoadOutcome::Failed { error }),
-                        });
-                    }
-                }
-                LoadOutcome::Absent => {
-                    match luned::flows::review_store::latest_loaded_review_for_pull(state_dir, pr) {
-                        Ok(Some((latest, report, pr_summary))) => {
-                            if target.want_review {
-                                review_outcome = Some(ReviewSyncOutcome::Unavailable(
-                                    FindingsUnavailableReason::HeadMoved {
-                                        reviewed_head: latest.head_sha.clone(),
-                                        diff_head: head_oid.clone(),
-                                    },
-                                ));
-                            }
-                            if want_unpinned_findings {
-                                let loaded = LoadedFindings {
-                                    dir: latest.dir.clone(),
-                                    report: *report,
-                                    pr_summary,
-                                };
-                                findings_outcome = Some(FindingsSyncOutcome::Synced {
-                                    target: FindingsSyncTarget::Available {
-                                        pr: pr.clone(),
-                                        dir: latest.dir,
-                                        head_sha: latest.head_sha,
-                                        worktree_head: Some(head_oid.clone()),
-                                    },
-                                    outcome: Some(LoadOutcome::Loaded(Box::new(loaded))),
-                                });
-                            }
+            Ok(dir) => {
+                let source = ReviewSource::Local(dir.clone());
+                match load_review_dir(&dir, head_oid) {
+                    LoadOutcome::Loaded(loaded) => {
+                        if target.want_review {
+                            review_outcome = Some(ReviewSyncOutcome::Load {
+                                source: source.clone(),
+                                head_oid: head_oid.clone(),
+                                outcome: LoadOutcome::Loaded(loaded.clone()),
+                            });
                         }
-                        Ok(None) => {
-                            if target.want_review {
-                                review_outcome = Some(ReviewSyncOutcome::Load {
-                                    dir,
-                                    head_oid: head_oid.clone(),
-                                    outcome: LoadOutcome::Absent,
-                                });
-                            }
-                            if want_unpinned_findings {
-                                findings_outcome = Some(FindingsSyncOutcome::Synced {
-                                    target: FindingsSyncTarget::Unavailable(
-                                        FindingsUnavailableReason::NoReviewYet,
-                                    ),
-                                    outcome: None,
-                                });
-                            }
-                        }
-                        Err(why) => {
-                            if target.want_review {
-                                review_outcome = Some(ReviewSyncOutcome::Load {
-                                    dir,
-                                    head_oid: head_oid.clone(),
-                                    outcome: LoadOutcome::Absent,
-                                });
-                            }
-                            if want_unpinned_findings {
-                                findings_outcome = Some(FindingsSyncOutcome::Synced {
-                                    target: FindingsSyncTarget::Unavailable(
-                                        FindingsUnavailableReason::Failed(why),
-                                    ),
-                                    outcome: None,
-                                });
-                            }
+                        if want_unpinned_findings {
+                            findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                target: FindingsSyncTarget::Available {
+                                    pr: pr.clone(),
+                                    source,
+                                    head_sha: head_oid.clone(),
+                                    worktree_head: Some(head_oid.clone()),
+                                },
+                                outcome: Some(LoadOutcome::Loaded(loaded)),
+                            });
                         }
                     }
+                    LoadOutcome::Failed { error } => {
+                        if target.want_review {
+                            review_outcome = Some(ReviewSyncOutcome::Load {
+                                source: source.clone(),
+                                head_oid: head_oid.clone(),
+                                outcome: LoadOutcome::Failed {
+                                    error: error.clone(),
+                                },
+                            });
+                        }
+                        if want_unpinned_findings {
+                            findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                target: FindingsSyncTarget::Available {
+                                    pr: pr.clone(),
+                                    source,
+                                    head_sha: head_oid.clone(),
+                                    worktree_head: Some(head_oid.clone()),
+                                },
+                                outcome: Some(LoadOutcome::Failed { error }),
+                            });
+                        }
+                    }
+                    LoadOutcome::Absent => {
+                        match luned::flows::review_store::latest_loaded_review_for_pull(
+                            state_dir, pr,
+                        ) {
+                            Ok(Some((latest, report, pr_summary))) => {
+                                if target.want_review {
+                                    review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                                        FindingsUnavailableReason::HeadMoved {
+                                            reviewed_head: latest.head_sha.clone(),
+                                            diff_head: head_oid.clone(),
+                                        },
+                                    ));
+                                }
+                                if want_unpinned_findings {
+                                    let latest_source = ReviewSource::Local(latest.dir);
+                                    let loaded = LoadedFindings {
+                                        source: latest_source.clone(),
+                                        report: *report,
+                                        pr_summary,
+                                    };
+                                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                        target: FindingsSyncTarget::Available {
+                                            pr: pr.clone(),
+                                            source: latest_source,
+                                            head_sha: latest.head_sha,
+                                            worktree_head: Some(head_oid.clone()),
+                                        },
+                                        outcome: Some(LoadOutcome::Loaded(Box::new(loaded))),
+                                    });
+                                }
+                            }
+                            Ok(None) => {
+                                if target.want_review {
+                                    review_outcome = Some(ReviewSyncOutcome::Load {
+                                        source,
+                                        head_oid: head_oid.clone(),
+                                        outcome: LoadOutcome::Absent,
+                                    });
+                                }
+                                if want_unpinned_findings {
+                                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                        target: FindingsSyncTarget::Unavailable(
+                                            FindingsUnavailableReason::NoReviewYet,
+                                        ),
+                                        outcome: None,
+                                    });
+                                }
+                            }
+                            Err(why) => {
+                                if target.want_review {
+                                    review_outcome = Some(ReviewSyncOutcome::Load {
+                                        source,
+                                        head_oid: head_oid.clone(),
+                                        outcome: LoadOutcome::Absent,
+                                    });
+                                }
+                                if want_unpinned_findings {
+                                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                        target: FindingsSyncTarget::Unavailable(
+                                            FindingsUnavailableReason::Failed(why),
+                                        ),
+                                        outcome: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
-            },
+            }
             Err(why) => {
                 if target.want_review {
                     review_outcome = Some(ReviewSyncOutcome::Unavailable(
@@ -2349,6 +2423,172 @@ fn run_review_findings_sync(
     (review_outcome, findings_outcome)
 }
 
+fn run_remote_review_findings_sync(
+    luned: Option<&Path>,
+    destination: &Destination,
+    pr: &GitHubPullPage,
+    target: &ReviewSyncTarget,
+    pinned_outcome: Option<FindingsSyncOutcome>,
+    want_unpinned_findings: bool,
+) -> (Option<ReviewSyncOutcome>, Option<FindingsSyncOutcome>) {
+    let remote_source = ReviewSource::remote(destination.clone(), pr.clone());
+    let read_target = match target.diff_head.as_ref() {
+        Some(head) => luned::review_findings::ReadReviewTarget::HeadOrLatest(head.clone()),
+        None => luned::review_findings::ReadReviewTarget::Latest,
+    };
+    let read_result = match luned {
+        Some(folder) => {
+            let machine = Machine::Remote(destination.clone());
+            Luned::at_remote_review(folder, &machine, reach::ANSWER)
+                .and_then(|mut client| client.read_review_findings(pr, &read_target))
+        }
+        None => Err(reach::RemoteReviewError::Unreachable(format!(
+            "could not reach {destination}"
+        ))),
+    };
+    let mut review_outcome = None;
+    let mut findings_outcome = pinned_outcome;
+    match read_result {
+        Err(error) => {
+            let reason = FindingsUnavailableReason::from_remote_error(destination.as_str(), error);
+            if target.want_review {
+                review_outcome = Some(ReviewSyncOutcome::Unavailable(reason.clone()));
+            }
+            if want_unpinned_findings {
+                findings_outcome = Some(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(reason),
+                    outcome: None,
+                });
+            }
+        }
+        Ok(luned::review_findings::ReadReviewOutcome::Absent) => {
+            if target.want_review {
+                review_outcome = match target.diff_head.as_ref() {
+                    Some(head_oid) => Some(ReviewSyncOutcome::Load {
+                        source: remote_source,
+                        head_oid: head_oid.clone(),
+                        outcome: LoadOutcome::Absent,
+                    }),
+                    None => Some(ReviewSyncOutcome::Unavailable(
+                        FindingsUnavailableReason::NoReviewYet,
+                    )),
+                };
+            }
+            if want_unpinned_findings {
+                findings_outcome = Some(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::NoReviewYet),
+                    outcome: None,
+                });
+            }
+        }
+        Ok(luned::review_findings::ReadReviewOutcome::Failed(error)) => {
+            if let Some(head_oid) = target.diff_head.as_ref() {
+                if target.want_review {
+                    review_outcome = Some(ReviewSyncOutcome::Load {
+                        source: remote_source.clone(),
+                        head_oid: head_oid.clone(),
+                        outcome: LoadOutcome::Failed {
+                            error: error.clone(),
+                        },
+                    });
+                }
+                if want_unpinned_findings {
+                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                        target: FindingsSyncTarget::Available {
+                            pr: pr.clone(),
+                            source: remote_source,
+                            head_sha: head_oid.clone(),
+                            worktree_head: Some(head_oid.clone()),
+                        },
+                        outcome: Some(LoadOutcome::Failed { error }),
+                    });
+                }
+            } else {
+                if target.want_review {
+                    review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                        FindingsUnavailableReason::NoReviewYet,
+                    ));
+                }
+                if want_unpinned_findings {
+                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                        target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::Failed(
+                            error,
+                        )),
+                        outcome: None,
+                    });
+                }
+            }
+        }
+        Ok(luned::review_findings::ReadReviewOutcome::Loaded(loaded)) => {
+            let loaded_findings = LoadedFindings {
+                source: remote_source.clone(),
+                report: loaded.report,
+                pr_summary: loaded.pr_summary,
+            };
+            if let Some(diff_head) = target.diff_head.as_ref() {
+                if loaded.head_sha == *diff_head {
+                    if target.want_review {
+                        review_outcome = Some(ReviewSyncOutcome::Load {
+                            source: remote_source.clone(),
+                            head_oid: diff_head.clone(),
+                            outcome: LoadOutcome::Loaded(Box::new(loaded_findings.clone())),
+                        });
+                    }
+                    if want_unpinned_findings {
+                        findings_outcome = Some(FindingsSyncOutcome::Synced {
+                            target: FindingsSyncTarget::Available {
+                                pr: pr.clone(),
+                                source: remote_source,
+                                head_sha: diff_head.clone(),
+                                worktree_head: Some(diff_head.clone()),
+                            },
+                            outcome: Some(LoadOutcome::Loaded(Box::new(loaded_findings))),
+                        });
+                    }
+                } else {
+                    if target.want_review {
+                        review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                            FindingsUnavailableReason::HeadMoved {
+                                reviewed_head: loaded.head_sha.clone(),
+                                diff_head: diff_head.clone(),
+                            },
+                        ));
+                    }
+                    if want_unpinned_findings {
+                        findings_outcome = Some(FindingsSyncOutcome::Synced {
+                            target: FindingsSyncTarget::Available {
+                                pr: pr.clone(),
+                                source: remote_source,
+                                head_sha: loaded.head_sha,
+                                worktree_head: Some(diff_head.clone()),
+                            },
+                            outcome: Some(LoadOutcome::Loaded(Box::new(loaded_findings))),
+                        });
+                    }
+                }
+            } else {
+                if target.want_review {
+                    review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                        FindingsUnavailableReason::NoReviewYet,
+                    ));
+                }
+                if want_unpinned_findings {
+                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                        target: FindingsSyncTarget::Available {
+                            pr: pr.clone(),
+                            source: remote_source,
+                            head_sha: loaded.head_sha,
+                            worktree_head: None,
+                        },
+                        outcome: Some(LoadOutcome::Loaded(Box::new(loaded_findings))),
+                    });
+                }
+            }
+        }
+    }
+    (review_outcome, findings_outcome)
+}
+
 fn load_latest_findings_for_pull(
     state_dir: &Path,
     pr: &GitHubPullPage,
@@ -2356,15 +2596,16 @@ fn load_latest_findings_for_pull(
 ) -> FindingsSyncOutcome {
     match luned::flows::review_store::latest_loaded_review_for_pull(state_dir, pr) {
         Ok(Some((latest, report, pr_summary))) => {
+            let source = ReviewSource::Local(latest.dir);
             let loaded = LoadedFindings {
-                dir: latest.dir.clone(),
+                source: source.clone(),
                 report: *report,
                 pr_summary,
             };
             FindingsSyncOutcome::Synced {
                 target: FindingsSyncTarget::Available {
                     pr: pr.clone(),
-                    dir: latest.dir,
+                    source,
                     head_sha: latest.head_sha,
                     worktree_head,
                 },
@@ -2832,13 +3073,14 @@ enum Effect {
     },
     SyncReviewFindings {
         generation: NonZeroU64,
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
         target: ReviewSyncTarget,
         force: bool,
     },
     ListPastReviews {
         token: NonZeroU64,
-        state_dir: PathBuf,
+        on: Machine,
+        state_dir: Option<PathBuf>,
     },
     MutateReview {
         id: NonZeroU64,
@@ -3315,12 +3557,13 @@ pub struct App {
         Machine,
         WorktreeId,
         GitHubPullPage,
-        PathBuf,
+        ReviewSource,
         lune_domain::flows::GitOid,
     )>,
     review_sync: ReviewSyncState,
     past_reviews_token: Option<NonZeroU64>,
     review_mutations: ReviewMutationQueues,
+    unreached_remotes: HashSet<Destination>,
     comments_store: comments::Kept,
     worktree_comments: HashMap<comments::Key, WorktreeComments>,
     quit_asked: bool,
@@ -3437,24 +3680,27 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
     for event in iter::from_fn(|| inbox.try_next()) {
         match event {
             Event::Filed {
-                to,
-                words,
-                followup,
-                filed,
-                ..
+                to, words, outcome, ..
             } => {
-                if let (Some(target), Ok(filed)) = (followup.as_ref(), filed.as_ref())
-                    && let Err(why) = record_followup_filed(target, filed)
+                if let issue::FilingOutcome::FollowUp {
+                    filed:
+                        Ok(issue::FiledFollowUp {
+                            filed,
+                            recorded: Err(why),
+                        }),
+                    ..
+                } = &outcome
                 {
                     let url = filed.link().url();
                     log::say(&format!(
-                        "followup: filed {url}, but could not update review.json: {why}"
+                        "followup: filed {url}, but could not update review findings: {why}"
                     ));
                     let _ = writeln!(
                         said,
-                        "lune: filed {url}, but could not record it in review.json: {why}"
+                        "lune: filed {url}, but could not record it in review findings: {why}"
                     );
                 }
+                let filed = outcome.filed_result();
                 let _ = writeln!(said, "{}", issue::on_quit(&to, &words, &filed));
             }
             Event::ReviewPostSubmitted { page, outcome, .. } => {
@@ -3488,18 +3734,6 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn record_followup_filed(target: &issue::FollowUpTarget, filed: &Filed) -> Result<(), String> {
-    let link =
-        lune_domain::reviews::IssueLink::on_github(filed.repository().clone(), filed.number());
-    luned::flows::review_store::record_finding_issue(
-        &target.review_dir,
-        &target.head_sha,
-        &target.finding_id,
-        link,
-    )
-    .map(|_| ())
 }
 
 fn did_not_start(why: &str) -> ExitCode {
@@ -4481,8 +4715,12 @@ impl Runner {
                 target,
                 force,
             } => self.perform_sync_review_findings(app, generation, state_dir, target, force),
-            Effect::ListPastReviews { token, state_dir } => {
-                self.perform_list_past_reviews(app, token, state_dir, now);
+            Effect::ListPastReviews {
+                token,
+                on,
+                state_dir,
+            } => {
+                self.perform_list_past_reviews(app, token, on, state_dir, now);
             }
             Effect::MutateReview { id, mutation } => {
                 self.perform_mutate_review(app, id, mutation, now);
@@ -4963,7 +5201,7 @@ impl Runner {
         &self,
         app: &mut App,
         generation: NonZeroU64,
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
         target: ReviewSyncTarget,
         force: bool,
     ) {
@@ -4971,9 +5209,11 @@ impl Runner {
             app.review_sync_busy(generation);
             return;
         };
+        let luned = self.luned().ok().map(Path::to_path_buf);
         let events = self.events.to_loop();
         slot.run(move || {
-            let (review, findings) = run_review_findings_sync(&state_dir, &target);
+            let (review, findings) =
+                run_review_findings_sync(state_dir.as_deref(), luned.as_deref(), &target);
             events.deliver(Event::ReviewFindingsSynced {
                 generation,
                 target: Box::new(target),
@@ -4988,7 +5228,8 @@ impl Runner {
         &self,
         app: &mut App,
         token: NonZeroU64,
-        state_dir: PathBuf,
+        on: Machine,
+        state_dir: Option<PathBuf>,
         now: Moment,
     ) {
         let slot = match jobs::try_slot() {
@@ -5004,9 +5245,33 @@ impl Runner {
                 return;
             }
         };
+        let luned = self.luned().ok().map(Path::to_path_buf);
         let events = self.events.to_loop();
         slot.run(move || {
-            let listed = luned::flows::review_store::list_reviews(&state_dir);
+            let listed = match on {
+                Machine::Local => match state_dir {
+                    Some(dir) => luned::flows::review_store::list_reviews(&dir)
+                        .map(|reviews| reviews.into_iter().map(PastReview::from_local).collect()),
+                    None => Err("no state folder configured".to_owned()),
+                },
+                Machine::Remote(destination) => match luned {
+                    Some(folder) => {
+                        let machine = Machine::Remote(destination.clone());
+                        Luned::at_remote_review(&folder, &machine, reach::ANSWER)
+                            .and_then(|mut client| client.list_saved_reviews())
+                            .map(|reviews| {
+                                reviews
+                                    .into_iter()
+                                    .map(|saved| {
+                                        PastReview::from_remote(destination.clone(), saved)
+                                    })
+                                    .collect()
+                            })
+                            .map_err(|error| error.format_notice(destination.as_str()))
+                    }
+                    None => Err(format!("could not reach {destination}")),
+                },
+            };
             events.deliver(Event::PastReviewsListed { token, listed });
         });
     }
@@ -5024,7 +5289,7 @@ impl Runner {
                 app.apply_at(
                     Event::ReviewMutated {
                         id,
-                        dir: mutation.dir,
+                        target: (mutation.source, mutation.head_sha),
                         result: Err(busy.to_string()),
                     },
                     now,
@@ -5032,11 +5297,12 @@ impl Runner {
                 return;
             }
         };
+        let luned = self.luned().ok().map(Path::to_path_buf);
         let events = self.events.to_loop();
         slot.run(move || {
-            let dir = mutation.dir.clone();
-            let result = execute_review_mutation(&mutation);
-            events.deliver(Event::ReviewMutated { id, dir, result });
+            let target = (mutation.source.clone(), mutation.head_sha.clone());
+            let result = execute_review_mutation(&mutation, luned.as_deref());
+            events.deliver(Event::ReviewMutated { id, target, result });
         });
     }
 
@@ -5807,6 +6073,7 @@ impl App {
             review_sync: ReviewSyncState::new(),
             past_reviews_token: None,
             review_mutations: ReviewMutationQueues::default(),
+            unreached_remotes: HashSet::new(),
             comments_store,
             worktree_comments,
             quit_asked: false,
@@ -6192,7 +6459,7 @@ impl App {
             Effect::MutateReview { id, mutation } => self.apply_at(
                 Event::ReviewMutated {
                     id,
-                    dir: mutation.dir,
+                    target: (mutation.source, mutation.head_sha),
                     result: Err(why),
                 },
                 now,
@@ -6957,7 +7224,7 @@ impl App {
                     false
                 }
             }
-            Event::ReviewMutated { id, dir, result } => {
+            Event::ReviewMutated { id, target, result } => {
                 let saved_revision = match &result {
                     Ok(luned::flows::review_store::UpdateOutcome::Saved { report, .. }) => {
                         Some(report.revision())
@@ -6965,12 +7232,15 @@ impl App {
                     Ok(luned::flows::review_store::UpdateOutcome::Conflict { .. }) | Err(_) => None,
                 };
                 if let Some((completed, next)) =
-                    self.review_mutations.complete(&dir, id, saved_revision)
+                    self.review_mutations.complete(&target, id, saved_revision)
                 {
                     if let ReviewSyncFlight::InFlight { saved_since, .. } =
                         &mut self.review_sync.flight
                     {
                         *saved_since = true;
+                    }
+                    if completed.source.is_remote() {
+                        self.review_sync.last_remote_completed = None;
                     }
                     let mut dirty = false;
                     let mut notice = None;
@@ -7039,6 +7309,23 @@ impl App {
                     self.effects.retire_remotes = Some(configured.clone());
                 }
                 self.configured_remotes = configured;
+                let now_unreached: HashSet<Destination> = host
+                    .remotes
+                    .iter()
+                    .filter(|remote| {
+                        !matches!(remote.reached, Some(luned::api::remote::Reached::Host(_)))
+                    })
+                    .filter_map(|remote| remote.destination.parse::<Destination>().ok())
+                    .collect();
+                let reconnected_remotes: Vec<Destination> = self
+                    .unreached_remotes
+                    .iter()
+                    .filter(|dest| {
+                        self.configured_remotes.contains(*dest) && !now_unreached.contains(*dest)
+                    })
+                    .cloned()
+                    .collect();
+                self.unreached_remotes = now_unreached;
                 let previous_forwards = std::mem::replace(
                     &mut self.active_forwards,
                     forwards::parse_active_forwards(&host.forwards),
@@ -7090,11 +7377,18 @@ impl App {
                     self.diff.git_status = review_status;
                     changed |= self.maybe_fetch_diff(true);
                 }
-                let force_findings = self.viewed().is_some_and(|right| {
-                    reviewed_worktrees
-                        .iter()
-                        .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
+                let reconnected_viewed = self.viewed().is_some_and(|right| {
+                    matches!(
+                        right.machine(),
+                        Machine::Remote(dest) if reconnected_remotes.contains(dest)
+                    )
                 });
+                let force_findings = reconnected_viewed
+                    || self.viewed().is_some_and(|right| {
+                        reviewed_worktrees
+                            .iter()
+                            .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
+                    });
                 changed |= self.sync_review_findings(force_findings);
                 changed |= self.sync_diff_panel_after_daemon(panel_status, now.system);
                 if let Some(machines) = self.sidebar.reaches() {
@@ -7502,53 +7796,55 @@ impl App {
                 repository,
                 to,
                 words,
-                followup,
-                filed,
+                outcome,
             } => {
                 self.filing_followups.remove(&number);
                 let repo_label = to.to_string();
-                if let Some(target) = &followup {
-                    self.sidebar.filed_followup(
-                        number.get(),
-                        &repo_label,
-                        &target.finding_id,
-                        &filed,
-                    );
-                    self.desktop.tell(Told::followup_issue(
-                        &repo_label,
-                        &target.finding_id,
-                        &filed,
-                    ));
-                } else {
-                    self.sidebar.filed(number.get(), &repo_label, &filed);
-                    self.desktop.tell(Told::issue(&repo_label, &filed));
-                }
-                match filed {
-                    Ok(filed) => {
-                        if let Some(target) = followup {
-                            match record_followup_filed(&target, &filed) {
+                let filed_result = outcome.filed_result();
+                match outcome {
+                    issue::FilingOutcome::FollowUp { target, filed } => {
+                        self.sidebar.filed_followup(
+                            number.get(),
+                            &repo_label,
+                            &target.finding_id,
+                            &filed_result,
+                        );
+                        self.desktop.tell(Told::followup_issue(
+                            &repo_label,
+                            &target.finding_id,
+                            &filed_result,
+                        ));
+                        if let Ok(issue::FiledFollowUp { filed, recorded }) = filed {
+                            match recorded {
                                 Ok(()) => {
                                     let _ = self.sync_review_findings(true);
                                 }
                                 Err(why) => {
                                     let url = filed.link().url();
                                     log::say(&format!(
-                                        "followup: filed {url}, but could not update review.json: {why}"
+                                        "followup: filed {url}, but could not update review findings: {why}"
                                     ));
                                     self.sidebar.notify(
                                         Level::Warn,
                                         format!(
-                                            "filed {url}, but could not record it in review.json: {why}"
+                                            "filed {url}, but could not record it in review findings: {why}"
                                         ),
                                     );
                                 }
                             }
+                            let _ = self.clip(Clip::Filed(filed));
                         }
-                        let _ = self.clip(Clip::Filed(filed));
                     }
-                    Err(_) => {
-                        if followup.is_none() {
-                            self.unfiled.keep(number, repository, to, words);
+                    issue::FilingOutcome::Issue(filed) => {
+                        self.sidebar.filed(number.get(), &repo_label, &filed);
+                        self.desktop.tell(Told::issue(&repo_label, &filed));
+                        match filed {
+                            Ok(filed) => {
+                                let _ = self.clip(Clip::Filed(filed));
+                            }
+                            Err(_) => {
+                                self.unfiled.keep(number, repository, to, words);
+                            }
                         }
                     }
                 }
@@ -9820,11 +10116,11 @@ impl App {
             }
             ReviewAction::FileFollowUp {
                 pr,
-                review_dir,
+                source,
                 head_sha,
-                finding_id,
+                finding,
             } => {
-                self.open_followup_issue(pr, review_dir, head_sha, &finding_id, now);
+                self.open_followup_issue(pr, source, head_sha, finding, now);
                 true
             }
             ReviewAction::Jump(jump) => {
@@ -11419,7 +11715,8 @@ impl App {
                 self.open_past_reviews(wall);
             }
             Asked::OpenReview(review) => {
-                self.open_saved_review(&review.saved, review.worktree, wall);
+                let past = PastReview::from_local((*review.saved).clone());
+                self.open_saved_review(&past, review.worktree, wall);
             }
             Asked::Section(showing) => {
                 self.effects.keep_section = true;
@@ -12166,14 +12463,17 @@ impl App {
         };
         let mut dirty = false;
         let mut stale_for_a_save = false;
+        let mut skipped_for_pending = false;
+        let mut applied_viewed: Option<(u64, Vec<ViewId>, Vec<ViewId>)> = None;
         let mut pinned = None;
         let pending_select = self.pending_findings_select.take();
         let pending_jump = self.pending_diff_jump.take();
         let mut keep_select = None;
         let mut keep_jump = None;
         let mutations = &self.review_mutations;
-        let mut fresh = |dir: &Path| {
-            if mutations.has_pending_for(dir) {
+        let mut fresh = |source: &ReviewSource, head_sha: &lune_domain::flows::GitOid| {
+            if mutations.has_pending_for(source, head_sha) {
+                skipped_for_pending = true;
                 return false;
             }
             if saved_since {
@@ -12190,16 +12490,18 @@ impl App {
                 keep_jump = pending_jump;
                 return;
             }
+            let (review_views, findings_views) = right.review_findings_view_ids();
+            applied_viewed = Some((right.number(), review_views, findings_views));
             if let Some(review_outcome) = review {
                 match review_outcome {
                     ReviewSyncOutcome::Load {
-                        dir,
+                        source,
                         head_oid,
                         outcome,
                     } => {
-                        if fresh(&dir) {
-                            dirty |=
-                                right.apply_review_findings_sync(&dir, &head_oid, &outcome, force);
+                        if fresh(&source, &head_oid) {
+                            dirty |= right
+                                .apply_review_findings_sync(&source, &head_oid, &outcome, force);
                         }
                     }
                     ReviewSyncOutcome::Unavailable(reason) => {
@@ -12211,27 +12513,37 @@ impl App {
                 match findings_outcome {
                     FindingsSyncOutcome::Pinned {
                         pr,
-                        dir,
+                        source,
                         head_sha,
                         pin,
                         outcome,
                     } => {
-                        if fresh(&dir) {
+                        if fresh(&source, &head_sha) {
                             let worktree_head = right.review_head_oid().cloned();
-                            if pin {
-                                dirty |= right.apply_pinned_findings(
-                                    &pr,
-                                    worktree_head.as_ref(),
-                                    &outcome,
-                                );
-                                pinned = Some((dir, head_sha));
-                            } else {
-                                dirty |= right.apply_pinned_findings_refresh(
-                                    &dir,
-                                    &head_sha,
-                                    worktree_head.as_ref(),
-                                    &outcome,
-                                );
+                            match outcome {
+                                Ok(load_outcome) => {
+                                    if pin {
+                                        dirty |= right.apply_pinned_findings(
+                                            &pr,
+                                            worktree_head.as_ref(),
+                                            &load_outcome,
+                                        );
+                                        pinned = Some((source, head_sha));
+                                    } else {
+                                        dirty |= right.apply_pinned_findings_refresh(
+                                            &source,
+                                            &head_sha,
+                                            worktree_head.as_ref(),
+                                            &load_outcome,
+                                        );
+                                    }
+                                }
+                                Err(reason) => {
+                                    if pin {
+                                        dirty |= right.apply_pinned_findings_unavailable(&reason);
+                                        pinned = Some((source, head_sha));
+                                    }
+                                }
                             }
                         }
                     }
@@ -12240,7 +12552,9 @@ impl App {
                         outcome,
                     } => {
                         let applies = match &sync_target {
-                            FindingsSyncTarget::Available { dir, .. } => fresh(dir),
+                            FindingsSyncTarget::Available {
+                                source, head_sha, ..
+                            } => fresh(source, head_sha),
                             FindingsSyncTarget::Unavailable(_) => true,
                         };
                         if applies {
@@ -12273,11 +12587,13 @@ impl App {
         });
         self.pending_findings_select = keep_select;
         self.pending_diff_jump = keep_jump;
-        if let Some((dir, head_sha)) = pinned
+        if let Some((source, head_sha)) = pinned
             && self
                 .pending_pinned_review
                 .as_ref()
-                .is_some_and(|(_, _, _, pin_dir, pin_sha)| *pin_dir == dir && *pin_sha == head_sha)
+                .is_some_and(|(_, _, _, pin_source, pin_sha)| {
+                    *pin_source == source && *pin_sha == head_sha
+                })
         {
             self.pending_pinned_review = None;
         }
@@ -12286,6 +12602,18 @@ impl App {
         } else {
             resync
         };
+        if matches!(target.on, Machine::Remote(_))
+            && resync.is_none()
+            && !skipped_for_pending
+            && let Some((viewed, review_views, findings_views)) = applied_viewed
+        {
+            self.review_sync.last_remote_completed = Some(Box::new(CompletedRemoteSync {
+                viewed,
+                review_views,
+                findings_views,
+                target: target.clone(),
+            }));
+        }
         if let Some(queued_force) = resync {
             dirty |= self.sync_review_findings(queued_force);
         }
@@ -12294,24 +12622,28 @@ impl App {
 
     #[must_use]
     fn sync_review_findings(&mut self, force: bool) -> bool {
-        let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
-            Some(Ok(root)) => root.to_path_buf(),
-            Some(Err(unset)) => {
-                log::say(&format!("review findings: {unset}"));
-                return false;
-            }
-            None => return false,
-        };
-        let Some((current_machine, current_worktree, has_review, has_findings, diff_head)) =
-            self.viewed().map(|right| {
-                (
-                    right.machine().clone(),
-                    right.worktree(),
-                    right.has_review(),
-                    right.has_findings(),
-                    right.review_head_oid().cloned(),
-                )
-            })
+        let Some((
+            viewed_number,
+            review_views,
+            findings_views,
+            current_machine,
+            current_worktree,
+            has_review,
+            has_findings,
+            diff_head,
+        )) = self.viewed().map(|right| {
+            let (review_views, findings_views) = right.review_findings_view_ids();
+            (
+                right.number(),
+                review_views,
+                findings_views,
+                right.machine().clone(),
+                right.worktree(),
+                right.has_review(),
+                right.has_findings(),
+                right.review_head_oid().cloned(),
+            )
+        })
         else {
             return false;
         };
@@ -12319,16 +12651,29 @@ impl App {
             return false;
         }
 
+        let state_dir = if current_machine == Machine::Local {
+            match self.state_folder.as_ref().map(state::Folder::root) {
+                Some(Ok(root)) => Some(root.to_path_buf()),
+                Some(Err(unset)) => {
+                    log::say(&format!("review findings: {unset}"));
+                    return false;
+                }
+                None => return false,
+            }
+        } else {
+            None
+        };
+
         let mut dirty = false;
         let mut pinned_findings = None;
         match &self.pending_pinned_review {
-            Some((pin_on, pin_wt, pr, dir, head_sha))
+            Some((pin_on, pin_wt, pr, source, head_sha))
                 if *pin_on == current_machine && *pin_wt == current_worktree =>
             {
                 if has_findings {
                     pinned_findings = Some(PinnedFindingsLoad {
                         pr: pr.clone(),
-                        dir: dir.clone(),
+                        source: source.clone(),
                         head_sha: head_sha.clone(),
                         pin: true,
                     });
@@ -12344,118 +12689,147 @@ impl App {
         let mut want_review = false;
         let mut want_findings = pinned_findings.is_some();
 
-        if current_machine == Machine::Local {
-            let resolved_pr = self
-                .projected
-                .holding(&Machine::Local, current_worktree)
-                .and_then(|(_, wt)| self.sidebar.pull_request_for(&Machine::Local, &wt.folder))
-                .and_then(|pr| lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok());
-            if let Some(resolved_pr) = resolved_pr {
-                pr = Some(resolved_pr.clone());
-                if has_review {
-                    match diff_head.as_ref() {
-                        None => {
-                            immediate_review_unavailable =
-                                Some(FindingsUnavailableReason::NoReviewYet);
+        let resolved_pr = self
+            .projected
+            .holding(&current_machine, current_worktree)
+            .and_then(|(_, wt)| self.sidebar.pull_request_for(&current_machine, &wt.folder))
+            .and_then(|pr| lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok());
+
+        let remote_unreached = match &current_machine {
+            Machine::Remote(dest) if self.sidebar.is_remote_unreached(dest) => Some(dest.clone()),
+            Machine::Local | Machine::Remote(_) => None,
+        };
+
+        if let Some(resolved_pr) = resolved_pr {
+            pr = Some(resolved_pr.clone());
+            let exact_source_for =
+                |head_oid: &lune_domain::flows::GitOid| -> Result<ReviewSource, String> {
+                    match &current_machine {
+                        Machine::Local => {
+                            let root = state_dir
+                                .as_deref()
+                                .ok_or_else(|| "no state folder configured".to_owned())?;
+                            lune_domain::reviews::review_dir(root, &resolved_pr, head_oid)
+                                .map(ReviewSource::Local)
                         }
-                        Some(head_oid) => {
-                            match lune_domain::reviews::review_dir(
-                                &state_dir,
-                                &resolved_pr,
-                                head_oid,
-                            ) {
-                                Ok(dir) => {
-                                    want_review = self.viewed().is_some_and(|right| {
-                                        right.review_needs_findings_sync(&dir, head_oid, force)
-                                    });
-                                }
-                                Err(why) => {
-                                    log::say(&format!("review findings: {why}"));
-                                    immediate_review_unavailable =
-                                        Some(FindingsUnavailableReason::Failed(why));
-                                }
-                            }
+                        Machine::Remote(dest) => {
+                            Ok(ReviewSource::remote(dest.clone(), resolved_pr.clone()))
                         }
                     }
+                };
+            if has_review {
+                match diff_head.as_ref() {
+                    None => {
+                        immediate_review_unavailable = Some(FindingsUnavailableReason::NoReviewYet);
+                    }
+                    Some(head_oid) => match exact_source_for(head_oid) {
+                        Ok(source) => {
+                            want_review = self.viewed().is_some_and(|right| {
+                                right.review_needs_findings_sync(&source, head_oid, force)
+                            });
+                        }
+                        Err(why) => {
+                            log::say(&format!("review findings: {why}"));
+                            immediate_review_unavailable =
+                                Some(FindingsUnavailableReason::Failed(why));
+                        }
+                    },
                 }
-                if has_findings && pinned_findings.is_none() {
-                    let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
-                    if all_pinned {
+            }
+            if has_findings && pinned_findings.is_none() {
+                let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
+                if all_pinned {
+                    let _ = self.pane.with_viewed_mut(|right| {
+                        dirty |= right.update_findings_worktree_head(diff_head.as_ref());
+                    });
+                    if let Some((pin_pr, pin_source, pin_sha)) = self
+                        .viewed()
+                        .and_then(|right| right.findings_pinned_refresh_source(force))
+                    {
+                        pinned_findings = Some(PinnedFindingsLoad {
+                            pr: pin_pr,
+                            source: pin_source,
+                            head_sha: pin_sha,
+                            pin: false,
+                        });
+                        want_findings = true;
+                    }
+                } else {
+                    let exact_source = diff_head
+                        .as_ref()
+                        .and_then(|head_oid| exact_source_for(head_oid).ok());
+                    want_findings = self.viewed().is_some_and(|right| {
+                        right.findings_needs_sync(
+                            &resolved_pr,
+                            exact_source.as_ref(),
+                            diff_head.as_ref(),
+                            force,
+                        )
+                    });
+                    if !want_findings {
                         let _ = self.pane.with_viewed_mut(|right| {
                             dirty |= right.update_findings_worktree_head(diff_head.as_ref());
                         });
-                        if let Some((pin_pr, pin_dir, pin_sha)) = self
-                            .viewed()
-                            .and_then(|right| right.findings_pinned_refresh_source(force))
-                        {
-                            pinned_findings = Some(PinnedFindingsLoad {
-                                pr: pin_pr,
-                                dir: pin_dir,
-                                head_sha: pin_sha,
-                                pin: false,
-                            });
-                            want_findings = true;
-                        }
-                    } else {
-                        let exact_dir = diff_head.as_ref().and_then(|head_oid| {
-                            lune_domain::reviews::review_dir(&state_dir, &resolved_pr, head_oid)
-                                .ok()
-                        });
-                        want_findings = self.viewed().is_some_and(|right| {
-                            right.findings_needs_sync(
-                                &resolved_pr,
-                                exact_dir.as_deref(),
-                                diff_head.as_ref(),
-                                force,
-                            )
-                        });
-                        if !want_findings {
-                            let _ = self.pane.with_viewed_mut(|right| {
-                                dirty |= right.update_findings_worktree_head(diff_head.as_ref());
-                            });
-                        }
-                    }
-                }
-            } else {
-                let has_review_flow = self
-                    .projected
-                    .flow_worktrees()
-                    .into_iter()
-                    .any(|(m, id, _, _)| m == Machine::Local && id == current_worktree);
-                if has_review {
-                    immediate_review_unavailable = Some(if has_review_flow {
-                        FindingsUnavailableReason::PrUnknown
-                    } else {
-                        FindingsUnavailableReason::NoReviewYet
-                    });
-                }
-                if has_findings && pinned_findings.is_none() {
-                    let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
-                    if all_pinned {
-                        if let Some((pin_pr, pin_dir, pin_sha)) = self
-                            .viewed()
-                            .and_then(|right| right.findings_pinned_refresh_source(force))
-                        {
-                            pinned_findings = Some(PinnedFindingsLoad {
-                                pr: pin_pr,
-                                dir: pin_dir,
-                                head_sha: pin_sha,
-                                pin: false,
-                            });
-                            want_findings = true;
-                        }
-                    } else {
-                        immediate_findings_unavailable = Some(FindingsUnavailableReason::PrUnknown);
                     }
                 }
             }
-        } else {
-            let reason = FindingsUnavailableReason::RemoteWorktree;
+        } else if let Some(dest) = remote_unreached {
+            let reason = FindingsUnavailableReason::Unreachable {
+                machine: dest.to_string(),
+            };
             if has_review {
                 immediate_review_unavailable = Some(reason.clone());
             }
             if has_findings && pinned_findings.is_none() {
-                immediate_findings_unavailable = Some(reason);
+                let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
+                if all_pinned {
+                    if let Some((pin_pr, pin_source, pin_sha)) = self
+                        .viewed()
+                        .and_then(|right| right.findings_pinned_refresh_source(force))
+                    {
+                        pinned_findings = Some(PinnedFindingsLoad {
+                            pr: pin_pr,
+                            source: pin_source,
+                            head_sha: pin_sha,
+                            pin: false,
+                        });
+                        want_findings = true;
+                    }
+                } else {
+                    immediate_findings_unavailable = Some(reason);
+                }
+            }
+        } else {
+            let has_review_flow = self
+                .projected
+                .flow_worktrees()
+                .into_iter()
+                .any(|(m, id, _, _)| m == current_machine && id == current_worktree);
+            if has_review {
+                immediate_review_unavailable = Some(if has_review_flow {
+                    FindingsUnavailableReason::PrUnknown
+                } else {
+                    FindingsUnavailableReason::NoReviewYet
+                });
+            }
+            if has_findings && pinned_findings.is_none() {
+                let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
+                if all_pinned {
+                    if let Some((pin_pr, pin_source, pin_sha)) = self
+                        .viewed()
+                        .and_then(|right| right.findings_pinned_refresh_source(force))
+                    {
+                        pinned_findings = Some(PinnedFindingsLoad {
+                            pr: pin_pr,
+                            source: pin_source,
+                            head_sha: pin_sha,
+                            pin: false,
+                        });
+                        want_findings = true;
+                    }
+                } else {
+                    immediate_findings_unavailable = Some(FindingsUnavailableReason::PrUnknown);
+                }
             }
         }
 
@@ -12498,6 +12872,8 @@ impl App {
             return dirty;
         }
 
+        let is_remote = matches!(current_machine, Machine::Remote(_));
+        let is_new_pin = pinned_findings.as_ref().is_some_and(|pin| pin.pin);
         let target = ReviewSyncTarget {
             on: current_machine,
             worktree: current_worktree,
@@ -12507,6 +12883,35 @@ impl App {
             diff_head,
             pinned_findings,
         };
+        if is_remote
+            && !force
+            && !is_new_pin
+            && self
+                .review_sync
+                .last_remote_completed
+                .as_deref()
+                .is_some_and(|completed| {
+                    completed.viewed == viewed_number
+                        && completed.review_views == review_views
+                        && completed.findings_views == findings_views
+                        && completed.target == target
+                })
+        {
+            return dirty;
+        }
+        if is_remote && (force || is_new_pin) {
+            self.review_sync.last_remote_completed = None;
+        }
+        let _ = self.pane.with_viewed_mut(|right| {
+            if is_new_pin {
+                dirty |= right.set_findings_loading_for_pin();
+            } else if want_findings {
+                dirty |= right.set_findings_loading_if_unloaded();
+            }
+            if is_remote && want_review {
+                dirty |= right.set_review_findings_loading_if_unloaded();
+            }
+        });
         match &mut self.review_sync.flight {
             ReviewSyncFlight::InFlight {
                 target: inflight_target,
@@ -12652,20 +13057,27 @@ impl App {
     }
 
     fn open_past_reviews(&mut self, wall: SystemTime) {
-        let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
-            Some(Ok(root)) => root.to_path_buf(),
-            Some(Err(unset)) => {
-                self.sidebar
-                    .notify(Level::Error, format!("past reviews: {unset}"));
-                return;
+        let on = self
+            .viewed()
+            .map_or(Machine::Local, |right| right.machine().clone());
+        let state_dir = if on == Machine::Local {
+            match self.state_folder.as_ref().map(state::Folder::root) {
+                Some(Ok(root)) => Some(root.to_path_buf()),
+                Some(Err(unset)) => {
+                    self.sidebar
+                        .notify(Level::Error, format!("past reviews: {unset}"));
+                    return;
+                }
+                None => {
+                    self.sidebar.notify(
+                        Level::Error,
+                        "past reviews: no state folder configured".to_owned(),
+                    );
+                    return;
+                }
             }
-            None => {
-                self.sidebar.notify(
-                    Level::Error,
-                    "past reviews: no state folder configured".to_owned(),
-                );
-                return;
-            }
+        } else {
+            None
         };
         let token = match self.past_reviews_token {
             None => NonZeroU64::MIN,
@@ -12675,30 +13087,36 @@ impl App {
         };
         self.past_reviews_token = Some(token);
         let current_pr = self.viewed().and_then(|right| {
-            let (_, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
-            let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+            let machine = right.machine();
+            let (_, wt) = self.projected.holding(machine, right.worktree())?;
+            let pr = self.sidebar.pull_request_for(machine, &wt.folder)?;
             GitHubPullPage::from_pull_page(pr).ok()
         });
         let picker = PastReviewsPicker::loading(token, current_pr);
         self.give(self.pane.side(), Some(Over::PastReviews(picker)), wall);
-        self.queue_effect(Effect::ListPastReviews { token, state_dir });
+        self.queue_effect(Effect::ListPastReviews {
+            token,
+            on,
+            state_dir,
+        });
     }
 
     fn open_saved_review(
         &mut self,
-        saved: &SavedReview,
+        saved: &PastReview,
         worktree: Option<(Machine, WorktreeId)>,
         wall: SystemTime,
     ) {
+        let machine = saved.machine();
         let matching_worktree = worktree.or_else(|| {
             self.projected
-                .projects(&Machine::Local)
+                .projects(&machine)
                 .iter()
                 .flat_map(lune_domain::rows::Project::worktrees)
                 .find_map(|wt| {
-                    let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+                    let pr = self.sidebar.pull_request_for(&machine, &wt.folder)?;
                     let page = GitHubPullPage::from_pull_page(pr).ok()?;
-                    (page == saved.pr).then_some((Machine::Local, wt.id))
+                    (page == saved.pr).then_some((machine.clone(), wt.id))
                 })
         });
         if let Some((on, worktree)) = matching_worktree {
@@ -12715,7 +13133,7 @@ impl App {
             right.machine().clone(),
             right.worktree(),
             saved.pr.clone(),
-            saved.dir.clone(),
+            saved.source.clone(),
             saved.head_sha.clone(),
         ));
         self.with_shown(Viewed::findings);
@@ -12859,7 +13277,10 @@ impl App {
     ) -> Option<lune_domain::reviews::ReviewFinding> {
         use lune_domain::reviews::FollowUpBlocked;
 
-        match luned::flows::review_store::load_review_dir(&target.review_dir, &target.head_sha) {
+        let ReviewSource::Local(review_dir) = &target.source else {
+            return None;
+        };
+        match luned::flows::review_store::load_review_dir(review_dir, &target.head_sha) {
             luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } => {
                 match report.check_finding_fileable(&target.finding_id) {
                     Ok(finding) => Some(finding.clone()),
@@ -12902,57 +13323,53 @@ impl App {
     fn resolve_followup_repository(
         &self,
         pr: &GitHubPullPage,
-        review_dir: &Path,
+        source: &ReviewSource,
     ) -> Result<issue::Repository, &'static str> {
-        let matching_pr_repo =
-            self.projected
-                .projects(&Machine::Local)
-                .iter()
-                .find_map(|project| {
-                    project.worktrees().iter().find_map(|wt| {
-                        let wt_pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
-                        let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
-                        (gh_pr == *pr).then(|| issue::Repository {
-                            on: Machine::Local,
-                            dir: wt.folder.clone(),
-                            home: project.dir.as_str().to_owned(),
-                            name: project.name.to_string(),
-                        })
-                    })
-                });
+        let on = source.machine();
+        let matching_pr_repo = self.projected.projects(&on).iter().find_map(|project| {
+            project.worktrees().iter().find_map(|wt| {
+                let wt_pr = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
+                (gh_pr == *pr).then(|| issue::Repository {
+                    on: on.clone(),
+                    dir: wt.folder.clone(),
+                    home: project.dir.as_str().to_owned(),
+                    name: project.name.to_string(),
+                })
+            })
+        });
         if let Some(repo) = matching_pr_repo {
             return Ok(repo);
         }
-        let viewed_local = self.viewed().and_then(|right| {
-            if *right.machine() != Machine::Local {
+        let viewed_on_machine = self.viewed().and_then(|right| {
+            if *right.machine() != on {
                 return None;
             }
-            let (project, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
+            let (project, wt) = self.projected.holding(&on, right.worktree())?;
             Some(issue::Repository {
-                on: Machine::Local,
+                on: on.clone(),
                 dir: wt.folder.clone(),
                 home: project.dir.as_str().to_owned(),
                 name: project.name.to_string(),
             })
         });
-        if let Some(repo) = viewed_local {
+        if let Some(repo) = viewed_on_machine {
             return Ok(repo);
         }
-        let any_local = self
-            .projected
-            .projects(&Machine::Local)
-            .iter()
-            .find_map(|project| {
-                project.worktrees().first().map(|wt| issue::Repository {
-                    on: Machine::Local,
-                    dir: wt.folder.clone(),
-                    home: project.dir.as_str().to_owned(),
-                    name: project.name.to_string(),
-                })
-            });
-        if let Some(repo) = any_local {
+        let any_on_machine = self.projected.projects(&on).iter().find_map(|project| {
+            project.worktrees().first().map(|wt| issue::Repository {
+                on: on.clone(),
+                dir: wt.folder.clone(),
+                home: project.dir.as_str().to_owned(),
+                name: project.name.to_string(),
+            })
+        });
+        if let Some(repo) = any_on_machine {
             return Ok(repo);
         }
+        let ReviewSource::Local(review_dir) = source else {
+            return Err("file issue: open a worktree on the remote machine first");
+        };
         let raw_dir = review_dir
             .to_str()
             .ok_or("file issue: review directory path is not valid UTF-8")?;
@@ -12969,12 +13386,12 @@ impl App {
     fn open_followup_issue(
         &mut self,
         pr: Option<GitHubPullPage>,
-        review_dir: PathBuf,
+        source: ReviewSource,
         head_sha: lune_domain::flows::GitOid,
-        finding_id: &lune_domain::reviews::FindingId,
+        finding: Box<lune_domain::reviews::ReviewFinding>,
         now: SystemTime,
     ) {
-        let resolved_pr = pr.or_else(|| {
+        let resolved_pr = pr.or_else(|| source.remote_pr().cloned()).or_else(|| {
             self.viewed().and_then(|right| {
                 let on = right.machine();
                 let (_, wt) = self.projected.holding(on, right.worktree())?;
@@ -12989,8 +13406,9 @@ impl App {
             );
             return;
         };
+        let finding_id = finding.id().clone();
         let followup = issue::FollowUpTarget {
-            review_dir,
+            source,
             head_sha,
             finding_id: finding_id.clone(),
         };
@@ -13001,8 +13419,14 @@ impl App {
             );
             return;
         }
-        let Some(fresh_finding) = self.load_fileable_followup(&followup) else {
-            return;
+        let fresh_finding = match &followup.source {
+            ReviewSource::Local(_) => {
+                let Some(fresh) = self.load_fileable_followup(&followup) else {
+                    return;
+                };
+                fresh
+            }
+            ReviewSource::Remote { .. } => *finding,
         };
         let body = lune_domain::reviews::format_followup_issue_body(
             &pr,
@@ -13017,7 +13441,7 @@ impl App {
                 return;
             }
         };
-        let repository = match self.resolve_followup_repository(&pr, &followup.review_dir) {
+        let repository = match self.resolve_followup_repository(&pr, &followup.source) {
             Ok(repo) => repo,
             Err(why) => {
                 self.sidebar.notify(Level::Error, why.to_owned());
@@ -13403,7 +13827,9 @@ impl App {
                         self.give(self.pane.side(), None, now);
                         return;
                     }
-                    if self.load_fileable_followup(&target).is_none() {
+                    if matches!(target.source, ReviewSource::Local(_))
+                        && self.load_fileable_followup(&target).is_none()
+                    {
                         self.give(self.pane.side(), None, now);
                         return;
                     }
@@ -17853,8 +18279,9 @@ mod tests {
             },
             to: OnGitHub::parse("lorenzolfm/lune").unwrap(),
             words: Said::new("the words".to_owned()).unwrap(),
-            followup: None,
-            filed: Err(Unfiled::Refused("gh is not logged in".to_owned())),
+            outcome: issue::FilingOutcome::Issue(Err(luned::issues::Unfiled::Refused(
+                "gh is not logged in".to_owned(),
+            ))),
         };
         let worker = {
             let events = events.to_loop();
@@ -29893,7 +30320,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         force,
                     } => {
                         ran = true;
-                        let (review, findings) = run_review_findings_sync(&state_dir, &target);
+                        let (review, findings) =
+                            run_review_findings_sync(state_dir.as_deref(), None, &target);
                         app.handle_at(
                             Event::ReviewFindingsSynced {
                                 generation,
@@ -29905,16 +30333,24 @@ diff --git a/src/two.rs b/src/two.rs\n\
                             now,
                         );
                     }
-                    Effect::ListPastReviews { token, state_dir } => {
+                    Effect::ListPastReviews {
+                        token,
+                        on: Machine::Local,
+                        state_dir: Some(state_dir),
+                    } => {
                         ran = true;
-                        let listed = luned::flows::review_store::list_reviews(&state_dir);
+                        let listed =
+                            luned::flows::review_store::list_reviews(&state_dir).map(|reviews| {
+                                reviews.into_iter().map(PastReview::from_local).collect()
+                            });
                         app.handle_at(Event::PastReviewsListed { token, listed }, now);
                     }
                     Effect::MutateReview { id, mutation } => {
                         ran = true;
-                        let dir = mutation.dir.clone();
-                        let result = crate::review_findings::execute_review_mutation(&mutation);
-                        app.handle_at(Event::ReviewMutated { id, dir, result }, now);
+                        let target = (mutation.source.clone(), mutation.head_sha.clone());
+                        let result =
+                            crate::review_findings::execute_review_mutation(&mutation, None);
+                        app.handle_at(Event::ReviewMutated { id, target, result }, now);
                     }
                     _ => {}
                 }
@@ -30744,7 +31180,8 @@ diff --git a/src/lib.rs b/src/lib.rs
                 _ => None,
             })
             .expect("a forced sync goes to a worker");
-        let (read_before, findings_before) = run_review_findings_sync(&state_dir, &target);
+        let (read_before, findings_before) =
+            run_review_findings_sync(state_dir.as_deref(), None, &target);
 
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('x')))),
@@ -30754,7 +31191,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(saves.len(), 1);
         let (id, save) = saves.remove(0);
         let read_revision = save.expected_revision;
-        let written = crate::review_findings::execute_review_mutation(&save);
+        let written = crate::review_findings::execute_review_mutation(&save, None);
         assert!(matches!(
             written,
             Ok(luned::flows::review_store::UpdateOutcome::Saved { .. })
@@ -30762,7 +31199,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         app.handle_at(
             Event::ReviewMutated {
                 id,
-                dir: review_dir.clone(),
+                target: (
+                    ReviewSource::Local(review_dir.clone()),
+                    save.head_sha.clone(),
+                ),
                 result: written,
             },
             now,
@@ -30798,7 +31238,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "the pane keeps the revision the save wrote, not the one the sync read"
         );
         assert!(matches!(
-            crate::review_findings::execute_review_mutation(&next),
+            crate::review_findings::execute_review_mutation(&next, None),
             Ok(luned::flows::review_store::UpdateOutcome::Saved { .. })
         ));
     }
@@ -30818,7 +31258,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             Machine::Local,
             worktree,
             GitHubPullPage::of(PullPage::parse(ON_A_REVIEW_PR).unwrap()).unwrap(),
-            older_dir,
+            ReviewSource::Local(older_dir),
             lune_domain::flows::GitOid::parse(older_sha).unwrap(),
         ));
 
@@ -31167,13 +31607,13 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let mut executed = 0usize;
         let (id1, mut1) = initial_mutations.into_iter().next().unwrap();
-        let dir1 = mut1.dir.clone();
-        let res1 = crate::review_findings::execute_review_mutation(&mut1);
+        let target1 = (mut1.source.clone(), mut1.head_sha.clone());
+        let res1 = crate::review_findings::execute_review_mutation(&mut1, None);
         executed += 1;
         app.handle_at(
             Event::ReviewMutated {
                 id: id1,
-                dir: dir1,
+                target: target1,
                 result: res1,
             },
             now,
@@ -31192,10 +31632,10 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             assert_eq!(next_muts.len(), 1);
             let (id, mutation) = next_muts.into_iter().next().unwrap();
-            let dir = mutation.dir.clone();
-            let result = crate::review_findings::execute_review_mutation(&mutation);
+            let target = (mutation.source.clone(), mutation.head_sha.clone());
+            let result = crate::review_findings::execute_review_mutation(&mutation, None);
             executed += 1;
-            app.handle_at(Event::ReviewMutated { id, dir, result }, now);
+            app.handle_at(Event::ReviewMutated { id, target, result }, now);
         }
         assert_eq!(executed, 3, "all 3 queued mutations must execute in order");
 
@@ -31420,7 +31860,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "stale generation result must not trigger queued follow-up"
         );
 
-        let (review, findings) = run_review_findings_sync(&state_dir, &target);
+        let (review, findings) = run_review_findings_sync(state_dir.as_deref(), None, &target);
         app.handle_at(
             Event::ReviewFindingsSynced {
                 generation,
@@ -31636,14 +32076,17 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let issue_url = "https://github.com/lorenzolfm/lune/issues/360";
         let filed = luned::issues::Filed::page(issue_url, prepared.draft().title()).unwrap();
+        let recorded = issue::record_followup_filed(&followup_target, &filed, None);
         app.handle_at(
             Event::Filed {
                 number: prepared.number(),
                 repository: test_issue_repository(),
                 to: prepared.to().clone(),
                 words: Said::new(prepared.words().to_owned()).unwrap(),
-                followup: Some(followup_target),
-                filed: Ok(filed),
+                outcome: issue::FilingOutcome::FollowUp {
+                    target: followup_target,
+                    filed: Ok(issue::FiledFollowUp { filed, recorded }),
+                },
             },
             now,
         );
@@ -31720,8 +32163,12 @@ diff --git a/src/lib.rs b/src/lib.rs
                 repository: test_issue_repository(),
                 to: f3_prepared.to().clone(),
                 words: Said::new(f3_prepared.words().to_owned()).unwrap(),
-                followup: Some(f3_target),
-                filed: Err(Unfiled::Refused("gh not logged in".to_owned())),
+                outcome: issue::FilingOutcome::FollowUp {
+                    target: f3_target,
+                    filed: Err(luned::issues::Unfiled::Refused(
+                        "gh not logged in".to_owned(),
+                    )),
+                },
             },
             now,
         );
@@ -31759,6 +32206,624 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::FileIssue(_))),
             "stale modal must not file an issue after disk finding became fixed"
+        );
+    }
+
+    #[test]
+    fn remote_worktree_findings_load_mutate_followup_refresh_and_open_past_reviews() {
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        let far_dest: Destination = "far".parse().unwrap();
+        let far_machine = Machine::Remote(far_dest.clone());
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let pr = GitHubPullPage::parse(pr_url).unwrap();
+        let reviewed_sha = "1111111111111111111111111111111111111111";
+        let reviewed_oid = lune_domain::flows::GitOid::parse(reviewed_sha).unwrap();
+        let wt_id = WorktreeId::of(100).unwrap();
+
+        let make_remote_host = |flow_status: Option<luned::api::flow_summary::Status>| {
+            let mut host = busy_host(2, "local");
+            let mut remote_projects = host.projects.clone();
+            if let Some(status) = flow_status
+                && let Some(luned::api::projects::Held::Kept(kept)) =
+                    remote_projects.as_mut().and_then(|p| p.held.as_mut())
+                && let Some(luned::api::project::Holds::Clone(clone)) =
+                    kept.projects[0].holds.as_mut()
+            {
+                clone.worktrees[0].flow = Some(luned::api::FlowSummary {
+                    worktree: wt_id.get(),
+                    flow_name: "review".to_owned(),
+                    mode: luned::api::FlowMode::Unattended.into(),
+                    step_number: 1,
+                    step_total: 1,
+                    stage_label: "triage".to_owned(),
+                    badge: "reviewed".to_owned(),
+                    status: Some(status),
+                    ..luned::api::FlowSummary::default()
+                });
+            }
+            let pr_api = lune_protocol::github::PullRequest {
+                page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+                state: lune_protocol::github::State::Open {
+                    draft: false,
+                    checks: None,
+                    mergeability: None,
+                },
+                stale: false,
+            }
+            .to_api("/w/lune");
+            host.remotes.push(luned::api::Remote {
+                destination: "far".to_owned(),
+                reached: Some(luned::api::remote::Reached::Host(
+                    luned::api::remote::Host {
+                        projects: remote_projects,
+                        pull_requests: vec![pr_api],
+                        ..luned::api::remote::Host::default()
+                    },
+                )),
+            });
+            host
+        };
+
+        app.handle_at(
+            Event::Daemon(Ok(make_remote_host(Some(
+                luned::api::flow_summary::Status::Running(()),
+            )))),
+            now,
+        );
+        app.open_findings_for(&far_machine, wt_id, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
+
+        let loading_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            loading_screen.contains("Loading review findings"),
+            "remote findings view should open immediately in loading state:\n{loading_screen}"
+        );
+        assert!(
+            !loading_screen.contains("Open the PR on the machine"),
+            "{loading_screen}"
+        );
+
+        let (generation, target, state_dir, force) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    state_dir,
+                    force,
+                } => Some((generation, target, state_dir, force)),
+                _ => None,
+            })
+            .expect("opening remote findings emits SyncReviewFindings");
+        assert_eq!(target.on, far_machine);
+        assert!(state_dir.is_none());
+
+        let remote_source = ReviewSource::remote(far_dest.clone(), pr.clone());
+        let report = lune_domain::reviews::ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{reviewed_sha}","mode":"own-pr","summary":"Remote summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"Check shift","body":"Use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"Add jitter","body":"Use bounded jitter"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let loaded = LoadedFindings {
+            source: remote_source.clone(),
+            report: report.clone(),
+            pr_summary: Some("Remote summary".to_owned()),
+        };
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation,
+                target: Box::new(target),
+                force,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Available {
+                        pr: pr.clone(),
+                        source: remote_source.clone(),
+                        head_sha: reviewed_oid.clone(),
+                        worktree_head: None,
+                    },
+                    outcome: Some(LoadOutcome::Loaded(Box::new(loaded))),
+                })),
+            },
+            now,
+        );
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(screen.contains("Remote summary"), "{screen}");
+        assert!(screen.contains("Check shift"), "{screen}");
+        assert!(screen.contains("Add jitter"), "{screen}");
+
+        app.handle_at(
+            Event::Daemon(Ok(make_remote_host(Some(
+                luned::api::flow_summary::Status::Running(()),
+            )))),
+            now,
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { .. })),
+            "unchanged remote daemon tick must not re-poll remote findings"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('x')))),
+            now,
+        );
+        let mut saves = take_review_mutations(&mut app);
+        assert_eq!(saves.len(), 1);
+        let (mut_id, mutation) = saves.remove(0);
+        assert_eq!(mutation.source, remote_source);
+        assert_eq!(mutation.expected_revision, 0);
+
+        let mut latest = report.clone();
+        let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
+        latest.edit_finding_draft(&f1, "remote change").unwrap();
+        latest.bump_revision().unwrap();
+        app.handle_at(
+            Event::ReviewMutated {
+                id: mut_id,
+                target: (remote_source.clone(), reviewed_oid.clone()),
+                result: Ok(luned::flows::review_store::UpdateOutcome::Conflict {
+                    latest_report: latest,
+                    latest_summary: Some("Remote summary".to_owned()),
+                }),
+            },
+            now,
+        );
+        let conflict_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            conflict_screen.contains("remote change"),
+            "{conflict_screen}"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Issue(_))));
+        let remotes_effect = app.take_effects();
+        assert!(
+            remotes_effect
+                .iter()
+                .any(|e| matches!(e, Effect::IssueRemotes { on, .. } if *on == far_machine)),
+            "remote follow-up modal must resolve remotes on the remote machine"
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let prepared = app
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::FileIssue(prepared) => Some(prepared),
+                _ => None,
+            })
+            .expect("confirming remote follow-up must emit Effect::FileIssue");
+        assert_eq!(prepared.followup().unwrap().source, remote_source);
+
+        app.handle_at(
+            Event::Daemon(Ok(make_remote_host(Some(
+                luned::api::flow_summary::Status::Reviewed(()),
+            )))),
+            now,
+        );
+        assert!(
+            app.take_effects().iter().any(|e| matches!(
+                e,
+                Effect::SyncReviewFindings {
+                    target,
+                    force: true,
+                    ..
+                } if target.on == far_machine
+            )),
+            "finishing a remote review flow must trigger a forced remote findings refresh"
+        );
+
+        app.open_past_reviews(now.system);
+        let token = app
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::ListPastReviews {
+                    token,
+                    on,
+                    state_dir,
+                } => {
+                    assert_eq!(on, far_machine);
+                    assert!(state_dir.is_none());
+                    Some(token)
+                }
+                _ => None,
+            })
+            .expect("Space r h on remote worktree emits remote ListPastReviews");
+        let past = PastReview::from_remote(
+            far_dest.clone(),
+            luned::review_findings::SavedReviewSummary {
+                pr: pr.clone(),
+                head_sha: reviewed_oid.clone(),
+                mode: lune_domain::reviews::ReviewMode::OwnPr,
+                summary: Some("Past remote review".to_owned()),
+                modified: SystemTime::UNIX_EPOCH,
+                counts: luned::flows::review_store::SavedReviewCounts {
+                    total: 2,
+                    picked: 1,
+                    fixed: 0,
+                    posted: 0,
+                    filed: 0,
+                },
+                stage: lune_domain::reviews::ReviewStage::Findings,
+            },
+        );
+        app.handle_at(
+            Event::PastReviewsListed {
+                token,
+                listed: Ok(vec![past]),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let pinned_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            pinned_screen.contains("Loading review findings"),
+            "{pinned_screen}"
+        );
+        assert!(
+            app.take_effects().iter().any(|e| matches!(
+                e,
+                Effect::SyncReviewFindings { target, .. }
+                    if target.pinned_findings.as_ref().is_some_and(|p| p.source == remote_source)
+            )),
+            "opening a remote past review must sync it by remote source"
+        );
+    }
+
+    #[test]
+    fn remote_worktree_shows_unreachable_and_older_daemon_and_retries_on_reconnect() {
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        let far_dest: Destination = "far".parse().unwrap();
+        let far_machine = Machine::Remote(far_dest.clone());
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let wt_id = WorktreeId::of(100).unwrap();
+
+        let base = busy_host(2, "local");
+        let cached_projects = base.projects.clone();
+
+        let mut unreached_host = base.clone();
+        unreached_host.remotes.push(luned::api::Remote {
+            destination: "far".to_owned(),
+            reached: Some(luned::api::remote::Reached::Unreached(
+                luned::api::remote::Unreached {
+                    projects: cached_projects.clone(),
+                    ..luned::api::remote::Unreached::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(unreached_host)), now);
+
+        app.open_findings_for(&far_machine, wt_id, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+
+        let unreachable_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            unreachable_screen.contains("Remote machine unreachable"),
+            "unreachable remote must report unreachable rather than unknown PR:\n{unreachable_screen}"
+        );
+        let _ = app.take_effects();
+
+        let pr_api = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        }
+        .to_api("/w/lune");
+        let mut reached_host = base;
+        reached_host.remotes.push(luned::api::Remote {
+            destination: "far".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: cached_projects,
+                    pull_requests: vec![pr_api],
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(reached_host)), now);
+
+        let (generation, target, force) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("reconnecting remote machine must trigger a findings sync");
+        assert!(force);
+
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation,
+                target: Box::new(target),
+                force,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(
+                        FindingsUnavailableReason::DaemonTooOld {
+                            machine: "far".to_owned(),
+                        },
+                    ),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+        let old_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            old_screen.contains("too old to serve findings"),
+            "older remote daemon must report version mismatch:\n{old_screen}"
+        );
+    }
+
+    #[test]
+    fn remote_findings_resync_after_switching_worktrees_or_reopening_pane() {
+        use luned::api::{show_request, show_response};
+
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        let far_dest: Destination = "far".parse().unwrap();
+        let far_machine = Machine::Remote(far_dest.clone());
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let wt_id = WorktreeId::of(100).unwrap();
+
+        let base = busy_host(2, "local");
+        let pr_api = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        }
+        .to_api("/w/lune");
+        let mut reached_host = base.clone();
+        reached_host.remotes.push(luned::api::Remote {
+            destination: "far".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: base.projects.clone(),
+                    pull_requests: vec![pr_api],
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(reached_host.clone())), now);
+
+        let make_laid = |view_id: u64| {
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: view_id,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(view_id)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        app.open_findings_for(&far_machine, wt_id, now.system);
+        let viewed_first = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                viewed_first,
+                luned::Heard::Laid {
+                    laid: make_laid(10),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let (gen1, target1, force1) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("initial remote findings sync");
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation: gen1,
+                target: Box::new(target1),
+                force: force1,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::NoReviewYet),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Daemon(Ok(reached_host.clone())), now);
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { .. })),
+            "unchanged remote tick on same viewed pane must not re-poll"
+        );
+
+        app.handle_at(
+            Event::Shown(
+                viewed_first,
+                luned::Heard::Laid {
+                    laid: make_laid(11),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let (gen2, target2, force2) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("reopening a findings pane with a new ViewId must sync");
+
+        app.go_worktree(&Machine::Local, wt_id, None, now.system);
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation: gen2,
+                target: Box::new(target2),
+                force: force2,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::NoReviewYet),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+
+        app.go_worktree(&far_machine, wt_id, None, now.system);
+        let viewed_second = app.viewed().unwrap().number();
+        assert_ne!(viewed_second, viewed_first);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Shown(
+                viewed_second,
+                luned::Heard::Laid {
+                    laid: make_laid(11),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { target, .. } if target.on == far_machine)),
+            "switching back to a remote worktree must not be suppressed by a prior or discarded sync"
         );
     }
 

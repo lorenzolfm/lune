@@ -53,7 +53,7 @@ use crate::review::{
 };
 use crate::review_findings::{
     self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome,
-    ReviewMutation, ReviewMutationOrigin,
+    ReviewMutation, ReviewMutationOrigin, ReviewSource,
 };
 use crate::sidebar::colour_of;
 use crate::visual::{
@@ -2621,6 +2621,16 @@ impl Viewed {
         self.layout.has_findings()
     }
 
+    #[must_use]
+    pub fn review_findings_view_ids(&self) -> (Vec<ViewId>, Vec<ViewId>) {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        assert!(self.layout.findings.len() <= LAYOUT_VIEWS_MAX);
+        (
+            self.layout.reviews.keys().copied().collect(),
+            self.layout.findings.keys().copied().collect(),
+        )
+    }
+
     pub fn review_needs_load(&self) -> bool {
         self.layout.review_needs_load()
     }
@@ -2638,7 +2648,7 @@ impl Viewed {
     #[must_use]
     pub fn review_needs_findings_sync(
         &self,
-        dir: &Path,
+        source: &ReviewSource,
         expected_head: &lune_domain::flows::GitOid,
         force: bool,
     ) -> bool {
@@ -2646,27 +2656,29 @@ impl Viewed {
         self.layout
             .reviews
             .values()
-            .any(|pane| pane.needs_findings_sync(dir, expected_head, force))
+            .any(|pane| pane.needs_findings_sync(source, expected_head, force))
     }
 
     #[must_use]
     pub fn apply_review_findings_sync(
         &mut self,
-        dir: &Path,
+        source: &ReviewSource,
         expected_head: &lune_domain::flows::GitOid,
         outcome: &LoadOutcome,
         force: bool,
     ) -> bool {
-        assert!(
-            dir.is_absolute(),
-            "review findings dir must be absolute: {}",
-            dir.display()
-        );
+        if let ReviewSource::Local(dir) = source {
+            assert!(
+                dir.is_absolute(),
+                "review findings dir must be absolute: {}",
+                dir.display()
+            );
+        }
         assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         let mut dirty = false;
         for pane in self.layout.reviews.values_mut() {
             dirty |= pane.apply_findings_sync(
-                dir.to_path_buf(),
+                source.clone(),
                 expected_head.clone(),
                 outcome.clone(),
                 force,
@@ -2686,10 +2698,38 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn set_review_findings_loading_if_unloaded(&mut self) -> bool {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        let mut dirty = false;
+        for pane in self.layout.reviews.values_mut() {
+            dirty |= pane.set_findings_loading_if_unloaded();
+        }
+        dirty
+    }
+
+    #[must_use]
     pub fn set_findings_unavailable(&mut self, reason: &FindingsUnavailableReason) -> bool {
         let mut dirty = false;
         for pane in self.layout.findings.values_mut() {
             dirty |= pane.set_unavailable(reason.clone());
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn set_findings_loading_if_unloaded(&mut self) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.set_loading_if_unloaded();
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn set_findings_loading_for_pin(&mut self) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.set_loading_for_pin();
         }
         dirty
     }
@@ -2712,7 +2752,7 @@ impl Viewed {
         force: bool,
     ) -> Option<(
         lune_protocol::github::GitHubPullPage,
-        PathBuf,
+        ReviewSource,
         lune_domain::flows::GitOid,
     )> {
         self.layout
@@ -2731,14 +2771,14 @@ impl Viewed {
     pub fn findings_needs_sync(
         &self,
         pr: &lune_protocol::github::GitHubPullPage,
-        exact_dir: Option<&Path>,
+        exact_source: Option<&ReviewSource>,
         diff_head: Option<&lune_domain::flows::GitOid>,
         force: bool,
     ) -> bool {
         self.layout
             .findings
             .values()
-            .any(|pane| pane.needs_sync(pr, exact_dir, diff_head, force))
+            .any(|pane| pane.needs_sync(pr, exact_source, diff_head, force))
     }
 
     #[must_use]
@@ -2770,17 +2810,33 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn apply_pinned_findings_unavailable(
+        &mut self,
+        reason: &FindingsUnavailableReason,
+    ) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.apply_pinned_unavailable(reason.clone());
+        }
+        dirty
+    }
+
+    #[must_use]
     pub fn apply_pinned_findings_refresh(
         &mut self,
-        dir: &Path,
+        source: &ReviewSource,
         head_sha: &lune_domain::flows::GitOid,
         worktree_head: Option<&lune_domain::flows::GitOid>,
         outcome: &LoadOutcome,
     ) -> bool {
         let mut dirty = false;
         for pane in self.layout.findings.values_mut() {
-            dirty |=
-                pane.apply_pinned_refresh(dir, head_sha, worktree_head.cloned(), outcome.clone());
+            dirty |= pane.apply_pinned_refresh(
+                source,
+                head_sha,
+                worktree_head.cloned(),
+                outcome.clone(),
+            );
         }
         dirty
     }
@@ -2819,13 +2875,13 @@ impl Viewed {
                     }
                     if let Some((report, summary)) = &updated_report {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
                 if let Some((report, summary)) = &updated_report {
                     for pane in self.layout.reviews.values_mut() {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
             }
@@ -2844,13 +2900,13 @@ impl Viewed {
                     }
                     if let Some((report, summary)) = &updated_report {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
                 if let Some((report, summary)) = &updated_report {
                     for pane in self.layout.findings.values_mut() {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
             }
@@ -2937,14 +2993,14 @@ impl Viewed {
                 FindingsAction::AckPull { pr } => ReviewAction::AckPull { pr: Some(pr) },
                 FindingsAction::FileFollowUp {
                     pr,
-                    review_dir,
+                    source,
                     head_sha,
-                    finding_id,
+                    finding,
                 } => ReviewAction::FileFollowUp {
                     pr: Some(pr),
-                    review_dir,
+                    source,
                     head_sha,
-                    finding_id,
+                    finding,
                 },
             };
         }
@@ -3719,16 +3775,16 @@ impl Viewed {
                 }
                 FindingsAction::FileFollowUp {
                     pr,
-                    review_dir,
+                    source,
                     head_sha,
-                    finding_id,
+                    finding,
                 } => (
                     Heeded::Changed,
                     ReviewAction::FileFollowUp {
                         pr: Some(pr),
-                        review_dir,
+                        source,
                         head_sha,
-                        finding_id,
+                        finding,
                     },
                 ),
             };

@@ -10,6 +10,7 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::GitOid;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Dir, OwnedFolder, WorktreeId};
+use lune_domain::reviews::{FindingId, IssueLink};
 use lune_domain::rows::FlowRow;
 use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, NameWithOwner};
 use lune_protocol::said::Said;
@@ -31,6 +32,7 @@ use luned::api::{
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
+use luned::flows::review_store::UpdateOutcome;
 use luned::forwards::{CloseTarget, OpenSpec, OpenedForward};
 use luned::hardware::Use;
 use luned::images::{self, Png};
@@ -45,6 +47,9 @@ use luned::rebases::{self, Rebased, Unrebased};
 use luned::repositories::{
     CloneFolder, Found, FoundGitHub, GITHUB_LIST_PATIENCE, GITHUB_REPOSITORIES_MAX,
     GitHubRepository, REPOSITORIES_MAX, Repository,
+};
+use luned::review_findings::{
+    self, LoadedReview, ReadReviewOutcome, ReadReviewTarget, ReviewMutationOp, SavedReviewSummary,
 };
 use luned::review_post::{
     self, InspectedReviewPost, Inspection as ReviewPostInspection, PostOutcome,
@@ -89,6 +94,39 @@ enum AnswerError {
     InDoubt(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteReviewError {
+    Unreachable(String),
+    DaemonTooOld,
+    Failed(String),
+}
+
+impl RemoteReviewError {
+    #[must_use]
+    pub fn format_notice(&self, machine: &str) -> String {
+        match self {
+            RemoteReviewError::Unreachable(_) => format!("could not reach {machine}"),
+            RemoteReviewError::DaemonTooOld => format!(
+                "{machine} is running an older version of Lune that does not support review findings"
+            ),
+            RemoteReviewError::Failed(why) => why.clone(),
+        }
+    }
+}
+
+fn classify_review_unasked(on: Option<&Destination>, unasked: &Unasked) -> RemoteReviewError {
+    match unasked {
+        Unasked::Unsent(unsent) => RemoteReviewError::Unreachable(unsent.to_string()),
+        Unasked::Asked(status) => match status.code() {
+            Code::Unimplemented => RemoteReviewError::DaemonTooOld,
+            Code::Unavailable | Code::DeadlineExceeded => {
+                RemoteReviewError::Unreachable(unasked.said(on))
+            }
+            _ => RemoteReviewError::Failed(unasked.said(on)),
+        },
+    }
+}
+
 impl AnswerError {
     fn into_string(self) -> String {
         match self {
@@ -126,6 +164,14 @@ impl Luned {
             on: on.clone(),
             patience,
         })
+    }
+
+    pub fn at_remote_review(
+        folder: &Path,
+        on: &Machine,
+        patience: Answer,
+    ) -> Result<Luned, RemoteReviewError> {
+        Luned::at(folder, on, patience).map_err(RemoteReviewError::Unreachable)
     }
 
     pub fn repositories(&mut self) -> Result<Found, String> {
@@ -504,6 +550,65 @@ impl Luned {
         Ok(reply.removed)
     }
 
+    pub fn read_review_findings(
+        &mut self,
+        pr: &GitHubPullPage,
+        target: &ReadReviewTarget,
+    ) -> Result<ReadReviewOutcome, RemoteReviewError> {
+        let request = review_findings::read_request(self.asked_on(), pr, target);
+        let raw = self.ask_review(|daemon, patience| async move {
+            daemon.read_review_findings(patience, request).await
+        })?;
+        review_findings::decode_read_response(raw, target)
+            .map_err(|why| RemoteReviewError::Failed(told_by(self.on.destination(), &why)))
+    }
+
+    pub fn update_review_findings(
+        &mut self,
+        pr: &GitHubPullPage,
+        head_sha: &GitOid,
+        expected_revision: u64,
+        op: &ReviewMutationOp,
+    ) -> Result<UpdateOutcome, RemoteReviewError> {
+        let request =
+            review_findings::update_request(self.asked_on(), pr, head_sha, expected_revision, op);
+        let raw = self.ask_review(|daemon, patience| async move {
+            daemon.update_review_findings(patience, request).await
+        })?;
+        review_findings::decode_update_response(raw, head_sha)
+            .map_err(|why| RemoteReviewError::Failed(told_by(self.on.destination(), &why)))
+    }
+
+    pub fn record_review_finding_issue(
+        &mut self,
+        pr: &GitHubPullPage,
+        head_sha: &GitOid,
+        finding_id: &FindingId,
+        issue_url: &IssueLink,
+    ) -> Result<LoadedReview, RemoteReviewError> {
+        let request = review_findings::record_issue_request(
+            self.asked_on(),
+            pr,
+            head_sha,
+            finding_id,
+            issue_url,
+        );
+        let raw = self.ask_review(|daemon, patience| async move {
+            daemon.record_review_finding_issue(patience, request).await
+        })?;
+        review_findings::decode_record_issue_response(raw, head_sha)
+            .map_err(|why| RemoteReviewError::Failed(told_by(self.on.destination(), &why)))
+    }
+
+    pub fn list_saved_reviews(&mut self) -> Result<Vec<SavedReviewSummary>, RemoteReviewError> {
+        let request = review_findings::list_request(self.asked_on());
+        let raw = self.ask_review(|daemon, patience| async move {
+            daemon.list_saved_reviews(patience, request).await
+        })?;
+        review_findings::decode_list_response(raw)
+            .map_err(|why| RemoteReviewError::Failed(told_by(self.on.destination(), &why)))
+    }
+
     pub fn need_done(&mut self, id: NonZeroU32) -> Result<(), String> {
         let request = NeedDoneRequest {
             id: id.get(),
@@ -811,6 +916,19 @@ impl Luned {
         self.tasks
             .block_on(asked(daemon, patience))
             .map_err(|unasked| unasked.said(on))
+    }
+
+    fn ask_review<T, F>(
+        &mut self,
+        asked: impl FnOnce(Shared, Answer) -> F,
+    ) -> Result<T, RemoteReviewError>
+    where
+        F: Future<Output = Result<T, Unasked>>,
+    {
+        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
+        self.tasks
+            .block_on(asked(daemon, patience))
+            .map_err(|unasked| classify_review_unasked(on, &unasked))
     }
 }
 
