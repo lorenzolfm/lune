@@ -36,6 +36,7 @@ pub struct FlowRow {
     pub controls: Vec<FlowControl>,
     pub step_limits: Option<StepLimits>,
     pub landing: bool,
+    pub overnight: bool,
     pub since: Option<SystemTime>,
 }
 
@@ -152,6 +153,7 @@ impl FlowRow {
             controls,
             step_limits,
             landing: said.landing,
+            overnight: said.overnight,
             since,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
@@ -187,6 +189,21 @@ impl FlowRow {
     #[must_use]
     pub fn has_control(&self, control: FlowControl) -> bool {
         self.controls.contains(&control)
+    }
+
+    #[must_use]
+    pub const fn allows_harness(&self, harness: FlowHarness) -> bool {
+        !self.overnight || harness.allowed_for_overnight()
+    }
+
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self.status, FlowStatus::Paused { .. })
+    }
+
+    #[must_use]
+    pub fn can_switch_active_harness(&self) -> bool {
+        !self.is_finished() && !self.is_paused()
     }
 
     #[must_use]
@@ -1467,6 +1484,7 @@ mod tests {
             effort: None,
             step_limits: None,
             landing: false,
+            overnight: false,
             since_secs: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
@@ -2088,5 +2106,57 @@ mod tests {
         summary.harness_next = Some(api::Harness::Unspecified.into());
         let unspecified = FlowRow::of_api(&summary).unwrap();
         assert_eq!(unspecified.harness_next, None);
+    }
+
+    #[test]
+    fn flow_row_maps_overnight_and_harness_eligibility() {
+        let mut summary = api::FlowSummary {
+            worktree: 10,
+            harness: api::Harness::ClaudeCode.into(),
+            flow_name: "pr".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            overnight: true,
+            ..api::FlowSummary::default()
+        };
+        let overnight = FlowRow::of_api(&summary).unwrap();
+        assert!(overnight.overnight);
+        assert!(overnight.can_switch_active_harness());
+        assert!(overnight.allows_harness(FlowHarness::ClaudeCode));
+        assert!(overnight.allows_harness(FlowHarness::Antigravity));
+        assert!(!overnight.allows_harness(FlowHarness::Pi));
+        assert!(!overnight.allows_harness(FlowHarness::Codex));
+
+        summary.overnight = false;
+        let regular = FlowRow::of_api(&summary).unwrap();
+        assert!(!regular.overnight);
+        for harness in FlowHarness::ALL {
+            assert!(regular.allows_harness(harness));
+        }
+
+        summary.status = Some(api::flow_summary::Status::Merged(()));
+        let finished = FlowRow::of_api(&summary).unwrap();
+        assert!(!finished.is_paused());
+        assert!(!finished.can_switch_active_harness());
+
+        for reason in [
+            api::FlowPauseReason::UserPaused,
+            api::FlowPauseReason::AgentQuotaLimited,
+            api::FlowPauseReason::GithubRateLimited,
+        ] {
+            summary.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: reason.into(),
+                taken_over: false,
+                notice_dismissed: false,
+                limit_resets_at_secs: None,
+            }));
+            let paused = FlowRow::of_api(&summary).unwrap();
+            assert!(paused.is_paused());
+            assert!(!paused.can_switch_active_harness());
+        }
     }
 }

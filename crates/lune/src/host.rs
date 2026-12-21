@@ -5694,6 +5694,7 @@ impl Runner {
         };
         let events = self.events.to_loop();
         let api_control = control.to_api();
+        let before_harness = app.sidebar.flow_harness(&on, worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control, harness)
@@ -5715,6 +5716,24 @@ impl Runner {
                 Ok(None) if control == FlowControl::TakeOver => {
                     let note = Said::new("flow: take over returned no flow".to_owned())
                         .expect("a take-over failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+                Ok(Some(summary)) if let Some(to) = harness => {
+                    match harness_switch_notice(before_harness, to, &summary) {
+                        Ok(note) => {
+                            let note = Said::new(note).expect("a harness switch notice says what");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note =
+                                Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }
+                Ok(None) if harness.is_some() => {
+                    let note = Said::new("flow: harness switch returned no flow".to_owned())
+                        .expect("a harness switch failure says why");
                     events.deliver(Event::Notice(Level::Error, note));
                 }
                 Ok(_) => {}
@@ -16176,6 +16195,38 @@ fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String>
     }
 }
 
+fn harness_switch_notice(
+    before: Option<agents::Harness>,
+    to: FlowHarness,
+    summary: &luned::api::FlowSummary,
+) -> Result<String, String> {
+    let row = rows::FlowRow::of_api(summary)?;
+    row.took_switch(to)?;
+    assert!(
+        row.harness == Some(to.harness()) || row.harness_next == Some(to),
+        "took_switch guarantees the summary reflects the requested harness"
+    );
+    let notice = if row.harness_next == Some(to) {
+        match row.harness {
+            Some(now) => format!(
+                "ship: switches from {} to {} at its next step",
+                now.program(),
+                to.program()
+            ),
+            None => format!("ship: switches to {} at its next step", to.program()),
+        }
+    } else if before == Some(to.harness()) {
+        format!("ship: stays on {}", to.program())
+    } else {
+        match before {
+            Some(from) => format!("ship: switched from {} to {}", from.program(), to.program()),
+            None => format!("ship: switched to {}", to.program()),
+        }
+    };
+    assert!(!notice.is_empty(), "a harness switch notice is non-empty");
+    Ok(notice)
+}
+
 fn flow_transition(
     before: Option<&FlowState>,
     name: &str,
@@ -20830,6 +20881,7 @@ mod tests {
                 effort: None,
                 step_limits: None,
                 landing: false,
+                overnight: false,
                 since_secs: None,
             };
         assert_eq!(
@@ -20919,6 +20971,69 @@ mod tests {
     }
 
     #[test]
+    fn harness_switch_notice_distinguishes_now_at_next_step_and_kept() {
+        let summary = |harness: luned::api::Harness, next: Option<luned::api::Harness>| {
+            luned::api::FlowSummary {
+                worktree: 1,
+                flow_name: "default".to_owned(),
+                mode: luned::api::FlowMode::Unattended.into(),
+                harness: harness.into(),
+                harness_next: next.map(Into::into),
+                step_number: 1,
+                step_total: 4,
+                stage_label: "implement".to_owned(),
+                badge: "1/4 implement".to_owned(),
+                status: Some(luned::api::flow_summary::Status::Running(())),
+                ..luned::api::FlowSummary::default()
+            }
+        };
+
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched from claude to codex".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(
+                    luned::api::Harness::ClaudeCode,
+                    Some(luned::api::Harness::Codex)
+                ),
+            ),
+            Ok("ship: switches from claude to codex at its next step".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::ClaudeCode,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            ),
+            Ok("ship: stays on claude".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                None,
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched to codex".to_owned())
+        );
+        assert!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
@@ -20937,6 +21052,7 @@ mod tests {
             controls: Vec::new(),
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {

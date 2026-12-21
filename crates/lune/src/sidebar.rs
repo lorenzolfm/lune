@@ -4986,6 +4986,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn flow_harness(&self, on: &Machine, worktree: WorktreeId) -> Option<agents::Harness> {
+        self.state().flow_harness(on, worktree)
+    }
+
+    #[must_use]
     pub fn knows_of_no_projects(&self) -> bool {
         let shelves = &self.state().shelves;
         !shelves.is_empty()
@@ -7544,6 +7549,16 @@ impl SidebarState {
                 .filter(|it| it.waits())
                 .count(),
         }
+    }
+
+    #[must_use]
+    pub fn flow_harness(&self, on: &Machine, worktree: WorktreeId) -> Option<agents::Harness> {
+        shelf(&self.shelves, on)
+            .iter()
+            .flat_map(Known::worktrees)
+            .find(|known| known.place.worktree == worktree)
+            .and_then(|known| known.flow.as_deref())
+            .and_then(|flow| flow.harness)
     }
 
     fn show_section(&mut self, showing: Showing, wall: SystemTime) {
@@ -23079,6 +23094,7 @@ mod tests {
             controls,
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         let mut sidebar = own_two_sessions();
@@ -23253,6 +23269,7 @@ mod tests {
             controls: vec![FlowControl::Resume, FlowControl::Abort],
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         assert_eq!(
@@ -31729,6 +31746,7 @@ mod tests {
             controls: Vec::new(),
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         }
     }

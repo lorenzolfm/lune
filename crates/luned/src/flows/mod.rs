@@ -6336,6 +6336,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         ),
         step_limits: Some(summary.step_limits.to_api()),
         landing: summary.landing,
+        overnight: summary.overnight,
         since_secs: None,
     }
 }

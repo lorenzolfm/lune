@@ -6573,6 +6573,7 @@ pub struct FlowSummary {
     pub past_steps: Vec<PastStep>,
     pub step_limits: StepLimits,
     pub landing: bool,
+    pub overnight: bool,
 }
 
 impl FlowSummary {
@@ -7425,9 +7426,7 @@ impl FlowRun {
                 || [Some(self.harness), self.harness_next]
                     .into_iter()
                     .flatten()
-                    .any(|harness| {
-                        !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
-                    })
+                    .any(|harness| !harness.allowed_for_overnight())
                 || prompt.as_str() != format!("Tackle {}", order.issue.url())
             {
                 return Err("invalid overnight ship flow for this issue".to_owned());
@@ -8132,6 +8131,18 @@ impl FlowRun {
             self.harness_next.is_none() || !matches!(self.phase, FlowPhase::Done(_)),
             "a finished flow holds no pending switch"
         );
+        if self.overnight.is_some() {
+            assert!(
+                self.harness.allowed_for_overnight(),
+                "an overnight flow runs on an overnight-allowed harness"
+            );
+            if let Some(next) = self.harness_next {
+                assert!(
+                    next.allowed_for_overnight(),
+                    "an overnight flow switches only to an overnight-allowed harness"
+                );
+            }
+        }
         assert!(
             self.opened_draft.is_none() || self.opens_draft(),
             "only a flow that opens a draft pull request marks one ready"
@@ -8652,6 +8663,7 @@ impl FlowRun {
                 effort: stage.effort,
                 step_limits: self.policy.step_limits(),
                 landing: matches!(self.phase, FlowPhase::Landing(_)),
+                overnight: self.overnight.is_some(),
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -8797,6 +8809,7 @@ impl FlowRun {
             effort: stage.effort,
             step_limits: self.policy.step_limits(),
             landing: matches!(self.phase, FlowPhase::Landing(_)),
+            overnight: self.overnight.is_some(),
         }
     }
 
@@ -9067,9 +9080,7 @@ impl FlowRun {
             self.assert_invariants();
             return Ok(HarnessSwitch::Kept);
         }
-        if self.overnight.is_some()
-            && !matches!(to, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
-        {
+        if self.overnight.is_some() && !to.allowed_for_overnight() {
             return Err(format!(
                 "an overnight flow runs on claude or agy, whose quota Talk checks, not on {}",
                 to.program()
@@ -13082,7 +13093,7 @@ impl FlowRegistry {
         if !issue.is_on_github() {
             return Err("overnight orders require a github.com issue".to_owned());
         }
-        if !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity) {
+        if !harness.allowed_for_overnight() {
             return Err("overnight shipping requires a metered harness".to_owned());
         }
         if self.flows.values().any(|run| {
@@ -17854,6 +17865,7 @@ mod tests {
             )
         };
         started(&mut registry, 1, false);
+        assert!(!registry.summary(wt(1)).unwrap().overnight);
         assert!(registry.check_overnight_capacity(None).is_err());
         let project = ProjectId::of(1).unwrap();
         registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
@@ -17864,6 +17876,7 @@ mod tests {
         assert_eq!(registry.queued(), [] as [WorktreeId; 0]);
         registry.control(wt(1), FlowControl::Abort, 101).unwrap();
         assert!(opens_its_step(&ship(&mut registry, 2).unwrap().unwrap(), 2));
+        assert!(registry.summary(wt(2)).unwrap().overnight);
         assert!(ship(&mut registry, 2).is_err());
         registry.set_slots(FlowSlots::UNLIMITED);
         assert_eq!(ship(&mut registry, 3), Ok(None));

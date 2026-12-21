@@ -255,10 +255,9 @@ private struct FlowRow: View {
                     .accessibilityHint("Opens the project. This flow has no active terminal.")
                 }
             }
-            if !entry.flow.controls.isEmpty {
+            if entry.flow.hasMenuActions {
                 FlowControlMenu(
-                    controls: entry.flow.controls,
-                    state: entry.flow.state,
+                    flow: entry.flow,
                     label: "Flow actions for \(entry.worktreeName)",
                     disabled: busy,
                     perform: perform
@@ -276,12 +275,7 @@ private struct FlowRow: View {
             }
         }
         .contextMenu {
-            FlowControlButtons(
-                controls: entry.flow.controls,
-                state: entry.flow.state,
-                disabled: busy,
-                perform: perform
-            )
+            FlowControlButtons(flow: entry.flow, disabled: busy, perform: perform)
         }
     }
 
