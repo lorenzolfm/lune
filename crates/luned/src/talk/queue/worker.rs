@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -7,14 +10,279 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::FlowHarness;
 use lune_domain::projects::{Ask, Change, CloneTarget, Dir, ShipAt};
 use lune_protocol::github::{IssuePage, IssueState};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use tokio::sync::watch as tokio_watch;
 
+use super::super::config::{self, CachedConfig};
+use super::super::stamp::Stamp;
 use super::{
-    Order, Prepared, QueueLimits, State, budget, edit, limits, night, open, origin, read, tz,
+    FILE, Order, Prepared, QueueLimits, State, budget, edit, limits, limits_from, night, open,
+    origin, read, tz,
 };
 use crate::{core, flows, git, github, journal, layouts, links, log, projects};
 
 const POLL: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_mins(1);
+const MIN_WAIT: Duration = Duration::from_secs(1);
+const WINDOW_WAIT_MAX: Duration = Duration::from_mins(15);
+const CONFIG_FILE: &str = "config.toml";
+
+const _: () = assert!(MIN_WAIT.as_secs() > 0);
+const _: () = assert!(POLL.as_secs() >= MIN_WAIT.as_secs());
+const _: () = assert!(RETRY.as_secs() >= POLL.as_secs());
+const _: () = assert!(WINDOW_WAIT_MAX.as_secs() >= RETRY.as_secs());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    Idle,
+    Window(Duration),
+    Delay(Duration),
+}
+
+#[derive(Default)]
+struct QueueCache {
+    root: Option<PathBuf>,
+    stamp: Stamp,
+    orders: Vec<Order>,
+}
+
+impl QueueCache {
+    fn load_with(
+        &mut self,
+        root: &Path,
+        read_orders: impl FnOnce(&Path) -> Result<Vec<Order>, String>,
+    ) -> Result<&[Order], String> {
+        if self.root.as_deref() != Some(root) {
+            self.root = Some(root.to_path_buf());
+            self.stamp = Stamp::Unchecked;
+        }
+        let path = root.join(FILE);
+        if self.stamp.renew(&path) {
+            match read_orders(root) {
+                Ok(orders) => self.orders = orders,
+                Err(why) => {
+                    self.stamp = Stamp::Unchecked;
+                    return Err(why);
+                }
+            }
+        }
+        Ok(&self.orders)
+    }
+}
+
+#[derive(Default)]
+struct FollowState {
+    orders: QueueCache,
+    config: CachedConfig,
+}
+
+struct DirWatch {
+    dir: PathBuf,
+    identity: (u64, u64),
+    _watcher: RecommendedWatcher,
+}
+
+struct QueueWatches {
+    changed: tokio_watch::Sender<u64>,
+    events: tokio_watch::Receiver<u64>,
+    queue: Option<DirWatch>,
+    config: Option<DirWatch>,
+    last_queue_error: Option<String>,
+    last_config_error: Option<String>,
+}
+
+impl QueueWatches {
+    fn new() -> Self {
+        let (changed, events) = tokio_watch::channel(0_u64);
+        Self {
+            changed,
+            events,
+            queue: None,
+            config: None,
+            last_queue_error: None,
+            last_config_error: None,
+        }
+    }
+
+    fn sync(&mut self, queue_dir: Option<&Path>, config_path: Option<&Path>) {
+        sync_dir_watch(
+            &mut self.queue,
+            &mut self.last_queue_error,
+            &self.changed,
+            queue_dir,
+            FILE,
+        );
+        let config_dir = config_path.and_then(Path::parent);
+        let config_name = config_path
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .unwrap_or(CONFIG_FILE);
+        sync_dir_watch(
+            &mut self.config,
+            &mut self.last_config_error,
+            &self.changed,
+            config_dir,
+            config_name,
+        );
+    }
+
+    fn queue_active(&self) -> bool {
+        self.queue.is_some()
+    }
+
+    fn config_active(&self, config_path: Option<&Path>) -> bool {
+        config_path.and_then(Path::parent).is_none() || self.config.is_some()
+    }
+
+    fn mark_unchanged(&mut self) {
+        self.events.mark_unchanged();
+    }
+
+    async fn changed(&mut self) {
+        let Ok(()) = self.events.changed().await else {
+            unreachable!("QueueWatches holds its own sender");
+        };
+    }
+}
+
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
+fn is_target_event(event: &notify::Result<Event>, target: &str) -> bool {
+    let Ok(event) = event else {
+        return true;
+    };
+    if event.need_rescan() || event.paths.is_empty() {
+        return true;
+    }
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
+    ) {
+        return false;
+    }
+    event
+        .paths
+        .iter()
+        .any(|path| path.file_name().and_then(OsStr::to_str) == Some(target))
+}
+
+fn sync_dir_watch(
+    slot: &mut Option<DirWatch>,
+    last_error: &mut Option<String>,
+    changed: &tokio_watch::Sender<u64>,
+    dir: Option<&Path>,
+    target: &str,
+) {
+    let Some(dir) = dir else {
+        *slot = None;
+        *last_error = None;
+        return;
+    };
+    let Some(identity) = dir_identity(dir) else {
+        *slot = None;
+        return;
+    };
+    if slot
+        .as_ref()
+        .is_some_and(|current| current.dir == dir && current.identity == identity)
+    {
+        return;
+    }
+    *slot = None;
+    let notify = changed.clone();
+    let target_name = target.to_owned();
+    let handler = move |event: notify::Result<Event>| {
+        if is_target_event(&event, &target_name) {
+            notify.send_modify(|generation| {
+                *generation = generation.wrapping_add(1);
+            });
+        }
+    };
+    let config = notify::Config::default().with_follow_symlinks(false);
+    let watcher = match RecommendedWatcher::new(handler, config) {
+        Ok(mut watcher) => match watcher.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                *last_error = None;
+                watcher
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if last_error.as_ref() != Some(&message) {
+                    log::say(&format!(
+                        "Talk queue watch on {} fell back to polling: {message}",
+                        dir.display()
+                    ));
+                    *last_error = Some(message);
+                }
+                return;
+            }
+        },
+        Err(error) => {
+            let message = error.to_string();
+            if last_error.as_ref() != Some(&message) {
+                log::say(&format!(
+                    "Talk queue watch on {} fell back to polling: {message}",
+                    dir.display()
+                ));
+                *last_error = Some(message);
+            }
+            return;
+        }
+    };
+    *slot = Some(DirWatch {
+        dir: dir.to_path_buf(),
+        identity,
+        _watcher: watcher,
+    });
+}
+
+#[must_use]
+fn next_boundary_wait(local: tz::LocalDateTime, limits: QueueLimits) -> Duration {
+    const DAY_SECS: i64 = 24 * 60 * 60;
+    let now_secs = local.seconds_since_midnight();
+    let from_secs = limits.from.time().seconds_since_midnight();
+    let until_secs = limits.until.time().seconds_since_midnight();
+    let remaining = if open(local, limits) {
+        if now_secs < until_secs {
+            until_secs - now_secs
+        } else {
+            DAY_SECS - now_secs + until_secs
+        }
+    } else {
+        from_secs - now_secs
+    };
+    let secs = u64::try_from(remaining.max(1)).expect("positive seconds fit u64");
+    Duration::from_secs(secs).clamp(MIN_WAIT, WINDOW_WAIT_MAX)
+}
+
+type QueueRootFn = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
+type ConfigPathFn = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+type NowFn = Arc<dyn Fn() -> tz::LocalDateTime + Send + Sync>;
+type ReadOrdersFn = Arc<dyn Fn(&Path) -> Result<Vec<Order>, String> + Send + Sync>;
+
+#[derive(Clone)]
+struct FollowHooks {
+    queue_root: QueueRootFn,
+    config_path: ConfigPathFn,
+    now: NowFn,
+    read_orders: ReadOrdersFn,
+    fallback: Duration,
+}
+
+impl FollowHooks {
+    fn production() -> Self {
+        Self {
+            queue_root: Arc::new(crate::talk::folder),
+            config_path: Arc::new(config::config_path),
+            now: Arc::new(now),
+            read_orders: Arc::new(read),
+            fallback: RETRY,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Worker {
@@ -29,49 +297,128 @@ pub(crate) async fn follow(
     flows: SyncSender<flows::Command>,
     pending: Arc<AtomicBool>,
 ) {
-    let worker = Worker {
-        core,
-        layouts,
-        flows,
-    };
+    follow_with(
+        Worker {
+            core,
+            layouts,
+            flows,
+        },
+        pending,
+        FollowHooks::production(),
+    )
+    .await;
+}
+
+async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHooks) {
+    let mut watches = QueueWatches::new();
+    let mut state = FollowState::default();
     let mut last_error = None;
     loop {
+        let queue_root = (hooks.queue_root)();
+        let config_path = (hooks.config_path)();
+        watches.sync(
+            queue_root.as_ref().ok().map(PathBuf::as_path),
+            config_path.as_deref(),
+        );
+        watches.mark_unchanged();
+
         let worker = worker.clone();
         let pending = Arc::clone(&pending);
+        let hooks_step = hooks.clone();
+        let step_config_path = config_path.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let root = crate::talk::folder()?;
-            let orders = read(&root)?;
-            let waiting = orders
-                .iter()
-                .any(|order| !matches!(order.state, State::Left(_)));
-            pending.store(waiting, Ordering::Release);
-            if !waiting {
-                return Ok(POLL);
-            }
-            worker.tick(&root, &orders, limits()?)
+            let outcome = follow_step(
+                &worker,
+                &mut state,
+                &pending,
+                queue_root,
+                step_config_path.as_deref(),
+                &hooks_step,
+            );
+            (state, outcome)
         })
         .await;
-        let delay = match result {
-            Ok(Ok(delay)) => {
+        let wait = match result {
+            Ok((next_state, Ok(wait))) => {
+                state = next_state;
                 last_error = None;
-                delay
+                wait
             }
-            Ok(Err(why)) => {
+            Ok((next_state, Err(why))) => {
+                state = next_state;
                 if last_error.as_ref() != Some(&why) {
                     log::say(&format!("Talk queue: {why}"));
                     last_error = Some(why);
                 }
-                RETRY
+                Wait::Delay(hooks.fallback)
             }
             Err(error) => {
                 log::say(&format!("Talk queue stopped: {error}"));
                 return;
             }
         };
-        assert!(delay >= POLL);
-        assert!(delay <= RETRY);
-        tokio::time::sleep(delay).await;
+        let queue_watched = watches.queue_active();
+        let config_watched = watches.config_active(config_path.as_deref());
+        match wait {
+            Wait::Idle if queue_watched => {
+                watches.changed().await;
+            }
+            Wait::Idle => {
+                tokio::select! {
+                    () = watches.changed() => {}
+                    () = tokio::time::sleep(hooks.fallback) => {}
+                }
+            }
+            Wait::Window(delay) => {
+                assert!(delay >= MIN_WAIT);
+                assert!(delay <= WINDOW_WAIT_MAX);
+                let delay = if queue_watched && config_watched {
+                    delay
+                } else {
+                    delay.min(hooks.fallback)
+                };
+                tokio::select! {
+                    () = watches.changed() => {}
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+            Wait::Delay(delay) => {
+                assert!(delay >= MIN_WAIT.min(hooks.fallback));
+                assert!(delay <= WINDOW_WAIT_MAX);
+                tokio::select! {
+                    () = watches.changed() => {}
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
     }
+}
+
+fn follow_step(
+    worker: &Worker,
+    state: &mut FollowState,
+    pending: &AtomicBool,
+    queue_root: Result<PathBuf, String>,
+    config_path: Option<&Path>,
+    hooks: &FollowHooks,
+) -> Result<Wait, String> {
+    let root = queue_root?;
+    let orders = state
+        .orders
+        .load_with(&root, |path| (hooks.read_orders)(path))?;
+    let waiting = orders
+        .iter()
+        .any(|order| !matches!(order.state, State::Left(_)));
+    pending.store(waiting, Ordering::Release);
+    if !waiting {
+        return Ok(Wait::Idle);
+    }
+    let config = match config_path {
+        Some(path) => state.config.current_at(path),
+        None => state.config.current(),
+    };
+    let limits = limits_from(config)?;
+    worker.tick_at(&root, orders, limits, (hooks.now)())
 }
 
 fn now() -> tz::LocalDateTime {
@@ -149,24 +496,29 @@ fn check_push_target(dir: &Dir, branch: &git::ShortBranch, order: &Order) -> Res
 }
 
 impl Worker {
-    fn tick(&self, root: &Path, orders: &[Order], limits: QueueLimits) -> Result<Duration, String> {
-        let local = now();
+    fn tick_at(
+        &self,
+        root: &Path,
+        orders: &[Order],
+        limits: QueueLimits,
+        local: tz::LocalDateTime,
+    ) -> Result<Wait, String> {
         let tonight = night(local, limits);
         if orders.iter().any(|order| {
             order.state == State::Starting
                 || (order.night < tonight && !matches!(order.state, State::Left(_)))
         }) {
             leave_overdue(root, limits, local)?;
-            return Ok(POLL);
+            return Ok(Wait::Delay(POLL));
         }
         let Some(order) = orders
             .iter()
             .find(|order| order.night == tonight && !matches!(order.state, State::Left(_)))
         else {
-            return Ok(POLL);
+            return Ok(Wait::Window(next_boundary_wait(local, limits)));
         };
         if !open(local, limits) {
-            return Ok(POLL);
+            return Ok(Wait::Window(next_boundary_wait(local, limits)));
         }
         let mut prepared = order.prepared();
         let mut expected = order.clone();
@@ -181,7 +533,7 @@ impl Worker {
                     Ok(true)
                 })?;
                 if !claimed {
-                    return Ok(POLL);
+                    return Ok(Wait::Delay(POLL));
                 }
                 expected.state = State::Starting;
                 self.start(order, admission, &mut prepared)
@@ -228,7 +580,7 @@ impl Worker {
         if changed {
             journal::note(event);
         }
-        Ok(delay)
+        Ok(Wait::Delay(delay))
     }
 
     fn running(&self, root: Dir) -> Result<Vec<FlowHarness>, String> {
@@ -582,5 +934,314 @@ mod tests {
         let orders = read(root.path()).unwrap();
         assert_eq!(orders.len(), 2);
         assert_ne!(orders[0].issue, orders[1].issue);
+    }
+
+    fn local_at(hour: u8, minute: u8, second: u8) -> tz::LocalDateTime {
+        tz::LocalDateTime::from_unix_with_offset(
+            3600 * i64::from(hour) + 60 * i64::from(minute) + i64::from(second),
+            0,
+        )
+    }
+
+    fn dummy_worker() -> Worker {
+        let (core, _) = std::sync::mpsc::sync_channel(1);
+        let (layouts, _) = std::sync::mpsc::sync_channel(1);
+        let (flows, _) = std::sync::mpsc::sync_channel(1);
+        Worker {
+            core,
+            layouts,
+            flows,
+        }
+    }
+
+    const BEYOND_POLL: lune_waits::Span = lune_waits::Span::of(Duration::from_secs(6));
+    const SHORT_QUIET: lune_waits::Span = lune_waits::Span::of(Duration::from_millis(500));
+
+    #[test]
+    fn queue_cache_skips_redundant_reads_and_recovers_after_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cache = QueueCache::default();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let count_read = |dir: &Path| {
+            reads.fetch_add(1, Ordering::AcqRel);
+            read(dir)
+        };
+
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap(), []);
+        assert_eq!(reads.load(Ordering::Acquire), 1);
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap(), []);
+        assert_eq!(reads.load(Ordering::Acquire), 1);
+
+        edit(root.path(), |orders| {
+            orders.push(order(1, State::Queued));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap().len(), 1);
+        assert_eq!(reads.load(Ordering::Acquire), 2);
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap().len(), 1);
+        assert_eq!(reads.load(Ordering::Acquire), 2);
+
+        let file = root.path().join(FILE);
+        fs::write(&file, "not json").unwrap();
+        assert!(cache.load_with(root.path(), count_read).is_err());
+        assert_eq!(reads.load(Ordering::Acquire), 3);
+        assert!(cache.load_with(root.path(), count_read).is_err());
+        assert_eq!(reads.load(Ordering::Acquire), 4);
+
+        fs::remove_file(&file).unwrap();
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap(), []);
+        assert_eq!(reads.load(Ordering::Acquire), 5);
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap(), []);
+        assert_eq!(reads.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn next_boundary_wait_respects_window_edges_and_fifteen_minute_cap() {
+        let limits = QueueLimits::default();
+        assert_eq!(
+            next_boundary_wait(local_at(12, 0, 0), limits),
+            WINDOW_WAIT_MAX
+        );
+        assert_eq!(
+            next_boundary_wait(local_at(19, 50, 15), limits),
+            Duration::from_secs(585)
+        );
+        assert_eq!(
+            next_boundary_wait(local_at(19, 59, 59), limits),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_boundary_wait(local_at(20, 0, 0), limits),
+            WINDOW_WAIT_MAX
+        );
+        assert_eq!(
+            next_boundary_wait(local_at(7, 55, 30), limits),
+            Duration::from_secs(270)
+        );
+        let midnight = parse_toml("[talk]\nqueue_from='23:50'\nqueue_until='00:05'\n").queue;
+        assert_eq!(
+            next_boundary_wait(local_at(23, 55, 0), midnight),
+            Duration::from_secs(600)
+        );
+
+        let worker = dummy_worker();
+        let root = tempfile::tempdir().unwrap();
+        let tonight_order = order(1, State::Queued);
+        assert_eq!(
+            worker
+                .tick_at(root.path(), &[tonight_order], limits, local_at(19, 50, 0))
+                .unwrap(),
+            Wait::Window(Duration::from_mins(10))
+        );
+        let mut future_order = order(2, State::Queued);
+        future_order.night =
+            tz::LocalDate::from_days_since_epoch(future_order.night.days_since_epoch() + 1);
+        assert_eq!(
+            worker
+                .tick_at(root.path(), &[future_order], limits, local_at(7, 55, 0))
+                .unwrap(),
+            Wait::Window(Duration::from_mins(5))
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_wakes_on_external_edits_with_zero_redundant_parses() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let queue_dir = root.path().to_path_buf();
+        let config_file = config_dir.path().join(CONFIG_FILE);
+        let parses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parses_hook = Arc::clone(&parses);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || Ok(queue_dir.clone())),
+            config_path: Arc::new(move || Some(config_file.clone())),
+            now: Arc::new(|| local_at(12, 0, 0)),
+            read_orders: Arc::new(move |dir| {
+                parses_hook.fetch_add(1, Ordering::AcqRel);
+                read(dir)
+            }),
+            fallback: RETRY,
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("initial idle check completes", async || {
+            (parses.load(Ordering::Acquire) >= 1).then_some(())
+        })
+        .await;
+        let baseline = parses.load(Ordering::Acquire);
+        assert!(!pending.load(Ordering::Acquire));
+
+        lune_waits::through_async(
+            BEYOND_POLL,
+            "unchanged idle queue does not re-parse",
+            || {
+                let current = parses.load(Ordering::Acquire);
+                (current > baseline).then_some(current)
+            },
+        )
+        .await;
+
+        edit(root.path(), |orders| {
+            orders.push(order(1, State::Queued));
+            Ok(())
+        })
+        .unwrap();
+        lune_waits::eventually_async("external add wakes worker and sets pending", async || {
+            pending.load(Ordering::Acquire).then_some(())
+        })
+        .await;
+
+        edit(root.path(), |orders| {
+            orders.clear();
+            Ok(())
+        })
+        .unwrap();
+        lune_waits::eventually_async(
+            "external clear wakes worker and clears pending",
+            async || (!pending.load(Ordering::Acquire)).then_some(()),
+        )
+        .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn daytime_wait_caches_orders_and_wakes_on_config_update() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_file = config_dir.path().join(CONFIG_FILE);
+        fs::write(
+            &config_file,
+            "[talk]\nqueue_from='20:00'\nqueue_until='08:00'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        edit(root.path(), |orders| {
+            for n in 1..=128 {
+                orders.push(order(n, State::Queued));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let queue_dir = root.path().to_path_buf();
+        let config_path_hook = config_file.clone();
+        let parses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parses_hook = Arc::clone(&parses);
+        let config_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config_checks_hook = Arc::clone(&config_checks);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || Ok(queue_dir.clone())),
+            config_path: Arc::new(move || {
+                config_checks_hook.fetch_add(1, Ordering::AcqRel);
+                Some(config_path_hook.clone())
+            }),
+            now: Arc::new(|| local_at(12, 0, 0)),
+            read_orders: Arc::new(move |dir| {
+                parses_hook.fetch_add(1, Ordering::AcqRel);
+                read(dir)
+            }),
+            fallback: RETRY,
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("daytime wait loads 128 orders", async || {
+            pending.load(Ordering::Acquire).then_some(())
+        })
+        .await;
+        let baseline_parses = parses.load(Ordering::Acquire);
+        let baseline_checks = config_checks.load(Ordering::Acquire);
+
+        lune_waits::through_async(
+            BEYOND_POLL,
+            "unchanged daytime wait does not re-parse queue or config",
+            || {
+                let current_parses = parses.load(Ordering::Acquire);
+                if current_parses > baseline_parses {
+                    return Some(("parses", current_parses));
+                }
+                let current_checks = config_checks.load(Ordering::Acquire);
+                if current_checks > baseline_checks {
+                    return Some(("checks", current_checks));
+                }
+                None
+            },
+        )
+        .await;
+
+        super::super::write_private_atomic(
+            &config_file,
+            b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+        )
+        .unwrap();
+        lune_waits::eventually_async("config update wakes worker", async || {
+            (config_checks.load(Ordering::Acquire) > baseline_checks).then_some(())
+        })
+        .await;
+        assert_eq!(parses.load(Ordering::Acquire), baseline_parses);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_directory_falls_back_then_attaches_watch_when_created() {
+        let base = tempfile::tempdir().unwrap();
+        let queue_dir = base.path().join("Talk");
+        let config_file = base.path().join("config").join(CONFIG_FILE);
+        let queue_dir_hook = queue_dir.clone();
+        let config_hook = config_file.clone();
+        let parses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parses_hook = Arc::clone(&parses);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || Ok(queue_dir_hook.clone())),
+            config_path: Arc::new(move || Some(config_hook.clone())),
+            now: Arc::new(|| local_at(12, 0, 0)),
+            read_orders: Arc::new(move |dir| {
+                parses_hook.fetch_add(1, Ordering::AcqRel);
+                read(dir)
+            }),
+            fallback: Duration::from_millis(50),
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("missing directory initial check runs", async || {
+            (parses.load(Ordering::Acquire) >= 1).then_some(())
+        })
+        .await;
+        assert!(!pending.load(Ordering::Acquire));
+
+        edit(&queue_dir, |orders| {
+            orders.push(order(1, State::Queued));
+            Ok(())
+        })
+        .unwrap();
+        lune_waits::eventually_async("fallback detects newly created queue folder", async || {
+            pending.load(Ordering::Acquire).then_some(())
+        })
+        .await;
+
+        edit(&queue_dir, |orders| {
+            orders.clear();
+            Ok(())
+        })
+        .unwrap();
+        lune_waits::eventually_async("attached watch wakes on clear", async || {
+            (!pending.load(Ordering::Acquire)).then_some(())
+        })
+        .await;
+        let settled = parses.load(Ordering::Acquire);
+        lune_waits::through_async(
+            SHORT_QUIET,
+            "attached watch stops fallback polling once idle",
+            || {
+                let current = parses.load(Ordering::Acquire);
+                (current > settled).then_some(current)
+            },
+        )
+        .await;
+        task.abort();
     }
 }
