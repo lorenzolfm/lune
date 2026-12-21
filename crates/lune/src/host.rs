@@ -3167,6 +3167,11 @@ enum Effect {
         control: FlowControl,
         harness: Option<FlowHarness>,
     },
+    SetFlowHold {
+        on: Machine,
+        worktree: WorktreeId,
+        hold: Option<Box<lune_domain::flows::StartLandHold>>,
+    },
     ListOvernightQueue {
         on: Machine,
     },
@@ -4850,6 +4855,9 @@ impl Runner {
                 control,
                 harness,
             } => self.perform_control_flow(app, on, worktree, control, harness, now),
+            Effect::SetFlowHold { on, worktree, hold } => {
+                self.perform_set_flow_hold(app, on, worktree, hold.as_deref(), now);
+            }
             Effect::Move { on, ticket, order } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned.to_owned(),
@@ -5832,6 +5840,53 @@ impl Runner {
         }));
     }
 
+    fn perform_set_flow_hold(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        hold: Option<&lune_domain::flows::StartLandHold>,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("flow: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("flow: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        let cleared = hold.is_none();
+        let request = lune_domain::flows::set_hold_request(worktree, hold);
+        self.keep_change(slot.run(move || {
+            let result = caught(FLOW_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?.set_flow_hold(request)
+            });
+            match result {
+                Ok(_) => {
+                    let message = if cleared {
+                        "flow: land hold cleared"
+                    } else {
+                        "flow: land hold updated"
+                    };
+                    let note = Said::new(message.to_owned()).expect("a hold notice says what");
+                    events.deliver(Event::Notice(Level::Info, note));
+                }
+                Err(why) => {
+                    let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+            }
+        }));
+    }
+
     fn perform_control_flow(
         &mut self,
         app: &mut App,
@@ -6682,7 +6737,8 @@ impl App {
             Effect::Make(asked) => self.make_refused(asked.menu(), why),
             Effect::StartFlow { .. }
             | Effect::StartReviewFix { .. }
-            | Effect::ControlFlow { .. } => {
+            | Effect::ControlFlow { .. }
+            | Effect::SetFlowHold { .. } => {
                 self.notice_at(Level::Error, format!("flow: {why}"), now);
             }
             Effect::SleepView { .. } => {
@@ -11913,6 +11969,9 @@ impl App {
             } => {
                 self.control_flow(on, worktree, control, harness);
             }
+            Asked::SetFlowHold { on, worktree, hold } => {
+                self.set_flow_hold(on, worktree, hold);
+            }
             Asked::RemoveOvernightOrder { on, issue } => {
                 self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
             }
@@ -12201,6 +12260,15 @@ impl App {
             control,
             harness,
         });
+    }
+
+    fn set_flow_hold(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        hold: Option<Box<lune_domain::flows::StartLandHold>>,
+    ) {
+        self.queue_effect(Effect::SetFlowHold { on, worktree, hold });
     }
 
     fn hear_restart_notices(&mut self, notices: Vec<(Machine, luned::api::RestartNotice)>) -> bool {
@@ -21579,6 +21647,7 @@ mod tests {
                 landing: false,
                 overnight: false,
                 since_secs: None,
+                pending_land_hold: None,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -21752,6 +21821,7 @@ mod tests {
             landing: false,
             overnight: false,
             since: None,
+            pending_land_hold: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
             reason: flows::PauseReason::StepFailed,
@@ -23538,6 +23608,7 @@ mod tests {
                     mode: lune_domain::flows::FlowMode::Unattended,
                     prompt: None,
                     skills: lune_domain::flows::ShipReviewSkills::Default,
+                    land_hold: None,
                 },
             );
             app.control_flow(Machine::Local, worktree, FlowControl::Pause, None);

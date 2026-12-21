@@ -328,6 +328,12 @@ pub enum Command {
         update: StepLimitsUpdate,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
+    SetHold {
+        worktree: WorktreeId,
+        folder: Rooted,
+        hold: Option<LandHold>,
+        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
     Switch {
         worktree: WorktreeId,
         folder: Option<Rooted>,
@@ -2367,6 +2373,38 @@ impl Actor {
         Ok(summary_to_api(&summary))
     }
 
+    fn set_flow_hold(
+        &mut self,
+        worktree: WorktreeId,
+        hold: Option<LandHold>,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<api::FlowSummary, String> {
+        let now = unix_now_secs();
+        let hold_said = hold.as_ref().map(LandHold::describe_for_start);
+        let effects = match self
+            .registry
+            .change()
+            .set_land_hold(worktree, hold, Some(now))
+        {
+            Ok(effects) => effects,
+            Err(why) => {
+                self.say(worktree, &format!("land hold refused: {why}"));
+                return Err(why);
+            }
+        };
+        self.dirty = true;
+        match hold_said {
+            Some(said) => self.say(worktree, &format!("land hold updated: {said}")),
+            None => self.say(worktree, "land hold cleared"),
+        }
+        self.dispatch(effects, worker_tx);
+        self.flush_dirty();
+        let summary = self
+            .summary_for(worktree, unix_now_secs())
+            .expect("a flow whose land hold just changed is active");
+        Ok(summary_to_api(&summary))
+    }
+
     fn report_flow_step(
         &mut self,
         worktree: WorktreeId,
@@ -2958,6 +2996,22 @@ impl Actor {
                         Err(why)
                     }
                     Seen::Known => self.set_flow_limits(worktree, update),
+                };
+                let _caller_dropped = answer.send(result);
+            }
+            Command::SetHold {
+                worktree,
+                folder,
+                hold,
+                answer,
+            } => {
+                let result = match self.saw(worktree, folder) {
+                    Seen::Gone => {
+                        let why = unknown_worktree(worktree);
+                        self.say(worktree, &format!("land hold refused: {why}"));
+                        Err(why)
+                    }
+                    Seen::Known => self.set_flow_hold(worktree, hold, worker_tx),
                 };
                 let _caller_dropped = answer.send(result);
             }
@@ -6420,6 +6474,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         step_limits: Some(summary.step_limits.to_api()),
         landing: summary.landing,
         overnight: summary.overnight,
+        pending_land_hold: summary.pending_land_hold.clone(),
         since_secs: None,
     }
 }
@@ -12454,5 +12509,61 @@ mod tests {
         drop(done);
         h.actor.pr_poll_in_flight.remove(&wt(1));
         assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn set_flow_hold_exposes_pending_hold_and_releases_held_flow_in_actor() {
+        let two_stage = FlowSpec {
+            effort_override: None,
+            name: "ship".to_owned(),
+            stages: vec![
+                StageSpec {
+                    effort: None,
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(lune_domain::flows::ReviewSkills::single(
+                        lune_domain::flows::SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        };
+        let mut h = harnessed(two_stage);
+        let folder = h.folder_at(Revision::default());
+        let started = h
+            .actor
+            .start_flow_with_hold(
+                wt(1),
+                folder,
+                Some("ship"),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(started.pending_land_hold, None);
+
+        let armed = h
+            .actor
+            .set_flow_hold(
+                wt(1),
+                Some(LandHold::Manual {
+                    reason: Some(lune_domain::flows::HoldReason::parse("wait for QA").unwrap()),
+                }),
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(armed.pending_land_hold.as_deref(), Some("wait for QA"));
+
+        let cleared = h.actor.set_flow_hold(wt(1), None, &h.worker_tx).unwrap();
+        assert_eq!(cleared.pending_land_hold, None);
     }
 }

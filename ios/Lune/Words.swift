@@ -314,6 +314,50 @@ extension Flow {
         }
     }
 
+    var isHeld: Bool {
+        if case .held = state { true } else { false }
+    }
+
+    var canEditLandHold: Bool {
+        switch state {
+        case .queued, .running, .waitingInteractive, .held, .paused, .waitingForGithub,
+            .waitingForAgentQuota:
+            true
+        case .landing, .confirmMerge, .merged, .readyToMerge, .reviewed:
+            false
+        }
+    }
+
+    var hasLandHold: Bool {
+        isHeld || pendingLandHold != nil
+    }
+
+    var pendingLandHoldLine: String? {
+        guard !isHeld, let hold = pendingLandHold else { return nil }
+        return "Hold before land: \(hold)"
+    }
+
+    var releaseHoldConfirmationDetail: String {
+        if let detail, !detail.isEmpty {
+            return detail
+        }
+        if let pendingLandHold, !pendingLandHold.isEmpty {
+            return pendingLandHold
+        }
+        return "Manual hold before land."
+    }
+
+    var swipeControls: [FlowControl] {
+        let priority: [FlowControl] = [.pause, .resume, .takeOver]
+        let offered = controls.filter { !($0 == .advance && isHeld) }
+        let others = offered.filter { !priority.contains($0) && !$0.isDestructive }
+        let swipe = Array((priority.filter(offered.contains) + others).prefix(3))
+        assert(Set(swipe).count == swipe.count)
+        assert(swipe.allSatisfy { !$0.isDestructive && offered.contains($0) })
+        assert(!isHeld || !swipe.contains(.advance))
+        return swipe
+    }
+
     var showsDetail: Bool {
         switch state {
         case .paused(let noticeDismissed), .held(let noticeDismissed): !noticeDismissed
@@ -365,7 +409,17 @@ extension FlowControl {
         if self == .pause, state == .waitingForAgentQuota {
             return "Cancel auto-resume"
         }
+        if self == .advance, case .held = state {
+            return "Release hold & land"
+        }
         return title
+    }
+
+    func systemImage(for state: FlowState) -> String {
+        if self == .advance, case .held = state {
+            return "hand.raised.slash"
+        }
+        return systemImage
     }
 
     var systemImage: String {

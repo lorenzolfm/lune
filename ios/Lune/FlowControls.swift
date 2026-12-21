@@ -54,7 +54,8 @@ extension Flow {
     }
 
     var hasMenuActions: Bool {
-        !controls.isEmpty || canSwitchHarness || awaitingIdleMenuText != nil
+        !controls.isEmpty || canSwitchHarness || canEditLandHold
+            || awaitingIdleMenuText != nil
     }
 
     var switchHarnessControl: FlowControl? {
@@ -182,6 +183,8 @@ struct FlowControlFeedback {
 final class FlowControlCoordinator {
     private(set) var busy: Set<WorktreeSeat> = []
     private(set) var pendingAbort: FlowControlTarget?
+    private(set) var pendingReleaseHold: FlowControlTarget?
+    private(set) var pendingHoldEdit: FlowControlTarget?
 
     func isBusy(_ seat: WorktreeSeat) -> Bool {
         busy.contains(seat)
@@ -201,6 +204,8 @@ final class FlowControlCoordinator {
         feedback.onSensory(.impact(weight: .light))
         if control == .abort {
             pendingAbort = target
+        } else if control == .advance, target.flow.isHeld {
+            pendingReleaseHold = target
         } else {
             execute(control, harness: harness, on: target, in: luned, feedback: feedback)
         }
@@ -216,6 +221,76 @@ final class FlowControlCoordinator {
         feedback: FlowControlFeedback
     ) {
         execute(.abort, on: target, in: luned, feedback: feedback)
+    }
+
+    func dismissReleaseHold() {
+        pendingReleaseHold = nil
+    }
+
+    func confirmReleaseHold(
+        of target: FlowControlTarget,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        pendingReleaseHold = nil
+        execute(.advance, on: target, in: luned, feedback: feedback)
+    }
+
+    func beginHoldEdit(on target: FlowControlTarget) {
+        guard !busy.contains(target.seat), target.flow.canEditLandHold else { return }
+        pendingHoldEdit = target
+    }
+
+    func dismissHoldEdit() {
+        pendingHoldEdit = nil
+    }
+
+    func submitHoldEdit(
+        of target: FlowControlTarget,
+        reason: String?,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        pendingHoldEdit = nil
+        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed?.isEmpty == false ? trimmed : nil
+        runBusy(
+            on: target.seat,
+            sensory: .impact(weight: .light),
+            busyAnnouncement: Spoken("Updating land hold on \(target.worktreeName)…", .low),
+            feedback: feedback,
+            operation: {
+                _ = try await luned.setFlowHold(
+                    on: target.seat.machine,
+                    worktree: target.seat.worktree,
+                    holdBeforeLand: true,
+                    reason: normalized
+                )
+                return Spoken("Updated land hold on \(target.worktreeName)")
+            }
+        )
+    }
+
+    func clearHold(
+        of target: FlowControlTarget,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        runBusy(
+            on: target.seat,
+            sensory: .impact(weight: .light),
+            busyAnnouncement: Spoken("Clearing land hold on \(target.worktreeName)…", .low),
+            feedback: feedback,
+            operation: {
+                _ = try await luned.setFlowHold(
+                    on: target.seat.machine,
+                    worktree: target.seat.worktree,
+                    holdBeforeLand: false,
+                    reason: nil
+                )
+                return Spoken("Cleared land hold on \(target.worktreeName)")
+            }
+        )
     }
 
     private func execute(
@@ -307,6 +382,8 @@ struct FlowControlButtons: View {
     let flow: Flow
     let disabled: Bool
     let perform: (FlowControl, Harness?) -> Void
+    var onEditHold: (() -> Void)? = nil
+    var onClearHold: (() -> Void)? = nil
 
     var body: some View {
         if let waiting = flow.awaitingIdleMenuText {
@@ -317,11 +394,27 @@ struct FlowControlButtons: View {
             let title = control.title(for: flow.state)
             Button(
                 title,
-                systemImage: control.systemImage,
+                systemImage: control.systemImage(for: flow.state),
                 role: control.isDestructive ? .destructive : nil
             ) {
                 perform(control, nil)
             }
+            .disabled(disabled)
+        }
+        if flow.canEditLandHold, let onEditHold {
+            Button(
+                flow.hasLandHold ? "Edit land hold…" : "Hold before land…",
+                systemImage: "hand.raised",
+                action: onEditHold
+            )
+            .disabled(disabled)
+        }
+        if flow.canEditLandHold, flow.pendingLandHold != nil, let onClearHold {
+            Button(
+                "Clear land hold",
+                systemImage: "hand.raised.slash",
+                action: onClearHold
+            )
             .disabled(disabled)
         }
         if let switchControl = flow.switchHarnessControl {
@@ -345,10 +438,18 @@ struct FlowControlMenu: View {
     let label: String
     let disabled: Bool
     let perform: (FlowControl, Harness?) -> Void
+    var onEditHold: (() -> Void)? = nil
+    var onClearHold: (() -> Void)? = nil
 
     var body: some View {
         Menu {
-            FlowControlButtons(flow: flow, disabled: disabled, perform: perform)
+            FlowControlButtons(
+                flow: flow,
+                disabled: disabled,
+                perform: perform,
+                onEditHold: onEditHold,
+                onClearHold: onClearHold
+            )
         } label: {
             Image(systemName: "ellipsis.circle")
                 .accessibilityLabel(label)
@@ -362,23 +463,72 @@ private struct FlowAbortConfirmationModifier: ViewModifier {
     let coordinator: FlowControlCoordinator
     let feedback: FlowControlFeedback
     @Environment(Luned.self) private var luned
+    @State private var holdReason = ""
 
     func body(content: Content) -> some View {
-        content.confirmationDialog(
-            "Abort flow on \(coordinator.pendingAbort?.worktreeName ?? "this worktree")?",
-            isPresented: Binding(
-                get: { coordinator.pendingAbort != nil },
-                set: { if !$0 { coordinator.dismissAbort() } }
-            ),
-            titleVisibility: .visible,
-            presenting: coordinator.pendingAbort
-        ) { target in
-            Button(FlowControl.abort.title, role: .destructive) {
-                coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
+        content
+            .confirmationDialog(
+                "Abort flow on \(coordinator.pendingAbort?.worktreeName ?? "this worktree")?",
+                isPresented: Binding(
+                    get: { coordinator.pendingAbort != nil },
+                    set: { if !$0 { coordinator.dismissAbort() } }
+                ),
+                titleVisibility: .visible,
+                presenting: coordinator.pendingAbort
+            ) { target in
+                Button(FlowControl.abort.title, role: .destructive) {
+                    coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
+                }
+            } message: { target in
+                Text("This stops the active flow on \(target.worktreeName).")
             }
-        } message: { target in
-            Text("This stops the active flow on \(target.worktreeName).")
-        }
+            .confirmationDialog(
+                "Release hold & land \(coordinator.pendingReleaseHold?.worktreeName ?? "this worktree")?",
+                isPresented: Binding(
+                    get: { coordinator.pendingReleaseHold != nil },
+                    set: { if !$0 { coordinator.dismissReleaseHold() } }
+                ),
+                titleVisibility: .visible,
+                presenting: coordinator.pendingReleaseHold
+            ) { target in
+                Button("Release hold & land") {
+                    coordinator.confirmReleaseHold(of: target, in: luned, feedback: feedback)
+                }
+            } message: { target in
+                Text(target.flow.releaseHoldConfirmationDetail)
+            }
+            .alert(
+                "Hold before land",
+                isPresented: Binding(
+                    get: { coordinator.pendingHoldEdit != nil },
+                    set: {
+                        if !$0 {
+                            coordinator.dismissHoldEdit()
+                            holdReason = ""
+                        }
+                    }
+                ),
+                presenting: coordinator.pendingHoldEdit
+            ) { target in
+                TextField("Optional hold reason", text: $holdReason)
+                Button("Save hold") {
+                    let entered = holdReason
+                    holdReason = ""
+                    coordinator.submitHoldEdit(
+                        of: target, reason: entered, in: luned, feedback: feedback)
+                }
+                Button("Cancel", role: .cancel) {
+                    holdReason = ""
+                    coordinator.dismissHoldEdit()
+                }
+            } message: { target in
+                Text("Pause \(target.worktreeName) before landing until released.")
+            }
+            .onChange(of: coordinator.pendingHoldEdit) { _, target in
+                if let target {
+                    holdReason = target.flow.pendingLandHold ?? target.flow.detail ?? ""
+                }
+            }
     }
 }
 

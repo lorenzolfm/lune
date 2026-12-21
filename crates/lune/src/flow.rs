@@ -38,6 +38,7 @@ pub enum Action {
     Skip,
     Takeover,
     Dismiss,
+    Hold,
     Limit,
     Report,
     Abort,
@@ -55,6 +56,7 @@ pub struct Args {
     pub skills: Option<String>,
     pub hold: Option<String>,
     pub land_after: Option<String>,
+    pub clear: bool,
     pub timeout_secs: Option<u64>,
     pub idle_secs: Option<u64>,
     pub project: Option<String>,
@@ -107,6 +109,10 @@ enum ResolvedAction<'a> {
         dir: Option<&'a Path>,
         control: FlowControl,
     },
+    Hold {
+        dir: Option<&'a Path>,
+        land_hold: Option<CliLandHold>,
+    },
     Limit {
         dir: Option<PathBuf>,
         update: flows::StepLimitsUpdate,
@@ -141,6 +147,9 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         ResolvedAction::Control { dir, control: kind } => {
             control(&tasks, &daemon, folder, dir, kind)
         }
+        ResolvedAction::Hold { dir, land_hold } => {
+            set_hold(&tasks, &daemon, folder, dir, land_hold.as_ref())
+        }
         ResolvedAction::Limit { dir, update } => {
             set_limits(&tasks, &daemon, folder, dir.as_deref(), update)
         }
@@ -165,15 +174,22 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             || args.flow.is_some()
             || args.interactive
             || args.effort.is_some()
-            || args.skills.is_some()
-            || args.hold.is_some()
-            || args.land_after.is_some())
+            || args.skills.is_some())
     {
         return Err(
-            "--prompt, --flow, --interactive, --effort, --skills, --hold and --land-after apply \
-             to `lune flow start`"
+            "--prompt, --flow, --interactive, --effort and --skills apply to `lune flow start`"
                 .to_owned(),
         );
+    }
+    if !matches!(action, Action::Start | Action::Hold)
+        && (args.hold.is_some() || args.land_after.is_some())
+    {
+        return Err(
+            "--hold and --land-after apply to `lune flow start` and `lune flow hold`".to_owned(),
+        );
+    }
+    if !matches!(action, Action::Hold) && args.clear {
+        return Err("--clear applies to `lune flow hold`".to_owned());
     }
     if !matches!(action, Action::Start) && args.harness.is_some() && !switches {
         return Err(
@@ -200,11 +216,12 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         }
     }
     match action {
-        Action::Limit | Action::Report => {}
+        Action::Limit | Action::Report | Action::Hold => {}
         _ => {
             if !args.positional.is_empty() {
                 return Err(
-                    "positional arguments apply only to `lune flow limit` and `lune flow report`"
+                    "positional arguments apply only to `lune flow hold`, `lune flow limit` and \
+                     `lune flow report`"
                         .to_owned(),
                 );
             }
@@ -275,6 +292,33 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             dir,
             control: FlowControl::DismissNotice,
         },
+        Action::Hold => {
+            let land_hold = if args.clear {
+                if !args.positional.is_empty() || args.hold.is_some() || args.land_after.is_some() {
+                    return Err(
+                        "`lune flow hold --clear` cannot be combined with a hold reason or \
+                         --land-after"
+                            .to_owned(),
+                    );
+                }
+                None
+            } else if !args.positional.is_empty() {
+                if args.hold.is_some() || args.land_after.is_some() {
+                    return Err(
+                        "pass either a positional reason or --hold / --land-after to `lune flow \
+                         hold`"
+                            .to_owned(),
+                    );
+                }
+                let joined = args.positional.join(" ");
+                parse_cli_land_hold(Some(&joined), None)?
+            } else if args.hold.is_some() || args.land_after.is_some() {
+                parse_cli_land_hold(args.hold.as_deref(), args.land_after.as_deref())?
+            } else {
+                Some(CliLandHold::Manual(None))
+            };
+            ResolvedAction::Hold { dir, land_hold }
+        }
         Action::Limit => {
             let (dir, update) = parse_limit_args(args)?;
             ResolvedAction::Limit { dir, update }
@@ -487,6 +531,7 @@ pub enum FlowStart {
         mode: flows::FlowMode,
         prompt: Option<String>,
         skills: flows::ShipReviewSkills,
+        land_hold: Option<Box<flows::StartLandHold>>,
     },
     Review {
         pr: Box<GitHubPullPage>,
@@ -507,6 +552,7 @@ impl FlowStart {
                 mode,
                 prompt,
                 skills,
+                land_hold,
             } => {
                 let request = flows::start_request(
                     worktree,
@@ -516,7 +562,7 @@ impl FlowStart {
                     prompt.clone(),
                     skills,
                     None,
-                    None,
+                    land_hold.as_deref(),
                 );
                 client.start_flow(request)
             }
@@ -900,6 +946,30 @@ fn control(
     Ok(())
 }
 
+fn set_hold(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    folder: &Path,
+    dir: Option<&Path>,
+    land_hold: Option<&CliLandHold>,
+) -> Result<(), String> {
+    let projects = worktrees::kept(folder)?;
+    let worktree = resolve_worktree(&projects, dir)?;
+    let folders = Folders::of(&projects);
+    let resolved_hold = resolve_land_hold(&projects, land_hold)?;
+    let request = flows::set_hold_request(worktree, resolved_hold.as_ref());
+    let response = tasks
+        .block_on(daemon.set_flow_hold(luned::ANSWER, request))
+        .map_err(|unasked| unasked.said(None))?;
+    let summary = response
+        .flow
+        .as_ref()
+        .ok_or_else(|| "luned updated land hold without returning the flow".to_owned())?;
+    let flow = ListedFlow::of(summary)?;
+    print_summary_detail(&flow, &folders);
+    Ok(())
+}
+
 fn set_limits(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
@@ -1154,6 +1224,9 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     if let Some(waiting) = waiting_said(flow) {
         println!("  {waiting}");
     }
+    if let Some(hold) = &flow.pending_land_hold {
+        println!("  land hold: {hold}");
+    }
 }
 
 fn waiting_said(flow: &FlowRow) -> Option<String> {
@@ -1194,6 +1267,9 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     if let Some(waiting) = waiting_said(flow) {
         println!("{waiting}");
     }
+    if let Some(hold) = &flow.pending_land_hold {
+        println!("land hold: {hold}");
+    }
     if let Some(view) = flow.active_view {
         println!("view: {view}");
     }
@@ -1214,10 +1290,19 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
         .collect();
     print_past_steps(&listed.past_steps, flow.harness);
     if let Some(first) = next_control(flow) {
-        println!("next: lune flow {}", control_name(first));
+        println!("next: {}", next_hint(flow, first));
     }
     if !controls.is_empty() {
         println!("controls: {}", controls.join(", "));
+    }
+}
+
+fn next_hint(flow: &FlowRow, first: flows::FlowControl) -> String {
+    if matches!(flow.status, flows::FlowStatus::Held { .. }) && first == flows::FlowControl::Advance
+    {
+        "lune flow advance (release hold and land)".to_owned()
+    } else {
+        format!("lune flow {}", control_name(first))
     }
 }
 
@@ -1296,6 +1381,7 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            clear: false,
             timeout_secs,
             idle_secs,
             project: None,
@@ -1364,6 +1450,7 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            clear: false,
             timeout_secs: None,
             idle_secs: None,
             project: None,
@@ -1383,6 +1470,7 @@ mod tests {
             skills: Some("tigerstyle, thermo-nuclear-review".to_owned()),
             hold: None,
             land_after: None,
+            clear: false,
             timeout_secs: None,
             idle_secs: None,
             project: None,
@@ -1437,6 +1525,7 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            clear: false,
             timeout_secs: None,
             idle_secs: None,
             project: None,
@@ -1476,6 +1565,7 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            clear: false,
             timeout_secs: None,
             idle_secs: None,
             project: None,
@@ -1560,6 +1650,7 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            clear: false,
             timeout_secs: None,
             idle_secs: None,
             project: None,
@@ -1774,6 +1865,87 @@ mod tests {
             flows::FlowControl::Abort,
         ];
         assert_eq!(next_control(&held.row), Some(flows::FlowControl::Advance));
+        assert_eq!(
+            next_hint(&held.row, flows::FlowControl::Advance),
+            "lune flow advance (release hold and land)"
+        );
+
+        let mut waiting = listed(1, Harness::ClaudeCode, None, "waiting");
+        waiting.row.status = flows::FlowStatus::WaitingInteractive;
+        waiting.row.controls = vec![flows::FlowControl::Advance, flows::FlowControl::Abort];
+        assert_eq!(
+            next_hint(&waiting.row, flows::FlowControl::Advance),
+            "lune flow advance"
+        );
+
+        let mut confirm = listed(1, Harness::ClaudeCode, None, "merge?");
+        confirm.row.status = flows::FlowStatus::ConfirmMerge;
+        confirm.row.controls = vec![flows::FlowControl::Advance, flows::FlowControl::Abort];
+        assert_eq!(
+            next_hint(&confirm.row, flows::FlowControl::Advance),
+            "lune flow advance"
+        );
+    }
+
+    #[test]
+    fn resolve_action_parses_flow_hold_variants_and_rejects_conflicts() {
+        let hold_args =
+            |positional: &[&str], hold: Option<&str>, land_after: Option<&str>, clear: bool| Args {
+                action: Some(Action::Hold),
+                positional: positional.iter().map(|s| (*s).to_owned()).collect(),
+                dir: Some(PathBuf::from("/wt")),
+                prompt: None,
+                flow: None,
+                interactive: false,
+                harness: None,
+                effort: None,
+                skills: None,
+                hold: hold.map(str::to_owned),
+                land_after: land_after.map(str::to_owned),
+                clear,
+                timeout_secs: None,
+                idle_secs: None,
+                project: None,
+                from: None,
+            };
+
+        let bare = hold_args(&[], None, None, false);
+        let ResolvedAction::Hold { dir, land_hold } = resolve_action(&bare).unwrap() else {
+            panic!("expected ResolvedAction::Hold");
+        };
+        assert_eq!(dir, Some(Path::new("/wt")));
+        assert_eq!(land_hold, Some(CliLandHold::Manual(None)));
+
+        let with_reason = hold_args(&["wait", "for", "QA"], None, None, false);
+        let ResolvedAction::Hold { land_hold, .. } = resolve_action(&with_reason).unwrap() else {
+            panic!("expected ResolvedAction::Hold");
+        };
+        assert_eq!(
+            land_hold,
+            Some(CliLandHold::Manual(Some(
+                flows::HoldReason::parse("wait for QA").unwrap()
+            )))
+        );
+
+        let cleared = hold_args(&[], None, None, true);
+        let ResolvedAction::Hold { land_hold, .. } = resolve_action(&cleared).unwrap() else {
+            panic!("expected ResolvedAction::Hold");
+        };
+        assert_eq!(land_hold, None);
+
+        let after_pr = hold_args(&[], None, Some("#42"), false);
+        let ResolvedAction::Hold { land_hold, .. } = resolve_action(&after_pr).unwrap() else {
+            panic!("expected ResolvedAction::Hold");
+        };
+        assert_eq!(
+            land_hold,
+            Some(CliLandHold::AfterPrNumber(NonZeroU32::new(42).unwrap()))
+        );
+
+        assert!(resolve_action(&hold_args(&["reason"], None, None, true)).is_err());
+        assert!(resolve_action(&hold_args(&[], Some("reason"), None, true)).is_err());
+        assert!(resolve_action(&hold_args(&[], None, Some("#42"), true)).is_err());
+        assert!(resolve_action(&hold_args(&["reason"], Some("other"), None, false)).is_err());
     }
 
     #[test]

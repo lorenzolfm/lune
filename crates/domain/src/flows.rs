@@ -86,6 +86,8 @@ pub const HOLD_REASON_BYTES_MAX: usize = 256;
 
 const HELD_MANUAL_DEFAULT_DETAIL: &str = "waiting before land; advance to land";
 
+const PENDING_MANUAL_DEFAULT_DETAIL: &str = "manual hold before land";
+
 pub const SESSION_ID_BYTES_MAX: usize = 512;
 
 pub const STEP_SAID_BYTES_MAX: usize = REASON_BYTES_MAX;
@@ -2205,6 +2207,16 @@ impl PendingLandHold {
             PendingLandHold::Manual { .. } | PendingLandHold::AfterFailed { .. } => None,
         }
     }
+
+    #[must_use]
+    fn detail(&self) -> String {
+        match self {
+            PendingLandHold::Manual { reason: Some(why) }
+            | PendingLandHold::AfterFailed { why } => why.as_str().to_owned(),
+            PendingLandHold::Manual { reason: None } => PENDING_MANUAL_DEFAULT_DETAIL.to_owned(),
+            PendingLandHold::After(after) => after.waiting_detail(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2269,6 +2281,28 @@ pub fn start_request(
         harness: harness.harness().to_api().into(),
         entry: Some(entry),
         review_skills: review_skills.to_api(),
+    }
+}
+
+#[must_use]
+pub fn set_hold_request(
+    worktree: WorktreeId,
+    land_hold: Option<&StartLandHold>,
+) -> api::SetFlowHoldRequest {
+    use api::set_flow_hold_request::{Hold, ManualHold};
+    let hold = match land_hold {
+        None => Hold::Clear(()),
+        Some(StartLandHold::Manual(reason)) => Hold::Manual(ManualHold {
+            reason: reason.as_ref().map(|why| why.as_str().to_owned()),
+        }),
+        Some(StartLandHold::AfterPr(pr)) => Hold::AfterPrUrl(pr.url().to_owned()),
+        Some(StartLandHold::AfterPrNumber(number)) => Hold::AfterPrNumber(number.get()),
+        Some(StartLandHold::AfterWorktree(after_wt)) => Hold::AfterWorktree(after_wt.get()),
+    };
+    api::SetFlowHoldRequest {
+        on: None,
+        worktree: worktree.get(),
+        hold: Some(hold),
     }
 }
 
@@ -6586,6 +6620,7 @@ pub struct FlowSummary {
     pub step_limits: StepLimits,
     pub landing: bool,
     pub overnight: bool,
+    pub pending_land_hold: Option<String>,
 }
 
 impl FlowSummary {
@@ -8634,6 +8669,16 @@ impl FlowRun {
         let stage = self.current_stage();
         let stage_label = stage.label.clone();
         let stage_skills = stage.skills();
+        let pending_land_hold = self
+            .land_hold
+            .as_ref()
+            .map(|hold| clamp_reason(&hold.detail()));
+        assert!(
+            pending_land_hold
+                .as_ref()
+                .is_none_or(|text| text.len() <= REASON_BYTES_MAX),
+            "a pending land hold fits its bound"
+        );
         if let Some(wait) = &self.network_wait {
             let badge = format!("{step} waiting for network");
             assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
@@ -8664,6 +8709,7 @@ impl FlowRun {
                 step_limits: self.policy.step_limits(),
                 landing: matches!(self.phase, FlowPhase::Landing(_)),
                 overnight: self.overnight.is_some(),
+                pending_land_hold,
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -8811,6 +8857,7 @@ impl FlowRun {
             step_limits: self.policy.step_limits(),
             landing: matches!(self.phase, FlowPhase::Landing(_)),
             overnight: self.overnight.is_some(),
+            pending_land_hold,
         }
     }
 
@@ -9551,6 +9598,70 @@ impl FlowRun {
         update.apply(&mut self.policy);
         self.assert_invariants();
         Ok(self.policy.step_limits())
+    }
+
+    fn set_land_hold(
+        &mut self,
+        hold: Option<LandHold>,
+        effects: &mut Vec<FlowEffect>,
+    ) -> Result<(), String> {
+        self.assert_invariants();
+        if matches!(self.phase, FlowPhase::Done(_)) {
+            return Err("cannot change land hold after the flow has finished".to_owned());
+        }
+        if matches!(
+            self.phase,
+            FlowPhase::Landing(_) | FlowPhase::ConfirmingMerge { .. }
+        ) || (self.landing() && matches!(self.phase, FlowPhase::Paused(_)))
+        {
+            return Err("cannot change land hold because landing has already started".to_owned());
+        }
+        if let Some(hold) = &hold {
+            if !self.can_land() {
+                if self.context.kind() != FlowKind::Ship {
+                    return Err("only a ship flow can hold land".to_owned());
+                }
+                if !self.has_land_stage() {
+                    return Err("a flow without a land stage cannot hold land".to_owned());
+                }
+                return Err(
+                    "an interactive flow with interactive_land = stop cannot hold land".to_owned(),
+                );
+            }
+            if hold.after_target().and_then(LandAfter::worktree) == Some(self.worktree) {
+                return Err("a flow cannot land after itself".to_owned());
+            }
+        }
+        if matches!(self.phase, FlowPhase::HeldLand { .. }) {
+            match hold {
+                Some(LandHold::Manual { reason }) => {
+                    self.phase = FlowPhase::HeldLand {
+                        hold: HeldLand::Manual { reason },
+                        notice_dismissed: false,
+                    };
+                }
+                Some(LandHold::After(after)) => {
+                    if let Some(pr) = after.pr() {
+                        effects.push(FlowEffect::CheckLandAfter {
+                            worktree: self.worktree,
+                            pr: pr.clone(),
+                        });
+                    }
+                    self.phase = FlowPhase::HeldLand {
+                        hold: HeldLand::After(after),
+                        notice_dismissed: false,
+                    };
+                }
+                None => {
+                    self.release_held_land("land hold cleared", effects);
+                }
+            }
+            self.assert_invariants();
+            return Ok(());
+        }
+        self.land_hold = hold.map(LandHold::into_pending);
+        self.assert_invariants();
+        Ok(())
     }
 
     fn report_step(&mut self, why: StepSaid) -> Result<ReportedStep, String> {
@@ -13186,7 +13297,20 @@ impl FlowRegistry {
         if !self.flows.contains_key(&worktree) && self.flows.len() >= FLOWS_MAX {
             return Err(format!("active flow limit of {FLOWS_MAX} reached"));
         }
-        let land_hold = match land_hold {
+        let land_hold = self.resolve_land_hold(worktree, land_hold)?;
+        let order = self.next_queue_order();
+        let run = FlowRun::queued(worktree, spec, mode, harness, entry, order, land_hold)?;
+        self.flows.insert(worktree, run);
+        assert!(self.flows.len() <= FLOWS_MAX);
+        Ok(self.admit_impl(now_secs))
+    }
+
+    fn resolve_land_hold(
+        &self,
+        worktree: WorktreeId,
+        land_hold: Option<LandHold>,
+    ) -> Result<Option<LandHold>, String> {
+        match land_hold {
             Some(LandHold::After(LandAfter::Worktree {
                 worktree: dep,
                 label,
@@ -13208,20 +13332,20 @@ impl FlowRegistry {
                     return Err("--land-after would form a cycle".to_owned());
                 }
                 match self.flows.get(&dep) {
-                    Some(other) if matches!(other.phase, FlowPhase::Done(FlowDone::Merged)) => None,
+                    Some(other) if matches!(other.phase, FlowPhase::Done(FlowDone::Merged)) => {
+                        Ok(None)
+                    }
                     Some(other) if !other.is_active() => {
-                        return Err(format!("worktree {label} has no active flow to land after"));
+                        Err(format!("worktree {label} has no active flow to land after"))
                     }
                     Some(other) if !other.can_land() => {
-                        return Err(format!("worktree {label} runs a flow that does not land"));
+                        Err(format!("worktree {label} runs a flow that does not land"))
                     }
-                    None => {
-                        return Err(format!("worktree {label} has no active flow to land after"));
-                    }
-                    Some(_) => Some(LandHold::After(LandAfter::Worktree {
+                    None => Err(format!("worktree {label} has no active flow to land after")),
+                    Some(_) => Ok(Some(LandHold::After(LandAfter::Worktree {
                         worktree: dep,
                         label,
-                    })),
+                    }))),
                 }
             }
             Some(LandHold::After(LandAfter::PullRequest { pr })) => {
@@ -13232,18 +13356,13 @@ impl FlowRegistry {
                             .is_some_and(|other_pr| same_pull(other_pr, &pr))
                 });
                 if already_merged {
-                    None
+                    Ok(None)
                 } else {
-                    Some(LandHold::After(LandAfter::PullRequest { pr }))
+                    Ok(Some(LandHold::After(LandAfter::PullRequest { pr })))
                 }
             }
-            other => other,
-        };
-        let order = self.next_queue_order();
-        let run = FlowRun::queued(worktree, spec, mode, harness, entry, order, land_hold)?;
-        self.flows.insert(worktree, run);
-        assert!(self.flows.len() <= FLOWS_MAX);
-        Ok(self.admit_impl(now_secs))
+            other => Ok(other),
+        }
     }
 
     fn emit_worktree_land_after_check(&self, worktree: WorktreeId, effects: &mut Vec<FlowEffect>) {
@@ -14799,6 +14918,27 @@ impl FlowRegistry {
             return Err("worktree has no active flow".to_owned());
         };
         run.set_step_limits(update)
+    }
+
+    pub fn set_land_hold(
+        &mut self,
+        worktree: WorktreeId,
+        hold: Option<LandHold>,
+        now_secs: Option<u64>,
+    ) -> Result<Vec<FlowEffect>, String> {
+        if !self.flows.contains_key(&worktree) {
+            return Err("worktree has no active flow".to_owned());
+        }
+        let resolved = self.resolve_land_hold(worktree, hold)?;
+        let mut effects = Vec::new();
+        let run = self
+            .flows
+            .get_mut(&worktree)
+            .expect("checked flow exists above");
+        run.set_land_hold(resolved, &mut effects)?;
+        self.defer_push_if_turn_taken(worktree, now_secs, &mut effects);
+        self.assert_turns();
+        Ok(effects)
     }
 
     pub fn report_step(
@@ -27374,5 +27514,141 @@ mod tests {
             "stale PR event for a worktree dep with no matching PR is ignored"
         );
         assert!(registry.get(wt(1)).unwrap().is_held());
+    }
+
+    #[test]
+    fn pending_land_hold_is_exposed_during_queued_running_and_paused_phases_and_cleared_in_held() {
+        let mut registry = FlowRegistry::default();
+        let two_stage = FlowSpec {
+            effort_override: None,
+            name: FLOW_NAME_DEFAULT.to_owned(),
+            stages: vec![
+                StageSpec {
+                    effort: None,
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        };
+        registry.place(BTreeMap::from([
+            (wt(1), ProjectId::of(1).unwrap()),
+            (wt(2), ProjectId::of(1).unwrap()),
+        ]));
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        registry
+            .start_at(
+                wt(1),
+                two_stage.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                100,
+            )
+            .unwrap();
+        registry
+            .start_at_with_hold(
+                wt(2),
+                two_stage,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                101,
+                Some(LandHold::Manual {
+                    reason: Some(HoldReason::parse("wait for QA").unwrap()),
+                }),
+            )
+            .unwrap();
+
+        let queued = registry.summary(wt(2)).unwrap();
+        assert_eq!(queued.status, FlowStatus::Queued);
+        assert_eq!(queued.pending_land_hold.as_deref(), Some("wait for QA"));
+
+        registry.control(wt(1), FlowControl::Abort, 102).unwrap();
+        registry.admit_at(102);
+        let running = registry.summary(wt(2)).unwrap();
+        assert_eq!(running.status, FlowStatus::Running);
+        assert_eq!(running.pending_land_hold.as_deref(), Some("wait for QA"));
+
+        registry.control(wt(2), FlowControl::Pause, 103).unwrap();
+        let paused = registry.summary(wt(2)).unwrap();
+        assert!(matches!(paused.status, FlowStatus::Paused { .. }));
+        assert_eq!(paused.pending_land_hold.as_deref(), Some("wait for QA"));
+
+        let effects = registry
+            .set_land_hold(wt(2), Some(LandHold::Manual { reason: None }), Some(104))
+            .unwrap();
+        assert_eq!(effects, []);
+        assert_eq!(
+            registry
+                .summary(wt(2))
+                .unwrap()
+                .pending_land_hold
+                .as_deref(),
+            Some("manual hold before land")
+        );
+
+        let effects = registry.set_land_hold(wt(2), None, Some(105)).unwrap();
+        assert_eq!(effects, []);
+        assert_eq!(registry.summary(wt(2)).unwrap().pending_land_hold, None);
+    }
+
+    #[test]
+    fn set_land_hold_updates_and_releases_held_flow_and_rejects_landing_or_done() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start_at_with_hold(
+                wt(1),
+                land_only_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                200,
+                Some(LandHold::Manual {
+                    reason: Some(HoldReason::parse("wait for deploy").unwrap()),
+                }),
+            )
+            .unwrap();
+
+        let held = registry.summary(wt(1)).unwrap();
+        assert!(matches!(held.status, FlowStatus::Held { .. }));
+        assert_eq!(held.pending_land_hold, None);
+        assert_eq!(held.detail.as_deref(), Some("wait for deploy"));
+
+        let effects = registry
+            .set_land_hold(
+                wt(1),
+                Some(LandHold::Manual {
+                    reason: Some(HoldReason::parse("wait for sign-off").unwrap()),
+                }),
+                Some(201),
+            )
+            .unwrap();
+        assert_eq!(effects, []);
+        let updated = registry.summary(wt(1)).unwrap();
+        assert!(matches!(updated.status, FlowStatus::Held { .. }));
+        assert_eq!(updated.detail.as_deref(), Some("wait for sign-off"));
+
+        let effects = registry.set_land_hold(wt(1), None, Some(202)).unwrap();
+        assert_ne!(effects, []);
+        let landing = registry.summary(wt(1)).unwrap();
+        assert_eq!(landing.status, FlowStatus::Running);
+        assert!(landing.landing);
+
+        let rejected =
+            registry.set_land_hold(wt(1), Some(LandHold::Manual { reason: None }), Some(203));
+        assert!(rejected.is_err());
+        assert!(
+            rejected
+                .unwrap_err()
+                .contains("landing has already started")
+        );
     }
 }

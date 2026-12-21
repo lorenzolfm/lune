@@ -1779,6 +1779,7 @@ impl FlowSkillsState {
                         mode,
                         prompt,
                         skills: to_ship(self.checked, self.touched),
+                        land_hold: None,
                     },
                     go: None,
                 },
@@ -13636,6 +13637,7 @@ mod tests {
                         skills: ShipReviewSkills::Selected(ReviewSkills::single(skill_name(
                             "security-audit",
                         ))),
+                        land_hold: None,
                     },
                     go: None,
                 },
@@ -13667,6 +13669,7 @@ mod tests {
                         mode: lune_domain::flows::FlowMode::Unattended,
                         prompt: None,
                         skills: ShipReviewSkills::Skip,
+                        land_hold: None,
                     },
                     go: None,
                 },
@@ -13691,6 +13694,7 @@ mod tests {
                         mode: lune_domain::flows::FlowMode::Unattended,
                         prompt: None,
                         skills: ShipReviewSkills::Default,
+                        land_hold: None,
                     },
                     go: None,
                 },
@@ -13947,6 +13951,7 @@ mod tests {
             landing: false,
             overnight: false,
             since: None,
+            pending_land_hold: None,
         }));
         let context = Context::of_worktree(
             Machine::Local,

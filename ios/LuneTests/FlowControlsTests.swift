@@ -10,8 +10,10 @@ struct FlowControlsTests {
         state: FlowState,
         harness: Harness? = .claudeCode,
         harnessNext: Harness? = nil,
+        detail: String? = nil,
         controls: [FlowControl] = [],
-        overnight: Bool = false
+        overnight: Bool = false,
+        pendingLandHold: String? = nil
     ) -> Flow {
         Flow(
             harness: harness,
@@ -22,12 +24,13 @@ struct FlowControlsTests {
             since: nil,
             badge: "running",
             state: state,
-            detail: nil,
+            detail: detail,
             awaitingIdle: nil,
             limitResetsAt: nil,
             controls: controls,
             interactive: false,
-            overnight: overnight)
+            overnight: overnight,
+            pendingLandHold: pendingLandHold)
     }
 
     private func pausedFlow(
@@ -50,7 +53,8 @@ struct FlowControlsTests {
             limitResetsAt: nil,
             controls: controls,
             interactive: false,
-            overnight: false)
+            overnight: false,
+            pendingLandHold: nil)
     }
 
     @Test func activeNonDoneFlowsAllowHarnessSwitchingWithoutPausedControls() {
@@ -193,5 +197,93 @@ struct FlowControlsTests {
         #expect(settled.awaitingIdleText == nil)
         #expect(settled.awaitingIdleMenuText == nil)
         #expect(!settled.hasMenuActions)
+    }
+
+    @Test func advanceContextualizesOnlyForHeldFlowsAndExcludesSwipe() {
+        let heldState = FlowState.held(noticeDismissed: false)
+        #expect(FlowControl.advance.title(for: heldState) == "Release hold & land")
+        #expect(FlowControl.advance.systemImage(for: heldState) == "hand.raised.slash")
+        #expect(FlowControl.advance.title(for: .waitingInteractive) == "Advance")
+        #expect(FlowControl.advance.systemImage(for: .waitingInteractive) == "forward.frame")
+        #expect(FlowControl.advance.title(for: .confirmMerge) == "Advance")
+        #expect(FlowControl.advance.systemImage(for: .confirmMerge) == "forward.frame")
+
+        let heldFlow = flow(
+            state: heldState,
+            detail: "waiting for https://github.com/org/repo/pull/42 to merge",
+            controls: [.advance, .dismissNotice, .abort]
+        )
+        #expect(heldFlow.swipeControls == [.dismissNotice])
+        #expect(!heldFlow.swipeControls.contains(.advance))
+
+        let interactiveFlow = flow(
+            state: .waitingInteractive,
+            controls: [.advance, .pause, .abort]
+        )
+        #expect(interactiveFlow.swipeControls.contains(.advance))
+
+        let mergeFlow = flow(
+            state: .confirmMerge,
+            controls: [.advance, .abort]
+        )
+        #expect(mergeFlow.swipeControls.contains(.advance))
+    }
+
+    @Test func releasingHeldFlowRequiresConfirmationWithFullHoldDetail() {
+        let fullReason =
+            "wait for database migration window to finish and verify staging metrics before landing"
+        let heldFlow = flow(
+            state: .held(noticeDismissed: false),
+            detail: fullReason,
+            controls: [.advance, .dismissNotice, .abort]
+        )
+        let entry = FlowEntry(
+            machine: "mac",
+            project: ProjectTag(id: 1, name: "lune", colour: .blue),
+            worktree: 7,
+            worktreeName: "feat-hold",
+            flow: heldFlow,
+            terminal: nil
+        )
+        let target = FlowControlTarget(entry: entry)
+        let coordinator = FlowControlCoordinator()
+        let luned = Luned()
+        let feedback = FlowControlFeedback(
+            announcements: AnnouncementBus(),
+            onSensory: { _ in },
+            onFailure: { _ in }
+        )
+
+        coordinator.request(.advance, on: target, in: luned, feedback: feedback)
+
+        #expect(coordinator.pendingReleaseHold == target)
+        #expect(coordinator.pendingReleaseHold?.flow.releaseHoldConfirmationDetail == fullReason)
+        #expect(!coordinator.isBusy(target.seat))
+
+        coordinator.dismissReleaseHold()
+        #expect(coordinator.pendingReleaseHold == nil)
+    }
+
+    @Test func pendingLandHoldShowsBeforeHeldPhaseAndEditabilityStopsAtLanding() {
+        let runningHeld = flow(
+            state: .running,
+            pendingLandHold: "wait for deploy"
+        )
+        #expect(runningHeld.pendingLandHoldLine == "Hold before land: wait for deploy")
+        #expect(runningHeld.canEditLandHold)
+        #expect(runningHeld.hasLandHold)
+
+        let queuedHeld = flow(
+            state: .queued,
+            pendingLandHold: "waiting for #42 to merge"
+        )
+        #expect(queuedHeld.pendingLandHoldLine == "Hold before land: waiting for #42 to merge")
+        #expect(queuedHeld.canEditLandHold)
+
+        let landing = flow(state: .landing)
+        #expect(!landing.canEditLandHold)
+
+        let merged = flow(state: .merged)
+        #expect(!merged.canEditLandHold)
     }
 }

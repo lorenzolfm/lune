@@ -391,18 +391,25 @@ pub enum Command {
             num_args = 0..=1,
             default_missing_value = "",
             conflicts_with = "land_after",
-            help = "Hold before the land stage for `lune flow start` (with an optional reason) \
-                    until `lune flow advance`"
+            help = "Hold before the land stage for `lune flow start` or `lune flow hold` (with an \
+                    optional reason) until `lune flow advance`"
         )]
         hold: Option<String>,
         #[arg(
             long,
             value_name = "TARGET",
             conflicts_with = "hold",
-            help = "Hold before the land stage for `lune flow start` until `<PR URL>`, `#N`, or \
-                    `<worktree dir>` merges or lands; pauses if it closes unmerged or aborts"
+            help = "Hold before the land stage for `lune flow start` or `lune flow hold` until \
+                    `<PR URL>`, `#N`, or `<worktree dir>` merges or lands; pauses if it closes \
+                    unmerged or aborts"
         )]
         land_after: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["hold", "land_after"],
+            help = "Clear the pending or active land hold for `lune flow hold`"
+        )]
+        clear: bool,
         #[arg(
             long,
             value_name = "SECS",
@@ -1099,6 +1106,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             skills,
             hold,
             land_after,
+            clear,
             timeout_secs,
             idle_secs,
             project,
@@ -1116,6 +1124,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 skills: skills.clone(),
                 hold: hold.clone(),
                 land_after: land_after.clone(),
+                clear: *clear,
                 timeout_secs: *timeout_secs,
                 idle_secs: *idle_secs,
                 project: project.clone(),

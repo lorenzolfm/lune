@@ -14,6 +14,8 @@ struct ProjectView: View {
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: ActionFailure?
     @State private var queuedFlow: String?
+    @State private var heldStartWorktree: Worktree?
+    @State private var heldStartReason = ""
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -110,8 +112,47 @@ struct ProjectView: View {
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
-            feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
+            feedback: flowFeedback(failureTitle: "Couldn’t update flow")
         )
+        .alert(
+            "Start held PR flow",
+            isPresented: Binding(
+                get: { heldStartWorktree != nil },
+                set: {
+                    if !$0 {
+                        heldStartWorktree = nil
+                        heldStartReason = ""
+                    }
+                }
+            ),
+            presenting: heldStartWorktree
+        ) { worktree in
+            TextField("Optional hold reason", text: $heldStartReason)
+            Button("Start (auto)") {
+                let reason = heldStartReason
+                heldStartWorktree = nil
+                heldStartReason = ""
+                performFlow(
+                    .start(interactive: false, holdBeforeLand: true, holdReason: reason),
+                    in: worktree
+                )
+            }
+            Button("Start (interactive)") {
+                let reason = heldStartReason
+                heldStartWorktree = nil
+                heldStartReason = ""
+                performFlow(
+                    .start(interactive: true, holdBeforeLand: true, holdReason: reason),
+                    in: worktree
+                )
+            }
+            Button("Cancel", role: .cancel) {
+                heldStartWorktree = nil
+                heldStartReason = ""
+            }
+        } message: { worktree in
+            Text("Start a PR flow on \(worktree.name) that pauses before landing.")
+        }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
         .announceOfflineMachines(machine.map { [$0] } ?? [])
@@ -154,10 +195,12 @@ struct ProjectView: View {
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
         guard !closings.contains(worktree.id) else { return }
         switch action {
-        case .start(let interactive):
+        case .start(let interactive, let holdBeforeLand, let holdReason):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
             let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
             let name = worktree.name
+            let trimmedReason = holdReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedReason = trimmedReason?.isEmpty == false ? trimmedReason : nil
             flowCoordinator.runBusy(
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
@@ -165,7 +208,8 @@ struct ProjectView: View {
                 feedback: flowFeedback(failureTitle: "Couldn’t start flow"),
                 operation: {
                     let flow = try await luned.startFlow(
-                        on: seat.machine, worktree: worktree.id, interactive: interactive)
+                        on: seat.machine, worktree: worktree.id, interactive: interactive,
+                        holdBeforeLand: holdBeforeLand, holdReason: normalizedReason)
                     if case .queued = flow.state {
                         queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
                         return nil
@@ -173,10 +217,22 @@ struct ProjectView: View {
                     return Spoken.startedFlow(worktree: name, interactive: interactive)
                 }
             )
+        case .startHeld:
+            heldStartReason = ""
+            heldStartWorktree = worktree
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
                 control, harness: harness, on: target, in: luned,
+                feedback: flowFeedback(failureTitle: "Couldn’t update flow")
+            )
+        case .editHold(let flow):
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.beginHoldEdit(on: target)
+        case .clearHold(let flow):
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.clearHold(
+                of: target, in: luned,
                 feedback: flowFeedback(failureTitle: "Couldn’t update flow")
             )
         }
@@ -239,8 +295,11 @@ enum WorktreeBusy: Equatable {
 }
 
 private enum ProjectFlowAction {
-    case start(interactive: Bool)
+    case start(interactive: Bool, holdBeforeLand: Bool = false, holdReason: String? = nil)
+    case startHeld
     case control(FlowControl, harness: Harness?, flow: Flow)
+    case editHold(flow: Flow)
+    case clearHold(flow: Flow)
 }
 
 private struct WorktreeHeader: View {
@@ -269,6 +328,13 @@ private struct WorktreeHeader: View {
                     Text(caption.joined(separator: " · "))
                         .font(Palette.Typography.metadata)
                         .textCase(nil)
+                }
+                if let flow = worktree.flow.active, let holdLine = flow.pendingLandHoldLine {
+                    Label(holdLine, systemImage: "hand.raised")
+                        .font(Palette.Typography.metadata)
+                        .foregroundStyle(Palette.flow(.held(noticeDismissed: false)))
+                        .textCase(nil)
+                        .adaptiveLineLimit(2)
                 }
                 if let flow = worktree.flow.active, flow.showsDetail,
                     let detail = flow.displayDetail
@@ -300,10 +366,17 @@ private struct WorktreeHeader: View {
                     Section("Flow") {
                         FlowControlButtons(
                             flow: flow,
-                            disabled: busy != nil
-                        ) { control, harness in
-                            performFlow(.control(control, harness: harness, flow: flow))
-                        }
+                            disabled: busy != nil,
+                            perform: { control, harness in
+                                performFlow(.control(control, harness: harness, flow: flow))
+                            },
+                            onEditHold: {
+                                performFlow(.editHold(flow: flow))
+                            },
+                            onClearHold: {
+                                performFlow(.clearHold(flow: flow))
+                            }
+                        )
                     }
                 }
                 if worktree.flow.canStartNew {
@@ -314,6 +387,10 @@ private struct WorktreeHeader: View {
                         .disabled(busy != nil)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
                             performFlow(.start(interactive: true))
+                        }
+                        .disabled(busy != nil)
+                        Button("Start PR flow (held)…", systemImage: "hand.raised") {
+                            performFlow(.startHeld)
                         }
                         .disabled(busy != nil)
                     }

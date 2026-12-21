@@ -806,6 +806,8 @@ impl Core {
         worktree: u64,
         interactive: bool,
         prompt: Option<String>,
+        hold_before_land: bool,
+        hold_reason: Option<String>,
     ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
         let mode = if interactive {
@@ -813,9 +815,27 @@ impl Core {
         } else {
             api::FlowMode::Unattended
         };
-        let entry = match prompt {
-            Some(words) => api::start_flow_request::Entry::ImplementPrompt(words),
-            None => api::start_flow_request::Entry::PullRequest(()),
+        let entry = if hold_before_land {
+            let reason = hold_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(lune_domain::flows::HoldReason::parse)
+                .transpose()
+                .map_err(Unanswered::refused)?
+                .map(|why| why.as_str().to_owned());
+            api::start_flow_request::Entry::HeldStart(api::start_flow_request::HeldStart {
+                implement_prompt: prompt,
+                effort: None,
+                hold: Some(api::start_flow_request::held_start::Hold::Manual(
+                    api::start_flow_request::ManualHold { reason },
+                )),
+            })
+        } else {
+            match prompt {
+                Some(words) => api::start_flow_request::Entry::ImplementPrompt(words),
+                None => api::start_flow_request::Entry::PullRequest(()),
+            }
         };
         let request = api::StartFlowRequest {
             on: self::on(on),
@@ -836,6 +856,49 @@ impl Core {
                 .flow
                 .as_ref()
                 .ok_or_else(|| Unanswered::unread("luned started no flow"))?;
+            flow_of(worktree, said).map_err(Unanswered::unread)
+        })
+        .await
+    }
+
+    pub async fn set_flow_hold(
+        &self,
+        on: Option<String>,
+        worktree: u64,
+        hold_before_land: bool,
+        reason: Option<String>,
+    ) -> Result<Flow, Unanswered> {
+        let rpc = self.rpc.clone();
+        let hold = if hold_before_land {
+            let parsed = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(lune_domain::flows::HoldReason::parse)
+                .transpose()
+                .map_err(Unanswered::refused)?
+                .map(|why| why.as_str().to_owned());
+            api::set_flow_hold_request::Hold::Manual(api::set_flow_hold_request::ManualHold {
+                reason: parsed,
+            })
+        } else {
+            api::set_flow_hold_request::Hold::Clear(())
+        };
+        let request = api::SetFlowHoldRequest {
+            on: self::on(on),
+            worktree,
+            hold: Some(hold),
+        };
+        self.on_runtime(async move {
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.set_flow_hold(request).await
+                })
+                .await?;
+            let said = reply
+                .flow
+                .as_ref()
+                .ok_or_else(|| Unanswered::unread("luned returned no flow"))?;
             flow_of(worktree, said).map_err(Unanswered::unread)
         })
         .await
