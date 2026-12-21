@@ -1860,7 +1860,6 @@ message FlowSummary {
   optional string resume_session = 13;
   repeated FlowControl controls = 14;
   repeated FlowPastStep past_steps = 15;
-  optional string stage_skill = 16;
   oneof status {
     google.protobuf.Empty running = 19;
     google.protobuf.Empty waiting_interactive = 20;
@@ -1879,8 +1878,8 @@ message FlowSummary {
   optional uint64 since_secs = 31;
   optional string effort = 33;
   optional Harness harness_next = 34;
-  reserved 9, 10, 17, 18, 26;
-  reserved "badge_kind", "pause_reason", "taken_over", "notice_dismissed", "stopping_for_take_over";
+  reserved 9, 10, 16, 17, 18, 26;
+  reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
 
 message FlowPastStep {
