@@ -3146,7 +3146,8 @@ impl Context {
             | Action::StopAloud
             | Action::ReadFaster
             | Action::ReadSlower
-            | Action::NormalSpeed => {
+            | Action::NormalSpeed
+            | Action::Dictate => {
                 Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
             }
             Action::ShowTabs => {
@@ -3222,8 +3223,7 @@ impl Context {
             | Action::NormalMode
             | Action::LockMode
             | Action::Menu
-            | Action::Palette
-            | Action::Dictate => return None,
+            | Action::Palette => return None,
         };
         Some(offer)
     }
@@ -7392,7 +7392,7 @@ impl AllKeys {
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
             chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
-            chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
+            chord_row(crate::dictation::KEY, "Voice: Dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
         let visual = named(&VISUAL_KEYS);
@@ -13225,6 +13225,23 @@ mod tests {
             Done::PruneOvernightQueues {
                 machines: vec![Machine::Local, remote],
             }
+        );
+    }
+
+    #[test]
+    fn dictate_is_offered_in_voice_menu_as_a_shortcut() {
+        let context = view_row();
+        assert_eq!(context.action_label(Action::Dictate), "Dictate");
+        let (menu, wants) = stays(opened(context, Some('v')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        let lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(
+            lines.iter().any(|line| line.contains(" d  Dictate")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            closed(menu.key(&char('d'))),
+            Done::Shortcut(Shortcut::Dictate)
         );
     }
 }

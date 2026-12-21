@@ -3538,6 +3538,8 @@ pub struct App {
     left_insert: Option<LeftInsert>,
     esc_again: luned::accessibility::EscAgainPolicy,
     motion: Motion,
+    dictation_mode: luned::accessibility::DictationMode,
+    speech_timing: luned::accessibility::SpeechTiming,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -6091,6 +6093,8 @@ impl App {
             left_insert: None,
             esc_again: luned::accessibility::EscAgainPolicy::DEFAULT,
             motion: Motion::Full,
+            dictation_mode: luned::accessibility::DictationMode::Auto,
+            speech_timing: luned::accessibility::SpeechTiming::DEFAULT,
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -9973,7 +9977,8 @@ impl App {
         }
     }
 
-    fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
+    fn run_shortcut(&mut self, shortcut: Shortcut, now: Moment) {
+        let wall = now.system;
         match shortcut {
             Shortcut::Revive => self.revive_view(),
             Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
@@ -9985,6 +9990,9 @@ impl App {
             }
             Shortcut::ControlAloud(control) => {
                 let _ = self.control_aloud(control);
+            }
+            Shortcut::Dictate => {
+                let _ = self.dictate_toggle(now);
             }
             Shortcut::Collapse => self.toggle_collapse(wall),
             Shortcut::Swap => self.swap_focus(wall),
@@ -10854,6 +10862,8 @@ impl App {
         let config = setting.config();
         self.esc_again = config.esc_again;
         self.motion = Motion::of_reduced(config.reduced_motion);
+        self.dictation_mode = config.dictation_mode;
+        self.speech_timing = config.speech_timing;
         self.sidebar.set_toast_timing(config.toast_timing);
         if let Some(why) = setting.warning() {
             self.sidebar.notify(Level::Warn, why.to_owned());
@@ -11835,7 +11845,7 @@ impl App {
                 self.queue_effect(Effect::Checks { menu, on, page });
             }
             Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),
-            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
+            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, now),
             Asked::Brief(brief) => {
                 let number = self.next_brief();
                 let harness = self.sidebar.kept_harness();
@@ -13893,7 +13903,7 @@ impl App {
             }
             Picked::Shortcut(shortcut) => {
                 self.give(self.pane.side(), None, wall);
-                self.run_shortcut(shortcut, wall);
+                self.run_shortcut(shortcut, now);
             }
             Picked::Menu {
                 context,
@@ -14102,6 +14112,16 @@ impl App {
     }
 
     fn dictate(&mut self, now: Moment) -> bool {
+        let releases =
+            self.releases && self.dictation_mode == luned::accessibility::DictationMode::Auto;
+        self.dictate_with_releases(now, releases)
+    }
+
+    fn dictate_toggle(&mut self, now: Moment) -> bool {
+        self.dictate_with_releases(now, false)
+    }
+
+    fn dictate_with_releases(&mut self, now: Moment, releases: bool) -> bool {
         let Some(under) = self.take_dictation_target() else {
             return false;
         };
@@ -14129,15 +14149,13 @@ impl App {
                 let speech = self
                     .speech
                     .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
-                let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
-                Dictation::hearing(
+                let listening = speech.listen(
                     number,
-                    listening,
-                    skills,
-                    stopping,
-                    self.releases,
-                    now.steady,
-                )
+                    voiced::Ends::Asked,
+                    self.speech_timing,
+                    &self.events,
+                );
+                Dictation::hearing(number, listening, skills, stopping, releases, now.steady)
             }
             Ok(voiced) => {
                 if let Some(fetch) = &mut self.fetching {
@@ -14704,7 +14722,7 @@ impl App {
         } else {
             voiced::Ends::Paused
         };
-        let listening = speech.listen(number, ends, &self.events);
+        let listening = speech.listen(number, ends, self.speech_timing, &self.events);
         Some(Ear {
             number,
             mic,
@@ -33468,6 +33486,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 )),
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
@@ -33496,6 +33515,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 esc_again: luned::accessibility::EscAgainPolicy::Unlimited,
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, too_late.system);
@@ -33509,6 +33529,57 @@ diff --git a/src/lib.rs b/src/lib.rs
             vec![esc],
             "unlimited esc_again forwards Escape after 30 s"
         );
+    }
+
+    #[test]
+    fn accessibility_applies_dictation_mode_and_speech_timing() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        app.releases = true;
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Auto
+        );
+        assert_eq!(
+            app.speech_timing,
+            luned::accessibility::SpeechTiming::DEFAULT
+        );
+
+        let timing = luned::accessibility::SpeechTiming {
+            pause: Some(Duration::from_secs(15)),
+            unspoken: None,
+            max_turn: Some(Duration::from_mins(50)),
+        };
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                dictation_mode: luned::accessibility::DictationMode::Toggle,
+                speech_timing: timing,
+                ..luned::accessibility::AccessibilityConfig::default()
+            },
+        ));
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Toggle
+        );
+        assert_eq!(app.speech_timing, timing);
+
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11), (2, 12)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(matches!(app.over, Some(Over::Dictation(..))));
     }
 
     #[test]
@@ -33667,7 +33738,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             assert_eq!(app.window_move(), WindowMove::Idle);
         }
 
-        app.run_shortcut(Shortcut::Swap, now.system);
+        app.run_shortcut(Shortcut::Swap, now);
         assert!(
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
@@ -34775,7 +34846,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::WidenSidebar, now.system);
+        app.run_shortcut(Shortcut::WidenSidebar, now);
         assert_eq!(app.width.columns(), initial + crate::width::STEP);
         assert!(
             app.take_effects()
@@ -34783,7 +34854,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::NarrowSidebar, now.system);
+        app.run_shortcut(Shortcut::NarrowSidebar, now);
         assert_eq!(app.width.columns(), initial);
         assert!(
             app.take_effects()

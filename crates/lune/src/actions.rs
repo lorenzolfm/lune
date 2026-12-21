@@ -291,6 +291,7 @@ pub enum Shortcut {
     History,
     ReadAloud,
     ControlAloud(aloud::Control),
+    Dictate,
     Collapse,
     Swap,
     Grow,
@@ -1456,11 +1457,13 @@ impl Action {
                 PALETTE,
                 ChordScope::Anywhere,
             ),
-            Action::Dictate => scoped(
-                "Hold to dictate",
-                &["voice", "speech"],
+            Action::Dictate => sub_chord(
+                Domain::Voice,
+                'd',
                 dictation::KEY,
                 ChordScope::Unlocked,
+                "Dictate",
+                &["voice", "speech"],
             ),
         }
     }
@@ -1542,6 +1545,7 @@ impl Action {
             Action::ReadFaster => Some(Shortcut::ControlAloud(Control::Speed(Change::Faster))),
             Action::ReadSlower => Some(Shortcut::ControlAloud(Control::Speed(Change::Slower))),
             Action::NormalSpeed => Some(Shortcut::ControlAloud(Control::Speed(Change::Normal))),
+            Action::Dictate => Some(Shortcut::Dictate),
             Action::Collapse => Some(Shortcut::Collapse),
             Action::Swap => Some(Shortcut::Swap),
             Action::Grow => Some(Shortcut::Grow),

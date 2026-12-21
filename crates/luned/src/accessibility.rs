@@ -13,12 +13,36 @@ pub const ESC_AGAIN_MS_MAX: u64 = 60_000;
 pub const TOAST_SCALE_MIN: f64 = 1.0;
 pub const TOAST_SCALE_MAX: f64 = 100.0;
 
+pub const SPEECH_PAUSE_MS_DEFAULT: u64 = 1_500;
+pub const SPEECH_PAUSE_MS_MIN: u64 = 250;
+pub const SPEECH_PAUSE_MS_MAX: u64 = 60_000;
+
+pub const SPEECH_UNSPOKEN_S_DEFAULT: u64 = 30;
+pub const SPEECH_UNSPOKEN_S_MIN: u64 = 1;
+pub const SPEECH_UNSPOKEN_S_MAX: u64 = 600;
+
+pub const SPEECH_MAX_TURN_S_DEFAULT: u64 = 300;
+pub const SPEECH_MAX_TURN_S_MIN: u64 = 10;
+pub const SPEECH_MAX_TURN_S_MAX: u64 = 3_600;
+
 const _: () = assert!(ESC_AGAIN_MS_MIN > 0);
 const _: () = assert!(ESC_AGAIN_MS_DEFAULT >= ESC_AGAIN_MS_MIN);
 const _: () = assert!(ESC_AGAIN_MS_DEFAULT <= ESC_AGAIN_MS_MAX);
 const _: () = assert!(ESC_AGAIN_MS_MAX >= 3_000);
 const _: () = assert!(TOAST_SCALE_MIN >= 1.0);
 const _: () = assert!(TOAST_SCALE_MAX >= 10.0);
+const _: () = assert!(SPEECH_PAUSE_MS_MIN > 0);
+const _: () = assert!(SPEECH_PAUSE_MS_DEFAULT >= SPEECH_PAUSE_MS_MIN);
+const _: () = assert!(SPEECH_PAUSE_MS_DEFAULT <= SPEECH_PAUSE_MS_MAX);
+const _: () = assert!(SPEECH_PAUSE_MS_MAX >= SPEECH_PAUSE_MS_DEFAULT * 10);
+const _: () = assert!(SPEECH_UNSPOKEN_S_MIN > 0);
+const _: () = assert!(SPEECH_UNSPOKEN_S_DEFAULT >= SPEECH_UNSPOKEN_S_MIN);
+const _: () = assert!(SPEECH_UNSPOKEN_S_DEFAULT <= SPEECH_UNSPOKEN_S_MAX);
+const _: () = assert!(SPEECH_UNSPOKEN_S_MAX >= SPEECH_UNSPOKEN_S_DEFAULT * 10);
+const _: () = assert!(SPEECH_MAX_TURN_S_MIN > 0);
+const _: () = assert!(SPEECH_MAX_TURN_S_DEFAULT >= SPEECH_MAX_TURN_S_MIN);
+const _: () = assert!(SPEECH_MAX_TURN_S_DEFAULT <= SPEECH_MAX_TURN_S_MAX);
+const _: () = assert!(SPEECH_MAX_TURN_S_MAX >= SPEECH_MAX_TURN_S_DEFAULT * 10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscAgainPolicy {
@@ -100,10 +124,40 @@ impl Default for ToastTiming {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DictationMode {
+    #[default]
+    Auto,
+    Toggle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechTiming {
+    pub pause: Option<Duration>,
+    pub unspoken: Option<Duration>,
+    pub max_turn: Option<Duration>,
+}
+
+impl SpeechTiming {
+    pub const DEFAULT: Self = Self {
+        pause: Some(Duration::from_millis(SPEECH_PAUSE_MS_DEFAULT)),
+        unspoken: Some(Duration::from_secs(SPEECH_UNSPOKEN_S_DEFAULT)),
+        max_turn: Some(Duration::from_secs(SPEECH_MAX_TURN_S_DEFAULT)),
+    };
+}
+
+impl Default for SpeechTiming {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccessibilityConfig {
     pub esc_again: EscAgainPolicy,
     pub toast_timing: ToastTiming,
     pub reduced_motion: bool,
+    pub dictation_mode: DictationMode,
+    pub speech_timing: SpeechTiming,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,6 +230,8 @@ fn read_settings(text: &str) -> Result<AccessibilityConfig, String> {
     let mut toast_scale = ToastScale::DEFAULT;
     let mut toast_auto_fade = true;
     let mut reduced_motion = false;
+    let mut dictation_mode = DictationMode::Auto;
+    let mut speech_timing = SpeechTiming::DEFAULT;
 
     for (key, value) in table {
         match key.as_str() {
@@ -183,6 +239,34 @@ fn read_settings(text: &str) -> Result<AccessibilityConfig, String> {
             "toast_timeout_scale" => toast_scale = parse_toast_scale(value)?,
             "toast_auto_fade" => toast_auto_fade = parse_flag(key, value)?,
             "reduced_motion" => reduced_motion = parse_flag(key, value)?,
+            "dictation_mode" => dictation_mode = parse_dictation_mode(value)?,
+            "speech_pause_ms" => {
+                speech_timing.pause = parse_speech_limit(
+                    "speech_pause_ms",
+                    value,
+                    SPEECH_PAUSE_MS_MIN,
+                    SPEECH_PAUSE_MS_MAX,
+                    Duration::from_millis,
+                )?;
+            }
+            "speech_unspoken_s" => {
+                speech_timing.unspoken = parse_speech_limit(
+                    "speech_unspoken_s",
+                    value,
+                    SPEECH_UNSPOKEN_S_MIN,
+                    SPEECH_UNSPOKEN_S_MAX,
+                    Duration::from_secs,
+                )?;
+            }
+            "speech_max_turn_s" => {
+                speech_timing.max_turn = parse_speech_limit(
+                    "speech_max_turn_s",
+                    value,
+                    SPEECH_MAX_TURN_S_MIN,
+                    SPEECH_MAX_TURN_S_MAX,
+                    Duration::from_secs,
+                )?;
+            }
             other => return Err(format!("unknown setting accessibility.{other}")),
         }
     }
@@ -197,6 +281,8 @@ fn read_settings(text: &str) -> Result<AccessibilityConfig, String> {
         esc_again,
         toast_timing,
         reduced_motion,
+        dictation_mode,
+        speech_timing,
     })
 }
 
@@ -238,6 +324,41 @@ fn parse_toast_scale(value: &Value) -> Result<ToastScale, String> {
     ToastScale::from_factor(scale)
 }
 
+fn parse_dictation_mode(value: &Value) -> Result<DictationMode, String> {
+    match value.as_str() {
+        Some("auto") => Ok(DictationMode::Auto),
+        Some("toggle") => Ok(DictationMode::Toggle),
+        _ => Err("accessibility.dictation_mode must be \"auto\" or \"toggle\"".to_owned()),
+    }
+}
+
+fn parse_speech_limit(
+    key: &str,
+    value: &Value,
+    min: u64,
+    max: u64,
+    unit: fn(u64) -> Duration,
+) -> Result<Option<Duration>, String> {
+    if let Some(word) = value.as_str() {
+        return if word == "off" {
+            Ok(None)
+        } else {
+            Err(format!(
+                "accessibility.{key} must be between {min} and {max}, or \"off\""
+            ))
+        };
+    }
+    let Some(raw) = value.as_integer() else {
+        return Err(format!("accessibility.{key} must be an integer or \"off\""));
+    };
+    match u64::try_from(raw) {
+        Ok(amount) if (min..=max).contains(&amount) => Ok(Some(unit(amount))),
+        _ => Err(format!(
+            "accessibility.{key} must be between {min} and {max}, or \"off\""
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -273,6 +394,8 @@ mod tests {
                 esc_again: EscAgainPolicy::Window(Duration::from_millis(3_000)),
                 toast_timing: ToastTiming::Auto(ToastScale::from_factor(10.0).unwrap()),
                 reduced_motion: true,
+                dictation_mode: DictationMode::Auto,
+                speech_timing: SpeechTiming::DEFAULT,
             }
         );
 
@@ -285,6 +408,42 @@ mod tests {
                 esc_again: EscAgainPolicy::Unlimited,
                 toast_timing: ToastTiming::Off,
                 reduced_motion: false,
+                dictation_mode: DictationMode::Auto,
+                speech_timing: SpeechTiming::DEFAULT,
+            }
+        );
+
+        let speech = parse_config_toml(
+            "[accessibility]\ndictation_mode = \"toggle\"\nspeech_pause_ms = 15000\nspeech_unspoken_s = 300\nspeech_max_turn_s = 3000\n",
+        );
+        assert_eq!(speech.warning(), None);
+        assert_eq!(
+            speech.config(),
+            AccessibilityConfig {
+                dictation_mode: DictationMode::Toggle,
+                speech_timing: SpeechTiming {
+                    pause: Some(Duration::from_secs(15)),
+                    unspoken: Some(Duration::from_mins(5)),
+                    max_turn: Some(Duration::from_mins(50)),
+                },
+                ..AccessibilityConfig::default()
+            }
+        );
+
+        let speech_off = parse_config_toml(
+            "[accessibility]\ndictation_mode = \"auto\"\nspeech_pause_ms = \"off\"\nspeech_unspoken_s = \"off\"\nspeech_max_turn_s = \"off\"\n",
+        );
+        assert_eq!(speech_off.warning(), None);
+        assert_eq!(
+            speech_off.config(),
+            AccessibilityConfig {
+                dictation_mode: DictationMode::Auto,
+                speech_timing: SpeechTiming {
+                    pause: None,
+                    unspoken: None,
+                    max_turn: None,
+                },
+                ..AccessibilityConfig::default()
             }
         );
     }
@@ -324,6 +483,32 @@ mod tests {
             Duration::from_millis(7_500)
         );
 
+        let speech_min = parse_config_toml(&format!(
+            "[accessibility]\nspeech_pause_ms = {SPEECH_PAUSE_MS_MIN}\nspeech_unspoken_s = {SPEECH_UNSPOKEN_S_MIN}\nspeech_max_turn_s = {SPEECH_MAX_TURN_S_MIN}\n"
+        ));
+        assert_eq!(speech_min.warning(), None);
+        assert_eq!(
+            speech_min.config().speech_timing,
+            SpeechTiming {
+                pause: Some(Duration::from_millis(SPEECH_PAUSE_MS_MIN)),
+                unspoken: Some(Duration::from_secs(SPEECH_UNSPOKEN_S_MIN)),
+                max_turn: Some(Duration::from_secs(SPEECH_MAX_TURN_S_MIN)),
+            }
+        );
+
+        let speech_max = parse_config_toml(&format!(
+            "[accessibility]\nspeech_pause_ms = {SPEECH_PAUSE_MS_MAX}\nspeech_unspoken_s = {SPEECH_UNSPOKEN_S_MAX}\nspeech_max_turn_s = {SPEECH_MAX_TURN_S_MAX}\n"
+        ));
+        assert_eq!(speech_max.warning(), None);
+        assert_eq!(
+            speech_max.config().speech_timing,
+            SpeechTiming {
+                pause: Some(Duration::from_millis(SPEECH_PAUSE_MS_MAX)),
+                unspoken: Some(Duration::from_secs(SPEECH_UNSPOKEN_S_MAX)),
+                max_turn: Some(Duration::from_secs(SPEECH_MAX_TURN_S_MAX)),
+            }
+        );
+
         for broken in [
             "accessibility = true\n",
             "[accessibility]\nesc_again_ms = 0\n",
@@ -341,6 +526,23 @@ mod tests {
             "[accessibility]\ntoast_auto_fade = \"false\"\n",
             "[accessibility]\ntoast_timeout = \"off\"\n",
             "[accessibility]\nreduced_motion = \"yes\"\n",
+            "[accessibility]\ndictation_mode = \"hold\"\n",
+            "[accessibility]\ndictation_mode = true\n",
+            "[accessibility]\nspeech_pause_ms = 249\n",
+            "[accessibility]\nspeech_pause_ms = 60001\n",
+            "[accessibility]\nspeech_pause_ms = -1\n",
+            "[accessibility]\nspeech_pause_ms = \"never\"\n",
+            "[accessibility]\nspeech_pause_ms = true\n",
+            "[accessibility]\nspeech_unspoken_s = 0\n",
+            "[accessibility]\nspeech_unspoken_s = 601\n",
+            "[accessibility]\nspeech_unspoken_s = -1\n",
+            "[accessibility]\nspeech_unspoken_s = \"never\"\n",
+            "[accessibility]\nspeech_unspoken_s = true\n",
+            "[accessibility]\nspeech_max_turn_s = 9\n",
+            "[accessibility]\nspeech_max_turn_s = 3601\n",
+            "[accessibility]\nspeech_max_turn_s = -1\n",
+            "[accessibility]\nspeech_max_turn_s = \"never\"\n",
+            "[accessibility]\nspeech_max_turn_s = true\n",
             "[accessibility]\nunknown_key = 1\n",
             "[accessibility\n",
         ] {
@@ -357,6 +559,10 @@ mod tests {
             "[accessibility]\ntoast_timeout_scale = { account = 'private' }",
             "[accessibility]\nreduced_motion = 'private'",
             "[accessibility]\nreduced_motion = 'private",
+            "[accessibility]\ndictation_mode = 'private'",
+            "[accessibility]\nspeech_pause_ms = 'private'",
+            "[accessibility]\nspeech_unspoken_s = 'private'",
+            "[accessibility]\nspeech_max_turn_s = 'private'",
         ] {
             let setting = parse_config_toml(text);
             let warning = setting.warning().expect("an invalid setting warns");
@@ -387,6 +593,8 @@ mod tests {
                 esc_again: EscAgainPolicy::Window(Duration::from_millis(3_000)),
                 toast_timing: ToastTiming::Auto(ToastScale::from_factor(10.0).unwrap()),
                 reduced_motion: true,
+                dictation_mode: DictationMode::Auto,
+                speech_timing: SpeechTiming::DEFAULT,
             }
         );
     }

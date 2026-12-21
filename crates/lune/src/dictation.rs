@@ -1167,4 +1167,25 @@ mod tests {
             Keyed::Close
         );
     }
+
+    #[test]
+    fn toggle_mode_ignores_late_release_and_shows_explicit_toggle_hints() {
+        let at = Instant::now();
+        let (mut dictation, stop) = hearing(false, at);
+        dictation.spoken(Spoken::Listening, at);
+        assert_eq!(
+            dictation.key(&alt_r(KeyEventKind::Release), at + TAP + TAP),
+            Keyed::Nothing
+        );
+        assert!(stop.try_recv().is_err());
+        let lines = shown(&dictation, 70, 9, at);
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("<Alt r> - Write")
+                    && line.contains("<ENTER> - Write and send")
+                    && line.contains("<ESC> - Cancel")
+            }),
+            "{lines:?}"
+        );
+    }
 }
