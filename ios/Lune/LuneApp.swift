@@ -6,6 +6,7 @@ import UIKit
 struct LuneApp: App {
     @State private var luned = Luned()
     @State private var sensory = SensoryBus()
+    @State private var announcements = AnnouncementBus()
     @Environment(\.scenePhase) private var phase
 
     init() {
@@ -27,6 +28,7 @@ struct LuneApp: App {
             }
             .environment(luned)
             .environment(sensory)
+            .environment(announcements)
             .background(SensoryBusHost(bus: sensory))
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
@@ -148,7 +150,7 @@ private struct AskSheet: View {
 
     var body: some View {
         NavigationStack {
-            ChatView(machines: luned.machineNames, chats: $chats)
+            ChatView(machines: luned.machineReaches, chats: $chats)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { asking = false }

@@ -618,6 +618,7 @@ fn a_default_ship_opens_only_its_step_and_keeps_the_worktree_between_runs() {
         assert_eq!(row.listed_views[0].id, active);
         assert_eq!(row.terminals.len(), 1);
         assert_eq!(row.terminals[0].id, active);
+        assert_eq!(row.terminals[0].ship_log, Some(true));
         (row.id, active)
     };
     let (id, log) = start();
@@ -629,6 +630,7 @@ fn a_default_ship_opens_only_its_step_and_keeps_the_worktree_between_runs() {
         let [terminal] = row.terminals.as_slice() else {
             return None;
         };
+        assert_eq!(terminal.ship_log, Some(true));
         let runs = terminal.command.as_deref();
         (row.id == id && row.flow.is_none() && views == [log] && runs == Some("Ship log"))
             .then_some(())

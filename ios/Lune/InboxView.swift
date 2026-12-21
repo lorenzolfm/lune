@@ -3,7 +3,7 @@ import SwiftUI
 
 struct InboxView: View {
     let model: Model
-    @State private var terminal: TerminalPlace?
+    @State private var openedTerminal: InboxTerminalDestination?
     @State private var only: String?
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
@@ -18,7 +18,8 @@ struct InboxView: View {
             onOpenTerminal: openTerminal,
             onAsk: openAsk
         )
-        .navigationDestination(item: $terminal) { TerminalPage(place: $0) }
+        .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
+        .navigationDestination(item: $openedTerminal) { $0.page }
         .toolbar {
             if model.machines.count > 1 {
                 let machine = shown(in: model)
@@ -51,16 +52,27 @@ struct InboxView: View {
         model.machines.contains { $0.name == only } ? only : nil
     }
 
-    private func openTerminal(_ place: TerminalPlace) {
-        guard terminal == nil else { return }
+    private func openTerminal(_ destination: InboxTerminalDestination) {
+        guard openedTerminal == nil else { return }
         triageTriggers &+= 1
-        terminal = place
+        openedTerminal = destination
     }
 
     private func openAsk(_ place: AskPlace) {
         guard asking == nil else { return }
         triageTriggers &+= 1
         asking = place
+    }
+}
+
+extension InboxTerminalDestination {
+    @ViewBuilder fileprivate var page: some View {
+        switch self {
+        case .session(let terminal):
+            AgentSessionView(terminal: terminal, initialMode: .terminal)
+        case .terminal(let place):
+            TerminalPage(place: place)
+        }
     }
 }
 
@@ -78,7 +90,7 @@ private struct InboxList: View {
     let only: String?
     let clearFilter: () -> Void
     @Binding var failed: ActionFailure?
-    let onOpenTerminal: (TerminalPlace) -> Void
+    let onOpenTerminal: (InboxTerminalDestination) -> Void
     let onAsk: (AskPlace) -> Void
     @Environment(Luned.self) private var luned
 

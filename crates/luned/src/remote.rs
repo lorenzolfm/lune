@@ -1029,6 +1029,15 @@ fn sanitize_remote_host(
             .collect();
         clean.sort_by(|(a, _), (b, _)| a.cmp(b));
         host.pull_requests = clean.into_iter().map(|(_, pull)| pull).collect();
+    } else {
+        #[expect(
+            deprecated,
+            reason = "strip obsolete fields before relaying remote snapshots"
+        )]
+        for pull in &mut host.pull_requests {
+            pull.state = api::PullRequestState::Unspecified.into();
+            pull.checks = None;
+        }
     }
     let parsed = ParsedIssues::of_api(&host.issues);
     if let Some(why) = parsed.anomalies() {
@@ -1040,6 +1049,15 @@ fn sanitize_remote_host(
             .collect();
         clean.sort_by(|(a, _), (b, _)| a.cmp(b));
         host.issues = clean.into_iter().map(|(_, issue)| issue).collect();
+    } else {
+        #[expect(
+            deprecated,
+            reason = "strip obsolete fields before relaying remote snapshots"
+        )]
+        for issue in &mut host.issues {
+            issue.url = String::new();
+            issue.state = api::IssueState::Unspecified.into();
+        }
     }
     let parsed = ParsedGitStatuses::of_api(&host.git_statuses);
     if let Some(why) = parsed.anomalies() {
@@ -1862,6 +1880,44 @@ mod tests {
     }
 
     #[test]
+    fn remote_host_sanitization_only_relays_canonical_github_fields() {
+        use lune_protocol::github::{
+            GitHubIssuePage, Issue, IssueState, Others, PullPage, PullRequest, State,
+        };
+
+        let pull = PullRequest {
+            page: PullPage::parse("https://github.com/o/r/pull/1").unwrap(),
+            state: State::Merged,
+            stale: true,
+        }
+        .to_api("/a");
+        let issue = Issue::github(
+            GitHubIssuePage::parse("https://github.com/o/r/issues/2").unwrap(),
+            IssueState::Open,
+            Others::NONE,
+        )
+        .to_api("/a");
+        #[expect(deprecated, reason = "a remote can still send obsolete fields")]
+        let mut host = api::remote::Host {
+            pull_requests: vec![api::PullRequest {
+                state: api::PullRequestState::Open.into(),
+                checks: Some(api::Checks::default()),
+                ..pull.clone()
+            }],
+            issues: vec![api::Issue {
+                url: "https://github.com/o/r/issues/3".to_owned(),
+                state: api::IssueState::Closed.into(),
+                ..issue.clone()
+            }],
+            ..api::remote::Host::default()
+        };
+        let destination: Destination = "nixos".parse().unwrap();
+        sanitize_remote_host(&destination, &mut host, &mut Troubles::default());
+        assert_eq!(host.pull_requests, [pull]);
+        assert_eq!(host.issues, [issue]);
+    }
+
+    #[test]
     fn remote_host_sanitization_drops_invalid_and_duplicate_entries() {
         use lune_protocol::git::GitStatus;
         use lune_protocol::github::{Mergeability, PullPage, PullRequest, State};
@@ -1884,15 +1940,9 @@ mod tests {
         let dup = pull("/a", "https://github.com/o/r/pull/2", State::Merged);
         let invalid = api::PullRequest {
             dir: "/bad".to_owned(),
-            state: api::PullRequestState::Merged.into(),
             url: "https://github.com/o/r/pull/3".to_owned(),
-            checks: None,
-            stale: false,
-            detail: Some(api::pull_request::Detail::Open(api::pull_request::Open {
-                draft: false,
-                checks: None,
-                mergeability: api::Mergeability::Conflicting.into(),
-            })),
+            detail: None,
+            ..api::PullRequest::default()
         };
         let empty_dir = pull("", "https://github.com/o/r/pull/4", State::Closed);
         let valid_status = GitStatus::Outside.to_api("/a");

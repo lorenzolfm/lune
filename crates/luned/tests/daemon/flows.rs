@@ -3546,3 +3546,584 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
         "user-paused flow remains user-paused"
     );
 }
+
+#[test]
+fn hold_stops_before_land_and_advance_lands_in_one_flow() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.review-land]\nstages = [\"/tigerstyle\", \"land\"]\n\n[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+    fake_claude(owned.host.bin());
+
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+    let feat = clone.join("feat");
+    fs::write(feat.join("feat.txt"), "feat\n").unwrap();
+    git(&feat, &["add", "feat.txt"]);
+    git(&feat, &["commit", "-q", "-m", "feat"]);
+    git(&feat, &["push", "-q", "-u", "origin", "feat"]);
+    let feat_head = head_oid(&feat);
+
+    let pull = |num: u32, head: &str, state: &str| {
+        json!({
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/owner/repo/pull/{num}"),
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun",
+                "name": "ci",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS"
+            }]
+        })
+    };
+    owned.host.gh.open("feat", &pull(1, &feat_head, "OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull(1, &feat_head, "OPEN"));
+
+    said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "start",
+            &feat.display().to_string(),
+            "--ship",
+            "--flow",
+            "review-land",
+            "--harness",
+            "claude",
+            "--hold",
+            "waiting for deploy",
+        ],
+    ));
+
+    let held_status = eventually(
+        "the flow runs review then stops as held before land",
+        || {
+            let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+            out.contains("status: held").then_some(out)
+        },
+    );
+    assert!(
+        held_status.contains("detail: waiting for deploy"),
+        "{held_status}"
+    );
+    assert!(
+        held_status.contains("next: lune flow advance"),
+        "{held_status}"
+    );
+    assert!(
+        held_status.contains("controls: advance, dismiss, abort"),
+        "{held_status}"
+    );
+    assert_eq!(
+        owned.host.gh.merges(),
+        0,
+        "a held flow must not merge before advance"
+    );
+
+    let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
+    assert!(
+        listed.contains("held") && listed.contains("waiting for deploy"),
+        "{listed}"
+    );
+
+    let ships_dir = owned.host.home.path().join(".local/state/lune/flows-ships");
+    let held_ship_log = eventually("ship log notes held before land with reason", || {
+        let entries = fs::read_dir(&ships_dir).ok()?;
+        for entry in entries.flatten() {
+            let orders = entry.path().join("orders.json");
+            let text = fs::read_to_string(&orders).ok()?;
+            if text.contains("Held before land · waiting for deploy") {
+                return Some((orders, text));
+            }
+        }
+        None
+    });
+    let (ship_orders_path, _) = held_ship_log;
+
+    let dismissed = said(&lune(&owned.host, &feat, &["flow", "dismiss"]));
+    assert!(dismissed.contains("status: held"), "{dismissed}");
+    assert!(dismissed.contains("notice: dismissed"), "{dismissed}");
+    assert!(
+        dismissed.contains("controls: advance, abort"),
+        "{dismissed}"
+    );
+
+    said(&lune(&owned.host, &main, &["start", "other"]));
+    let other = clone.join("other");
+    fs::write(other.join("other.txt"), "other\n").unwrap();
+    git(&other, &["add", "other.txt"]);
+    git(&other, &["commit", "-q", "-m", "other"]);
+    git(&other, &["push", "-q", "-u", "origin", "other"]);
+    let other_head = head_oid(&other);
+    owned.host.gh.open("other", &pull(2, &other_head, "OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "2", &pull(2, &other_head, "OPEN"));
+
+    said(&lune(
+        &owned.host,
+        &other,
+        &["flow", "start", "--flow", "land", "--harness", "claude"],
+    ));
+    let other_dir = other.display().to_string();
+    let vars = owned.host.vars();
+    eventually(
+        "another flow in the same repo lands while feat is held",
+        || {
+            if owned.host.gh.merges() < 1 {
+                return None;
+            }
+            let landed = journal(vars, &["--kind", "flow_landed"]);
+            landed
+                .iter()
+                .any(|event| event["worktree"].as_str() == Some(other_dir.as_str()))
+                .then_some(())
+        },
+    );
+    owned.host.gh.open("other", &pull(2, &other_head, "MERGED"));
+    owned.host.gh.open_in(
+        "github.com/owner/repo",
+        "2",
+        &pull(2, &other_head, "MERGED"),
+    );
+
+    said(&lune(&owned.host, &feat, &["flow", "advance"]));
+    eventually("advancing the held flow merges it in the same flow", || {
+        (owned.host.gh.merges() == 2).then_some(())
+    });
+    owned.host.gh.open("feat", &pull(1, &feat_head, "MERGED"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull(1, &feat_head, "MERGED"));
+
+    let feat_dir = feat.display().to_string();
+    eventually("feat finishes landing with one continuous flow", || {
+        let landed = journal(vars, &["--kind", "flow_landed"]);
+        landed
+            .iter()
+            .any(|event| event["worktree"].as_str() == Some(feat_dir.as_str()))
+            .then_some(())
+    });
+    let starts = journal(vars, &["--kind", "flow_started"]);
+    let feat_starts = starts
+        .iter()
+        .filter(|event| event["worktree"].as_str() == Some(feat_dir.as_str()))
+        .count();
+    assert_eq!(feat_starts, 1, "hold -> advance -> land uses one flow");
+    let final_ship_log = eventually(
+        "ship log continues through hold and land in one log",
+        || {
+            let text = fs::read_to_string(&ship_orders_path).ok()?;
+            (text.contains("Held before land · waiting for deploy") && text.contains("Landed"))
+                .then_some(text)
+        },
+    );
+    assert!(
+        final_ship_log.contains("Held before land · waiting for deploy")
+            && final_ship_log.contains("Landed"),
+        "{final_ship_log}"
+    );
+}
+
+#[test]
+fn held_flow_survives_daemon_restart_and_legacy_flows_json_loads() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    land_only(&owned.host);
+    fake_claude(owned.host.bin());
+
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+    let feat = clone.join("feat");
+    fs::write(feat.join("feat.txt"), "feat\n").unwrap();
+    git(&feat, &["add", "feat.txt"]);
+    git(&feat, &["commit", "-q", "-m", "feat"]);
+    git(&feat, &["push", "-q", "-u", "origin", "feat"]);
+    let feat_head = head_oid(&feat);
+
+    let pull = |state: &str| {
+        json!({
+            "state": state,
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/3",
+            "headRefOid": feat_head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun",
+                "name": "ci",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS"
+            }]
+        })
+    };
+    owned.host.gh.open("feat", &pull("OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "3", &pull("OPEN"));
+
+    let started = said(&lune(
+        &owned.host,
+        &feat,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--hold",
+            "waiting for user",
+        ],
+    ));
+    assert!(started.contains("status: held"), "{started}");
+    assert!(started.contains("detail: waiting for user"), "{started}");
+
+    owned.stop_daemon();
+    let flows_json_path = owned.host.home.path().join(".local/state/lune/flows.json");
+    let saved_json = fs::read_to_string(&flows_json_path).unwrap();
+    let mut parsed: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
+    for flow in parsed["flows"].as_array_mut().unwrap() {
+        flow.as_object_mut().unwrap().remove("land_hold");
+    }
+    fs::write(&flows_json_path, serde_json::to_string(&parsed).unwrap()).unwrap();
+    owned.start_daemon();
+
+    let after_restart = eventually("held flow persists across luned restart", || {
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        out.contains("status: held").then_some(out)
+    });
+    assert!(
+        after_restart.contains("detail: waiting for user"),
+        "{after_restart}"
+    );
+    assert!(
+        after_restart.contains("controls: advance, dismiss, abort"),
+        "{after_restart}"
+    );
+    assert_eq!(owned.host.gh.merges(), 0);
+
+    said(&lune(&owned.host, &feat, &["flow", "advance"]));
+    eventually("held flow lands after restart and advance", || {
+        (owned.host.gh.merges() == 1).then_some(())
+    });
+
+    said(&lune(&owned.host, &main, &["start", "abortable"]));
+    let abortable = clone.join("abortable");
+    fs::write(abortable.join("a.txt"), "a\n").unwrap();
+    git(&abortable, &["add", "a.txt"]);
+    git(&abortable, &["commit", "-q", "-m", "a"]);
+    git(&abortable, &["push", "-q", "-u", "origin", "abortable"]);
+    let a_head = head_oid(&abortable);
+    let a_pull = json!({
+        "state": "OPEN",
+        "isDraft": false,
+        "url": "https://github.com/owner/repo/pull/4",
+        "headRefOid": a_head,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": []
+    });
+    owned.host.gh.open("abortable", &a_pull);
+    said(&lune(
+        &owned.host,
+        &abortable,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--hold",
+        ],
+    ));
+    assert!(said(&lune(&owned.host, &abortable, &["flow", "status"])).contains("status: held"));
+    let aborted = said(&lune(&owned.host, &abortable, &["flow", "abort"]));
+    assert!(aborted.contains("flow cleared"), "{aborted}");
+}
+
+#[test]
+fn land_after_pr_releases_on_merge_and_pauses_on_close() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    land_only(&owned.host);
+    fake_claude(owned.host.bin());
+
+    let pull = |num: u32, head: &str, state: &str| {
+        json!({
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/owner/repo/pull/{num}"),
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun",
+                "name": "ci",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS"
+            }]
+        })
+    };
+
+    said(&lune(&owned.host, &main, &["start", "feat1"]));
+    let feat1 = clone.join("feat1");
+    fs::write(feat1.join("f1.txt"), "1\n").unwrap();
+    git(&feat1, &["add", "f1.txt"]);
+    git(&feat1, &["commit", "-q", "-m", "f1"]);
+    git(&feat1, &["push", "-q", "-u", "origin", "feat1"]);
+    let head1 = head_oid(&feat1);
+    owned.host.gh.open("feat1", &pull(1, &head1, "OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull(1, &head1, "OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "10", &pull(10, &head1, "OPEN"));
+
+    let started1 = said(&lune(
+        &owned.host,
+        &feat1,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--land-after",
+            "https://github.com/owner/repo/pull/10",
+        ],
+    ));
+    assert!(started1.contains("status: held"), "{started1}");
+    assert!(
+        started1.contains("waiting for https://github.com/owner/repo/pull/10 to merge"),
+        "{started1}"
+    );
+    assert_eq!(owned.host.gh.merges(), 0);
+
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "10", &pull(10, &head1, "MERGED"));
+    eventually(
+        "land-after PR merge releases the held flow into land",
+        || (owned.host.gh.merges() == 1).then_some(()),
+    );
+    owned.host.gh.open("feat1", &pull(1, &head1, "MERGED"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull(1, &head1, "MERGED"));
+
+    said(&lune(&owned.host, &main, &["start", "feat2"]));
+    let feat2 = clone.join("feat2");
+    fs::write(feat2.join("f2.txt"), "2\n").unwrap();
+    git(&feat2, &["add", "f2.txt"]);
+    git(&feat2, &["commit", "-q", "-m", "f2"]);
+    git(&feat2, &["push", "-q", "-u", "origin", "feat2"]);
+    let head2 = head_oid(&feat2);
+    owned.host.gh.open("feat2", &pull(2, &head2, "OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "2", &pull(2, &head2, "OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "11", &pull(11, &head2, "OPEN"));
+
+    let started2 = said(&lune(
+        &owned.host,
+        &feat2,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--land-after",
+            "#11",
+        ],
+    ));
+    assert!(started2.contains("status: held"), "{started2}");
+    assert!(
+        started2.contains("waiting for https://github.com/owner/repo/pull/11 to merge"),
+        "{started2}"
+    );
+
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "11", &pull(11, &head2, "CLOSED"));
+    let paused = eventually("closing the land-after PR pauses the held flow", || {
+        let out = said(&lune(&owned.host, &feat2, &["flow", "status"]));
+        out.contains("pause: dependency closed").then_some(out)
+    });
+    assert!(paused.contains("was closed without merging"), "{paused}");
+    assert_eq!(owned.host.gh.merges(), 1);
+}
+
+#[test]
+fn land_after_worktree_releases_on_land_and_pauses_on_abort() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    land_only(&owned.host);
+    fake_claude(owned.host.bin());
+
+    let pull = |num: u32, head: &str, state: &str| {
+        json!({
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/owner/repo/pull/{num}"),
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun",
+                "name": "ci",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS"
+            }]
+        })
+    };
+
+    for (name, num) in [
+        ("dep1", 20_u32),
+        ("child1", 21),
+        ("dep2", 22),
+        ("child2", 23),
+    ] {
+        said(&lune(&owned.host, &main, &["start", name]));
+        let dir = clone.join(name);
+        fs::write(dir.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", name]);
+        git(&dir, &["push", "-q", "-u", "origin", name]);
+        let head = head_oid(&dir);
+        owned.host.gh.open(name, &pull(num, &head, "OPEN"));
+        owned.host.gh.open_in(
+            "github.com/owner/repo",
+            &num.to_string(),
+            &pull(num, &head, "OPEN"),
+        );
+    }
+
+    let dep1 = clone.join("dep1");
+    let child1 = clone.join("child1");
+    said(&lune(
+        &owned.host,
+        &dep1,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--hold",
+            "wait",
+        ],
+    ));
+    let started_child1 = said(&lune(
+        &owned.host,
+        &child1,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--land-after",
+            &dep1.display().to_string(),
+        ],
+    ));
+    assert!(started_child1.contains("status: held"), "{started_child1}");
+    assert!(
+        started_child1.contains("waiting for dep1 to land"),
+        "{started_child1}"
+    );
+
+    said(&lune(&owned.host, &dep1, &["flow", "abort"]));
+    let paused_child1 = eventually("aborting dep1 pauses child1", || {
+        let out = said(&lune(&owned.host, &child1, &["flow", "status"]));
+        out.contains("pause: dependency closed").then_some(out)
+    });
+    assert!(
+        paused_child1.contains("dep1 was aborted"),
+        "{paused_child1}"
+    );
+
+    let dep2 = clone.join("dep2");
+    let child2 = clone.join("child2");
+    said(&lune(
+        &owned.host,
+        &dep2,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--hold",
+            "wait",
+        ],
+    ));
+    let started_child2 = said(&lune(
+        &owned.host,
+        &child2,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--land-after",
+            &dep2.display().to_string(),
+        ],
+    ));
+    assert!(started_child2.contains("status: held"), "{started_child2}");
+    assert!(
+        started_child2.contains("waiting for dep2 to land"),
+        "{started_child2}"
+    );
+
+    said(&lune(&owned.host, &dep2, &["flow", "advance"]));
+    eventually(
+        "advancing dep2 lands dep2 and then automatically releases and lands child2",
+        || (owned.host.gh.merges() == 2).then_some(()),
+    );
+}

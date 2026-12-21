@@ -612,9 +612,9 @@ enum Mergeability {
 
 message PullRequest {
   string dir = 1;
-  PullRequestState state = 2;
+  PullRequestState state = 2 [deprecated = true];
   string url = 3;
-  Checks checks = 4;
+  Checks checks = 4 [deprecated = true];
   bool stale = 5;
   oneof detail {
     Open open = 6;
@@ -631,8 +631,8 @@ message PullRequest {
 
 message Issue {
   string dir = 1;
-  string url = 2;
-  IssueState state = 3;
+  string url = 2 [deprecated = true];
+  IssueState state = 3 [deprecated = true];
   uint32 others = 4;
   oneof kind {
     GitHub github = 5;
@@ -1105,6 +1105,7 @@ message Terminal {
   }
   optional TerminalRole role = 17;
   optional OrchestratorStatus orchestrator = 18;
+  optional bool ship_log = 19;
 
   message Running {
     TerminalKey key = 1;
@@ -1825,12 +1826,17 @@ enum FlowPauseReason {
   FLOW_PAUSE_REASON_NETWORK_FAILED = 25;
   FLOW_PAUSE_REASON_DAEMON_RESTART_ATTEMPTS_EXHAUSTED = 26;
   FLOW_PAUSE_REASON_AGENT_QUOTA_LIMITED = 27;
+  FLOW_PAUSE_REASON_LAND_AFTER_FAILED = 28;
 }
 
 message FlowPausedStatus {
   FlowPauseReason reason = 1;
   bool taken_over = 2;
   bool notice_dismissed = 3;
+}
+
+message FlowHeldStatus {
+  bool notice_dismissed = 1;
 }
 
 message FlowStepLimits {
@@ -1863,6 +1869,7 @@ message FlowSummary {
     google.protobuf.Empty stopping_take_over = 27;
     google.protobuf.Empty reviewed = 28;
     google.protobuf.Empty queued = 32;
+    FlowHeldStatus held = 35;
   }
   optional FlowStepLimits step_limits = 25;
   repeated string stage_skills = 29;
@@ -1900,11 +1907,25 @@ message StartFlowRequest {
     google.protobuf.Empty pull_request = 7;
     ImplementWithEffort implement_with_effort = 9;
     string pull_request_with_effort = 10;
+    HeldStart held_start = 11;
   }
   optional ReviewSkillSelection review_skills = 8;
   message ImplementWithEffort {
     string prompt = 1;
     string effort = 2;
+  }
+  message ManualHold {
+    optional string reason = 1;
+  }
+  message HeldStart {
+    optional string implement_prompt = 1;
+    optional string effort = 2;
+    oneof hold {
+      ManualHold manual = 3;
+      string after_pr_url = 4;
+      fixed64 after_worktree = 5;
+      uint32 after_pr_number = 6;
+    }
   }
 }
 

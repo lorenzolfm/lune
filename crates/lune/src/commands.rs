@@ -147,7 +147,8 @@ pub enum Command {
         #[arg(
             long,
             help = "Start a worktree flow on the opened worktree without taking focus (unattended \
-                    by default)"
+                    by default). Pass `--hold` or `--land-after` to hold before the land stage \
+                    instead of starting a separate flow without land"
         )]
         ship: bool,
         #[arg(
@@ -196,6 +197,26 @@ pub enum Command {
                     skills for this run only; pass an empty string to skip review)"
         )]
         skills: Option<String>,
+        #[arg(
+            long,
+            value_name = "WHY",
+            num_args = 0..=1,
+            default_missing_value = "",
+            requires = "ship",
+            conflicts_with = "land_after",
+            help = "Stop before the land stage as `held` (with an optional reason) until \
+                    `lune flow advance`"
+        )]
+        hold: Option<String>,
+        #[arg(
+            long,
+            value_name = "TARGET",
+            requires = "ship",
+            conflicts_with = "hold",
+            help = "Stop before the land stage until `<PR URL>`, `#N`, or `<worktree dir>` \
+                    merges or lands; pauses if it closes unmerged or aborts"
+        )]
+        land_after: Option<String>,
     },
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
@@ -361,6 +382,24 @@ pub enum Command {
                     stage's skills for this run only; pass an empty string to skip review)"
         )]
         skills: Option<String>,
+        #[arg(
+            long,
+            value_name = "WHY",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with = "land_after",
+            help = "Hold before the land stage for `lune flow start` (with an optional reason) \
+                    until `lune flow advance`"
+        )]
+        hold: Option<String>,
+        #[arg(
+            long,
+            value_name = "TARGET",
+            conflicts_with = "hold",
+            help = "Hold before the land stage for `lune flow start` until `<PR URL>`, `#N`, or \
+                    `<worktree dir>` merges or lands; pauses if it closes unmerged or aborts"
+        )]
+        land_after: Option<String>,
         #[arg(
             long,
             value_name = "SECS",
@@ -809,6 +848,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             permission_mode,
             harness,
             skills,
+            hold,
+            land_after,
         } => {
             let mode = if *ship {
                 if model.is_some() || permission_mode.is_some() {
@@ -825,10 +866,20 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                         *harness,
                         skills.as_deref(),
                         *effort,
+                        hold.as_deref(),
+                        land_after.as_deref(),
                     )
                 }
-            } else if flow.is_some() || *interactive || skills.is_some() {
-                Err("--flow, --interactive and --skills require --ship".to_owned())
+            } else if flow.is_some()
+                || *interactive
+                || skills.is_some()
+                || hold.is_some()
+                || land_after.is_some()
+            {
+                Err(
+                    "--flow, --interactive, --skills, --hold and --land-after require --ship"
+                        .to_owned(),
+                )
             } else {
                 let launch = lune_domain::agent::LaunchOptions {
                     model: model.clone(),
@@ -886,6 +937,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             effort,
             harness,
             skills,
+            hold,
+            land_after,
             timeout_secs,
             idle_secs,
             project,
@@ -901,6 +954,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 effort: *effort,
                 harness: *harness,
                 skills: skills.clone(),
+                hold: hold.clone(),
+                land_after: land_after.clone(),
                 timeout_secs: *timeout_secs,
                 idle_secs: *idle_secs,
                 project: project.clone(),
