@@ -18,14 +18,8 @@ struct InboxView: View {
             onOpenTerminal: openTerminal,
             onAsk: openAsk
         )
-        .navigationDestination(item: $openedTerminal) { destination in
-            switch destination {
-            case .session(let route):
-                AgentSessionView(terminal: route.terminal, initialMode: route.initialMode)
-            case .terminal(let place):
-                TerminalPage(place: place)
-            }
-        }
+        .navigationDestination(for: InboxTerminalDestination.self) { $0.page }
+        .navigationDestination(item: $openedTerminal) { $0.page }
         .toolbar {
             if model.machines.count > 1 {
                 let machine = shown(in: model)
@@ -68,6 +62,17 @@ struct InboxView: View {
         guard asking == nil else { return }
         triageTriggers &+= 1
         asking = place
+    }
+}
+
+extension InboxTerminalDestination {
+    @ViewBuilder fileprivate var page: some View {
+        switch self {
+        case .session(let terminal):
+            AgentSessionView(terminal: terminal, initialMode: .terminal)
+        case .terminal(let place):
+            TerminalPage(place: place)
+        }
     }
 }
 

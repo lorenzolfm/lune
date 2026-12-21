@@ -5,17 +5,29 @@ import Testing
 
 @MainActor
 struct InboxTerminalRoutingTests {
-    @Test func agentSessionModeMountsTerminalOnlyWhenStartingInTerminalMode() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "1-100")
+    @Test func summaryDefersMountUntilFirstTerminalSelection() {
+        var session = AgentSessionState()
+        #expect(session.mode == .summary)
+        #expect(!session.terminalMounted)
+        session.mode = .summary
+        #expect(!session.terminalMounted)
+        session.mode = .terminal
+        #expect(session.mode == .terminal)
+        #expect(session.terminalMounted)
+    }
 
-        #expect(!AgentSessionMode.summary.mountsTerminalInitially)
-        #expect(AgentSessionMode.terminal.mountsTerminalInitially)
-        #expect(AgentSessionView(terminal: terminal).initialMode == .summary)
-        #expect(
-            AgentSessionView(terminal: terminal, initialMode: .terminal).initialMode == .terminal)
-        #expect(AgentSessionRoute(terminal: terminal).initialMode == .summary)
-        #expect(
-            AgentSessionRoute(terminal: terminal, initialMode: .terminal).initialMode == .terminal)
+    @Test func terminalStartsMountedAndStaysMountedAcrossSwitches() {
+        var session = AgentSessionState(initialMode: .terminal)
+        #expect(session.mode == .terminal)
+        #expect(session.terminalMounted)
+        session.mode = .summary
+        #expect(session.mode == .summary)
+        #expect(session.terminalMounted)
+        session.mode = .summary
+        #expect(session.terminalMounted)
+        session.mode = .terminal
+        #expect(session.mode == .terminal)
+        #expect(session.terminalMounted)
     }
 
     @Test func seatedAgentTerminalActionOpensAgentSessionInTerminalMode() {
@@ -24,11 +36,10 @@ struct InboxTerminalRoutingTests {
 
         let destination = InboxTerminalDestination.forAgent(agent)
         switch destination {
-        case .session(let route):
-            #expect(route.terminal === terminal)
-            #expect(route.initialMode == .terminal)
+        case .session(let target):
+            #expect(target === terminal)
         case .terminal, nil:
-            Issue.record("expected AgentSessionRoute for seated agent")
+            Issue.record("expected agent session for seated agent")
         }
     }
 
@@ -53,20 +64,20 @@ struct InboxTerminalRoutingTests {
 
     @Test func needRowRoutesSeatedAgentTerminalsToAgentSessionInTerminalMode() {
         let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-400")
-        let agent = sampleAgent(terminal: terminal, name: "orchestrator", seated: true)
+        let owner = FakeTerminalKey(machine: "mac", visitKey: "4-400")
+        let agent = sampleAgent(terminal: owner, name: "orchestrator", seated: true)
         let model = Model(
             machines: [], inbox: [agent], flows: [], needs: [], subscriptions: [])
         let indexed = IndexedModel(model)
         let need = sampleNeed(terminal: terminal)
 
         let destination = InboxTerminalDestination.forNeed(
-            need, title: "lune · Orchestrator", agent: indexed.agent(at: terminal))
+            need, title: "lune · Orchestrator", in: indexed)
         switch destination {
-        case .session(let route):
-            #expect(route.terminal === terminal)
-            #expect(route.initialMode == .terminal)
+        case .session(let target):
+            #expect(target === terminal)
         case .terminal, nil:
-            Issue.record("expected AgentSessionRoute for agent-backed need")
+            Issue.record("expected agent session for agent-backed need")
         }
     }
 
@@ -79,7 +90,7 @@ struct InboxTerminalRoutingTests {
         let need = sampleNeed(terminal: terminal)
 
         let destination = InboxTerminalDestination.forNeed(
-            need, title: "Main orchestrator", agent: indexed.agent(at: terminal))
+            need, title: "Main orchestrator", in: indexed)
         switch destination {
         case .terminal(let place):
             #expect(place.terminal === terminal)
@@ -89,9 +100,29 @@ struct InboxTerminalRoutingTests {
         }
     }
 
+    @Test func needRequiresBothMachineAndVisitToMatch() {
+        let terminal = FakeTerminalKey(machine: "mac", visitKey: "6-600")
+        let otherMachine = FakeTerminalKey(machine: "linux", visitKey: "6-600")
+        let otherVisit = FakeTerminalKey(machine: "mac", visitKey: "6-601")
+        let agents = [
+            sampleAgent(machine: "linux", terminal: otherMachine),
+            sampleAgent(terminal: otherVisit),
+        ]
+        let model = Model(
+            machines: [], inbox: agents, flows: [], needs: [], subscriptions: [])
+        let destination = InboxTerminalDestination.forNeed(
+            sampleNeed(terminal: terminal), title: "Orchestrator", in: IndexedModel(model))
+        guard case .terminal(let place) = destination else {
+            Issue.record("expected standalone terminal on the original machine")
+            return
+        }
+        #expect(place.terminal === terminal)
+        #expect(place.title == "Orchestrator")
+    }
+
     @Test func needWithoutTerminalHasNoDestination() {
         let need = sampleNeed(terminal: nil)
         #expect(
-            InboxTerminalDestination.forNeed(need, title: "Main orchestrator", agent: nil) == nil)
+            InboxTerminalDestination.forNeed(need, title: "Main orchestrator", in: nil) == nil)
     }
 }

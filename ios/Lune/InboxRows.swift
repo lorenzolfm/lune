@@ -47,12 +47,12 @@ private enum Resolution {
 }
 
 enum InboxTerminalDestination: Hashable {
-    case session(AgentSessionRoute)
+    case session(TerminalKey)
     case terminal(TerminalPlace)
 
     static func forAgent(_ agent: Agent) -> Self? {
         if let terminal = agent.seatedTerminal {
-            return .session(AgentSessionRoute(terminal: terminal, initialMode: .terminal))
+            return .session(terminal)
         }
         if let terminal = agent.terminal {
             return .terminal(TerminalPlace(terminal: terminal, title: agent.name))
@@ -60,10 +60,10 @@ enum InboxTerminalDestination: Hashable {
         return nil
     }
 
-    static func forNeed(_ need: Need, title: String, agent: Agent?) -> Self? {
+    static func forNeed(_ need: Need, title: String, in index: IndexedModel?) -> Self? {
         guard let terminal = need.terminal else { return nil }
-        if agent?.seatedTerminal != nil {
-            return .session(AgentSessionRoute(terminal: terminal, initialMode: .terminal))
+        if index?.agent(at: terminal) != nil {
+            return .session(terminal)
         }
         return .terminal(TerminalPlace(terminal: terminal, title: title))
     }
@@ -77,19 +77,12 @@ struct NeedRow: View {
     @State private var resolution: Resolution = .open
 
     var body: some View {
-        let agent = need.terminal.flatMap { luned.agent(at: $0) }
-        let destination = InboxTerminalDestination.forNeed(need, title: title, agent: agent)
         VStack(alignment: .leading, spacing: 8) {
-            switch destination {
-            case .session(let route):
-                NavigationLink(value: route) {
-                    row
-                }
-            case .terminal(let place):
-                NavigationLink(value: place) {
-                    row
-                }
-            case nil:
+            if let destination = InboxTerminalDestination.forNeed(
+                need, title: title, in: luned.indexed)
+            {
+                NavigationLink(value: destination) { row }
+            } else {
                 row
             }
             triageBar
@@ -215,11 +208,7 @@ struct AgentRow: View {
         let terminalDestination = InboxTerminalDestination.forAgent(agent)
         Group {
             if let terminal = agent.seatedTerminal {
-                NavigationLink(
-                    value: AgentSessionRoute(terminal: terminal, initialMode: .summary)
-                ) {
-                    row
-                }
+                NavigationLink(value: terminal) { row }
             } else {
                 row
             }
