@@ -15,11 +15,11 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
 use tokio::sync::watch as tokio_watch;
 
 use super::super::config::{self, CachedConfig};
-use super::super::stamp::FileStamp;
 use super::{
     FILE, ORDERS_MAX, Order, Prepared, QueueLimits, State, budget, edit, limits, limits_from,
     night, open, origin, read, tz,
 };
+use crate::stamp::FileStamp;
 use crate::{core, flows, git, github, journal, layouts, links, log, projects};
 
 const POLL: Duration = Duration::from_secs(5);

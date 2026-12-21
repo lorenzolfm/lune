@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
-use super::stamp::FileStamp;
+use crate::stamp::FileStamp;
 
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
@@ -149,6 +149,17 @@ impl LocalDate {
         let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
         era * 146_097 + day_of_era - 719_468
     }
+
+    #[must_use]
+    pub fn weekday(self) -> u8 {
+        let dow = (self.days_since_epoch() + EPOCH_THURSDAY).rem_euclid(7);
+        u8::try_from(dow).expect("weekday fits u8")
+    }
+
+    #[must_use]
+    pub fn next_day(self) -> LocalDate {
+        LocalDate::from_days_since_epoch(self.days_since_epoch().saturating_add(1))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -264,6 +275,60 @@ pub fn local_offset_secs(unix_secs: i64) -> i64 {
         }
     }
     offset_from_tzif_file(Path::new("/etc/localtime"), unix_secs).unwrap_or(0)
+}
+
+#[must_use]
+pub fn offset_secs_for_zone(zone: &str, unix_secs: i64) -> Option<i64> {
+    let trimmed = zone.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        return Some(local_offset_secs(unix_secs));
+    }
+    offset_from_tz_env(trimmed, unix_secs)
+}
+
+#[must_use]
+pub fn local_at_in_zone(zone: &str, unix_secs: i64) -> Option<LocalDateTime> {
+    let offset = offset_secs_for_zone(zone, unix_secs)?;
+    Some(LocalDateTime::from_unix_with_offset(unix_secs, offset))
+}
+
+pub fn validate_zone(zone: &str) -> Result<(), String> {
+    let trimmed = zone.trim();
+    if trimmed.is_empty() {
+        return Err("timezone is blank".to_owned());
+    }
+    if trimmed.len() > POSIX_TZ_BYTES_MAX {
+        return Err(format!("timezone exceeds {POSIX_TZ_BYTES_MAX} bytes"));
+    }
+    if trimmed.contains('\0') || trimmed.contains("..") {
+        return Err(format!("invalid timezone `{trimmed}`"));
+    }
+    offset_secs_for_zone(trimmed, 0)
+        .map(|_| ())
+        .ok_or_else(|| format!("unknown timezone `{trimmed}`"))
+}
+
+#[must_use]
+pub fn local_to_unix_secs_in_zone(zone: &str, date: LocalDate, time: TimeOfDay) -> Option<i64> {
+    let naive_unix = date
+        .days_since_epoch()
+        .checked_mul(SECONDS_PER_DAY)?
+        .checked_add(time.seconds_since_midnight())?;
+    let probe_offsets = [
+        offset_secs_for_zone(zone, naive_unix.saturating_sub(SECONDS_PER_DAY))?,
+        offset_secs_for_zone(zone, naive_unix)?,
+        offset_secs_for_zone(zone, naive_unix.saturating_add(SECONDS_PER_DAY))?,
+    ];
+    let mut best: Option<i64> = None;
+    for offset in probe_offsets {
+        let candidate = naive_unix.saturating_sub(offset);
+        let actual_offset = offset_secs_for_zone(zone, candidate)?;
+        let local = LocalDateTime::from_unix_with_offset(candidate, actual_offset);
+        if local.date == date && local.time == time && local.second == 0 {
+            best = Some(best.map_or(candidate, |prev| prev.min(candidate)));
+        }
+    }
+    best
 }
 
 fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
@@ -855,7 +920,6 @@ fn parse_digits(
 
 #[cfg(test)]
 mod tests {
-    use super::super::stamp;
     use super::*;
 
     fn date(year: i32, month: u8, day: u8) -> LocalDate {
@@ -1118,7 +1182,10 @@ mod tests {
             (Some(-3 * 3600), false)
         );
 
-        stamp::rewritten_with_its_old_times(&path, &build_fixed_tzif(-14_400, b"\n<-04>4\n"));
+        crate::stamp::rewritten_with_its_old_times(
+            &path,
+            &build_fixed_tzif(-14_400, b"\n<-04>4\n"),
+        );
         assert_eq!(
             offset_from_tzif_file_with_cache(&cache, &path, ts),
             (Some(-4 * 3600), true)

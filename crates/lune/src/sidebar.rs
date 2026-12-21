@@ -16104,6 +16104,7 @@ mod tests {
             github_budget: None,
             needs: Vec::new(),
             restart_notice: None,
+            automations: Vec::new(),
         }
     }
 
@@ -25922,6 +25923,7 @@ mod tests {
             watched_reviews: Vec::new(),
             needs: Vec::new(),
             restart_notice: None,
+            automations: Vec::new(),
         })
     }
 

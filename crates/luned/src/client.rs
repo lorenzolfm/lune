@@ -1288,6 +1288,83 @@ impl Shared {
         .await
     }
 
+    pub async fn create_automation(
+        &self,
+        answer: Answer,
+        request: api::CreateAutomationRequest,
+    ) -> Result<api::CreateAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.create_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn list_automations(
+        &self,
+        answer: Answer,
+        request: api::ListAutomationsRequest,
+    ) -> Result<api::ListAutomationsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_automations(request).await
+        })
+        .await
+    }
+
+    pub async fn show_automation(
+        &self,
+        answer: Answer,
+        request: api::ShowAutomationRequest,
+    ) -> Result<api::ShowAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.show_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn update_automation(
+        &self,
+        answer: Answer,
+        request: api::UpdateAutomationRequest,
+    ) -> Result<api::UpdateAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn remove_automation(
+        &self,
+        answer: Answer,
+        request: api::RemoveAutomationRequest,
+    ) -> Result<api::RemoveAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.remove_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn run_automation_now(
+        &self,
+        answer: Answer,
+        request: api::RunAutomationNowRequest,
+    ) -> Result<api::RunAutomationNowResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.run_automation_now(request).await
+        })
+        .await
+    }
+
+    pub async fn list_automation_runs(
+        &self,
+        answer: Answer,
+        request: api::ListAutomationRunsRequest,
+    ) -> Result<api::ListAutomationRunsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_automation_runs(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -2956,6 +3033,55 @@ mod tests {
             &self,
             _: GrpcRequest<api::ListSavedReviewsRequest>,
         ) -> Result<GrpcResponse<api::ListSavedReviewsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn create_automation(
+            &self,
+            _: GrpcRequest<api::CreateAutomationRequest>,
+        ) -> Result<GrpcResponse<api::CreateAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_automations(
+            &self,
+            _: GrpcRequest<api::ListAutomationsRequest>,
+        ) -> Result<GrpcResponse<api::ListAutomationsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn show_automation(
+            &self,
+            _: GrpcRequest<api::ShowAutomationRequest>,
+        ) -> Result<GrpcResponse<api::ShowAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_automation(
+            &self,
+            _: GrpcRequest<api::UpdateAutomationRequest>,
+        ) -> Result<GrpcResponse<api::UpdateAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn remove_automation(
+            &self,
+            _: GrpcRequest<api::RemoveAutomationRequest>,
+        ) -> Result<GrpcResponse<api::RemoveAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn run_automation_now(
+            &self,
+            _: GrpcRequest<api::RunAutomationNowRequest>,
+        ) -> Result<GrpcResponse<api::RunAutomationNowResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_automation_runs(
+            &self,
+            _: GrpcRequest<api::ListAutomationRunsRequest>,
+        ) -> Result<GrpcResponse<api::ListAutomationRunsResponse>, Status> {
             Err(unserved())
         }
 

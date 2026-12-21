@@ -7,6 +7,7 @@ mod aloud;
 mod answers;
 mod ask;
 mod attached;
+mod automations_cli;
 mod bridge;
 mod brief;
 mod browser;
