@@ -70,12 +70,13 @@ struct FlowsView: View {
                     OvernightQueueEntry(machine: machine.name, queue: $0)
                 }
             }.filter(\.hasContent)
-            let overnightFailures = model.machines.filter(\.reached.isReached).compactMap {
-                machine in
-                overnightErrors[machine.name].map {
-                    OvernightQueueFailure(machine: machine.name, message: $0)
+            let overnightFailures = model.machines
+                .filter(\.reached.isReached)
+                .compactMap { machine in
+                    overnightErrors[machine.name].map {
+                        OvernightQueueFailure(machine: machine.name, message: $0)
+                    }
                 }
-            }
             let hasStaleFlows = visible.contains { entry in
                 away.contains { $0.name == entry.machine }
             }

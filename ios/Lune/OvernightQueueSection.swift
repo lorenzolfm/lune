@@ -190,7 +190,8 @@ private struct OvernightOrderRow: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .accessibilityLabel(
-                            "Overnight actions for #\(order.issueNumber) \(order.repository)")
+                            "Overnight actions for #\(order.issueNumber) \(order.repository)"
+                        )
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
