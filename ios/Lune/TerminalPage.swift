@@ -7,7 +7,7 @@ struct TerminalPlace: Hashable {
     let title: String
 }
 
-private enum Seeing {
+enum Seeing {
     case opening
     case shown(TerminalGrid, through: TerminalView)
     case paused(TerminalGrid)
@@ -30,6 +30,22 @@ private enum Seeing {
         }
     }
 
+    var resumed: Seeing {
+        switch self {
+        case .paused(let grid): .reopening(grid)
+        case .opening, .shown, .reopening, .closed, .ended: self
+        }
+    }
+
+    func status(failed: String?) -> Spoken? {
+        switch self {
+        case .ended(let why, _): Spoken("Disconnected: \(why)", .high)
+        case .reopening: Spoken("Reconnecting to the terminal")
+        case .closed: Spoken("The terminal closed")
+        case .opening, .shown, .paused: failed.map(Spoken.error)
+        }
+    }
+
     mutating func apply(_ delta: GridDelta, from view: TerminalView) {
         guard case .shown(var grid, let shownBy) = self, shownBy === view else {
             preconditionFailure("terminal delta arrived before a shown grid from this view")
@@ -44,7 +60,7 @@ private struct Viewing: Equatable {
     let active: Bool
 }
 
-private enum SizeMode {
+enum SizeMode {
     case wantPhone
     case opening(SizeHold)
     case holding(SizeHold)
@@ -80,6 +96,13 @@ private enum SizeMode {
         switch self {
         case .dropped, .unsupported: .wantPhone
         case .wantPhone, .opening, .holding, .desktop, .takenBack: self
+        }
+    }
+
+    var dismissed: SizeMode {
+        switch self {
+        case .takenBack: .desktop
+        case .wantPhone, .opening, .holding, .desktop, .dropped, .unsupported: self
         }
     }
 }
@@ -209,12 +232,7 @@ struct TerminalContent: View {
     }
 
     private var status: Spoken? {
-        switch seeing {
-        case .ended(let why, _): Spoken("Disconnected: \(why)", .high)
-        case .reopening: Spoken("Reconnecting to the terminal")
-        case .closed: Spoken("The terminal closed")
-        case .opening, .shown, .paused: failed.map(Spoken.error)
-        }
+        seeing.status(failed: failed)
     }
 
     @ViewBuilder
@@ -231,7 +249,10 @@ struct TerminalContent: View {
                 }
             }
             if let notice = sizeMode.notice {
-                SizeNotice(notice) { sizeMode = .wantPhone }
+                SizeNotice(
+                    notice,
+                    fitPhone: { sizeMode = .wantPhone },
+                    dismiss: { sizeMode = sizeMode.dismissed })
             }
         }
     }
@@ -326,6 +347,7 @@ extension TerminalContent {
             return
         }
         failed = nil
+        seeing = seeing.resumed
         defer {
             view.close()
             if case .shown(let grid, let shownBy) = seeing, shownBy === view {
