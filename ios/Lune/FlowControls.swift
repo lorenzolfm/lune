@@ -59,6 +59,12 @@ struct FlowControlTarget: Equatable {
     }
 }
 
+struct FlowControlFeedback {
+    let announcements: AnnouncementBus
+    let onSensory: (SensoryFeedback) -> Void
+    let onFailure: (String) -> Void
+}
+
 @Observable
 final class FlowControlCoordinator {
     private(set) var busy: Set<WorktreeSeat> = []
@@ -73,17 +79,17 @@ final class FlowControlCoordinator {
         harness: Harness? = nil,
         on target: FlowControlTarget,
         in luned: Luned,
-        onSensory: @escaping (SensoryFeedback) -> Void,
-        onFailure: @escaping (String) -> Void
+        feedback: FlowControlFeedback
     ) {
+        precondition(
+            harness == nil || control.supportsHarnessSwitch,
+            "only resume and retryStep accept a harness override")
         guard !busy.contains(target.seat) else { return }
-        onSensory(.impact(weight: .light))
+        feedback.onSensory(.impact(weight: .light))
         if control == .abort {
             pendingAbort = target
         } else {
-            execute(
-                control, harness: harness, on: target, in: luned,
-                onSensory: onSensory, onFailure: onFailure)
+            execute(control, harness: harness, on: target, in: luned, feedback: feedback)
         }
     }
 
@@ -94,12 +100,9 @@ final class FlowControlCoordinator {
     func confirmAbort(
         of target: FlowControlTarget,
         in luned: Luned,
-        onSensory: @escaping (SensoryFeedback) -> Void,
-        onFailure: @escaping (String) -> Void
+        feedback: FlowControlFeedback
     ) {
-        execute(
-            .abort, on: target, in: luned,
-            onSensory: onSensory, onFailure: onFailure)
+        execute(.abort, on: target, in: luned, feedback: feedback)
     }
 
     private func execute(
@@ -107,15 +110,17 @@ final class FlowControlCoordinator {
         harness: Harness? = nil,
         on target: FlowControlTarget,
         in luned: Luned,
-        onSensory: @escaping (SensoryFeedback) -> Void,
-        onFailure: @escaping (String) -> Void
+        feedback: FlowControlFeedback
     ) {
         precondition(target.flow.controls.contains(control))
         precondition(harness == nil || control.supportsHarnessSwitch)
         guard busy.insert(target.seat).inserted else { return }
         if control.isDestructive {
-            onSensory(.warning)
+            feedback.onSensory(.warning)
         }
+        let pending = feedback.announcements.post(
+            control.busySpoken(worktree: target.worktreeName),
+            settles: AnnouncementBus.busySettle)
         Task {
             defer {
                 let removed = busy.remove(target.seat)
@@ -124,18 +129,22 @@ final class FlowControlCoordinator {
                     "the worktree must stay busy until the flow request finishes")
             }
             guard target.matchesCurrent(in: luned, offering: control) else {
-                onFailure("The flow changed. Check its current state and try again.")
-                onSensory(.error)
+                feedback.announcements.cancel(pending)
+                feedback.onFailure("The flow changed. Check its current state and try again.")
+                feedback.onSensory(.error)
                 return
             }
             do {
                 try await luned.controlFlow(
                     on: target.seat.machine, worktree: target.seat.worktree, control: control,
                     harness: harness)
-                onSensory(.success)
+                feedback.announcements.post(
+                    control.completedSpoken(worktree: target.worktreeName, harness: harness))
+                feedback.onSensory(.success)
             } catch {
-                onFailure(reason(error))
-                onSensory(.error)
+                feedback.announcements.cancel(pending)
+                feedback.onFailure(reason(error))
+                feedback.onSensory(.error)
             }
         }
     }
@@ -143,12 +152,14 @@ final class FlowControlCoordinator {
     func runBusy(
         on seat: WorktreeSeat,
         sensory: SensoryFeedback,
-        onSensory: @escaping (SensoryFeedback) -> Void,
-        onFailure: @escaping (String) -> Void,
-        operation: @escaping () async throws -> Void
+        busyAnnouncement: Spoken,
+        feedback: FlowControlFeedback,
+        operation: @escaping () async throws -> Spoken?
     ) {
         guard busy.insert(seat).inserted else { return }
-        onSensory(sensory)
+        feedback.onSensory(sensory)
+        let pending = feedback.announcements.post(
+            busyAnnouncement, settles: AnnouncementBus.busySettle)
         Task {
             defer {
                 let removed = busy.remove(seat)
@@ -157,11 +168,16 @@ final class FlowControlCoordinator {
                     "the worktree must stay busy until the flow request finishes")
             }
             do {
-                try await operation()
-                onSensory(.success)
+                if let completion = try await operation() {
+                    feedback.announcements.post(completion)
+                } else {
+                    feedback.announcements.cancel(pending)
+                }
+                feedback.onSensory(.success)
             } catch {
-                onFailure(reason(error))
-                onSensory(.error)
+                feedback.announcements.cancel(pending)
+                feedback.onFailure(reason(error))
+                feedback.onSensory(.error)
             }
         }
     }
@@ -219,8 +235,7 @@ struct FlowControlMenu: View {
 
 private struct FlowAbortConfirmationModifier: ViewModifier {
     let coordinator: FlowControlCoordinator
-    let onSensory: (SensoryFeedback) -> Void
-    let onFailure: (String) -> Void
+    let feedback: FlowControlFeedback
     @Environment(Luned.self) private var luned
 
     func body(content: Content) -> some View {
@@ -234,9 +249,7 @@ private struct FlowAbortConfirmationModifier: ViewModifier {
             presenting: coordinator.pendingAbort
         ) { target in
             Button(FlowControl.abort.title, role: .destructive) {
-                coordinator.confirmAbort(
-                    of: target, in: luned,
-                    onSensory: onSensory, onFailure: onFailure)
+                coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
             }
         } message: { target in
             Text("This stops the active flow on \(target.worktreeName).")
@@ -247,13 +260,8 @@ private struct FlowAbortConfirmationModifier: ViewModifier {
 extension View {
     func flowAbortConfirmation(
         _ coordinator: FlowControlCoordinator,
-        onSensory: @escaping (SensoryFeedback) -> Void,
-        onFailure: @escaping (String) -> Void
+        feedback: FlowControlFeedback
     ) -> some View {
-        modifier(
-            FlowAbortConfirmationModifier(
-                coordinator: coordinator,
-                onSensory: onSensory,
-                onFailure: onFailure))
+        modifier(FlowAbortConfirmationModifier(coordinator: coordinator, feedback: feedback))
     }
 }
