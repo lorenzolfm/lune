@@ -6,6 +6,7 @@ struct ViewRow: View {
     @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
+    @Environment(AnnouncementBus.self) private var announcements
     @State private var closing = false
     @State private var confirmation: DestructiveConfirmation?
 
@@ -68,14 +69,18 @@ struct ViewRow: View {
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
+        let title = view.title
         sensory.fire(.warning)
         closing = true
+        announcements.post(Spoken.closingView(title), settles: AnnouncementBus.busySettle)
         Task {
             do {
                 try await luned.close(terminal)
+                announcements.post(Spoken.closedView(title))
                 sensory.fire(.success)
             } catch {
-                failed = ActionFailure("Couldn’t close \(view.title)", detail: reason(error))
+                announcements.cancelPending()
+                failed = ActionFailure("Couldn’t close \(title)", detail: reason(error))
                 sensory.fire(.error)
             }
             closing = false
@@ -100,7 +105,7 @@ struct ViewRow: View {
                     }
                 } trailing: {
                     if closing {
-                        InlineBusyLabel("Closing…")
+                        InlineBusyLabel("Closing…", announces: false)
                     } else if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(Palette.Typography.metadata)

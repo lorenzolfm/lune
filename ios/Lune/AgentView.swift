@@ -72,6 +72,7 @@ struct AgentView: View {
         }
         .announce(isActive ? unanswered.map(Spoken.error) : nil)
         .announce(isActive ? unread.map(Spoken.error) : nil)
+        .announce(isActive && answering ? Spoken("Sending response…", .low) : nil)
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
             TapGesture().onEnded { _ in typing = false },

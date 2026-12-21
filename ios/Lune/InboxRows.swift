@@ -51,6 +51,7 @@ struct NeedRow: View {
     @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
+    @Environment(AnnouncementBus.self) private var announcements
     @State private var resolution: Resolution = .open
 
     var body: some View {
@@ -123,7 +124,7 @@ struct NeedRow: View {
             .buttonStyle(.borderless)
             .accessibilityLabel("Mark done: \(need.what)")
         case .marking:
-            InlineBusyLabel("Marking done…")
+            InlineBusyLabel("Marking done…", announces: false)
         case .done:
             Label("Marked done", systemImage: "checkmark.circle.fill")
                 .font(.subheadline.weight(.medium))
@@ -134,12 +135,15 @@ struct NeedRow: View {
     private func resolve() {
         guard resolution == .open else { return }
         resolution = .marking
+        announcements.post(Spoken.markingNeedDone, settles: AnnouncementBus.busySettle)
         Task {
             do {
                 try await luned.needDone(need)
                 resolution = .done
+                announcements.post(Spoken.markedNeedDone)
                 sensory.fire(.success)
             } catch {
+                announcements.cancelPending()
                 failed = ActionFailure("Couldn’t mark done", detail: reason(error))
                 sensory.fire(.error)
                 resolution = .open

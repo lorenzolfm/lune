@@ -4,6 +4,7 @@ import SwiftUI
 struct ProjectView: View {
     let seat: ProjectSeat
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @State private var asking: AskPlace?
     @State private var startingAgent = false
     @State private var openedDestination: NewAgentDestination?
@@ -114,7 +115,11 @@ struct ProjectView: View {
         .flowAbortConfirmation(
             flowCoordinator,
             onSensory: { sensory.fire($0) },
-            onFailure: { failed = ActionFailure("Couldn’t abort flow", detail: $0) }
+            onAnnounce: { announcements.announce($0) },
+            onFailure: {
+                announcements.cancelPending()
+                failed = ActionFailure("Couldn’t abort flow", detail: $0)
+            }
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
@@ -129,12 +134,16 @@ struct ProjectView: View {
 
     private func close(_ worktree: Worktree) {
         guard closings.insert(worktree.id).inserted else { return }
+        let name = worktree.name
         sensory.fire(.warning)
+        announcements.post(Spoken.closingWorktree(name), settles: AnnouncementBus.busySettle)
         Task {
             do {
                 try await luned.close(worktree, on: seat.machine)
+                announcements.post(Spoken.closedWorktree(name))
                 sensory.fire(.success)
             } catch {
+                announcements.cancelPending()
                 fail("Couldn’t close worktree", detail: reason(error))
             }
             closings.remove(worktree.id)
@@ -146,17 +155,26 @@ struct ProjectView: View {
         case .start(let interactive):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
             let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+            let name = worktree.name
             flowCoordinator.runBusy(
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
+                busyAnnouncement: Spoken.startingFlow(worktree: name, interactive: interactive),
                 onSensory: { sensory.fire($0) },
-                onFailure: { failed = ActionFailure("Couldn’t start flow", detail: $0) },
+                onAnnounce: { announcements.announce($0) },
+                onFailure: {
+                    announcements.cancelPending()
+                    failed = ActionFailure("Couldn’t start flow", detail: $0)
+                },
                 operation: {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: worktree.id, interactive: interactive)
                     if case .queued = flow.state {
+                        announcements.cancelPending()
                         queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
+                        return nil
                     }
+                    return Spoken.startedFlow(worktree: name, interactive: interactive)
                 }
             )
         case .control(let control, let harness, let flow):
@@ -164,7 +182,11 @@ struct ProjectView: View {
             flowCoordinator.request(
                 control, harness: harness, on: target, in: luned,
                 onSensory: { sensory.fire($0) },
-                onFailure: { failed = ActionFailure("Couldn’t update flow", detail: $0) }
+                onAnnounce: { announcements.announce($0) },
+                onFailure: {
+                    announcements.cancelPending()
+                    failed = ActionFailure("Couldn’t update flow", detail: $0)
+                }
             )
         }
     }
@@ -228,7 +250,7 @@ private struct WorktreeHeader: View {
             }
             Spacer()
             if flowBusy {
-                InlineBusyLabel("Updating…")
+                InlineBusyLabel("Updating…", announces: false)
                     .textCase(nil)
             }
             Menu {

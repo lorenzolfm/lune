@@ -46,9 +46,11 @@ struct ActionFailure: Equatable {
 
 struct InlineBusyLabel: View {
     let title: String
+    let announces: Bool
 
-    init(_ title: String) {
+    init(_ title: String, announces: Bool = true) {
         self.title = title
+        self.announces = announces
     }
 
     var body: some View {
@@ -61,6 +63,7 @@ struct InlineBusyLabel: View {
                 .foregroundStyle(Palette.mute)
         }
         .accessibilityElement(children: .combine)
+        .announce(announces ? Spoken(title, .low) : nil, settles: AnnouncementBus.busySettle)
     }
 }
 
