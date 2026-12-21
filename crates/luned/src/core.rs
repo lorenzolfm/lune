@@ -99,6 +99,76 @@ impl Shown {
             program,
         }
     }
+
+    #[must_use]
+    pub fn matches_listed(&self, key: TerminalKey, listed: &server::Terminal) -> bool {
+        let Shown::Listed {
+            key: prev_key,
+            cwd,
+            titled,
+            program,
+        } = self
+        else {
+            return false;
+        };
+        *prev_key == key
+            && *cwd == listed.cwd
+            && titles::matches_titled(titled.as_ref(), &listed.title)
+            && program.matches_is(&listed.is)
+    }
+}
+
+impl Program {
+    fn matches_is(&self, is: &Is) -> bool {
+        match (self, is) {
+            (
+                Program::Running { command, doing },
+                Is::Running {
+                    front,
+                    doing: now_doing,
+                    ..
+                },
+            ) => {
+                let parts = front
+                    .as_ref()
+                    .map_or(&[][..], |front| front.argv.as_slice());
+                *doing == *now_doing && matches_joined(command.as_deref(), parts)
+            }
+            (Program::Ended, Is::Ended { .. }) => true,
+            (Program::Running { .. }, Is::Ended { .. }) | (Program::Ended, Is::Running { .. }) => {
+                false
+            }
+        }
+    }
+}
+
+fn matches_joined(expected: Option<&str>, parts: &[String]) -> bool {
+    let total_len = match parts.len() {
+        0 => 0,
+        count => parts.iter().map(String::len).sum::<usize>() + count - 1,
+    };
+    if total_len == 0 {
+        return expected.is_none();
+    }
+    let Some(mut rest) = expected else {
+        return false;
+    };
+    if rest.len() != total_len {
+        return false;
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            let Some(after) = rest.strip_prefix(' ') else {
+                return false;
+            };
+            rest = after;
+        }
+        let Some(after) = rest.strip_prefix(part.as_str()) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.is_empty()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

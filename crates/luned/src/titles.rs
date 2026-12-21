@@ -17,13 +17,40 @@ impl Titled {
 
 const GENERIC_TITLE: &str = "Claude Code";
 
-pub(crate) fn titled(title: &str) -> Option<Titled> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parsed<'a> {
+    Plain,
+    Agent(Option<&'a str>),
+}
+
+fn parse(title: &str) -> Parsed<'_> {
     let mut chars = title.trim().chars();
-    let glyph = chars.next()?;
+    let Some(glyph) = chars.next() else {
+        return Parsed::Plain;
+    };
     let agent = matches!(glyph, '✳' | '◐' | '◑' | '✢' | '✶' | '✻' | '✽' | '·')
         || ('\u{2800}'..='\u{28ff}').contains(&glyph);
-    let topic = Some(chars.as_str().trim_start()).filter(|topic| *topic != GENERIC_TITLE);
-    agent.then(|| Titled {
-        topic: topic.map(str::to_owned).and_then(Said::new),
-    })
+    if !agent {
+        return Parsed::Plain;
+    }
+    let topic = Some(chars.as_str().trim_start())
+        .filter(|topic| !topic.is_empty() && *topic != GENERIC_TITLE);
+    Parsed::Agent(topic)
+}
+
+pub(crate) fn titled(title: &str) -> Option<Titled> {
+    match parse(title) {
+        Parsed::Plain => None,
+        Parsed::Agent(topic) => Some(Titled {
+            topic: topic.map(str::to_owned).and_then(Said::new),
+        }),
+    }
+}
+
+pub(crate) fn matches_titled(titled: Option<&Titled>, title: &str) -> bool {
+    match (titled, parse(title)) {
+        (None, Parsed::Plain) => true,
+        (Some(titled), Parsed::Agent(topic)) => titled.topic.as_deref() == topic,
+        (None, Parsed::Agent(_)) | (Some(_), Parsed::Plain) => false,
+    }
 }
