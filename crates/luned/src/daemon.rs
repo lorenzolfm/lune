@@ -1578,15 +1578,11 @@ impl Daemon for Host {
 
     async fn file_issue(
         &self,
-        request: Request<FileIssueRequest>,
+        _: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
-        let (on, filing) = Filing::of(request.into_inner()).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged_unsent(on).await? {
-            let answer = daemon.file_issue(filing.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.counted(answer)));
-        }
-        let answer = late(move || Ok::<_, Unfiled>(filing.file()?.answer()));
-        Ok(Response::new(self.counted(answer)))
+        Err(Status::unimplemented(
+            "FileIssue is retired; use DraftIssue and CreateIssue instead",
+        ))
     }
 
     type DraftIssueStream = Counted<Result<DraftIssueResponse, Status>>;
@@ -5214,6 +5210,19 @@ mod tests {
                 retired.message().contains("WatchChanges"),
                 "unexpected message: {}",
                 retired.message()
+            );
+
+            let retired_file_issue = host
+                .file_issue(Request::new(api::FileIssueRequest::default()))
+                .await
+                .err()
+                .expect("FileIssue is retired");
+            assert_eq!(retired_file_issue.code(), Code::Unimplemented);
+            assert!(
+                retired_file_issue.message().contains("DraftIssue")
+                    && retired_file_issue.message().contains("CreateIssue"),
+                "unexpected message: {}",
+                retired_file_issue.message()
             );
         });
     }

@@ -366,11 +366,15 @@ as not served:
   started at the ask box can't be resumed from the phone, nor the other way
   round; Talk is one session for both. Only Chat, which runs no tools, reaches a
   bridged machine.
-- `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
+- `ListWork`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
   worktree or a terminal, reorder projects or worktrees, or reorder a
   worktree's terminals.
+
+The retired `FileIssue` RPC returns `Unimplemented` on both the local socket
+and the tailnet. Local clients use `DraftIssue` and `CreateIssue`. Neither
+replacement is served over the tailnet.
 
 The phone watches one luned per machine in its Machines list, each with its own
 connection, so every machine has to list the phone in its own `devices` file.

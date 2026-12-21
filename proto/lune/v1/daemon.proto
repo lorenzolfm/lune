@@ -34,7 +34,9 @@ service Daemon {
   rpc Prunes(PrunesRequest) returns (stream PrunesResponse);
   rpc Prune(PruneRequest) returns (stream PruneResponse);
   rpc Rebase(RebaseRequest) returns (stream RebaseResponse);
-  rpc FileIssue(FileIssueRequest) returns (stream FileIssueResponse);
+  rpc FileIssue(FileIssueRequest) returns (stream FileIssueResponse) {
+    option deprecated = true;
+  }
   rpc DraftIssue(DraftIssueRequest) returns (stream DraftIssueResponse);
   rpc CreateIssue(CreateIssueRequest) returns (stream FileIssueResponse);
   rpc IssueRepositories(IssueRepositoriesRequest) returns (IssueRepositoriesResponse);

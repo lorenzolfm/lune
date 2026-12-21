@@ -973,17 +973,6 @@ impl Shared {
         .await
     }
 
-    pub async fn file_issue(
-        &self,
-        answer: Answer,
-        request: api::FileIssueRequest,
-    ) -> Result<Held<Streaming<api::FileIssueResponse>>, Unasked> {
-        self.hold_stream(answer, |mut daemon| async move {
-            daemon.file_issue(request).await
-        })
-        .await
-    }
-
     pub async fn draft_issue(
         &self,
         answer: Answer,
