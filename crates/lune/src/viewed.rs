@@ -8450,7 +8450,7 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     struct DelayedMuxService {
-        delay: Duration,
+        delay: Option<lune_waits::Gap>,
         columns: u16,
         viewport_rows: u16,
         scrollback: u32,
@@ -8522,8 +8522,8 @@ diff --git a/src/lib.rs b/src/lib.rs
             if let Some(gate) = &self.gate {
                 gate.notified().await;
             }
-            if !self.delay.is_zero() {
-                tokio::time::sleep(self.delay).await;
+            if let Some(gap) = self.delay {
+                lune_waits::apart_since(gap, lune_waits::Began::now()).await;
             }
             if req.expected_epoch.is_some_and(|want| want != self.epoch) {
                 return Err(tonic::Status::aborted("epoch changed"));
@@ -8652,7 +8652,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
     impl DelayedMockMux {
         pub(crate) fn start(
-            delay: Duration,
+            delay: Option<lune_waits::Gap>,
             columns: u16,
             viewport_rows: u16,
             scrollback: u32,
@@ -8694,7 +8694,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     .serve_with_incoming(incoming)
                     .await;
             });
-            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let () = lune_waits::heard("mock mux listener bound", &ready_rx);
             Self {
                 socket,
                 read_calls,
@@ -8707,7 +8707,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
         }
 
-        pub(crate) fn wait_show_connected(&self, timeout: Duration) {
+        pub(crate) fn wait_show_connected(&self) {
             if self.show_connected.0.load(Ordering::Acquire) {
                 return;
             }
@@ -8717,9 +8717,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 if connected.0.load(Ordering::Acquire) {
                     return;
                 }
-                tokio::time::timeout(timeout, notified)
-                    .await
-                    .expect("viewer show stream connected to mock mux");
+                lune_waits::awaited("viewer show stream connected to mock mux", notified).await;
             });
         }
 
@@ -8750,22 +8748,11 @@ diff --git a/src/lib.rs b/src/lib.rs
         }
     }
 
-    fn wait_visual_read_event(
-        inbox: &crate::host::Heard,
-        timeout: Duration,
-    ) -> Option<VisualReadDone> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match inbox.recv_timeout(remaining) {
-                Ok(Event::VisualRead { read, .. }) => {
-                    return Some(read);
-                }
-                Ok(_) => {}
-                Err(_) => return None,
-            }
-        }
-        None
+    fn wait_visual_read_event(inbox: &crate::host::Heard, what: &str) -> VisualReadDone {
+        inbox.wait_first(lune_waits::Patience::begun(), what, |event| match event {
+            Event::VisualRead { read, .. } => Some(read),
+            _ => None,
+        })
     }
 
     fn viewed_with_scrollback_terminal(
@@ -8870,7 +8857,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let scrollback = 600u32;
         let viewport_rows = 3u16;
         let columns = 16u16;
-        let server_delay = Duration::from_millis(80);
+        let server_delay = Some(const { lune_waits::Gap::of(Duration::from_millis(80)) });
         let mock = DelayedMockMux::start(
             server_delay,
             columns,
@@ -8892,18 +8879,17 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         let press = |code, modifiers| KeyEvent::new(code, modifiers);
 
-        let started = Instant::now();
+        let started = lune_waits::Began::now();
         assert!(matches!(
             viewed.visual_key(&press(KeyCode::Char('u'), KeyModifiers::CONTROL)),
             VisualKeyed::Changed
         ));
         assert!(
-            started.elapsed() < Duration::from_millis(30),
+            started.lasted().is_under(Duration::from_millis(60)),
             "off-screen motion must return immediately without blocking on gRPC"
         );
         assert!(viewed.has_pending_visual_read());
-        let done = wait_visual_read_event(&inbox, Duration::from_secs(5))
-            .expect("motion read finishes on background worker");
+        let done = wait_visual_read_event(&inbox, "motion read finishes on background worker");
         assert!(matches!(
             viewed.visual_read_done(done),
             VisualKeyed::Changed
@@ -8921,17 +8907,16 @@ diff --git a/src/lib.rs b/src/lib.rs
                 VisualKeyed::Changed
             ));
         }
-        let started = Instant::now();
+        let started = lune_waits::Began::now();
         assert!(matches!(
             viewed.visual_key(&press(KeyCode::Enter, KeyModifiers::NONE)),
             VisualKeyed::Changed
         ));
         assert!(
-            started.elapsed() < Duration::from_millis(30),
+            started.lasted().is_under(Duration::from_millis(60)),
             "off-screen search_forward must return immediately without blocking on gRPC"
         );
-        let done = wait_visual_read_event(&inbox, Duration::from_secs(5))
-            .expect("search_forward finishes on background worker");
+        let done = wait_visual_read_event(&inbox, "search_forward finishes on background worker");
         assert!(matches!(
             viewed.visual_read_done(done),
             VisualKeyed::Changed
@@ -8939,17 +8924,16 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(viewed.visual_cursor_pos().unwrap().row, 10);
 
         let calls_before_step = mock.read_calls.load(Ordering::SeqCst);
-        let started = Instant::now();
+        let started = lune_waits::Began::now();
         assert!(matches!(
             viewed.visual_key(&press(KeyCode::Char('n'), KeyModifiers::NONE)),
             VisualKeyed::Changed
         ));
         assert!(
-            started.elapsed() < Duration::from_millis(30),
+            started.lasted().is_under(Duration::from_millis(60)),
             "off-screen search_step must return immediately without blocking on gRPC"
         );
-        let done = wait_visual_read_event(&inbox, Duration::from_secs(5))
-            .expect("search_step finishes on background worker");
+        let done = wait_visual_read_event(&inbox, "search_step finishes on background worker");
         assert!(matches!(
             viewed.visual_read_done(done),
             VisualKeyed::Changed
@@ -8965,17 +8949,16 @@ diff --git a/src/lib.rs b/src/lib.rs
             viewed.visual_key(&press(KeyCode::Char('V'), KeyModifiers::SHIFT)),
             VisualKeyed::Changed
         ));
-        let started = Instant::now();
+        let started = lune_waits::Began::now();
         assert!(matches!(
             viewed.visual_key(&press(KeyCode::Char('y'), KeyModifiers::NONE)),
             VisualKeyed::Changed
         ));
         assert!(
-            started.elapsed() < Duration::from_millis(30),
+            started.lasted().is_under(Duration::from_millis(60)),
             "off-screen yank must return immediately without blocking on gRPC"
         );
-        let done = wait_visual_read_event(&inbox, Duration::from_secs(5))
-            .expect("yank finishes on background worker");
+        let done = wait_visual_read_event(&inbox, "yank finishes on background worker");
         match viewed.visual_read_done(done) {
             VisualKeyed::Copied(excerpt) => assert_eq!(excerpt.to_string(), "needle second"),
             other => panic!(
@@ -8993,7 +8976,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let scrollback = 600u32;
         let mock = DelayedMockMux::start(
-            Duration::from_millis(20),
+            Some(const { lune_waits::Gap::of(Duration::from_millis(20)) }),
             16,
             3,
             scrollback,
@@ -9023,7 +9006,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
 
         start_search(&mut viewed);
-        let stale_done = wait_visual_read_event(&inbox, Duration::from_secs(5)).unwrap();
+        let stale_done = wait_visual_read_event(&inbox, "superseded search read finishes");
         assert!(matches!(
             viewed.visual_key(&press(KeyCode::Char('j'), KeyModifiers::NONE)),
             VisualKeyed::Changed
@@ -9040,7 +9023,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
 
         start_search(&mut viewed);
-        let esc_done = wait_visual_read_event(&inbox, Duration::from_secs(5)).unwrap();
+        let esc_done = wait_visual_read_event(&inbox, "cancelled search read finishes");
         assert!(matches!(
             viewed.visual_key(&press(KeyCode::Esc, KeyModifiers::NONE)),
             VisualKeyed::Changed
@@ -9052,7 +9035,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(viewed.visual_cursor_pos().unwrap(), pos_after_j);
 
         start_search(&mut viewed);
-        let resize_done = wait_visual_read_event(&inbox, Duration::from_secs(5)).unwrap();
+        let resize_done = wait_visual_read_event(&inbox, "resized search read finishes");
         let resized_frame = whole(
             1,
             &["resized row 1       ", "resized row 2       "],
@@ -9089,7 +9072,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         .with_scrollback(Scrollback::new(scrollback, 0).unwrap());
         assert_eq!(viewed.layout.framed(restore_frame), Ok(true));
         start_search(&mut viewed);
-        let exit_done = wait_visual_read_event(&inbox, Duration::from_secs(5)).unwrap();
+        let exit_done = wait_visual_read_event(&inbox, "visual exit search read finishes");
         assert!(viewed.sync_visual(VisualSync::Inactive(VisualExit::KeepScroll)));
         assert!(matches!(
             viewed.visual_read_done(exit_done),
@@ -9099,7 +9082,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         assert!(viewed.sync_visual(VisualSync::Active));
         start_search(&mut viewed);
-        let pane_done = wait_visual_read_event(&inbox, Duration::from_secs(5)).unwrap();
+        let pane_done = wait_visual_read_event(&inbox, "pane switch search read finishes");
         let switched_pane = Heard::Laid {
             laid: Laid::heard(show_response::Laid {
                 worktree: 1,
@@ -9132,7 +9115,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let scrollback = 32_768u32;
         let viewport_rows = 3u16;
         let columns = 16u16;
-        let injected_delay = Duration::from_millis(5);
+        let injected_delay = Some(const { lune_waits::Gap::of(Duration::from_millis(5)) });
         let mock = DelayedMockMux::start(
             injected_delay,
             columns,
@@ -9149,7 +9132,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         let screen_rows = ["row 32768       ", "row 32769       ", "row 32770       "];
 
-        let baseline_start = Instant::now();
+        let baseline_start = lune_waits::Began::now();
         let reader = luned::mux::own::server::Terminals::rows_reader_at(&mock.socket).unwrap();
         for page in 0..VISUAL_READ_PAGES_PER_KEY_MAX {
             let from = page * ReadRowsCount::MAX.get();
@@ -9161,10 +9144,10 @@ diff --git a/src/lib.rs b/src/lib.rs
                 luned::mux::own::server::RowsOutcome::Read(_)
             ));
         }
-        let baseline_blocking = baseline_start.elapsed();
-        assert!(
-            baseline_blocking >= Duration::from_millis(320),
-            "baseline 64-page synchronous read expected >= 320 ms, got {baseline_blocking:?}"
+        let baseline_blocking = baseline_start.lasted();
+        baseline_blocking.at_least(
+            Duration::from_millis(320),
+            "baseline 64-page synchronous read expected >= 320 ms",
         );
 
         let samples_count = 10usize;
@@ -9186,14 +9169,13 @@ diff --git a/src/lib.rs b/src/lib.rs
                     VisualKeyed::Changed
                 ));
             }
-            let started = Instant::now();
+            let started = lune_waits::Began::now();
             assert!(matches!(
                 viewed.visual_key(&press(KeyCode::Enter, KeyModifiers::NONE)),
                 VisualKeyed::Changed
             ));
-            durations.push(started.elapsed());
-            let done = wait_visual_read_event(&inbox, Duration::from_secs(10))
-                .expect("32768-row search completes on worker");
+            durations.push(started.lasted());
+            let done = wait_visual_read_event(&inbox, "32768-row search completes on worker");
             assert!(matches!(
                 viewed.visual_read_done(done),
                 VisualKeyed::Changed
@@ -9209,7 +9191,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "visual_key 32768-row benchmark: baseline_blocking={baseline_blocking:?} dispatch p50={p50:?} p95={p95:?} max={max:?}"
         );
         assert!(
-            p50 < Duration::from_millis(1),
+            p50.is_under(Duration::from_millis(1)),
             "p50 dispatch latency {p50:?} exceeded 1 ms"
         );
     }

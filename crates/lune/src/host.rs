@@ -33723,7 +33723,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let scrollback = 600u32;
         let mock = Arc::new(crate::viewed::tests::DelayedMockMux::start(
-            Duration::from_millis(10),
+            Some(const { lune_waits::Gap::of(Duration::from_millis(10)) }),
             17,
             4,
             scrollback,
@@ -33813,15 +33813,14 @@ diff --git a/src/lib.rs b/src/lib.rs
             to_loop.send(key_event(KeyCode::Enter)).unwrap();
 
             luned::tasks::shared().block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(5),
+                lune_waits::awaited(
+                    "read_rows reached mock server",
                     mock_for_feeder.inflight_entered.notified(),
                 )
-                .await
-                .expect("read_rows reached mock server");
+                .await;
             });
 
-            mock_for_feeder.wait_show_connected(Duration::from_secs(5));
+            mock_for_feeder.wait_show_connected();
             let terminal = TerminalKey {
                 id: NonZeroU32::new(11).unwrap(),
                 made: lune_domain::mux::OwnMade::from_nanos(1),
@@ -33837,13 +33836,13 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 scrollback,
             );
-            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let () = lune_waits::heard("run_loop rendered live Event::Seen frame", &seen_rx);
 
             to_loop.send(key_event(KeyCode::Esc)).unwrap();
-            cancel_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let () = lune_waits::heard("Esc cancelled in-flight visual read", &cancel_rx);
 
             mock_for_feeder.gate.as_ref().unwrap().notify_waiters();
-            thread::sleep(Duration::from_millis(50));
+            lune_waits::apart(const { lune_waits::Gap::of(Duration::from_millis(50)) });
             done_for_feeder.store(true, std::sync::atomic::Ordering::Release);
         });
 
@@ -33864,14 +33863,8 @@ diff --git a/src/lib.rs b/src/lib.rs
             .unwrap();
         app.draw_due(&mut terminal, start).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !done.load(std::sync::atomic::Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "run_loop stalled: saw_live_frame={saw_live_frame} saw_cancelled={saw_cancelled}"
-            );
-            let wait = app.wait(Moment::now()).min(Duration::from_millis(20));
-            if let Ok(event) = inbox.recv_timeout(wait) {
+        lune_waits::eventually("run_loop handles live frame and Esc cancellation", || {
+            while let Ok(event) = inbox.try_recv() {
                 let now = Moment::now();
                 runtime.on_event(&event);
                 app.handle_with_copies(event, now);
@@ -33900,7 +33893,9 @@ diff --git a/src/lib.rs b/src/lib.rs
                 saw_cancelled = true;
                 let _ = cancel_tx.send(());
             }
-        }
+            done.load(std::sync::atomic::Ordering::Acquire)
+                .then_some(())
+        });
         feeder.join().unwrap();
 
         assert!(
