@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_diff::viewer::{
@@ -9,10 +10,14 @@ use lune_diff::viewer::{
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
     DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag,
-    ReviewFinding, ReviewMode, ReviewReport, ThreadReply, ThreadStatus,
+    ReviewFinding, ReviewMode, ReviewReport, ReviewStage, ThreadReply, ThreadStatus,
 };
 use lune_protocol::github::GitHubPullPage;
-use luned::flows::review_store::{self, LoadReviewOutcome, SavedReview, UpdateOutcome};
+use luned::Destination;
+use luned::flows::review_store::{
+    self, LoadReviewOutcome, SavedReview, SavedReviewCounts, UpdateOutcome,
+};
+pub use luned::review_findings::{ReviewMutationOp, SavedReviewSummary};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -21,8 +26,10 @@ use ratatui::widgets::Widget as _;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::brief::{self, BoxRoom};
+use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
+use crate::reach::{self, Luned, RemoteReviewError};
 use crate::sidebar::{self, ACCENT};
 
 pub const TAB: &str = "findings";
@@ -44,48 +51,35 @@ pub struct FindingCounts {
     pub filed: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReviewMutationOp {
-    EditFindingDraft { id: FindingId, draft: String },
-    PickFindingWithDraft { id: FindingId, draft: String },
-    ToggleFindingPicked { id: FindingId },
-    EditReplyDraft { id: FindingId, draft: String },
-    PickReplyWithDraft { id: FindingId, draft: String },
-    ToggleReplyPicked { id: FindingId },
-    EditDraftAck { kind: DraftAckKind, note: String },
-    ToggleDraftAckKind,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ReviewSource {
+    Local(PathBuf),
+    Remote {
+        on: Destination,
+        pr: Box<GitHubPullPage>,
+    },
 }
 
-impl ReviewMutationOp {
-    pub fn apply(&self, report: &mut ReviewReport) -> Result<(), String> {
-        match self {
-            ReviewMutationOp::EditFindingDraft { id, draft } => {
-                report.edit_finding_draft(id, draft)
-            }
-            ReviewMutationOp::PickFindingWithDraft { id, draft } => {
-                report.pick_finding_with_draft(id, draft)
-            }
-            ReviewMutationOp::ToggleFindingPicked { id } => {
-                report.toggle_finding_picked(id).map(|_| ())
-            }
-            ReviewMutationOp::EditReplyDraft { id, draft } => report.edit_reply_draft(id, draft),
-            ReviewMutationOp::PickReplyWithDraft { id, draft } => {
-                report.pick_reply_with_draft(id, draft)
-            }
-            ReviewMutationOp::ToggleReplyPicked { id } => {
-                report.toggle_reply_picked(id).map(|_| ())
-            }
-            ReviewMutationOp::EditDraftAck { kind, note } => report.edit_draft_ack(*kind, note),
-            ReviewMutationOp::ToggleDraftAckKind => {
-                let ack = report
-                    .draft_ack()
-                    .cloned()
-                    .ok_or_else(|| "no drafted ACK to update".to_owned())?;
-                let next_kind = ack.kind().toggle();
-                let note = ack.note_str().unwrap_or("").to_owned();
-                report.edit_draft_ack(next_kind, &note)
-            }
+impl ReviewSource {
+    #[must_use]
+    pub fn remote(on: Destination, pr: GitHubPullPage) -> ReviewSource {
+        ReviewSource::Remote {
+            on,
+            pr: Box::new(pr),
         }
+    }
+
+    #[must_use]
+    pub fn machine(&self) -> Machine {
+        match self {
+            ReviewSource::Local(_) => Machine::Local,
+            ReviewSource::Remote { on, .. } => Machine::Remote(on.clone()),
+        }
+    }
+
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        matches!(self, ReviewSource::Remote { .. })
     }
 }
 
@@ -118,7 +112,7 @@ pub enum ReviewMutationOrigin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewMutation {
     pub origin: ReviewMutationOrigin,
-    pub dir: PathBuf,
+    pub source: ReviewSource,
     pub head_sha: GitOid,
     pub expected_revision: u64,
     pub op: ReviewMutationOp,
@@ -127,18 +121,37 @@ pub struct ReviewMutation {
     pub keep_visible: bool,
 }
 
-pub fn execute_review_mutation(mutation: &ReviewMutation) -> Result<UpdateOutcome, String> {
-    review_store::update_review_dir(
-        &mutation.dir,
-        &mutation.head_sha,
-        mutation.expected_revision,
-        |report| mutation.op.apply(report),
-    )
+pub fn execute_review_mutation(
+    mutation: &ReviewMutation,
+    luned: Option<&Path>,
+) -> Result<UpdateOutcome, String> {
+    match &mutation.source {
+        ReviewSource::Local(dir) => review_store::update_review_dir(
+            dir,
+            &mutation.head_sha,
+            mutation.expected_revision,
+            |report| mutation.op.apply(report),
+        ),
+        ReviewSource::Remote { on, pr } => {
+            let folder = luned.ok_or_else(|| format!("could not reach {on}"))?;
+            let machine = Machine::Remote(on.clone());
+            let mut client = Luned::at_remote_review(folder, &machine, reach::ANSWER)
+                .map_err(|error| error.format_notice(on.as_str()))?;
+            client
+                .update_review_findings(
+                    pr,
+                    &mutation.head_sha,
+                    mutation.expected_revision,
+                    &mutation.op,
+                )
+                .map_err(|error| error.format_notice(on.as_str()))
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFindings {
-    pub dir: PathBuf,
+    pub source: ReviewSource,
     pub report: ReviewReport,
     pub pr_summary: Option<String>,
 }
@@ -193,7 +206,7 @@ pub fn load_review_dir(dir: &Path, expected_head: &GitOid) -> LoadOutcome {
         LoadReviewOutcome::Absent => LoadOutcome::Absent,
         LoadReviewOutcome::Loaded { report, pr_summary } => {
             LoadOutcome::Loaded(Box::new(LoadedFindings {
-                dir: dir.to_owned(),
+                source: ReviewSource::Local(dir.to_owned()),
                 report: *report,
                 pr_summary,
             }))
@@ -1050,25 +1063,41 @@ pub(crate) fn sanitize_display(text: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FindingsUnavailableReason {
+    Loading,
     NoReviewYet,
-    RemoteWorktree,
     PrUnknown,
     HeadMoved {
         reviewed_head: GitOid,
         diff_head: GitOid,
+    },
+    Unreachable {
+        machine: String,
+    },
+    DaemonTooOld {
+        machine: String,
     },
     Failed(String),
 }
 
 impl FindingsUnavailableReason {
     #[must_use]
+    pub fn from_remote_error(machine: &str, error: RemoteReviewError) -> FindingsUnavailableReason {
+        match error {
+            RemoteReviewError::Unreachable(_) => FindingsUnavailableReason::Unreachable {
+                machine: machine.to_owned(),
+            },
+            RemoteReviewError::DaemonTooOld => FindingsUnavailableReason::DaemonTooOld {
+                machine: machine.to_owned(),
+            },
+            RemoteReviewError::Failed(why) => FindingsUnavailableReason::Failed(why),
+        }
+    }
+
+    #[must_use]
     pub fn diff_banner(&self) -> Option<String> {
         match self {
+            FindingsUnavailableReason::Loading => Some("Loading review findings…".to_owned()),
             FindingsUnavailableReason::NoReviewYet => None,
-            FindingsUnavailableReason::RemoteWorktree => Some(
-                "Review findings live on the local machine; open this PR locally to view findings"
-                    .to_owned(),
-            ),
             FindingsUnavailableReason::PrUnknown => Some(
                 "PR unknown for this branch — wait for GitHub sync or press Space r h for past reviews"
                     .to_owned(),
@@ -1081,6 +1110,14 @@ impl FindingsUnavailableReason {
                 short_sha(diff_head),
                 short_sha(reviewed_head),
             )),
+            FindingsUnavailableReason::Unreachable { machine } => Some(format!(
+                "Could not reach {} to load review findings",
+                sanitize_display(machine)
+            )),
+            FindingsUnavailableReason::DaemonTooOld { machine } => Some(format!(
+                "Update Lune on {} to view review findings",
+                sanitize_display(machine)
+            )),
             FindingsUnavailableReason::Failed(error) => {
                 Some(format!("Could not load review findings: {}", sanitize_display(error)))
             }
@@ -1090,15 +1127,13 @@ impl FindingsUnavailableReason {
     #[must_use]
     pub fn pane_lines(&self) -> (&'static str, String) {
         match self {
+            FindingsUnavailableReason::Loading => (
+                "Loading review findings…",
+                "Fetching review findings in the background.".to_owned(),
+            ),
             FindingsUnavailableReason::NoReviewYet => (
                 "No review findings yet",
                 "Run Space r l to review a pull request, or Space r h to open a past review."
-                    .to_owned(),
-            ),
-            FindingsUnavailableReason::RemoteWorktree => (
-                "Findings unavailable on remote machine",
-                "Review findings are stored in the local machine's state folder. Open the PR on \
-                 the machine where the review ran."
                     .to_owned(),
             ),
             FindingsUnavailableReason::PrUnknown => (
@@ -1118,6 +1153,22 @@ impl FindingsUnavailableReason {
                     short_sha(diff_head)
                 ),
             ),
+            FindingsUnavailableReason::Unreachable { machine } => (
+                "Remote machine unreachable",
+                format!(
+                    "Could not reach {} to load review findings. Retry once the machine is back \
+                     online.",
+                    sanitize_display(machine)
+                ),
+            ),
+            FindingsUnavailableReason::DaemonTooOld { machine } => (
+                "Remote Lune is too old to serve findings",
+                format!(
+                    "{} is running an older version of Lune that does not support reading review \
+                     findings. Update Lune on that machine.",
+                    sanitize_display(machine)
+                ),
+            ),
             FindingsUnavailableReason::Failed(error) => (
                 "Could not load review findings",
                 format!(
@@ -1133,7 +1184,7 @@ impl FindingsUnavailableReason {
 pub enum FindingsSyncTarget {
     Available {
         pr: GitHubPullPage,
-        dir: PathBuf,
+        source: ReviewSource,
         head_sha: GitOid,
         worktree_head: Option<GitOid>,
     },
@@ -1164,9 +1215,9 @@ pub enum FindingsAction {
     },
     FileFollowUp {
         pr: GitHubPullPage,
-        review_dir: PathBuf,
+        source: ReviewSource,
         head_sha: GitOid,
-        finding_id: FindingId,
+        finding: Box<ReviewFinding>,
     },
 }
 
@@ -1288,7 +1339,10 @@ impl FindingsPane {
     }
 
     #[must_use]
-    pub fn pinned_refresh_source(&self, force: bool) -> Option<(GitHubPullPage, PathBuf, GitOid)> {
+    pub fn pinned_refresh_source(
+        &self,
+        force: bool,
+    ) -> Option<(GitHubPullPage, ReviewSource, GitOid)> {
         if let FindingsPaneState::Loaded(view) = &self.state
             && view.pinned_past_review
             && force
@@ -1296,7 +1350,7 @@ impl FindingsPane {
         {
             Some((
                 view.pr.clone(),
-                view.loaded.dir.clone(),
+                view.loaded.source.clone(),
                 view.loaded.report.head_sha().clone(),
             ))
         } else {
@@ -1316,7 +1370,7 @@ impl FindingsPane {
     pub fn needs_sync(
         &self,
         pr: &GitHubPullPage,
-        exact_dir: Option<&Path>,
+        exact_source: Option<&ReviewSource>,
         diff_head: Option<&GitOid>,
         force: bool,
     ) -> bool {
@@ -1334,9 +1388,9 @@ impl FindingsPane {
                 if view.pr != *pr {
                     return true;
                 }
-                match (exact_dir, diff_head) {
-                    (Some(dir), Some(head)) => {
-                        view.loaded.dir != dir || view.loaded.report.head_sha() != head
+                match (exact_source, diff_head) {
+                    (Some(source), Some(head)) => {
+                        view.loaded.source != *source || view.loaded.report.head_sha() != head
                     }
                     _ => false,
                 }
@@ -1366,6 +1420,22 @@ impl FindingsPane {
             FindingsPaneState::Unavailable(current) if *current == reason
         );
         self.state = FindingsPaneState::Unavailable(reason);
+        changed
+    }
+
+    pub fn set_loading_if_unloaded(&mut self) -> bool {
+        if matches!(&self.state, FindingsPaneState::Loaded(_)) {
+            return false;
+        }
+        self.set_unavailable(FindingsUnavailableReason::Loading)
+    }
+
+    pub fn set_loading_for_pin(&mut self) -> bool {
+        let changed = !matches!(
+            &self.state,
+            FindingsPaneState::Unavailable(FindingsUnavailableReason::Loading)
+        );
+        self.state = FindingsPaneState::Unavailable(FindingsUnavailableReason::Loading);
         changed
     }
 
@@ -1401,9 +1471,18 @@ impl FindingsPane {
         }
     }
 
+    pub fn apply_pinned_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
+        let changed = !matches!(
+            &self.state,
+            FindingsPaneState::Unavailable(current) if *current == reason
+        );
+        self.state = FindingsPaneState::Unavailable(reason);
+        changed
+    }
+
     pub fn apply_pinned_refresh(
         &mut self,
-        dir: &Path,
+        source: &ReviewSource,
         head_sha: &GitOid,
         worktree_head: Option<GitOid>,
         outcome: LoadOutcome,
@@ -1412,7 +1491,7 @@ impl FindingsPane {
             return false;
         };
         if !view.pinned_past_review
-            || view.loaded.dir != dir
+            || view.loaded.source != *source
             || view.loaded.report.head_sha() != head_sha
             || view.editor.is_some()
         {
@@ -1457,7 +1536,7 @@ impl FindingsPane {
                 return false;
             }
             if let Some(LoadOutcome::Loaded(fresh)) = outcome
-                && fresh.dir == view.loaded.dir
+                && fresh.source == view.loaded.source
                 && fresh.report.head_sha() == view.loaded.report.head_sha()
                 && *fresh != view.loaded
             {
@@ -1483,7 +1562,7 @@ impl FindingsPane {
             }
             FindingsSyncTarget::Available {
                 pr,
-                dir,
+                source,
                 head_sha,
                 worktree_head,
             } => {
@@ -1491,7 +1570,7 @@ impl FindingsPane {
                     &self.state,
                     FindingsPaneState::Loaded(view)
                         if view.pr == pr
-                            && view.loaded.dir == dir
+                            && view.loaded.source == source
                             && *view.loaded.report.head_sha() == head_sha
                 );
                 if same_source && let FindingsPaneState::Loaded(view) = &mut self.state {
@@ -1588,7 +1667,9 @@ impl FindingsPane {
         let FindingsPaneState::Loaded(view) = &mut self.state else {
             return (false, None);
         };
-        if view.loaded.dir != mutation.dir || *view.loaded.report.head_sha() != mutation.head_sha {
+        if view.loaded.source != mutation.source
+            || *view.loaded.report.head_sha() != mutation.head_sha
+        {
             return (false, None);
         }
         match outcome {
@@ -1615,19 +1696,24 @@ impl FindingsPane {
                 } else {
                     view.cursor = view.cursor.min(total - 1);
                 }
+                let (editor_msg, notice_msg) = if mutation.source.is_remote() {
+                    (
+                        "review findings changed on the remote machine and were reloaded; press Ctrl+S again to apply",
+                        "review findings changed on the remote machine; reloaded latest findings",
+                    )
+                } else {
+                    (
+                        "review.json changed on disk and was reloaded; press Ctrl+S again to apply",
+                        "review.json changed on disk; reloaded latest findings",
+                    )
+                };
                 if let Some(mut editor) = mutation.recovery_editor.clone()
                     && view.editor.is_none()
                 {
-                    editor.error = Some(
-                        "review.json changed on disk and was reloaded; press Ctrl+S again to apply"
-                            .to_owned(),
-                    );
+                    editor.error = Some(editor_msg.to_owned());
                     view.editor = Some(*editor);
                 }
-                (
-                    true,
-                    Some("review.json changed on disk; reloaded latest findings".to_owned()),
-                )
+                (true, Some(notice_msg.to_owned()))
             }
             Err(why) => {
                 if let Some(mut editor) = mutation.recovery_editor.clone()
@@ -1643,14 +1729,14 @@ impl FindingsPane {
 
     pub fn apply_external_update(
         &mut self,
-        dir: &Path,
+        source: &ReviewSource,
         report: &ReviewReport,
         pr_summary: Option<&String>,
     ) -> bool {
         let FindingsPaneState::Loaded(view) = &mut self.state else {
             return false;
         };
-        if view.loaded.dir != dir || view.loaded.report.head_sha() != report.head_sha() {
+        if view.loaded.source != *source || view.loaded.report.head_sha() != report.head_sha() {
             return false;
         }
         if view.loaded.report == *report && view.loaded.pr_summary.as_ref() == pr_summary {
@@ -1737,7 +1823,7 @@ impl FindingsPane {
                     };
                     return FindingsAction::Mutate(Box::new(ReviewMutation {
                         origin: ReviewMutationOrigin::FindingsPane,
-                        dir: view.loaded.dir.clone(),
+                        source: view.loaded.source.clone(),
                         head_sha: view.loaded.report.head_sha().clone(),
                         expected_revision: view.loaded.report.revision(),
                         op,
@@ -1860,7 +1946,7 @@ impl FindingsPane {
                     }
                     FindingsAction::Mutate(Box::new(ReviewMutation {
                         origin: ReviewMutationOrigin::FindingsPane,
-                        dir: view.loaded.dir.clone(),
+                        source: view.loaded.source.clone(),
                         head_sha: view.loaded.report.head_sha().clone(),
                         expected_revision: view.loaded.report.revision(),
                         op: ReviewMutationOp::ToggleDraftAckKind,
@@ -1884,7 +1970,7 @@ impl FindingsPane {
                     let id = reply.id().clone();
                     FindingsAction::Mutate(Box::new(ReviewMutation {
                         origin: ReviewMutationOrigin::FindingsPane,
-                        dir: view.loaded.dir.clone(),
+                        source: view.loaded.source.clone(),
                         head_sha: view.loaded.report.head_sha().clone(),
                         expected_revision: view.loaded.report.revision(),
                         op: ReviewMutationOp::ToggleReplyPicked { id },
@@ -1922,7 +2008,7 @@ impl FindingsPane {
                     let id = finding.id().clone();
                     FindingsAction::Mutate(Box::new(ReviewMutation {
                         origin: ReviewMutationOrigin::FindingsPane,
-                        dir: view.loaded.dir.clone(),
+                        source: view.loaded.source.clone(),
                         head_sha: view.loaded.report.head_sha().clone(),
                         expected_revision: view.loaded.report.revision(),
                         op: ReviewMutationOp::ToggleFindingPicked { id },
@@ -1946,7 +2032,7 @@ impl FindingsPane {
                 }
                 FindingsAction::Mutate(Box::new(ReviewMutation {
                     origin: ReviewMutationOrigin::FindingsPane,
-                    dir: view.loaded.dir.clone(),
+                    source: view.loaded.source.clone(),
                     head_sha: view.loaded.report.head_sha().clone(),
                     expected_revision: view.loaded.report.revision(),
                     op: ReviewMutationOp::ToggleDraftAckKind,
@@ -2077,14 +2163,17 @@ impl FindingsPane {
             KeyCode::Char('f') if bare => match items.get(view.cursor) {
                 Some(SelectableItem::Finding(idx)) => {
                     let finding_id = view.loaded.report.findings()[*idx].id().clone();
-                    if let Err(blocked) = view.loaded.report.check_finding_fileable(&finding_id) {
-                        return FindingsAction::Notice(blocked.message(&finding_id));
-                    }
+                    let finding = match view.loaded.report.check_finding_fileable(&finding_id) {
+                        Ok(finding) => finding.clone(),
+                        Err(blocked) => {
+                            return FindingsAction::Notice(blocked.message(&finding_id));
+                        }
+                    };
                     FindingsAction::FileFollowUp {
                         pr: view.pr.clone(),
-                        review_dir: view.loaded.dir.clone(),
+                        source: view.loaded.source.clone(),
                         head_sha: view.loaded.report.head_sha().clone(),
-                        finding_id,
+                        finding: Box::new(finding),
                     }
                 }
                 Some(SelectableItem::DraftAck | SelectableItem::ThreadReply(_)) | None => {
@@ -2773,10 +2862,57 @@ pub const fn tag_color(tag: FindingTag) -> Color {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastReview {
+    pub source: ReviewSource,
+    pub pr: GitHubPullPage,
+    pub head_sha: GitOid,
+    pub mode: ReviewMode,
+    pub summary: Option<String>,
+    pub modified: SystemTime,
+    pub counts: SavedReviewCounts,
+    pub stage: ReviewStage,
+}
+
+impl PastReview {
+    #[must_use]
+    pub fn from_local(saved: SavedReview) -> PastReview {
+        PastReview {
+            source: ReviewSource::Local(saved.dir),
+            pr: saved.pr,
+            head_sha: saved.head_sha,
+            mode: saved.mode,
+            summary: saved.summary,
+            modified: saved.modified,
+            counts: saved.counts,
+            stage: saved.stage,
+        }
+    }
+
+    #[must_use]
+    pub fn from_remote(on: Destination, saved: SavedReviewSummary) -> PastReview {
+        PastReview {
+            source: ReviewSource::remote(on, saved.pr.clone()),
+            pr: saved.pr,
+            head_sha: saved.head_sha,
+            mode: saved.mode,
+            summary: saved.summary,
+            modified: saved.modified,
+            counts: saved.counts,
+            stage: saved.stage,
+        }
+    }
+
+    #[must_use]
+    pub fn machine(&self) -> Machine {
+        self.source.machine()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PastReviewsOutcome {
     Continue,
     Close,
-    Open(Box<SavedReview>),
+    Open(Box<PastReview>),
 }
 
 #[derive(Clone, Debug)]
@@ -2784,7 +2920,7 @@ pub struct PastReviewsPicker {
     token: Option<NonZeroU64>,
     current_pr: Option<GitHubPullPage>,
     loading: bool,
-    reviews: Vec<SavedReview>,
+    reviews: Vec<PastReview>,
     cursor: usize,
     scroll: usize,
 }
@@ -2804,7 +2940,7 @@ impl PastReviewsPicker {
 
     #[cfg(test)]
     #[must_use]
-    pub fn open(mut reviews: Vec<SavedReview>, current_pr: Option<&GitHubPullPage>) -> Self {
+    pub fn open(mut reviews: Vec<PastReview>, current_pr: Option<&GitHubPullPage>) -> Self {
         if let Some(pr) = current_pr {
             reviews.sort_by_key(|review| review.pr != *pr);
         }
@@ -2829,7 +2965,7 @@ impl PastReviewsPicker {
         self.loading
     }
 
-    pub fn loaded(&mut self, mut reviews: Vec<SavedReview>) {
+    pub fn loaded(&mut self, mut reviews: Vec<PastReview>) {
         if let Some(pr) = &self.current_pr {
             reviews.sort_by_key(|review| review.pr != *pr);
         }
@@ -3305,10 +3441,16 @@ mod tests {
 
     fn sync_from_disk(pane: &mut FindingsPane, target: FindingsSyncTarget, force: bool) -> bool {
         let outcome = match &target {
-            FindingsSyncTarget::Available { dir, head_sha, .. } => {
-                Some(load_review_dir(dir, head_sha))
+            FindingsSyncTarget::Available {
+                source: ReviewSource::Local(dir),
+                head_sha,
+                ..
+            } => Some(load_review_dir(dir, head_sha)),
+            FindingsSyncTarget::Available {
+                source: ReviewSource::Remote { .. },
+                ..
             }
-            FindingsSyncTarget::Unavailable(_) => None,
+            | FindingsSyncTarget::Unavailable(_) => None,
         };
         pane.apply_sync(target, outcome, force)
     }
@@ -3316,7 +3458,7 @@ mod tests {
     fn key_and_apply_mutation(pane: &mut FindingsPane, key: &KeyEvent) -> FindingsAction {
         let action = pane.key(key);
         if let FindingsAction::Mutate(ref mutation) = action {
-            let outcome = execute_review_mutation(mutation);
+            let outcome = execute_review_mutation(mutation, None);
             let (_, notice) = pane.apply_mutation_result(mutation, outcome);
             if let Some(msg) = notice {
                 return FindingsAction::Notice(msg);
@@ -3347,7 +3489,7 @@ mod tests {
             &mut pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
-                dir: dir.path().to_path_buf(),
+                source: ReviewSource::Local(dir.path().to_path_buf()),
                 head_sha: head.clone(),
                 worktree_head: Some(head.clone()),
             },
@@ -3433,7 +3575,7 @@ mod tests {
             &mut pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
-                dir: dir.path().to_path_buf(),
+                source: ReviewSource::Local(dir.path().to_path_buf()),
                 head_sha: head,
                 worktree_head: None,
             },
@@ -3471,7 +3613,7 @@ mod tests {
         let sha_a = GitOid::parse(&"1".repeat(40)).unwrap();
         let sha_b = GitOid::parse(&"2".repeat(40)).unwrap();
 
-        let saved_other = review_store::SavedReview {
+        let saved_other = PastReview::from_local(review_store::SavedReview {
             pr: pr_other.clone(),
             head_sha: sha_a,
             dir: PathBuf::from("/tmp/other"),
@@ -3486,8 +3628,8 @@ mod tests {
                 filed: 0,
             },
             stage: lune_domain::reviews::ReviewStage::Findings,
-        };
-        let saved_current = review_store::SavedReview {
+        });
+        let saved_current = PastReview::from_local(review_store::SavedReview {
             pr: pr_current.clone(),
             head_sha: sha_b,
             dir: PathBuf::from("/tmp/current"),
@@ -3502,7 +3644,7 @@ mod tests {
                 filed: 0,
             },
             stage: lune_domain::reviews::ReviewStage::Findings,
-        };
+        });
         let mut picker =
             PastReviewsPicker::open(vec![saved_other, saved_current.clone()], Some(&pr_current));
         let outcome = picker.key(&KeyEvent::from(KeyCode::Enter));
@@ -3522,7 +3664,7 @@ mod tests {
 
         let target = FindingsSyncTarget::Available {
             pr: pr.clone(),
-            dir: dir.path().to_path_buf(),
+            source: ReviewSource::Local(dir.path().to_path_buf()),
             head_sha: head.clone(),
             worktree_head: Some(head.clone()),
         };
@@ -3540,6 +3682,38 @@ mod tests {
         assert!(pane.is_capturing_keys());
 
         for reason in [
+            FindingsUnavailableReason::Loading,
+            FindingsUnavailableReason::NoReviewYet,
+            FindingsUnavailableReason::PrUnknown,
+            FindingsUnavailableReason::HeadMoved {
+                reviewed_head: head.clone(),
+                diff_head: GitOid::parse(&"b".repeat(40)).unwrap(),
+            },
+            FindingsUnavailableReason::Unreachable {
+                machine: "box".to_owned(),
+            },
+            FindingsUnavailableReason::DaemonTooOld {
+                machine: "box".to_owned(),
+            },
+            FindingsUnavailableReason::Failed("boom".to_owned()),
+        ] {
+            let (title, body) = reason.pane_lines();
+            assert_eq!(lune_protocol::copy::has_banned_term(title), None, "{title}");
+            assert_eq!(lune_protocol::copy::has_banned_term(&body), None, "{body}");
+            assert!(!body.contains("Open the PR on the machine"), "{body}");
+            assert!(!body.contains("Space r p"), "{body}");
+            assert!(!body.contains("Space r r"), "{body}");
+            if let Some(banner) = reason.diff_banner() {
+                assert_eq!(
+                    lune_protocol::copy::has_banned_term(&banner),
+                    None,
+                    "{banner}"
+                );
+                assert!(!banner.contains("Space r p"), "{banner}");
+                assert!(!banner.contains("Space r r"), "{banner}");
+            }
+        }
+        for reason in [
             FindingsUnavailableReason::NoReviewYet,
             FindingsUnavailableReason::PrUnknown,
             FindingsUnavailableReason::HeadMoved {
@@ -3549,17 +3723,11 @@ mod tests {
             FindingsUnavailableReason::Failed("boom".to_owned()),
         ] {
             let (_, body) = reason.pane_lines();
-            assert!(!body.contains("Space r p"), "{body}");
-            assert!(!body.contains("Space r r"), "{body}");
             assert!(body.contains("Space r h"), "{body}");
-            if let Some(banner) = reason.diff_banner() {
-                assert!(!banner.contains("Space r p"), "{banner}");
-                assert!(!banner.contains("Space r r"), "{banner}");
-            }
         }
 
         let mut picker = PastReviewsPicker::open(
-            vec![review_store::SavedReview {
+            vec![PastReview::from_local(review_store::SavedReview {
                 pr,
                 head_sha: head,
                 dir: dir.path().to_path_buf(),
@@ -3574,7 +3742,7 @@ mod tests {
                     filed: 1,
                 },
                 stage: lune_domain::reviews::ReviewStage::Findings,
-            }],
+            })],
             None,
         );
         let area = Rect::new(0, 0, 100, 12);
@@ -3627,7 +3795,7 @@ mod tests {
             &mut pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
-                dir: dir.path().to_path_buf(),
+                source: ReviewSource::Local(dir.path().to_path_buf()),
                 head_sha: head.clone(),
                 worktree_head: Some(head.clone()),
             },
@@ -3656,7 +3824,7 @@ mod tests {
             &mut ack_pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
-                dir: ack_dir.path().to_path_buf(),
+                source: ReviewSource::Local(ack_dir.path().to_path_buf()),
                 head_sha: head.clone(),
                 worktree_head: Some(head),
             },
@@ -3689,7 +3857,7 @@ mod tests {
 
         let target = FindingsSyncTarget::Available {
             pr: pr.clone(),
-            dir: dir.path().to_path_buf(),
+            source: ReviewSource::Local(dir.path().to_path_buf()),
             head_sha: head.clone(),
             worktree_head: Some(head.clone()),
         };
@@ -3727,14 +3895,14 @@ mod tests {
         match action {
             FindingsAction::FileFollowUp {
                 pr: act_pr,
-                review_dir,
+                source,
                 head_sha,
-                finding_id,
+                finding,
             } => {
                 assert_eq!(act_pr, pr);
-                assert_eq!(review_dir, dir.path());
+                assert_eq!(source, ReviewSource::Local(dir.path().to_path_buf()));
                 assert_eq!(head_sha, head);
-                assert_eq!(finding_id.as_str(), "f2");
+                assert_eq!(finding.id().as_str(), "f2");
             }
             other => panic!("expected FileFollowUp, got {other:?}"),
         }
@@ -3785,7 +3953,7 @@ mod tests {
         review_store::save_review_dir(dir.path(), &report, Some("Summary")).expect("save");
         let target = FindingsSyncTarget::Available {
             pr,
-            dir: dir.path().to_path_buf(),
+            source: ReviewSource::Local(dir.path().to_path_buf()),
             head_sha: head.clone(),
             worktree_head: Some(head),
         };

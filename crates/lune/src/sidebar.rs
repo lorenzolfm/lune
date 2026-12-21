@@ -5420,6 +5420,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn is_remote_unreached(&self, destination: &luned::Destination) -> bool {
+        self.state().is_remote_unreached(destination)
+    }
+
+    #[must_use]
     pub fn home_context(&self, on: &Machine, project: ProjectId) -> Context {
         self.state().home_context(on, project)
     }
@@ -10901,6 +10906,18 @@ impl SidebarState {
 
     fn has_keys(&self) -> bool {
         self.keys == Keys::Sidebar && !self.modes.is_afloat()
+    }
+
+    fn is_remote_unreached(&self, destination: &luned::Destination) -> bool {
+        let Some(host) = self.host.as_ref() else {
+            return false;
+        };
+        let machines = machines(host, &self.shelves);
+        machines
+            .others
+            .into_iter()
+            .find(|(other, _)| other == destination)
+            .is_some_and(|(_, seen)| seen.is_err())
     }
 
     fn seen(&self, machine: &Machine) -> Option<Seen<'_>> {

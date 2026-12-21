@@ -146,16 +146,34 @@ pub fn load_prefill(state_dir: &Path, page: &PullPage) -> Option<AckPrefill> {
     let gh_page = lune_protocol::github::GitHubPullPage::of(page.clone()).ok()?;
     let (saved, report, _) =
         luned::flows::review_store::latest_loaded_review_for_pull(state_dir, &gh_page).ok()??;
+    prefill_from_report(saved.head_sha, &report)
+}
+
+fn prefill_from_report(
+    head: GitOid,
+    report: &lune_domain::reviews::ReviewReport,
+) -> Option<AckPrefill> {
     let draft_ack = report.draft_ack().filter(|ack| !ack.is_posted())?;
     let kind = match draft_ack.kind() {
         lune_domain::reviews::DraftAckKind::Ack => AckKind::Ack,
         lune_domain::reviews::DraftAckKind::UtAck => AckKind::UtAck,
     };
     Some(AckPrefill {
-        head: saved.head_sha,
+        head,
         kind,
         note: draft_ack.note_str().map(str::to_owned),
     })
+}
+
+fn load_remote_prefill(luned: &mut Luned, page: &PullPage) -> Option<AckPrefill> {
+    let gh_page = lune_protocol::github::GitHubPullPage::of(page.clone()).ok()?;
+    match luned.read_review_findings(&gh_page, None, true).ok()? {
+        luned::review_findings::ReadReviewOutcome::Loaded(loaded) => {
+            prefill_from_report(loaded.head_sha, &loaded.report)
+        }
+        luned::review_findings::ReadReviewOutcome::Absent
+        | luned::review_findings::ReadReviewOutcome::Failed(_) => None,
+    }
 }
 
 pub fn inspect(
@@ -199,10 +217,13 @@ pub fn inspect(
                     inspected
                         .and_then(InspectedAck::into_checked)
                         .map(|checked| {
-                            let prefill = state_dir
-                                .as_deref()
-                                .filter(|_| on == Machine::Local)
-                                .and_then(|dir| load_prefill(dir, inspection.page()));
+                            let prefill = if on == Machine::Local {
+                                state_dir
+                                    .as_deref()
+                                    .and_then(|dir| load_prefill(dir, inspection.page()))
+                            } else {
+                                load_remote_prefill(&mut luned, inspection.page())
+                            };
                             (checked, prefill)
                         })
                 }

@@ -1072,6 +1072,50 @@ impl Shared {
         .await
     }
 
+    pub async fn read_review_findings(
+        &self,
+        answer: Answer,
+        request: api::ReadReviewFindingsRequest,
+    ) -> Result<api::ReadReviewFindingsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.read_review_findings(request).await
+        })
+        .await
+    }
+
+    pub async fn update_review_findings(
+        &self,
+        answer: Answer,
+        request: api::UpdateReviewFindingsRequest,
+    ) -> Result<api::UpdateReviewFindingsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_review_findings(request).await
+        })
+        .await
+    }
+
+    pub async fn record_review_finding_issue(
+        &self,
+        answer: Answer,
+        request: api::RecordReviewFindingIssueRequest,
+    ) -> Result<api::RecordReviewFindingIssueResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.record_review_finding_issue(request).await
+        })
+        .await
+    }
+
+    pub async fn list_saved_reviews(
+        &self,
+        answer: Answer,
+        request: api::ListSavedReviewsRequest,
+    ) -> Result<api::ListSavedReviewsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_saved_reviews(request).await
+        })
+        .await
+    }
+
     pub async fn start_orchestrator(
         &self,
         answer: Answer,
@@ -2895,6 +2939,34 @@ mod tests {
             &self,
             _: GrpcRequest<api::DumpTerminalRequest>,
         ) -> Result<GrpcResponse<api::DumpTerminalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn read_review_findings(
+            &self,
+            _: GrpcRequest<api::ReadReviewFindingsRequest>,
+        ) -> Result<GrpcResponse<api::ReadReviewFindingsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_review_findings(
+            &self,
+            _: GrpcRequest<api::UpdateReviewFindingsRequest>,
+        ) -> Result<GrpcResponse<api::UpdateReviewFindingsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn record_review_finding_issue(
+            &self,
+            _: GrpcRequest<api::RecordReviewFindingIssueRequest>,
+        ) -> Result<GrpcResponse<api::RecordReviewFindingIssueResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_saved_reviews(
+            &self,
+            _: GrpcRequest<api::ListSavedReviewsRequest>,
+        ) -> Result<GrpcResponse<api::ListSavedReviewsResponse>, Status> {
             Err(unserved())
         }
 
