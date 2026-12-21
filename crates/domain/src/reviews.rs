@@ -2759,10 +2759,11 @@ impl ReviewReport {
 
     fn is_item_in_pending_post(&self, kind: PendingPostItemKind, id: &FindingId) -> bool {
         self.pending_post.as_ref().is_some_and(|pending| {
-            let ids = match kind {
-                PendingPostItemKind::Finding => pending.finding_ids(),
-                PendingPostItemKind::Reply => pending.reply_ids(),
+            let (ids, ids_max) = match kind {
+                PendingPostItemKind::Finding => (pending.finding_ids(), FINDINGS_MAX),
+                PendingPostItemKind::Reply => (pending.reply_ids(), THREAD_REPLIES_MAX),
             };
+            assert!(ids.len() <= ids_max);
             ids.iter().any(|pending_id| pending_id == id)
         })
     }
@@ -2942,16 +2943,26 @@ impl ReviewReport {
         Ok(())
     }
 
-    fn editable_finding_index(&self, id: &FindingId, action: &str) -> Result<usize, String> {
+    fn editable_finding_index(
+        &self,
+        id: &FindingId,
+        action: PendingPostBlockedAction,
+    ) -> Result<usize, String> {
+        assert!(self.findings.len() <= FINDINGS_MAX);
         if self.is_item_in_pending_post(PendingPostItemKind::Finding, id) {
             return Err(format!(
-                "finding {id}: cannot {action} while a review post is pending verification"
+                "finding {id}: cannot {} while a review post is pending verification",
+                action.phrase()
             ));
         }
-        self.findings
+        let index = self
+            .findings
             .iter()
             .position(|finding| finding.id == *id)
-            .ok_or_else(|| format!("finding {id}: not found"))
+            .ok_or_else(|| format!("finding {id}: not found"))?;
+        assert!(index < self.findings.len());
+        assert_eq!(self.findings[index].id, *id);
+        Ok(index)
     }
 
     fn mutate_finding_draft(
@@ -2959,10 +2970,15 @@ impl ReviewReport {
         id: &FindingId,
         mutate: impl FnOnce(&mut ReviewFinding, ReviewMode) -> Result<(), String>,
     ) -> Result<(), String> {
-        let index = self.editable_finding_index(id, "edit")?;
+        let index = self.editable_finding_index(id, PendingPostBlockedAction::Edit)?;
         let mut candidate = self.findings[index].clone();
         mutate(&mut candidate, self.mode)?;
-        self.check_text_budget(BudgetReplacement::Finding(index, &candidate))?;
+        assert_eq!(candidate.id, *id);
+        assert!(candidate.is_edited());
+        self.check_text_budget(BudgetReplacement::Finding {
+            index,
+            candidate: &candidate,
+        })?;
         self.findings[index] = candidate;
         Ok(())
     }
@@ -2972,7 +2988,7 @@ impl ReviewReport {
     }
 
     pub fn toggle_finding_picked(&mut self, id: &FindingId) -> Result<bool, String> {
-        let index = self.editable_finding_index(id, "change picked state")?;
+        let index = self.editable_finding_index(id, PendingPostBlockedAction::ChangePickedState)?;
         self.findings[index].toggle_picked(self.mode)
     }
 
@@ -2981,7 +2997,7 @@ impl ReviewReport {
     }
 
     pub fn set_finding_picked(&mut self, id: &FindingId, picked: bool) -> Result<(), String> {
-        let index = self.editable_finding_index(id, "change picked state")?;
+        let index = self.editable_finding_index(id, PendingPostBlockedAction::ChangePickedState)?;
         self.findings[index].set_picked(picked, self.mode)
     }
 
@@ -2995,7 +3011,10 @@ impl ReviewReport {
             .expect("check_finding_fileable confirmed finding exists");
         let mut candidate = self.findings[index].clone();
         candidate.mark_filed(link)?;
-        self.check_text_budget(BudgetReplacement::Finding(index, &candidate))?;
+        self.check_text_budget(BudgetReplacement::Finding {
+            index,
+            candidate: &candidate,
+        })?;
         self.findings[index] = candidate;
         assert!(self.findings[index].is_filed());
         assert_eq!(self.findings[index].tag(), FindingTag::FollowUp);
@@ -3057,16 +3076,26 @@ impl ReviewReport {
         Ok(updated)
     }
 
-    fn editable_reply_index(&self, id: &FindingId, action: &str) -> Result<usize, String> {
+    fn editable_reply_index(
+        &self,
+        id: &FindingId,
+        action: PendingPostBlockedAction,
+    ) -> Result<usize, String> {
+        assert!(self.thread_replies.len() <= THREAD_REPLIES_MAX);
         if self.is_item_in_pending_post(PendingPostItemKind::Reply, id) {
             return Err(format!(
-                "reply {id}: cannot {action} while a review post is pending verification"
+                "reply {id}: cannot {} while a review post is pending verification",
+                action.phrase()
             ));
         }
-        self.thread_replies
+        let index = self
+            .thread_replies
             .iter()
             .position(|reply| reply.id == *id)
-            .ok_or_else(|| format!("reply {id}: not found"))
+            .ok_or_else(|| format!("reply {id}: not found"))?;
+        assert!(index < self.thread_replies.len());
+        assert_eq!(self.thread_replies[index].id, *id);
+        Ok(index)
     }
 
     fn mutate_reply_draft(
@@ -3074,10 +3103,15 @@ impl ReviewReport {
         id: &FindingId,
         mutate: impl FnOnce(&mut ThreadReply) -> Result<(), String>,
     ) -> Result<(), String> {
-        let index = self.editable_reply_index(id, "edit")?;
+        let index = self.editable_reply_index(id, PendingPostBlockedAction::Edit)?;
         let mut candidate = self.thread_replies[index].clone();
         mutate(&mut candidate)?;
-        self.check_text_budget(BudgetReplacement::Reply(index, &candidate))?;
+        assert_eq!(candidate.id, *id);
+        assert!(candidate.is_edited());
+        self.check_text_budget(BudgetReplacement::Reply {
+            index,
+            candidate: &candidate,
+        })?;
         self.thread_replies[index] = candidate;
         Ok(())
     }
@@ -3087,7 +3121,7 @@ impl ReviewReport {
     }
 
     pub fn toggle_reply_picked(&mut self, id: &FindingId) -> Result<bool, String> {
-        let index = self.editable_reply_index(id, "change picked state")?;
+        let index = self.editable_reply_index(id, PendingPostBlockedAction::ChangePickedState)?;
         self.thread_replies[index].toggle_picked()
     }
 
@@ -3482,10 +3516,31 @@ enum PendingPostItemKind {
 }
 
 #[derive(Clone, Copy)]
+enum PendingPostBlockedAction {
+    Edit,
+    ChangePickedState,
+}
+
+impl PendingPostBlockedAction {
+    const fn phrase(self) -> &'static str {
+        match self {
+            PendingPostBlockedAction::Edit => "edit",
+            PendingPostBlockedAction::ChangePickedState => "change picked state",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum BudgetReplacement<'a> {
     None,
-    Finding(usize, &'a ReviewFinding),
-    Reply(usize, &'a ThreadReply),
+    Finding {
+        index: usize,
+        candidate: &'a ReviewFinding,
+    },
+    Reply {
+        index: usize,
+        candidate: &'a ThreadReply,
+    },
 }
 
 fn check_report_text_budget(
@@ -3495,35 +3550,46 @@ fn check_report_text_budget(
     draft_ack: Option<&DraftAck>,
     replacement: BudgetReplacement<'_>,
 ) -> Result<(), String> {
+    assert!(findings.len() <= FINDINGS_MAX);
+    assert!(thread_replies.len() <= THREAD_REPLIES_MAX);
+    let (replaced_finding, replaced_reply) = match replacement {
+        BudgetReplacement::None => (None, None),
+        BudgetReplacement::Finding { index, candidate } => {
+            assert!(index < findings.len());
+            assert_eq!(findings[index].id, candidate.id);
+            (Some((index, candidate)), None)
+        }
+        BudgetReplacement::Reply { index, candidate } => {
+            assert!(index < thread_replies.len());
+            assert_eq!(thread_replies[index].id, candidate.id);
+            (None, Some((index, candidate)))
+        }
+    };
     let mut total_text_bytes = summary.map_or(0, |text| text.as_str().len());
-    for (idx, finding) in findings.iter().enumerate() {
-        let bytes = match replacement {
-            BudgetReplacement::Finding(replace_index, candidate) if idx == replace_index => {
-                candidate.text_bytes()
-            }
-            _ => finding.text_bytes(),
+    for (index, finding) in findings.iter().enumerate() {
+        let item = match replaced_finding {
+            Some((replace_index, candidate)) if index == replace_index => candidate,
+            Some(_) | None => finding,
         };
-        total_text_bytes = total_text_bytes.saturating_add(bytes);
+        total_text_bytes = total_text_bytes.saturating_add(item.text_bytes());
     }
-    for (idx, reply) in thread_replies.iter().enumerate() {
-        let bytes = match replacement {
-            BudgetReplacement::Reply(replace_index, candidate) if idx == replace_index => {
-                candidate.text_bytes()
-            }
-            _ => reply.text_bytes(),
+    for (index, reply) in thread_replies.iter().enumerate() {
+        let item = match replaced_reply {
+            Some((replace_index, candidate)) if index == replace_index => candidate,
+            Some(_) | None => reply,
         };
-        total_text_bytes = total_text_bytes.saturating_add(bytes);
+        total_text_bytes = total_text_bytes.saturating_add(item.text_bytes());
     }
     if let Some(ack) = draft_ack {
         total_text_bytes = total_text_bytes.saturating_add(ack.text_bytes());
     }
-    if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
-        return Err(format!(
+    if total_text_bytes <= REPORT_TEXT_BYTES_TOTAL_MAX {
+        Ok(())
+    } else {
+        Err(format!(
             "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
-        ));
+        ))
     }
-    assert!(total_text_bytes <= REPORT_TEXT_BYTES_TOTAL_MAX);
-    Ok(())
 }
 
 fn validate_report_parts(
@@ -4954,10 +5020,9 @@ mod tests {
         let mut used = findings[0]
             .text_bytes()
             .saturating_add(target_reply.text_bytes());
-        let mut idx = 0usize;
-        loop {
+        for filler_index in 0..FINDINGS_MAX {
             let filler = make_finding(
-                &format!("f{idx}"),
+                &format!("f{filler_index}"),
                 FindingTag::Comment,
                 FINDING_BODY_BYTES_MAX,
                 true,
@@ -4967,15 +5032,16 @@ mod tests {
             }
             used = used.saturating_add(filler.text_bytes());
             findings.push(filler);
-            idx += 1;
         }
+        assert!(findings.len() < FINDINGS_MAX);
+        let headroom = 10usize;
         let overhead = make_finding("pad", FindingTag::Comment, 1, true)
             .text_bytes()
             .saturating_sub(1);
         let remaining = REPORT_TEXT_BYTES_TOTAL_MAX.saturating_sub(used);
         let pad_body = remaining
             .saturating_sub(overhead)
-            .saturating_sub(10)
+            .saturating_sub(headroom)
             .min(FINDING_BODY_BYTES_MAX);
         assert!(pad_body > 0);
         findings.push(make_finding("pad", FindingTag::Comment, pad_body, true));
@@ -4996,7 +5062,24 @@ mod tests {
 
         let target_id = FindingId::parse("target").unwrap();
         let reply_id = FindingId::parse("r1").unwrap();
+        let exact_fit_draft = "b".repeat(1 + headroom);
+        let one_byte_over_draft = "b".repeat(1 + headroom + 1);
         let oversized_draft = "b".repeat(100);
+
+        let err = report
+            .edit_finding_draft(&target_id, &one_byte_over_draft)
+            .unwrap_err();
+        assert!(err.contains("total payload limit"), "{err}");
+        assert_eq!(report.finding(&target_id).unwrap().body_str(), Some("a"));
+
+        report
+            .edit_finding_draft(&target_id, &exact_fit_draft)
+            .unwrap();
+        assert_eq!(
+            report.finding(&target_id).unwrap().body_str(),
+            Some(exact_fit_draft.as_str())
+        );
+        report.edit_finding_draft(&target_id, "a").unwrap();
 
         let err = report
             .edit_finding_draft(&target_id, &oversized_draft)
@@ -5014,6 +5097,21 @@ mod tests {
         let err = report.mark_finding_filed(&target_id, link).unwrap_err();
         assert!(err.contains("total payload limit"), "{err}");
         assert!(!report.finding(&target_id).unwrap().is_filed());
+
+        let err = report
+            .edit_reply_draft(&reply_id, &one_byte_over_draft)
+            .unwrap_err();
+        assert!(err.contains("total payload limit"), "{err}");
+        assert_eq!(report.thread_replies()[0].body_str(), Some("x"));
+
+        report
+            .edit_reply_draft(&reply_id, &exact_fit_draft)
+            .unwrap();
+        assert_eq!(
+            report.thread_replies()[0].body_str(),
+            Some(exact_fit_draft.as_str())
+        );
+        report.edit_reply_draft(&reply_id, "x").unwrap();
 
         let err = report
             .edit_reply_draft(&reply_id, &oversized_draft)
