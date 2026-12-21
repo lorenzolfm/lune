@@ -126,7 +126,7 @@ fn valid_line() -> api::Line {
 
 fn valid_terminal(id: u32, running: bool) -> api::Terminal {
     let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let (statuses, running_statuses, ended_statuses) = if running {
+    let (running_statuses, ended_statuses) = if running {
         let parsed = ProgramStatuses::new(
             Some(ProgramStatus {
                 phase: ProgramPhase::Working {
@@ -150,8 +150,7 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
             }],
         )
         .unwrap();
-        let said = parsed.to_mux();
-        (said.clone(), said, None)
+        (parsed.to_mux(), None)
     } else {
         let parsed = EndedProgramStatuses::new(
             Some(EndedProgramStatus {
@@ -175,7 +174,7 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
             }],
         )
         .unwrap();
-        (parsed.to_mux(), None, parsed.to_ended_mux())
+        (None, parsed.to_ended_mux())
     };
     let program = if running {
         let resume = ResumeRecord::new(
@@ -226,7 +225,6 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
         title: "shell".to_owned(),
         cwd: "/tmp".to_owned(),
         program: Some(program),
-        statuses,
     }
 }
 

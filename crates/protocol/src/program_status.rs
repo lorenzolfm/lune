@@ -573,17 +573,6 @@ impl EndedProgramStatus {
     }
 
     #[must_use]
-    pub fn to_mux(&self) -> mux::ProgramStatus {
-        let phase: ProgramPhase = self.phase.clone().into();
-        mux::ProgramStatus {
-            phase: Some(phase.to_mux()),
-            app: self.app.clone().map(String::from),
-            title: self.title.clone().map(String::from),
-            at: self.at.map(Into::into),
-        }
-    }
-
-    #[must_use]
     pub fn to_ended_mux(&self) -> mux::EndedProgramStatus {
         mux::EndedProgramStatus {
             phase: Some(self.phase.to_ended_mux()),
@@ -656,24 +645,6 @@ impl EndedProgramStatuses {
     #[must_use]
     pub fn children(&self) -> &[EndedChildProgramStatus] {
         &self.children
-    }
-
-    #[must_use]
-    pub fn to_mux(&self) -> Option<mux::ProgramStatuses> {
-        if self.root.is_none() && self.children.is_empty() {
-            return None;
-        }
-        Some(mux::ProgramStatuses {
-            root: self.root.as_ref().map(EndedProgramStatus::to_mux),
-            children: self
-                .children
-                .iter()
-                .map(|child| mux::ChildProgramStatus {
-                    id: child.id.as_str().to_owned(),
-                    status: Some(child.status.to_mux()),
-                })
-                .collect(),
-        })
     }
 
     #[must_use]
@@ -755,41 +726,6 @@ impl EndedProgramStatuses {
                 warnings.push(format!(
                     "terminal {terminal_id}'s ended child program status {:?} came twice",
                     id.as_str()
-                ));
-            }
-        }
-        Ok((EndedProgramStatuses { root, children }, warnings))
-    }
-
-    pub fn of_mux(
-        raw: Option<mux::ProgramStatuses>,
-        terminal_id: u32,
-    ) -> Result<(Self, Vec<String>), String> {
-        let (parsed, mut warnings) = ProgramStatuses::of_mux(raw, terminal_id)?;
-        let root = match parsed.root {
-            Some(status) => {
-                if let Some(ended) = EndedProgramStatus::from_status(status) {
-                    Some(ended)
-                } else {
-                    warnings.push(format!(
-                        "terminal {terminal_id}'s ended root program status is non-terminal"
-                    ));
-                    None
-                }
-            }
-            None => None,
-        };
-        let mut children = Vec::with_capacity(parsed.children.len());
-        for child in parsed.children {
-            if let Some(status) = EndedProgramStatus::from_status(child.status) {
-                children.push(EndedChildProgramStatus {
-                    id: child.id,
-                    status,
-                });
-            } else {
-                warnings.push(format!(
-                    "terminal {terminal_id}'s ended child program status {:?} is non-terminal",
-                    child.id.as_str()
                 ));
             }
         }

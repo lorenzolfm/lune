@@ -904,6 +904,10 @@ mod model {
         child.encoded_len().saturating_add(16)
     }
 
+    fn ended_child_bytes(child: &api::EndedChildProgramStatus) -> usize {
+        child.encoded_len().saturating_add(16)
+    }
+
     fn record_bytes(record: &api::ResumeRecord) -> usize {
         record.encoded_len().saturating_add(16)
     }
@@ -911,6 +915,12 @@ mod model {
     fn children_bytes_of(statuses: Option<&api::ProgramStatuses>) -> usize {
         statuses.map_or(0, |statuses| {
             statuses.children.iter().map(child_bytes).sum()
+        })
+    }
+
+    fn ended_children_bytes_of(statuses: Option<&api::EndedProgramStatuses>) -> usize {
+        statuses.map_or(0, |statuses| {
+            statuses.children.iter().map(ended_child_bytes).sum()
         })
     }
 
@@ -979,10 +989,7 @@ mod model {
             *was = statuses;
             let said_statuses = normalize_statuses(was.to_mux());
             self.terminal.children_bytes = children_bytes_of(said_statuses.as_ref());
-            said_running(&mut self.terminal.said)
-                .statuses
-                .clone_from(&said_statuses);
-            self.terminal.said.statuses = said_statuses;
+            said_running(&mut self.terminal.said).statuses = said_statuses;
             self.modified = true;
         }
 
@@ -1042,7 +1049,6 @@ mod model {
                     viewers: 0,
                     last_input_at: None,
                 })),
-                statuses: None,
             };
             Terminal {
                 key,
@@ -1081,7 +1087,7 @@ mod model {
         }
 
         fn rebuild_said(&mut self) {
-            let (program, statuses, resumes_cost) = match &self.program {
+            let (program, children_cost, resumes_cost) = match &self.program {
                 Program::Runs {
                     pid,
                     foreground,
@@ -1097,26 +1103,27 @@ mod model {
                     let resumes = resumes.as_deref().map(TerminalResumes::to_mux);
                     let resumes_cost = resumes_bytes_of(resumes.as_ref());
                     let said_statuses = normalize_statuses(statuses.to_mux());
+                    let children_cost = children_bytes_of(said_statuses.as_ref());
                     let last_input_at = last_input_at.map(Into::into);
                     let program = api::terminal::Program::Runs(api::Running {
                         pid: pid.get(),
                         foreground,
                         ran,
                         resumes,
-                        statuses: said_statuses.clone(),
+                        statuses: said_statuses,
                         viewers: *viewers,
                         last_input_at,
                     });
-                    (program, said_statuses, resumes_cost)
+                    (program, children_cost, resumes_cost)
                 }
                 Program::Ended { exit, statuses } => {
                     let mut ended = exit.said();
                     ended.statuses = normalize_ended_statuses(statuses.to_ended_mux());
-                    let said_statuses = normalize_statuses(statuses.to_mux());
-                    (api::terminal::Program::Ended(ended), said_statuses, 0)
+                    let children_cost = ended_children_bytes_of(ended.statuses.as_ref());
+                    (api::terminal::Program::Ended(ended), children_cost, 0)
                 }
             };
-            self.children_bytes = children_bytes_of(statuses.as_ref());
+            self.children_bytes = children_cost;
             self.resumes_bytes = resumes_cost;
             self.said = api::Terminal {
                 key: Some(self.key.said()),
@@ -1125,7 +1132,6 @@ mod model {
                 title: self.title.clone(),
                 cwd: self.cwd.as_str().to_owned(),
                 program: Some(program),
-                statuses,
             };
         }
     }
@@ -1598,7 +1604,7 @@ mod model {
         }
 
         fn is_bounded(&self) -> bool {
-            self.total_children_bytes > LISTING_CHILDREN_BUDGET
+            self.total_children_bytes > LISTING_CHILDREN_BYTES_MAX
                 || self.total_resumes_bytes > LISTING_RESUMES_BYTES_MAX
         }
 
@@ -1608,8 +1614,8 @@ mod model {
                 .map(|(_, terminal)| terminal.said.clone())
                 .collect();
             assert!(terminals.len() <= TERMINALS_MAX);
-            if self.total_children_bytes > LISTING_CHILDREN_BUDGET {
-                bound_listing_children(&mut terminals, LISTING_CHILDREN_BUDGET);
+            if self.total_children_bytes > LISTING_CHILDREN_BYTES_MAX {
+                bound_listing_children(&mut terminals, LISTING_CHILDREN_BYTES_MAX);
             }
             if self.total_resumes_bytes > LISTING_RESUMES_BYTES_MAX {
                 bound_listing_resumes(&mut terminals, LISTING_RESUMES_BYTES_MAX);
@@ -1618,35 +1624,24 @@ mod model {
         }
     }
 
-    const LISTING_CHILDREN_DUAL_WRITE_COPIES: usize = 2;
-
-    const LISTING_CHILDREN_BUDGET: usize =
-        LISTING_CHILDREN_BYTES_MAX / LISTING_CHILDREN_DUAL_WRITE_COPIES;
-
     pub(super) fn bound_listing_children(terminals: &mut [api::Terminal], budget: usize) {
-        bound_fair(
-            terminals,
-            |terminal| {
-                terminal
+        let mut costs: Vec<Option<Vec<usize>>> = terminals
+            .iter()
+            .map(|terminal| match &terminal.program {
+                Some(api::terminal::Program::Runs(runs)) => runs
                     .statuses
-                    .as_mut()
-                    .map(|statuses| &mut statuses.children)
-            },
-            child_bytes,
-            budget,
-        );
-        for terminal in terminals {
-            let kept_children = terminal
-                .statuses
-                .as_ref()
-                .map_or(0, |statuses| statuses.children.len());
-            if terminal
-                .statuses
-                .as_ref()
-                .is_some_and(|statuses| statuses.root.is_none() && statuses.children.is_empty())
-            {
-                terminal.statuses = None;
-            }
+                    .as_ref()
+                    .map(|statuses| statuses.children.iter().map(child_bytes).collect()),
+                Some(api::terminal::Program::Ended(exit)) => exit
+                    .statuses
+                    .as_ref()
+                    .map(|statuses| statuses.children.iter().map(ended_child_bytes).collect()),
+                None => None,
+            })
+            .collect();
+        bound_fair(&mut costs, Option::as_mut, |cost| *cost, budget);
+        for (terminal, kept) in terminals.iter_mut().zip(costs) {
+            let kept_children = kept.map_or(0, |costs| costs.len());
             match &mut terminal.program {
                 Some(api::terminal::Program::Runs(runs)) => {
                     if let Some(statuses) = &mut runs.statuses {
@@ -2371,7 +2366,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn listing_children_are_fair_bounded_across_legacy_and_scoped_statuses() {
+    fn listing_children_are_fair_bounded_across_running_and_ended_statuses() {
         let make_running_child = |id: &str| api::ChildProgramStatus {
             id: id.to_owned(),
             status: Some(api::ProgramStatus {
@@ -2410,14 +2405,6 @@ pub(crate) mod tests {
             title: None,
             at: None,
         };
-        let ended_legacy_root = api::ProgramStatus {
-            phase: Some(api::program_status::Phase::Done(api::ProgramStatusDone {
-                message: None,
-            })),
-            app: None,
-            title: None,
-            at: None,
-        };
         let make_running = |id: u32, with_root: bool, child_ids: &[&str]| {
             let statuses = api::ProgramStatuses {
                 root: with_root.then(|| running_root.clone()),
@@ -2433,11 +2420,10 @@ pub(crate) mod tests {
                     foreground: None,
                     ran: None,
                     resumes: None,
-                    statuses: Some(statuses.clone()),
+                    statuses: Some(statuses),
                     viewers: 0,
                     last_input_at: None,
                 })),
-                statuses: Some(statuses),
                 ..api::Terminal::default()
             }
         };
@@ -2450,13 +2436,6 @@ pub(crate) mod tests {
                     children: child_ids.iter().map(|cid| make_ended_child(cid)).collect(),
                 }),
             })),
-            statuses: Some(api::ProgramStatuses {
-                root: with_root.then(|| ended_legacy_root.clone()),
-                children: child_ids
-                    .iter()
-                    .map(|cid| make_running_child(cid))
-                    .collect(),
-            }),
             ..api::Terminal::default()
         };
 
@@ -2473,55 +2452,27 @@ pub(crate) mod tests {
         ];
 
         bound_listing_children(&mut terminals, unit_cost * 5);
-        let summary = |terminals: &[api::Terminal]| -> Vec<(Option<usize>, Option<usize>)> {
+        let summary = |terminals: &[api::Terminal]| -> Vec<Option<usize>> {
             terminals
                 .iter()
-                .map(|t| {
-                    let legacy = t.statuses.as_ref().map(|s| s.children.len());
-                    let scoped = match t.program.as_ref() {
-                        Some(api::terminal::Program::Runs(r)) => {
-                            r.statuses.as_ref().map(|s| s.children.len())
-                        }
-                        Some(api::terminal::Program::Ended(e)) => {
-                            e.statuses.as_ref().map(|s| s.children.len())
-                        }
-                        None => None,
-                    };
-                    (legacy, scoped)
+                .map(|t| match t.program.as_ref() {
+                    Some(api::terminal::Program::Runs(r)) => {
+                        r.statuses.as_ref().map(|s| s.children.len())
+                    }
+                    Some(api::terminal::Program::Ended(e)) => {
+                        e.statuses.as_ref().map(|s| s.children.len())
+                    }
+                    None => None,
                 })
                 .collect()
         };
-        assert_eq!(
-            summary(&terminals),
-            [
-                (Some(2), Some(2)),
-                (Some(1), Some(1)),
-                (Some(1), Some(1)),
-                (Some(1), Some(1)),
-            ]
-        );
+        assert_eq!(summary(&terminals), [Some(2), Some(1), Some(1), Some(1)]);
 
         bound_listing_children(&mut terminals, unit_cost * 2);
-        assert_eq!(
-            summary(&terminals),
-            [
-                (Some(1), Some(1)),
-                (Some(1), Some(1)),
-                (None, None),
-                (None, None),
-            ]
-        );
+        assert_eq!(summary(&terminals), [Some(1), Some(1), None, None]);
 
         bound_listing_children(&mut terminals, 0);
-        assert_eq!(
-            summary(&terminals),
-            [
-                (Some(0), Some(0)),
-                (Some(0), Some(0)),
-                (None, None),
-                (None, None),
-            ]
-        );
+        assert_eq!(summary(&terminals), [Some(0), Some(0), None, None]);
     }
 
     #[test]
@@ -2730,10 +2681,12 @@ pub(crate) mod tests {
         assert_eq!(listing.terminals.len(), count);
         assert_eq!(listing.terminals[5].title, "updated");
         assert_eq!(
-            listing.terminals[5]
-                .statuses
-                .as_ref()
-                .map(|s| s.children.len()),
+            match listing.terminals[5].program.as_ref() {
+                Some(api::terminal::Program::Runs(runs)) => {
+                    runs.statuses.as_ref().map(|s| s.children.len())
+                }
+                _ => None,
+            },
             Some(1)
         );
 
@@ -2804,8 +2757,15 @@ pub(crate) mod tests {
     }
 
     fn children_listed(listing: &Listing) -> Vec<&api::ChildProgramStatus> {
-        let statuses = listing.terminals.iter().filter_map(|t| t.statuses.as_ref());
-        statuses.flat_map(|statuses| &statuses.children).collect()
+        listing
+            .terminals
+            .iter()
+            .filter_map(|t| match t.program.as_ref() {
+                Some(api::terminal::Program::Runs(runs)) => runs.statuses.as_ref(),
+                Some(api::terminal::Program::Ended(_)) | None => None,
+            })
+            .flat_map(|statuses| &statuses.children)
+            .collect()
     }
 
     fn resumes_listed(listing: &Listing) -> Vec<&api::ResumeRecord> {
@@ -2889,7 +2849,8 @@ pub(crate) mod tests {
         let kept = children_listed(&bounded);
         assert!(kept.len() < all);
         let bytes: usize = kept.iter().map(|child| child.encoded_len() + 16).sum();
-        assert!(bytes <= LISTING_CHILDREN_BYTES_MAX / 2);
+        assert!(bytes > LISTING_CHILDREN_BYTES_MAX / 2);
+        assert!(bytes <= LISTING_CHILDREN_BYTES_MAX);
         change_each_way_past_the_budget(&mux, &wake, placed[0].0);
 
         let last = placed.last().unwrap().0;

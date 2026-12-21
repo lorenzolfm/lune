@@ -194,7 +194,8 @@ message Terminal {
     Running runs = 6;
     Exit ended = 7;
   }
-  ProgramStatuses statuses = 8;
+  reserved 8;
+  reserved "statuses";
   reserved 9;
   reserved "tty";
 }
