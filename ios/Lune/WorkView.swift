@@ -16,11 +16,17 @@ struct WorkView: View {
         case loading
         case failed(String)
 
+        var isLoading: Bool { if case .loading = self { true } else { false } }
         var failure: String? { if case .failed(let why) = self { why } else { nil } }
     }
 
     private var hasSelectableItems: Bool {
         listing?.hasSelectableItems == true
+    }
+
+    private var searchAnnouncement: Spoken? {
+        guard let listing, listing.hasSelectableItems else { return nil }
+        return listing.filtered(by: searchText)?.searchSpoken
     }
 
     var body: some View {
@@ -59,6 +65,12 @@ struct WorkView: View {
                 )
             }
             .announce(request.failure.map(Spoken.error))
+            .announce(
+                listing == nil && request.isLoading
+                    ? Spoken("Loading issues and pull requests", .low) : nil,
+                settles: AnnouncementBus.busySettle
+            )
+            .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle)
             .refreshable { await load() }
             .task { await load() }
     }

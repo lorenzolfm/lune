@@ -95,7 +95,8 @@ private struct InboxList: View {
     @Environment(Luned.self) private var luned
 
     var body: some View {
-        let away = model.machines.filter { !$0.reached.isReached && shows($0.name) }
+        let shownMachines = model.machines.filter { shows($0.name) }
+        let away = shownMachines.filter { !$0.reached.isReached }
         let needs = model.needs.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
@@ -148,6 +149,7 @@ private struct InboxList: View {
             }
         }
         .refreshable { await luned.refresh() }
+        .announceOfflineMachines(shownMachines)
     }
 
     private func row(_ agent: Agent, showProject: Bool) -> some View {

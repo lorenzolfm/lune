@@ -26,6 +26,7 @@ struct Spoken: Equatable {
         AccessibilityNotification.Announcement(words).post()
     }
 
+    static let cancelled = Spoken("Cancelled")
     static let markingNeedDone = Spoken("Marking done…", .low)
     static let markedNeedDone = Spoken("Marked done")
 
@@ -75,6 +76,57 @@ struct Spoken: Equatable {
     static func clearedOvernightOrders(on machine: String) -> Spoken {
         Spoken("Cleared orders on \(machine)")
     }
+
+    static func addedMachine(_ host: String) -> Spoken {
+        Spoken("Added \(host)")
+    }
+
+    static func removedMachines(_ removal: MachineRemoval) -> Spoken {
+        switch removal.targets {
+        case .single(let host):
+            return Spoken("Removed \(host)")
+        case .multiple(let first, let second, let rest):
+            let hosts = [first, second] + rest
+            return Spoken("Removed \(hosts.count) machines: \(hosts.joined(separator: ", "))")
+        }
+    }
+
+    static func movedMachine(_ host: String, to position: Int, of total: Int) -> Spoken {
+        precondition(position >= 1 && position <= total, "moved machine position must be in range")
+        return Spoken("Moved \(host) to position \(position) of \(total)")
+    }
+
+    static func reorderedMachines(
+        from before: [String],
+        to after: [String],
+        moved: IndexSet
+    ) -> Spoken? {
+        guard before != after else { return nil }
+        let movedHosts = moved.compactMap { before.indices.contains($0) ? before[$0] : nil }
+        guard !movedHosts.isEmpty else { return nil }
+        if movedHosts.count == 1, let host = movedHosts.first,
+            let target = after.firstIndex(of: host)
+        {
+            return movedMachine(host, to: target + 1, of: after.count)
+        }
+        return Spoken("Reordered \(movedHosts.count) machines")
+    }
+
+    static func machinesOffline(_ names: [String]) -> Spoken {
+        precondition(!names.isEmpty, "offline machine announcement requires at least one name")
+        if names.count == 1, let first = names.first {
+            return Spoken("\(first) is offline", .high)
+        }
+        return Spoken("\(names.count) machines offline: \(names.joined(separator: ", "))", .high)
+    }
+
+    static func machinesOnline(_ names: [String]) -> Spoken {
+        precondition(!names.isEmpty, "online machine announcement requires at least one name")
+        if names.count == 1, let first = names.first {
+            return Spoken("\(first) is back online")
+        }
+        return Spoken("\(names.count) machines back online: \(names.joined(separator: ", "))")
+    }
 }
 
 struct AnnouncementCue: Equatable {
@@ -101,6 +153,7 @@ private struct ScheduledAnnouncement {
 @Observable
 final class AnnouncementBus {
     static let busySettle = Duration.milliseconds(300)
+    static let searchSettle = Duration.milliseconds(400)
 
     private(set) var cue = AnnouncementCue()
     private let deliver: (Spoken) -> Void
@@ -157,89 +210,6 @@ final class AnnouncementBus {
     }
 }
 
-extension FlowControl {
-    func busySpoken(worktree: String) -> Spoken {
-        switch self {
-        case .advance: Spoken("Advancing \(worktree)…", .low)
-        case .autoRest: Spoken("Automating \(worktree)…", .low)
-        case .pause: Spoken("Pausing \(worktree)…", .low)
-        case .resume: Spoken("Resuming \(worktree)…", .low)
-        case .retryStep: Spoken("Retrying step on \(worktree)…", .low)
-        case .skipStep: Spoken("Skipping step on \(worktree)…", .low)
-        case .takeOver: Spoken("Taking over \(worktree)…", .low)
-        case .dismissNotice: Spoken("Dismissing notice on \(worktree)…", .low)
-        case .abort: Spoken("Aborting flow on \(worktree)…", .low)
-        }
-    }
-
-    func completedSpoken(worktree: String, harness: Harness? = nil) -> Spoken {
-        assertValidHarness(harness)
-        switch self {
-        case .advance:
-            return Spoken("Advanced \(worktree)")
-        case .autoRest:
-            return Spoken("Automating the rest of \(worktree)")
-        case .pause:
-            return Spoken("Paused \(worktree)")
-        case .resume:
-            return Self.withHarness("Resumed \(worktree)", harness)
-        case .retryStep:
-            return Self.withHarness("Retried step on \(worktree)", harness)
-        case .skipStep:
-            return Spoken("Skipped step on \(worktree)")
-        case .takeOver:
-            return Spoken("Took over \(worktree)")
-        case .dismissNotice:
-            return Spoken("Dismissed notice on \(worktree)")
-        case .abort:
-            return Spoken("Aborted flow on \(worktree)")
-        }
-    }
-
-    private func assertValidHarness(_ harness: Harness?) {
-        precondition(
-            harness == nil || supportsHarnessSwitch,
-            "only resume and retryStep accept a harness override")
-    }
-
-    private static func withHarness(_ base: String, _ harness: Harness?) -> Spoken {
-        guard let harness else { return Spoken(base) }
-        return Spoken("\(base) with \(harness.title)")
-    }
-}
-
-extension OvernightQueueEntry {
-    func spoken(since before: OvernightQueueEntry?) -> [Spoken] {
-        let heard = before?.machine == machine ? before : nil
-        var result: [Spoken] = []
-        if let stopped = Self.normalized(stopped), stopped != Self.normalized(heard?.stopped) {
-            let text =
-                stopped.isEmpty
-                ? "Overnight queue on \(machine) stopped"
-                : "Overnight queue on \(machine) stopped: \(stopped)"
-            result.append(Spoken(text, .high))
-        }
-        let seenNotices = Set((heard?.queue.notices ?? []).compactMap(Self.nonEmptyNotice))
-        var announcedNotices: Set<String> = []
-        for notice in queue.notices.compactMap(Self.nonEmptyNotice)
-        where !seenNotices.contains(notice) {
-            if announcedNotices.insert(notice).inserted {
-                result.append(Spoken("Overnight queue on \(machine) notice: \(notice)"))
-            }
-        }
-        return result
-    }
-
-    private static func normalized(_ text: String?) -> String? {
-        text?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func nonEmptyNotice(_ notice: String) -> String? {
-        let trimmed = notice.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-}
-
 extension Step {
     private static let spokenCharactersMax = 200
 
@@ -275,8 +245,114 @@ extension TurnStop {
     var spoken: Spoken {
         switch self {
         case .failed(let why): .error(why)
-        case .cancelled: Spoken("Cancelled")
+        case .cancelled: .cancelled
         }
+    }
+}
+
+extension Outgoing {
+    var spoken: Spoken? {
+        guard let told = told() else { return nil }
+        switch self {
+        case .typing:
+            return nil
+        case .sending:
+            return Spoken(told, .low)
+        case .sent:
+            return Spoken(told)
+        case .failed:
+            return Spoken(told, .high)
+        }
+    }
+}
+
+extension AwayMachine {
+    var spoken: Spoken {
+        switch status {
+        case .reaching:
+            return Spoken("Reaching \(name)…")
+        case .unreached(let why, _):
+            let detail = why.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            return detail.isEmpty
+                ? Spoken("\(name) is offline", .high)
+                : Spoken("\(name) is offline: \(detail)", .high)
+        }
+    }
+
+    static func transition(
+        from before: AwayMachine?,
+        to now: AwayMachine?,
+        activeHost: String?
+    ) -> Spoken? {
+        if let now {
+            if let before, before.name == now.name, before.spoken == now.spoken {
+                return nil
+            }
+            return now.spoken
+        }
+        guard let before, activeHost == before.name else { return nil }
+        return Spoken("\(before.name) is back online")
+    }
+}
+
+extension Array where Element == MachineReach {
+    func offlineSpoken(since before: [MachineReach]) -> Spoken? {
+        let beforeOffline = Set(
+            before.compactMap { machine -> String? in
+                if case .unreached = machine.reached { machine.name } else { nil }
+            })
+        var seenOffline: Set<String> = []
+        let newlyOffline = compactMap { machine -> String? in
+            guard case .unreached = machine.reached, !beforeOffline.contains(machine.name),
+                seenOffline.insert(machine.name).inserted
+            else { return nil }
+            return machine.name
+        }
+        if !newlyOffline.isEmpty {
+            return Spoken.machinesOffline(newlyOffline)
+        }
+        let nowOnline = Set(filter(\.isReached).map(\.name))
+        var seenOnline: Set<String> = []
+        let recovered = before.compactMap { machine -> String? in
+            guard case .unreached = machine.reached, nowOnline.contains(machine.name),
+                seenOnline.insert(machine.name).inserted
+            else { return nil }
+            return machine.name
+        }
+        if !recovered.isEmpty {
+            return Spoken.machinesOnline(recovered)
+        }
+        return nil
+    }
+}
+
+extension Array where Element == Machine {
+    func offlineSpoken(since before: [Machine]) -> Spoken? {
+        map(MachineReach.init).offlineSpoken(since: before.map(MachineReach.init))
+    }
+}
+
+extension FilteredWork {
+    var searchSpoken: Spoken? {
+        guard case .filtered(let query) = mode else { return nil }
+        let issueCount: Int =
+            if case .open(let shown, _) = issues {
+                shown.count
+            } else {
+                0
+            }
+        let pullCount = pulls.count
+        guard issueCount > 0 || pullCount > 0 else {
+            return Spoken("No results for \(query)")
+        }
+        var parts: [String] = []
+        if issueCount > 0 {
+            parts.append(issueCount == 1 ? "1 issue" : "\(issueCount) issues")
+        }
+        if pullCount > 0 {
+            parts.append(pullCount == 1 ? "1 pull request" : "\(pullCount) pull requests")
+        }
+        return Spoken("\(parts.joined(separator: ", ")) matching \(query)")
     }
 }
 
@@ -304,80 +380,5 @@ struct Scrollback: Equatable {
     private var above: UInt32 {
         precondition(back <= total, "a view is never further back than its scrollback")
         return total - back
-    }
-}
-
-private struct StatusAnnouncement: ViewModifier {
-    let status: Spoken?
-    let settles: Duration
-    @State private var announced: Spoken?
-
-    func body(content: Content) -> some View {
-        content.task(id: status) {
-            guard let status else {
-                announced = nil
-                return
-            }
-            guard status != announced else { return }
-            do {
-                try await Task.sleep(for: settles)
-            } catch {
-                return
-            }
-            announced = status
-            status.post()
-        }
-    }
-}
-
-private struct ScrollbackAnnouncement: ViewModifier {
-    private static let settles = Duration.milliseconds(400)
-
-    let scrollback: Scrollback?
-    @State private var status: Spoken?
-
-    func body(content: Content) -> some View {
-        content
-            .onChange(of: scrollback) { before, now in
-                guard let before, let now else {
-                    status = nil
-                    return
-                }
-                if let spoken = now.spoken(since: before) {
-                    status = spoken
-                }
-            }
-            .announce(status, settles: ScrollbackAnnouncement.settles)
-    }
-}
-
-private struct TurnAnnouncement: ViewModifier {
-    let turn: AskTurn?
-    @State private var isVisible = false
-
-    func body(content: Content) -> some View {
-        content
-            .onAppear { isVisible = true }
-            .onDisappear { isVisible = false }
-            .onChange(of: turn) { before, now in
-                guard isVisible, let now else { return }
-                for spoken in now.spoken(since: before) {
-                    spoken.post()
-                }
-            }
-    }
-}
-
-extension View {
-    func announce(_ status: Spoken?, settles: Duration = .zero) -> some View {
-        modifier(StatusAnnouncement(status: status, settles: settles))
-    }
-
-    func announceScrollback(_ scrollback: Scrollback?) -> some View {
-        modifier(ScrollbackAnnouncement(scrollback: scrollback))
-    }
-
-    func announceNews(of turn: AskTurn?) -> some View {
-        modifier(TurnAnnouncement(turn: turn))
     }
 }

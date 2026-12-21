@@ -27,10 +27,10 @@ final class ChatThread: Identifiable {
     var unsent: Bool { turns.isEmpty && !busy }
     var empty: Bool { turns.isEmpty && canDiscard }
 
-    func send(using luned: Luned) {
+    func send(using luned: Luned, announcements: AnnouncementBus? = nil) {
         guard !busy, outbox.ready else { return }
         busy = true
-        delivery = Task { await deliver(using: luned) }
+        delivery = Task { await deliver(using: luned, announcements: announcements) }
     }
 
     func cancel() {
@@ -43,19 +43,22 @@ final class ChatThread: Identifiable {
         delivery = Task { await redeliver(words: turn.words, into: index, using: luned) }
     }
 
-    private func deliver(using luned: Luned) async {
+    private func deliver(using luned: Luned, announcements: AnnouncementBus?) async {
         precondition(busy)
         defer {
             delivery = nil
             busy = false
         }
         var accepted: Asking?
-        await outbox.send { [self] words in
-            let turn = try luned.send(words, to: chat, on: machine)
-            try await turn.arrivedUnlessCancelled()
-            turns.append(AskTurn(words: words))
-            accepted = turn
-        }
+        await outbox.send(
+            { [self] words in
+                let turn = try luned.send(words, to: chat, on: machine)
+                try await turn.arrivedUnlessCancelled()
+                turns.append(AskTurn(words: words))
+                accepted = turn
+            },
+            announcements: announcements
+        )
         guard let accepted else { return }
         outbox.movedOn()
         precondition(!turns.isEmpty)

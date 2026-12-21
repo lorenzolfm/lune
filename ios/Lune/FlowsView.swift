@@ -185,6 +185,7 @@ struct FlowsView: View {
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
+        .announceOfflineMachines(model.machines)
     }
 
     private func flowFeedback(failureTitle: String) -> FlowControlFeedback {

@@ -4,6 +4,7 @@ import SwiftUI
 struct MachineView: View {
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
+    @Environment(AnnouncementBus.self) private var announcements
     @State private var typed = ""
     @State private var refused: String?
     @State private var confirmation: DestructiveConfirmation?
@@ -70,9 +71,15 @@ struct MachineView: View {
                         confirmRemove(hosts)
                     }
                     .onMove { moved, before in
-                        var hosts = luned.hosts
+                        let previous = luned.hosts
+                        var hosts = previous
                         hosts.move(fromOffsets: moved, toOffset: before)
                         luned.order(hosts)
+                        if let spoken = Spoken.reorderedMachines(
+                            from: previous, to: hosts, moved: moved)
+                        {
+                            announcements.post(spoken)
+                        }
                     }
                 }
             }
@@ -125,6 +132,7 @@ struct MachineView: View {
         }
         assert(luned.hosts.count == beforeCount - removal.targets.count)
         assert(Set(luned.hosts).isDisjoint(with: removal.targets.hosts))
+        announcements.post(Spoken.removedMachines(removal))
         sensory.fire(.warning)
     }
 
@@ -142,19 +150,25 @@ struct MachineView: View {
         hosts.swapAt(index, target)
         luned.order(hosts)
         assert(luned.hosts == hosts)
+        announcements.post(Spoken.movedMachine(host, to: target + 1, of: hosts.count))
     }
 
     private func add() {
         guard !typed.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         do {
+            let beforeCount = luned.hosts.count
             try luned.add(typed)
+            let added = luned.hosts.last ?? typed.trimmingCharacters(in: .whitespaces)
             typed = ""
             refused = nil
+            if luned.hosts.count > beforeCount {
+                announcements.post(Spoken.addedMachine(added))
+            }
             sensory.fire(.success)
         } catch {
             let why = reason(error)
             refused = why
-            Spoken.error(why).post()
+            announcements.post(Spoken.error(why))
             sensory.fire(.error)
         }
     }

@@ -292,6 +292,26 @@ struct AnnouncementBusTests {
                 notices: ["new notice"]))
         #expect(stillBlank.spoken(since: blankDetails).isEmpty)
     }
+
+    @Test func busDebouncesRapidSearchUpdatesUntilSearchSettleCompletes() async {
+        var posted: [Spoken] = []
+        let sleeps = PendingSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) },
+            sleep: { try await sleeps.wait(for: $0) }
+        )
+
+        bus.post(Spoken("2 issues matching d"), settles: AnnouncementBus.searchSettle)
+        await Task.yield()
+        bus.post(Spoken("1 issue matching da"), settles: AnnouncementBus.searchSettle)
+        await Task.yield()
+        #expect(sleeps.durations == [AnnouncementBus.searchSettle, AnnouncementBus.searchSettle])
+        #expect(posted.isEmpty)
+
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(posted == [Spoken("1 issue matching da")])
+    }
 }
 
 @MainActor
