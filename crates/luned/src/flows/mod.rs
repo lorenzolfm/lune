@@ -24,8 +24,8 @@ use lune_domain::flows::{
     AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort,
     FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
-    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LandAfter,
-    LandHold, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LandHold,
+    LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
     PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome, ReportStepEffect, ReviewContext,
     ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId,
     ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
@@ -259,6 +259,14 @@ pub enum OvernightStart {
     Held(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandAfterWorktreeState {
+    ActiveLanding,
+    ActiveNonLanding,
+    Merged,
+    NoActiveFlow,
+}
+
 pub enum Command {
     OvernightLoad {
         project: Option<ProjectId>,
@@ -283,9 +291,9 @@ pub enum Command {
         land_hold: Option<LandHold>,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
-    HasFlow {
+    LandAfterWorktree {
         worktree: WorktreeId,
-        answer: oneshot::Sender<bool>,
+        answer: oneshot::Sender<LandAfterWorktreeState>,
     },
     StartReview {
         worktree: WorktreeId,
@@ -1579,7 +1587,7 @@ impl Actor {
                     | FlowEffect::PushIfAhead { .. }
                     | FlowEffect::PushForceWithLease { .. }
                     | FlowEffect::Alert {
-                        about: Alerted::Paused(PauseReason::LandAfterFailed),
+                        about: Alerted::Resumed | Alerted::Paused(PauseReason::LandAfterFailed),
                         ..
                     }
             ) {
@@ -1822,7 +1830,7 @@ impl Actor {
     }
 
     fn reload_config_if_changed(&mut self) {
-        if self.registry.queued().is_empty() {
+        if self.registry.queued().is_empty() && self.registry.waiting_for_slot().is_empty() {
             return;
         }
         let stamp = self
@@ -1844,11 +1852,13 @@ impl Actor {
             return;
         }
         let queued = self.registry.queued();
-        if queued.is_empty() {
+        let waiting_slot = self.registry.waiting_for_slot();
+        if queued.is_empty() && waiting_slot.is_empty() {
             return;
         }
         let effects = self.registry.admit_at(unix_now_secs());
-        let admitted = self.registry.queued() != queued;
+        let admitted =
+            self.registry.queued() != queued || self.registry.waiting_for_slot() != waiting_slot;
         self.say_admitted(&queued);
         if admitted {
             self.dirty = true;
@@ -1857,6 +1867,7 @@ impl Actor {
             return;
         }
         self.dirty = true;
+        self.bump_for_cross_worktree_effects(None, &effects);
         self.dispatch(effects, worker_tx);
     }
 
@@ -1964,14 +1975,6 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
-        if let Some(LandHold::After(LandAfter::Worktree {
-            worktree: dep,
-            label,
-        })) = &land_hold
-            && self.registry.get(*dep).is_none()
-        {
-            return Err(format!("worktree {label} has no active flow to land after"));
-        }
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
         let mut spec = self
             .config
@@ -2546,7 +2549,7 @@ impl Actor {
                 Some(summary) if control == FlowControl::DismissNotice => {
                     assert!(
                         summary.status.is_notice_dismissed(),
-                        "DismissNotice leaves the flow paused with its notice dismissed"
+                        "DismissNotice leaves the flow paused or held with its notice dismissed"
                     );
                     summary.badge
                 }
@@ -2791,8 +2794,22 @@ impl Actor {
                 }
                 let _ = answer.send(result);
             }
-            Command::HasFlow { worktree, answer } => {
-                let _ = answer.send(self.registry.get(worktree).is_some());
+            Command::LandAfterWorktree { worktree, answer } => {
+                let state = match self.registry.get(worktree) {
+                    Some(run)
+                        if matches!(
+                            run.phase(),
+                            FlowPhase::Done(lune_domain::flows::FlowDone::Merged)
+                        ) =>
+                    {
+                        LandAfterWorktreeState::Merged
+                    }
+                    Some(run) if !run.is_active() => LandAfterWorktreeState::NoActiveFlow,
+                    Some(run) if run.can_land() => LandAfterWorktreeState::ActiveLanding,
+                    Some(_) => LandAfterWorktreeState::ActiveNonLanding,
+                    None => LandAfterWorktreeState::NoActiveFlow,
+                };
+                let _ = answer.send(state);
             }
             Command::ShipUnstarted { worktree, why } => {
                 self.say(worktree, &format!("does not start: {why}"));
@@ -11581,5 +11598,51 @@ mod tests {
             None
         );
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn dismiss_notice_on_land_after_held_flow_succeeds_in_actor() {
+        let spec = FlowSpec {
+            effort_override: None,
+            name: "land".to_owned(),
+            stages: vec![StageSpec {
+                effort: None,
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            }],
+            policy: FlowPolicy::default_policy(),
+        };
+        let mut h = harnessed(spec);
+        let folder = h.folder_at(Revision::default());
+        let dep_pr = PullPage::parse("https://github.com/acme/repo/pull/55").unwrap();
+        let summary = h
+            .actor
+            .start_flow_with_hold(
+                wt(1),
+                folder,
+                Some("land"),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                Some(LandHold::After(
+                    lune_domain::flows::LandAfter::PullRequest { pr: dep_pr },
+                )),
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(summary.badge, "held");
+        let dismissed = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dismissed.badge, "held");
+        assert!(
+            FlowStatus::of_api_summary(&dismissed)
+                .unwrap()
+                .is_notice_dismissed()
+        );
     }
 }

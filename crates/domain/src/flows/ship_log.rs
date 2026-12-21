@@ -119,6 +119,14 @@ impl FlowRun {
                     LogTone::Waiting,
                     format!("Held before land · waiting for {label} to land"),
                 ),
+                HeldLand::WaitingSlot(LandAfter::PullRequest { pr }) => (
+                    LogTone::Waiting,
+                    format!("Waiting for a free slot to land · {} merged", pr.url()),
+                ),
+                HeldLand::WaitingSlot(LandAfter::Worktree { label, .. }) => (
+                    LogTone::Waiting,
+                    format!("Waiting for a free slot to land · {label} landed"),
+                ),
             },
             FlowPhase::Landing(land) => return self.landing_line(land, in_line, agent),
             FlowPhase::Done(FlowDone::Merged) => (LogTone::Done, self.with_page("Landed")),
