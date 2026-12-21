@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import SwiftUI
 
@@ -50,6 +51,15 @@ extension OvernightOrder {
         if case .left = state { true } else { false }
     }
 
+    var canRemove: Bool { state != .starting }
+
+    var issueURL: URL? {
+        guard let url = URL(string: issueUrl), url.scheme == "https", url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
     fileprivate var status: OvernightOrderStatus {
         switch state {
         case .queued: OvernightOrderStatus(label: "Queued", tint: Palette.blue)
@@ -72,9 +82,17 @@ struct OvernightQueueSection: View {
     let onPrune: (String, Int) -> Void
     let onRetry: (String) -> Void
 
+    private var failuresByMachine: [String: String] {
+        let byMachine = Dictionary(
+            failures.map { ($0.machine, $0.message) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        assert(byMachine.count == failures.count)
+        return byMachine
+    }
+
     var body: some View {
-        let failuresByMachine = Dictionary(
-            uniqueKeysWithValues: failures.map { ($0.machine, $0.message) })
+        let failuresByMachine = self.failuresByMachine
         let entryMachines = Set(entries.map(\.machine))
         let standaloneFailures = failures.filter { !entryMachines.contains($0.machine) }
         ForEach(entries, id: \.machine) { entry in
@@ -96,10 +114,11 @@ struct OvernightQueueSection: View {
                         onRemove(entry.machine, order)
                     }
                 }
-                if entry.needsYou {
+                let needsYouCount = entry.needsYouCount
+                if needsYouCount > 0 {
                     let pruning = pruningMachines.contains(entry.machine)
                     Button(role: .destructive) {
-                        onPrune(entry.machine, entry.needsYouCount)
+                        onPrune(entry.machine, needsYouCount)
                     } label: {
                         Label(
                             pruning ? "Clearing orders…" : "Clear orders that need you",
@@ -164,9 +183,9 @@ private struct OvernightOrderRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openURL) private var openURL
 
-    private var issueURL: URL? { URL(string: order.issueUrl) }
+    private var issueURL: URL? { order.issueURL }
 
-    private var hasActions: Bool { issueURL != nil || order.state != .starting }
+    private var hasActions: Bool { issueURL != nil || order.canRemove }
 
     var body: some View {
         HStack {
@@ -211,7 +230,7 @@ private struct OvernightOrderRow: View {
     }
 
     @ViewBuilder private var remove: some View {
-        if order.state != .starting {
+        if order.canRemove {
             Button("Remove", systemImage: "trash", role: .destructive, action: onRemove)
                 .disabled(busy)
         }

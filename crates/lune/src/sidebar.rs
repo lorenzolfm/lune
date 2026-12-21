@@ -5753,6 +5753,8 @@ impl SidebarState {
 
     fn heard(&mut self, host: Host, wall: SystemTime) {
         self.shelve(&host);
+        self.overnight_queues
+            .retain(|on, _| self.shelves.iter().any(|shelf| shelf.machine == *on));
         if let Mode::Pending(Pending::Chord(Lead::Close(armed), _)) = self.modes.mode()
             && let Closes::Sleeping { worktree, view } = armed.closes
             && self.rest_at(&armed.machine, worktree, view) != Some(Rest::Asleep)
@@ -7418,6 +7420,16 @@ impl SidebarState {
     }
 
     fn listed_overnight_queue(&mut self, on: Machine, queue: OvernightQueueView, wall: SystemTime) {
+        assert!(
+            queue.orders.iter().all(|order| order.on == on),
+            "overnight orders match their queue machine"
+        );
+        if self.host.is_some() {
+            assert!(
+                self.shelves.iter().any(|shelf| shelf.machine == on),
+                "overnight queue belongs to a configured machine"
+            );
+        }
         self.overnight_queues.insert(on, queue);
         self.reflow(wall);
     }
@@ -7454,11 +7466,9 @@ impl SidebarState {
             self.notify(Level::Warn, starting);
             return Asked::Nothing;
         }
-        let context = Context::of_machine(order.on.clone(), Origin::Sidebar);
-        let confirm = OvernightConfirm::Remove {
-            on: order.on,
-            issue: order.issue,
-        };
+        assert!(!order.is_starting());
+        let confirm = OvernightConfirm::remove(order.on, order.issue);
+        let context = Context::of_machine(confirm.context_machine().clone(), Origin::Sidebar);
         let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
             InteractiveMenu::overnight_confirm(number, context, confirm)
         });
@@ -7473,11 +7483,15 @@ impl SidebarState {
             .filter(|order| order.waits())
             .cloned()
             .collect();
-        if waiting.is_empty() {
+        let Some(count) = NonZeroUsize::new(waiting.len()) else {
             self.notify(Level::Info, "No overnight order needs you".to_owned());
             return Asked::Nothing;
-        }
-        let (context_machine, confirm) = if let Some((on, project)) = &self.project_filter {
+        };
+        let confirm = if let Some((on, project)) = &self.project_filter {
+            assert!(
+                waiting.iter().all(|order| order.on == *on),
+                "filtered overnight orders belong to the filtered machine"
+            );
             let scope = self
                 .seen(on)
                 .and_then(|seen| seen.projects.iter().find(|it| it.project.id() == *project))
@@ -7486,31 +7500,14 @@ impl SidebarState {
                     |known| known.project.listed().name().to_string(),
                 );
             let issues = waiting.into_iter().map(|order| order.issue).collect();
-            (
-                on.clone(),
-                OvernightConfirm::ClearFiltered {
-                    on: on.clone(),
-                    issues,
-                    scope,
-                },
-            )
+            OvernightConfirm::clear_filtered(on.clone(), issues, scope)
+                .expect("filtered clear has non-empty issues and scope")
         } else {
-            let mut machines = Vec::new();
-            for order in &waiting {
-                if !machines.contains(&order.on) {
-                    machines.push(order.on.clone());
-                }
-            }
-            let context_machine = machines.first().cloned().unwrap_or_default();
-            (
-                context_machine,
-                OvernightConfirm::Prune {
-                    machines,
-                    count: waiting.len(),
-                },
-            )
+            let machines: BTreeSet<Machine> = waiting.into_iter().map(|order| order.on).collect();
+            OvernightConfirm::prune(machines, count)
+                .expect("unfiltered prune has non-empty machines matching count")
         };
-        let context = Context::of_machine(context_machine, Origin::Sidebar);
+        let context = Context::of_machine(confirm.context_machine().clone(), Origin::Sidebar);
         let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
             InteractiveMenu::overnight_confirm(number, context, confirm)
         });
@@ -7698,10 +7695,9 @@ impl SidebarState {
                     on: flow.on.clone(),
                     place: flow.go.clone(),
                 },
-                Some(FlowItem::Overnight(order)) => Asked::Browse(PageLink::GitHub(Link::issue(
-                    order.issue.repository().clone(),
-                    order.issue.number(),
-                ))),
+                Some(FlowItem::Overnight(order)) => {
+                    Asked::Browse(menu::overnight_issue_link(&order.issue))
+                }
                 None => Asked::Nothing,
             },
             Showing::Orchestrators => match self.orchestrators.lit() {
@@ -7820,9 +7816,9 @@ impl SidebarState {
                             on: flow.on.clone(),
                             place: flow.go.clone(),
                         },
-                        Some(FlowItem::Overnight(order)) => Asked::Browse(PageLink::GitHub(
-                            Link::issue(order.issue.repository().clone(), order.issue.number()),
-                        )),
+                        Some(FlowItem::Overnight(order)) => {
+                            Asked::Browse(menu::overnight_issue_link(&order.issue))
+                        }
                         None => Asked::Take,
                     },
                     Showing::Reviews => self
@@ -9632,10 +9628,7 @@ impl SidebarState {
         let link = match self.showing {
             Showing::Work | Showing::Orchestrators => self.row_context().link(),
             Showing::Flows => match self.flows.lit() {
-                Some(FlowItem::Overnight(order)) => Ok(PageLink::GitHub(Link::issue(
-                    order.issue.repository().clone(),
-                    order.issue.number(),
-                ))),
+                Some(FlowItem::Overnight(order)) => Ok(menu::overnight_issue_link(&order.issue)),
                 _ => self.row_context().link(),
             },
             Showing::Reviews => match self.reviews.lit() {
@@ -31104,6 +31097,9 @@ mod tests {
         assert_eq!(pressed(&mut sidebar, KeyCode::Backspace), Asked::Nothing);
         let back_to_menu = drawn_whole(&mut sidebar, 60, 30);
         assert!(back_to_menu.contains("Open issue"), "{back_to_menu}");
+        assert_eq!(pressed(&mut sidebar, KeyCode::Backspace), Asked::Nothing);
+        let still_in_menu = drawn_whole(&mut sidebar, 60, 30);
+        assert!(still_in_menu.contains("Open issue"), "{still_in_menu}");
         assert_eq!(pressed(&mut sidebar, KeyCode::Char('d')), Asked::Nothing);
         assert_eq!(
             pressed(&mut sidebar, KeyCode::Char('y')),

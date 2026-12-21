@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import Testing
 
@@ -63,5 +64,37 @@ struct OvernightQueueTests {
             staleOfflineFooter(hasStaleFlows: true, hasStaleOvernight: true)
                 == "Flows and overnight queues from offline machines may be out of date until they reconnect."
         )
+    }
+
+    @Test func overnightOrderCanRemoveAndIssueURLValidation() {
+        let valid = OvernightOrder(
+            issueUrl: "https://github.com/o/r/issues/7",
+            repository: "o/r",
+            issueNumber: 7,
+            night: "2026-06-01",
+            state: .queued
+        )
+        #expect(valid.canRemove)
+        #expect(valid.issueURL?.absoluteString == "https://github.com/o/r/issues/7")
+
+        let starting = OvernightOrder(
+            issueUrl: "javascript:alert(1)",
+            repository: "o/r",
+            issueNumber: 8,
+            night: "2026-06-01",
+            state: .starting
+        )
+        #expect(!starting.canRemove)
+        #expect(starting.issueURL == nil)
+
+        let httpOnly = OvernightOrder(
+            issueUrl: "http://github.com/o/r/issues/9",
+            repository: "o/r",
+            issueNumber: 9,
+            night: "2026-06-01",
+            state: .held(why: "disk")
+        )
+        #expect(httpOnly.canRemove)
+        #expect(httpOnly.issueURL == nil)
     }
 }

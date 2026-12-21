@@ -746,6 +746,10 @@ impl Luned {
         &mut self,
         issues: &[GitHubIssuePage],
     ) -> Result<luned::api::RemoveOvernightQueueResponse, String> {
+        assert!(
+            !issues.is_empty(),
+            "removing overnight orders requires at least one issue"
+        );
         let request = luned::api::RemoveOvernightQueueRequest {
             on: self.asked_on(),
             issue_urls: issues.iter().map(|issue| issue.url().to_owned()).collect(),

@@ -1497,19 +1497,6 @@ impl OvernightQueueView {
     }
 
     #[must_use]
-    pub fn header(&self) -> Vec<String> {
-        let mut lines = self.status_lines(&Machine::Local);
-        if self.orders.iter().any(OvernightOrderEntry::waits) {
-            lines.push(format!(
-                "Del remove order · {CLEAR_LEFT_ORDERS} clear orders that need you"
-            ));
-        } else if !self.orders.is_empty() {
-            lines.push("Del remove order".to_owned());
-        }
-        lines
-    }
-
-    #[must_use]
     fn status_lines(&self, on: &Machine) -> Vec<String> {
         let mut lines = Vec::new();
         let label = on.destination().map_or_else(
@@ -1546,6 +1533,10 @@ pub fn overnight_headers(queues: &[(Machine, OvernightQueueView)]) -> Vec<String
     let mut any_orders = false;
     let mut any_waits = false;
     for (on, queue) in queues {
+        assert!(
+            queue.orders.iter().all(|order| order.on == *on),
+            "overnight orders match their queue machine"
+        );
         lines.extend(queue.status_lines(on));
         if !queue.orders.is_empty() {
             any_orders = true;
@@ -1555,6 +1546,7 @@ pub fn overnight_headers(queues: &[(Machine, OvernightQueueView)]) -> Vec<String
         }
     }
     if any_waits {
+        assert!(any_orders);
         lines.push(format!(
             "Enter open · Space menu · Del remove · {CLEAR_LEFT_ORDERS} clear orders that need you"
         ));
@@ -2265,7 +2257,7 @@ mod tests {
     fn overnight_sheet(view: &OvernightQueueView, flows: Vec<FlowEntry>) -> Sheet<FlowItem> {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let mut sheet = Sheet::default();
-        sheet.set_header(view.header());
+        sheet.set_header(overnight_headers(&[(Machine::Local, view.clone())]));
         sheet.set(sorted_flow_items(flows, view.orders.clone(), wall));
         sheet
     }
@@ -2275,7 +2267,7 @@ mod tests {
         let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let sheet = overnight_sheet(&view, vec![flow(1, "active-wt", FlowStatus::Running, 3540)]);
-        let rendered = text(&sheet.render_viewport(64, 40, wall, "").lines).join("\n");
+        let rendered = text(&sheet.render_viewport(72, 40, wall, "").lines).join("\n");
         for said in [
             "10 GiB floor (+20 GiB/build)",
             "notice: brief_at invalid",
@@ -2283,7 +2275,7 @@ mod tests {
             "o/r #11",
             "low disk",
             "o/r #12",
-            "Del remove order",
+            "Enter open · Space menu · Del remove",
             "P clear orders that need you",
         ] {
             assert!(rendered.contains(said), "{said} in {rendered}");
@@ -2297,7 +2289,10 @@ mod tests {
         response.orders.clear();
         response.notices.clear();
         let quiet = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
-        assert_eq!(quiet.header(), Vec::<String>::new());
+        assert_eq!(
+            overnight_headers(&[(Machine::Local, quiet)]),
+            Vec::<String>::new()
+        );
 
         response.admission = Some(Admission::Stopped("bad settings".to_owned()));
         let stopped = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
@@ -2320,18 +2315,18 @@ mod tests {
         let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let mut sheet = overnight_sheet(&view, Vec::new());
-        let header = sheet.geometry_at(64).header.len();
+        let header = sheet.geometry_at(72).header.len();
         assert_eq!(header, 4);
-        assert!(sheet.pick(0, 64).is_none(), "the header picks no order");
+        assert!(sheet.pick(0, 72).is_none(), "the header picks no order");
         sheet.end(true);
-        sheet.reveal(64, 8, true);
+        sheet.reveal(72, 8, true);
         assert!(sheet.top() > 0);
         sheet.end(false);
-        sheet.reveal(64, 8, true);
+        sheet.reveal(72, 8, true);
         assert_eq!(sheet.top(), 0);
         for room in 1..8 {
-            sheet.reveal(64, room, true);
-            let shown = sheet.render_viewport(64, room, wall, "");
+            sheet.reveal(72, room, true);
+            let shown = sheet.render_viewport(72, room, wall, "");
             let lit = shown.lit.unwrap();
             assert!(
                 lit.start < shown.top + room,
@@ -2340,6 +2335,33 @@ mod tests {
             );
             assert!(lit.end > shown.top, "room={room} top={}", shown.top);
         }
+    }
+
+    #[test]
+    fn overnight_headers_label_remote_machines_and_combine_hints() {
+        let local = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        let remote_machine = Machine::Remote("box".parse().unwrap());
+        let remote = OvernightQueueView::of_api(&remote_machine, overnight_response()).unwrap();
+        let headers = overnight_headers(&[(Machine::Local, local), (remote_machine, remote)]);
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.starts_with("Overnight 22:00"))
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.starts_with("Overnight (box) 22:00"))
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|line| line == "box notice: brief_at\ninvalid")
+        );
+        assert_eq!(
+            headers.last().map(String::as_str),
+            Some("Enter open · Space menu · Del remove · P clear orders that need you")
+        );
     }
 
     fn orchestrator(id: u64, name: &str, last_pass: Option<u64>) -> OrchestratorEntry {

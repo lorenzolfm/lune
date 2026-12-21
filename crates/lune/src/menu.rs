@@ -4281,7 +4281,10 @@ fn launch_option_line(key: char, label: &str, value: &str, inner: usize) -> Line
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OvernightConfirm {
+pub struct OvernightConfirm(OvernightConfirmKind);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OvernightConfirmKind {
     Remove {
         on: Machine,
         issue: GitHubIssuePage,
@@ -4293,47 +4296,96 @@ pub enum OvernightConfirm {
     },
     Prune {
         machines: Vec<Machine>,
-        count: usize,
+        count: NonZeroUsize,
     },
 }
 
+fn overnight_remove_prompt(on: &Machine, issue: &GitHubIssuePage) -> String {
+    let name = format!("{} #{}", issue.repository(), issue.number().get());
+    match on.destination() {
+        Some(dest) => format!("Remove {name} from {dest}'s overnight queue?"),
+        None => format!("Remove {name} from the overnight queue?"),
+    }
+}
+
+fn machine_right(on: &Machine) -> String {
+    on.destination()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
 impl OvernightConfirm {
+    #[must_use]
+    pub fn remove(on: Machine, issue: GitHubIssuePage) -> Self {
+        Self(OvernightConfirmKind::Remove { on, issue })
+    }
+
+    #[must_use]
+    pub fn clear_filtered(
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
+        scope: String,
+    ) -> Option<Self> {
+        if issues.is_empty() || scope.trim().is_empty() {
+            return None;
+        }
+        assert!(!issues.is_empty(), "filtered clear has at least one issue");
+        assert_ne!(scope.trim(), "", "filtered clear has a non-blank scope");
+        Some(Self(OvernightConfirmKind::ClearFiltered {
+            on,
+            issues,
+            scope,
+        }))
+    }
+
+    #[must_use]
+    pub fn prune(machines: BTreeSet<Machine>, count: NonZeroUsize) -> Option<Self> {
+        if machines.is_empty() || count.get() < machines.len() {
+            return None;
+        }
+        let machines: Vec<Machine> = machines.into_iter().collect();
+        assert!(!machines.is_empty(), "prune confirmation has a machine");
+        assert!(count.get() >= machines.len());
+        Some(Self(OvernightConfirmKind::Prune { machines, count }))
+    }
+
+    #[must_use]
+    pub fn context_machine(&self) -> &Machine {
+        match &self.0 {
+            OvernightConfirmKind::Remove { on, .. }
+            | OvernightConfirmKind::ClearFiltered { on, .. } => on,
+            OvernightConfirmKind::Prune { machines, .. } => {
+                machines.first().expect("prune confirmation has a machine")
+            }
+        }
+    }
+
     fn title(&self) -> &'static str {
-        match self {
-            OvernightConfirm::Remove { .. } => "Remove overnight order",
-            OvernightConfirm::ClearFiltered { .. } | OvernightConfirm::Prune { .. } => {
+        match &self.0 {
+            OvernightConfirmKind::Remove { .. } => "Remove overnight order",
+            OvernightConfirmKind::ClearFiltered { .. } | OvernightConfirmKind::Prune { .. } => {
                 "Clear overnight orders"
             }
         }
     }
 
     fn right(&self) -> String {
-        match self {
-            OvernightConfirm::Remove { on, .. } | OvernightConfirm::ClearFiltered { on, .. } => on
-                .destination()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            OvernightConfirm::Prune { machines, .. } => match machines.as_slice() {
-                [on] => on
-                    .destination()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
+        match &self.0 {
+            OvernightConfirmKind::Remove { on, .. }
+            | OvernightConfirmKind::ClearFiltered { on, .. } => machine_right(on),
+            OvernightConfirmKind::Prune { machines, .. } => match machines.as_slice() {
+                [on] => machine_right(on),
                 _ => String::new(),
             },
         }
     }
 
     fn prompt(&self) -> String {
-        match self {
-            OvernightConfirm::Remove { on, issue } => {
-                let name = format!("{} #{}", issue.repository(), issue.number().get());
-                match on.destination() {
-                    Some(dest) => format!("Remove {name} from {dest}'s overnight queue?"),
-                    None => format!("Remove {name} from the overnight queue?"),
-                }
-            }
-            OvernightConfirm::ClearFiltered { on, issues, scope } => {
+        match &self.0 {
+            OvernightConfirmKind::Remove { on, issue } => overnight_remove_prompt(on, issue),
+            OvernightConfirmKind::ClearFiltered { on, issues, scope } => {
                 let count = issues.len();
+                assert!(count > 0);
                 let noun = if count == 1 { "order" } else { "orders" };
                 match on.destination() {
                     Some(dest) => {
@@ -4344,8 +4396,10 @@ impl OvernightConfirm {
                     None => format!("Clear {count} overnight {noun} that need you in {scope}?"),
                 }
             }
-            OvernightConfirm::Prune { machines, count } => {
-                let noun = if *count == 1 { "order" } else { "orders" };
+            OvernightConfirmKind::Prune { machines, count } => {
+                let count = count.get();
+                assert!(count >= machines.len());
+                let noun = if count == 1 { "order" } else { "orders" };
                 match machines.as_slice() {
                     [on] => match on.destination() {
                         Some(dest) => {
@@ -4353,27 +4407,87 @@ impl OvernightConfirm {
                         }
                         None => format!("Clear {count} overnight {noun} that need you?"),
                     },
-                    many => format!(
-                        "Clear {count} overnight {noun} that need you across {} machines?",
-                        many.len()
-                    ),
+                    many => {
+                        assert!(many.len() >= 2);
+                        format!(
+                            "Clear {count} overnight {noun} that need you across {} machines?",
+                            many.len()
+                        )
+                    }
                 }
             }
         }
     }
 
     fn done(self) -> Done {
-        match self {
-            OvernightConfirm::Remove { on, issue } => Done::RemoveOvernightOrder { on, issue },
-            OvernightConfirm::ClearFiltered { on, issues, .. } => {
+        match self.0 {
+            OvernightConfirmKind::Remove { on, issue } => Done::RemoveOvernightOrder { on, issue },
+            OvernightConfirmKind::ClearFiltered { on, issues, .. } => {
+                assert!(!issues.is_empty(), "filtered clear has at least one issue");
                 Done::RemoveOvernightOrders { on, issues }
             }
-            OvernightConfirm::Prune { machines, .. } => Done::PruneOvernightQueues { machines },
+            OvernightConfirmKind::Prune { machines, .. } => {
+                assert!(!machines.is_empty(), "prune confirmation has a machine");
+                Done::PruneOvernightQueues { machines }
+            }
         }
     }
 }
 
-fn overnight_issue_link(issue: &GitHubIssuePage) -> PageLink {
+enum OvernightConfirmStage {
+    Direct(OvernightConfirm),
+    FromOrder(OvernightOrderEntry),
+}
+
+impl OvernightConfirmStage {
+    fn from_order(order: OvernightOrderEntry) -> Self {
+        assert!(!order.is_starting(), "starting order cannot be removed");
+        Self::FromOrder(order)
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.title(),
+            OvernightConfirmStage::FromOrder(_) => "Remove overnight order",
+        }
+    }
+
+    fn right(&self) -> String {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.right(),
+            OvernightConfirmStage::FromOrder(order) => machine_right(&order.on),
+        }
+    }
+
+    fn prompt(&self) -> String {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.prompt(),
+            OvernightConfirmStage::FromOrder(order) => {
+                overnight_remove_prompt(&order.on, &order.issue)
+            }
+        }
+    }
+
+    fn has_back(&self) -> bool {
+        matches!(self, OvernightConfirmStage::FromOrder(_))
+    }
+
+    fn done(self) -> Done {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.done(),
+            OvernightConfirmStage::FromOrder(order) => {
+                assert!(!order.is_starting());
+                Done::RemoveOvernightOrder {
+                    on: order.on,
+                    issue: order.issue,
+                }
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn overnight_issue_link(issue: &GitHubIssuePage) -> PageLink {
     PageLink::GitHub(Link::issue(issue.repository().clone(), issue.number()))
 }
 
@@ -4417,10 +4531,7 @@ enum InteractiveStage {
     OvernightOrder {
         order: OvernightOrderEntry,
     },
-    OvernightConfirm {
-        confirm: OvernightConfirm,
-        back: Option<OvernightOrderEntry>,
-    },
+    OvernightConfirm(OvernightConfirmStage),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4627,10 +4738,7 @@ impl InteractiveMenu {
         InteractiveMenu {
             number,
             context,
-            stage: InteractiveStage::OvernightConfirm {
-                confirm,
-                back: None,
-            },
+            stage: InteractiveStage::OvernightConfirm(OvernightConfirmStage::Direct(confirm)),
             skills_asked: None,
         }
     }
@@ -4673,7 +4781,7 @@ impl InteractiveMenu {
             | InteractiveStage::Skills { .. }
             | InteractiveStage::FlowHarness { .. }
             | InteractiveStage::OvernightOrder { .. }
-            | InteractiveStage::OvernightConfirm { .. } => None,
+            | InteractiveStage::OvernightConfirm(_) => None,
         }
     }
 
@@ -4689,7 +4797,7 @@ impl InteractiveMenu {
             | InteractiveStage::Skills { .. }
             | InteractiveStage::FlowHarness { .. }
             | InteractiveStage::OvernightOrder { .. }
-            | InteractiveStage::OvernightConfirm { .. } => None,
+            | InteractiveStage::OvernightConfirm(_) => None,
         }
     }
 
@@ -4710,7 +4818,7 @@ impl InteractiveMenu {
             | InteractiveStage::Swept { .. }
             | InteractiveStage::FlowHarness { .. }
             | InteractiveStage::OvernightOrder { .. }
-            | InteractiveStage::OvernightConfirm { .. } => false,
+            | InteractiveStage::OvernightConfirm(_) => false,
         }
     }
 
@@ -5332,21 +5440,13 @@ impl InteractiveMenu {
                 } else if bare(key) && key.code == KeyCode::Char('y') {
                     InteractiveDid::Closed(Done::Copy(overnight_issue_link(&order.issue)))
                 } else if bare(key)
-                    && matches!(
-                        key.code,
-                        KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
-                    )
+                    && matches!(key.code, KeyCode::Char('d') | KeyCode::Delete)
                     && !order.is_starting()
                 {
-                    let confirm = OvernightConfirm::Remove {
-                        on: order.on.clone(),
-                        issue: order.issue.clone(),
-                    };
                     stays(
-                        InteractiveStage::OvernightConfirm {
-                            confirm,
-                            back: Some(order),
-                        },
+                        InteractiveStage::OvernightConfirm(OvernightConfirmStage::from_order(
+                            order,
+                        )),
                         InteractiveWants::Nothing,
                         skills_asked,
                     )
@@ -5358,19 +5458,19 @@ impl InteractiveMenu {
                     )
                 }
             }
-            InteractiveStage::OvernightConfirm { confirm, back } => match answer(key, None) {
-                Answer::Yes => InteractiveDid::Closed(confirm.done()),
-                Answer::Back => match back {
-                    Some(order) => stays(
+            InteractiveStage::OvernightConfirm(stage) => match answer(key, None) {
+                Answer::Yes => InteractiveDid::Closed(stage.done()),
+                Answer::Back => match stage {
+                    OvernightConfirmStage::FromOrder(order) => stays(
                         InteractiveStage::OvernightOrder { order },
                         InteractiveWants::Nothing,
                         skills_asked,
                     ),
-                    None => InteractiveDid::Closed(Done::Nothing),
+                    OvernightConfirmStage::Direct(_) => InteractiveDid::Closed(Done::Nothing),
                 },
                 Answer::Close => InteractiveDid::Closed(Done::Nothing),
                 Answer::Nothing => stays(
-                    InteractiveStage::OvernightConfirm { confirm, back },
+                    InteractiveStage::OvernightConfirm(stage),
                     InteractiveWants::Nothing,
                     skills_asked,
                 ),
@@ -5454,7 +5554,7 @@ impl InteractiveMenu {
             | InteractiveStage::Swept { .. }
             | InteractiveStage::FlowHarness { .. }
             | InteractiveStage::OvernightOrder { .. }
-            | InteractiveStage::OvernightConfirm { .. } => false,
+            | InteractiveStage::OvernightConfirm(_) => false,
         }
     }
 
@@ -5660,8 +5760,8 @@ impl InteractiveMenu {
                     .unwrap_or_default();
                 (title, right, body, keyed(width, &[(Hint::Esc, "Close")]))
             }
-            InteractiveStage::OvernightConfirm { confirm, back } => {
-                let hints: &[(Hint, &str)] = if back.is_some() {
+            InteractiveStage::OvernightConfirm(stage) => {
+                let hints: &[(Hint, &str)] = if stage.has_back() {
                     &[
                         (Hint::Char('y'), "Yes"),
                         (Hint::Backspace, "Back"),
@@ -5671,9 +5771,9 @@ impl InteractiveMenu {
                     &[(Hint::Char('y'), "Yes"), (Hint::Esc, "Cancel")]
                 };
                 (
-                    confirm.title().to_owned(),
-                    confirm.right(),
-                    wrap(&confirm.prompt(), width, Style::new().fg(NAME)),
+                    stage.title().to_owned(),
+                    stage.right(),
+                    wrap(&stage.prompt(), width, Style::new().fg(NAME)),
                     keyed(width, hints),
                 )
             }
@@ -13092,5 +13192,39 @@ mod tests {
                 "zoomed tab hides {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn overnight_confirm_rejects_empty_and_mismatched_bulk_targets() {
+        let issue = GitHubIssuePage::parse("https://github.com/o/r/issues/7").unwrap();
+        let remote = Machine::Remote("box".parse().unwrap());
+        let one = NonZeroUsize::new(1).unwrap();
+        let two = NonZeroUsize::new(2).unwrap();
+
+        assert!(
+            OvernightConfirm::clear_filtered(Machine::Local, Vec::new(), "lune".to_owned())
+                .is_none()
+        );
+        assert!(
+            OvernightConfirm::clear_filtered(Machine::Local, vec![issue.clone()], "  ".to_owned())
+                .is_none()
+        );
+        let filtered =
+            OvernightConfirm::clear_filtered(Machine::Local, vec![issue], "lune".to_owned())
+                .unwrap();
+        assert_eq!(filtered.context_machine(), &Machine::Local);
+
+        assert!(OvernightConfirm::prune(BTreeSet::new(), one).is_none());
+        let both = BTreeSet::from([remote.clone(), Machine::Local]);
+        assert!(OvernightConfirm::prune(both.clone(), one).is_none());
+        let pruned = OvernightConfirm::prune(both, two).unwrap();
+        assert_eq!(pruned.context_machine(), &Machine::Local);
+        assert!(pruned.prompt().contains("across 2 machines"));
+        assert_eq!(
+            pruned.done(),
+            Done::PruneOvernightQueues {
+                machines: vec![Machine::Local, remote],
+            }
+        );
     }
 }
