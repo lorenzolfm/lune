@@ -1271,7 +1271,11 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
         8,
         lune_protocol::github::State::Open {
             draft: true,
-            checks: None,
+            checks: Some(lune_protocol::github::Checks {
+                pending: 0,
+                failed: 0,
+                passed: 0,
+            }),
             mergeability: Some(lune_protocol::github::Mergeability::Mergeable),
         },
         page(8),
