@@ -60,6 +60,25 @@ struct AskTurnTests {
         #expect(turns.map(\.id) == [answered.id])
     }
 
+    @Test func streamChangesRespectScrollbackUntilANewTurn() {
+        var turn = AskTurn(words: "hello")
+        let started = ScrollFollow(lastTurn: turn, waiting: true)
+        turn.steps.append(.said(text: "partial"))
+        let streamed = ScrollFollow(lastTurn: turn, waiting: true)
+        turn.stopped = .cancelled
+        let stopped = ScrollFollow(lastTurn: turn, waiting: true)
+        let idle = ScrollFollow(lastTurn: turn, waiting: false)
+
+        for (before, after) in [(started, streamed), (streamed, stopped), (stopped, idle)] {
+            #expect(after.shouldScroll(from: before, awayFromEnd: false))
+            #expect(!after.shouldScroll(from: before, awayFromEnd: true))
+        }
+
+        let retry = ScrollFollow(lastTurn: AskTurn(words: turn.words), waiting: true)
+        #expect(retry.shouldScroll(from: idle, awayFromEnd: true))
+        #expect(!retry.shouldScroll(from: retry, awayFromEnd: false))
+    }
+
     @Test func wordsWhoseSendIsCancelledStayInTheBoxWithNoFailure() async {
         let outbox = Outbox()
         outbox.typed = "keep me"

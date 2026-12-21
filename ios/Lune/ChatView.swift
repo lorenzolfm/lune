@@ -125,11 +125,23 @@ struct ChatView: View {
     }
 }
 
-private struct ScrollFollow: Equatable {
-    let lastTurn: AskTurn.ID?
-    let steps: Int
-    let stopped: TurnStop?
-    let waiting: Bool
+struct ScrollFollow: Equatable {
+    private let turnID: AskTurn.ID?
+    private let stepCount: Int
+    private let stopped: TurnStop?
+    private let waiting: Bool
+
+    init(lastTurn: AskTurn?, waiting: Bool) {
+        turnID = lastTurn?.id
+        stepCount = lastTurn?.steps.count ?? 0
+        stopped = lastTurn?.stopped
+        self.waiting = waiting
+    }
+
+    func shouldScroll(from previous: Self, awayFromEnd: Bool) -> Bool {
+        if turnID != previous.turnID { return true }
+        return !awayFromEnd && self != previous
+    }
 }
 
 private struct ChatTranscript: View {
@@ -176,11 +188,8 @@ private struct ChatTranscript: View {
                 TapGesture().onEnded { _ in typing = false },
                 including: typing ? .all : .subviews
             )
-            .onChange(of: thread.turns.last?.id) { _, _ in
-                reader.scrollTo("end", anchor: .bottom)
-            }
-            .onChange(of: scrollFollow) { _, _ in
-                if !awayFromEnd {
+            .onChange(of: ScrollFollow(lastTurn: thread.turns.last, waiting: waiting)) { old, new in
+                if new.shouldScroll(from: old, awayFromEnd: awayFromEnd) {
                     reader.scrollTo("end", anchor: .bottom)
                 }
             }
@@ -269,15 +278,6 @@ private struct ChatTranscript: View {
     }
 
     private var waiting: Bool { thread.busy && !thread.outbox.locked }
-
-    private var scrollFollow: ScrollFollow {
-        ScrollFollow(
-            lastTurn: thread.turns.last?.id,
-            steps: thread.turns.last?.steps.count ?? 0,
-            stopped: thread.turns.last?.stopped,
-            waiting: waiting
-        )
-    }
 
     private var welcomeColumns: [GridItem] {
         if dynamicTypeSize.isAccessibilitySize {
