@@ -90,7 +90,7 @@ nonisolated func sampleFlowEntry(
     detail: String? = "step 1",
     since: Date? = Date(timeIntervalSince1970: 100),
     terminal: TerminalKey? = nil,
-    terminalTitle: String? = nil
+    terminalTitle: String = "feature"
 ) -> FlowEntry {
     FlowEntry(
         machine: machine,
@@ -109,8 +109,7 @@ nonisolated func sampleFlowEntry(
             detail: detail,
             controls: [],
             interactive: false),
-        terminal: terminal,
-        terminalTitle: terminalTitle)
+        terminal: terminal.map { FlowTerminal(key: $0, title: terminalTitle) })
 }
 
 nonisolated func sampleNeed(terminal: TerminalKey? = nil) -> Need {

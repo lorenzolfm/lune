@@ -219,8 +219,13 @@ pub struct FlowEntry {
     pub worktree: u64,
     pub worktree_name: String,
     pub flow: Flow,
-    pub terminal: Option<Arc<TerminalKey>>,
-    pub terminal_title: Option<String>,
+    pub terminal: Option<FlowTerminal>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct FlowTerminal {
+    pub key: Arc<TerminalKey>,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -438,7 +443,7 @@ pub struct View {
     pub folder: String,
     pub stamp: Option<Stamp>,
     pub orchestrator: Option<Orchestrator>,
-    pub ship_log: bool,
+    pub ship_log: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -599,7 +604,7 @@ impl View {
         }
     }
 
-    pub(crate) fn title_or<'a>(&'a self, fallback: &'a str) -> &'a str {
+    fn title_or<'a>(&'a self, fallback: &'a str) -> &'a str {
         if let Some(orchestrator) = &self.orchestrator {
             return match orchestrator.role {
                 OrchestratorRole::Main => "Main orchestrator",
@@ -1011,23 +1016,35 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
 
 const LEGACY_SHIP_LOG_NAME: &str = "Ship log";
 
-fn flow_view<'a>(worktree: &'a Worktree, flow: &Flow) -> Option<&'a View> {
-    if let Some(view) = flow.active_view.and_then(|id| {
-        worktree
-            .views
-            .iter()
-            .find(|view| view.id == id && view.key().is_some())
-    }) {
-        return Some(view);
+fn flow_terminal(worktree: &Worktree, flow: &Flow) -> Option<FlowTerminal> {
+    let mut has_log_metadata = false;
+    let mut log = None;
+    let mut legacy = None;
+    let mut active = None;
+    for view in &worktree.views {
+        has_log_metadata |= view.ship_log.is_some();
+        let Some(key) = view.key() else {
+            continue;
+        };
+        if flow.active_view == Some(view.id) {
+            active = Some((view, key));
+            break;
+        }
+        match view.ship_log {
+            Some(true) => {
+                log.get_or_insert((view, key));
+            }
+            None if view.name.as_deref() == Some(LEGACY_SHIP_LOG_NAME) => {
+                legacy.get_or_insert((view, key));
+            }
+            Some(false) | None => {}
+        }
     }
-    if worktree.views.iter().any(|view| view.ship_log) {
-        return worktree
-            .views
-            .iter()
-            .find(|view| view.ship_log && view.key().is_some());
-    }
-    worktree.views.iter().find(|view| {
-        !view.ship_log && view.name.as_deref() == Some(LEGACY_SHIP_LOG_NAME) && view.key().is_some()
+    let fallback = if has_log_metadata { log } else { legacy };
+    let (view, key) = active.or(fallback)?;
+    Some(FlowTerminal {
+        key: key.clone(),
+        title: view.title_or(&worktree.name).to_owned(),
     })
 }
 
@@ -1041,11 +1058,9 @@ fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
             let WorktreeFlow::Active { flow } = &worktree.flow else {
                 continue;
             };
-            let resolved = flow_view(worktree, flow);
-            let terminal = resolved.and_then(|view| view.key().cloned());
-            let terminal_title = resolved.map(|view| view.title_or(&worktree.name).to_owned());
-            if let Some(key) = &terminal {
-                assert_eq!(key.machine_name(), machine.name);
+            let terminal = flow_terminal(worktree, flow);
+            if let Some(target) = &terminal {
+                assert_eq!(target.key.machine_name(), machine.name);
             }
             flows.push(FlowEntry {
                 machine: machine.name.clone(),
@@ -1054,7 +1069,6 @@ fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
                 worktree_name: worktree.name.clone(),
                 flow: flow.as_ref().clone(),
                 terminal,
-                terminal_title,
             });
         }
     }
@@ -2149,7 +2163,7 @@ mod tests {
     #[test]
     fn a_flow_opens_only_its_active_view_using_the_displayed_machine_name() {
         let mut tree = worktree_with(5, "fix", 11);
-        tree.terminals[0].ship_log = true;
+        tree.terminals[0].ship_log = Some(true);
         tree.terminals[0].name = Some("Ship log".to_owned());
         tree.terminals.extend(worktree_with(5, "fix", 9).terminals);
         tree.terminals[1].name = Some("claude".to_owned());
@@ -2185,19 +2199,18 @@ mod tests {
         assert_eq!(entry.machine, "desk");
         assert_eq!(entry.flow.active_view, Some(109));
         assert_eq!(entry.flow.progress, "2/4 illegal-states · paused");
-        assert_eq!(
-            entry.terminal.as_ref(),
-            Some(&TerminalKey::of("desk", &key(9)).unwrap())
-        );
-        assert_eq!(entry.terminal_title.as_deref(), Some("claude"));
+        let target = entry.terminal.as_ref().unwrap();
+        assert_eq!(target.key, TerminalKey::of("desk", &key(9)).unwrap());
+        assert_eq!(target.title, "claude");
     }
 
     #[test]
     fn a_flow_falls_back_to_its_persistent_ship_log_when_active_view_is_absent_or_unmatched() {
         let mut ship_log_term = on(11, None);
-        ship_log_term.ship_log = true;
+        ship_log_term.ship_log = Some(true);
         ship_log_term.name = Some("Ship log".to_owned());
         let mut tree = worktree_with(5, "fix", 7);
+        tree.terminals[0].ship_log = Some(false);
         tree.terminals.push(ship_log_term);
 
         for (active_view, status, landing) in [
@@ -2232,15 +2245,13 @@ mod tests {
                 panic!("the projects are kept");
             };
             let views = &projects[0].holds.worktrees()[0].views;
-            assert!(!views[0].ship_log);
-            assert!(views[1].ship_log);
+            assert_eq!(views[0].ship_log, Some(false));
+            assert_eq!(views[1].ship_log, Some(true));
 
             let entry = &model.flows[0];
-            assert_eq!(
-                entry.terminal.as_ref(),
-                Some(&TerminalKey::of("nixos", &key(11)).unwrap())
-            );
-            assert_eq!(entry.terminal_title.as_deref(), Some("Ship log"));
+            let target = entry.terminal.as_ref().unwrap();
+            assert_eq!(target.key, TerminalKey::of("nixos", &key(11)).unwrap());
+            assert_eq!(target.title, "Ship log");
         }
     }
 
@@ -2261,18 +2272,16 @@ mod tests {
         };
         let model = told("nixos", &host);
         let entry = &model.flows[0];
-        assert_eq!(
-            entry.terminal.as_ref(),
-            Some(&TerminalKey::of("nixos", &key(12)).unwrap())
-        );
-        assert_eq!(entry.terminal_title.as_deref(), Some("Ship log"));
+        let target = entry.terminal.as_ref().unwrap();
+        assert_eq!(target.key, TerminalKey::of("nixos", &key(12)).unwrap());
+        assert_eq!(target.title, "Ship log");
 
         let lost_ship_log = api::Terminal {
             id: 113,
             folder: "/w/lune/fix".to_owned(),
             name: Some("Ship log".to_owned()),
             state: Some(terminal::State::StateLost(())),
-            ship_log: true,
+            ship_log: Some(true),
             ..api::Terminal::default()
         };
         let mut tree_with_lost = worktree_with(5, "fix", 7);
@@ -2290,7 +2299,22 @@ mod tests {
         let model = told("nixos", &host);
         let entry = &model.flows[0];
         assert!(entry.terminal.is_none());
-        assert!(entry.terminal_title.is_none());
+    }
+
+    #[test]
+    fn a_named_terminal_cannot_override_an_explicit_non_log_marker() {
+        let mut tree = worktree_with(5, "fix", 7);
+        tree.terminals[0].name = Some("Ship log".to_owned());
+        tree.terminals[0].ship_log = Some(false);
+        tree.flow = Some(api::FlowSummary {
+            active_view: None,
+            ..paused(5)
+        });
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![tree])])),
+            ..api::Host::default()
+        };
+        assert!(told("nixos", &host).flows[0].terminal.is_none());
     }
 
     #[test]
@@ -2304,11 +2328,9 @@ mod tests {
         };
         let model = told("nixos", &host);
         let entry = &model.flows[0];
-        assert_eq!(
-            entry.terminal.as_ref(),
-            Some(&TerminalKey::of("nixos", &key(9)).unwrap())
-        );
-        assert_eq!(entry.terminal_title.as_deref(), Some("fix"));
+        let target = entry.terminal.as_ref().unwrap();
+        assert_eq!(target.key, TerminalKey::of("nixos", &key(9)).unwrap());
+        assert_eq!(target.title, "fix");
 
         let mut no_terminal_tree = worktree_with(5, "fix", 7);
         no_terminal_tree.flow = Some(api::FlowSummary {
@@ -2323,7 +2345,6 @@ mod tests {
         let model = told("nixos", &host);
         let entry = &model.flows[0];
         assert!(entry.terminal.is_none());
-        assert!(entry.terminal_title.is_none());
     }
 
     #[test]

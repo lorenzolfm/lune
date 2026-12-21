@@ -2536,7 +2536,7 @@ impl Known {
             state: Some(state),
             role: role.map(|role| role.to_api().into()),
             orchestrator,
-            ship_log: terminal.is_ship_log(),
+            ship_log: Some(terminal.is_ship_log()),
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
         assert_eq!(

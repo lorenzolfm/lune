@@ -1103,7 +1103,7 @@ message Terminal {
   }
   optional TerminalRole role = 17;
   optional OrchestratorStatus orchestrator = 18;
-  bool ship_log = 19;
+  optional bool ship_log = 19;
 
   message Running {
     TerminalKey key = 1;

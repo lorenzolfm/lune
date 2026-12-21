@@ -228,14 +228,15 @@ private struct FlowRow: View {
     var body: some View {
         HStack {
             Group {
-                if let terminal = entry.terminal {
+                if let target = entry.terminal {
+                    let terminal = target.key
                     if luned.agent(at: terminal) != nil {
                         NavigationLink(value: terminal) { row }
                     } else {
                         NavigationLink(
                             value: TerminalPlace(
                                 terminal: terminal,
-                                title: entry.terminalTitle ?? entry.worktreeName)
+                                title: target.title)
                         ) {
                             row
                         }
