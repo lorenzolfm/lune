@@ -346,11 +346,13 @@ enum DrawnAsk {
     },
 }
 
+#[derive(Clone, Debug)]
 struct RowCut {
     column: usize,
     took: String,
 }
 
+#[derive(Clone, Debug)]
 struct BodyRow {
     line: Line<'static>,
     join: Option<Join>,
@@ -363,10 +365,6 @@ struct Body {
 }
 
 impl Body {
-    fn lines(&self) -> impl Iterator<Item = &Line<'static>> {
-        self.rows.iter().map(|row| &row.line)
-    }
-
     fn truncate(&mut self, rows_max: usize) -> bool {
         if self.rows.len() > rows_max {
             let kept = rows_max.saturating_sub(1);
@@ -397,27 +395,74 @@ impl Body {
         );
         self.rows.iter().any(|row| row.spinner)
     }
+}
 
-    fn into_page(self, text: NonEmptyRect) -> Page {
-        assert_eq!(
-            self.rows.len(),
-            usize::from(text.height().get()),
-            "each body row has a line"
-        );
-        let mut lines = Vec::with_capacity(self.rows.len());
-        let mut joins = BTreeMap::new();
-        let mut cuts = Spots::default();
-        for (line_index, row) in self.rows.into_iter().enumerate() {
-            lines.push(unpad(row.line));
-            if let Some(join) = row.join {
-                joins.insert(line_index, Continuation { join, indent: 0 });
-            }
-            if let Some(cut) = row.cut {
-                cuts.add(line_index, cut.column..cut.column + 1, cut.took);
-            }
+fn page_from_rows(rows: &[BodyRow], text: NonEmptyRect) -> Page {
+    assert_eq!(
+        rows.len(),
+        usize::from(text.height().get()),
+        "each body row has a line"
+    );
+    let mut lines = Vec::with_capacity(rows.len());
+    let mut joins = BTreeMap::new();
+    let mut cuts = Spots::default();
+    for (line_index, row) in rows.iter().enumerate() {
+        lines.push(unpad(row.line.clone()));
+        if let Some(join) = row.join {
+            joins.insert(line_index, Continuation { join, indent: 0 });
         }
-        Page::new(text, lines, joins, cuts)
+        if let Some(cut) = &row.cut {
+            cuts.add(line_index, cut.column..cut.column + 1, cut.took.clone());
+        }
     }
+    Page::new(text, lines, joins, cuts)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TalkCacheKey {
+    talk_version: u64,
+    inner: usize,
+    rows_max: usize,
+}
+
+#[derive(Debug)]
+struct TalkCache {
+    key: TalkCacheKey,
+    rows: Vec<BodyRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BodyCacheKey {
+    body_version: BodyVersion,
+    turn_harness: Option<Harness>,
+    typed_version: u64,
+    cursor: bool,
+    inner: usize,
+    rows_max: usize,
+    spinner_frame: Option<SpinnerFrame>,
+}
+
+#[derive(Debug)]
+struct BodyCache {
+    key: BodyCacheKey,
+    rows: Vec<BodyRow>,
+    kept_spinner: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LayoutStats {
+    talk_wraps: usize,
+    body_rebuilds: usize,
+    page_rebuilds: usize,
+}
+
+#[derive(Debug, Default)]
+struct LayoutCache {
+    talk: Option<TalkCache>,
+    body: Option<BodyCache>,
+    #[cfg(test)]
+    stats: LayoutStats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -537,6 +582,8 @@ pub struct Ask {
     turn: Option<ActiveTurn>,
     talk: Talk,
     typed: String,
+    typed_version: u64,
+    layout: Option<Box<LayoutCache>>,
     drawn: DrawnAsk,
 }
 
@@ -563,6 +610,8 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: String::new(),
+            typed_version: 0,
+            layout: None,
             drawn: DrawnAsk::Unshown,
         }
     }
@@ -592,6 +641,8 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: String::new(),
+            typed_version: 0,
+            layout: None,
             drawn: DrawnAsk::Unshown,
         }
     }
@@ -654,6 +705,8 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: initial.unwrap_or("").to_owned(),
+            typed_version: 0,
+            layout: None,
             drawn: DrawnAsk::Unshown,
         }
     }
@@ -712,17 +765,23 @@ impl Ask {
             }
             KeyCode::Backspace if bare => {
                 self.clear_selection();
-                self.typed.pop();
+                if self.typed.pop().is_some() {
+                    self.typed_version += 1;
+                }
                 Edited::Changed
             }
             KeyCode::Char('u') if control => {
                 self.clear_selection();
-                self.typed.clear();
+                if !self.typed.is_empty() {
+                    self.typed.clear();
+                    self.typed_version += 1;
+                }
                 Edited::Changed
             }
             KeyCode::Char(c) if bare => {
                 self.clear_selection();
                 self.typed.push(c);
+                self.typed_version += 1;
                 Edited::Changed
             }
             _ => Edited::Ignored,
@@ -772,7 +831,11 @@ impl Ask {
     pub fn paste(&mut self, text: &str) {
         self.clear_selection();
         if !self.turning() {
-            self.typed.push_str(&plain(text));
+            let text = plain(text);
+            if !text.is_empty() {
+                self.typed.push_str(&text);
+                self.typed_version += 1;
+            }
         }
     }
 
@@ -782,10 +845,14 @@ impl Ask {
             return;
         }
         let text = plain(text);
-        if !self.typed.is_empty() && !self.typed.ends_with(' ') && !text.is_empty() {
+        if text.is_empty() {
+            return;
+        }
+        if !self.typed.is_empty() && !self.typed.ends_with(' ') {
             self.typed.push(' ');
         }
         self.typed.push_str(&text);
+        self.typed_version += 1;
     }
 
     pub fn prepare_turn(
@@ -797,7 +864,11 @@ impl Ask {
         if self.turning() {
             return None;
         }
-        let words = std::mem::take(&mut self.typed).trim().to_owned();
+        let raw = std::mem::take(&mut self.typed);
+        if !raw.is_empty() {
+            self.typed_version += 1;
+        }
+        let words = raw.trim().to_owned();
         if words.is_empty() {
             return None;
         }
@@ -1154,8 +1225,13 @@ impl Ask {
         let (keys_line, spots) = menu::keyed(inner, &keys);
         footer.push(keys_line);
         let body_rows_max = room.saturating_sub(footer.len());
-        let mut body = self.body(inner, body_rows_max, true, sidebar::frame(wall));
-        let kept_spinner = body.truncate(body_rows_max) && inner > 0;
+        let body_rebuilt = self.prepare_body(inner, body_rows_max, true, wall);
+        let body = self
+            .layout
+            .as_deref()
+            .and_then(|layout| layout.body.as_ref())
+            .expect("body cache was just populated");
+        let kept_spinner = body.kept_spinner && inner > 0;
         if room >= footer.len() {
             assert!(
                 body.rows.len() + footer.len() <= room,
@@ -1169,10 +1245,15 @@ impl Ask {
             }
             Works::There { on, cwd: None } => format!("~ on {on}"),
         };
-        let box_area = box_room.draw(buffer, TITLE, &right, body.lines().chain(&footer));
+        let box_area = box_room.draw(
+            buffer,
+            TITLE,
+            &right,
+            body.rows.iter().map(|row| &row.line).chain(&footer),
+        );
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
-        self.finish_draw(buffer, box_area, body, footer.len(), spots);
+        self.finish_draw(buffer, box_area, body_rebuilt, footer.len(), spots);
         if kept_spinner {
             cadence.spin();
         }
@@ -1204,17 +1285,27 @@ impl Ask {
             return (0, cadence);
         };
         let body_rows_max = usize::from(most.saturating_sub(3));
-        let mut body = self.body(inner, body_rows_max, cursor, sidebar::frame(wall));
-        let kept_spinner = body.truncate(body_rows_max);
+        let body_rebuilt = self.prepare_body(inner, body_rows_max, cursor, wall);
+        let body = self
+            .layout
+            .as_deref()
+            .and_then(|layout| layout.body.as_ref())
+            .expect("body cache was just populated");
+        let kept_spinner = body.kept_spinner;
         let (keys_line, spots) = menu::keyed(inner, hints);
         let footer = [keys_line];
         let total_lines = body.rows.len() + footer.len();
         let rows = u16::try_from(total_lines + 2).map_or(most, |rows| rows.min(most));
         assert!(rows <= area.height, "the prompt's box fits in the home");
         let asked = Rect::new(area.x, area.bottom() - rows, area.width, rows);
-        let lines: Vec<&Line<'_>> = body.lines().chain(&footer).collect();
+        let lines: Vec<&Line<'_>> = body
+            .rows
+            .iter()
+            .map(|row| &row.line)
+            .chain(&footer)
+            .collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
-        self.finish_draw(buffer, asked, body, footer.len(), spots);
+        self.finish_draw(buffer, asked, body_rebuilt, footer.len(), spots);
         if kept_spinner {
             cadence.spin();
         }
@@ -1225,14 +1316,21 @@ impl Ask {
         &mut self,
         buffer: &mut Buffer,
         box_area: Rect,
-        body: Body,
+        body_rebuilt: bool,
         footer_rows: usize,
         spots: Spots<KeyEvent>,
     ) {
-        let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
+        let body_rows_len = self
+            .layout
+            .as_deref()
+            .and_then(|layout| layout.body.as_ref())
+            .expect("body cache was populated before finish_draw")
+            .rows
+            .len();
+        let body_rows = u16::try_from(body_rows_len).expect("body lines fit in box height");
         let inner = box_area.width.saturating_sub(2);
         let footer_spots =
-            if body.rows.len() + footer_rows <= usize::from(box_area.height.saturating_sub(2)) {
+            if body_rows_len + footer_rows <= usize::from(box_area.height.saturating_sub(2)) {
                 let footer_y = box_area.bottom() - 2;
                 spots.placed(Rect::new(box_area.x + 1, footer_y, inner, 1))
             } else {
@@ -1251,22 +1349,60 @@ impl Ask {
             body_rows <= box_area.height.saturating_sub(2),
             "body rows fit inside the box borders"
         );
-        let shown = ShownBody::new(body.into_page(text), self.body_version());
-        let selecting = match std::mem::take(&mut self.drawn) {
-            DrawnAsk::Unshown | DrawnAsk::FooterOnly { .. } => Selecting::Still,
-            DrawnAsk::Shown { selecting, .. } => match selecting {
-                Selecting::Still => Selecting::Still,
-                Selecting::Pressed { ref snapshot, .. }
-                | Selecting::Sweeping { ref snapshot, .. }
-                | Selecting::Swept { ref snapshot, .. }
-                    if !snapshot.keeps(&shown) =>
+        let version = self.body_version();
+        let (shown, prior_selecting) = match std::mem::take(&mut self.drawn) {
+            DrawnAsk::Shown {
+                body, selecting, ..
+            } if !body_rebuilt && body.text() == text && body.version() == version => {
+                (body, selecting)
+            }
+            DrawnAsk::Shown { selecting, .. } => {
+                let layout = self
+                    .layout
+                    .as_deref_mut()
+                    .expect("layout cache was populated before finish_draw");
+                let rows = &layout
+                    .body
+                    .as_ref()
+                    .expect("body cache was populated before finish_draw")
+                    .rows;
+                let shown = ShownBody::new(page_from_rows(rows, text), version);
+                #[cfg(test)]
                 {
-                    Selecting::Still
+                    layout.stats.page_rebuilds += 1;
                 }
-                kept @ (Selecting::Pressed { .. }
-                | Selecting::Sweeping { .. }
-                | Selecting::Swept { .. }) => kept,
-            },
+                (shown, selecting)
+            }
+            DrawnAsk::Unshown | DrawnAsk::FooterOnly { .. } => {
+                let layout = self
+                    .layout
+                    .as_deref_mut()
+                    .expect("layout cache was populated before finish_draw");
+                let rows = &layout
+                    .body
+                    .as_ref()
+                    .expect("body cache was populated before finish_draw")
+                    .rows;
+                let shown = ShownBody::new(page_from_rows(rows, text), version);
+                #[cfg(test)]
+                {
+                    layout.stats.page_rebuilds += 1;
+                }
+                (shown, Selecting::Still)
+            }
+        };
+        let selecting = match prior_selecting {
+            Selecting::Still => Selecting::Still,
+            Selecting::Pressed { ref snapshot, .. }
+            | Selecting::Sweeping { ref snapshot, .. }
+            | Selecting::Swept { ref snapshot, .. }
+                if !snapshot.keeps(&shown) =>
+            {
+                Selecting::Still
+            }
+            kept @ (Selecting::Pressed { .. }
+            | Selecting::Sweeping { .. }
+            | Selecting::Swept { .. }) => kept,
         };
         if let Selecting::Sweeping { sweep, .. } | Selecting::Swept { sweep, .. } = &selecting {
             sweep.draw(buffer, shown.text());
@@ -1278,13 +1414,59 @@ impl Ask {
         };
     }
 
-    fn body(&self, inner: usize, rows_max: usize, cursor: bool, frame: SpinnerFrame) -> Body {
+    fn prepare_body(
+        &mut self,
+        inner: usize,
+        rows_max: usize,
+        cursor: bool,
+        wall: SystemTime,
+    ) -> bool {
+        let key = BodyCacheKey {
+            body_version: self.body_version(),
+            turn_harness: self.turn.as_ref().map(|turn| turn.harness),
+            typed_version: self.typed_version,
+            cursor,
+            inner,
+            rows_max,
+            spinner_frame: self.turn.is_some().then(|| sidebar::frame(wall)),
+        };
+        if self
+            .layout
+            .as_deref()
+            .and_then(|layout| layout.body.as_ref())
+            .is_some_and(|cached| cached.key == key)
+        {
+            return false;
+        }
+        let mut body = self.build_body(inner, rows_max, cursor, key.spinner_frame);
+        let kept_spinner = body.truncate(rows_max);
+        let layout = self.layout.get_or_insert_default();
+        layout.body = Some(BodyCache {
+            key,
+            rows: body.rows,
+            kept_spinner,
+        });
+        #[cfg(test)]
+        {
+            layout.stats.body_rebuilds += 1;
+        }
+        true
+    }
+
+    fn build_body(
+        &mut self,
+        inner: usize,
+        rows_max: usize,
+        cursor: bool,
+        frame: Option<SpinnerFrame>,
+    ) -> Body {
         if rows_max == 0 {
             return Body { rows: Vec::new() };
         }
         let dim = Style::new().add_modifier(Modifier::DIM);
         let yours = Style::new().fg(ACCENT);
         let tail = if let Some(turn) = &self.turn {
+            let frame = frame.expect("an active turn always has a spinner frame");
             let asked = headless::writer(turn.harness, asks::MODEL);
             menu::waiting(&format!("Asking {asked}…"), inner, dim, frame)
                 .into_iter()
@@ -1299,22 +1481,62 @@ impl Ask {
         } else {
             prompt_rows(&self.typed, !self.talk.is_empty(), cursor, inner, yours)
         };
-        let mut total_rows = tail.len();
-        let mut chunks = vec![tail];
-        for (at, said) in self.talk.iter().enumerate().rev() {
-            if total_rows > rows_max {
-                break;
-            }
-            let chunk = said_rows(at, said, inner, dim, yours);
-            total_rows += chunk.len();
-            chunks.push(chunk);
-        }
-        let mut rows = Vec::with_capacity(total_rows);
-        for chunk in chunks.into_iter().rev() {
-            rows.extend(chunk);
-        }
-        assert_eq!(rows.len(), total_rows, "assembled rows match chunk total");
+        let talk_rows = self.cached_talk_rows(inner, rows_max, dim, yours);
+        let mut rows = Vec::with_capacity(talk_rows.len() + tail.len());
+        rows.extend(talk_rows.iter().cloned());
+        rows.extend(tail);
         Body { rows }
+    }
+
+    fn cached_talk_rows(
+        &mut self,
+        inner: usize,
+        rows_max: usize,
+        dim: Style,
+        yours: Style,
+    ) -> &[BodyRow] {
+        let key = TalkCacheKey {
+            talk_version: self.talk.version(),
+            inner,
+            rows_max,
+        };
+        let layout = self.layout.get_or_insert_default();
+        if layout.talk.as_ref().is_none_or(|cached| cached.key != key) {
+            let mut total_rows = 0usize;
+            let mut chunks = Vec::new();
+            for (at, said) in self.talk.iter().enumerate().rev() {
+                if total_rows > rows_max {
+                    break;
+                }
+                let chunk = said_rows(at, said, inner, dim, yours);
+                total_rows += chunk.len();
+                chunks.push(chunk);
+            }
+            let mut rows = Vec::with_capacity(total_rows);
+            for chunk in chunks.into_iter().rev() {
+                rows.extend(chunk);
+            }
+            assert_eq!(
+                rows.len(),
+                total_rows,
+                "assembled talk rows match chunk total"
+            );
+            layout.talk = Some(TalkCache { key, rows });
+            #[cfg(test)]
+            {
+                layout.stats.talk_wraps += 1;
+            }
+        }
+        &layout
+            .talk
+            .as_ref()
+            .expect("talk cache was just populated")
+            .rows
+    }
+
+    #[cfg(test)]
+    fn layout_stats(&self) -> LayoutStats {
+        self.layout.as_deref().map_or_default(|layout| layout.stats)
     }
 }
 
@@ -2922,6 +3144,227 @@ mod tests {
         assert_eq!(
             ask.mouse(mouse(MouseEventKind::Up(left), copy_x, copy_y)),
             Mouse::Ignored
+        );
+    }
+
+    #[test]
+    fn cached_layout_reuses_talk_body_and_page_across_idle_spinner_edits_denials_and_resizes() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        ask.talk.push(Said::You("check the status".to_owned()));
+        ask.talk.push(Said::Ran {
+            id: "toolu_1".to_owned(),
+            command: "cargo test -p lune".to_owned(),
+            denied: false,
+        });
+        ask.talk.push(Said::Agent(
+            "All checks passed across the workspace with no warnings.".to_owned(),
+        ));
+        typed(&mut ask, "next");
+
+        let area = Rect::new(0, 0, 72, 16);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut first = Buffer::empty(area);
+        ask.draw(&mut first, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 1,
+                page_rebuilds: 1,
+            }
+        );
+
+        for frame in 1..=10u64 {
+            let wall = t0 + std::time::Duration::from_millis(frame * 100);
+            let mut next = Buffer::empty(area);
+            ask.draw(&mut next, area, Harness::ClaudeCode, wall);
+            assert_eq!(next, first);
+        }
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 1,
+                page_rebuilds: 1,
+            },
+            "repeated idle frames reuse talk, body, and ShownBody"
+        );
+
+        ask.key(&key(KeyCode::Char('!')));
+        let mut buffer = Buffer::empty(area);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 2,
+                page_rebuilds: 2,
+            },
+            "typing rebuilds body and page without rewrapping talk"
+        );
+
+        ask.paste(" more");
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.dictated("words");
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.key(&key(KeyCode::Backspace));
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 5,
+                page_rebuilds: 5,
+            }
+        );
+
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 6,
+                page_rebuilds: 6,
+            }
+        );
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 6,
+                page_rebuilds: 6,
+            },
+            "repeated draw within the same spinner frame reuses body and page"
+        );
+        for frame in 1..=5u64 {
+            let wall = t0 + std::time::Duration::from_millis(frame * 100);
+            ask.draw(&mut buffer, area, Harness::ClaudeCode, wall);
+        }
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 11,
+                page_rebuilds: 11,
+            },
+            "10 Hz spinner ticks never rewrap talk"
+        );
+
+        let t5 = t0 + std::time::Duration::from_millis(500);
+        let id = SessionId::parse("7c221111-2222-4333-8444-555555555555").unwrap();
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id,
+                runner: Harness::Pi,
+            }),
+        );
+        let mut harness_buf = Buffer::empty(area);
+        ask.draw(&mut harness_buf, area, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 12,
+                page_rebuilds: 12,
+            },
+            "mid-turn harness update invalidates body without rewrapping talk"
+        );
+        let rendered: String = harness_buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("Asking pi…"), "{rendered}");
+
+        ask.heard(turn, Heard::Step(Step::Denied("toolu_1".to_owned())));
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 3,
+                body_rebuilds: 13,
+                page_rebuilds: 13,
+            },
+            "Said::Ran denial invalidates talk, body, and page"
+        );
+
+        let shifted = Rect::new(4, 2, 72, 16);
+        let mut shifted_buf = Buffer::empty(shifted);
+        let before_rect = drawn_body(&ask).text().rect();
+        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 3,
+                body_rebuilds: 13,
+                page_rebuilds: 14,
+            },
+            "shifting box position rebuilds ShownBody without rewrapping or rebuilding body"
+        );
+        let after_rect = drawn_body(&ask).text().rect();
+        assert_eq!(
+            (after_rect.x, after_rect.y),
+            (before_rect.x + 4, before_rect.y + 2)
+        );
+
+        ask.unshown();
+        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 3,
+                body_rebuilds: 13,
+                page_rebuilds: 15,
+            },
+            "redrawing after unshown rebuilds ShownBody without rewrapping"
+        );
+
+        let resized = Rect::new(0, 0, 56, 12);
+        let mut resized_buf = Buffer::empty(resized);
+        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 4,
+                body_rebuilds: 14,
+                page_rebuilds: 16,
+            },
+            "resizing terminal rewraps talk and rebuilds body and page"
+        );
+        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 4,
+                body_rebuilds: 14,
+                page_rebuilds: 16,
+            }
+        );
+
+        ask.heard(turn, Heard::Ended(Ok(())));
+        let docked_area = Rect::new(0, 0, 64, 14);
+        let mut docked_buf = Buffer::empty(docked_area);
+        let hints = [(Hint::Enter, "Send")];
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, true, t5);
+        let after_docked = ask.layout_stats();
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, true, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            after_docked,
+            "repeated draw_docked frames reuse cached body and page"
+        );
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, false, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: after_docked.talk_wraps,
+                body_rebuilds: after_docked.body_rebuilds + 1,
+                page_rebuilds: after_docked.page_rebuilds + 1,
+            },
+            "toggling docked cursor rebuilds body and page without rewrapping talk"
         );
     }
 }
