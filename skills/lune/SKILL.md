@@ -84,6 +84,11 @@ lune orchestrate --main [--harness <claude|pi|agy|codex>]
 lune orchestrate --list
 lune orchestrate --stop <project>|--main
 lune resume [--rules] [--reload] [--terminal <id>]
+lune mcp list [--project <name>] [--harness <claude|pi|agy|codex>] [--json]
+lune mcp add <name> [--command <cmd>] [--arg <arg>...] [--env <KEY=VAL>...] [--url <url>] [--header <KEY=VAL>...] [--allow <claude|pi|agy|codex>...] [--deny <claude|pi|agy|codex>...] [--disabled]
+lune mcp remove <name>
+lune mcp toggle <name> [--project <name>] [--enable|--disable]
+lune mcp import [--from <claude|codex|all>] [--dry-run] [--overwrite]
 lune terminate [--yes <plan>]
 lune info
 lune doctor
@@ -407,8 +412,9 @@ and `Space l d`. When they ask you for one, tell them which:
   (interactive)…" (`s w`), or "From link…" (`s l`). While a ship is active,
   "Advance" (`s n`), "Auto the rest" (`s u`), "Take over" (`s o`), "Resume"
   (`s r`), "Retry step" (`s t`), "Skip step" (`s s`), "Pause" (`s z`) and
-  "Abort" (`s x`) control it. "Resume with harness…" (`s R`) and "Retry step
-  with harness…" (`s T`) first pick the agent the flow goes on with.
+  "Abort" (`s x`) control it. "Switch harness…" (`s h`) switches an active flow's
+  agent, and "Resume with harness…" (`s R`) and "Retry step with harness…"
+  (`s T`) first pick the agent a paused flow goes on with.
 - "Issue" (`i`) runs "File…" (`i f`, which picks a project with the focused one
   first, shows the target repository and any non-user owner warning, and lets
   you review the written title and body before filing) or "Tackle link…"

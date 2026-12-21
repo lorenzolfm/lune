@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import SwiftUI
 
@@ -19,7 +20,14 @@ struct OvernightQueueEntry: Hashable {
         return limits
     }
 
+    var needsYouCount: Int { queue.orders.filter(\.needsYou).count }
+
     var needsYou: Bool { queue.orders.contains(where: \.needsYou) }
+}
+
+struct OvernightQueueFailure: Hashable {
+    let machine: String
+    let message: String
 }
 
 enum OvernightChange {
@@ -43,6 +51,15 @@ extension OvernightOrder {
         if case .left = state { true } else { false }
     }
 
+    var canRemove: Bool { state != .starting }
+
+    var issueURL: URL? {
+        guard let url = URL(string: issueUrl), url.scheme == "https", url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
     fileprivate var status: OvernightOrderStatus {
         switch state {
         case .queued: OvernightOrderStatus(label: "Queued", tint: Palette.blue)
@@ -57,14 +74,36 @@ extension OvernightOrder {
 
 struct OvernightQueueSection: View {
     let entries: [OvernightQueueEntry]
+    let failures: [OvernightQueueFailure]
+    let loadingMachines: Set<String>
     let busyOrders: Set<OvernightOrderKey>
     let pruningMachines: Set<String>
     let onRemove: (String, OvernightOrder) -> Void
-    let onPrune: (String) -> Void
+    let onPrune: (String, Int) -> Void
+    let onRetry: (String) -> Void
+
+    private var failuresByMachine: [String: String] {
+        let byMachine = Dictionary(
+            failures.map { ($0.machine, $0.message) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        assert(byMachine.count == failures.count)
+        return byMachine
+    }
 
     var body: some View {
+        let failuresByMachine = self.failuresByMachine
+        let entryMachines = Set(entries.map(\.machine))
+        let standaloneFailures = failures.filter { !entryMachines.contains($0.machine) }
         ForEach(entries, id: \.machine) { entry in
             Section {
+                if let failure = failuresByMachine[entry.machine] {
+                    ErrorNotice(
+                        "Couldn’t refresh overnight queue: \(failure)",
+                        retry: { onRetry(entry.machine) },
+                        retryEnabled: !loadingMachines.contains(entry.machine)
+                    )
+                }
                 OvernightSummaryRow(entry: entry)
                 ForEach(entry.queue.orders, id: \.issueUrl) { order in
                     OvernightOrderRow(
@@ -75,10 +114,11 @@ struct OvernightQueueSection: View {
                         onRemove(entry.machine, order)
                     }
                 }
-                if entry.needsYou {
+                let needsYouCount = entry.needsYouCount
+                if needsYouCount > 0 {
                     let pruning = pruningMachines.contains(entry.machine)
                     Button(role: .destructive) {
-                        onPrune(entry.machine)
+                        onPrune(entry.machine, needsYouCount)
                     } label: {
                         Label(
                             pruning ? "Clearing orders…" : "Clear orders that need you",
@@ -93,6 +133,20 @@ struct OvernightQueueSection: View {
                     title: "Overnight queue · \(entry.machine)",
                     count: entry.queue.orders.count,
                     hue: entry.needsYou ? .accent : .mute)
+            }
+        }
+        ForEach(standaloneFailures, id: \.machine) { failure in
+            Section {
+                ErrorNotice(
+                    "Couldn’t load overnight queue: \(failure.message)",
+                    retry: { onRetry(failure.machine) },
+                    retryEnabled: !loadingMachines.contains(failure.machine)
+                )
+            } header: {
+                InboxSectionHeader(
+                    title: "Overnight queue · \(failure.machine)",
+                    count: 0,
+                    hue: .mute)
             }
         }
     }
@@ -127,15 +181,56 @@ private struct OvernightOrderRow: View {
     let busy: Bool
     let onRemove: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
+
+    private var issueURL: URL? { order.issueURL }
+
+    private var hasActions: Bool { issueURL != nil || order.canRemove }
 
     var body: some View {
-        row
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) { remove }
-            .contextMenu { remove }
+        HStack {
+            if let url = issueURL {
+                Button {
+                    openURL(url)
+                } label: {
+                    row
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens the GitHub issue in the browser.")
+            } else {
+                row
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if hasActions {
+                Menu {
+                    actions
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel(
+                            "Overnight actions for #\(order.issueNumber) \(order.repository)"
+                        )
+                        .touchTarget()
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) { remove }
+        .contextMenu { actions }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if let url = issueURL {
+            Button("Open issue", systemImage: "safari") {
+                openURL(url)
+            }
+        }
+        remove
     }
 
     @ViewBuilder private var remove: some View {
-        if order.state != .starting {
+        if order.canRemove {
             Button("Remove", systemImage: "trash", role: .destructive, action: onRemove)
                 .disabled(busy)
         }

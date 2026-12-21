@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, Write as _};
 use std::iter;
@@ -364,8 +364,14 @@ pub enum Event {
         said: Result<String, String>,
     },
     Reviews(Result<Vec<SavedReview>, String>),
-    OvernightQueue(Result<sections::OvernightQueueView, String>),
-    OvernightQueueChanged(Result<String, String>),
+    OvernightQueue {
+        on: Machine,
+        listed: Result<sections::OvernightQueueView, String>,
+    },
+    OvernightQueueChanged {
+        on: Machine,
+        changed: Result<String, String>,
+    },
     ListeningPorts {
         on: Destination,
         token: FetchToken,
@@ -3136,10 +3142,16 @@ enum Effect {
         control: FlowControl,
         harness: Option<FlowHarness>,
     },
-    ListOvernightQueue,
+    ListOvernightQueue {
+        on: Machine,
+    },
     RemoveOvernightOrder {
         on: Machine,
         issue: GitHubIssuePage,
+    },
+    RemoveOvernightOrders {
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
     },
     PruneOvernightQueue {
         on: Machine,
@@ -3539,7 +3551,7 @@ pub struct App {
     state_folder: Option<state::Folder>,
     section: sections::Kept,
     reviews_listing: ReviewsListing,
-    overnight_listing: OvernightListing,
+    overnight_listings: BTreeMap<Machine, OvernightListing>,
     dir: PathBuf,
     gave_up: Option<String>,
     naming: Naming,
@@ -3984,9 +3996,10 @@ impl Runner {
         &self,
         app: &mut App,
         now: Moment,
+        on: Machine,
         action: ActionKind,
-        event: fn(Result<T, String>) -> Event,
-        ask: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+        event: fn(Machine, Result<T, String>) -> Event,
+        ask: impl FnOnce(&Path, &Machine) -> Result<T, String> + Send + 'static,
     ) {
         let ready = self.luned().and_then(|luned| {
             let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
@@ -3996,11 +4009,11 @@ impl Runner {
             Ok((luned, slot)) => {
                 let events = self.events.to_loop();
                 slot.run(move || {
-                    let asked = caught(action, || ask(&luned));
-                    events.deliver(event(asked));
+                    let asked = caught(action, || ask(&luned, &on));
+                    events.deliver(event(on, asked));
                 });
             }
-            Err(why) => app.apply_at(event(Err(why)), now),
+            Err(why) => app.apply_at(event(on, Err(why)), now),
         }
     }
 
@@ -4969,17 +4982,17 @@ impl Runner {
                 }
                 Err(busy) => app.apply_at(Event::Reviews(Err(busy.to_string())), now),
             },
-            Effect::ListOvernightQueue => {
+            Effect::ListOvernightQueue { on } => {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::ListOvernightQueue,
-                    Event::OvernightQueue,
-                    |luned| {
-                        let on = Machine::Local;
+                    |on, listed| Event::OvernightQueue { on, listed },
+                    |luned, on| {
                         let response =
-                            Luned::at(luned, &on, reach::ANSWER)?.list_overnight_queue()?;
-                        sections::OvernightQueueView::of_api(&on, response)
+                            Luned::at(luned, on, reach::ANSWER)?.list_overnight_queue()?;
+                        sections::OvernightQueueView::of_api(on, response)
                     },
                 );
             }
@@ -4987,12 +5000,31 @@ impl Runner {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::RemoveOvernightOrder,
-                    Event::OvernightQueueChanged,
-                    move |luned| {
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
                         let _ =
-                            Luned::at(luned, &on, reach::ANSWER)?.remove_overnight_queue(&issue)?;
-                        Ok(format!("Removed {} from the overnight queue", issue.url()))
+                            Luned::at(luned, on, reach::ANSWER)?.remove_overnight_queue(&issue)?;
+                        Ok(overnight_removed_notice(on, &issue))
+                    },
+                );
+            }
+            Effect::RemoveOvernightOrders { on, issues } => {
+                assert!(
+                    !issues.is_empty(),
+                    "removing overnight orders requires at least one issue"
+                );
+                self.ask_overnight(
+                    app,
+                    now,
+                    on,
+                    ActionKind::ClearOvernightOrders,
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
+                        let response = Luned::at(luned, on, reach::ANSWER)?
+                            .remove_overnight_orders(&issues)?;
+                        Ok(overnight_cleared_notice(on, response.removed.len()))
                     },
                 );
             }
@@ -5000,16 +5032,16 @@ impl Runner {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::ClearOvernightOrders,
-                    Event::OvernightQueueChanged,
-                    move |luned| {
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
                         let response =
-                            Luned::at(luned, &on, reach::ANSWER)?.prune_overnight_queue()?;
-                        Ok(match response.pruned {
-                            0 => "No overnight order needs you".to_owned(),
-                            1 => "Cleared 1 overnight order".to_owned(),
-                            n => format!("Cleared {n} overnight orders"),
-                        })
+                            Luned::at(luned, on, reach::ANSWER)?.prune_overnight_queue()?;
+                        Ok(overnight_cleared_notice(
+                            on,
+                            usize::try_from(response.pruned).expect("pruned count fits usize"),
+                        ))
                     },
                 );
             }
@@ -5694,6 +5726,7 @@ impl Runner {
         };
         let events = self.events.to_loop();
         let api_control = control.to_api();
+        let before_harness = app.sidebar.flow_harness(&on, worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control, harness)
@@ -5715,6 +5748,24 @@ impl Runner {
                 Ok(None) if control == FlowControl::TakeOver => {
                     let note = Said::new("flow: take over returned no flow".to_owned())
                         .expect("a take-over failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+                Ok(Some(summary)) if let Some(to) = harness => {
+                    match harness_switch_notice(before_harness, to, &summary) {
+                        Ok(note) => {
+                            let note = Said::new(note).expect("a harness switch notice says what");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note =
+                                Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }
+                Ok(None) if harness.is_some() => {
+                    let note = Said::new("flow: harness switch returned no flow".to_owned())
+                        .expect("a harness switch failure says why");
                     events.deliver(Event::Notice(Level::Error, note));
                 }
                 Ok(_) => {}
@@ -6055,7 +6106,7 @@ impl App {
             state_folder,
             section,
             reviews_listing: ReviewsListing::default(),
-            overnight_listing: OvernightListing::default(),
+            overnight_listings: BTreeMap::new(),
             dir,
             gave_up: None,
             naming: Naming::Idle,
@@ -6546,9 +6597,24 @@ impl App {
             Effect::KeepWidth => self.effects.keep_width = true,
             Effect::KeepSection => self.effects.keep_section = true,
             Effect::ListReviews(_) => self.apply_at(Event::Reviews(Err(why)), now),
-            Effect::ListOvernightQueue => self.apply_at(Event::OvernightQueue(Err(why)), now),
-            Effect::RemoveOvernightOrder { .. } | Effect::PruneOvernightQueue { .. } => {
-                self.apply_at(Event::OvernightQueueChanged(Err(why)), now);
+            Effect::ListOvernightQueue { on } => {
+                if let Some(listing) = self.overnight_listings.get_mut(&on)
+                    && listing.answer == OvernightAnswer::Outdated
+                {
+                    listing.answer = OvernightAnswer::Awaited;
+                }
+                self.apply_at(
+                    Event::OvernightQueue {
+                        on,
+                        listed: Err(why),
+                    },
+                    now,
+                );
+            }
+            Effect::RemoveOvernightOrder { on, .. }
+            | Effect::RemoveOvernightOrders { on, .. }
+            | Effect::PruneOvernightQueue { on } => {
+                self.notice_at(Level::Error, overnight_error_notice(&on, &why), now);
             }
         }
     }
@@ -6569,6 +6635,39 @@ fn greeting(colours: Colours) -> Greeting {
 fn layout_size(area: Rect) -> lune_domain::projects::Size {
     let size = window(area);
     viewed::layout_size(size.columns, size.lines)
+}
+
+fn overnight_machine_in(on: &Machine, configured: &HashSet<Destination>) -> bool {
+    match on {
+        Machine::Local => true,
+        Machine::Remote(dest) => configured.contains(dest),
+    }
+}
+
+fn overnight_error_notice(on: &Machine, why: &str) -> String {
+    match on.destination() {
+        Some(dest) => format!("overnight queue on {dest}: {why}"),
+        None => format!("overnight queue: {why}"),
+    }
+}
+
+fn overnight_removed_notice(on: &Machine, issue: &GitHubIssuePage) -> String {
+    match on.destination() {
+        Some(dest) => format!("Removed {} from {dest}'s overnight queue", issue.url()),
+        None => format!("Removed {} from the overnight queue", issue.url()),
+    }
+}
+
+fn overnight_cleared_notice(on: &Machine, count: usize) -> String {
+    let base = match count {
+        0 => "No overnight order needs you".to_owned(),
+        1 => "Cleared 1 overnight order".to_owned(),
+        n => format!("Cleared {n} overnight orders"),
+    };
+    match on.destination() {
+        Some(dest) => format!("{base} on {dest}"),
+        None => base,
+    }
 }
 
 fn caught<T>(action: ActionKind, asked: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -7326,6 +7425,11 @@ impl App {
                     .cloned()
                     .collect();
                 self.unreached_remotes = now_unreached;
+                let configured_remotes = &self.configured_remotes;
+                self.overnight_listings.retain(|on, listing| {
+                    listing.answer != OvernightAnswer::Heard
+                        || overnight_machine_in(on, configured_remotes)
+                });
                 let previous_forwards = std::mem::replace(
                     &mut self.active_forwards,
                     forwards::parse_active_forwards(&host.forwards),
@@ -7341,6 +7445,9 @@ impl App {
                 let restart_notices = collect_restart_notices(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                if self.sidebar.showing() == Showing::Flows {
+                    self.ask_overnight_queue(now.steady, false);
+                }
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_orchestrator_ends(now.system);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
@@ -7606,15 +7713,15 @@ impl App {
                 true
             }
             Event::Reviews(listed) => self.heard_reviews(listed),
-            Event::OvernightQueue(listed) => self.heard_overnight_queue(listed, now),
-            Event::OvernightQueueChanged(changed) => {
+            Event::OvernightQueue { on, listed } => self.heard_overnight_queue(on, listed, now),
+            Event::OvernightQueueChanged { on, changed } => {
                 match changed {
                     Ok(notice) => self.sidebar.notify(Level::Info, notice),
                     Err(why) => self
                         .sidebar
-                        .notify(Level::Error, format!("overnight queue: {why}")),
+                        .notify(Level::Error, overnight_error_notice(&on, &why)),
                 }
-                self.overnight_queue_changed(now.steady);
+                self.overnight_queue_changed(&on, now.steady);
                 true
             }
             Event::ListeningPorts { on, token, ports } => {
@@ -8336,6 +8443,7 @@ impl App {
             wall,
         );
         snapshot.zoomed = self.viewed().is_some_and(Viewed::zoomed);
+        snapshot.foreign_size = self.viewed().and_then(Viewed::foreign_size);
         snapshot.update = self.updates.mark();
         snapshot.talk = self.hands_free.talk.mark();
         if let Machine::Remote(destination) = target.machine() {
@@ -8766,8 +8874,29 @@ impl App {
         self.queue_effect(Effect::Update { on, plan });
     }
 
+    fn overnight_machine_configured(&self, on: &Machine) -> bool {
+        overnight_machine_in(on, &self.configured_remotes)
+    }
+
     fn ask_overnight_queue(&mut self, now: Instant, at_once: bool) {
-        let listing = &mut self.overnight_listing;
+        let mut wanted = vec![Machine::Local];
+        let reached = self.work.get().reached().into_iter();
+        wanted.extend(reached.filter(|on| *on != Machine::Local));
+        assert!(
+            wanted.len() <= hardware::MACHINES_MAX,
+            "polled overnight machines stay within machine polling bound"
+        );
+        for on in wanted {
+            self.ask_overnight_queue_on(on, now, at_once);
+        }
+    }
+
+    fn ask_overnight_queue_on(&mut self, on: Machine, now: Instant, at_once: bool) {
+        assert!(
+            self.overnight_machine_configured(&on),
+            "only configured machines are polled for overnight queues"
+        );
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
         if listing.answer != OvernightAnswer::Heard {
             return;
         }
@@ -8779,24 +8908,30 @@ impl App {
         }
         listing.asked = Some(now);
         listing.answer = OvernightAnswer::Awaited;
-        self.queue_effect(Effect::ListOvernightQueue);
+        self.queue_effect(Effect::ListOvernightQueue { on });
     }
 
-    fn overnight_queue_changed(&mut self, now: Instant) {
-        match self.overnight_listing.answer {
-            OvernightAnswer::Heard => self.ask_overnight_queue(now, true),
+    fn overnight_queue_changed(&mut self, on: &Machine, now: Instant) {
+        if !self.overnight_machine_configured(on) {
+            return;
+        }
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
+        match listing.answer {
+            OvernightAnswer::Heard => self.ask_overnight_queue_on(on.clone(), now, true),
             OvernightAnswer::Awaited | OvernightAnswer::Outdated => {
-                self.overnight_listing.answer = OvernightAnswer::Outdated;
+                listing.answer = OvernightAnswer::Outdated;
             }
         }
     }
 
     fn heard_overnight_queue(
         &mut self,
+        on: Machine,
         listed: Result<sections::OvernightQueueView, String>,
         now: Moment,
     ) -> bool {
-        let listing = &mut self.overnight_listing;
+        let configured = self.overnight_machine_configured(&on);
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
         assert!(listing.asked.is_some(), "a listing in flight was asked");
         let answer = mem::take(&mut listing.answer);
         assert_ne!(
@@ -8804,23 +8939,28 @@ impl App {
             OvernightAnswer::Heard,
             "only an asked listing is heard"
         );
+        if !configured {
+            let _ = self.overnight_listings.remove(&on);
+            return false;
+        }
         if answer == OvernightAnswer::Outdated {
-            self.ask_overnight_queue(now.steady, true);
+            self.ask_overnight_queue_on(on, now.steady, true);
             return false;
         }
         match listed {
             Ok(queue) => {
                 listing.failed = None;
-                self.sidebar.overnight_queue_listed(queue, now.system);
+                self.sidebar.overnight_queue_listed(on, queue, now.system);
                 true
             }
             Err(why) if listing.failed.as_ref() == Some(&why) => false,
             Err(why) => {
                 listing.failed = Some(why.clone());
-                self.sidebar.notify(
-                    Level::Warn,
-                    format!("the overnight queue is not listed: {why}"),
-                );
+                let notice = match on.destination() {
+                    Some(dest) => format!("the overnight queue on {dest} is not listed: {why}"),
+                    None => format!("the overnight queue is not listed: {why}"),
+                };
+                self.sidebar.notify(Level::Warn, notice);
                 true
             }
         }
@@ -11565,8 +11705,25 @@ impl App {
             Asked::RemoveOvernightOrder { on, issue } => {
                 self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
             }
-            Asked::PruneOvernightQueue { on } => {
-                self.queue_effect(Effect::PruneOvernightQueue { on });
+            Asked::RemoveOvernightOrders { on, issues } => {
+                assert!(
+                    !issues.is_empty(),
+                    "removing overnight orders requires at least one issue"
+                );
+                self.queue_effect(Effect::RemoveOvernightOrders { on, issues });
+            }
+            Asked::PruneOvernightQueues { machines } => {
+                assert!(
+                    !machines.is_empty(),
+                    "pruning overnight queues requires at least one machine"
+                );
+                assert!(
+                    machines.len() <= hardware::MACHINES_MAX,
+                    "pruned overnight machines stay within machine polling bound"
+                );
+                for on in machines {
+                    self.queue_effect(Effect::PruneOvernightQueue { on });
+                }
             }
             Asked::Pull {
                 menu,
@@ -16179,6 +16336,38 @@ fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String>
     }
 }
 
+fn harness_switch_notice(
+    before: Option<agents::Harness>,
+    to: FlowHarness,
+    summary: &luned::api::FlowSummary,
+) -> Result<String, String> {
+    let row = rows::FlowRow::of_api(summary)?;
+    row.took_switch(to)?;
+    assert!(
+        row.harness == Some(to.harness()) || row.harness_next == Some(to),
+        "took_switch guarantees the summary reflects the requested harness"
+    );
+    let notice = if row.harness_next == Some(to) {
+        match row.harness {
+            Some(now) => format!(
+                "ship: switches from {} to {} at its next step",
+                now.program(),
+                to.program()
+            ),
+            None => format!("ship: switches to {} at its next step", to.program()),
+        }
+    } else if before == Some(to.harness()) {
+        format!("ship: stays on {}", to.program())
+    } else {
+        match before {
+            Some(from) => format!("ship: switched from {} to {}", from.program(), to.program()),
+            None => format!("ship: switched to {}", to.program()),
+        }
+    };
+    assert!(!notice.is_empty(), "a harness switch notice is non-empty");
+    Ok(notice)
+}
+
 fn flow_transition(
     before: Option<&FlowState>,
     name: &str,
@@ -19946,6 +20135,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -20803,7 +20993,7 @@ mod tests {
     #[test]
     fn take_over_notice_names_the_step_and_skill() {
         let summary =
-            |step_number, stage_label: &str, stage_skill: Option<&str>| luned::api::FlowSummary {
+            |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
                 worktree: 1,
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
@@ -20818,8 +21008,7 @@ mod tests {
                 resume_session: None,
                 controls: vec![luned::api::FlowControl::Resume.into()],
                 past_steps: Vec::new(),
-                stage_skill: stage_skill.map(str::to_owned),
-                stage_skills: stage_skill
+                stage_skills: skill
                     .map(|skill| vec![skill.to_owned()])
                     .unwrap_or_default(),
                 status: Some(luned::api::flow_summary::Status::Paused(
@@ -20827,11 +21016,13 @@ mod tests {
                         reason: luned::api::FlowPauseReason::UserPaused.into(),
                         taken_over: true,
                         notice_dismissed: false,
+                        limit_resets_at_secs: None,
                     },
                 )),
                 effort: None,
                 step_limits: None,
                 landing: false,
+                overnight: false,
                 since_secs: None,
             };
         assert_eq!(
@@ -20867,6 +21058,7 @@ mod tests {
                 reason: luned::api::FlowPauseReason::UserPaused.into(),
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             },
         ));
         assert!(take_over_notice(&not_taken).is_err());
@@ -20920,6 +21112,69 @@ mod tests {
     }
 
     #[test]
+    fn harness_switch_notice_distinguishes_now_at_next_step_and_kept() {
+        let summary = |harness: luned::api::Harness, next: Option<luned::api::Harness>| {
+            luned::api::FlowSummary {
+                worktree: 1,
+                flow_name: "default".to_owned(),
+                mode: luned::api::FlowMode::Unattended.into(),
+                harness: harness.into(),
+                harness_next: next.map(Into::into),
+                step_number: 1,
+                step_total: 4,
+                stage_label: "implement".to_owned(),
+                badge: "1/4 implement".to_owned(),
+                status: Some(luned::api::flow_summary::Status::Running(())),
+                ..luned::api::FlowSummary::default()
+            }
+        };
+
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched from claude to codex".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(
+                    luned::api::Harness::ClaudeCode,
+                    Some(luned::api::Harness::Codex)
+                ),
+            ),
+            Ok("ship: switches from claude to codex at its next step".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::ClaudeCode,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            ),
+            Ok("ship: stays on claude".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                None,
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched to codex".to_owned())
+        );
+        assert!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
@@ -20932,11 +21187,13 @@ mod tests {
             badge: "step failed".to_owned(),
             status,
             detail: detail.map(str::to_owned),
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: Vec::new(),
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
@@ -21360,7 +21617,7 @@ mod tests {
         );
     }
 
-    fn overnight_listed(number: u32) -> sections::OvernightQueueView {
+    fn overnight_listed_on(on: &Machine, number: u32) -> sections::OvernightQueueView {
         use luned::api::list_overnight_queue_response::Admission;
         use luned::api::overnight_order::State;
         let response = luned::api::ListOvernightQueueResponse {
@@ -21373,7 +21630,11 @@ mod tests {
             admission: Some(Admission::Stopped("settings".to_owned())),
             notices: Vec::new(),
         };
-        sections::OvernightQueueView::of_api(&Machine::Local, response).unwrap()
+        sections::OvernightQueueView::of_api(on, response).unwrap()
+    }
+
+    fn overnight_listed(number: u32) -> sections::OvernightQueueView {
+        overnight_listed_on(&Machine::Local, number)
     }
 
     #[test]
@@ -21385,26 +21646,253 @@ mod tests {
         let asks = |app: &mut App| {
             app.take_effects()
                 .iter()
-                .filter(|effect| matches!(effect, Effect::ListOvernightQueue))
+                .filter(|effect| {
+                    matches!(effect, Effect::ListOvernightQueue { on: Machine::Local })
+                })
                 .count()
         };
         app.follow(Asked::Section(Showing::Flows), now);
         assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
         assert_eq!(asks(&mut app), 1);
 
-        let removed = || Event::OvernightQueueChanged(Ok("Removed 7".to_owned()));
+        let removed = || Event::OvernightQueueChanged {
+            on: Machine::Local,
+            changed: Ok("Removed 7".to_owned()),
+        };
         app.handle_at(removed(), now);
         assert_eq!(asks(&mut app), 0, "one listing is in flight at a time");
-        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(7))), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(7)),
+            },
+            now,
+        );
         assert!(!sidebar_text(&mut app, now).contains("o/r #7"));
         assert_eq!(asks(&mut app), 1, "the outdated listing is asked again");
 
-        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(8))), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(8)),
+            },
+            now,
+        );
         assert!(sidebar_text(&mut app, now).contains("o/r #8"));
         app.handle_at(removed(), now);
         assert_eq!(asks(&mut app), 1, "a change lists the queue at once");
-        app.handle_at(Event::OvernightQueue(Err("busy".to_owned())), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Err("busy".to_owned()),
+            },
+            now,
+        );
         assert!(sidebar_text(&mut app, now).contains("o/r #8"));
+    }
+
+    #[test]
+    fn remote_ssh_machines_are_polled_for_overnight_queues_and_errors_stay_isolated() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
+        let asked: Vec<Machine> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ListOvernightQueue { on } => Some(on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, vec![Machine::Local, remote.clone()]);
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(11)),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 22)),
+            },
+            now,
+        );
+        let drawn = sidebar_text(&mut app, now);
+        assert!(drawn.contains("o/r #11"), "{drawn}");
+        assert!(drawn.contains("o/r #22"), "{drawn}");
+        assert!(drawn.contains("box"), "{drawn}");
+
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        let polled_again: Vec<Machine> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ListOvernightQueue { on } => Some(on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(polled_again, vec![remote.clone()]);
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote,
+                listed: Err("timeout".to_owned()),
+            },
+            now,
+        );
+        let drawn_after_error = sidebar_text(&mut app, now);
+        assert!(drawn_after_error.contains("o/r #11"), "{drawn_after_error}");
+        assert!(drawn_after_error.contains("o/r #22"), "{drawn_after_error}");
+    }
+
+    #[test]
+    fn forgetting_a_remote_prunes_its_overnight_queue_and_drops_inflight_replies() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(11)),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 22)),
+            },
+            now,
+        );
+        assert!(sidebar_text(&mut app, now).contains("o/r #22"));
+
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+        let drawn_after_forget = sidebar_text(&mut app, now);
+        assert!(
+            drawn_after_forget.contains("o/r #11"),
+            "{drawn_after_forget}"
+        );
+        assert!(
+            !drawn_after_forget.contains("o/r #22"),
+            "{drawn_after_forget}"
+        );
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 23)),
+            },
+            now,
+        );
+        let drawn_after_late = sidebar_text(&mut app, now);
+        assert!(!drawn_after_late.contains("o/r #23"), "{drawn_after_late}");
+        assert!(!app.overnight_listings.contains_key(&remote));
+    }
+
+    #[test]
+    fn refusing_overnight_effects_does_not_requeue_onto_a_full_effects_queue() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.refuse_effect(
+            Effect::ListOvernightQueue { on: remote.clone() },
+            EFFECTS_QUEUE_FULL.to_owned(),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.refuse_effect(
+            Effect::PruneOvernightQueue { on: remote.clone() },
+            EFFECTS_QUEUE_FULL.to_owned(),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        let issue = GitHubIssuePage::parse("https://github.com/o/r/issues/7").unwrap();
+        assert_eq!(
+            overnight_error_notice(&Machine::Local, "busy"),
+            "overnight queue: busy"
+        );
+        assert_eq!(
+            overnight_error_notice(&remote, "busy"),
+            "overnight queue on box: busy"
+        );
+        assert_eq!(
+            overnight_removed_notice(&remote, &issue),
+            "Removed https://github.com/o/r/issues/7 from box's overnight queue"
+        );
+        assert_eq!(
+            overnight_cleared_notice(&remote, 2),
+            "Cleared 2 overnight orders on box"
+        );
     }
 
     #[test]
@@ -22168,6 +22656,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -24455,6 +24944,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 ],
                 shown: Some(show_response::laid::Shown::Tiled(98)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -24517,6 +25007,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             views,
             shown: Some(show_response::laid::Shown::Tiled(focused)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap()
@@ -25365,6 +25856,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -27644,6 +28136,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(9)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap()
@@ -27951,6 +28444,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ],
             shown: Some(show_response::laid::Shown::Tiled(10)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -28045,6 +28539,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -28278,6 +28773,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -30443,6 +30939,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -30840,6 +31337,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31106,6 +31604,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31344,6 +31843,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31520,6 +32020,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31789,6 +32290,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31977,6 +32479,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -32298,6 +32801,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -32576,6 +33080,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -32715,6 +33220,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(view_id)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -33275,6 +33781,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![view_of(1, 0, 1), view_of(2, 40, 2)],
             shown: Some(luned::api::show_response::laid::Shown::Full(1)),
             version: None,
+            owns_size: None,
             tabs: vec![luned::api::LaidTab {
                 views: vec![1, 2],
                 focus: 1,
@@ -33573,6 +34080,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             }],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();

@@ -249,6 +249,7 @@ fn mock_fixture() -> Board {
                 badge: "running".to_owned(),
                 status: FlowStatus::Running,
                 detail: None,
+                limit_resets_at: None,
                 since: Some(now - Duration::from_mins(18)),
                 jump: view_jump(Machine::Local, 12, 13),
             },
@@ -262,6 +263,7 @@ fn mock_fixture() -> Board {
                 badge: "running".to_owned(),
                 status: FlowStatus::Running,
                 detail: None,
+                limit_resets_at: None,
                 since: Some(now - Duration::from_mins(2)),
                 jump: view_jump(Machine::Local, 14, 15),
             },
@@ -371,6 +373,7 @@ fn mock_fixture() -> Board {
                     notice_dismissed: false,
                 },
                 detail: Some("the step failed".to_owned()),
+                limit_resets_at: None,
                 since: Some(now - Duration::from_mins(40)),
                 jump: wt_jump(mac.clone(), 44),
             },
@@ -384,6 +387,7 @@ fn mock_fixture() -> Board {
                 badge: "running".to_owned(),
                 status: FlowStatus::Running,
                 detail: None,
+                limit_resets_at: None,
                 since: Some(now - Duration::from_mins(6)),
                 jump: view_jump(mac.clone(), 40, 41),
             },
@@ -1115,6 +1119,7 @@ fn paused_flow_waits_on_user_until_notice_is_dismissed() {
             notice_dismissed,
         },
         detail: None,
+        limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(600)),
         jump: view_jump(Machine::Local, 2, 3),
     };
@@ -1914,6 +1919,7 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
         badge: "queued".to_owned(),
         status: FlowStatus::Queued,
         detail: Some("#1 in the queue: this machine runs 2 flows, at its limit of 2".to_owned()),
+        limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -1955,6 +1961,7 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
         badge: "2/3 implement".to_owned(),
         status: FlowStatus::Running,
         detail: None,
+        limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -1977,6 +1984,7 @@ fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
         badge: "held".to_owned(),
         status: FlowStatus::Held { notice_dismissed },
         detail: Some("waiting for deploy".to_owned()),
+        limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -1997,6 +2005,62 @@ fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
     assert!(
         dismissed_wide.contains("waiting for deploy"),
         "{dismissed_wide}"
+    );
+}
+
+#[test]
+fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
+    let quota_flow = FlowLine {
+        harness: Some(Harness::ClaudeCode),
+        harness_next: None,
+        name: "ship".to_owned(),
+        place: place("lune", "quota-wait"),
+        step: StepAt::of(2, 3).unwrap(),
+        stage: "implement".to_owned(),
+        badge: "agent quota limit".to_owned(),
+        status: FlowStatus::Paused {
+            reason: PauseReason::AgentQuotaLimited,
+            taken_over: false,
+            notice_dismissed: false,
+        },
+        detail: Some("waiting for agent quota until 18:20 UTC: 5-hour limit reached".to_owned()),
+        limit_resets_at: Some(wall() + Duration::from_secs(3600)),
+        since: Some(wall() - Duration::from_secs(60)),
+        jump: wt_jump(Machine::Local, 10),
+    };
+    let github_flow = FlowLine {
+        harness: Some(Harness::Codex),
+        harness_next: None,
+        name: "ship".to_owned(),
+        place: place("lune", "github-wait"),
+        step: StepAt::of(3, 3).unwrap(),
+        stage: "land".to_owned(),
+        badge: "GitHub rate limit".to_owned(),
+        status: FlowStatus::Paused {
+            reason: PauseReason::GitHubRateLimited,
+            taken_over: false,
+            notice_dismissed: false,
+        },
+        detail: Some("waiting for GitHub's rate limit until 19:00 UTC: API rate limit".to_owned()),
+        limit_resets_at: None,
+        since: Some(wall() - Duration::from_secs(120)),
+        jump: wt_jump(Machine::Local, 11),
+    };
+    let board = board_single(Vec::new(), vec![quota_flow, github_flow], Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let rendered = screen(&mut pane, 160, 34).join("\n");
+    assert!(rendered.contains("0 need you"), "{rendered}");
+    assert!(rendered.contains("Needs you 0"), "{rendered}");
+    assert!(rendered.contains("✓ Nothing needs you"), "{rendered}");
+    assert!(rendered.contains("2 waiting"), "{rendered}");
+    assert!(
+        rendered.contains("waiting · agent quota until"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("waiting · GitHub's rate limit until 19:00"),
+        "{rendered}"
     );
 }
 

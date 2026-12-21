@@ -42,6 +42,7 @@ mod layouts;
 pub mod links;
 pub mod log;
 mod machine;
+pub mod mcp;
 pub mod mux;
 pub mod needs;
 pub mod orchestrators;
@@ -128,6 +129,6 @@ pub use remote::{
 };
 pub use shows::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
-    Order, Rect, Show, Shows, Sides, Step, Tab, Towards, View, Where, show,
+    Order, Rect, Show, Shows, Sides, SizeOwnership, Step, Tab, Towards, View, Where, show,
 };
 pub use watch::{FolderMark, FolderNames, FolderWatch, SETTLE, Troubles};
