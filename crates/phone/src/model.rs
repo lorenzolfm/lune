@@ -417,6 +417,7 @@ pub struct Flow {
     pub badge: String,
     pub state: FlowState,
     pub detail: Option<String>,
+    pub limit_resets_at: Option<SystemTime>,
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
 }
@@ -1419,6 +1420,17 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
+    let limit_resets_at = match &said.status {
+        Some(api::flow_summary::Status::Paused(paused)) => paused
+            .limit_resets_at_secs
+            .map(|secs| {
+                SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(secs))
+                    .ok_or("flow limit reset timestamp is out of range")
+            })
+            .transpose()?,
+        _ => None,
+    };
     Ok(Flow {
         harness: lune_domain::agent::Harness::said(Some(said.harness))
             .ok()
@@ -1438,6 +1450,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         badge: said.badge.clone(),
         state,
         detail,
+        limit_resets_at,
         controls,
         interactive,
     })
@@ -1882,6 +1895,7 @@ mod tests {
                 reason: api::FlowPauseReason::DirtyTree.into(),
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             })),
             effort: None,
             step_limits: None,
@@ -2110,6 +2124,7 @@ mod tests {
                     reason: api::FlowPauseReason::DirtyTree.into(),
                     taken_over: false,
                     notice_dismissed: false,
+                    limit_resets_at_secs: None,
                 }),
             ),
             flowing(2, "old", 12, api::flow_summary::Status::ConfirmMerge(())),
@@ -2222,6 +2237,7 @@ mod tests {
                     reason: api::FlowPauseReason::DirtyTree.into(),
                     taken_over: false,
                     notice_dismissed: false,
+                    limit_resets_at_secs: None,
                 }),
                 false,
             ),
@@ -2393,13 +2409,18 @@ mod tests {
                 reason: api::FlowPauseReason::GithubRateLimited.into(),
                 taken_over,
                 notice_dismissed: false,
+                limit_resets_at_secs: Some(1_700_000_000),
             }));
             summary
                 .controls
                 .push(api::FlowControl::DismissNotice.into());
-            let state = flow_of(5, &summary).unwrap().state;
-            assert_eq!(state.waits(), taken_over);
-            assert_eq!(state == FlowState::WaitingForGithub, !taken_over);
+            let parsed = flow_of(5, &summary).unwrap();
+            assert_eq!(parsed.state.waits(), taken_over);
+            assert_eq!(parsed.state == FlowState::WaitingForGithub, !taken_over);
+            assert_eq!(
+                parsed.limit_resets_at,
+                Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            );
         }
     }
 
@@ -2414,6 +2435,7 @@ mod tests {
                 reason: api::FlowPauseReason::AgentQuotaLimited.into(),
                 taken_over,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             }));
             summary.controls = vec![
                 api::FlowControl::RetryStep.into(),
@@ -3171,6 +3193,7 @@ mod tests {
                 reason: api::FlowPauseReason::DirtyTree.into(),
                 taken_over: false,
                 notice_dismissed: true,
+                limit_resets_at_secs: None,
             }));
         assert!(flow_of(5, &dismissed_with_dismiss).is_err());
 
@@ -3179,6 +3202,7 @@ mod tests {
             reason: api::FlowPauseReason::DirtyTree.into(),
             taken_over: false,
             notice_dismissed: true,
+            limit_resets_at_secs: None,
         }));
         let parsed_dismissed = flow_of(5, &dismissed).unwrap();
         assert_eq!(
@@ -3194,6 +3218,7 @@ mod tests {
                 reason: api::FlowPauseReason::Unspecified.into(),
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             },
         )));
         assert!(flow_of(5, &structured_unspecified).is_err());
@@ -3220,6 +3245,7 @@ mod tests {
                 reason: 999,
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             },
         )));
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];

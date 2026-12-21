@@ -6304,6 +6304,14 @@ impl FlowStatus {
 
     #[must_use]
     pub const fn to_api_status(self) -> api::flow_summary::Status {
+        self.to_api_status_with_reset(None)
+    }
+
+    #[must_use]
+    pub const fn to_api_status_with_reset(
+        self,
+        limit_resets_at_secs: Option<u64>,
+    ) -> api::flow_summary::Status {
         match self {
             FlowStatus::Queued => api::flow_summary::Status::Queued(()),
             FlowStatus::Running => api::flow_summary::Status::Running(()),
@@ -6321,6 +6329,7 @@ impl FlowStatus {
                 reason: reason.to_api() as i32,
                 taken_over,
                 notice_dismissed,
+                limit_resets_at_secs,
             }),
             FlowStatus::Merged => api::flow_summary::Status::Merged(()),
             FlowStatus::PrOpen => api::flow_summary::Status::PrOpen(()),
@@ -6553,6 +6562,7 @@ pub struct FlowSummary {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub limit_resets_at_secs: Option<u64>,
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
@@ -8630,6 +8640,7 @@ impl FlowRun {
                 badge,
                 status: FlowStatus::Running,
                 detail: Some(detail),
+                limit_resets_at_secs: None,
                 active_view: self.active_view(),
                 resume_session: self.resume_session().cloned(),
                 controls: self.available_controls(),
@@ -8754,6 +8765,10 @@ impl FlowRun {
                 .is_none_or(|text| text.len() <= REASON_BYTES_MAX),
             "a summary detail fits its bound"
         );
+        let limit_resets_at_secs = match &self.phase {
+            FlowPhase::Paused(paused) => paused.limit_resets_at_secs,
+            _ => None,
+        };
         FlowSummary {
             worktree: self.worktree,
             flow_name: self.flow_name.clone(),
@@ -8766,6 +8781,7 @@ impl FlowRun {
             badge,
             status,
             detail,
+            limit_resets_at_secs,
             active_view: self.active_view(),
             resume_session: self.resume_session().cloned(),
             controls: self.available_controls(),

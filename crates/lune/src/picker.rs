@@ -7476,18 +7476,22 @@ fn best_action_match(
     let label = context.action_label(action);
     if label != action.name() {
         let base = titled_name(action.name());
-        assert!(
-            title.starts_with(&base),
-            "dynamic action label extends canonical name"
-        );
-        if let Some(canonical) = tier(finder, &base, Some(base.trim_start_matches('/'))) {
+        if let Some((canonical_tier, canonical_fit, canonical_hits)) =
+            tier(finder, &base, Some(base.trim_start_matches('/')))
+        {
+            let hits = if title.starts_with(&base) {
+                canonical_hits
+            } else {
+                Vec::new()
+            };
             named = match named {
                 Some(existing)
-                    if (existing.0, Reverse(existing.1)) <= (canonical.0, Reverse(canonical.1)) =>
+                    if (existing.0, Reverse(existing.1))
+                        <= (canonical_tier, Reverse(canonical_fit)) =>
                 {
                     Some(existing)
                 }
-                _ => Some(canonical),
+                _ => Some((canonical_tier, canonical_fit, hits)),
             };
         }
     }

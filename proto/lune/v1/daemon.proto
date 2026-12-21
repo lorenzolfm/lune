@@ -1838,6 +1838,7 @@ message FlowPausedStatus {
   FlowPauseReason reason = 1;
   bool taken_over = 2;
   bool notice_dismissed = 3;
+  optional uint64 limit_resets_at_secs = 4;
 }
 
 message FlowHeldStatus {

@@ -30,6 +30,7 @@ pub struct FlowRow {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub limit_resets_at: Option<SystemTime>,
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
@@ -113,6 +114,19 @@ impl FlowRow {
                     .ok_or_else(|| format!("flow since {secs}s is past what a clock reads"))?,
             ),
         };
+        let limit_resets_at = match &said.status {
+            Some(api::flow_summary::Status::Paused(paused)) => paused
+                .limit_resets_at_secs
+                .map(|secs| {
+                    SystemTime::UNIX_EPOCH
+                        .checked_add(std::time::Duration::from_secs(secs))
+                        .ok_or_else(|| {
+                            format!("flow limit reset {secs}s is past what a clock reads")
+                        })
+                })
+                .transpose()?,
+            _ => None,
+        };
         let row = FlowRow {
             harness: Harness::said(Some(said.harness)).ok(),
             harness_next: said
@@ -127,6 +141,7 @@ impl FlowRow {
             badge: said.badge.clone(),
             status,
             detail: said.detail.clone(),
+            limit_resets_at,
             active_view,
             resume_session,
             controls,
@@ -1515,6 +1530,7 @@ mod tests {
             reason: api::FlowPauseReason::DirtyTree.into(),
             taken_over: false,
             notice_dismissed: false,
+            limit_resets_at_secs: None,
         }));
         let row = FlowRow::of_api(&paused).unwrap();
         assert_eq!(row.status.pause_reason(), Some(PauseReason::DirtyTree));
@@ -1559,6 +1575,7 @@ mod tests {
             reason: api::FlowPauseReason::DirtyTree.into(),
             taken_over: true,
             notice_dismissed: false,
+            limit_resets_at_secs: None,
         }));
         let row = FlowRow::of_api(&paused_taken_over).unwrap();
         assert!(row.status.is_taken_over());
@@ -1586,6 +1603,7 @@ mod tests {
                 reason: api::FlowPauseReason::DirtyTree.into(),
                 taken_over: false,
                 notice_dismissed: true,
+                limit_resets_at_secs: None,
             }));
         assert!(FlowRow::of_api(&dismissed_with_dismiss).is_err());
 
@@ -1594,6 +1612,7 @@ mod tests {
             reason: api::FlowPauseReason::DirtyTree.into(),
             taken_over: false,
             notice_dismissed: true,
+            limit_resets_at_secs: None,
         }));
         let row = FlowRow::of_api(&paused_dismissed).unwrap();
         assert!(row.status.is_notice_dismissed());
@@ -1605,6 +1624,7 @@ mod tests {
             reason: api::FlowPauseReason::StepFailed.into(),
             taken_over: true,
             notice_dismissed: true,
+            limit_resets_at_secs: None,
         }));
         let structured_row = FlowRow::of_api(&structured).unwrap();
         assert_eq!(
@@ -1622,6 +1642,7 @@ mod tests {
                 reason: api::FlowPauseReason::Unspecified.into(),
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             }));
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
 

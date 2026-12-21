@@ -5,16 +5,21 @@ private enum FlowGroup: String, CaseIterable {
     case needsYou = "Needs you"
     case running = "Running"
     case landing = "Landing"
+    case waiting = "Waiting"
     case queued = "Queued"
+    case paused = "Paused"
     case done = "Done today"
 }
 
 extension FlowEntry {
     fileprivate var group: FlowGroup {
         switch flow.state {
-        case .paused, .waitingForGithub, .waitingForAgentQuota, .waitingInteractive, .held,
-            .confirmMerge:
+        case .paused(let noticeDismissed):
+            noticeDismissed ? .paused : .needsYou
+        case .waitingInteractive, .held, .confirmMerge:
             .needsYou
+        case .waitingForGithub, .waitingForAgentQuota:
+            .waiting
         case .running: .running
         case .landing: .landing
         case .queued: .queued
@@ -253,6 +258,7 @@ private struct FlowRow: View {
             if !entry.flow.controls.isEmpty {
                 FlowControlMenu(
                     controls: entry.flow.controls,
+                    state: entry.flow.state,
                     label: "Flow actions for \(entry.worktreeName)",
                     disabled: busy,
                     perform: perform
@@ -261,13 +267,21 @@ private struct FlowRow: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             ForEach(swipeControls, id: \.self) { control in
-                Button(control.title, systemImage: control.systemImage) { perform(control, nil) }
+                Button(
+                    control.title(for: entry.flow.state),
+                    systemImage: control.systemImage
+                ) { perform(control, nil) }
                     .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
                     .disabled(busy)
             }
         }
         .contextMenu {
-            FlowControlButtons(controls: entry.flow.controls, disabled: busy, perform: perform)
+            FlowControlButtons(
+                controls: entry.flow.controls,
+                state: entry.flow.state,
+                disabled: busy,
+                perform: perform
+            )
         }
     }
 
@@ -315,7 +329,7 @@ private struct FlowRow: View {
                     }
                 }
             }
-            if flow.state != .paused(noticeDismissed: true), let detail = flow.detail {
+            if flow.state != .paused(noticeDismissed: true), let detail = flow.displayDetail {
                 Text(detail)
                     .font(Palette.Typography.rowSubtitle)
                     .foregroundStyle(Palette.mute)

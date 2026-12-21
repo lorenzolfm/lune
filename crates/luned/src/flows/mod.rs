@@ -6329,7 +6329,11 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .stage_skills
             .as_ref()
             .map_or_else(Vec::new, lune_domain::flows::ReviewSkills::to_api),
-        status: Some(summary.status.to_api_status()),
+        status: Some(
+            summary
+                .status
+                .to_api_status_with_reset(summary.limit_resets_at_secs),
+        ),
         step_limits: Some(summary.step_limits.to_api()),
         landing: summary.landing,
         since_secs: None,

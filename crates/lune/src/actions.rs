@@ -867,7 +867,7 @@ impl Action {
                 Domain::Ship,
                 'z',
                 "Pause",
-                &["halt", "stop", "hold", "flow"],
+                &["halt", "stop", "hold", "cancel", "auto-resume", "flow"],
             ),
             Action::FlowDismissNotice => sub(
                 Domain::Ship,

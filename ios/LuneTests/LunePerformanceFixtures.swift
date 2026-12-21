@@ -107,6 +107,7 @@ nonisolated func sampleFlowEntry(
             badge: "running",
             state: state,
             detail: detail,
+            limitResetsAt: nil,
             controls: [],
             interactive: false),
         terminal: terminal.map { FlowTerminal(key: $0, title: terminalTitle) })
