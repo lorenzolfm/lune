@@ -6192,20 +6192,36 @@ impl Picker {
         let frame = sidebar::frame(wall);
         match active {
             ActiveList::PickWorktreeProject { rows, .. } => {
-                self.render_rows(rows, active, width, room, &mut lines, &mut spots, |shown| {
-                    (
-                        self.worktree_project_row_line(shown, width),
-                        Pick::ProjectRow(shown.key.to_project_key()),
-                    )
-                });
+                self.render_rows(
+                    rows,
+                    active,
+                    width,
+                    room,
+                    &mut lines,
+                    &mut spots,
+                    |shown, row_width| {
+                        (
+                            self.worktree_project_row_line(shown, row_width),
+                            Pick::ProjectRow(shown.key.to_project_key()),
+                        )
+                    },
+                );
             }
             ActiveList::PickIssueProject { rows, .. } => {
-                self.render_rows(rows, active, width, room, &mut lines, &mut spots, |shown| {
-                    (
-                        self.issue_project_row_line(shown, width),
-                        Pick::ProjectRow(shown.key.to_project_key()),
-                    )
-                });
+                self.render_rows(
+                    rows,
+                    active,
+                    width,
+                    room,
+                    &mut lines,
+                    &mut spots,
+                    |shown, row_width| {
+                        (
+                            self.issue_project_row_line(shown, row_width),
+                            Pick::ProjectRow(shown.key.to_project_key()),
+                        )
+                    },
+                );
             }
             ActiveList::Projects(_) => {
                 self.render_rows(
@@ -6215,9 +6231,9 @@ impl Picker {
                     room,
                     &mut lines,
                     &mut spots,
-                    |shown| {
+                    |shown, row_width| {
                         (
-                            self.project_row_line(shown, width),
+                            self.project_row_line(shown, row_width),
                             Pick::ProjectRow(shown.key.clone()),
                         )
                     },
@@ -6270,9 +6286,9 @@ impl Picker {
                     room,
                     &mut lines,
                     &mut spots,
-                    |shown| {
+                    |shown, row_width| {
                         (
-                            self.history_row_line(shown, width, wall),
+                            self.history_row_line(shown, row_width, wall),
                             Pick::HistoryRow(shown.key.clone()),
                         )
                     },
@@ -6352,23 +6368,31 @@ impl Picker {
         spots: &mut Spots<Pick>,
         cadence: &mut Cadence,
     ) {
-        self.render_rows(rows, active, width, room, lines, spots, |shown| {
-            if width > 0
-                && let Key::Agent { on, place } = &shown.key
-                && let Some(seated) = self.seated(on, place)
-            {
-                if seated.mark == Mark::Busy {
-                    cadence.spin();
+        self.render_rows(
+            rows,
+            active,
+            width,
+            room,
+            lines,
+            spots,
+            |shown, row_width| {
+                if width > 0
+                    && let Key::Agent { on, place } = &shown.key
+                    && let Some(seated) = self.seated(on, place)
+                {
+                    if seated.mark == Mark::Busy {
+                        cadence.spin();
+                    }
+                    if let Some(since) = seated.since {
+                        cadence.age(since, wall);
+                    }
                 }
-                if let Some(since) = seated.since {
-                    cadence.age(since, wall);
-                }
-            }
-            (
-                self.row_line(shown, width, frame, wall),
-                Pick::Row(shown.key.clone()),
-            )
-        });
+                (
+                    self.row_line(shown, row_width, frame, wall),
+                    Pick::Row(shown.key.clone()),
+                )
+            },
+        );
     }
 
     fn render_rows<K>(
@@ -6379,7 +6403,7 @@ impl Picker {
         room: usize,
         lines: &mut Vec<Line<'static>>,
         spots: &mut Spots<Pick>,
-        mut draw_row: impl FnMut(&Row<K>) -> (Line<'static>, Pick),
+        mut draw_row: impl FnMut(&Row<K>, usize) -> (Line<'static>, Pick),
     ) {
         if rows.rows.is_empty() {
             lines.extend(menu::wrap(
@@ -6389,6 +6413,7 @@ impl Picker {
             ));
             return;
         }
+        let row_width = width.saturating_sub(moonlight::SELECTION_GUTTER);
         let mut items = Vec::new();
         let mut lit_at = 0;
         for (at, row) in rows.rows.iter().enumerate() {
@@ -6409,15 +6434,19 @@ impl Picker {
             };
             let lit = rows.at == Some(row);
             let shown = &rows.rows[row];
-            let (line, pick) = draw_row(shown);
+            let (line, pick) = draw_row(shown, row_width);
             if self.picks() {
                 spots.add(lines.len(), 0..width, pick);
             }
-            lines.push(if lit {
-                moonlight::line_on(line, menu::BOX_HIGHLIGHT)
+            let (state, ground) = if lit {
+                (moonlight::SelectionState::Focused, menu::BOX_HIGHLIGHT)
             } else {
-                line
-            });
+                (
+                    moonlight::SelectionState::None,
+                    ratatui::style::Color::Reset,
+                )
+            };
+            lines.push(moonlight::selection_line(line, state, ground));
         }
     }
 
@@ -6480,7 +6509,7 @@ impl Picker {
             ProjectKey::Folder { .. } => folder_row_line(row, width),
             ProjectKey::New { .. } => new_row_line(row, width),
             ProjectKey::GitHub { repository, .. } => {
-                let fixed = 1 + Fill::Blank.least() + 1;
+                let fixed = Fill::Blank.least() + 1;
                 let usable = width.saturating_sub(fixed);
                 let spare = usable.saturating_sub(row.shown().width().min(usable / 2));
                 let clone_into = sidebar::cut(&repository.clone_into(), spare);
@@ -6494,9 +6523,8 @@ impl Picker {
                     &row.hits,
                     Style::new().fg(moonlight::TEXT),
                 );
-                let mut spans = vec![Span::raw(" ")];
-                spans.extend(name);
-                let gap = width.saturating_sub(1 + named + right_width + 1);
+                let mut spans = name;
+                let gap = width.saturating_sub(named + right_width + 1);
                 spans.push(Span::raw(" ".repeat(gap)));
                 spans.push(right);
                 spans.push(Span::raw(" "));
@@ -6543,7 +6571,7 @@ impl Picker {
             Key::Worktree { on, place } if self.is_shown(on, place) => Fill::Rule,
             _ => Fill::Blank,
         };
-        let fixed = |lead: usize| 1 + lead + fill.least() + 1;
+        let fixed = |lead: usize| lead + fill.least() + 1;
         let (lead, name_style, right) = match &row.key {
             Key::Worktree { on, place } => {
                 let worktree = self.row_worktree(on, place);
@@ -6682,15 +6710,15 @@ impl Picker {
         } else {
             fill.least()
         };
-        let room = width.saturating_sub(1 + lead_width + between + right_width + 1);
+        let room = width.saturating_sub(lead_width + between + right_width + 1);
         let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, name_style);
-        let mut spans = vec![Span::raw(" ")];
+        let mut spans = Vec::new();
         if let Some(lead) = lead {
             spans.push(lead);
             spans.push(Span::raw(" "));
         }
         spans.extend(name);
-        let gap = width.saturating_sub(1 + lead_width + named + right_width + 1);
+        let gap = width.saturating_sub(lead_width + named + right_width + 1);
         match fill {
             Fill::Blank => spans.push(Span::raw(" ".repeat(gap))),
             Fill::Rule => {
@@ -7780,12 +7808,11 @@ fn domain_line(row: &Row, summary: &str, right: &str, width: usize) -> Line<'sta
     let grey = Style::new().fg(moonlight::MUTE);
     let dim = Style::new().add_modifier(Modifier::DIM);
     let right_width = right.width();
-    let frame_width = MARGIN_WIDTH + right_width + MARGIN_WIDTH;
+    let frame_width = right_width + MARGIN_WIDTH;
     let name_room = width.saturating_sub(frame_width + SUMMARY_TRAIL_GAP);
     let (name_spans, named) =
         sidebar::lit(row.shown(), name_room, Keep::Start, &row.hits, name_style);
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(name_spans);
+    let mut spans = name_spans;
     let column = DOMAIN_COLUMN_MIN.max(named + SUMMARY_GAP_MIN);
     let pad = column - named;
     let remaining = width.saturating_sub(frame_width + named);
@@ -7864,11 +7891,11 @@ fn typed_row_line<K>(row: &Row<K>, tag: String, width: usize) -> Line<'static> {
     let right = Span::styled(tag, grey);
     let right_width = right.content.width();
     let lead_width = lead.content.width() + 1;
-    let room = width.saturating_sub(1 + lead_width + Fill::Blank.least() + 1 + right_width);
+    let room = width.saturating_sub(lead_width + Fill::Blank.least() + 1 + right_width);
     let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, bold);
-    let mut spans = vec![Span::raw(" "), lead, Span::raw(" ")];
+    let mut spans = vec![lead, Span::raw(" ")];
     spans.extend(name);
-    let gap = width.saturating_sub(1 + lead_width + named + right_width + 1);
+    let gap = width.saturating_sub(lead_width + named + right_width + 1);
     spans.push(Span::raw(" ".repeat(gap)));
     spans.push(right);
     spans.push(Span::raw(" "));
@@ -7880,11 +7907,10 @@ fn issue_folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
     let grey = Style::new().fg(moonlight::MUTE);
     let right = Span::styled("folder", grey);
     let right_width = right.content.width();
-    let room = width.saturating_sub(1 + Fill::Blank.least() + 1 + right_width);
+    let room = width.saturating_sub(Fill::Blank.least() + 1 + right_width);
     let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, bold);
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(name);
-    let gap = width.saturating_sub(1 + named + right_width + 1);
+    let mut spans = name;
+    let gap = width.saturating_sub(named + right_width + 1);
     spans.push(Span::raw(" ".repeat(gap)));
     spans.push(right);
     spans.push(Span::raw(" "));
@@ -7898,17 +7924,13 @@ fn place_line<K>(row: &Row<K>, path: &str, style: Style, width: usize) -> Line<'
     );
     let name = sidebar::cut(
         row.shown(),
-        width.saturating_sub(4 + path.width()).max(width / 3),
+        width.saturating_sub(3 + path.width()).max(width / 3),
     );
-    let room = width.saturating_sub(4 + name.width());
+    let room = width.saturating_sub(3 + name.width());
     let grey = Style::new().fg(moonlight::MUTE);
     let (shown, wide) = sidebar::lit(path, room, Keep::End, &row.hits, grey);
-    let gap = width.saturating_sub(1 + name.width() + wide + 1);
-    let mut spans = vec![
-        Span::raw(" "),
-        Span::styled(name, style),
-        Span::raw(" ".repeat(gap)),
-    ];
+    let gap = width.saturating_sub(name.width() + wide + 1);
+    let mut spans = vec![Span::styled(name, style), Span::raw(" ".repeat(gap))];
     spans.extend(shown);
     spans.push(Span::raw(" "));
     Line::from(spans)
@@ -8523,8 +8545,10 @@ mod tests {
     fn found(picker: &Picker) -> Vec<(String, String)> {
         let buffer = drawn(picker);
         let (results, _) = parts();
+        let gutter = u16::try_from(moonlight::SELECTION_GUTTER).expect("selection gutter fits u16");
         let lit = |y| -> String {
-            let cells = (results.x..results.right()).map(|x| &buffer[(x, y)]);
+            let cells =
+                (results.x.saturating_add(gutter)..results.right()).map(|x| &buffer[(x, y)]);
             cells
                 .filter(|cell| cell.fg == ACCENT)
                 .map(ratatui::buffer::Cell::symbol)
@@ -8537,7 +8561,15 @@ mod tests {
             .collect()
     }
 
+    fn without_selection_marker(line: &str) -> &str {
+        line.strip_prefix("▸ ")
+            .or_else(|| line.strip_prefix("▹ "))
+            .unwrap_or(line)
+            .trim_start()
+    }
+
     fn named(line: &str) -> String {
+        let line = without_selection_marker(line);
         let name = line.split("  ").next().unwrap_or("");
         name.split(" ─").next().unwrap_or("").trim().to_owned()
     }
@@ -8550,15 +8582,24 @@ mod tests {
         let (lines, _) = list(picker);
         lines
             .iter()
-            .map(|line| line.split(' ').next().unwrap_or("").to_owned())
+            .map(|line| {
+                without_selection_marker(line)
+                    .split(' ')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            })
             .collect()
     }
 
     fn grouped(picker: &Picker) -> Vec<String> {
         let (lines, _) = list(picker);
-        let word = |line: &String| match line.strip_prefix("─ ") {
-            Some(rule) => format!("── {}", rule.split(' ').next().unwrap_or("")),
-            None => line.split(' ').next().unwrap_or("").to_owned(),
+        let word = |line: &String| {
+            let line = without_selection_marker(line);
+            match line.strip_prefix("─ ") {
+                Some(rule) => format!("── {}", rule.split(' ').next().unwrap_or("")),
+                None => line.split(' ').next().unwrap_or("").to_owned(),
+            }
         };
         lines.iter().map(word).collect()
     }
@@ -8630,7 +8671,7 @@ mod tests {
         let words: Vec<&str> = lines[1].split_whitespace().collect();
         assert_eq!(
             words,
-            ["web", "›", "api", "feat/api"],
+            ["▸", "web", "›", "api", "feat/api"],
             "its project, its name and its branch, and nothing else"
         );
         assert!(lines[4].ends_with("no worktree"), "{lines:?}");
@@ -8678,7 +8719,10 @@ mod tests {
         let width = usize::from(parts().0.width);
         let expected = ["lune › fix", "web › api", "antigravity-cli › fix"];
         for (line, name) in lines.iter().zip(expected) {
-            assert!(line.starts_with(&format!("{name} ")), "{lines:?}");
+            assert!(
+                without_selection_marker(line).starts_with(&format!("{name} ")),
+                "{lines:?}"
+            );
             assert!(line.ends_with('…'), "the branch is cut: {lines:?}");
             assert!(line.width() < width, "{line:?} fits its row");
         }
@@ -8699,8 +8743,8 @@ mod tests {
         assert!(lines[0].ends_with("f… ─ here main"), "{lines:?}");
         assert_eq!(
             lines[0].width(),
-            width - 2,
-            "one blank each side: {lines:?}"
+            width - moonlight::SELECTION_GUTTER - 1,
+            "selection gutter on the left, one blank on the right: {lines:?}"
         );
     }
 
@@ -8713,7 +8757,7 @@ mod tests {
         );
         let mut picker = Picker::open(1, List::Worktrees, listing, Machine::Local, at_host());
         let (lines, _) = list(&picker);
-        assert_eq!(lines[1], "web › api", "{lines:?}");
+        assert_eq!(lines[1], "▸ web › api", "{lines:?}");
         typed(&mut picker, "api");
         assert_eq!(rows(&picker), ["web › api"]);
     }
@@ -9205,7 +9249,7 @@ mod tests {
         assert_eq!(found(&picker)[2].1, "lune");
         retyped(&mut picker, "zzz");
         let (lines, lit) = list(&picker);
-        let new = lines[0].starts_with("+ zzz ") && lines[0].ends_with(" new worktree");
+        let new = lines[0].starts_with("▸ + zzz ") && lines[0].ends_with(" new worktree");
         assert!(new, "{lines:?}");
         assert_eq!(lit.as_ref(), lines.first());
         let words = r#"<ENTER> New worktree "zzz" in lune"#;
@@ -9506,7 +9550,7 @@ mod tests {
         assert_eq!(rows(&picker), shown);
         let (lines, _) = list(&picker);
         let stale: Vec<&str> = lines[3].split_whitespace().collect();
-        assert_eq!([lines[0].as_str()], ["api › gateway"], "no machine tag");
+        assert_eq!([lines[0].as_str()], ["▸ api › gateway"], "no machine tag");
         assert_eq!(stale, ["old", "›", "stale", "relics"], "no machine tag");
         assert!(lines[5].ends_with("no projects"), "{lines:?}");
         let buffer = drawn(&picker);
@@ -9518,7 +9562,12 @@ mod tests {
                 .position(|line| line.starts_with(row))
                 .expect("a row");
             let y = results.y + u16::try_from(y).unwrap();
-            buffer[(results.x + 1, y)].modifier.contains(Modifier::DIM)
+            buffer[(
+                results.x + u16::try_from(moonlight::SELECTION_GUTTER).unwrap(),
+                y,
+            )]
+                .modifier
+                .contains(Modifier::DIM)
         };
         assert!(dimmed("old › stale"));
         assert!(!dimmed("lune › main"));
@@ -9731,7 +9780,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "here › lune › main",
+                "▸ here › lune › ma…",
                 "mac › lune › main",
                 "here › notes",
                 "mac › notes",
@@ -9826,7 +9875,7 @@ mod tests {
         );
 
         assert_eq!(
-            line_at(0, 28),
+            line_at(0, 27),
             "here › lune › main ─ here",
             "currently-shown ambiguous worktree drops its branch before cutting its label"
         );
@@ -10152,7 +10201,7 @@ mod tests {
             "{lines:?}"
         );
         let name = |line: &String| {
-            let rest: String = line.chars().skip(2).collect();
+            let rest: String = without_selection_marker(line).chars().skip(2).collect();
             rest.split("  ").next().unwrap_or("").to_owned()
         };
         let named: Vec<String> = lines[1..].iter().map(name).collect();
@@ -10267,7 +10316,7 @@ mod tests {
         assert_eq!(grouped(&picker), ["── desk", "+", "── nixos", "+"]);
         let (lines, _) = list(&picker);
         let words: Vec<&str> = lines[1].split_whitespace().collect();
-        assert_eq!(words, ["+", "~/code/app", "new", "project"]);
+        assert_eq!(words, ["▸", "+", "~/code/app", "new", "project"]);
         assert!(said(&picker).contains("Enter makes the project of ~/code/app, named for it"));
         assert!(
             said(&picker).contains("<ENTER> Make the project"),
@@ -10355,14 +10404,14 @@ mod tests {
             .map(|x| &buffer[(x, y)])
             .collect();
         let row: String = cells.iter().map(|cell| cell.symbol()).collect();
-        let lit: String = cells
+        let lit: String = cells[moonlight::SELECTION_GUTTER..]
             .iter()
             .filter(|cell| cell.fg == ACCENT)
             .map(|cell| cell.symbol())
             .collect();
         assert!(
             row.trim_end()
-                .ends_with("…e/you/Projects/misc/far/away/down/lune-main"),
+                .ends_with("…/you/Projects/misc/far/away/down/lune-main"),
             "{row}"
         );
         assert_eq!(lit, "down/l");
@@ -10956,7 +11005,7 @@ mod tests {
             if let Some(rule) = line.strip_prefix("─ ") {
                 return format!("── {}", rule.split(' ').next().unwrap_or(""));
             }
-            let rest: String = line.chars().skip(2).collect();
+            let rest: String = without_selection_marker(line).chars().skip(2).collect();
             rest.split("  ").next().unwrap_or("").to_owned()
         };
         let named: Vec<String> = lines[1..].iter().map(name).collect();
@@ -11008,7 +11057,13 @@ mod tests {
         let (shown, _) = shown_actions(&picker);
         let names: Vec<String> = shown
             .iter()
-            .map(|line| line.split_whitespace().next().unwrap_or("").to_owned())
+            .map(|line| {
+                without_selection_marker(line)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            })
             .collect();
         assert_eq!(
             names,
@@ -11046,7 +11101,9 @@ mod tests {
             "searching never mixes worktrees into Commands: {shown:?}"
         );
         assert!(
-            shown.iter().any(|line| line.starts_with("Agent")),
+            shown
+                .iter()
+                .any(|line| without_selection_marker(line).starts_with("Agent")),
             "searching a sub-action surfaces its domain: {shown:?}"
         );
     }
@@ -11097,7 +11154,7 @@ mod tests {
         let (_, lit) = shown_actions(&picker);
         assert!(
             lit.as_deref()
-                .is_some_and(|line| line.starts_with("Terminal")),
+                .is_some_and(|line| without_selection_marker(line).starts_with("Terminal")),
             "returning to Step 1 re-highlights the domain: {lit:?}"
         );
 
@@ -11492,7 +11549,7 @@ mod tests {
             let (_, lit) = shown_actions(&picker);
             assert!(
                 lit.as_deref()
-                    .is_some_and(|line| line.starts_with("Terminal")),
+                    .is_some_and(|line| without_selection_marker(line).starts_with("Terminal")),
                 "{origin:?}: typing unread surfaces Terminal: {lit:?}"
             );
             assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
@@ -14408,7 +14465,10 @@ mod tests {
                 .iter()
                 .find(|line| line.contains(name))
                 .unwrap_or_else(|| panic!("missing {name} in {lines:?}"));
-            assert!(line.starts_with(&format!("{glyph} {name}")), "{line:?}");
+            assert!(
+                without_selection_marker(line).starts_with(&format!("{glyph} {name}")),
+                "{line:?}"
+            );
             glyphs.insert(glyph);
         }
         assert_eq!(glyphs.len(), expected.len());

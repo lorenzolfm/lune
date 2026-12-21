@@ -187,7 +187,8 @@ impl LogWindow {
     ) -> (Vec<Line<'static>>, usize) {
         assert!(at < shown.len(), "the cursor is on a shown notice");
         assert!(room > 0, "the window has room for a notice");
-        let under = entry(shown[at], inner, wall);
+        let entry_width = inner.saturating_sub(moonlight::SELECTION_GUTTER);
+        let under = entry(shown[at], entry_width, wall);
         if under.len() > room {
             let hidden = under.len() - room;
             let skipped = match self.scroll {
@@ -199,12 +200,19 @@ impl LogWindow {
             (self.above, self.below) = (skipped, hidden - skipped);
             self.top = Some(shown[at].mark());
             cadence.age(shown[at].at().system, wall);
-            let lit = Style::new().bg(menu::BOX_HIGHLIGHT);
             let lines: Vec<Line<'static>> = under
                 .into_iter()
                 .skip(skipped)
                 .take(room)
-                .map(|line| line.patch_style(lit))
+                .enumerate()
+                .map(|(offset, line)| {
+                    let state = if offset == 0 {
+                        moonlight::SelectionState::Focused
+                    } else {
+                        moonlight::SelectionState::None
+                    };
+                    moonlight::selection_line(line, state, menu::BOX_HIGHLIGHT)
+                })
                 .collect();
             assert_eq!(lines.len(), room, "a tall entry fills the window");
             return (lines, 0);
@@ -219,7 +227,7 @@ impl LogWindow {
         let mut taken = above[0].len();
         let mut first = at;
         while first > top {
-            let before = entry(shown[first - 1], inner, wall);
+            let before = entry(shown[first - 1], entry_width, wall);
             if taken + before.len() > room {
                 break;
             }
@@ -243,21 +251,38 @@ impl LogWindow {
             if index == at {
                 active_row = lines.len();
             }
-            for line in entry {
-                lines.push(if index == at {
-                    line.patch_style(Style::new().bg(menu::BOX_HIGHLIGHT))
+            for (offset, line) in entry.into_iter().enumerate() {
+                let (state, ground) = if index == at {
+                    (
+                        if offset == 0 {
+                            moonlight::SelectionState::Focused
+                        } else {
+                            moonlight::SelectionState::None
+                        },
+                        menu::BOX_HIGHLIGHT,
+                    )
                 } else {
-                    line
-                });
+                    (
+                        moonlight::SelectionState::None,
+                        ratatui::style::Color::Reset,
+                    )
+                };
+                lines.push(moonlight::selection_line(line, state, ground));
             }
         }
         for notice in shown.iter().skip(at + 1) {
-            let below = entry(notice, inner, wall);
+            let below = entry(notice, entry_width, wall);
             if lines.len() + below.len() > room {
                 break;
             }
             cadence.age(notice.at().system, wall);
-            lines.extend(below);
+            lines.extend(below.into_iter().map(|line| {
+                moonlight::selection_line(
+                    line,
+                    moonlight::SelectionState::None,
+                    ratatui::style::Color::Reset,
+                )
+            }));
         }
         assert!(lines.len() <= room, "the page fits the window's room");
         (lines, active_row)
@@ -429,7 +454,7 @@ mod tests {
         assert_eq!(
             said,
             [
-                "10s info  nothing needs you",
+                "▸  10s info  nothing needs you",
                 "20s error width: denied",
                 "30s warn  folds: unread",
             ],

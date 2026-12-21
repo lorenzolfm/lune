@@ -2693,12 +2693,14 @@ fn format_draft_ack_row(
     width: usize,
     shortcuts: SingleKeyShortcuts,
 ) -> Line<'static> {
-    let bg = if active {
-        moonlight::LIFTED
+    let (state, bg) = if active {
+        (
+            moonlight::SelectionState::Focused,
+            moonlight::SELECTION_FOCUSED,
+        )
     } else {
-        moonlight::INK
+        (moonlight::SelectionState::None, moonlight::INK)
     };
-    let marker = if active { " ▸ " } else { "   " };
     let (badge, badge_color) = if ack.is_posted() {
         ("[✓]", moonlight::GREEN)
     } else {
@@ -2716,7 +2718,6 @@ fn format_draft_ack_row(
         status_badges.push((Cow::Borrowed(" [edited]"), moonlight::CYAN));
     }
     let mut spans = vec![
-        Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
         Span::styled(
             badge,
             Style::new()
@@ -2725,7 +2726,10 @@ fn format_draft_ack_row(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            sidebar::cut(&line, width.saturating_sub(marker.width() + badge.width())),
+            sidebar::cut(
+                &line,
+                width.saturating_sub(moonlight::SELECTION_GUTTER + badge.width()),
+            ),
             Style::new()
                 .fg(if active { ACCENT } else { moonlight::TEXT })
                 .bg(bg)
@@ -2735,7 +2739,7 @@ fn format_draft_ack_row(
     for (text, color) in status_badges {
         spans.push(Span::styled(text, Style::new().fg(color).bg(bg)));
     }
-    Line::from(spans)
+    moonlight::selection_line(Line::from(spans), state, bg)
 }
 
 const fn row_bg(active: bool) -> Color {

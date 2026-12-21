@@ -844,11 +844,16 @@ impl ForwardsModal {
                 let row_y =
                     list_top + u16::try_from(visible_offset).expect("visible_offset < HEIGHT_MAX");
                 let selected = index == self.cursor;
+                let (state, row_bg) = if selected {
+                    (moonlight::SelectionState::Focused, menu::BOX_HIGHLIGHT)
+                } else {
+                    (moonlight::SelectionState::None, moonlight::LIFTED)
+                };
                 if selected {
                     let highlight = Rect::new(box_rect.x + 1, row_y, box_rect.width - 2, 1);
                     buffer.set_style(highlight, Style::new().bg(menu::BOX_HIGHLIGHT));
                 }
-                let line = render_row(row, selected);
+                let line = render_row(row, state, row_bg);
                 buffer.set_line(inner_x, row_y, &line, inner_width);
             }
             if let Some(why) = scan_error {
@@ -921,16 +926,15 @@ fn draw_border(buffer: &mut Buffer, rect: Rect) {
     }
 }
 
-fn render_row(row: &Row, selected: bool) -> Line<'static> {
-    let row_bg = if selected {
-        menu::BOX_HIGHLIGHT
-    } else {
-        moonlight::LIFTED
-    };
+fn render_row(
+    row: &Row,
+    state: moonlight::SelectionState,
+    row_bg: ratatui::style::Color,
+) -> Line<'static> {
     let base = moonlight::on(moonlight::TEXT, row_bg);
     let mute = moonlight::on(moonlight::MUTE, row_bg);
     let accent = moonlight::on(ACCENT, row_bg).add_modifier(Modifier::BOLD);
-    match row {
+    let line = match row {
         Row::Manual { label, .. } => Line::from(vec![
             Span::styled("+ ", accent),
             Span::styled(label.clone(), base),
@@ -990,7 +994,8 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
             }
             Line::from(spans)
         }
-    }
+    };
+    moonlight::selection_line(line, state, row_bg)
 }
 
 fn port_detail(port: &ListeningPort) -> String {

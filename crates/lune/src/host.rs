@@ -22134,9 +22134,10 @@ mod tests {
         );
         assert!(!app.answered(Answer::Background(white)));
         let light = painted_buffer(&mut app, 100, 24, now);
-        let light_colours = lune_protocol::moonlight::LIGHT
-            .all()
-            .map(moonlight::colour_of);
+        let light_colours = moonlight::all_of(
+            lune_protocol::moonlight::ColorScheme::Light,
+            lune_protocol::moonlight::Contrast::Standard,
+        );
         let light_worn = worn(&light);
         assert!(light_worn.contains(&moonlight::colour_of(lune_protocol::moonlight::LIGHT.text)));
         assert!(

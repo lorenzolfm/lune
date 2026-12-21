@@ -68,7 +68,7 @@ impl CursorPlacement {
 fn is_chrome_glyph(symbol: &str) -> bool {
     matches!(
         symbol,
-        "" | " " | "▸" | "▾" | "│" | "─" | "╭" | "╮" | "╰" | "╯" | "›" | ">"
+        "" | " " | "▸" | "▹" | "▾" | "│" | "─" | "╭" | "╮" | "╰" | "╯" | "›" | ">"
     )
 }
 
@@ -163,6 +163,8 @@ mod tests {
         buffer.set_string(0, 0, " ▸ main", ratatui::style::Style::new());
         assert_eq!(lead_cell(&buffer, area, 0), Some(Position::new(3, 0)));
         assert_eq!(lead_cell(&buffer, area, 1), Some(Position::new(0, 1)));
+        buffer.set_string(0, 1, "▹ main", ratatui::style::Style::new());
+        assert_eq!(lead_cell(&buffer, area, 1), Some(Position::new(2, 1)));
     }
 
     #[test]

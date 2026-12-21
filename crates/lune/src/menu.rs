@@ -7782,7 +7782,7 @@ pub fn rule_fits(title: &str, right: &str, width: usize) -> bool {
     !right.is_empty() && head + title.width() + tail <= width
 }
 
-pub const BOX_HIGHLIGHT: Color = moonlight::SURFACE;
+pub const BOX_HIGHLIGHT: Color = moonlight::SELECTION_BOX;
 pub const BOX_EDGE: Color = moonlight::EDGE;
 
 pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
@@ -8113,19 +8113,24 @@ fn skill_row(
     width: usize,
 ) -> Line<'static> {
     let (prefix, prefix_style) = match checked {
-        None => (" ", Style::default()),
+        None => ("", Style::default()),
         Some(true) => (
-            " [x] ",
+            "[x] ",
             Style::new()
                 .fg(moonlight::GREEN)
                 .add_modifier(Modifier::BOLD),
         ),
-        Some(false) => (" [ ] ", Style::new().add_modifier(Modifier::DIM)),
+        Some(false) => ("[ ] ", Style::new().add_modifier(Modifier::DIM)),
     };
-    let inner = width.saturating_sub(prefix.width());
+    let inner = width
+        .saturating_sub(moonlight::SELECTION_GUTTER)
+        .saturating_sub(prefix.width());
     let name = sidebar::cut(&format!("/{name}"), inner);
     let lit = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let mut spans = vec![Span::styled(prefix, prefix_style)];
+    let mut spans = Vec::new();
+    if !prefix.is_empty() {
+        spans.push(Span::styled(prefix, prefix_style));
+    }
     for (at, c) in name.chars().enumerate() {
         let hit = at > 0 && hits.contains(&(at - 1));
         spans.push(Span::styled(
@@ -8140,11 +8145,12 @@ fn skill_row(
         spans.push(Span::styled(sidebar::cut(description, room), dim));
     }
     let line = Line::from(spans);
-    if selected {
-        moonlight::line_on(line, BOX_HIGHLIGHT)
+    let (state, ground) = if selected {
+        (moonlight::SelectionState::Focused, BOX_HIGHLIGHT)
     } else {
-        line
-    }
+        (moonlight::SelectionState::None, Color::Reset)
+    };
+    moonlight::selection_line(line, state, ground)
 }
 
 fn search_lines(
@@ -10303,7 +10309,7 @@ mod tests {
             [
                 "─ Skills ────────── lune/main ─".to_owned(),
                 " ti".to_owned(),
-                " /tigerstyle  tigerstyle it".to_owned(),
+                "▸ /tigerstyle  tigerstyle it".to_owned(),
             ]
         );
         let done = closed(menu.key(&KeyEvent::from(KeyCode::Enter)));
@@ -10356,7 +10362,7 @@ mod tests {
         menu.found(Harness::Pi, second, Ok(skills(&["tdd", "code-review"])));
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
-            " /tdd  tdd it"
+            "▸ /tdd  tdd it"
         );
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[4],
@@ -10396,7 +10402,7 @@ mod tests {
         menu.found(CLAUDE, fifth, Ok(skills(&["tigerstyle"])));
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
-            " /tigerstyle  tigerstyle it"
+            "▸ /tigerstyle  tigerstyle it"
         );
     }
 
@@ -10487,7 +10493,7 @@ mod tests {
         menu.found(CLAUDE, third, Ok(skills(&["tigerstyle"])));
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
-            " /tigerstyle  tigerstyle it"
+            "▸ /tigerstyle  tigerstyle it"
         );
     }
 
@@ -13022,10 +13028,10 @@ mod tests {
         moonlight::assert_buffer_contrast(&buffer, "skill selection");
         moonlight::Look::Colourless.recolour(&mut buffer);
         for y in [1, 3] {
-            assert_ne!(
-                buffer[(7, y)].modifier.contains(Modifier::REVERSED),
-                buffer[(7, y + 1)].modifier.contains(Modifier::REVERSED)
-            );
+            assert_eq!(buffer[(1, y)].symbol(), "▸");
+            assert_eq!(buffer[(1, y + 1)].symbol(), " ");
+            assert!(buffer[(7, y)].modifier.contains(Modifier::REVERSED));
+            assert!(!buffer[(7, y + 1)].modifier.contains(Modifier::REVERSED));
         }
     }
 
@@ -13098,7 +13104,10 @@ mod tests {
         ];
 
         let (list_lines, list_spots) = skill_list(&search, 30, 2);
-        assert_eq!(text(&list_lines), [" /beta  beta it", " /gamma  gamma it"]);
+        assert_eq!(
+            text(&list_lines),
+            ["  /beta  beta it", "▸ /gamma  gamma it"]
+        );
         assert_eq!(list_lines[0].style.bg, None);
         assert_eq!(list_lines[1].style.bg, Some(BOX_HIGHLIGHT));
         assert_eq!(
@@ -13114,17 +13123,17 @@ mod tests {
         let (check_lines, check_spots) = skill_checklist(&search, &checked, 30, 2);
         assert_eq!(
             text(&check_lines),
-            [" [x] /beta  beta it", " [ ] /gamma  gamma it"]
+            ["  [x] /beta  beta it", "▸ [ ] /gamma  gamma it"]
         );
         assert_eq!(
-            check_lines[0].spans[0].style,
+            check_lines[0].spans[1].style,
             Style::new()
                 .fg(moonlight::GREEN)
                 .add_modifier(Modifier::BOLD)
         );
         assert_eq!(check_lines[0].style.bg, None);
         assert_eq!(
-            check_lines[1].spans[0].style,
+            check_lines[1].spans[1].style,
             Style::new().add_modifier(Modifier::DIM)
         );
         assert_eq!(check_lines[1].style.bg, Some(BOX_HIGHLIGHT));
@@ -13147,22 +13156,22 @@ mod tests {
         let checked = [lune_domain::flows::SkillName::parse("review").unwrap()];
 
         let (list_zero, _) = skill_list(&search, 0, 2);
-        assert_eq!(text(&list_zero), [" ", " "]);
+        assert_eq!(text(&list_zero), ["▸ ", "  "]);
 
         let (list_one, _) = skill_list(&search, 1, 2);
-        assert_eq!(text(&list_one), [" ", " "]);
+        assert_eq!(text(&list_one), ["▸ ", "  "]);
 
         let (list_four, _) = skill_list(&search, 4, 2);
-        assert_eq!(text(&list_four), [" /r…", " /l…"]);
+        assert_eq!(text(&list_four), ["▸ /…", "  /…"]);
 
         let (check_four, _) = skill_checklist(&search, &checked, 4, 2);
-        assert_eq!(text(&check_four), [" [x] ", " [ ] "]);
+        assert_eq!(text(&check_four), ["▸ [x] ", "  [ ] "]);
 
         let (check_five, _) = skill_checklist(&search, &checked, 5, 2);
-        assert_eq!(text(&check_five), [" [x] ", " [ ] "]);
+        assert_eq!(text(&check_five), ["▸ [x] ", "  [ ] "]);
 
         let (check_eight, _) = skill_checklist(&search, &checked, 8, 2);
-        assert_eq!(text(&check_eight), [" [x] /r…", " [ ] /l…"]);
+        assert_eq!(text(&check_eight), ["▸ [x] /…", "  [ ] /…"]);
     }
 
     #[test]

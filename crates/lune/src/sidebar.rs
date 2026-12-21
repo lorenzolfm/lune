@@ -229,7 +229,7 @@ pub const SECONDARY: Color = moonlight::MUTE;
 pub const NAME: Color = moonlight::TEXT;
 pub const TAG: Color = moonlight::YELLOW;
 pub const ERROR: Color = moonlight::RED;
-pub const LIT: Color = moonlight::LIFTED;
+pub const LIT: Color = moonlight::SELECTION_FOCUSED;
 const RESTING: Color = moonlight::SURFACE;
 
 const MARK: usize = 1;
@@ -7665,7 +7665,7 @@ impl SidebarState {
         let height = usize::from(area.height);
         let NotesAt { notes, .. } = self.notes_at(width, height, SpinnerFrame::REST);
         Some((
-            width.saturating_sub(TRAILING),
+            width.saturating_sub(TRAILING + moonlight::SELECTION_GUTTER),
             notes_geometry(area, notes.len()).room,
         ))
     }
@@ -7758,7 +7758,7 @@ impl SidebarState {
         room: usize,
         wall: SystemTime,
     ) -> Option<sections::Viewport> {
-        let width = width.saturating_sub(TRAILING);
+        let width = width.saturating_sub(TRAILING + moonlight::SELECTION_GUTTER);
         let filtered = self.project_filter.is_some();
         match self.showing {
             Showing::Work => None,
@@ -12526,9 +12526,10 @@ impl SidebarState {
         };
         let index = self.row_of(&spot).expect("a pressed row stays listed");
         let row = &self.rows[index];
+        let gutter = u16::try_from(moonlight::SELECTION_GUTTER).expect("selection gutter fits u16");
         let triangle = match row {
-            Row::Project { .. } => Some(2),
-            Row::Worktree { .. } => Some(3),
+            Row::Project { .. } => Some(2 + gutter),
+            Row::Worktree { .. } => Some(3 + gutter),
             Row::Machine { .. }
             | Row::View { .. }
             | Row::Sleeping { .. }
@@ -12892,16 +12893,27 @@ impl SidebarState {
         };
         let lifted = landing.is_some();
         let lit = match (&landing, highlight) {
-            (Some((_, lifted)), _) => Some((lifted.clone(), None, LIT)),
+            (Some((_, lifted)), _) => Some((
+                lifted.clone(),
+                None,
+                moonlight::SelectionState::Focused,
+                LIT,
+            )),
             (None, Highlight::Lit(at)) => {
                 let held = self.selected().map(|(spans, held)| {
                     let rows = spans.rows();
                     (rows[held.start].start..rows[held.end - 1].end, None)
                 });
                 let one = at.map(|at| (at..at + 1, self.home_row(at)));
-                held.or(one).map(|(rows, home)| (rows, home, LIT))
+                held.or(one)
+                    .map(|(rows, home)| (rows, home, moonlight::SelectionState::Focused, LIT))
             }
-            (None, Highlight::Resting(at)) => Some((at..at + 1, self.home_row(at), RESTING)),
+            (None, Highlight::Resting(at)) => Some((
+                at..at + 1,
+                self.home_row(at),
+                moonlight::SelectionState::Resting,
+                RESTING,
+            )),
             (None, Highlight::Off) => None,
         };
         let landed = landing
@@ -12941,8 +12953,12 @@ impl SidebarState {
             .as_ref()
             .and_then(|_| self.sheet_viewport(width, room, wall))
         {
-            let background = if self.keys.held() { LIT } else { RESTING };
-            let filled = width.saturating_sub(TRAILING);
+            let (state, background) = if self.keys.held() {
+                (moonlight::SelectionState::Focused, LIT)
+            } else {
+                (moonlight::SelectionState::Resting, RESTING)
+            };
+            let filled = width.saturating_sub(TRAILING + moonlight::SELECTION_GUTTER);
             let mut active_line = None;
             let drawn = sheet
                 .lines
@@ -12950,9 +12966,14 @@ impl SidebarState {
                 .enumerate()
                 .map(|(offset, mut drawn_line)| {
                     let line = sheet.top + offset;
-                    if !sheet.lit.as_ref().is_some_and(|lit| lit.contains(&line)) {
-                        return drawn_line;
-                    }
+                    let Some(lit_range) = sheet.lit.as_ref().filter(|lit| lit.contains(&line))
+                    else {
+                        return moonlight::selection_line(
+                            drawn_line,
+                            moonlight::SelectionState::None,
+                            Color::Reset,
+                        );
+                    };
                     if active_line.is_none() {
                         active_line = Some(HEADER + offset);
                     }
@@ -12960,7 +12981,12 @@ impl SidebarState {
                     if pad > 0 {
                         drawn_line.spans.push(Span::raw(" ".repeat(pad)));
                     }
-                    moonlight::line_on(drawn_line, background)
+                    let line_state = if line == lit_range.start {
+                        state
+                    } else {
+                        moonlight::SelectionState::None
+                    };
+                    moonlight::selection_line(drawn_line, line_state, background)
                 })
                 .collect();
             let marks = sheet
@@ -13009,26 +13035,31 @@ impl SidebarState {
                 if first >= shown.end {
                     continue;
                 }
-                let lights = |(rows, home, _): &&(Range<usize>, Option<usize>, Color)| {
-                    rows.contains(&at) || *home == Some(at)
-                };
+                let lights = |(rows, home, _, _): &&(
+                    Range<usize>,
+                    Option<usize>,
+                    moonlight::SelectionState,
+                    Color,
+                )| { rows.contains(&at) || *home == Some(at) };
                 let on = lit.as_ref().filter(lights);
-                let background = on.map(|(_, _, background)| *background);
-                let selected = on.is_some_and(|(rows, _, _)| rows.contains(&at));
+                let selected = on.is_some_and(|(rows, _, _, _)| rows.contains(&at));
                 let row_flash = self.flash().map(|session| match FlashRow::of(row) {
                     Some(flash_row) => session.row_lookup(&flash_row.id()),
                     None => flash::RowLookup::Dimmed,
                 });
+                let content_width = width.saturating_sub(moonlight::SELECTION_GUTTER);
                 let RowLines {
                     lines: row_drawn,
                     numbers: row_numbers,
                     cuts: row_cuts,
                     spinner_visible,
-                } = row_lines(row, width, spinner_frame, wall, row_flash);
+                } = row_lines(row, content_width, spinner_frame, wall, row_flash);
                 assert_eq!(row_drawn.len(), row.own(), "a row draws the lines it takes");
                 if !lifted {
                     numbers.extend(row_numbers.into_iter().map(|number| NumberAt {
                         line: first + number.line,
+                        columns: number.columns.start + moonlight::SELECTION_GUTTER
+                            ..number.columns.end + moonlight::SELECTION_GUTTER,
                         ..number
                     }));
                 }
@@ -13042,6 +13073,7 @@ impl SidebarState {
                 }
                 cuts.extend(row_cuts.into_iter().map(|cut| CutAt {
                     line: first + cut.line,
+                    column: cut.column + moonlight::SELECTION_GUTTER,
                     ..cut
                 }));
                 let from = first.max(shown.start);
@@ -13050,18 +13082,28 @@ impl SidebarState {
                     "rows are drawn top to bottom"
                 );
                 drawn.resize(from - shown.start, Line::default());
+                let skip = from - first;
                 let on_screen = row_drawn
                     .into_iter()
-                    .skip(from - first)
+                    .enumerate()
+                    .skip(skip)
                     .take(shown.end - from);
-                for mut drawn_line in on_screen {
+                for (row_offset, drawn_line) in on_screen {
                     if selected && active_line.is_none() {
                         active_line = Some(HEADER + drawn.len());
                     }
-                    if let Some(background) = background {
-                        drawn_line = moonlight::line_on(drawn_line, background);
-                    }
-                    drawn.push(drawn_line);
+                    let (line_state, ground) = match on {
+                        Some((_, _, state, background)) => (
+                            if selected && row_offset == 0 {
+                                *state
+                            } else {
+                                moonlight::SelectionState::None
+                            },
+                            *background,
+                        ),
+                        None => (moonlight::SelectionState::None, Color::Reset),
+                    };
+                    drawn.push(moonlight::selection_line(drawn_line, line_state, ground));
                 }
                 assert!(drawn.len() <= room, "only the lines in room are drawn");
             }
@@ -16430,7 +16472,12 @@ mod tests {
         );
         assert_eq!(
             rows_shown(&mut sidebar),
-            [" \u{f07c} empty", "", " \u{f07c} solo", " ▾ \u{e725} fresh"]
+            [
+                "▸  \u{f07c} empty",
+                "",
+                "   \u{f07c} solo",
+                "   ▾ \u{e725} fresh"
+            ]
         );
         sidebar.focus(Keys::Sidebar, test_wall());
         let empty = Place::Session(listed("empty", 7));
@@ -16498,13 +16545,13 @@ mod tests {
         let area = Rect::new(0, 0, 32, 12);
         let lines = screen(&mut sidebar, false, area.width, area.height);
         let fix = [
-            " ▾ \u{e725} fix",
-            "     \u{e795} w/fix",
-            "     \u{e795} w/fix",
+            "   ▾ \u{e725} fix",
+            "       \u{e795} w/fix",
+            "       \u{e795} w/fix",
         ];
         assert_eq!(
             lines[5..10],
-            [&fix[..], &[" ▾ \u{e725} main", "     \u{e795} w/main"]].concat()
+            [&fix[..], &["   ▾ \u{e725} main", "       \u{e795} w/main"]].concat()
         );
         let project = project_row("lune", 7);
         let worktree = |id| {
@@ -16528,7 +16575,7 @@ mod tests {
         let mut sidebar = two_sessions();
         let area = Rect::new(0, 0, 32, 12);
         let lines = screen(&mut sidebar, false, area.width, area.height);
-        assert_eq!(lines[9..11], ["", " \u{f07c} newer"]);
+        assert_eq!(lines[9..11], ["", "   \u{f07c} newer"]);
         let newer = Fold::Project(&Machine::Local, ProjectId::of(20).unwrap());
         for column in [1, 10] {
             assert_eq!(
@@ -16562,23 +16609,23 @@ mod tests {
         assert_eq!(
             rows_shown(&mut sidebar),
             [
-                " \u{f07b} bipa",
-                " \u{f07b} notes",
+                "▸  \u{f07b} bipa",
+                "   \u{f07b} notes",
                 "",
-                " \u{f07c} zed",
-                " ▾ \u{e725} Tab #1",
-                "     \u{eb31} htop",
-                " ▾ \u{e725} Tab #2",
-                "       z-e-d",
-                " ▾ \u{e725} Tab #3",
-                "       less logs",
+                "   \u{f07c} zed",
+                "   ▾ \u{e725} Tab #1",
+                "       \u{eb31} htop",
+                "   ▾ \u{e725} Tab #2",
+                "         z-e-d",
+                "   ▾ \u{e725} Tab #3",
+                "         less logs",
             ]
         );
         fold(&mut sidebar, "zed");
         sidebar.rebuild(test_wall());
         assert_eq!(
             rows_shown(&mut sidebar),
-            [" \u{f07b} bipa", " \u{f07b} notes", " \u{f07b} zed"]
+            ["▸  \u{f07b} bipa", "   \u{f07b} notes", "   \u{f07b} zed"]
         );
     }
 
@@ -16596,13 +16643,16 @@ mod tests {
             let lines = screen(sidebar, true, area.width, area.height);
             lines
                 .iter()
-                .position(|line| line.starts_with(" \u{f07b} zed"))
+                .position(|line| line.starts_with("▸  \u{f07b} zed"))
                 .unwrap()
         };
         let open = zed_line(&mut sidebar);
         let shown = rows_shown(&mut sidebar);
-        assert_eq!(shown[..3], [" \u{f07b} bipa", "", " \u{f07c} notes"]);
-        let below_notes = shown.iter().position(|row| row == " \u{f07b} zed").unwrap();
+        assert_eq!(shown[..3], ["   \u{f07b} bipa", "", "   \u{f07c} notes"]);
+        let below_notes = shown
+            .iter()
+            .position(|row| row == "▸  \u{f07b} zed")
+            .unwrap();
         assert_eq!(
             shown[below_notes - 1],
             "",
@@ -17130,7 +17180,7 @@ mod tests {
         let rows = rows_shown(&mut sidebar);
         assert_eq!(
             [rows[1].as_str(), rows[3].as_str()],
-            [" ▾ \u{e725} fix missing", " ▾ \u{e725} main"]
+            ["   ▾ \u{e725} fix missing", "   ▾ \u{e725} main"]
         );
         let buffer = drawn(&mut sidebar, false, 32, 10);
         let missing = (0..32).find(|x| buffer[(*x, 5)].symbol() == "m").unwrap();
@@ -17156,23 +17206,23 @@ mod tests {
         assert_eq!(
             lines[2..15],
             [
-                " ▾ \u{f108} MAC",
+                "   ▾ \u{f108} MAC",
                 "",
-                " \u{f07c} here",
-                " ▾ \u{e725} Tab #1",
-                "     \u{e795} w/a",
+                "   \u{f07c} here",
+                "   ▾ \u{e725} Tab #1",
+                "       \u{e795} w/a",
                 "",
-                " ▾ \u{f108} NIXOS · unreachable    1m",
+                "   ▾ \u{f108} NIXOS · unreachable  1m",
                 "",
-                " \u{f07c} main",
-                " ▾ \u{e725} fix",
-                "     \u{e795} w/b",
+                "   \u{f07c} main",
+                "   ▾ \u{e725} fix",
+                "       \u{e795} w/b",
                 "",
-                " ▸ \u{f108} PI · reaching…",
+                "   ▸ \u{f108} PI · reaching…",
             ]
         );
         let buffer = drawn(&mut sidebar, false, 32, 15);
-        assert_eq!([buffer[(10, 8)].fg, buffer[(13, 8)].fg], [ERROR, ERROR]);
+        assert_eq!([buffer[(12, 8)].fg, buffer[(15, 8)].fg], [ERROR, ERROR]);
         let why = "it ended before it reached luned (exit status: 255)";
         let said = format!("nixos: {why}; ssh said \"ssh: Could not resolve hostname vps\"");
         assert_eq!(toasted(&sidebar), [(Level::Error, said)]);
@@ -17199,22 +17249,22 @@ mod tests {
             [
                 " ☾ lune  2 projects         ◈1",
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
-                " ▾ \u{f108} MAC                    ◈1",
+                "   ▾ \u{f108} MAC                  ◈1",
                 "",
-                " \u{f07c} older                    ◈1",
-                " ▾ \u{e725} Tab #1                 ◈1",
-                "▌  ◈ \u{ec82} fold                 1m",
-                " ▾ \u{e725} Tab #2",
-                "     \u{e6ae} nvim src/main.rs",
+                "   \u{f07c} older                  ◈1",
+                "   ▾ \u{e725} Tab #1               ◈1",
+                "  ▌  ◈ \u{ec82} fold               1m",
+                "   ▾ \u{e725} Tab #2",
+                "       \u{e6ae} nvim src/main.rs",
                 "",
-                " \u{f07c} newer",
+                "   \u{f07c} newer",
             ]
         );
     }
 
     #[test]
     fn a_project_s_colour_comes_from_its_id() {
-        let chip = |buffer: &Buffer, y: u16| buffer[(1, y)].fg;
+        let chip = |buffer: &Buffer, y: u16| buffer[(3, y)].fg;
         let listing = |named: &[(&str, i64)]| {
             let shared = || vec![view(1, 0, "/w/a", "less"), view(2, 0, "/w/a", "less")];
             let sessions = named.iter().map(|(name, at)| session(name, *at, shared()));
@@ -17228,8 +17278,8 @@ mod tests {
             [chip(&buffer, 4), chip(&buffer, 9), chip(&buffer, 14)],
             [y, p, a]
         );
-        assert_eq!(buffer[(1, 4)].symbol(), icons::PROJECT);
-        assert_eq!(buffer[(1, 4)].fg, y);
+        assert_eq!(buffer[(3, 4)].symbol(), icons::PROJECT);
+        assert_eq!(buffer[(3, 4)].fg, y);
 
         let mut there = fresh();
         there.hear(listing(&[("e", 4), ("c", 9)]));
@@ -17590,10 +17640,14 @@ mod tests {
             sidebar.hear(here);
             let lines = screen(&mut sidebar, false, 80, 9);
             let local_empty = format!(
-                " ▸ \u{f108} MAC · no projects · {} to open",
+                "   ▸ \u{f108} MAC · no projects · {} to open",
                 menu::spelled(Action::Projects, Origin::Sidebar)
             );
-            let rows = [local_empty.as_str(), "", " ▸ \u{f108} NIXOS · no projects"];
+            let rows = [
+                local_empty.as_str(),
+                "",
+                "   ▸ \u{f108} NIXOS · no projects",
+            ];
             assert_eq!(lines[2..5], rows);
             assert!(!lines.iter().any(|line| line.contains(why)), "{lines:#?}");
             let refused = |on: &str| (Level::Error, format!("{on}'s projects: {why}"));
@@ -17637,9 +17691,16 @@ mod tests {
         sidebar.hear(host);
         sit(&mut sidebar, &tab_view_of("older", 2, 1, 2));
 
-        let nvim = "▌    \u{e6ae} nvim src/main.rs";
+        let nvim = "  ▌    \u{e6ae} nvim src/main.rs";
         let (lines, lit) = seen(&mut sidebar, false, 32, 13);
-        assert_eq!(lines[7..10], ["▌▾ \u{e725} Tab #2", "▌      main", nvim]);
+        assert_eq!(
+            lines[7..10],
+            [
+                "  ▌▾ \u{e725} Tab #2",
+                "  ▌      main",
+                "▹ ▌    \u{e6ae} nvim src/main.rs"
+            ]
+        );
         assert_eq!(lit, [7, 8, 9]);
         let (_, lit) = seen(&mut sidebar, true, 32, 8);
         assert_eq!(lit, [4, 5, 6]);
@@ -17692,7 +17753,7 @@ mod tests {
             .map(|y| lines[usize::from(*y)].as_str())
             .collect();
         assert_eq!(lit.len(), 1, "{lit:?}");
-        assert_eq!(lit[0], " \u{f07c} newer");
+        assert_eq!(lit[0], "▸  \u{f07c} newer");
         type_in(&mut sidebar, "h");
         assert_eq!(lit_place(&sidebar), newer);
         assert!(folded(&sidebar, "newer"));
@@ -17702,7 +17763,7 @@ mod tests {
         assert!(!sidebar.folds.contains(Fold::Worktree(&Machine::Local, tab)));
         assert_eq!(
             rows_shown(&mut sidebar).last().map(String::as_str),
-            Some(" \u{f07b} newer")
+            Some("▸  \u{f07b} newer")
         );
         type_in(&mut sidebar, "l");
         assert!(!folded(&sidebar, "newer"));
@@ -17791,8 +17852,8 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(older.clone()));
         assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(older));
         let lines = screen(&mut sidebar, false, 32, 7);
-        assert!(lines[4].starts_with(" \u{f07b} older"), "{lines:?}");
-        assert_eq!(lines[5..7], ["", " \u{f07c} newer"], "{lines:?}");
+        assert!(lines[4].starts_with("   \u{f07b} older"), "{lines:?}");
+        assert_eq!(lines[5..7], ["", "   \u{f07c} newer"], "{lines:?}");
         type_in(&mut sidebar, "za");
         assert_eq!(
             sidebar.rows.len(),
@@ -17864,7 +17925,7 @@ mod tests {
             let _ = state.folds.set(Fold::Machine(&Machine::Local), true);
         });
         sidebar.rebuild(test_wall());
-        let folded = " ▸ \u{f108} MAC                    ◈1";
+        let folded = "   ▸ \u{f108} MAC                  ◈1";
         assert_eq!(screen(&mut sidebar, false, 32, 5)[2], folded);
         let view = own_view_of("older", 1, 1);
         sit(&mut sidebar, &view);
@@ -17943,18 +18004,22 @@ mod tests {
         let down = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
         let up = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         let shown = |sidebar: &mut Sidebar| screen(sidebar, true, 32, 6)[HEADER..5].to_vec();
-        let older = " \u{f07c} older                    ◈1";
+        let older = "   \u{f07c} older                  ◈1";
         assert_eq!(
             shown(&mut sidebar),
-            [" ▾ \u{f108} MAC                    ◈1", "", older]
+            [
+                "   ▾ \u{f108} MAC                  ◈1",
+                "",
+                "▸  \u{f07c} older                  ◈1"
+            ]
         );
         sidebar.key(&down, moment(160_000));
         assert_eq!(
             shown(&mut sidebar),
             [
                 older,
-                " ▾ \u{e725} Tab #1                 ◈1",
-                "▌  ◈ \u{ec82} fold                 1m"
+                "   ▾ \u{e725} Tab #1               ◈1",
+                "▸ ▌  ◈ \u{ec82} fold               1m"
             ]
         );
         for _ in 0..3 {
@@ -17962,13 +18027,17 @@ mod tests {
         }
         assert_eq!(
             shown(&mut sidebar),
-            [" \u{f07c} newer", " ▾ \u{e725} Tab #1", "     \u{e795} w/b"]
+            [
+                "   \u{f07c} newer",
+                "   ▾ \u{e725} Tab #1",
+                "▸      \u{e795} w/b"
+            ]
         );
         sidebar.key(&up, moment(160_000));
         sidebar.key(&up, moment(160_000));
         assert_eq!(
             shown(&mut sidebar),
-            ["     \u{e6ae} nvim src/main.rs", "", " \u{f07c} newer"]
+            ["▸      \u{e6ae} nvim src/main.rs", "", "   \u{f07c} newer"]
         );
     }
 
@@ -18436,13 +18505,13 @@ mod tests {
         assert_eq!(
             lines[6..],
             [
-                "  •✓ \u{ec82} fold                 1m",
-                " ▾ \u{e725} Tab #2",
-                "     \u{e6ae} sudo -k nvim x",
-                " ▾ \u{e725} Tab #3",
-                "       make",
-                " ▾ \u{e725} Tab #4",
-                "     \u{e795} w/d",
+                "    •✓ \u{ec82} fold               1m",
+                "   ▾ \u{e725} Tab #2",
+                "       \u{e6ae} sudo -k nvim x",
+                "   ▾ \u{e725} Tab #3",
+                "         make",
+                "   ▾ \u{e725} Tab #4",
+                "       \u{e795} w/d",
             ]
         );
     }
@@ -18461,11 +18530,15 @@ mod tests {
             of(3, Some(99)),
         ];
         sidebar.hear(host(vec![session("s", 10, views)], agents));
-        let start = |line: &String| line.chars().take(8).collect::<String>();
+        let start = |line: &String| line.chars().take(10).collect::<String>();
         let lines = screen(&mut sidebar, false, 32, 13);
         assert_eq!(
             [6, 8, 10].map(|at| start(&lines[at])),
-            ["  •✓ \u{f03ff} x", "  •✓ \u{ec82} x", "  •✓ \u{e6ae} x"]
+            [
+                "    •✓ \u{f03ff} x",
+                "    •✓ \u{ec82} x",
+                "    •✓ \u{e6ae} x"
+            ]
         );
     }
 
@@ -18484,15 +18557,15 @@ mod tests {
             .map(|(word, id)| says(id, word))
             .collect();
         sidebar.hear(host(vec![session("s", 10, views)], agents));
-        let start = |line: &String| line.chars().take(8).collect::<String>();
+        let start = |line: &String| line.chars().take(10).collect::<String>();
         let lines = screen(&mut sidebar, false, 32, 14);
         assert_eq!(
             [6, 8, 10, 12].map(|at| start(&lines[at])),
             [
-                "   C \u{ec82} x",
-                "   S \u{ec82} x",
-                "   ? \u{ec82} x",
-                "   ? \u{ec82} x"
+                "     C \u{ec82} x",
+                "     S \u{ec82} x",
+                "     ? \u{ec82} x",
+                "     ? \u{ec82} x"
             ]
         );
     }
@@ -18501,7 +18574,7 @@ mod tests {
     fn a_view_with_no_agent_in_it_is_dimmed() {
         let mut sidebar = two_sessions();
         let buffer = drawn(&mut sidebar, false, 32, 10);
-        let dim = |y: u16| [5_u16, 7].map(|x| buffer[(x, y)].modifier.contains(Modifier::DIM));
+        let dim = |y: u16| [7_u16, 9].map(|x| buffer[(x, y)].modifier.contains(Modifier::DIM));
         assert_eq!((dim(6), dim(8)), ([false, false], [true, true]));
     }
 
@@ -18566,7 +18639,7 @@ mod tests {
             ],
         ));
         let buffer = drawn(&mut sidebar, false, 32, 10);
-        let row = |y| [5, 7, 29].map(|x| painted(&buffer, x, y));
+        let row = |y| [7, 9, 29].map(|x| painted(&buffer, x, y));
         let (plain, dim) = (
             Painted::plain(moonlight::TEXT),
             Painted::dim(moonlight::TEXT),
@@ -18591,24 +18664,24 @@ mod tests {
         fold(&mut sidebar, "newer");
         sidebar.hear(with_nvim());
         let buffer = drawn(&mut sidebar, false, 32, 10);
-        assert_eq!(painted(&buffer, 5, 5), Painted::bold(WAITING), "waiting");
+        assert_eq!(painted(&buffer, 7, 5), Painted::bold(WAITING), "waiting");
         assert_eq!(
-            painted(&buffer, 5, 6),
+            painted(&buffer, 7, 6),
             Painted::dim(moonlight::TEXT),
             "nothing going on"
         );
         let newer = colour_of(project_named(&sidebar, "newer"));
         assert_eq!(
-            painted(&buffer, 1, 8),
+            painted(&buffer, 3, 8),
             Painted::dim(newer),
             "a folded project"
         );
         assert_eq!(
-            painted(&buffer, 3, 8),
+            painted(&buffer, 5, 8),
             Painted::dim(NAME),
             "a folded project's name"
         );
-        assert!(!painted(&buffer, 3, 4).dim, "an open project");
+        assert!(!painted(&buffer, 5, 4).dim, "an open project");
     }
 
     #[test]
@@ -18636,8 +18709,8 @@ mod tests {
         };
         let (ended, broke) = (row("ended"), row("broke"));
         let buffer = drawn_at(&mut sidebar, false, 32, 10, moment(160_000));
-        assert_eq!(painted(&buffer, 7, ended), Painted::bold(moonlight::GREEN));
-        assert_eq!(painted(&buffer, 7, broke), Painted::bold(moonlight::RED));
+        assert_eq!(painted(&buffer, 9, ended), Painted::bold(moonlight::GREEN));
+        assert_eq!(painted(&buffer, 9, broke), Painted::bold(moonlight::RED));
         sidebar.edit(|state| {
             let _ = state
                 .folds
@@ -18652,7 +18725,7 @@ mod tests {
             "folded away"
         );
         let buffer = drawn_at(&mut sidebar, false, 32, 10, moment(160_000));
-        assert_eq!(painted(&buffer, 5, y), Painted::bold(moonlight::RED));
+        assert_eq!(painted(&buffer, 7, y), Painted::bold(moonlight::RED));
     }
 
     #[test]
@@ -18702,7 +18775,7 @@ mod tests {
         let y = lines.iter().position(|line| line.contains(" s"));
         let y = u16::try_from(y.expect("the folded project's row")).unwrap();
         let buffer = drawn(&mut sidebar, false, 32, 10);
-        let name = painted(&buffer, 3, y);
+        let name = painted(&buffer, 5, y);
         assert_eq!((name.bold, name.dim), (true, false));
         assert!(sidebar.rows.iter().any(Row::needs_you));
     }
@@ -18726,7 +18799,7 @@ mod tests {
         let y = lines.iter().position(|line| line.contains("Tab #1"));
         let y = u16::try_from(y.expect("the folded worktree's row")).unwrap();
         let buffer = drawn(&mut sidebar, false, 32, 10);
-        assert_eq!(painted(&buffer, 5, y), Painted::plain(moonlight::TEXT));
+        assert_eq!(painted(&buffer, 7, y), Painted::plain(moonlight::TEXT));
     }
 
     #[test]
@@ -18910,23 +18983,23 @@ mod tests {
             [
                 " ☾ lune  1 project  ◈1  •3  ⠋1",
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
-                " ▾ \u{f108} MAC                    ◈1",
+                "   ▾ \u{f108} MAC                  ◈1",
                 "",
-                " \u{f07c} s                        ◈1",
-                " ▾ \u{e725} Tab #1                 ◈1",
-                "   ⠋ \u{e795} cargo build --release",
-                "▌  ◈ \u{e795} sudo -k true        59s",
-                "     \u{e6ae} nvim notes",
-                "  •✓ \u{e795} cargo test          29s",
-                "  •✗ \u{e795} cargo clippy        29s",
-                "  •$ \u{e795} cargo run           29s",
-                "     \u{e795} lune/main",
-                "     \u{e795} lune/main",
-                "     \u{e795} lune/main",
+                "   \u{f07c} s                      ◈1",
+                "   ▾ \u{e725} Tab #1               ◈1",
+                "     ⠋ \u{e795} cargo build --release",
+                "  ▌  ◈ \u{e795} sudo -k true      59s",
+                "       \u{e6ae} nvim notes",
+                "    •✓ \u{e795} cargo test        29s",
+                "    •✗ \u{e795} cargo clippy      29s",
+                "    •$ \u{e795} cargo run         29s",
+                "       \u{e795} lune/main",
+                "       \u{e795} lune/main",
+                "       \u{e795} lune/main",
             ]
         );
         let buffer = drawn(&mut sidebar, false, 32, 15);
-        let label = |y| painted(&buffer, 7, y);
+        let label = |y| painted(&buffer, 9, y);
         let text = moonlight::TEXT;
         assert_eq!(label(6), Painted::plain(text), "working");
         assert_eq!(label(7), Painted::bold(WAITING), "waiting");
@@ -18996,19 +19069,19 @@ mod tests {
             [
                 " ☾ lune  1 project          •2",
                 " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
-                " ▾ \u{f108} MAC",
+                "   ▾ \u{f108} MAC",
                 "",
-                " \u{f07c} s",
-                " ▾ \u{e725} Tab #1",
-                "  •✓ \u{ec82} fold                 1m",
-                "  •✓ \u{e795} cargo test          29s",
-                " ▾ \u{e725} Tab #4",
-                "     \u{e795} w/a",
+                "   \u{f07c} s",
+                "   ▾ \u{e725} Tab #1",
+                "    •✓ \u{ec82} fold               1m",
+                "    •✓ \u{e795} cargo test        29s",
+                "   ▾ \u{e725} Tab #4",
+                "       \u{e795} w/a",
             ]
         );
-        assert!(!quiet(&mut sidebar, 3, 6, moment(160_000)));
+        assert!(!quiet(&mut sidebar, 5, 6, moment(160_000)));
         let label =
-            |sidebar: &mut Sidebar, y, now| painted(&drawn_at(sidebar, false, 32, 8, now), 7, y);
+            |sidebar: &mut Sidebar, y, now| painted(&drawn_at(sidebar, false, 32, 8, now), 9, y);
         let green = Painted::bold(moonlight::GREEN);
         assert_eq!(label(&mut sidebar, 6, moment(160_000)), green);
         assert_eq!(label(&mut sidebar, 7, moment(160_000)), green);
@@ -19028,7 +19101,7 @@ mod tests {
         sit(&mut sidebar, &s(2));
         assert_eq!(
             lines(&mut sidebar, moment(160_000))[7],
-            "▌    \u{e795} lune/main"
+            "▹ ▌    \u{e795} lune/main"
         );
         sit(&mut sidebar, &s(1));
         lines(&mut sidebar, moment(160_500));
@@ -19039,16 +19112,16 @@ mod tests {
             [
                 " ☾ lune  1 project          •1",
                 " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
-                " ▾ \u{f108} MAC",
+                "   ▾ \u{f108} MAC",
                 "",
-                " \u{f07c} s",
-                " ▾ \u{e725} Tab #1",
-                "   ● \u{ec82} fold                 1m",
-                "  •✓ \u{e795} cargo test          31s",
+                "   \u{f07c} s",
+                "   ▾ \u{e725} Tab #1",
+                "     ● \u{ec82} fold               1m",
+                "    •✓ \u{e795} cargo test        31s",
             ]
         );
-        assert!(quiet(&mut sidebar, 3, 6, moment(162_000)));
-        assert!(quiet(&mut sidebar, 7, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 5, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 9, 6, moment(162_000)));
         assert!(quiet(&mut sidebar, 29, 6, moment(162_000)));
         assert_eq!(label(&mut sidebar, 7, moment(162_000)), green);
         assert_eq!(sidebar.listing().local.agents[0].mark, Mark::Idle);
@@ -19056,11 +19129,11 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(s(1)));
         sidebar.key(&u, moment(162_000));
         assert_eq!(label(&mut sidebar, 6, moment(162_000)), green);
-        let check = painted(&drawn_at(&mut sidebar, false, 32, 8, moment(162_000)), 3, 6);
+        let check = painted(&drawn_at(&mut sidebar, false, 32, 8, moment(162_000)), 5, 6);
         assert_eq!(check, green, "the check says done with its label");
         sidebar.key(&u, moment(162_000));
-        assert!(quiet(&mut sidebar, 7, 6, moment(162_000)));
-        assert!(quiet(&mut sidebar, 3, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 9, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 5, 6, moment(162_000)));
 
         sit(&mut sidebar, &s(2));
         lines(&mut sidebar, moment(163_000));
@@ -19068,8 +19141,8 @@ mod tests {
         sit(&mut sidebar, &s(3));
         let seen = lines(&mut sidebar, moment(164_500));
         assert_eq!(seen[0], " ☾ lune  1 project");
-        assert_eq!(seen[7], "     \u{e795} lune/main");
-        assert!(quiet(&mut sidebar, 7, 7, moment(164_500)));
+        assert_eq!(seen[7], "       \u{e795} lune/main");
+        assert!(quiet(&mut sidebar, 9, 7, moment(164_500)));
     }
 
     #[test]
@@ -19089,14 +19162,14 @@ mod tests {
             let lines = seen_at(sidebar, true, 32, 12, now).0;
             let y = lines.iter().position(|line| line.contains("nvim"));
             let y = u16::try_from(y.expect("nvim's row")).unwrap();
-            painted(&drawn_at(sidebar, true, 32, 12, now), 7, y).bold
+            painted(&drawn_at(sidebar, true, 32, 12, now), 9, y).bold
         };
         sit(&mut sidebar, &older(2));
         nvim(&mut sidebar, moment(160_000));
         sidebar.key(&u, moment(161_000));
         assert_eq!(
             nvim(&mut sidebar, moment(165_000)),
-            "▌ •  \u{e6ae} nvim src/main.rs"
+            "▸ ▌ •  \u{e6ae} nvim src/main.rs"
         );
         assert!(screen(&mut sidebar, true, 32, 7)[0].ends_with(" ◈1  •1"));
 
@@ -19105,11 +19178,11 @@ mod tests {
         sit(&mut sidebar, &older(2));
         assert_eq!(
             nvim(&mut sidebar, moment(167_000)),
-            "▌ •  \u{e6ae} nvim src/main.rs"
+            "▸ ▌ •  \u{e6ae} nvim src/main.rs"
         );
         assert_eq!(
             nvim(&mut sidebar, moment(168_000)),
-            "▌    \u{e6ae} nvim src/main.rs"
+            "▸ ▌    \u{e6ae} nvim src/main.rs"
         );
 
         assert!(!bold(&mut sidebar, moment(168_000)));
@@ -19117,13 +19190,13 @@ mod tests {
         sidebar.key(&u, moment(168_000));
         assert_eq!(
             nvim(&mut sidebar, moment(168_000)),
-            "▌ •  \u{e6ae} nvim src/main.rs"
+            "▸ ▌ •  \u{e6ae} nvim src/main.rs"
         );
         assert!(bold(&mut sidebar, moment(168_000)));
         sidebar.key(&u, moment(168_000));
         assert_eq!(
             nvim(&mut sidebar, moment(168_000)),
-            "▌    \u{e6ae} nvim src/main.rs"
+            "▸ ▌    \u{e6ae} nvim src/main.rs"
         );
         assert!(!bold(&mut sidebar, moment(168_000)));
     }
@@ -19170,7 +19243,7 @@ mod tests {
         agent_row(&mut sidebar, moment(160_000), false);
         agent_row(&mut sidebar, moment(165_000), false);
         sit(&mut sidebar, &s(3));
-        let new = "  •✓ \u{ec82} fold                 1m";
+        let new = "    •✓ \u{ec82} fold               1m";
         assert_eq!(agent_row(&mut sidebar, moment(166_000), true), new);
 
         sit(&mut sidebar, &s(1));
@@ -19178,7 +19251,7 @@ mod tests {
         agent_row(&mut sidebar, moment(168_000), true);
         agent_row(&mut sidebar, moment(169_000), true);
         sit(&mut sidebar, &s(3));
-        let seen = "   ● \u{ec82} fold                 1m";
+        let seen = "     ● \u{ec82} fold               1m";
         assert_eq!(agent_row(&mut sidebar, moment(170_000), true), seen);
     }
 
@@ -19192,12 +19265,14 @@ mod tests {
             let _ = sidebar.ticked(now, true);
             seen_at(sidebar, true, 32, 10, now).0[6].clone()
         };
-        let (finished, seen, unread_idle) = (
-            "  •✓ \u{ec82} fold                 1m",
-            "   ● \u{ec82} fold                 1m",
-            "  •● \u{ec82} fold                 1m",
+        let (seen, unread_idle) = (
+            "▸    ● \u{ec82} fold               1m",
+            "▸   •● \u{ec82} fold               1m",
         );
-        assert_eq!(row(&mut sidebar, moment(160_000)), finished);
+        assert_eq!(
+            row(&mut sidebar, moment(160_000)),
+            "    •✓ \u{ec82} fold               1m"
+        );
         sidebar.key(&key('k'), moment(160_000));
         sidebar.key(&key('u'), moment(160_000));
         assert_eq!(row(&mut sidebar, moment(160_000)), seen);
@@ -19206,7 +19281,7 @@ mod tests {
         assert_eq!(row(&mut sidebar, moment(161_000)), unread_idle);
         sidebar.key(&key('u'), moment(161_000));
         assert_eq!(row(&mut sidebar, moment(161_000)), seen);
-        assert!(quiet(&mut sidebar, 3, 5, moment(161_000)));
+        assert!(quiet(&mut sidebar, 5, 5, moment(161_000)));
     }
 
     #[test]
@@ -19233,8 +19308,8 @@ mod tests {
         assert_eq!(
             [&lines[6], &lines[10]],
             [
-                "▌  ● \u{ec82} fold                 1m",
-                "  •✓ \u{ec82} fold                 1m"
+                "▹ ▌  ● \u{ec82} fold               1m",
+                "    •✓ \u{ec82} fold               1m"
             ]
         );
     }
@@ -19283,13 +19358,13 @@ mod tests {
         let rows =
             |sidebar: &mut Sidebar| seen_at(sidebar, true, 32, 10, moment(160_000)).0[..9].to_vec();
         let marked = [
-            "     \u{e795} lune/main",
-            "  •  \u{e6ae} nvim src/main.rs",
-            "▌    \u{e795} w/a",
+            "▸      \u{e795} lune/main",
+            "    •  \u{e6ae} nvim src/main.rs",
+            "  ▌    \u{e795} w/a",
         ];
         assert_eq!(
             rows(&mut sidebar)[6],
-            "  •✓ \u{e795} cargo test          29s"
+            "    •✓ \u{e795} cargo test        29s"
         );
         for asked in ['k', 'u', 'k', 'u'] {
             sidebar.key(&key(asked), moment(160_000));
@@ -19818,8 +19893,18 @@ mod tests {
         };
         sidebar.hear(s(true));
         sit(&mut sidebar, &own_view_of("s", 1, 3));
-        let rows =
-            |sidebar: &mut Sidebar| seen_at(sidebar, true, 32, 10, moment(160_000)).0[..9].to_vec();
+        let rows = |sidebar: &mut Sidebar| {
+            seen_at(sidebar, true, 32, 10, moment(160_000)).0[..9]
+                .iter()
+                .map(|line| {
+                    line.strip_prefix("▸ ")
+                        .or_else(|| line.strip_prefix("▹ "))
+                        .or_else(|| line.strip_prefix("  "))
+                        .unwrap_or(line)
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
         let unmarked = rows(&mut sidebar);
         sidebar.key(&char('k'), moment(160_000));
         sidebar.key(&char('u'), moment(160_000));
@@ -19853,8 +19938,8 @@ mod tests {
         tick(&mut sidebar, 160_000);
         tick(&mut sidebar, 161_000);
         sit(&mut sidebar, &s(3));
-        let seen = "   ● \u{ec82} fold                 1m";
-        let new = "  •✓ \u{ec82} fold                 1m";
+        let seen = "     ● \u{ec82} fold               1m";
+        let new = "    •✓ \u{ec82} fold               1m";
         for (left, back, row) in [(163_000, 172_000, seen), (173_000, 183_000, new)] {
             sidebar.hear(host(Vec::new(), Vec::new()));
             tick(&mut sidebar, left);
@@ -19901,7 +19986,7 @@ mod tests {
             tick(&mut sidebar, 163_000);
             tick(&mut sidebar, 183_000);
             sidebar.hear(own_idle_agent());
-            let seen = "   ● \u{ec82} fold                 1m";
+            let seen = "     ● \u{ec82} fold               1m";
             assert_eq!(agent_row(&mut sidebar, moment(183_500), true), seen);
         }
     }
@@ -19917,12 +20002,12 @@ mod tests {
         };
         assert_eq!(
             row(&mut sidebar, moment(160_500)),
-            "     \u{e795} lune/main"
+            "       \u{e795} lune/main"
         );
         assert!(!sidebar.turning());
         assert_eq!(
             row(&mut sidebar, moment(161_000)),
-            "   ⠋ \u{e795} make                 1s"
+            "     ⠋ \u{e795} make               1s"
         );
         assert!(sidebar.turning());
     }
@@ -20011,10 +20096,10 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126",
-                "       handoff-eng-1… \u{e728}✓4321 !",
-                "       fold \u{e728}◌7",
-                "       old",
+                "         main \u{e728}126",
+                "         handoff-eng… \u{e728}✓4321 !",
+                "         fold \u{e728}◌7",
+                "         old",
             ]
         );
         assert_eq!(colour(6), Some(moonlight::GREEN));
@@ -20075,9 +20160,9 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       issue-299 \u{e728}328 #299+2",
-                "       issue-5 #5✓",
-                "       main \u{e728}14",
+                "         issue-299 \u{e728}328 #299+2",
+                "         issue-5 #5✓",
+                "         main \u{e728}14",
             ]
         );
         let colour = |y: u16, mark: &str| {
@@ -20097,9 +20182,9 @@ mod tests {
     #[test]
     fn a_branch_too_narrow_for_its_issue_drops_it_before_its_pull_request() {
         let mut sidebar = issues_sidebar();
-        let buffer = drawn(&mut sidebar, false, 24, 14);
-        let line: String = (0..23).map(|x| buffer[(x, 6)].symbol()).collect();
-        assert_eq!(line.trim_end(), "       issue-299 \u{e728}328");
+        let buffer = drawn(&mut sidebar, false, 26, 14);
+        let line: String = (0..25).map(|x| buffer[(x, 6)].symbol()).collect();
+        assert_eq!(line.trim_end(), "         issue-299 \u{e728}328");
     }
 
     #[test]
@@ -20311,31 +20396,31 @@ mod tests {
         let mut sidebar = fresh();
         sidebar.hear(host);
 
-        let buffer = drawn(&mut sidebar, false, 34, 23);
+        let buffer = drawn(&mut sidebar, false, 36, 23);
         let line = |y: u16| {
-            let line: String = (0..33).map(|x| buffer[(x, y)].symbol()).collect();
+            let line: String = (0..35).map(|x| buffer[(x, y)].symbol()).collect();
             line.trim_end().to_owned()
         };
         let branches: Vec<String> = (0..6).map(|view| line(6 + view * 3)).collect();
         assert_eq!(
             branches,
             [
-                "       issue-299 +120 -34 \u{e728}328",
-                "       fix +7 \u{e728}12",
-                "       tidy -5 \u{e728}13",
-                "       main \u{e728}14",
-                "       handoff-eng-… +9 -8 \u{e728}4321",
-                "       gone",
+                "         issue-299 +120 -34 \u{e728}328",
+                "         fix +7 \u{e728}12",
+                "         tidy -5 \u{e728}13",
+                "         main \u{e728}14",
+                "         handoff-eng-… +9 -8 \u{e728}4321",
+                "         gone",
             ]
         );
         let colour = |y: u16, from: u16, mark: &str| {
-            let x = (from..34)
+            let x = (from..36)
                 .find(|x| buffer[(*x, y)].symbol() == mark)
                 .expect("the mark");
             buffer[(x, y)].fg
         };
         let first = 6;
-        let added = (0..34)
+        let added = (0..36)
             .find(|x| buffer[(*x, first)].symbol() == "+")
             .expect("the mark");
         assert_eq!(buffer[(added, first)].fg, moonlight::GREEN);
@@ -20394,11 +20479,11 @@ mod tests {
         assert_eq!(
             lines,
             [
-                " ▾ \u{e725} Tab #2",
-                "       fix +5 \u{e728}12             ↻=",
-                "     \u{e795} w/a",
-                " ▾ \u{e725} Tab #3",
-                "     \u{e795} w/b",
+                "   ▾ \u{e725} Tab #2",
+                "         fix +5 \u{e728}12           ↻=",
+                "       \u{e795} w/a",
+                "   ▾ \u{e725} Tab #3",
+                "       \u{e795} w/b",
             ]
         );
     }
@@ -20469,13 +20554,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126✗",
-                "       fold \u{e728}◌7●",
-                "       handoff-eng-112… \u{e728}4321✓",
-                "       none \u{e728}8",
-                "       old \u{e728}9",
-                "       gone \u{e728}✓10",
-                "       late \u{e728}11●~",
+                "         main \u{e728}126✗",
+                "         fold \u{e728}◌7●",
+                "         handoff-eng-1… \u{e728}4321✓",
+                "         none \u{e728}8",
+                "         old \u{e728}9",
+                "         gone \u{e728}✓10",
+                "         late \u{e728}11●~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -20588,13 +20673,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126✓≠",
-                "       fail \u{e728}7✗≠",
-                "       wait \u{e728}4321●≠",
-                "       draft \u{e728}◌8≠",
-                "       clean \u{e728}9✓",
-                "       gone \u{e728}✓10",
-                "       late \u{e728}11✓~≠~",
+                "         main \u{e728}126✓≠",
+                "         fail \u{e728}7✗≠",
+                "         wait \u{e728}4321●≠",
+                "         draft \u{e728}◌8≠",
+                "         clean \u{e728}9✓",
+                "         gone \u{e728}✓10",
+                "         late \u{e728}11✓~≠~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -20666,23 +20751,23 @@ mod tests {
         );
         sidebar.heard(host, SystemTime::UNIX_EPOCH);
 
-        let one = " ▾ \u{e725} issue-489 +120 -34 \u{e728}538 !";
-        let lines = screen(&mut sidebar, false, 32, 12);
+        let one = "   ▾ \u{e725} issue-489 +120 -34 \u{e728}538 !";
+        let lines = screen(&mut sidebar, false, 34, 12);
         let tidy = [
-            " ▾ \u{e725} tidy",
-            "       fix \u{e728}246",
-            "     \u{e795} w/fix",
+            "   ▾ \u{e725} tidy",
+            "         fix \u{e728}246",
+            "       \u{e795} w/fix",
         ];
         assert_eq!(
             lines[5..10],
-            [&[one, "     \u{e795} w/issue-489"][..], &tidy[..]].concat()
+            [&[one, "       \u{e795} w/issue-489"][..], &tidy[..]].concat()
         );
-        let area = Rect::new(0, 0, 32, 12);
+        let area = Rect::new(0, 0, 34, 12);
         let mut buffer = Buffer::empty(area);
         sidebar.place_rows(area);
         let drawn = sidebar.draw_rows(&mut buffer, area, test_wall());
         let columns = |y: u16, number: &str| {
-            let cells: Vec<&str> = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
+            let cells: Vec<&str> = (0..33).map(|x| buffer[(x, y)].symbol()).collect();
             let start = cells
                 .windows(number.chars().count())
                 .position(|it| it.concat() == number);
@@ -20725,25 +20810,25 @@ mod tests {
         type_in(&mut sidebar, "za");
         sidebar.light(place(32));
         type_in(&mut sidebar, "za");
-        let lines = screen(&mut sidebar, false, 32, 12);
+        let lines = screen(&mut sidebar, false, 34, 12);
         let folded = [
-            " ▸ \u{e725} issue-489 +120 -34 \u{e728}538 !",
-            " ▸ \u{e725} tidy",
-            "       fix \u{e728}246",
+            "   ▸ \u{e725} issue-489 +120 -34 \u{e728}538 !",
+            "   ▸ \u{e725} tidy",
+            "         fix \u{e728}246",
             "",
         ];
         assert_eq!(lines[5..9], folded);
         assert_eq!(
+            screen(&mut sidebar, false, 24, 12)[5],
+            "   ▸ \u{e725} issue-489 \u{e728}538"
+        );
+        assert_eq!(
             screen(&mut sidebar, false, 22, 12)[5],
-            " ▸ \u{e725} issue-489 \u{e728}538"
+            "   ▸ \u{e725} issue-489"
         );
         assert_eq!(
-            screen(&mut sidebar, false, 20, 12)[5],
-            " ▸ \u{e725} issue-489"
-        );
-        assert_eq!(
-            screen(&mut sidebar, false, 16, 12)[5],
-            " ▸ \u{e725} issue-489"
+            screen(&mut sidebar, false, 18, 12)[5],
+            "   ▸ \u{e725} issue-489"
         );
     }
 
@@ -20887,7 +20972,7 @@ mod tests {
     fn sessions_from(lines: &[String]) -> usize {
         let header = lines
             .get(HEADER)
-            .is_some_and(|line| line.starts_with(" ▾ \u{f108} MAC"));
+            .is_some_and(|line| line.contains(" ▾ \u{f108} MAC"));
         let gap = lines
             .get(HEADER + usize::from(header))
             .is_some_and(String::is_empty);
@@ -20911,20 +20996,20 @@ mod tests {
     #[test]
     fn a_search_keeps_the_rows_that_match_where_they_were() {
         const PIX: [&str; 5] = [
-            " \u{f07c} bipa",
-            " ▾ \u{e725} Tab #1",
-            "       a-p-i-x",
-            " ▾ \u{e725} Tab #3",
-            "       pix outflow",
+            "   \u{f07c} bipa",
+            "   ▾ \u{e725} Tab #1",
+            "         a-p-i-x",
+            "   ▾ \u{e725} Tab #3",
+            "▸        pix outflow",
         ];
         const ZED: [&str; 7] = [
-            " \u{f07c} zed",
-            " ▾ \u{e725} Tab #1",
-            "     \u{eb31} htop",
-            " ▾ \u{e725} Tab #2",
-            "       z-e-d",
-            " ▾ \u{e725} Tab #3",
-            "       less logs",
+            "   \u{f07c} zed",
+            "   ▾ \u{e725} Tab #1",
+            "       \u{eb31} htop",
+            "   ▾ \u{e725} Tab #2",
+            "▸        z-e-d",
+            "   ▾ \u{e725} Tab #3",
+            "         less logs",
         ];
         let bipa = tab_view_of("bipa", 10, 2, 3);
         let notes = Place::Session(listed("notes", 20));
@@ -20934,9 +21019,9 @@ mod tests {
             (
                 "note",
                 &[
-                    " \u{f07c} notes",
-                    " ▾ \u{e725} Tab #1",
-                    "     \u{e795} me/Documents",
+                    "▸  \u{f07c} notes",
+                    "   ▾ \u{e725} Tab #1",
+                    "       \u{e795} me/Documents",
                 ][..],
                 notes,
             ),
@@ -20993,18 +21078,26 @@ mod tests {
         };
         assert_eq!(
             found("notes"),
-            [" \u{f07c} s", " ▾ \u{e725} notes", "     \u{e6ae} nvim a"]
+            [
+                "   \u{f07c} s",
+                "   ▾ \u{e725} notes",
+                "▸      \u{e6ae} nvim a"
+            ]
         );
         assert_eq!(
             found("lune"),
-            [" \u{f07c} s", " ▾ \u{e725} Tab #2", "     \u{e6ae} nvim b"]
+            [
+                "   \u{f07c} s",
+                "   ▾ \u{e725} Tab #2",
+                "▸      \u{e6ae} nvim b"
+            ]
         );
         assert_eq!(found("lnue"), found("lune"));
         let branched = [
-            " \u{f07c} s",
-            " ▾ \u{e725} Tab #3",
-            "       feature/sidebar",
-            "     \u{e6ae} nvim c",
+            "   \u{f07c} s",
+            "   ▾ \u{e725} Tab #3",
+            "         feature/sidebar",
+            "▸      \u{e6ae} nvim c",
         ];
         assert_eq!(found("sidebar"), branched);
         let seated = found("fold/review");
@@ -21022,11 +21115,11 @@ mod tests {
             let mut sidebar = searched();
             type_in(&mut sidebar, "jhh/pix");
             let found = [
-                " \u{f07c} bipa",
-                " ▾ \u{e725} Tab #1",
-                "       a-p-i-x",
-                " ▾ \u{e725} Tab #3",
-                "       pix outflow",
+                "   \u{f07c} bipa",
+                "   ▾ \u{e725} Tab #1",
+                "         a-p-i-x",
+                "   ▾ \u{e725} Tab #3",
+                "▸        pix outflow",
             ];
             assert_eq!(rows_shown(&mut sidebar), found, "{close:?}");
             let asked = if let Some(code) = close {
@@ -21044,7 +21137,7 @@ mod tests {
             assert_eq!(asked, went, "{close:?}");
             assert_eq!(
                 rows_shown(&mut sidebar)[..3],
-                [" \u{f07b} bipa", "", " \u{f07c} notes"],
+                ["▸  \u{f07b} bipa", "", "   \u{f07c} notes"],
                 "{close:?}"
             );
             assert!(!searching(&mut sidebar), "{close:?}");
@@ -21058,7 +21151,7 @@ mod tests {
         type_in(&mut sidebar, "jhh");
         assert_eq!(
             rows_shown(&mut sidebar)[..3],
-            [" \u{f07b} bipa", "", " \u{f07c} notes"]
+            ["▸  \u{f07b} bipa", "", "   \u{f07c} notes"]
         );
         type_in(&mut sidebar, "/pix");
         let pix = tab_view_of("bipa", 1, 2, 3);
@@ -21069,13 +21162,13 @@ mod tests {
         assert_eq!(
             rows[..4],
             [
-                " \u{f07c} bipa",
-                " ▸ \u{e725} Tab #1",
-                " ▾ \u{e725} Tab #2",
-                "       dda-bank-slip"
+                "▸  \u{f07c} bipa",
+                "   ▸ \u{e725} Tab #1",
+                "   ▾ \u{e725} Tab #2",
+                "         dda-bank-slip"
             ]
         );
-        assert_eq!(rows[5], "▌      pix outflow");
+        assert_eq!(rows[5], "  ▌      pix outflow");
     }
 
     #[test]
@@ -21093,11 +21186,11 @@ mod tests {
         sidebar.key(&backspace, moment(160_000));
         sidebar.key(&backspace, moment(160_000));
         let found = [
-            " \u{f07c} bipa",
-            " ▾ \u{e725} Tab #1",
-            "       a-p-i-x",
-            " ▾ \u{e725} Tab #3",
-            "       pix outflow",
+            "   \u{f07c} bipa",
+            "   ▾ \u{e725} Tab #1",
+            "         a-p-i-x",
+            "   ▾ \u{e725} Tab #3",
+            "▸        pix outflow",
         ];
         assert_eq!(rows_shown(&mut sidebar), found);
         assert!(search_shown(&mut sidebar)[0].ends_with(" 2/7 ─"));
@@ -21170,11 +21263,11 @@ mod tests {
         let mut sidebar = searched();
         type_in(&mut sidebar, "/zed");
         let zed = [
-            " \u{f07c} zed",
-            " ▾ \u{e725} Tab #1",
-            "     \u{eb31} htop",
-            " ▾ \u{e725} Tab #2",
-            "       z-e-d",
+            "   \u{f07c} zed",
+            "   ▾ \u{e725} Tab #1",
+            "       \u{eb31} htop",
+            "   ▾ \u{e725} Tab #2",
+            "▸        z-e-d",
         ];
         assert_eq!(rows_shown(&mut sidebar)[..5], zed);
         let zed = u16::try_from(sessions_from(&screen(&mut sidebar, true, 32, 16))).unwrap();
@@ -21850,12 +21943,12 @@ mod tests {
 
         for keys in [Keys::Terminal, Keys::Sidebar] {
             sidebar.focus(keys, test_wall());
-            let area = Rect::new(0, 0, 32, 32);
+            let area = Rect::new(0, 0, 34, 32);
             let mut buffer = Buffer::empty(area);
             sidebar.place_rows(area);
             let drawn = sidebar.draw_rows(&mut buffer, area, test_wall());
             let columns = |y: u16, number: &str| {
-                let cells: Vec<&str> = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
+                let cells: Vec<&str> = (0..33).map(|x| buffer[(x, y)].symbol()).collect();
                 let start = cells
                     .windows(number.chars().count())
                     .position(|it| it.concat() == number);
@@ -22486,8 +22579,8 @@ mod tests {
             skills,
             [
                 ("", None),
-                (" /code-review", on("code-review")),
-                (" /tigerstyle", on("tigerstyle")),
+                ("▸ /code-review", on("code-review")),
+                ("  /tigerstyle", on("tigerstyle")),
                 (" \u{ec82} claude  <TAB>", tab),
             ]
         );
@@ -25412,7 +25505,7 @@ mod tests {
                 .unwrap();
             u16::try_from(at).unwrap()
         };
-        let (bipa, notes) = (row(" \u{f07c} bipa"), row(" \u{f07c} notes"));
+        let (bipa, notes) = (row("▸  \u{f07c} bipa"), row("   \u{f07c} notes"));
         let left = MouseButton::Left;
         sidebar.mouse_rows(
             mouse(MouseEventKind::Down(left), 10, notes),
@@ -25424,7 +25517,7 @@ mod tests {
             Asked::Take
         );
         let (rows, lit) = drawn_rows(&mut sidebar);
-        assert_eq!(rows[16], " \u{f07c} notes", "{rows:#?}");
+        assert_eq!(rows[16], "▸  \u{f07c} notes", "{rows:#?}");
         assert_eq!(lit, [16, 17, 18]);
         let order = projects(&[10, 20, 30], &[10, 30, 20]);
         let asked = Asked::Move {
@@ -25440,7 +25533,7 @@ mod tests {
         let lines = screen(&mut sidebar, true, area.width, area.height);
         let notes = lines
             .iter()
-            .position(|line| line.starts_with(" \u{f07c} notes"))
+            .position(|line| line.starts_with("▸  \u{f07c} notes"))
             .unwrap();
         let notes = u16::try_from(notes).unwrap();
         sidebar.mouse_rows(
@@ -25470,8 +25563,8 @@ mod tests {
         let left = MouseButton::Left;
         let area = Rect::new(0, 0, 32, 28);
         for (onto, wanted) in [
-            (" \u{f07b} bipa", [20, 10, 30]),
-            (" \u{f07b} zed", [10, 30, 20]),
+            ("▸  \u{f07b} bipa", [20, 10, 30]),
+            ("   \u{f07b} zed", [10, 30, 20]),
         ] {
             let mut sidebar = searched();
             for id in [10, 20, 30] {
@@ -25491,7 +25584,7 @@ mod tests {
                     .expect(name);
                 u16::try_from(at).unwrap()
             };
-            let (notes, to) = (row(" \u{f07b} notes"), row(onto));
+            let (notes, to) = (row("   \u{f07b} notes"), row(onto));
             sidebar.mouse_rows(
                 mouse(MouseEventKind::Down(left), 10, notes),
                 area,
@@ -25520,14 +25613,17 @@ mod tests {
             sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 10, 5), area, test_wall());
             assert_ne!(drawn_rows(sidebar).0, listed);
         };
+        let mut listed_notes = listed.clone();
+        listed_notes[0] = listed_notes[0].replacen("▸ ", "  ", 1);
+        listed_notes[8] = listed_notes[8].replacen("  ", "▸ ", 1);
+        let mut listed_lifted = listed_notes.clone();
+        listed_lifted[9] = listed_lifted[9].replacen("  ", "▸ ", 1);
+        listed_lifted[10] = listed_lifted[10].replacen("  ", "▸ ", 1);
         lift_notes(&mut sidebar);
         sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 40, 5), area, test_wall());
-        assert_eq!(
-            drawn_rows(&mut sidebar),
-            (listed.clone(), (8..11).collect())
-        );
+        assert_eq!(drawn_rows(&mut sidebar), (listed_lifted, (8..11).collect()));
         sidebar.mouse_rows(mouse(MouseEventKind::Up(left), 40, 5), area, test_wall());
-        assert_eq!(drawn_rows(&mut sidebar).0, listed);
+        assert_eq!(drawn_rows(&mut sidebar).0, listed_notes);
 
         lift_notes(&mut sidebar);
         assert_eq!(
@@ -25535,12 +25631,12 @@ mod tests {
             Asked::Nothing
         );
         assert!(!sidebar.pressed());
-        assert_eq!(drawn_rows(&mut sidebar).0, listed);
+        assert_eq!(drawn_rows(&mut sidebar).0, listed_notes);
 
         lift_notes(&mut sidebar);
         sidebar.mouse_rows(mouse(MouseEventKind::Moved, 10, 5), area, test_wall());
         sidebar.mouse_rows(mouse(MouseEventKind::Up(left), 10, 5), area, test_wall());
-        assert_eq!(drawn_rows(&mut sidebar).0, listed);
+        assert_eq!(drawn_rows(&mut sidebar).0, listed_notes);
     }
 
     #[test]
@@ -25606,7 +25702,7 @@ mod tests {
         type_in(&mut sidebar, "/z");
         let area = Rect::new(0, 0, 32, 22);
         let (listed, _) = drawn_rows(&mut sidebar);
-        assert_eq!(listed[0], " \u{f07c} zed");
+        assert_eq!(listed[0], "   \u{f07c} zed");
         let left = MouseButton::Left;
         sidebar.mouse_rows(mouse(MouseEventKind::Down(left), 10, 4), area, test_wall());
         assert_eq!(
@@ -25676,13 +25772,13 @@ mod tests {
         framed(&mut sidebar, area);
         let here = sidebar.lit_spot().cloned();
         assert_eq!(
-            swept(&mut sidebar, area, (7, 6), (13, 6)),
+            swept(&mut sidebar, area, (9, 6), (15, 6)),
             copied("a-p-i-x")
         );
-        assert_eq!(swept(&mut sidebar, area, (13, 6), (9, 6)), copied("p-i-x"));
-        dragged(&mut sidebar, area, (7, 6), (9, 6));
+        assert_eq!(swept(&mut sidebar, area, (15, 6), (11, 6)), copied("p-i-x"));
+        dragged(&mut sidebar, area, (9, 6), (11, 6));
         let up = sidebar.mouse_rows(
-            mouse(MouseEventKind::Up(MouseButton::Left), 13, 6),
+            mouse(MouseEventKind::Up(MouseButton::Left), 15, 6),
             area,
             test_wall(),
         );
@@ -25690,14 +25786,14 @@ mod tests {
         assert_eq!(swept(&mut sidebar, area, (3, 0), (6, 0)), copied("lune"));
         assert_eq!(sidebar.lit_spot().cloned(), here);
 
-        dragged(&mut sidebar, area, (9, 6), (11, 6));
+        dragged(&mut sidebar, area, (11, 6), (13, 6));
         let left = MouseButton::Left;
         sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 40, 8), area, test_wall());
         assert!(sidebar.pressed());
         let up = sidebar.mouse_rows(mouse(MouseEventKind::Up(left), 40, 8), area, test_wall());
         assert_eq!(
             up,
-            copied("p-i-x\n ▾ \u{e725} Tab #2\n       dda-bank-slip")
+            copied("p-i-x\n   ▾ \u{e725} Tab #2\n         dda-bank-slip")
         );
         assert!(!sidebar.pressed());
 
@@ -25711,10 +25807,10 @@ mod tests {
         let area = Rect::new(0, 0, 32, 26);
         framed(&mut sidebar, area);
         let api = || show_here(view_of("bipa", 10, 1));
-        assert_eq!(swept(&mut sidebar, area, (10, 6), (11, 6)), api());
-        assert_eq!(swept(&mut sidebar, area, (10, 6), (9, 6)), api());
-        assert_eq!(swept(&mut sidebar, area, (10, 6), (12, 6)), copied("-i-"));
-        assert_eq!(swept(&mut sidebar, area, (10, 6), (11, 7)), Asked::Nothing);
+        assert_eq!(swept(&mut sidebar, area, (12, 6), (13, 6)), api());
+        assert_eq!(swept(&mut sidebar, area, (12, 6), (11, 6)), api());
+        assert_eq!(swept(&mut sidebar, area, (12, 6), (14, 6)), copied("-i-"));
+        assert_eq!(swept(&mut sidebar, area, (12, 6), (13, 7)), Asked::Nothing);
     }
 
     #[test]
@@ -25723,17 +25819,17 @@ mod tests {
         let area = Rect::new(0, 0, 32, 26);
         let (listed, _) = drawn_rows(&mut sidebar);
         let left = MouseButton::Left;
-        sidebar.mouse_rows(mouse(MouseEventKind::Down(left), 3, 4), area, test_wall());
-        sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 6, 4), area, test_wall());
+        sidebar.mouse_rows(mouse(MouseEventKind::Down(left), 5, 4), area, test_wall());
+        sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 8, 4), area, test_wall());
         assert_eq!(
-            sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 7, 5), area, test_wall()),
+            sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 9, 5), area, test_wall()),
             Asked::Nothing
         );
-        let up = sidebar.mouse_rows(mouse(MouseEventKind::Up(left), 7, 5), area, test_wall());
-        assert_eq!(up, copied("bipa\n ▾ \u{e725} Tab"));
+        let up = sidebar.mouse_rows(mouse(MouseEventKind::Up(left), 9, 5), area, test_wall());
+        assert_eq!(up, copied("bipa\n   ▾ \u{e725} Tab"));
         assert_eq!(drawn_rows(&mut sidebar).0, listed);
 
-        assert_eq!(swept(&mut sidebar, area, (3, 4), (6, 4)), copied("bipa"));
+        assert_eq!(swept(&mut sidebar, area, (5, 4), (8, 4)), copied("bipa"));
         assert_eq!(drawn_rows(&mut sidebar).0, listed);
 
         sidebar.mouse_rows(mouse(MouseEventKind::Down(left), 10, 12), area, test_wall());
@@ -25753,12 +25849,12 @@ mod tests {
         let mut sidebar = searched();
         let area = Rect::new(0, 0, 32, 26);
         assert_eq!(reversed(&framed(&mut sidebar, area)), []);
-        dragged(&mut sidebar, area, (7, 6), (9, 6));
-        let cells = [(7, 6), (8, 6), (9, 6)];
+        dragged(&mut sidebar, area, (9, 6), (11, 6));
+        let cells = [(9, 6), (10, 6), (11, 6)];
         assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
 
         let up = sidebar.mouse_rows(
-            mouse(MouseEventKind::Up(MouseButton::Left), 9, 6),
+            mouse(MouseEventKind::Up(MouseButton::Left), 11, 6),
             area,
             test_wall(),
         );
@@ -25823,7 +25919,7 @@ mod tests {
             let mut sidebar = searched();
             noted(&mut sidebar, "first");
             framed(&mut sidebar, area);
-            assert_eq!(swept(&mut sidebar, area, (7, 6), (9, 6)), copied("a-p"));
+            assert_eq!(swept(&mut sidebar, area, (9, 6), (11, 6)), copied("a-p"));
             moved(&mut sidebar);
             assert_eq!(reversed(&framed(&mut sidebar, area)), [], "case {case}");
         }
@@ -25835,8 +25931,8 @@ mod tests {
         let mut sidebar = searched();
         noted(&mut sidebar, "first");
         framed(&mut sidebar, area);
-        assert_eq!(swept(&mut sidebar, area, (7, 6), (9, 6)), copied("a-p"));
-        let cells = [(7, 6), (8, 6), (9, 6)];
+        assert_eq!(swept(&mut sidebar, area, (9, 6), (11, 6)), copied("a-p"));
+        let cells = [(9, 6), (10, 6), (11, 6)];
         let now = moment(160_000);
         sidebar.copied(&Copied::text(&excerpt("a-p")));
         assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
@@ -25925,13 +26021,13 @@ mod tests {
         let area = Rect::new(0, 0, 24, 14);
         framed(&mut sidebar, area);
         for (line, from, whole) in [
-            (2, 5, long.to_owned()),
-            (4, 3, long.to_owned()),
-            (6, 7, long.to_owned()),
-            (7, 7, long.to_owned()),
+            (2, 7, long.to_owned()),
+            (4, 5, long.to_owned()),
+            (6, 9, long.to_owned()),
+            (7, 9, long.to_owned()),
             (
                 9,
-                5,
+                7,
                 "me@a-host-too-long-for-the-sidebar · unreachable 1m".to_owned(),
             ),
         ] {
@@ -25940,11 +26036,11 @@ mod tests {
                 copied(&whole)
             );
         }
-        assert_eq!(swept(&mut sidebar, area, (7, 7), (11, 7)), copied("a-tex"));
+        assert_eq!(swept(&mut sidebar, area, (9, 7), (13, 7)), copied("a-tex"));
 
         sidebar.mouse_rows(mouse(MouseEventKind::ScrollDown, 7, 5), area, test_wall());
         framed(&mut sidebar, area);
-        assert_eq!(swept(&mut sidebar, area, (7, 4), (22, 4)), copied(long));
+        assert_eq!(swept(&mut sidebar, area, (9, 4), (22, 4)), copied(long));
     }
 
     #[test]
@@ -25957,7 +26053,7 @@ mod tests {
         ));
         let area = Rect::new(0, 0, 24, 14);
         framed(&mut sidebar, area);
-        assert_eq!(swept(&mut sidebar, area, (7, 6), (22, 6)), copied(long));
+        assert_eq!(swept(&mut sidebar, area, (9, 6), (22, 6)), copied(long));
     }
 
     #[test]
@@ -25971,7 +26067,7 @@ mod tests {
         let area = Rect::new(0, 0, 24, 14);
         framed(&mut sidebar, area);
         let whole = "make a-target-too-long-for-the-sidebarecho[201~end";
-        assert_eq!(swept(&mut sidebar, area, (7, 6), (22, 6)), copied(whole));
+        assert_eq!(swept(&mut sidebar, area, (9, 6), (22, 6)), copied(whole));
     }
 
     #[test]
@@ -25979,7 +26075,7 @@ mod tests {
         let mut sidebar = searched();
         let area = Rect::new(0, 0, 32, 8);
         let first = |sidebar: &mut Sidebar| screen(sidebar, true, 32, 8)[HEADER].clone();
-        assert_eq!(first(&mut sidebar), " ▾ \u{f108} MAC");
+        assert_eq!(first(&mut sidebar), "   ▾ \u{f108} MAC");
         let left = MouseButton::Left;
         sidebar.mouse_rows(mouse(MouseEventKind::Down(left), 10, 4), area, test_wall());
         sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 10, 6), area, test_wall());
@@ -25998,14 +26094,18 @@ mod tests {
         let lifted = [
             "",
             "",
-            " \u{f07c} notes",
-            " ▾ \u{e725} Tab #1",
-            "     \u{e795} me/Documents",
+            "   \u{f07c} notes",
+            "   ▾ \u{e725} Tab #1",
+            "       \u{e795} me/Documents",
         ];
         assert_eq!(firsts[..5], lifted, "one line a SCROLL");
-        assert_eq!(firsts[13..15], ["", " \u{f07c} bipa"], "bipa carried along");
+        assert_eq!(
+            firsts[13..15],
+            ["", "▸  \u{f07c} bipa"],
+            "bipa carried along"
+        );
         assert!(!end, "it stops at the last row");
-        assert_eq!(tick(&mut sidebar, 1260), "       a-p-i-x");
+        assert_eq!(tick(&mut sidebar, 1260), "▸        a-p-i-x");
     }
 
     fn remote(destination: &str, reached: Reached) -> api::Remote {
@@ -26082,25 +26182,25 @@ mod tests {
             [
                 " ☾ lune  2 projects         ◈1",
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
-                " ▾ \u{f108} MAC",
+                "   ▾ \u{f108} MAC",
                 "",
-                " \u{f07c} main",
-                " ▾ \u{e725} Tab #1",
-                "     \u{e795} w/a",
+                "   \u{f07c} main",
+                "   ▾ \u{e725} Tab #1",
+                "       \u{e795} w/a",
                 "",
-                " ▾ \u{f108} NIXOS                  ◈1",
+                "   ▾ \u{f108} NIXOS                ◈1",
                 "",
-                " \u{f07c} main                     ◈1",
-                " ▾ \u{e725} Tab #1                 ◈1",
-                "▌  ◈ \u{ec82} fix                  1m",
+                "   \u{f07c} main                   ◈1",
+                "   ▾ \u{e725} Tab #1               ◈1",
+                "  ▌  ◈ \u{ec82} fix                1m",
                 "",
-                " ▸ \u{f108} ME@VPS · unreachable   1m",
+                "   ▸ \u{f108} ME@VPS · unreachable 1m",
                 "",
-                " ▸ \u{f108} PI · reaching…",
+                "   ▸ \u{f108} PI · reaching…",
             ]
         );
         let buffer = drawn(&mut sidebar, false, 32, 17);
-        let dim = |y: u16| buffer[(3, y)].modifier.contains(Modifier::DIM);
+        let dim = |y: u16| buffer[(5, y)].modifier.contains(Modifier::DIM);
         assert_eq!((dim(8), dim(14)), (false, true));
     }
 
@@ -26121,9 +26221,9 @@ mod tests {
         assert_eq!(
             lines[6..9],
             [
-                "     \u{e795} w/a",
+                "▸      \u{e795} w/a",
                 "",
-                " ▾ \u{f108} NIXOS                  ◈1"
+                "   ▾ \u{f108} NIXOS                ◈1"
             ]
         );
         for column in [1, 10] {
@@ -26189,17 +26289,17 @@ mod tests {
         assert!(sidebar.folds.contains(Fold::Machine(&nixos_machine)));
         assert_eq!(sidebar.lit_spot().cloned(), Some(header.clone()));
         let folded = [
-            " ▾ \u{f108} MAC",
+            "   ▾ \u{f108} MAC",
             "",
-            " \u{f07c} main",
-            " ▾ \u{e725} Tab #1",
-            "     \u{e795} w/a",
+            "   \u{f07c} main",
+            "   ▾ \u{e725} Tab #1",
+            "       \u{e795} w/a",
             "",
-            " ▸ \u{f108} NIXOS                  ◈1",
+            "   ▸ \u{f108} NIXOS                ◈1",
             "",
-            " ▸ \u{f108} ME@VPS · unreachable   1m",
+            "   ▸ \u{f108} ME@VPS · unreachable 1m",
             "",
-            " ▸ \u{f108} PI · reaching…",
+            "   ▸ \u{f108} PI · reaching…",
         ];
         assert_eq!(screen(&mut sidebar, false, 32, 14)[2..13], folded);
         assert!(
@@ -26221,9 +26321,9 @@ mod tests {
         assert_eq!(click(&mut sidebar, 20, 2, area), Asked::Take);
         assert!(sidebar.folds.contains(Fold::Machine(&Machine::Local)));
         let lines = screen(&mut sidebar, false, 32, 14);
-        assert_eq!(lines[2], " ▸ \u{f108} MAC");
+        assert_eq!(lines[2], "   ▸ \u{f108} MAC");
         assert_eq!(lines[3], "");
-        assert_eq!(lines[4], " ▾ \u{f108} NIXOS                  ◈1");
+        assert_eq!(lines[4], "   ▾ \u{f108} NIXOS                ◈1");
 
         let vps = Machine::Remote("me@vps".parse().unwrap());
         sidebar.light(Spot::Machine(vps.clone()));
@@ -26260,9 +26360,9 @@ mod tests {
         assert_eq!(folded(&sidebar), [false, false]);
         sidebar.hear(machines());
         let lines = screen(&mut sidebar, false, 32, 14);
-        assert_eq!(lines[2], " ▾ \u{f108} MAC");
+        assert_eq!(lines[2], "   ▾ \u{f108} MAC");
         assert_eq!(lines[7], "");
-        assert_eq!(lines[8], " ▾ \u{f108} NIXOS                  ◈1");
+        assert_eq!(lines[8], "   ▾ \u{f108} NIXOS                ◈1");
     }
 
     #[test]
@@ -26275,7 +26375,7 @@ mod tests {
         assert!(!sidebar.folds.contains(Fold::Machine(&Machine::Local)));
         sidebar.hear(host(vec![session("x", 10, Vec::new())], Vec::new()));
         let lines = screen(&mut sidebar, false, 32, 6);
-        assert_eq!(lines[2..5], [" ▾ \u{f108} MAC", "", " \u{f07c} x"]);
+        assert_eq!(lines[2..5], ["   ▾ \u{f108} MAC", "", "   \u{f07c} x"]);
     }
 
     #[test]
@@ -26664,12 +26764,12 @@ mod tests {
         assert!(sidebar.open().is_none());
 
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[12], "  •✓ \u{ec82} fix                  1m");
+        assert_eq!(lines[12], "▸   •✓ \u{ec82} fix                1m");
         assert_eq!(click(&mut sidebar, 10, 12, area), show_there);
 
         type_in(&mut sidebar, "u");
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[12], "   ● \u{ec82} fix                  1m");
+        assert_eq!(lines[12], "▸    ● \u{ec82} fix                1m");
 
         assert_eq!(
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall()),
@@ -27261,7 +27361,10 @@ mod tests {
         host.remotes[1] = remote("me@mac", Reached::Here(()));
         sidebar.hear(host);
         let lines = screen(&mut sidebar, false, 32, 16);
-        assert_eq!(lines[14], " ▸ \u{f108} ME@MAC · this machine", "{lines:?}");
+        assert_eq!(
+            lines[14], "   ▸ \u{f108} ME@MAC · this machine",
+            "{lines:?}"
+        );
         let said = format!("me@mac: {}", luned::THIS_MACHINE);
         let toasts = toasted(&sidebar);
         assert!(toasts.contains(&(Level::Info, said)), "{toasts:?}");
@@ -27281,7 +27384,7 @@ mod tests {
         let lines = screen(&mut sidebar, false, 32, 18);
         let headers = lines
             .iter()
-            .filter(|line| line.starts_with(" ▾ \u{f108} NIXOS"))
+            .filter(|line| line.starts_with("   ▾ \u{f108} NIXOS"))
             .count();
         assert_eq!(headers, 1);
         assert!(!lines.iter().any(|line| line.contains("ProxyCommand")));
@@ -27562,7 +27665,13 @@ mod tests {
     fn projects_shown(sidebar: &mut Sidebar) -> Vec<String> {
         let rows = rows_shown(sidebar).into_iter();
         let lead = format!(" {} ", icons::PROJECT);
-        let names = rows.filter_map(|row| Some(row.strip_prefix(lead.as_str())?.to_owned()));
+        let names = rows.filter_map(|row| {
+            let trimmed = row
+                .strip_prefix("▸ ")
+                .or_else(|| row.strip_prefix("▹ "))
+                .or_else(|| row.strip_prefix("  "))?;
+            Some(trimmed.strip_prefix(lead.as_str())?.to_owned())
+        });
         names.collect()
     }
 
@@ -27859,7 +27968,7 @@ mod tests {
                 .unwrap();
             u16::try_from(at).unwrap()
         };
-        let (dev, first) = (row(" \u{f07c} dev"), row(" ▾ \u{f108} NIXOS") + 2);
+        let (dev, first) = (row("   \u{f07c} dev"), row("   ▾ \u{f108} NIXOS") + 2);
         let left = MouseButton::Left;
         sidebar.mouse_rows(
             mouse(MouseEventKind::Down(left), 10, dev),
@@ -27910,11 +28019,11 @@ mod tests {
         assert_eq!(
             lines[HEADER..HEADER + 5],
             [
-                " ▾ \u{f108} NIXOS                  ◈1",
+                "   ▾ \u{f108} NIXOS                ◈1",
                 "",
-                " \u{f07c} main                     ◈1",
-                " ▾ \u{e725} Tab #1                 ◈1",
-                "▌  ◈ \u{ec82} fix                  1m",
+                "   \u{f07c} main                   ◈1",
+                "   ▾ \u{e725} Tab #1               ◈1",
+                "▸ ▌  ◈ \u{ec82} fix                1m",
             ]
         );
         assert_eq!(lines[HEADER + 5], "");
@@ -27953,15 +28062,15 @@ mod tests {
             remotes: remotes.to_vec(),
             ..host(Vec::new(), Vec::new())
         });
-        let lines = screen(&mut sidebar, false, 32, 8);
+        let lines = screen(&mut sidebar, false, 34, 8);
         assert_eq!(
             lines[HEADER..HEADER + 5],
             [
-                " ▸ \u{f108} Mac-176357… · no projects",
+                "   ▸ \u{f108} Mac-176357… · no projects",
                 "",
-                " ▸ \u{f108} LORENZO@NIXOS · unrea… 1m",
+                "   ▸ \u{f108} LORENZO@NIXOS · unrea… 1m",
                 "",
-                " ▸ \u{f108} ME@VPS-FRANKFURT · un… 1m",
+                "   ▸ \u{f108} ME@VPS-FRANKFURT · un… 1m",
             ]
         );
     }
@@ -27983,13 +28092,13 @@ mod tests {
             }
         };
         let row = |sidebar: &mut Sidebar| screen(sidebar, false, 32, 10)[8].clone();
-        let seen = "   ● \u{ec82} fix                  1m";
-        let new = "  •✓ \u{ec82} fix                  1m";
+        let seen = "     ● \u{ec82} fix                1m";
+        let new = "    •✓ \u{ec82} fix                1m";
         sidebar.hear(reached(true));
         assert_eq!(row(&mut sidebar), new);
         let empty = screen(&mut sidebar, false, 32, 10)[2].clone();
         assert_eq!(
-            empty, " ▸ \u{f108} MAC · no projects",
+            empty, "   ▸ \u{f108} MAC · no projects",
             "a machine with none is one row"
         );
         sidebar.focus(Keys::Sidebar, test_wall());
@@ -28033,7 +28142,7 @@ mod tests {
         tick(&mut sidebar, 173_000);
         tick(&mut sidebar, 183_000);
         sidebar.hear(unreached(own_idle_agent()));
-        let new = "  •✓ \u{ec82} fold                 1m";
+        let new = "    •✓ \u{ec82} fold               1m";
         assert_eq!(agent_row(&mut sidebar, moment(183_500), true), new);
     }
 
@@ -28195,22 +28304,22 @@ mod tests {
         sidebar.hear(error_host);
         let s = |view| own_view_of("s", 1, view);
         sit(&mut sidebar, &s(3));
-        let unseen = "  •✗ \u{ec82} fold                 1m";
+        let unseen = "    •✗ \u{ec82} fold               1m";
         assert_eq!(agent_row(&mut sidebar, moment(160_000), true), unseen);
         let label =
-            |sidebar: &mut Sidebar, now| painted(&drawn_at(sidebar, false, 32, 10, now), 7, 6);
+            |sidebar: &mut Sidebar, now| painted(&drawn_at(sidebar, false, 32, 10, now), 9, 6);
         assert_eq!(
             label(&mut sidebar, moment(160_000)),
             Painted::bold(moonlight::RED)
         );
 
         sit(&mut sidebar, &s(1));
-        let here = "▌  ✗ \u{ec82} fold                 1m";
+        let here = "▹ ▌  ✗ \u{ec82} fold               1m";
         assert_eq!(agent_row(&mut sidebar, moment(161_000), true), here);
         agent_row(&mut sidebar, moment(162_000), true);
 
         sit(&mut sidebar, &s(3));
-        let seen = "   ✗ \u{ec82} fold                 1m";
+        let seen = "     ✗ \u{ec82} fold               1m";
         assert_eq!(agent_row(&mut sidebar, moment(163_000), true), seen);
         assert!(label(&mut sidebar, moment(163_000)).dim);
     }
@@ -28499,12 +28608,12 @@ mod tests {
             sidebar.draw(&mut buffer, framed, moment(160_300).system).1
         };
         assert!(
-            !paint_rows(&mut narrow, 4, 8).spinning(),
-            "width 3 clips Row::View mark at col 3, so cadence does not spin"
+            !paint_rows(&mut narrow, 6, 8).spinning(),
+            "width 5 clips Row::View mark at col 5, so cadence does not spin"
         );
         assert!(
-            paint_rows(&mut narrow, 5, 8).spinning(),
-            "width 4 shows Row::View mark at col 3, so cadence spins"
+            paint_rows(&mut narrow, 7, 8).spinning(),
+            "width 6 shows Row::View mark at col 5, so cadence spins"
         );
 
         let mut note_narrow = fresh();
@@ -30063,7 +30172,7 @@ mod tests {
         assert!(
             drawn
                 .iter()
-                .any(|line| line.starts_with(&format!(" {docs_key} docs"))),
+                .any(|line| line.starts_with(&format!("   {docs_key} docs"))),
             "the label sits in the project's gutter: {drawn:?}"
         );
 
@@ -30507,7 +30616,7 @@ mod tests {
             .find(|line| line.contains("Diff"))
             .unwrap();
         assert!(
-            seated_diff.starts_with(HERE_MARK),
+            seated_diff.starts_with(&format!("  {HERE_MARK}")),
             "focused review row carries the here mark: {seated_diff:?}"
         );
 
@@ -32138,7 +32247,7 @@ mod tests {
 
         let open_row = screen(&mut sidebar, false, 32, 12)[4].clone();
         assert_eq!(
-            open_row, " \u{f07c} s                        ◈1",
+            open_row, "   \u{f07c} s                      ◈1",
             "an unfolded project keeps only its waiting count"
         );
 
@@ -32146,7 +32255,7 @@ mod tests {
         sidebar.rebuild(test_wall());
         let (lines, _) = seen_at(&mut sidebar, false, 32, 8, moment(160_300));
         assert_eq!(
-            lines[4], " \u{f07b} s                  ◈1 •3 ⠸2",
+            lines[4], "   \u{f07b} s                ◈1 •3 ⠸2",
             "a folded project sums waiting, unread and busy across its worktrees"
         );
         let buffer = drawn_at(&mut sidebar, false, 32, 8, moment(160_300));
@@ -32766,7 +32875,7 @@ mod tests {
         assert_eq!(
             listed,
             [
-                format!("{} Main · Orchestrator", icons::ORCHESTRATOR),
+                format!("▸  {} Main · Orchestrator", icons::ORCHESTRATOR),
                 format!("{} lune", icons::ORCHESTRATOR),
                 format!("{} garimpo •", icons::ORCHESTRATOR)
             ]
@@ -32999,8 +33108,8 @@ mod tests {
         let mut sidebar = fresh();
         sidebar.hear(host);
         sidebar.focus(Keys::Sidebar, test_wall());
-        let rows = rows_shown(&mut sidebar);
-        let pinned: Vec<_> = rows
+        let rows = screen(&mut sidebar, true, 36, 28);
+        let pinned: Vec<_> = rows[HEADER..]
             .iter()
             .filter(|row| row.contains(icons::ORCHESTRATOR))
             .collect();
@@ -33579,7 +33688,7 @@ mod tests {
         sidebar.hear(host(Vec::new(), Vec::new()));
         assert!(sidebar.knows_of_no_projects());
 
-        let bare = format!(" ▸ \u{f108} MAC · {NO_PROJECTS}");
+        let bare = format!("   ▸ \u{f108} MAC · {NO_PROJECTS}");
         let shortcut = menu::spelled(Action::Projects, Origin::Sidebar);
         let hinted = format!("{bare} · {shortcut} to open");
         let (margin, border) = (1, 1);
