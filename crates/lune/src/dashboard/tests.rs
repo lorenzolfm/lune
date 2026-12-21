@@ -2105,6 +2105,70 @@ fn resolve_follows_a_need_across_refreshes_and_requires_a_visible_selection() {
 }
 
 #[test]
+fn dashboard_shows_only_valid_open_pull_details() {
+    use luned::api::{self, pull_request};
+
+    let open = |mergeability| {
+        pull_request::Detail::Open(pull_request::Open {
+            draft: true,
+            checks: None,
+            mergeability,
+        })
+    };
+    #[expect(
+        deprecated,
+        reason = "obsolete checks must not fill in missing open checks"
+    )]
+    let pull = api::PullRequest {
+        dir: "/w/repo".to_owned(),
+        url: "https://github.com/o/r/pull/7".to_owned(),
+        detail: Some(open(api::Mergeability::Conflicting.into())),
+        checks: Some(api::Checks {
+            failed: 1,
+            ..api::Checks::default()
+        }),
+        ..api::PullRequest::default()
+    };
+    let host = api::Host {
+        projects: Some(api::Projects {
+            held: Some(api::projects::Held::Kept(api::projects::Kept::default())),
+        }),
+        pull_requests: vec![
+            api::PullRequest {
+                detail: Some(open(99)),
+                ..pull.clone()
+            },
+            api::PullRequest {
+                url: String::new(),
+                ..pull.clone()
+            },
+            api::PullRequest {
+                detail: None,
+                ..pull.clone()
+            },
+            api::PullRequest {
+                detail: Some(pull_request::Detail::Merged(())),
+                ..pull.clone()
+            },
+            pull,
+        ],
+        ..api::Host::default()
+    };
+    let projected = crate::projected::Projected::adapted(&host).unwrap();
+    let work = Work::of(&host, &projected, "here");
+    assert_eq!(
+        work.machines[0].pulls,
+        [PullLine {
+            number: "#7".to_owned(),
+            spot: None,
+            draft: true,
+            conflicting: true,
+            checks: Checks::default(),
+        }]
+    );
+}
+
+#[test]
 fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() {
     let main_orch = luned::api::Terminal {
         id: 11,

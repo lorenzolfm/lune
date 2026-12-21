@@ -8,7 +8,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_domain::rows::{self, FlowRow};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
-use lune_protocol::github::Mergeability;
+use lune_protocol::github::{PullRequest, State as PullState};
 use lune_protocol::telemetry::{self, AgentUsage, UsageWindow, UsedPermille};
 use luned::api::{self, Host};
 use luned::hardware::Use;
@@ -446,13 +446,21 @@ fn machine_work(
         .pulls
         .iter()
         .filter_map(|pull| {
-            let (draft, conflicting, checks) = pull_open(pull)?;
+            let parsed = PullRequest::of_api(pull)?;
+            let PullState::Open { draft, checks, .. } = parsed.state else {
+                return None;
+            };
+            let checks = checks.unwrap_or_default();
             Some(PullLine {
-                number: pull_number(&pull.url),
+                number: format!("#{}", parsed.number().get()),
                 spot: spot_of_folder(&pull.dir),
                 draft,
-                conflicting,
-                checks,
+                conflicting: parsed.has_conflicts(),
+                checks: Checks {
+                    pending: checks.pending,
+                    failed: checks.failed,
+                    passed: checks.passed,
+                },
             })
         })
         .collect();
@@ -622,25 +630,6 @@ fn flow_line(
         since: flow.since,
         jump,
     }
-}
-
-fn pull_open(pull: &api::PullRequest) -> Option<(bool, bool, Checks)> {
-    let Some(api::pull_request::Detail::Open(open)) = &pull.detail else {
-        return None;
-    };
-    let conflicting = Mergeability::of_api(open.mergeability)
-        .ok()
-        .flatten()
-        .is_some_and(Mergeability::is_conflicting);
-    let checks = open
-        .checks
-        .as_ref()
-        .map_or_else(Checks::default, |said| Checks {
-            pending: said.pending,
-            failed: said.failed,
-            passed: said.passed,
-        });
-    Some((open.draft, conflicting, checks))
 }
 
 fn pull_number(url: &str) -> String {

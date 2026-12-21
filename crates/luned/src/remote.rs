@@ -1029,6 +1029,15 @@ fn sanitize_remote_host(
             .collect();
         clean.sort_by(|(a, _), (b, _)| a.cmp(b));
         host.pull_requests = clean.into_iter().map(|(_, pull)| pull).collect();
+    } else {
+        #[expect(
+            deprecated,
+            reason = "strip obsolete fields before relaying remote snapshots"
+        )]
+        for pull in &mut host.pull_requests {
+            pull.state = api::PullRequestState::Unspecified.into();
+            pull.checks = None;
+        }
     }
     let parsed = ParsedIssues::of_api(&host.issues);
     if let Some(why) = parsed.anomalies() {
@@ -1040,6 +1049,15 @@ fn sanitize_remote_host(
             .collect();
         clean.sort_by(|(a, _), (b, _)| a.cmp(b));
         host.issues = clean.into_iter().map(|(_, issue)| issue).collect();
+    } else {
+        #[expect(
+            deprecated,
+            reason = "strip obsolete fields before relaying remote snapshots"
+        )]
+        for issue in &mut host.issues {
+            issue.url = String::new();
+            issue.state = api::IssueState::Unspecified.into();
+        }
     }
     let parsed = ParsedGitStatuses::of_api(&host.git_statuses);
     if let Some(why) = parsed.anomalies() {
@@ -1859,6 +1877,44 @@ mod tests {
         let secs: Vec<u64> = (1..=9).map(|failures| again(failures).as_secs()).collect();
         assert_eq!(secs, [0, 1, 2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(again(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn remote_host_sanitization_only_relays_canonical_github_fields() {
+        use lune_protocol::github::{
+            GitHubIssuePage, Issue, IssueState, Others, PullPage, PullRequest, State,
+        };
+
+        let pull = PullRequest {
+            page: PullPage::parse("https://github.com/o/r/pull/1").unwrap(),
+            state: State::Merged,
+            stale: true,
+        }
+        .to_api("/a");
+        let issue = Issue::github(
+            GitHubIssuePage::parse("https://github.com/o/r/issues/2").unwrap(),
+            IssueState::Open,
+            Others::NONE,
+        )
+        .to_api("/a");
+        #[expect(deprecated, reason = "a remote can still send obsolete fields")]
+        let mut host = api::remote::Host {
+            pull_requests: vec![api::PullRequest {
+                state: api::PullRequestState::Open.into(),
+                checks: Some(api::Checks::default()),
+                ..pull.clone()
+            }],
+            issues: vec![api::Issue {
+                url: "https://github.com/o/r/issues/3".to_owned(),
+                state: api::IssueState::Closed.into(),
+                ..issue.clone()
+            }],
+            ..api::remote::Host::default()
+        };
+        let destination: Destination = "nixos".parse().unwrap();
+        sanitize_remote_host(&destination, &mut host, &mut Troubles::default());
+        assert_eq!(host.pull_requests, [pull]);
+        assert_eq!(host.issues, [issue]);
     }
 
     #[test]
