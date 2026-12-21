@@ -37,7 +37,7 @@ struct FlowControlTarget: Equatable {
         project = entry.project.id
         worktreeName = entry.worktreeName
         flow = entry.flow
-        expectedTerminal = .exact(entry.terminal)
+        expectedTerminal = .exact(entry.terminal?.key)
     }
 
     init(seat: ProjectSeat, worktree: Worktree, flow: Flow) {
@@ -55,7 +55,7 @@ struct FlowControlTarget: Equatable {
         return current.project.id == project
             && current.flow == flow
             && current.flow.controls.contains(control)
-            && expectedTerminal.matches(current.terminal)
+            && expectedTerminal.matches(current.terminal?.key)
     }
 }
 

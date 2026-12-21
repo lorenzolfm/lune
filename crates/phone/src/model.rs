@@ -219,7 +219,13 @@ pub struct FlowEntry {
     pub worktree: u64,
     pub worktree_name: String,
     pub flow: Flow,
-    pub terminal: Option<Arc<TerminalKey>>,
+    pub terminal: Option<FlowTerminal>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct FlowTerminal {
+    pub key: Arc<TerminalKey>,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -437,6 +443,7 @@ pub struct View {
     pub folder: String,
     pub stamp: Option<Stamp>,
     pub orchestrator: Option<Orchestrator>,
+    pub ship_log: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -595,6 +602,20 @@ impl View {
             | Found::Unread { .. }
             | Found::Untold => None,
         }
+    }
+
+    fn title_or<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if let Some(orchestrator) = &self.orchestrator {
+            return match orchestrator.role {
+                OrchestratorRole::Main => "Main orchestrator",
+                OrchestratorRole::Project => "Orchestrator",
+            };
+        }
+        self.name
+            .as_deref()
+            .or(self.topic.as_deref())
+            .or(self.command.as_deref())
+            .unwrap_or(fallback)
     }
 }
 
@@ -993,6 +1014,40 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
     resolved
 }
 
+const LEGACY_SHIP_LOG_NAME: &str = "Ship log";
+
+fn flow_terminal(worktree: &Worktree, flow: &Flow) -> Option<FlowTerminal> {
+    let mut has_log_metadata = false;
+    let mut log = None;
+    let mut legacy = None;
+    let mut active = None;
+    for view in &worktree.views {
+        has_log_metadata |= view.ship_log.is_some();
+        let Some(key) = view.key() else {
+            continue;
+        };
+        if flow.active_view == Some(view.id) {
+            active = Some((view, key));
+            break;
+        }
+        match view.ship_log {
+            Some(true) => {
+                log.get_or_insert((view, key));
+            }
+            None if view.name.as_deref() == Some(LEGACY_SHIP_LOG_NAME) => {
+                legacy.get_or_insert((view, key));
+            }
+            Some(false) | None => {}
+        }
+    }
+    let fallback = if has_log_metadata { log } else { legacy };
+    let (view, key) = active.or(fallback)?;
+    Some(FlowTerminal {
+        key: key.clone(),
+        title: view.title_or(&worktree.name).to_owned(),
+    })
+}
+
 fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
     let Held::Kept { projects } = &machine.held else {
         return Vec::new();
@@ -1003,16 +1058,9 @@ fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
             let WorktreeFlow::Active { flow } = &worktree.flow else {
                 continue;
             };
-            let terminal = flow.active_view.and_then(|id| {
-                worktree
-                    .views
-                    .iter()
-                    .find(|view| view.id == id)?
-                    .key()
-                    .cloned()
-            });
-            if let Some(key) = &terminal {
-                assert_eq!(key.machine_name(), machine.name);
+            let terminal = flow_terminal(worktree, flow);
+            if let Some(target) = &terminal {
+                assert_eq!(target.key.machine_name(), machine.name);
             }
             flows.push(FlowEntry {
                 machine: machine.name.clone(),
@@ -1501,6 +1549,7 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
         folder: view.folder.clone(),
         stamp,
         orchestrator,
+        ship_log: view.ship_log,
     }
 }
 
@@ -2114,7 +2163,10 @@ mod tests {
     #[test]
     fn a_flow_opens_only_its_active_view_using_the_displayed_machine_name() {
         let mut tree = worktree_with(5, "fix", 11);
+        tree.terminals[0].ship_log = Some(true);
+        tree.terminals[0].name = Some("Ship log".to_owned());
         tree.terminals.extend(worktree_with(5, "fix", 9).terminals);
+        tree.terminals[1].name = Some("claude".to_owned());
         tree.flow = Some(paused(5));
         let host = api::Host {
             remotes: vec![api::Remote {
@@ -2147,10 +2199,152 @@ mod tests {
         assert_eq!(entry.machine, "desk");
         assert_eq!(entry.flow.active_view, Some(109));
         assert_eq!(entry.flow.progress, "2/4 illegal-states · paused");
-        assert_eq!(
-            entry.terminal.as_ref(),
-            Some(&TerminalKey::of("desk", &key(9)).unwrap())
-        );
+        let target = entry.terminal.as_ref().unwrap();
+        assert_eq!(target.key, TerminalKey::of("desk", &key(9)).unwrap());
+        assert_eq!(target.title, "claude");
+    }
+
+    #[test]
+    fn a_flow_falls_back_to_its_persistent_ship_log_when_active_view_is_absent_or_unmatched() {
+        let mut ship_log_term = on(11, None);
+        ship_log_term.ship_log = Some(true);
+        ship_log_term.name = Some("Ship log".to_owned());
+        let mut tree = worktree_with(5, "fix", 7);
+        tree.terminals[0].ship_log = Some(false);
+        tree.terminals.push(ship_log_term);
+
+        for (active_view, status, landing) in [
+            (None, api::flow_summary::Status::Queued(()), false),
+            (None, api::flow_summary::Status::Running(()), true),
+            (None, api::flow_summary::Status::ConfirmMerge(()), false),
+            (None, api::flow_summary::Status::Merged(()), false),
+            (
+                None,
+                api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                    reason: api::FlowPauseReason::DirtyTree.into(),
+                    taken_over: false,
+                    notice_dismissed: false,
+                }),
+                false,
+            ),
+            (Some(999), api::flow_summary::Status::Running(()), false),
+        ] {
+            let mut case_tree = tree.clone();
+            case_tree.flow = Some(api::FlowSummary {
+                active_view,
+                status: Some(status),
+                landing,
+                ..paused(5)
+            });
+            let host = api::Host {
+                projects: Some(kept(vec![clone_of(vec![case_tree])])),
+                ..api::Host::default()
+            };
+            let model = told("nixos", &host);
+            let Held::Kept { projects } = here(&model) else {
+                panic!("the projects are kept");
+            };
+            let views = &projects[0].holds.worktrees()[0].views;
+            assert_eq!(views[0].ship_log, Some(false));
+            assert_eq!(views[1].ship_log, Some(true));
+
+            let entry = &model.flows[0];
+            let target = entry.terminal.as_ref().unwrap();
+            assert_eq!(target.key, TerminalKey::of("nixos", &key(11)).unwrap());
+            assert_eq!(target.title, "Ship log");
+        }
+    }
+
+    #[test]
+    fn a_flow_falls_back_to_legacy_ship_log_name_only_without_explicit_ship_log_views() {
+        let mut legacy = on(12, None);
+        legacy.name = Some("Ship log".to_owned());
+        let mut tree = worktree_with(5, "fix", 7);
+        tree.terminals.push(legacy.clone());
+        tree.flow = Some(api::FlowSummary {
+            active_view: None,
+            status: Some(api::flow_summary::Status::Queued(())),
+            ..paused(5)
+        });
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![tree])])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let entry = &model.flows[0];
+        let target = entry.terminal.as_ref().unwrap();
+        assert_eq!(target.key, TerminalKey::of("nixos", &key(12)).unwrap());
+        assert_eq!(target.title, "Ship log");
+
+        let lost_ship_log = api::Terminal {
+            id: 113,
+            folder: "/w/lune/fix".to_owned(),
+            name: Some("Ship log".to_owned()),
+            state: Some(terminal::State::StateLost(())),
+            ship_log: Some(true),
+            ..api::Terminal::default()
+        };
+        let mut tree_with_lost = worktree_with(5, "fix", 7);
+        tree_with_lost.terminals.push(lost_ship_log);
+        tree_with_lost.terminals.push(legacy);
+        tree_with_lost.flow = Some(api::FlowSummary {
+            active_view: None,
+            status: Some(api::flow_summary::Status::Queued(())),
+            ..paused(5)
+        });
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![tree_with_lost])])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let entry = &model.flows[0];
+        assert!(entry.terminal.is_none());
+    }
+
+    #[test]
+    fn a_named_terminal_cannot_override_an_explicit_non_log_marker() {
+        let mut tree = worktree_with(5, "fix", 7);
+        tree.terminals[0].name = Some("Ship log".to_owned());
+        tree.terminals[0].ship_log = Some(false);
+        tree.flow = Some(api::FlowSummary {
+            active_view: None,
+            ..paused(5)
+        });
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![tree])])),
+            ..api::Host::default()
+        };
+        assert!(told("nixos", &host).flows[0].terminal.is_none());
+    }
+
+    #[test]
+    fn a_flow_with_no_active_or_ship_log_terminal_has_no_terminal_and_uses_worktree_name_for_unnamed_views()
+     {
+        let mut unnamed_tree = worktree_with(5, "fix", 9);
+        unnamed_tree.flow = Some(paused(5));
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![unnamed_tree])])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let entry = &model.flows[0];
+        let target = entry.terminal.as_ref().unwrap();
+        assert_eq!(target.key, TerminalKey::of("nixos", &key(9)).unwrap());
+        assert_eq!(target.title, "fix");
+
+        let mut no_terminal_tree = worktree_with(5, "fix", 7);
+        no_terminal_tree.flow = Some(api::FlowSummary {
+            active_view: None,
+            status: Some(api::flow_summary::Status::Queued(())),
+            ..paused(5)
+        });
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![no_terminal_tree])])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let entry = &model.flows[0];
+        assert!(entry.terminal.is_none());
     }
 
     #[test]
