@@ -88,13 +88,12 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/nix-cache-garimpo-fuzz
-          key: nix-garimpo-fuzz-v1-x86_64-linux-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'nix/garimpo.nix', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock', 'crates/mux/Cargo.toml', 'crates/domain/Cargo.toml', 'crates/protocol/Cargo.toml') }}
+          key: nix-garimpo-fuzz-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml', 'nix/garimpo.nix', 'Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}
 
       - name: Collect restored local Nix binary caches
         id: nix-caches
         run: |
           set -euo pipefail
-          shopt -s nullglob
           if [[ -z ${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
             echo "collect-nix-caches: RUNNER_TEMP must name an existing directory" >&2
             exit 1
@@ -108,36 +107,24 @@ jobs:
             exit 1
           fi
           runner_temp="${RUNNER_TEMP%/}"
-          cache_dirs=("$runner_temp"/nix-cache-*)
-          caches_max=8
-          if (( ${#cache_dirs[@]} > caches_max )); then
-            echo "collect-nix-caches: found ${#cache_dirs[@]} cache directories, exceeding $caches_max" >&2
-            exit 1
-          fi
           urls=()
-          prefetch_urls=()
-          priority=1
-          if (( ${#cache_dirs[@]} > 0 )); then
-            for dir in "${cache_dirs[@]}"; do
-              if [[ ! -d $dir ]]; then
-                echo "collect-nix-caches: expected directory at $dir" >&2
-                exit 1
-              fi
-              if [[ -f $dir/nix-cache-info ]]; then
-                urls+=("file://$dir?trusted=1&priority=$priority")
-                prefetch_urls+=("file://$dir?trusted=1&priority=$priority")
-                priority=$((priority + 1))
-              else
-                echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
-              fi
-            done
-          fi
-          prefetch_urls+=("https://cache.nixos.org")
-          if (( ${#urls[@]} > 0 )); then
-            printf 'extra-substituters=%s\n' "${urls[*]}" >> "$GITHUB_OUTPUT"
-          else
-            printf 'extra-substituters=\n' >> "$GITHUB_OUTPUT"
-          fi
+          for cache in garimpo-fuzz inputs release toolchain; do
+            dir="$runner_temp/nix-cache-$cache"
+            if [[ ! -e $dir ]]; then
+              continue
+            fi
+            if [[ ! -d $dir ]]; then
+              echo "collect-nix-caches: expected directory at $dir" >&2
+              exit 1
+            fi
+            if [[ ! -f $dir/nix-cache-info ]]; then
+              echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
+              continue
+            fi
+            urls+=("file://$dir?trusted=1&priority=$((${#urls[@]} + 1))")
+          done
+          printf 'extra-substituters=%s\n' "${urls[*]}" >> "$GITHUB_OUTPUT"
+          prefetch_urls=("${urls[@]}" "https://cache.nixos.org")
           printf 'prefetch-substituters=%s\n' "${prefetch_urls[*]}" >> "$GITHUB_OUTPUT"
 
       - name: cachix/install-nix-action v31
@@ -223,7 +210,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/nix-cache-garimpo-fuzz
-          key: nix-garimpo-fuzz-v1-x86_64-linux-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'nix/garimpo.nix', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock', 'crates/mux/Cargo.toml', 'crates/domain/Cargo.toml', 'crates/protocol/Cargo.toml') }}
+          key: ${{ steps.cache-garimpo-fuzz.outputs.cache-primary-key }}
 
       - name: Stage built image tarballs for publishing
         if: github.ref == 'refs/heads/main'
