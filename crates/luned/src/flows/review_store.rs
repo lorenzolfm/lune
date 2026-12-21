@@ -20,7 +20,7 @@ use super::store;
 
 const LOCK_RETRIES_MAX: usize = 200;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(10);
-const SAVED_REVIEWS_MAX: usize = 512;
+pub const SAVED_REVIEWS_MAX: usize = 512;
 const DIR_ENTRIES_SCAN_MAX: usize = 1024;
 const DIRS_SCANNED_MAX: usize = 2048;
 
@@ -545,6 +545,15 @@ pub fn record_finding_issue(
     finding_id: &FindingId,
     issue_url: IssueLink,
 ) -> Result<ReviewReport, String> {
+    record_finding_issue_loaded(dir, expected_head, finding_id, issue_url).map(|(report, _)| report)
+}
+
+pub fn record_finding_issue_loaded(
+    dir: &Path,
+    expected_head: &GitOid,
+    finding_id: &FindingId,
+    issue_url: IssueLink,
+) -> Result<(ReviewReport, Option<String>), String> {
     let _lock = ReviewLock::acquire_exclusive(dir)?;
     let (mut report, pr_summary) = match load_review_dir_locked(dir, expected_head) {
         LoadReviewOutcome::Loaded { report, pr_summary } => (*report, pr_summary),
@@ -562,7 +571,7 @@ pub fn record_finding_issue(
             .finding(finding_id)
             .is_some_and(ReviewFinding::is_filed)
     );
-    Ok(report)
+    Ok((report, pr_summary))
 }
 
 pub fn save_review_dir(

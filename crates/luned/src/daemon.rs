@@ -1578,15 +1578,11 @@ impl Daemon for Host {
 
     async fn file_issue(
         &self,
-        request: Request<FileIssueRequest>,
+        _: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
-        let (on, filing) = Filing::of(request.into_inner()).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged_unsent(on).await? {
-            let answer = daemon.file_issue(filing.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.counted(answer)));
-        }
-        let answer = late(move || Ok::<_, Unfiled>(filing.file()?.answer()));
-        Ok(Response::new(self.counted(answer)))
+        Err(Status::unimplemented(
+            "FileIssue is retired; use DraftIssue and CreateIssue instead",
+        ))
     }
 
     type DraftIssueStream = Counted<Result<DraftIssueResponse, Status>>;
@@ -2358,6 +2354,119 @@ impl Daemon for Host {
         }))
     }
 
+    async fn read_review_findings(
+        &self,
+        request: Request<api::ReadReviewFindingsRequest>,
+    ) -> Result<Response<api::ReadReviewFindingsResponse>, Status> {
+        let parsed = crate::review_findings::parse_read_request(request.into_inner())
+            .map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(parsed.on).await? {
+            return daemon
+                .read_review_findings(crate::review_findings::read_request(
+                    None,
+                    &parsed.pr,
+                    &parsed.target,
+                ))
+                .await;
+        }
+        let response = blocking(move || -> Result<_, PreconditionFailed> {
+            let state_dir =
+                state::folder().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
+            Ok(crate::review_findings::execute_read(
+                &state_dir,
+                &parsed.pr,
+                &parsed.target,
+            ))
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn update_review_findings(
+        &self,
+        request: Request<api::UpdateReviewFindingsRequest>,
+    ) -> Result<Response<api::UpdateReviewFindingsResponse>, Status> {
+        let parsed = crate::review_findings::parse_update_request(request.into_inner())
+            .map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(parsed.on).await? {
+            return daemon
+                .update_review_findings(crate::review_findings::update_request(
+                    None,
+                    &parsed.pr,
+                    &parsed.head_sha,
+                    parsed.expected_revision,
+                    &parsed.op,
+                ))
+                .await;
+        }
+        let response = blocking(move || -> Result<_, PreconditionFailed> {
+            let state_dir =
+                state::folder().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
+            crate::review_findings::execute_update(
+                &state_dir,
+                &parsed.pr,
+                &parsed.head_sha,
+                parsed.expected_revision,
+                &parsed.op,
+            )
+            .map_err(PreconditionFailed::new)
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn record_review_finding_issue(
+        &self,
+        request: Request<api::RecordReviewFindingIssueRequest>,
+    ) -> Result<Response<api::RecordReviewFindingIssueResponse>, Status> {
+        let parsed = crate::review_findings::parse_record_issue_request(request.into_inner())
+            .map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(parsed.on).await? {
+            return daemon
+                .record_review_finding_issue(crate::review_findings::record_issue_request(
+                    None,
+                    &parsed.pr,
+                    &parsed.head_sha,
+                    &parsed.finding_id,
+                    &parsed.issue_url,
+                ))
+                .await;
+        }
+        let response = blocking(move || -> Result<_, PreconditionFailed> {
+            let state_dir =
+                state::folder().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
+            crate::review_findings::execute_record_issue(
+                &state_dir,
+                &parsed.pr,
+                &parsed.head_sha,
+                &parsed.finding_id,
+                parsed.issue_url,
+            )
+            .map_err(PreconditionFailed::new)
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn list_saved_reviews(
+        &self,
+        request: Request<api::ListSavedReviewsRequest>,
+    ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
+        let api::ListSavedReviewsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_saved_reviews(crate::review_findings::list_request(None))
+                .await;
+        }
+        let response = blocking(move || -> Result<_, PreconditionFailed> {
+            let state_dir =
+                state::folder().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
+            crate::review_findings::execute_list(&state_dir).map_err(PreconditionFailed::new)
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
 
     type ShowStream = Counted<Result<ShowResponse, Status>>;
@@ -2381,6 +2490,7 @@ impl Daemon for Host {
             runs_in,
             again,
             on,
+            machine,
         } = hello;
         if on.is_some() && runs_in.is_some() {
             return Err(InvalidRequest::new(RUNS_IN_ON).into());
@@ -2392,6 +2502,7 @@ impl Daemon for Host {
                 runs_in: None,
                 again,
                 on: None,
+                machine: Some(machine.unwrap_or_else(|| MachineId::told(self.machine))),
             };
             let first = ShowRequest {
                 event: Some(Event::Hello(hello)),
@@ -2405,6 +2516,10 @@ impl Daemon for Host {
             };
             return Ok(Response::new(self.counted(held)));
         }
+        let client_machine = match machine {
+            None => self.machine,
+            Some(id) => MachineId::of(id),
+        };
         let asked_number = crate::AskNumber::of(asked);
         let worktree = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
@@ -2422,6 +2537,7 @@ impl Daemon for Host {
                 worktree,
                 size,
                 runs_in,
+                machine: client_machine,
                 again,
                 asked_number,
                 out,
@@ -5094,6 +5210,19 @@ mod tests {
                 retired.message().contains("WatchChanges"),
                 "unexpected message: {}",
                 retired.message()
+            );
+
+            let retired_file_issue = host
+                .file_issue(Request::new(api::FileIssueRequest::default()))
+                .await
+                .err()
+                .expect("FileIssue is retired");
+            assert_eq!(retired_file_issue.code(), Code::Unimplemented);
+            assert!(
+                retired_file_issue.message().contains("DraftIssue")
+                    && retired_file_issue.message().contains("CreateIssue"),
+                "unexpected message: {}",
+                retired_file_issue.message()
             );
         });
     }

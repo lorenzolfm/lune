@@ -29,7 +29,7 @@ pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
     Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs, SplitAt,
-    quoted,
+    insert_harness_args, quoted,
 };
 pub use view::{Focus, KeptTab, Tab};
 pub use view::{Role, Terminal, TerminalViewId};

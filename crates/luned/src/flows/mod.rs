@@ -6325,18 +6325,18 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
                 harness: Some(step.ran_on(summary.harness).harness().to_api().into()),
             })
             .collect(),
-        stage_skill: summary
-            .stage_skills
-            .as_ref()
-            .and_then(|skills| skills.single_skill())
-            .map(|skill| skill.as_str().to_owned()),
         stage_skills: summary
             .stage_skills
             .as_ref()
             .map_or_else(Vec::new, lune_domain::flows::ReviewSkills::to_api),
-        status: Some(summary.status.to_api_status()),
+        status: Some(
+            summary
+                .status
+                .to_api_status_with_reset(summary.limit_resets_at_secs),
+        ),
         step_limits: Some(summary.step_limits.to_api()),
         landing: summary.landing,
+        overnight: summary.overnight,
         since_secs: None,
     }
 }

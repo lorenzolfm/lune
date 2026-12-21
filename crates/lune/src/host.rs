@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, Write as _};
 use std::iter;
@@ -45,7 +45,7 @@ use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
 use luned::asks::Marked;
 use luned::changes::Unchanged;
-use luned::issues::{DraftIssue, Filed, ListedRemotes, OnGitHub, Unfiled};
+use luned::issues::{DraftIssue, ListedRemotes, OnGitHub};
 use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
@@ -122,8 +122,9 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::review_findings::{
-    FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome, LoadedFindings, PastReviewsOutcome,
-    PastReviewsPicker, ReviewMutation, execute_review_mutation, load_review_dir, wrap_box_text,
+    FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome, LoadedFindings, PastReview,
+    PastReviewsOutcome, PastReviewsPicker, ReviewMutation, ReviewSource, execute_review_mutation,
+    load_review_dir, wrap_box_text,
 };
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
@@ -363,8 +364,14 @@ pub enum Event {
         said: Result<String, String>,
     },
     Reviews(Result<Vec<SavedReview>, String>),
-    OvernightQueue(Result<sections::OvernightQueueView, String>),
-    OvernightQueueChanged(Result<String, String>),
+    OvernightQueue {
+        on: Machine,
+        listed: Result<sections::OvernightQueueView, String>,
+    },
+    OvernightQueueChanged {
+        on: Machine,
+        changed: Result<String, String>,
+    },
     ListeningPorts {
         on: Destination,
         token: FetchToken,
@@ -405,8 +412,7 @@ pub enum Event {
         repository: issue::Repository,
         to: OnGitHub,
         words: Said,
-        followup: Option<issue::FollowUpTarget>,
-        filed: Result<Filed, Unfiled>,
+        outcome: issue::FilingOutcome,
     },
     AckInspected {
         number: AckId,
@@ -502,11 +508,11 @@ pub enum Event {
     },
     PastReviewsListed {
         token: NonZeroU64,
-        listed: Result<Vec<luned::flows::review_store::SavedReview>, String>,
+        listed: Result<Vec<PastReview>, String>,
     },
     ReviewMutated {
         id: NonZeroU64,
-        dir: PathBuf,
+        target: ReviewTargetKey,
         result: Result<luned::flows::review_store::UpdateOutcome, String>,
     },
     Alerted(alerts::Read),
@@ -2010,10 +2016,12 @@ struct DiffFetch {
     git_status: Option<(Machine, WorktreeId, GitStatus)>,
 }
 
+type ReviewTargetKey = (ReviewSource, lune_domain::flows::GitOid);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedFindingsLoad {
     pr: GitHubPullPage,
-    dir: PathBuf,
+    source: ReviewSource,
     head_sha: lune_domain::flows::GitOid,
     pin: bool,
 }
@@ -2032,7 +2040,7 @@ pub struct ReviewSyncTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewSyncOutcome {
     Load {
-        dir: PathBuf,
+        source: ReviewSource,
         head_oid: lune_domain::flows::GitOid,
         outcome: LoadOutcome,
     },
@@ -2043,10 +2051,10 @@ pub enum ReviewSyncOutcome {
 pub enum FindingsSyncOutcome {
     Pinned {
         pr: GitHubPullPage,
-        dir: PathBuf,
+        source: ReviewSource,
         head_sha: lune_domain::flows::GitOid,
         pin: bool,
-        outcome: LoadOutcome,
+        outcome: Result<LoadOutcome, FindingsUnavailableReason>,
     },
     Synced {
         target: FindingsSyncTarget,
@@ -2064,9 +2072,18 @@ enum ReviewSyncFlight {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompletedRemoteSync {
+    viewed: u64,
+    review_views: Vec<ViewId>,
+    findings_views: Vec<ViewId>,
+    target: ReviewSyncTarget,
+}
+
 struct ReviewSyncState {
     last_generation: Option<NonZeroU64>,
     flight: ReviewSyncFlight,
+    last_remote_completed: Option<Box<CompletedRemoteSync>>,
 }
 
 impl ReviewSyncState {
@@ -2074,6 +2091,7 @@ impl ReviewSyncState {
         ReviewSyncState {
             last_generation: None,
             flight: ReviewSyncFlight::Idle,
+            last_remote_completed: None,
         }
     }
 
@@ -2110,7 +2128,7 @@ struct ReviewMutationDirQueue {
 #[derive(Default)]
 struct ReviewMutationQueues {
     last_id: Option<NonZeroU64>,
-    by_dir: HashMap<PathBuf, ReviewMutationDirQueue>,
+    by_target: HashMap<ReviewTargetKey, ReviewMutationDirQueue>,
 }
 
 impl ReviewMutationQueues {
@@ -2126,21 +2144,22 @@ impl ReviewMutationQueues {
     }
 
     fn enqueue(&mut self, mutation: Box<ReviewMutation>) -> Enqueued {
+        let key = (mutation.source.clone(), mutation.head_sha.clone());
         if self
-            .by_dir
-            .get(&mutation.dir)
+            .by_target
+            .get(&key)
             .is_some_and(|queue| queue.queued.len() >= REVIEW_MUTATIONS_QUEUED_MAX)
         {
             return Enqueued::Full(mutation);
         }
         let id = self.next_id();
-        let entry =
-            self.by_dir
-                .entry(mutation.dir.clone())
-                .or_insert_with(|| ReviewMutationDirQueue {
-                    in_flight: None,
-                    queued: VecDeque::new(),
-                });
+        let entry = self
+            .by_target
+            .entry(key)
+            .or_insert_with(|| ReviewMutationDirQueue {
+                in_flight: None,
+                queued: VecDeque::new(),
+            });
         if entry.in_flight.is_none() {
             assert!(entry.queued.is_empty());
             entry.in_flight = Some((id, mutation.clone()));
@@ -2154,11 +2173,11 @@ impl ReviewMutationQueues {
 
     fn complete(
         &mut self,
-        dir: &Path,
+        target: &ReviewTargetKey,
         id: NonZeroU64,
         saved_revision: Option<u64>,
     ) -> Option<CompletedReviewMutation> {
-        let queue = self.by_dir.get_mut(dir)?;
+        let queue = self.by_target.get_mut(target)?;
         let (inflight_id, _) = queue.in_flight.as_ref()?;
         if *inflight_id != id {
             return None;
@@ -2175,25 +2194,67 @@ impl ReviewMutationQueues {
         if let Some((next_id, next_mutation)) = next.as_ref() {
             queue.in_flight = Some((*next_id, next_mutation.clone()));
         } else {
-            self.by_dir.remove(dir);
+            self.by_target.remove(target);
         }
         Some((completed, next))
     }
 
-    fn has_pending_for(&self, dir: &Path) -> bool {
-        self.by_dir.contains_key(dir)
+    fn has_pending_for(
+        &self,
+        source: &ReviewSource,
+        head_sha: &lune_domain::flows::GitOid,
+    ) -> bool {
+        self.by_target
+            .contains_key(&(source.clone(), head_sha.clone()))
+    }
+}
+
+fn load_pinned_source(
+    pin: &PinnedFindingsLoad,
+    luned: Option<&Path>,
+) -> Result<LoadOutcome, FindingsUnavailableReason> {
+    match &pin.source {
+        ReviewSource::Local(dir) => Ok(load_review_dir(dir, &pin.head_sha)),
+        ReviewSource::Remote { on, pr } => {
+            let Some(folder) = luned else {
+                return Err(FindingsUnavailableReason::Unreachable {
+                    machine: on.to_string(),
+                });
+            };
+            let machine = Machine::Remote(on.clone());
+            let mut client = Luned::at_remote_review(folder, &machine, reach::ANSWER)
+                .map_err(|err| FindingsUnavailableReason::from_remote_error(on.as_str(), err))?;
+            let read_target = luned::review_findings::ReadReviewTarget::Exact(pin.head_sha.clone());
+            match client
+                .read_review_findings(pr, &read_target)
+                .map_err(|err| FindingsUnavailableReason::from_remote_error(on.as_str(), err))?
+            {
+                luned::review_findings::ReadReviewOutcome::Absent => Ok(LoadOutcome::Absent),
+                luned::review_findings::ReadReviewOutcome::Failed(error) => {
+                    Ok(LoadOutcome::Failed { error })
+                }
+                luned::review_findings::ReadReviewOutcome::Loaded(loaded) => {
+                    Ok(LoadOutcome::Loaded(Box::new(LoadedFindings {
+                        source: pin.source.clone(),
+                        report: loaded.report,
+                        pr_summary: loaded.pr_summary,
+                    })))
+                }
+            }
+        }
     }
 }
 
 fn run_review_findings_sync(
-    state_dir: &Path,
+    state_dir: Option<&Path>,
+    luned: Option<&Path>,
     target: &ReviewSyncTarget,
 ) -> (Option<ReviewSyncOutcome>, Option<FindingsSyncOutcome>) {
     let pinned_outcome = target.pinned_findings.as_ref().map(|pin| {
-        let outcome = load_review_dir(&pin.dir, &pin.head_sha);
+        let outcome = load_pinned_source(pin, luned);
         FindingsSyncOutcome::Pinned {
             pr: pin.pr.clone(),
-            dir: pin.dir.clone(),
+            source: pin.source.clone(),
             head_sha: pin.head_sha.clone(),
             pin: pin.pin,
             outcome,
@@ -2206,120 +2267,139 @@ fn run_review_findings_sync(
     let Some(pr) = target.pr.as_ref() else {
         return (None, pinned_outcome);
     };
+    if let Machine::Remote(destination) = &target.on {
+        return run_remote_review_findings_sync(
+            luned,
+            destination,
+            pr,
+            target,
+            pinned_outcome,
+            want_unpinned_findings,
+        );
+    }
+    let Some(state_dir) = state_dir else {
+        return (None, pinned_outcome);
+    };
 
     let mut review_outcome = None;
     let mut findings_outcome = pinned_outcome;
 
     if let Some(head_oid) = target.diff_head.as_ref() {
         match lune_domain::reviews::review_dir(state_dir, pr, head_oid) {
-            Ok(dir) => match load_review_dir(&dir, head_oid) {
-                LoadOutcome::Loaded(loaded) => {
-                    if target.want_review {
-                        review_outcome = Some(ReviewSyncOutcome::Load {
-                            dir: dir.clone(),
-                            head_oid: head_oid.clone(),
-                            outcome: LoadOutcome::Loaded(loaded.clone()),
-                        });
-                    }
-                    if want_unpinned_findings {
-                        findings_outcome = Some(FindingsSyncOutcome::Synced {
-                            target: FindingsSyncTarget::Available {
-                                pr: pr.clone(),
-                                dir,
-                                head_sha: head_oid.clone(),
-                                worktree_head: Some(head_oid.clone()),
-                            },
-                            outcome: Some(LoadOutcome::Loaded(loaded)),
-                        });
-                    }
-                }
-                LoadOutcome::Failed { error } => {
-                    if target.want_review {
-                        review_outcome = Some(ReviewSyncOutcome::Load {
-                            dir: dir.clone(),
-                            head_oid: head_oid.clone(),
-                            outcome: LoadOutcome::Failed {
-                                error: error.clone(),
-                            },
-                        });
-                    }
-                    if want_unpinned_findings {
-                        findings_outcome = Some(FindingsSyncOutcome::Synced {
-                            target: FindingsSyncTarget::Available {
-                                pr: pr.clone(),
-                                dir,
-                                head_sha: head_oid.clone(),
-                                worktree_head: Some(head_oid.clone()),
-                            },
-                            outcome: Some(LoadOutcome::Failed { error }),
-                        });
-                    }
-                }
-                LoadOutcome::Absent => {
-                    match luned::flows::review_store::latest_loaded_review_for_pull(state_dir, pr) {
-                        Ok(Some((latest, report, pr_summary))) => {
-                            if target.want_review {
-                                review_outcome = Some(ReviewSyncOutcome::Unavailable(
-                                    FindingsUnavailableReason::HeadMoved {
-                                        reviewed_head: latest.head_sha.clone(),
-                                        diff_head: head_oid.clone(),
-                                    },
-                                ));
-                            }
-                            if want_unpinned_findings {
-                                let loaded = LoadedFindings {
-                                    dir: latest.dir.clone(),
-                                    report: *report,
-                                    pr_summary,
-                                };
-                                findings_outcome = Some(FindingsSyncOutcome::Synced {
-                                    target: FindingsSyncTarget::Available {
-                                        pr: pr.clone(),
-                                        dir: latest.dir,
-                                        head_sha: latest.head_sha,
-                                        worktree_head: Some(head_oid.clone()),
-                                    },
-                                    outcome: Some(LoadOutcome::Loaded(Box::new(loaded))),
-                                });
-                            }
+            Ok(dir) => {
+                let source = ReviewSource::Local(dir.clone());
+                match load_review_dir(&dir, head_oid) {
+                    LoadOutcome::Loaded(loaded) => {
+                        if target.want_review {
+                            review_outcome = Some(ReviewSyncOutcome::Load {
+                                source: source.clone(),
+                                head_oid: head_oid.clone(),
+                                outcome: LoadOutcome::Loaded(loaded.clone()),
+                            });
                         }
-                        Ok(None) => {
-                            if target.want_review {
-                                review_outcome = Some(ReviewSyncOutcome::Load {
-                                    dir,
-                                    head_oid: head_oid.clone(),
-                                    outcome: LoadOutcome::Absent,
-                                });
-                            }
-                            if want_unpinned_findings {
-                                findings_outcome = Some(FindingsSyncOutcome::Synced {
-                                    target: FindingsSyncTarget::Unavailable(
-                                        FindingsUnavailableReason::NoReviewYet,
-                                    ),
-                                    outcome: None,
-                                });
-                            }
-                        }
-                        Err(why) => {
-                            if target.want_review {
-                                review_outcome = Some(ReviewSyncOutcome::Load {
-                                    dir,
-                                    head_oid: head_oid.clone(),
-                                    outcome: LoadOutcome::Absent,
-                                });
-                            }
-                            if want_unpinned_findings {
-                                findings_outcome = Some(FindingsSyncOutcome::Synced {
-                                    target: FindingsSyncTarget::Unavailable(
-                                        FindingsUnavailableReason::Failed(why),
-                                    ),
-                                    outcome: None,
-                                });
-                            }
+                        if want_unpinned_findings {
+                            findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                target: FindingsSyncTarget::Available {
+                                    pr: pr.clone(),
+                                    source,
+                                    head_sha: head_oid.clone(),
+                                    worktree_head: Some(head_oid.clone()),
+                                },
+                                outcome: Some(LoadOutcome::Loaded(loaded)),
+                            });
                         }
                     }
+                    LoadOutcome::Failed { error } => {
+                        if target.want_review {
+                            review_outcome = Some(ReviewSyncOutcome::Load {
+                                source: source.clone(),
+                                head_oid: head_oid.clone(),
+                                outcome: LoadOutcome::Failed {
+                                    error: error.clone(),
+                                },
+                            });
+                        }
+                        if want_unpinned_findings {
+                            findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                target: FindingsSyncTarget::Available {
+                                    pr: pr.clone(),
+                                    source,
+                                    head_sha: head_oid.clone(),
+                                    worktree_head: Some(head_oid.clone()),
+                                },
+                                outcome: Some(LoadOutcome::Failed { error }),
+                            });
+                        }
+                    }
+                    LoadOutcome::Absent => {
+                        match luned::flows::review_store::latest_loaded_review_for_pull(
+                            state_dir, pr,
+                        ) {
+                            Ok(Some((latest, report, pr_summary))) => {
+                                if target.want_review {
+                                    review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                                        FindingsUnavailableReason::HeadMoved {
+                                            reviewed_head: latest.head_sha.clone(),
+                                            diff_head: head_oid.clone(),
+                                        },
+                                    ));
+                                }
+                                if want_unpinned_findings {
+                                    let latest_source = ReviewSource::Local(latest.dir);
+                                    let loaded = LoadedFindings {
+                                        source: latest_source.clone(),
+                                        report: *report,
+                                        pr_summary,
+                                    };
+                                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                        target: FindingsSyncTarget::Available {
+                                            pr: pr.clone(),
+                                            source: latest_source,
+                                            head_sha: latest.head_sha,
+                                            worktree_head: Some(head_oid.clone()),
+                                        },
+                                        outcome: Some(LoadOutcome::Loaded(Box::new(loaded))),
+                                    });
+                                }
+                            }
+                            Ok(None) => {
+                                if target.want_review {
+                                    review_outcome = Some(ReviewSyncOutcome::Load {
+                                        source,
+                                        head_oid: head_oid.clone(),
+                                        outcome: LoadOutcome::Absent,
+                                    });
+                                }
+                                if want_unpinned_findings {
+                                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                        target: FindingsSyncTarget::Unavailable(
+                                            FindingsUnavailableReason::NoReviewYet,
+                                        ),
+                                        outcome: None,
+                                    });
+                                }
+                            }
+                            Err(why) => {
+                                if target.want_review {
+                                    review_outcome = Some(ReviewSyncOutcome::Load {
+                                        source,
+                                        head_oid: head_oid.clone(),
+                                        outcome: LoadOutcome::Absent,
+                                    });
+                                }
+                                if want_unpinned_findings {
+                                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                                        target: FindingsSyncTarget::Unavailable(
+                                            FindingsUnavailableReason::Failed(why),
+                                        ),
+                                        outcome: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
-            },
+            }
             Err(why) => {
                 if target.want_review {
                     review_outcome = Some(ReviewSyncOutcome::Unavailable(
@@ -2349,6 +2429,172 @@ fn run_review_findings_sync(
     (review_outcome, findings_outcome)
 }
 
+fn run_remote_review_findings_sync(
+    luned: Option<&Path>,
+    destination: &Destination,
+    pr: &GitHubPullPage,
+    target: &ReviewSyncTarget,
+    pinned_outcome: Option<FindingsSyncOutcome>,
+    want_unpinned_findings: bool,
+) -> (Option<ReviewSyncOutcome>, Option<FindingsSyncOutcome>) {
+    let remote_source = ReviewSource::remote(destination.clone(), pr.clone());
+    let read_target = match target.diff_head.as_ref() {
+        Some(head) => luned::review_findings::ReadReviewTarget::HeadOrLatest(head.clone()),
+        None => luned::review_findings::ReadReviewTarget::Latest,
+    };
+    let read_result = match luned {
+        Some(folder) => {
+            let machine = Machine::Remote(destination.clone());
+            Luned::at_remote_review(folder, &machine, reach::ANSWER)
+                .and_then(|mut client| client.read_review_findings(pr, &read_target))
+        }
+        None => Err(reach::RemoteReviewError::Unreachable(format!(
+            "could not reach {destination}"
+        ))),
+    };
+    let mut review_outcome = None;
+    let mut findings_outcome = pinned_outcome;
+    match read_result {
+        Err(error) => {
+            let reason = FindingsUnavailableReason::from_remote_error(destination.as_str(), error);
+            if target.want_review {
+                review_outcome = Some(ReviewSyncOutcome::Unavailable(reason.clone()));
+            }
+            if want_unpinned_findings {
+                findings_outcome = Some(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(reason),
+                    outcome: None,
+                });
+            }
+        }
+        Ok(luned::review_findings::ReadReviewOutcome::Absent) => {
+            if target.want_review {
+                review_outcome = match target.diff_head.as_ref() {
+                    Some(head_oid) => Some(ReviewSyncOutcome::Load {
+                        source: remote_source,
+                        head_oid: head_oid.clone(),
+                        outcome: LoadOutcome::Absent,
+                    }),
+                    None => Some(ReviewSyncOutcome::Unavailable(
+                        FindingsUnavailableReason::NoReviewYet,
+                    )),
+                };
+            }
+            if want_unpinned_findings {
+                findings_outcome = Some(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::NoReviewYet),
+                    outcome: None,
+                });
+            }
+        }
+        Ok(luned::review_findings::ReadReviewOutcome::Failed(error)) => {
+            if let Some(head_oid) = target.diff_head.as_ref() {
+                if target.want_review {
+                    review_outcome = Some(ReviewSyncOutcome::Load {
+                        source: remote_source.clone(),
+                        head_oid: head_oid.clone(),
+                        outcome: LoadOutcome::Failed {
+                            error: error.clone(),
+                        },
+                    });
+                }
+                if want_unpinned_findings {
+                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                        target: FindingsSyncTarget::Available {
+                            pr: pr.clone(),
+                            source: remote_source,
+                            head_sha: head_oid.clone(),
+                            worktree_head: Some(head_oid.clone()),
+                        },
+                        outcome: Some(LoadOutcome::Failed { error }),
+                    });
+                }
+            } else {
+                if target.want_review {
+                    review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                        FindingsUnavailableReason::NoReviewYet,
+                    ));
+                }
+                if want_unpinned_findings {
+                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                        target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::Failed(
+                            error,
+                        )),
+                        outcome: None,
+                    });
+                }
+            }
+        }
+        Ok(luned::review_findings::ReadReviewOutcome::Loaded(loaded)) => {
+            let loaded_findings = LoadedFindings {
+                source: remote_source.clone(),
+                report: loaded.report,
+                pr_summary: loaded.pr_summary,
+            };
+            if let Some(diff_head) = target.diff_head.as_ref() {
+                if loaded.head_sha == *diff_head {
+                    if target.want_review {
+                        review_outcome = Some(ReviewSyncOutcome::Load {
+                            source: remote_source.clone(),
+                            head_oid: diff_head.clone(),
+                            outcome: LoadOutcome::Loaded(Box::new(loaded_findings.clone())),
+                        });
+                    }
+                    if want_unpinned_findings {
+                        findings_outcome = Some(FindingsSyncOutcome::Synced {
+                            target: FindingsSyncTarget::Available {
+                                pr: pr.clone(),
+                                source: remote_source,
+                                head_sha: diff_head.clone(),
+                                worktree_head: Some(diff_head.clone()),
+                            },
+                            outcome: Some(LoadOutcome::Loaded(Box::new(loaded_findings))),
+                        });
+                    }
+                } else {
+                    if target.want_review {
+                        review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                            FindingsUnavailableReason::HeadMoved {
+                                reviewed_head: loaded.head_sha.clone(),
+                                diff_head: diff_head.clone(),
+                            },
+                        ));
+                    }
+                    if want_unpinned_findings {
+                        findings_outcome = Some(FindingsSyncOutcome::Synced {
+                            target: FindingsSyncTarget::Available {
+                                pr: pr.clone(),
+                                source: remote_source,
+                                head_sha: loaded.head_sha,
+                                worktree_head: Some(diff_head.clone()),
+                            },
+                            outcome: Some(LoadOutcome::Loaded(Box::new(loaded_findings))),
+                        });
+                    }
+                }
+            } else {
+                if target.want_review {
+                    review_outcome = Some(ReviewSyncOutcome::Unavailable(
+                        FindingsUnavailableReason::NoReviewYet,
+                    ));
+                }
+                if want_unpinned_findings {
+                    findings_outcome = Some(FindingsSyncOutcome::Synced {
+                        target: FindingsSyncTarget::Available {
+                            pr: pr.clone(),
+                            source: remote_source,
+                            head_sha: loaded.head_sha,
+                            worktree_head: None,
+                        },
+                        outcome: Some(LoadOutcome::Loaded(Box::new(loaded_findings))),
+                    });
+                }
+            }
+        }
+    }
+    (review_outcome, findings_outcome)
+}
+
 fn load_latest_findings_for_pull(
     state_dir: &Path,
     pr: &GitHubPullPage,
@@ -2356,15 +2602,16 @@ fn load_latest_findings_for_pull(
 ) -> FindingsSyncOutcome {
     match luned::flows::review_store::latest_loaded_review_for_pull(state_dir, pr) {
         Ok(Some((latest, report, pr_summary))) => {
+            let source = ReviewSource::Local(latest.dir);
             let loaded = LoadedFindings {
-                dir: latest.dir.clone(),
+                source: source.clone(),
                 report: *report,
                 pr_summary,
             };
             FindingsSyncOutcome::Synced {
                 target: FindingsSyncTarget::Available {
                     pr: pr.clone(),
-                    dir: latest.dir,
+                    source,
                     head_sha: latest.head_sha,
                     worktree_head,
                 },
@@ -2832,13 +3079,14 @@ enum Effect {
     },
     SyncReviewFindings {
         generation: NonZeroU64,
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
         target: ReviewSyncTarget,
         force: bool,
     },
     ListPastReviews {
         token: NonZeroU64,
-        state_dir: PathBuf,
+        on: Machine,
+        state_dir: Option<PathBuf>,
     },
     MutateReview {
         id: NonZeroU64,
@@ -2894,10 +3142,16 @@ enum Effect {
         control: FlowControl,
         harness: Option<FlowHarness>,
     },
-    ListOvernightQueue,
+    ListOvernightQueue {
+        on: Machine,
+    },
     RemoveOvernightOrder {
         on: Machine,
         issue: GitHubIssuePage,
+    },
+    RemoveOvernightOrders {
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
     },
     PruneOvernightQueue {
         on: Machine,
@@ -3284,6 +3538,8 @@ pub struct App {
     left_insert: Option<LeftInsert>,
     esc_again: luned::accessibility::EscAgainPolicy,
     motion: Motion,
+    dictation_mode: luned::accessibility::DictationMode,
+    speech_timing: luned::accessibility::SpeechTiming,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -3297,7 +3553,7 @@ pub struct App {
     state_folder: Option<state::Folder>,
     section: sections::Kept,
     reviews_listing: ReviewsListing,
-    overnight_listing: OvernightListing,
+    overnight_listings: BTreeMap<Machine, OvernightListing>,
     dir: PathBuf,
     gave_up: Option<String>,
     naming: Naming,
@@ -3315,12 +3571,13 @@ pub struct App {
         Machine,
         WorktreeId,
         GitHubPullPage,
-        PathBuf,
+        ReviewSource,
         lune_domain::flows::GitOid,
     )>,
     review_sync: ReviewSyncState,
     past_reviews_token: Option<NonZeroU64>,
     review_mutations: ReviewMutationQueues,
+    unreached_remotes: HashSet<Destination>,
     comments_store: comments::Kept,
     worktree_comments: HashMap<comments::Key, WorktreeComments>,
     quit_asked: bool,
@@ -3437,24 +3694,27 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
     for event in iter::from_fn(|| inbox.try_next()) {
         match event {
             Event::Filed {
-                to,
-                words,
-                followup,
-                filed,
-                ..
+                to, words, outcome, ..
             } => {
-                if let (Some(target), Ok(filed)) = (followup.as_ref(), filed.as_ref())
-                    && let Err(why) = record_followup_filed(target, filed)
+                if let issue::FilingOutcome::FollowUp {
+                    filed:
+                        Ok(issue::FiledFollowUp {
+                            filed,
+                            recorded: Err(why),
+                        }),
+                    ..
+                } = &outcome
                 {
                     let url = filed.link().url();
                     log::say(&format!(
-                        "followup: filed {url}, but could not update review.json: {why}"
+                        "followup: filed {url}, but could not update review findings: {why}"
                     ));
                     let _ = writeln!(
                         said,
-                        "lune: filed {url}, but could not record it in review.json: {why}"
+                        "lune: filed {url}, but could not record it in review findings: {why}"
                     );
                 }
+                let filed = outcome.filed_result();
                 let _ = writeln!(said, "{}", issue::on_quit(&to, &words, &filed));
             }
             Event::ReviewPostSubmitted { page, outcome, .. } => {
@@ -3488,18 +3748,6 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn record_followup_filed(target: &issue::FollowUpTarget, filed: &Filed) -> Result<(), String> {
-    let link =
-        lune_domain::reviews::IssueLink::on_github(filed.repository().clone(), filed.number());
-    luned::flows::review_store::record_finding_issue(
-        &target.review_dir,
-        &target.head_sha,
-        &target.finding_id,
-        link,
-    )
-    .map(|_| ())
 }
 
 fn did_not_start(why: &str) -> ExitCode {
@@ -3750,9 +3998,10 @@ impl Runner {
         &self,
         app: &mut App,
         now: Moment,
+        on: Machine,
         action: ActionKind,
-        event: fn(Result<T, String>) -> Event,
-        ask: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+        event: fn(Machine, Result<T, String>) -> Event,
+        ask: impl FnOnce(&Path, &Machine) -> Result<T, String> + Send + 'static,
     ) {
         let ready = self.luned().and_then(|luned| {
             let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
@@ -3762,11 +4011,11 @@ impl Runner {
             Ok((luned, slot)) => {
                 let events = self.events.to_loop();
                 slot.run(move || {
-                    let asked = caught(action, || ask(&luned));
-                    events.deliver(event(asked));
+                    let asked = caught(action, || ask(&luned, &on));
+                    events.deliver(event(on, asked));
                 });
             }
-            Err(why) => app.apply_at(event(Err(why)), now),
+            Err(why) => app.apply_at(event(on, Err(why)), now),
         }
     }
 
@@ -4481,8 +4730,12 @@ impl Runner {
                 target,
                 force,
             } => self.perform_sync_review_findings(app, generation, state_dir, target, force),
-            Effect::ListPastReviews { token, state_dir } => {
-                self.perform_list_past_reviews(app, token, state_dir, now);
+            Effect::ListPastReviews {
+                token,
+                on,
+                state_dir,
+            } => {
+                self.perform_list_past_reviews(app, token, on, state_dir, now);
             }
             Effect::MutateReview { id, mutation } => {
                 self.perform_mutate_review(app, id, mutation, now);
@@ -4731,17 +4984,17 @@ impl Runner {
                 }
                 Err(busy) => app.apply_at(Event::Reviews(Err(busy.to_string())), now),
             },
-            Effect::ListOvernightQueue => {
+            Effect::ListOvernightQueue { on } => {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::ListOvernightQueue,
-                    Event::OvernightQueue,
-                    |luned| {
-                        let on = Machine::Local;
+                    |on, listed| Event::OvernightQueue { on, listed },
+                    |luned, on| {
                         let response =
-                            Luned::at(luned, &on, reach::ANSWER)?.list_overnight_queue()?;
-                        sections::OvernightQueueView::of_api(&on, response)
+                            Luned::at(luned, on, reach::ANSWER)?.list_overnight_queue()?;
+                        sections::OvernightQueueView::of_api(on, response)
                     },
                 );
             }
@@ -4749,12 +5002,31 @@ impl Runner {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::RemoveOvernightOrder,
-                    Event::OvernightQueueChanged,
-                    move |luned| {
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
                         let _ =
-                            Luned::at(luned, &on, reach::ANSWER)?.remove_overnight_queue(&issue)?;
-                        Ok(format!("Removed {} from the overnight queue", issue.url()))
+                            Luned::at(luned, on, reach::ANSWER)?.remove_overnight_queue(&issue)?;
+                        Ok(overnight_removed_notice(on, &issue))
+                    },
+                );
+            }
+            Effect::RemoveOvernightOrders { on, issues } => {
+                assert!(
+                    !issues.is_empty(),
+                    "removing overnight orders requires at least one issue"
+                );
+                self.ask_overnight(
+                    app,
+                    now,
+                    on,
+                    ActionKind::ClearOvernightOrders,
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
+                        let response = Luned::at(luned, on, reach::ANSWER)?
+                            .remove_overnight_orders(&issues)?;
+                        Ok(overnight_cleared_notice(on, response.removed.len()))
                     },
                 );
             }
@@ -4762,16 +5034,16 @@ impl Runner {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::ClearOvernightOrders,
-                    Event::OvernightQueueChanged,
-                    move |luned| {
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
                         let response =
-                            Luned::at(luned, &on, reach::ANSWER)?.prune_overnight_queue()?;
-                        Ok(match response.pruned {
-                            0 => "No overnight order needs you".to_owned(),
-                            1 => "Cleared 1 overnight order".to_owned(),
-                            n => format!("Cleared {n} overnight orders"),
-                        })
+                            Luned::at(luned, on, reach::ANSWER)?.prune_overnight_queue()?;
+                        Ok(overnight_cleared_notice(
+                            on,
+                            usize::try_from(response.pruned).expect("pruned count fits usize"),
+                        ))
                     },
                 );
             }
@@ -4963,7 +5235,7 @@ impl Runner {
         &self,
         app: &mut App,
         generation: NonZeroU64,
-        state_dir: PathBuf,
+        state_dir: Option<PathBuf>,
         target: ReviewSyncTarget,
         force: bool,
     ) {
@@ -4971,9 +5243,11 @@ impl Runner {
             app.review_sync_busy(generation);
             return;
         };
+        let luned = self.luned().ok().map(Path::to_path_buf);
         let events = self.events.to_loop();
         slot.run(move || {
-            let (review, findings) = run_review_findings_sync(&state_dir, &target);
+            let (review, findings) =
+                run_review_findings_sync(state_dir.as_deref(), luned.as_deref(), &target);
             events.deliver(Event::ReviewFindingsSynced {
                 generation,
                 target: Box::new(target),
@@ -4988,7 +5262,8 @@ impl Runner {
         &self,
         app: &mut App,
         token: NonZeroU64,
-        state_dir: PathBuf,
+        on: Machine,
+        state_dir: Option<PathBuf>,
         now: Moment,
     ) {
         let slot = match jobs::try_slot() {
@@ -5004,9 +5279,33 @@ impl Runner {
                 return;
             }
         };
+        let luned = self.luned().ok().map(Path::to_path_buf);
         let events = self.events.to_loop();
         slot.run(move || {
-            let listed = luned::flows::review_store::list_reviews(&state_dir);
+            let listed = match on {
+                Machine::Local => match state_dir {
+                    Some(dir) => luned::flows::review_store::list_reviews(&dir)
+                        .map(|reviews| reviews.into_iter().map(PastReview::from_local).collect()),
+                    None => Err("no state folder configured".to_owned()),
+                },
+                Machine::Remote(destination) => match luned {
+                    Some(folder) => {
+                        let machine = Machine::Remote(destination.clone());
+                        Luned::at_remote_review(&folder, &machine, reach::ANSWER)
+                            .and_then(|mut client| client.list_saved_reviews())
+                            .map(|reviews| {
+                                reviews
+                                    .into_iter()
+                                    .map(|saved| {
+                                        PastReview::from_remote(destination.clone(), saved)
+                                    })
+                                    .collect()
+                            })
+                            .map_err(|error| error.format_notice(destination.as_str()))
+                    }
+                    None => Err(format!("could not reach {destination}")),
+                },
+            };
             events.deliver(Event::PastReviewsListed { token, listed });
         });
     }
@@ -5024,7 +5323,7 @@ impl Runner {
                 app.apply_at(
                     Event::ReviewMutated {
                         id,
-                        dir: mutation.dir,
+                        target: (mutation.source, mutation.head_sha),
                         result: Err(busy.to_string()),
                     },
                     now,
@@ -5032,11 +5331,12 @@ impl Runner {
                 return;
             }
         };
+        let luned = self.luned().ok().map(Path::to_path_buf);
         let events = self.events.to_loop();
         slot.run(move || {
-            let dir = mutation.dir.clone();
-            let result = execute_review_mutation(&mutation);
-            events.deliver(Event::ReviewMutated { id, dir, result });
+            let target = (mutation.source.clone(), mutation.head_sha.clone());
+            let result = execute_review_mutation(&mutation, luned.as_deref());
+            events.deliver(Event::ReviewMutated { id, target, result });
         });
     }
 
@@ -5428,6 +5728,7 @@ impl Runner {
         };
         let events = self.events.to_loop();
         let api_control = control.to_api();
+        let before_harness = app.sidebar.flow_harness(&on, worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control, harness)
@@ -5449,6 +5750,24 @@ impl Runner {
                 Ok(None) if control == FlowControl::TakeOver => {
                     let note = Said::new("flow: take over returned no flow".to_owned())
                         .expect("a take-over failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+                Ok(Some(summary)) if let Some(to) = harness => {
+                    match harness_switch_notice(before_harness, to, &summary) {
+                        Ok(note) => {
+                            let note = Said::new(note).expect("a harness switch notice says what");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note =
+                                Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }
+                Ok(None) if harness.is_some() => {
+                    let note = Said::new("flow: harness switch returned no flow".to_owned())
+                        .expect("a harness switch failure says why");
                     events.deliver(Event::Notice(Level::Error, note));
                 }
                 Ok(_) => {}
@@ -5774,6 +6093,8 @@ impl App {
             left_insert: None,
             esc_again: luned::accessibility::EscAgainPolicy::DEFAULT,
             motion: Motion::Full,
+            dictation_mode: luned::accessibility::DictationMode::Auto,
+            speech_timing: luned::accessibility::SpeechTiming::DEFAULT,
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -5789,7 +6110,7 @@ impl App {
             state_folder,
             section,
             reviews_listing: ReviewsListing::default(),
-            overnight_listing: OvernightListing::default(),
+            overnight_listings: BTreeMap::new(),
             dir,
             gave_up: None,
             naming: Naming::Idle,
@@ -5807,6 +6128,7 @@ impl App {
             review_sync: ReviewSyncState::new(),
             past_reviews_token: None,
             review_mutations: ReviewMutationQueues::default(),
+            unreached_remotes: HashSet::new(),
             comments_store,
             worktree_comments,
             quit_asked: false,
@@ -6192,7 +6514,7 @@ impl App {
             Effect::MutateReview { id, mutation } => self.apply_at(
                 Event::ReviewMutated {
                     id,
-                    dir: mutation.dir,
+                    target: (mutation.source, mutation.head_sha),
                     result: Err(why),
                 },
                 now,
@@ -6279,9 +6601,24 @@ impl App {
             Effect::KeepWidth => self.effects.keep_width = true,
             Effect::KeepSection => self.effects.keep_section = true,
             Effect::ListReviews(_) => self.apply_at(Event::Reviews(Err(why)), now),
-            Effect::ListOvernightQueue => self.apply_at(Event::OvernightQueue(Err(why)), now),
-            Effect::RemoveOvernightOrder { .. } | Effect::PruneOvernightQueue { .. } => {
-                self.apply_at(Event::OvernightQueueChanged(Err(why)), now);
+            Effect::ListOvernightQueue { on } => {
+                if let Some(listing) = self.overnight_listings.get_mut(&on)
+                    && listing.answer == OvernightAnswer::Outdated
+                {
+                    listing.answer = OvernightAnswer::Awaited;
+                }
+                self.apply_at(
+                    Event::OvernightQueue {
+                        on,
+                        listed: Err(why),
+                    },
+                    now,
+                );
+            }
+            Effect::RemoveOvernightOrder { on, .. }
+            | Effect::RemoveOvernightOrders { on, .. }
+            | Effect::PruneOvernightQueue { on } => {
+                self.notice_at(Level::Error, overnight_error_notice(&on, &why), now);
             }
         }
     }
@@ -6302,6 +6639,39 @@ fn greeting(colours: Colours) -> Greeting {
 fn layout_size(area: Rect) -> lune_domain::projects::Size {
     let size = window(area);
     viewed::layout_size(size.columns, size.lines)
+}
+
+fn overnight_machine_in(on: &Machine, configured: &HashSet<Destination>) -> bool {
+    match on {
+        Machine::Local => true,
+        Machine::Remote(dest) => configured.contains(dest),
+    }
+}
+
+fn overnight_error_notice(on: &Machine, why: &str) -> String {
+    match on.destination() {
+        Some(dest) => format!("overnight queue on {dest}: {why}"),
+        None => format!("overnight queue: {why}"),
+    }
+}
+
+fn overnight_removed_notice(on: &Machine, issue: &GitHubIssuePage) -> String {
+    match on.destination() {
+        Some(dest) => format!("Removed {} from {dest}'s overnight queue", issue.url()),
+        None => format!("Removed {} from the overnight queue", issue.url()),
+    }
+}
+
+fn overnight_cleared_notice(on: &Machine, count: usize) -> String {
+    let base = match count {
+        0 => "No overnight order needs you".to_owned(),
+        1 => "Cleared 1 overnight order".to_owned(),
+        n => format!("Cleared {n} overnight orders"),
+    };
+    match on.destination() {
+        Some(dest) => format!("{base} on {dest}"),
+        None => base,
+    }
 }
 
 fn caught<T>(action: ActionKind, asked: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -6957,7 +7327,7 @@ impl App {
                     false
                 }
             }
-            Event::ReviewMutated { id, dir, result } => {
+            Event::ReviewMutated { id, target, result } => {
                 let saved_revision = match &result {
                     Ok(luned::flows::review_store::UpdateOutcome::Saved { report, .. }) => {
                         Some(report.revision())
@@ -6965,12 +7335,15 @@ impl App {
                     Ok(luned::flows::review_store::UpdateOutcome::Conflict { .. }) | Err(_) => None,
                 };
                 if let Some((completed, next)) =
-                    self.review_mutations.complete(&dir, id, saved_revision)
+                    self.review_mutations.complete(&target, id, saved_revision)
                 {
                     if let ReviewSyncFlight::InFlight { saved_since, .. } =
                         &mut self.review_sync.flight
                     {
                         *saved_since = true;
+                    }
+                    if completed.source.is_remote() {
+                        self.review_sync.last_remote_completed = None;
                     }
                     let mut dirty = false;
                     let mut notice = None;
@@ -7039,6 +7412,28 @@ impl App {
                     self.effects.retire_remotes = Some(configured.clone());
                 }
                 self.configured_remotes = configured;
+                let now_unreached: HashSet<Destination> = host
+                    .remotes
+                    .iter()
+                    .filter(|remote| {
+                        !matches!(remote.reached, Some(luned::api::remote::Reached::Host(_)))
+                    })
+                    .filter_map(|remote| remote.destination.parse::<Destination>().ok())
+                    .collect();
+                let reconnected_remotes: Vec<Destination> = self
+                    .unreached_remotes
+                    .iter()
+                    .filter(|dest| {
+                        self.configured_remotes.contains(*dest) && !now_unreached.contains(*dest)
+                    })
+                    .cloned()
+                    .collect();
+                self.unreached_remotes = now_unreached;
+                let configured_remotes = &self.configured_remotes;
+                self.overnight_listings.retain(|on, listing| {
+                    listing.answer != OvernightAnswer::Heard
+                        || overnight_machine_in(on, configured_remotes)
+                });
                 let previous_forwards = std::mem::replace(
                     &mut self.active_forwards,
                     forwards::parse_active_forwards(&host.forwards),
@@ -7054,6 +7449,9 @@ impl App {
                 let restart_notices = collect_restart_notices(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                if self.sidebar.showing() == Showing::Flows {
+                    self.ask_overnight_queue(now.steady, false);
+                }
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_orchestrator_ends(now.system);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
@@ -7090,11 +7488,18 @@ impl App {
                     self.diff.git_status = review_status;
                     changed |= self.maybe_fetch_diff(true);
                 }
-                let force_findings = self.viewed().is_some_and(|right| {
-                    reviewed_worktrees
-                        .iter()
-                        .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
+                let reconnected_viewed = self.viewed().is_some_and(|right| {
+                    matches!(
+                        right.machine(),
+                        Machine::Remote(dest) if reconnected_remotes.contains(dest)
+                    )
                 });
+                let force_findings = reconnected_viewed
+                    || self.viewed().is_some_and(|right| {
+                        reviewed_worktrees
+                            .iter()
+                            .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
+                    });
                 changed |= self.sync_review_findings(force_findings);
                 changed |= self.sync_diff_panel_after_daemon(panel_status, now.system);
                 if let Some(machines) = self.sidebar.reaches() {
@@ -7312,15 +7717,15 @@ impl App {
                 true
             }
             Event::Reviews(listed) => self.heard_reviews(listed),
-            Event::OvernightQueue(listed) => self.heard_overnight_queue(listed, now),
-            Event::OvernightQueueChanged(changed) => {
+            Event::OvernightQueue { on, listed } => self.heard_overnight_queue(on, listed, now),
+            Event::OvernightQueueChanged { on, changed } => {
                 match changed {
                     Ok(notice) => self.sidebar.notify(Level::Info, notice),
                     Err(why) => self
                         .sidebar
-                        .notify(Level::Error, format!("overnight queue: {why}")),
+                        .notify(Level::Error, overnight_error_notice(&on, &why)),
                 }
-                self.overnight_queue_changed(now.steady);
+                self.overnight_queue_changed(&on, now.steady);
                 true
             }
             Event::ListeningPorts { on, token, ports } => {
@@ -7502,53 +7907,55 @@ impl App {
                 repository,
                 to,
                 words,
-                followup,
-                filed,
+                outcome,
             } => {
                 self.filing_followups.remove(&number);
                 let repo_label = to.to_string();
-                if let Some(target) = &followup {
-                    self.sidebar.filed_followup(
-                        number.get(),
-                        &repo_label,
-                        &target.finding_id,
-                        &filed,
-                    );
-                    self.desktop.tell(Told::followup_issue(
-                        &repo_label,
-                        &target.finding_id,
-                        &filed,
-                    ));
-                } else {
-                    self.sidebar.filed(number.get(), &repo_label, &filed);
-                    self.desktop.tell(Told::issue(&repo_label, &filed));
-                }
-                match filed {
-                    Ok(filed) => {
-                        if let Some(target) = followup {
-                            match record_followup_filed(&target, &filed) {
+                let filed_result = outcome.filed_result();
+                match outcome {
+                    issue::FilingOutcome::FollowUp { target, filed } => {
+                        self.sidebar.filed_followup(
+                            number.get(),
+                            &repo_label,
+                            &target.finding_id,
+                            &filed_result,
+                        );
+                        self.desktop.tell(Told::followup_issue(
+                            &repo_label,
+                            &target.finding_id,
+                            &filed_result,
+                        ));
+                        if let Ok(issue::FiledFollowUp { filed, recorded }) = filed {
+                            match recorded {
                                 Ok(()) => {
                                     let _ = self.sync_review_findings(true);
                                 }
                                 Err(why) => {
                                     let url = filed.link().url();
                                     log::say(&format!(
-                                        "followup: filed {url}, but could not update review.json: {why}"
+                                        "followup: filed {url}, but could not update review findings: {why}"
                                     ));
                                     self.sidebar.notify(
                                         Level::Warn,
                                         format!(
-                                            "filed {url}, but could not record it in review.json: {why}"
+                                            "filed {url}, but could not record it in review findings: {why}"
                                         ),
                                     );
                                 }
                             }
+                            let _ = self.clip(Clip::Filed(filed));
                         }
-                        let _ = self.clip(Clip::Filed(filed));
                     }
-                    Err(_) => {
-                        if followup.is_none() {
-                            self.unfiled.keep(number, repository, to, words);
+                    issue::FilingOutcome::Issue(filed) => {
+                        self.sidebar.filed(number.get(), &repo_label, &filed);
+                        self.desktop.tell(Told::issue(&repo_label, &filed));
+                        match filed {
+                            Ok(filed) => {
+                                let _ = self.clip(Clip::Filed(filed));
+                            }
+                            Err(_) => {
+                                self.unfiled.keep(number, repository, to, words);
+                            }
                         }
                     }
                 }
@@ -8040,6 +8447,7 @@ impl App {
             wall,
         );
         snapshot.zoomed = self.viewed().is_some_and(Viewed::zoomed);
+        snapshot.foreign_size = self.viewed().and_then(Viewed::foreign_size);
         snapshot.update = self.updates.mark();
         snapshot.talk = self.hands_free.talk.mark();
         if let Machine::Remote(destination) = target.machine() {
@@ -8188,6 +8596,8 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
+        self.sidebar
+            .remote_reader(matches!(self.desktop.reader(), Reader::Another(_)));
         self.sidebar.aloud(self.aloud_shown())
     }
 
@@ -8470,8 +8880,29 @@ impl App {
         self.queue_effect(Effect::Update { on, plan });
     }
 
+    fn overnight_machine_configured(&self, on: &Machine) -> bool {
+        overnight_machine_in(on, &self.configured_remotes)
+    }
+
     fn ask_overnight_queue(&mut self, now: Instant, at_once: bool) {
-        let listing = &mut self.overnight_listing;
+        let mut wanted = vec![Machine::Local];
+        let reached = self.work.get().reached().into_iter();
+        wanted.extend(reached.filter(|on| *on != Machine::Local));
+        assert!(
+            wanted.len() <= hardware::MACHINES_MAX,
+            "polled overnight machines stay within machine polling bound"
+        );
+        for on in wanted {
+            self.ask_overnight_queue_on(on, now, at_once);
+        }
+    }
+
+    fn ask_overnight_queue_on(&mut self, on: Machine, now: Instant, at_once: bool) {
+        assert!(
+            self.overnight_machine_configured(&on),
+            "only configured machines are polled for overnight queues"
+        );
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
         if listing.answer != OvernightAnswer::Heard {
             return;
         }
@@ -8483,24 +8914,30 @@ impl App {
         }
         listing.asked = Some(now);
         listing.answer = OvernightAnswer::Awaited;
-        self.queue_effect(Effect::ListOvernightQueue);
+        self.queue_effect(Effect::ListOvernightQueue { on });
     }
 
-    fn overnight_queue_changed(&mut self, now: Instant) {
-        match self.overnight_listing.answer {
-            OvernightAnswer::Heard => self.ask_overnight_queue(now, true),
+    fn overnight_queue_changed(&mut self, on: &Machine, now: Instant) {
+        if !self.overnight_machine_configured(on) {
+            return;
+        }
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
+        match listing.answer {
+            OvernightAnswer::Heard => self.ask_overnight_queue_on(on.clone(), now, true),
             OvernightAnswer::Awaited | OvernightAnswer::Outdated => {
-                self.overnight_listing.answer = OvernightAnswer::Outdated;
+                listing.answer = OvernightAnswer::Outdated;
             }
         }
     }
 
     fn heard_overnight_queue(
         &mut self,
+        on: Machine,
         listed: Result<sections::OvernightQueueView, String>,
         now: Moment,
     ) -> bool {
-        let listing = &mut self.overnight_listing;
+        let configured = self.overnight_machine_configured(&on);
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
         assert!(listing.asked.is_some(), "a listing in flight was asked");
         let answer = mem::take(&mut listing.answer);
         assert_ne!(
@@ -8508,23 +8945,28 @@ impl App {
             OvernightAnswer::Heard,
             "only an asked listing is heard"
         );
+        if !configured {
+            let _ = self.overnight_listings.remove(&on);
+            return false;
+        }
         if answer == OvernightAnswer::Outdated {
-            self.ask_overnight_queue(now.steady, true);
+            self.ask_overnight_queue_on(on, now.steady, true);
             return false;
         }
         match listed {
             Ok(queue) => {
                 listing.failed = None;
-                self.sidebar.overnight_queue_listed(queue, now.system);
+                self.sidebar.overnight_queue_listed(on, queue, now.system);
                 true
             }
             Err(why) if listing.failed.as_ref() == Some(&why) => false,
             Err(why) => {
                 listing.failed = Some(why.clone());
-                self.sidebar.notify(
-                    Level::Warn,
-                    format!("the overnight queue is not listed: {why}"),
-                );
+                let notice = match on.destination() {
+                    Some(dest) => format!("the overnight queue on {dest} is not listed: {why}"),
+                    None => format!("the overnight queue is not listed: {why}"),
+                };
+                self.sidebar.notify(Level::Warn, notice);
                 true
             }
         }
@@ -9537,7 +9979,8 @@ impl App {
         }
     }
 
-    fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
+    fn run_shortcut(&mut self, shortcut: Shortcut, now: Moment) {
+        let wall = now.system;
         match shortcut {
             Shortcut::Revive => self.revive_view(),
             Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
@@ -9549,6 +9992,14 @@ impl App {
             }
             Shortcut::ControlAloud(control) => {
                 let _ = self.control_aloud(control);
+            }
+            Shortcut::Dictate => {
+                if !self.dictate_toggle(now) {
+                    self.sidebar.notify(
+                        Level::Info,
+                        "focus an unlocked terminal to dictate".to_owned(),
+                    );
+                }
             }
             Shortcut::Collapse => self.toggle_collapse(wall),
             Shortcut::Swap => self.swap_focus(wall),
@@ -9603,7 +10054,9 @@ impl App {
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
         context
             .with_hands_free(self.hands_free.talk.on())
+            .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
+            .with_aloud_active(self.aloud_active())
     }
 
     fn palette(&self) -> Palette {
@@ -9820,11 +10273,11 @@ impl App {
             }
             ReviewAction::FileFollowUp {
                 pr,
-                review_dir,
+                source,
                 head_sha,
-                finding_id,
+                finding,
             } => {
-                self.open_followup_issue(pr, review_dir, head_sha, &finding_id, now);
+                self.open_followup_issue(pr, source, head_sha, finding, now);
                 true
             }
             ReviewAction::Jump(jump) => {
@@ -10418,6 +10871,8 @@ impl App {
         let config = setting.config();
         self.esc_again = config.esc_again;
         self.motion = Motion::of_reduced(config.reduced_motion);
+        self.dictation_mode = config.dictation_mode;
+        self.speech_timing = config.speech_timing;
         self.sidebar.set_toast_timing(config.toast_timing);
         if let Some(why) = setting.warning() {
             self.sidebar.notify(Level::Warn, why.to_owned());
@@ -10833,7 +11288,7 @@ impl App {
             Hit::Menu(..) => {}
             Hit::Aloud(button) => {
                 if let Some(aloud) = &mut self.aloud {
-                    aloud.press(button);
+                    let _ = aloud.press(button);
                 }
             }
         }
@@ -11265,8 +11720,25 @@ impl App {
             Asked::RemoveOvernightOrder { on, issue } => {
                 self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
             }
-            Asked::PruneOvernightQueue { on } => {
-                self.queue_effect(Effect::PruneOvernightQueue { on });
+            Asked::RemoveOvernightOrders { on, issues } => {
+                assert!(
+                    !issues.is_empty(),
+                    "removing overnight orders requires at least one issue"
+                );
+                self.queue_effect(Effect::RemoveOvernightOrders { on, issues });
+            }
+            Asked::PruneOvernightQueues { machines } => {
+                assert!(
+                    !machines.is_empty(),
+                    "pruning overnight queues requires at least one machine"
+                );
+                assert!(
+                    machines.len() <= hardware::MACHINES_MAX,
+                    "pruned overnight machines stay within machine polling bound"
+                );
+                for on in machines {
+                    self.queue_effect(Effect::PruneOvernightQueue { on });
+                }
             }
             Asked::Pull {
                 menu,
@@ -11382,7 +11854,7 @@ impl App {
                 self.queue_effect(Effect::Checks { menu, on, page });
             }
             Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),
-            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
+            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, now),
             Asked::Brief(brief) => {
                 let number = self.next_brief();
                 let harness = self.sidebar.kept_harness();
@@ -11419,7 +11891,8 @@ impl App {
                 self.open_past_reviews(wall);
             }
             Asked::OpenReview(review) => {
-                self.open_saved_review(&review.saved, review.worktree, wall);
+                let past = PastReview::from_local((*review.saved).clone());
+                self.open_saved_review(&past, review.worktree, wall);
             }
             Asked::Section(showing) => {
                 self.effects.keep_section = true;
@@ -12166,14 +12639,17 @@ impl App {
         };
         let mut dirty = false;
         let mut stale_for_a_save = false;
+        let mut skipped_for_pending = false;
+        let mut applied_viewed: Option<(u64, Vec<ViewId>, Vec<ViewId>)> = None;
         let mut pinned = None;
         let pending_select = self.pending_findings_select.take();
         let pending_jump = self.pending_diff_jump.take();
         let mut keep_select = None;
         let mut keep_jump = None;
         let mutations = &self.review_mutations;
-        let mut fresh = |dir: &Path| {
-            if mutations.has_pending_for(dir) {
+        let mut fresh = |source: &ReviewSource, head_sha: &lune_domain::flows::GitOid| {
+            if mutations.has_pending_for(source, head_sha) {
+                skipped_for_pending = true;
                 return false;
             }
             if saved_since {
@@ -12190,16 +12666,18 @@ impl App {
                 keep_jump = pending_jump;
                 return;
             }
+            let (review_views, findings_views) = right.review_findings_view_ids();
+            applied_viewed = Some((right.number(), review_views, findings_views));
             if let Some(review_outcome) = review {
                 match review_outcome {
                     ReviewSyncOutcome::Load {
-                        dir,
+                        source,
                         head_oid,
                         outcome,
                     } => {
-                        if fresh(&dir) {
-                            dirty |=
-                                right.apply_review_findings_sync(&dir, &head_oid, &outcome, force);
+                        if fresh(&source, &head_oid) {
+                            dirty |= right
+                                .apply_review_findings_sync(&source, &head_oid, &outcome, force);
                         }
                     }
                     ReviewSyncOutcome::Unavailable(reason) => {
@@ -12211,27 +12689,37 @@ impl App {
                 match findings_outcome {
                     FindingsSyncOutcome::Pinned {
                         pr,
-                        dir,
+                        source,
                         head_sha,
                         pin,
                         outcome,
                     } => {
-                        if fresh(&dir) {
+                        if fresh(&source, &head_sha) {
                             let worktree_head = right.review_head_oid().cloned();
-                            if pin {
-                                dirty |= right.apply_pinned_findings(
-                                    &pr,
-                                    worktree_head.as_ref(),
-                                    &outcome,
-                                );
-                                pinned = Some((dir, head_sha));
-                            } else {
-                                dirty |= right.apply_pinned_findings_refresh(
-                                    &dir,
-                                    &head_sha,
-                                    worktree_head.as_ref(),
-                                    &outcome,
-                                );
+                            match outcome {
+                                Ok(load_outcome) => {
+                                    if pin {
+                                        dirty |= right.apply_pinned_findings(
+                                            &pr,
+                                            worktree_head.as_ref(),
+                                            &load_outcome,
+                                        );
+                                        pinned = Some((source, head_sha));
+                                    } else {
+                                        dirty |= right.apply_pinned_findings_refresh(
+                                            &source,
+                                            &head_sha,
+                                            worktree_head.as_ref(),
+                                            &load_outcome,
+                                        );
+                                    }
+                                }
+                                Err(reason) => {
+                                    if pin {
+                                        dirty |= right.apply_pinned_findings_unavailable(&reason);
+                                        pinned = Some((source, head_sha));
+                                    }
+                                }
                             }
                         }
                     }
@@ -12240,7 +12728,9 @@ impl App {
                         outcome,
                     } => {
                         let applies = match &sync_target {
-                            FindingsSyncTarget::Available { dir, .. } => fresh(dir),
+                            FindingsSyncTarget::Available {
+                                source, head_sha, ..
+                            } => fresh(source, head_sha),
                             FindingsSyncTarget::Unavailable(_) => true,
                         };
                         if applies {
@@ -12273,11 +12763,13 @@ impl App {
         });
         self.pending_findings_select = keep_select;
         self.pending_diff_jump = keep_jump;
-        if let Some((dir, head_sha)) = pinned
+        if let Some((source, head_sha)) = pinned
             && self
                 .pending_pinned_review
                 .as_ref()
-                .is_some_and(|(_, _, _, pin_dir, pin_sha)| *pin_dir == dir && *pin_sha == head_sha)
+                .is_some_and(|(_, _, _, pin_source, pin_sha)| {
+                    *pin_source == source && *pin_sha == head_sha
+                })
         {
             self.pending_pinned_review = None;
         }
@@ -12286,6 +12778,18 @@ impl App {
         } else {
             resync
         };
+        if matches!(target.on, Machine::Remote(_))
+            && resync.is_none()
+            && !skipped_for_pending
+            && let Some((viewed, review_views, findings_views)) = applied_viewed
+        {
+            self.review_sync.last_remote_completed = Some(Box::new(CompletedRemoteSync {
+                viewed,
+                review_views,
+                findings_views,
+                target: target.clone(),
+            }));
+        }
         if let Some(queued_force) = resync {
             dirty |= self.sync_review_findings(queued_force);
         }
@@ -12294,24 +12798,28 @@ impl App {
 
     #[must_use]
     fn sync_review_findings(&mut self, force: bool) -> bool {
-        let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
-            Some(Ok(root)) => root.to_path_buf(),
-            Some(Err(unset)) => {
-                log::say(&format!("review findings: {unset}"));
-                return false;
-            }
-            None => return false,
-        };
-        let Some((current_machine, current_worktree, has_review, has_findings, diff_head)) =
-            self.viewed().map(|right| {
-                (
-                    right.machine().clone(),
-                    right.worktree(),
-                    right.has_review(),
-                    right.has_findings(),
-                    right.review_head_oid().cloned(),
-                )
-            })
+        let Some((
+            viewed_number,
+            review_views,
+            findings_views,
+            current_machine,
+            current_worktree,
+            has_review,
+            has_findings,
+            diff_head,
+        )) = self.viewed().map(|right| {
+            let (review_views, findings_views) = right.review_findings_view_ids();
+            (
+                right.number(),
+                review_views,
+                findings_views,
+                right.machine().clone(),
+                right.worktree(),
+                right.has_review(),
+                right.has_findings(),
+                right.review_head_oid().cloned(),
+            )
+        })
         else {
             return false;
         };
@@ -12319,16 +12827,29 @@ impl App {
             return false;
         }
 
+        let state_dir = if current_machine == Machine::Local {
+            match self.state_folder.as_ref().map(state::Folder::root) {
+                Some(Ok(root)) => Some(root.to_path_buf()),
+                Some(Err(unset)) => {
+                    log::say(&format!("review findings: {unset}"));
+                    return false;
+                }
+                None => return false,
+            }
+        } else {
+            None
+        };
+
         let mut dirty = false;
         let mut pinned_findings = None;
         match &self.pending_pinned_review {
-            Some((pin_on, pin_wt, pr, dir, head_sha))
+            Some((pin_on, pin_wt, pr, source, head_sha))
                 if *pin_on == current_machine && *pin_wt == current_worktree =>
             {
                 if has_findings {
                     pinned_findings = Some(PinnedFindingsLoad {
                         pr: pr.clone(),
-                        dir: dir.clone(),
+                        source: source.clone(),
                         head_sha: head_sha.clone(),
                         pin: true,
                     });
@@ -12344,118 +12865,147 @@ impl App {
         let mut want_review = false;
         let mut want_findings = pinned_findings.is_some();
 
-        if current_machine == Machine::Local {
-            let resolved_pr = self
-                .projected
-                .holding(&Machine::Local, current_worktree)
-                .and_then(|(_, wt)| self.sidebar.pull_request_for(&Machine::Local, &wt.folder))
-                .and_then(|pr| lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok());
-            if let Some(resolved_pr) = resolved_pr {
-                pr = Some(resolved_pr.clone());
-                if has_review {
-                    match diff_head.as_ref() {
-                        None => {
-                            immediate_review_unavailable =
-                                Some(FindingsUnavailableReason::NoReviewYet);
+        let resolved_pr = self
+            .projected
+            .holding(&current_machine, current_worktree)
+            .and_then(|(_, wt)| self.sidebar.pull_request_for(&current_machine, &wt.folder))
+            .and_then(|pr| lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok());
+
+        let remote_unreached = match &current_machine {
+            Machine::Remote(dest) if self.sidebar.is_remote_unreached(dest) => Some(dest.clone()),
+            Machine::Local | Machine::Remote(_) => None,
+        };
+
+        if let Some(resolved_pr) = resolved_pr {
+            pr = Some(resolved_pr.clone());
+            let exact_source_for =
+                |head_oid: &lune_domain::flows::GitOid| -> Result<ReviewSource, String> {
+                    match &current_machine {
+                        Machine::Local => {
+                            let root = state_dir
+                                .as_deref()
+                                .ok_or_else(|| "no state folder configured".to_owned())?;
+                            lune_domain::reviews::review_dir(root, &resolved_pr, head_oid)
+                                .map(ReviewSource::Local)
                         }
-                        Some(head_oid) => {
-                            match lune_domain::reviews::review_dir(
-                                &state_dir,
-                                &resolved_pr,
-                                head_oid,
-                            ) {
-                                Ok(dir) => {
-                                    want_review = self.viewed().is_some_and(|right| {
-                                        right.review_needs_findings_sync(&dir, head_oid, force)
-                                    });
-                                }
-                                Err(why) => {
-                                    log::say(&format!("review findings: {why}"));
-                                    immediate_review_unavailable =
-                                        Some(FindingsUnavailableReason::Failed(why));
-                                }
-                            }
+                        Machine::Remote(dest) => {
+                            Ok(ReviewSource::remote(dest.clone(), resolved_pr.clone()))
                         }
                     }
+                };
+            if has_review {
+                match diff_head.as_ref() {
+                    None => {
+                        immediate_review_unavailable = Some(FindingsUnavailableReason::NoReviewYet);
+                    }
+                    Some(head_oid) => match exact_source_for(head_oid) {
+                        Ok(source) => {
+                            want_review = self.viewed().is_some_and(|right| {
+                                right.review_needs_findings_sync(&source, head_oid, force)
+                            });
+                        }
+                        Err(why) => {
+                            log::say(&format!("review findings: {why}"));
+                            immediate_review_unavailable =
+                                Some(FindingsUnavailableReason::Failed(why));
+                        }
+                    },
                 }
-                if has_findings && pinned_findings.is_none() {
-                    let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
-                    if all_pinned {
+            }
+            if has_findings && pinned_findings.is_none() {
+                let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
+                if all_pinned {
+                    let _ = self.pane.with_viewed_mut(|right| {
+                        dirty |= right.update_findings_worktree_head(diff_head.as_ref());
+                    });
+                    if let Some((pin_pr, pin_source, pin_sha)) = self
+                        .viewed()
+                        .and_then(|right| right.findings_pinned_refresh_source(force))
+                    {
+                        pinned_findings = Some(PinnedFindingsLoad {
+                            pr: pin_pr,
+                            source: pin_source,
+                            head_sha: pin_sha,
+                            pin: false,
+                        });
+                        want_findings = true;
+                    }
+                } else {
+                    let exact_source = diff_head
+                        .as_ref()
+                        .and_then(|head_oid| exact_source_for(head_oid).ok());
+                    want_findings = self.viewed().is_some_and(|right| {
+                        right.findings_needs_sync(
+                            &resolved_pr,
+                            exact_source.as_ref(),
+                            diff_head.as_ref(),
+                            force,
+                        )
+                    });
+                    if !want_findings {
                         let _ = self.pane.with_viewed_mut(|right| {
                             dirty |= right.update_findings_worktree_head(diff_head.as_ref());
                         });
-                        if let Some((pin_pr, pin_dir, pin_sha)) = self
-                            .viewed()
-                            .and_then(|right| right.findings_pinned_refresh_source(force))
-                        {
-                            pinned_findings = Some(PinnedFindingsLoad {
-                                pr: pin_pr,
-                                dir: pin_dir,
-                                head_sha: pin_sha,
-                                pin: false,
-                            });
-                            want_findings = true;
-                        }
-                    } else {
-                        let exact_dir = diff_head.as_ref().and_then(|head_oid| {
-                            lune_domain::reviews::review_dir(&state_dir, &resolved_pr, head_oid)
-                                .ok()
-                        });
-                        want_findings = self.viewed().is_some_and(|right| {
-                            right.findings_needs_sync(
-                                &resolved_pr,
-                                exact_dir.as_deref(),
-                                diff_head.as_ref(),
-                                force,
-                            )
-                        });
-                        if !want_findings {
-                            let _ = self.pane.with_viewed_mut(|right| {
-                                dirty |= right.update_findings_worktree_head(diff_head.as_ref());
-                            });
-                        }
-                    }
-                }
-            } else {
-                let has_review_flow = self
-                    .projected
-                    .flow_worktrees()
-                    .into_iter()
-                    .any(|(m, id, _, _)| m == Machine::Local && id == current_worktree);
-                if has_review {
-                    immediate_review_unavailable = Some(if has_review_flow {
-                        FindingsUnavailableReason::PrUnknown
-                    } else {
-                        FindingsUnavailableReason::NoReviewYet
-                    });
-                }
-                if has_findings && pinned_findings.is_none() {
-                    let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
-                    if all_pinned {
-                        if let Some((pin_pr, pin_dir, pin_sha)) = self
-                            .viewed()
-                            .and_then(|right| right.findings_pinned_refresh_source(force))
-                        {
-                            pinned_findings = Some(PinnedFindingsLoad {
-                                pr: pin_pr,
-                                dir: pin_dir,
-                                head_sha: pin_sha,
-                                pin: false,
-                            });
-                            want_findings = true;
-                        }
-                    } else {
-                        immediate_findings_unavailable = Some(FindingsUnavailableReason::PrUnknown);
                     }
                 }
             }
-        } else {
-            let reason = FindingsUnavailableReason::RemoteWorktree;
+        } else if let Some(dest) = remote_unreached {
+            let reason = FindingsUnavailableReason::Unreachable {
+                machine: dest.to_string(),
+            };
             if has_review {
                 immediate_review_unavailable = Some(reason.clone());
             }
             if has_findings && pinned_findings.is_none() {
-                immediate_findings_unavailable = Some(reason);
+                let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
+                if all_pinned {
+                    if let Some((pin_pr, pin_source, pin_sha)) = self
+                        .viewed()
+                        .and_then(|right| right.findings_pinned_refresh_source(force))
+                    {
+                        pinned_findings = Some(PinnedFindingsLoad {
+                            pr: pin_pr,
+                            source: pin_source,
+                            head_sha: pin_sha,
+                            pin: false,
+                        });
+                        want_findings = true;
+                    }
+                } else {
+                    immediate_findings_unavailable = Some(reason);
+                }
+            }
+        } else {
+            let has_review_flow = self
+                .projected
+                .flow_worktrees()
+                .into_iter()
+                .any(|(m, id, _, _)| m == current_machine && id == current_worktree);
+            if has_review {
+                immediate_review_unavailable = Some(if has_review_flow {
+                    FindingsUnavailableReason::PrUnknown
+                } else {
+                    FindingsUnavailableReason::NoReviewYet
+                });
+            }
+            if has_findings && pinned_findings.is_none() {
+                let all_pinned = self.viewed().is_some_and(Viewed::all_findings_pinned);
+                if all_pinned {
+                    if let Some((pin_pr, pin_source, pin_sha)) = self
+                        .viewed()
+                        .and_then(|right| right.findings_pinned_refresh_source(force))
+                    {
+                        pinned_findings = Some(PinnedFindingsLoad {
+                            pr: pin_pr,
+                            source: pin_source,
+                            head_sha: pin_sha,
+                            pin: false,
+                        });
+                        want_findings = true;
+                    }
+                } else {
+                    immediate_findings_unavailable = Some(FindingsUnavailableReason::PrUnknown);
+                }
             }
         }
 
@@ -12498,6 +13048,8 @@ impl App {
             return dirty;
         }
 
+        let is_remote = matches!(current_machine, Machine::Remote(_));
+        let is_new_pin = pinned_findings.as_ref().is_some_and(|pin| pin.pin);
         let target = ReviewSyncTarget {
             on: current_machine,
             worktree: current_worktree,
@@ -12507,6 +13059,35 @@ impl App {
             diff_head,
             pinned_findings,
         };
+        if is_remote
+            && !force
+            && !is_new_pin
+            && self
+                .review_sync
+                .last_remote_completed
+                .as_deref()
+                .is_some_and(|completed| {
+                    completed.viewed == viewed_number
+                        && completed.review_views == review_views
+                        && completed.findings_views == findings_views
+                        && completed.target == target
+                })
+        {
+            return dirty;
+        }
+        if is_remote && (force || is_new_pin) {
+            self.review_sync.last_remote_completed = None;
+        }
+        let _ = self.pane.with_viewed_mut(|right| {
+            if is_new_pin {
+                dirty |= right.set_findings_loading_for_pin();
+            } else if want_findings {
+                dirty |= right.set_findings_loading_if_unloaded();
+            }
+            if is_remote && want_review {
+                dirty |= right.set_review_findings_loading_if_unloaded();
+            }
+        });
         match &mut self.review_sync.flight {
             ReviewSyncFlight::InFlight {
                 target: inflight_target,
@@ -12652,20 +13233,27 @@ impl App {
     }
 
     fn open_past_reviews(&mut self, wall: SystemTime) {
-        let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
-            Some(Ok(root)) => root.to_path_buf(),
-            Some(Err(unset)) => {
-                self.sidebar
-                    .notify(Level::Error, format!("past reviews: {unset}"));
-                return;
+        let on = self
+            .viewed()
+            .map_or(Machine::Local, |right| right.machine().clone());
+        let state_dir = if on == Machine::Local {
+            match self.state_folder.as_ref().map(state::Folder::root) {
+                Some(Ok(root)) => Some(root.to_path_buf()),
+                Some(Err(unset)) => {
+                    self.sidebar
+                        .notify(Level::Error, format!("past reviews: {unset}"));
+                    return;
+                }
+                None => {
+                    self.sidebar.notify(
+                        Level::Error,
+                        "past reviews: no state folder configured".to_owned(),
+                    );
+                    return;
+                }
             }
-            None => {
-                self.sidebar.notify(
-                    Level::Error,
-                    "past reviews: no state folder configured".to_owned(),
-                );
-                return;
-            }
+        } else {
+            None
         };
         let token = match self.past_reviews_token {
             None => NonZeroU64::MIN,
@@ -12675,30 +13263,36 @@ impl App {
         };
         self.past_reviews_token = Some(token);
         let current_pr = self.viewed().and_then(|right| {
-            let (_, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
-            let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+            let machine = right.machine();
+            let (_, wt) = self.projected.holding(machine, right.worktree())?;
+            let pr = self.sidebar.pull_request_for(machine, &wt.folder)?;
             GitHubPullPage::from_pull_page(pr).ok()
         });
         let picker = PastReviewsPicker::loading(token, current_pr);
         self.give(self.pane.side(), Some(Over::PastReviews(picker)), wall);
-        self.queue_effect(Effect::ListPastReviews { token, state_dir });
+        self.queue_effect(Effect::ListPastReviews {
+            token,
+            on,
+            state_dir,
+        });
     }
 
     fn open_saved_review(
         &mut self,
-        saved: &SavedReview,
+        saved: &PastReview,
         worktree: Option<(Machine, WorktreeId)>,
         wall: SystemTime,
     ) {
+        let machine = saved.machine();
         let matching_worktree = worktree.or_else(|| {
             self.projected
-                .projects(&Machine::Local)
+                .projects(&machine)
                 .iter()
                 .flat_map(lune_domain::rows::Project::worktrees)
                 .find_map(|wt| {
-                    let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+                    let pr = self.sidebar.pull_request_for(&machine, &wt.folder)?;
                     let page = GitHubPullPage::from_pull_page(pr).ok()?;
-                    (page == saved.pr).then_some((Machine::Local, wt.id))
+                    (page == saved.pr).then_some((machine.clone(), wt.id))
                 })
         });
         if let Some((on, worktree)) = matching_worktree {
@@ -12715,7 +13309,7 @@ impl App {
             right.machine().clone(),
             right.worktree(),
             saved.pr.clone(),
-            saved.dir.clone(),
+            saved.source.clone(),
             saved.head_sha.clone(),
         ));
         self.with_shown(Viewed::findings);
@@ -12859,7 +13453,10 @@ impl App {
     ) -> Option<lune_domain::reviews::ReviewFinding> {
         use lune_domain::reviews::FollowUpBlocked;
 
-        match luned::flows::review_store::load_review_dir(&target.review_dir, &target.head_sha) {
+        let ReviewSource::Local(review_dir) = &target.source else {
+            return None;
+        };
+        match luned::flows::review_store::load_review_dir(review_dir, &target.head_sha) {
             luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } => {
                 match report.check_finding_fileable(&target.finding_id) {
                     Ok(finding) => Some(finding.clone()),
@@ -12902,57 +13499,53 @@ impl App {
     fn resolve_followup_repository(
         &self,
         pr: &GitHubPullPage,
-        review_dir: &Path,
+        source: &ReviewSource,
     ) -> Result<issue::Repository, &'static str> {
-        let matching_pr_repo =
-            self.projected
-                .projects(&Machine::Local)
-                .iter()
-                .find_map(|project| {
-                    project.worktrees().iter().find_map(|wt| {
-                        let wt_pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
-                        let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
-                        (gh_pr == *pr).then(|| issue::Repository {
-                            on: Machine::Local,
-                            dir: wt.folder.clone(),
-                            home: project.dir.as_str().to_owned(),
-                            name: project.name.to_string(),
-                        })
-                    })
-                });
+        let on = source.machine();
+        let matching_pr_repo = self.projected.projects(&on).iter().find_map(|project| {
+            project.worktrees().iter().find_map(|wt| {
+                let wt_pr = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
+                (gh_pr == *pr).then(|| issue::Repository {
+                    on: on.clone(),
+                    dir: wt.folder.clone(),
+                    home: project.dir.as_str().to_owned(),
+                    name: project.name.to_string(),
+                })
+            })
+        });
         if let Some(repo) = matching_pr_repo {
             return Ok(repo);
         }
-        let viewed_local = self.viewed().and_then(|right| {
-            if *right.machine() != Machine::Local {
+        let viewed_on_machine = self.viewed().and_then(|right| {
+            if *right.machine() != on {
                 return None;
             }
-            let (project, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
+            let (project, wt) = self.projected.holding(&on, right.worktree())?;
             Some(issue::Repository {
-                on: Machine::Local,
+                on: on.clone(),
                 dir: wt.folder.clone(),
                 home: project.dir.as_str().to_owned(),
                 name: project.name.to_string(),
             })
         });
-        if let Some(repo) = viewed_local {
+        if let Some(repo) = viewed_on_machine {
             return Ok(repo);
         }
-        let any_local = self
-            .projected
-            .projects(&Machine::Local)
-            .iter()
-            .find_map(|project| {
-                project.worktrees().first().map(|wt| issue::Repository {
-                    on: Machine::Local,
-                    dir: wt.folder.clone(),
-                    home: project.dir.as_str().to_owned(),
-                    name: project.name.to_string(),
-                })
-            });
-        if let Some(repo) = any_local {
+        let any_on_machine = self.projected.projects(&on).iter().find_map(|project| {
+            project.worktrees().first().map(|wt| issue::Repository {
+                on: on.clone(),
+                dir: wt.folder.clone(),
+                home: project.dir.as_str().to_owned(),
+                name: project.name.to_string(),
+            })
+        });
+        if let Some(repo) = any_on_machine {
             return Ok(repo);
         }
+        let ReviewSource::Local(review_dir) = source else {
+            return Err("file issue: open a worktree on the remote machine first");
+        };
         let raw_dir = review_dir
             .to_str()
             .ok_or("file issue: review directory path is not valid UTF-8")?;
@@ -12969,12 +13562,12 @@ impl App {
     fn open_followup_issue(
         &mut self,
         pr: Option<GitHubPullPage>,
-        review_dir: PathBuf,
+        source: ReviewSource,
         head_sha: lune_domain::flows::GitOid,
-        finding_id: &lune_domain::reviews::FindingId,
+        finding: Box<lune_domain::reviews::ReviewFinding>,
         now: SystemTime,
     ) {
-        let resolved_pr = pr.or_else(|| {
+        let resolved_pr = pr.or_else(|| source.remote_pr().cloned()).or_else(|| {
             self.viewed().and_then(|right| {
                 let on = right.machine();
                 let (_, wt) = self.projected.holding(on, right.worktree())?;
@@ -12989,8 +13582,9 @@ impl App {
             );
             return;
         };
+        let finding_id = finding.id().clone();
         let followup = issue::FollowUpTarget {
-            review_dir,
+            source,
             head_sha,
             finding_id: finding_id.clone(),
         };
@@ -13001,8 +13595,14 @@ impl App {
             );
             return;
         }
-        let Some(fresh_finding) = self.load_fileable_followup(&followup) else {
-            return;
+        let fresh_finding = match &followup.source {
+            ReviewSource::Local(_) => {
+                let Some(fresh) = self.load_fileable_followup(&followup) else {
+                    return;
+                };
+                fresh
+            }
+            ReviewSource::Remote { .. } => *finding,
         };
         let body = lune_domain::reviews::format_followup_issue_body(
             &pr,
@@ -13017,7 +13617,7 @@ impl App {
                 return;
             }
         };
-        let repository = match self.resolve_followup_repository(&pr, &followup.review_dir) {
+        let repository = match self.resolve_followup_repository(&pr, &followup.source) {
             Ok(repo) => repo,
             Err(why) => {
                 self.sidebar.notify(Level::Error, why.to_owned());
@@ -13312,7 +13912,7 @@ impl App {
             }
             Picked::Shortcut(shortcut) => {
                 self.give(self.pane.side(), None, wall);
-                self.run_shortcut(shortcut, wall);
+                self.run_shortcut(shortcut, now);
             }
             Picked::Menu {
                 context,
@@ -13403,7 +14003,9 @@ impl App {
                         self.give(self.pane.side(), None, now);
                         return;
                     }
-                    if self.load_fileable_followup(&target).is_none() {
+                    if matches!(target.source, ReviewSource::Local(_))
+                        && self.load_fileable_followup(&target).is_none()
+                    {
                         self.give(self.pane.side(), None, now);
                         return;
                     }
@@ -13474,19 +14076,20 @@ impl App {
         self.queue_effect(Effect::InspectReviewPost(inspecting));
     }
 
+    fn has_session_dictation_target(&self) -> bool {
+        matches!(
+            self.pane.side(),
+            SplitSide::Session(_) | SplitSide::Collapsed(_)
+        ) && self.overlay() == PanelOverlay::None
+            && self.right_insert_target().is_some()
+            && !self.is_focused_view_locked()
+    }
+
     fn take_dictation_target(&mut self) -> Option<Where> {
-        let waiting_on_session = self.overlay() == PanelOverlay::None
-            && matches!(
-                (self.holder(), self.pane.side()),
-                (
-                    Holder::Sidebar(Holding::Afloat),
-                    SplitSide::Session(_) | SplitSide::Collapsed(_)
-                )
-            )
+        let waiting_on_session = matches!(self.holder(), Holder::Sidebar(Holding::Afloat))
             && self.sidebar.floating_waits();
         let on_session = (matches!(self.holder(), Holder::Terminal(_)) || waiting_on_session)
-            && self.right_insert_target().is_some()
-            && !self.is_focused_view_locked();
+            && self.has_session_dictation_target();
         match self.over.take() {
             None if on_session => {
                 if waiting_on_session {
@@ -13518,7 +14121,23 @@ impl App {
         }
     }
 
+    fn dictation_trigger(&self) -> dictation::Trigger {
+        if self.releases && self.dictation_mode == luned::accessibility::DictationMode::Auto {
+            dictation::Trigger::HoldOrTap
+        } else {
+            dictation::Trigger::Toggle
+        }
+    }
+
     fn dictate(&mut self, now: Moment) -> bool {
+        self.dictate_with_trigger(now, self.dictation_trigger())
+    }
+
+    fn dictate_toggle(&mut self, now: Moment) -> bool {
+        self.dictate_with_trigger(now, dictation::Trigger::Toggle)
+    }
+
+    fn dictate_with_trigger(&mut self, now: Moment, trigger: dictation::Trigger) -> bool {
         let Some(under) = self.take_dictation_target() else {
             return false;
         };
@@ -13546,15 +14165,13 @@ impl App {
                 let speech = self
                     .speech
                     .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
-                let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
-                Dictation::hearing(
+                let listening = speech.listen(
                     number,
-                    listening,
-                    skills,
-                    stopping,
-                    self.releases,
-                    now.steady,
-                )
+                    voiced::Ends::Asked,
+                    self.speech_timing,
+                    &self.events,
+                );
+                Dictation::hearing(number, listening, skills, stopping, trigger, now.steady)
             }
             Ok(voiced) => {
                 if let Some(fetch) = &mut self.fetching {
@@ -13621,6 +14238,11 @@ impl App {
 
     fn aloud_shown(&self) -> Option<aloud::Shown> {
         self.aloud.as_ref().and_then(Aloud::shown)
+    }
+
+    fn aloud_active(&self) -> bool {
+        self.aloud.as_ref().is_some_and(Aloud::active)
+            || matches!(self.desktop.reader(), Reader::Another(_))
     }
 
     fn nameable(&self, number: NonZeroU64, under: &Where) -> Skills {
@@ -13756,33 +14378,62 @@ impl App {
     fn control_reader(&mut self, voiced: Voiced, control: Control, from: Option<u64>) -> bool {
         let aloud = self.aloud(voiced);
         match control {
-            Control::Toggle => aloud.toggle(),
-            Control::Stop => aloud.press(aloud::Button::Stop),
-            Control::Speed(change) => {
-                let percent = aloud.speed.change(change);
-                let saved = self.state_folder.as_ref().map_or_else(
-                    || Err(state::Unset.to_string()),
-                    |folder| percent.keep(folder),
-                );
+            Control::Hush => {
+                let _ = aloud.press(aloud::Button::Stop);
+            }
+            Control::Toggle | Control::Stop => {
+                let changed = if control == Control::Toggle {
+                    aloud.toggle()
+                } else {
+                    aloud.press(aloud::Button::Stop)
+                };
+                if changed {
+                    return false;
+                }
                 if let Some(from) = from {
-                    let reply = match saved {
-                        Ok(()) => peers::FromVoiceHolder::Speed(percent),
-                        Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
-                    };
-                    self.desktop.voice_reply(from, reply);
-                }
-                if let Err(why) = saved {
-                    self.sidebar.notify(
-                        Level::Warn,
-                        format!("{}, could not save: {why}", percent.notice()),
-                    );
-                    return true;
-                }
-                if from.is_none() {
-                    self.sidebar.notify(Level::Info, percent.notice());
+                    self.desktop
+                        .voice_reply(from, peers::FromVoiceHolder::NothingPlaying);
+                } else {
+                    self.sidebar
+                        .notify(Level::Info, aloud::NothingPlaying.to_string());
                     return true;
                 }
             }
+            Control::Speed(change) => match aloud.speed.change(change) {
+                aloud::Changed::To(percent) => {
+                    let saved = self.state_folder.as_ref().map_or_else(
+                        || Err(state::Unset.to_string()),
+                        |folder| percent.keep(folder),
+                    );
+                    if let Some(from) = from {
+                        let reply = match saved {
+                            Ok(()) => peers::FromVoiceHolder::Speed(percent),
+                            Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
+                        };
+                        self.desktop.voice_reply(from, reply);
+                    }
+                    if let Err(why) = saved {
+                        self.sidebar.notify(
+                            Level::Warn,
+                            format!("{}, could not save: {why}", percent.notice()),
+                        );
+                        return true;
+                    }
+                    if from.is_none() {
+                        self.sidebar.notify(Level::Info, percent.notice());
+                        return true;
+                    }
+                }
+                aloud::Changed::AtBound(bound) => {
+                    if let Some(from) = from {
+                        self.desktop
+                            .voice_reply(from, peers::FromVoiceHolder::SpeedBound(bound));
+                    } else {
+                        self.sidebar.notify(Level::Info, bound.notice());
+                        return true;
+                    }
+                }
+            },
         }
         false
     }
@@ -13793,10 +14444,10 @@ impl App {
                 if let Some(aloud) = &mut self.aloud
                     && aloud.shown().is_some()
                 {
-                    aloud.press(aloud::Button::Stop);
+                    let _ = aloud.press(aloud::Button::Stop);
                 }
             }
-            Reader::Another(holder) => holder.control(Control::Stop),
+            Reader::Another(holder) => holder.control(Control::Hush),
             Reader::Nobody(_) => {}
         }
     }
@@ -14121,7 +14772,7 @@ impl App {
         } else {
             voiced::Ends::Paused
         };
-        let listening = speech.listen(number, ends, &self.events);
+        let listening = speech.listen(number, ends, self.speech_timing, &self.events);
         Some(Ear {
             number,
             mic,
@@ -15749,6 +16400,38 @@ fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String>
     }
 }
 
+fn harness_switch_notice(
+    before: Option<agents::Harness>,
+    to: FlowHarness,
+    summary: &luned::api::FlowSummary,
+) -> Result<String, String> {
+    let row = rows::FlowRow::of_api(summary)?;
+    row.took_switch(to)?;
+    assert!(
+        row.harness == Some(to.harness()) || row.harness_next == Some(to),
+        "took_switch guarantees the summary reflects the requested harness"
+    );
+    let notice = if row.harness_next == Some(to) {
+        match row.harness {
+            Some(now) => format!(
+                "ship: switches from {} to {} at its next step",
+                now.program(),
+                to.program()
+            ),
+            None => format!("ship: switches to {} at its next step", to.program()),
+        }
+    } else if before == Some(to.harness()) {
+        format!("ship: stays on {}", to.program())
+    } else {
+        match before {
+            Some(from) => format!("ship: switched from {} to {}", from.program(), to.program()),
+            None => format!("ship: switched to {}", to.program()),
+        }
+    };
+    assert!(!notice.is_empty(), "a harness switch notice is non-empty");
+    Ok(notice)
+}
+
 fn flow_transition(
     before: Option<&FlowState>,
     name: &str,
@@ -16320,7 +17003,7 @@ mod tests {
     }
 
     fn busy_host(views: u32, topic: &str) -> Host {
-        use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=views)
             .map(|id| api::Terminal {
@@ -16358,7 +17041,7 @@ mod tests {
             pid: views,
             harness: Some(Harness::ClaudeCode.into()),
             cwd: "/w/lune".to_owned(),
-            status: Some(Reported::KnownStatus(Status::Busy.into())),
+            reported_status: Some(ReportedStatus::Working(())),
             status_since: None,
             terminal: Some(api::TerminalKey { id: views, made_at }),
             topic: Some(topic.to_owned()),
@@ -16720,7 +17403,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            true,
+            dictation::Trigger::HoldOrTap,
             now.steady,
         );
         app.over = Some(Over::Dictation(dictation, Where::Session(None)));
@@ -17853,8 +18536,9 @@ mod tests {
             },
             to: OnGitHub::parse("lorenzolfm/lune").unwrap(),
             words: Said::new("the words".to_owned()).unwrap(),
-            followup: None,
-            filed: Err(Unfiled::Refused("gh is not logged in".to_owned())),
+            outcome: issue::FilingOutcome::Issue(Err(luned::issues::Unfiled::Refused(
+                "gh is not logged in".to_owned(),
+            ))),
         };
         let worker = {
             let events = events.to_loop();
@@ -19225,7 +19909,7 @@ mod tests {
 
     #[test]
     fn a_worktree_view_s_titles_follow_its_agy_agent_from_auto_title_to_live_topics() {
-        use luned::api::{self, Harness, NameSource, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, NameSource, agent::ReportedStatus, projects};
 
         let (mut terminal, written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
@@ -19277,7 +19961,7 @@ mod tests {
                 pid: 42,
                 harness: Some(Harness::Antigravity.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(Status::Idle.into())),
+                reported_status: Some(ReportedStatus::Idle(())),
                 terminal: Some(api::TerminalKey { id: 1, made_at }),
                 name: Some(api::Name {
                     text: "Initial agy title".to_owned(),
@@ -19515,6 +20199,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -20053,7 +20738,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            false,
+            dictation::Trigger::Toggle,
             now.steady,
         );
         app.give(
@@ -20372,7 +21057,7 @@ mod tests {
     #[test]
     fn take_over_notice_names_the_step_and_skill() {
         let summary =
-            |step_number, stage_label: &str, stage_skill: Option<&str>| luned::api::FlowSummary {
+            |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
                 worktree: 1,
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
@@ -20387,8 +21072,7 @@ mod tests {
                 resume_session: None,
                 controls: vec![luned::api::FlowControl::Resume.into()],
                 past_steps: Vec::new(),
-                stage_skill: stage_skill.map(str::to_owned),
-                stage_skills: stage_skill
+                stage_skills: skill
                     .map(|skill| vec![skill.to_owned()])
                     .unwrap_or_default(),
                 status: Some(luned::api::flow_summary::Status::Paused(
@@ -20396,11 +21080,13 @@ mod tests {
                         reason: luned::api::FlowPauseReason::UserPaused.into(),
                         taken_over: true,
                         notice_dismissed: false,
+                        limit_resets_at_secs: None,
                     },
                 )),
                 effort: None,
                 step_limits: None,
                 landing: false,
+                overnight: false,
                 since_secs: None,
             };
         assert_eq!(
@@ -20436,6 +21122,7 @@ mod tests {
                 reason: luned::api::FlowPauseReason::UserPaused.into(),
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             },
         ));
         assert!(take_over_notice(&not_taken).is_err());
@@ -20489,6 +21176,69 @@ mod tests {
     }
 
     #[test]
+    fn harness_switch_notice_distinguishes_now_at_next_step_and_kept() {
+        let summary = |harness: luned::api::Harness, next: Option<luned::api::Harness>| {
+            luned::api::FlowSummary {
+                worktree: 1,
+                flow_name: "default".to_owned(),
+                mode: luned::api::FlowMode::Unattended.into(),
+                harness: harness.into(),
+                harness_next: next.map(Into::into),
+                step_number: 1,
+                step_total: 4,
+                stage_label: "implement".to_owned(),
+                badge: "1/4 implement".to_owned(),
+                status: Some(luned::api::flow_summary::Status::Running(())),
+                ..luned::api::FlowSummary::default()
+            }
+        };
+
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched from claude to codex".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(
+                    luned::api::Harness::ClaudeCode,
+                    Some(luned::api::Harness::Codex)
+                ),
+            ),
+            Ok("ship: switches from claude to codex at its next step".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::ClaudeCode,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            ),
+            Ok("ship: stays on claude".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                None,
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched to codex".to_owned())
+        );
+        assert!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
@@ -20501,11 +21251,13 @@ mod tests {
             badge: "step failed".to_owned(),
             status,
             detail: detail.map(str::to_owned),
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: Vec::new(),
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
@@ -20929,7 +21681,7 @@ mod tests {
         );
     }
 
-    fn overnight_listed(number: u32) -> sections::OvernightQueueView {
+    fn overnight_listed_on(on: &Machine, number: u32) -> sections::OvernightQueueView {
         use luned::api::list_overnight_queue_response::Admission;
         use luned::api::overnight_order::State;
         let response = luned::api::ListOvernightQueueResponse {
@@ -20942,7 +21694,11 @@ mod tests {
             admission: Some(Admission::Stopped("settings".to_owned())),
             notices: Vec::new(),
         };
-        sections::OvernightQueueView::of_api(&Machine::Local, response).unwrap()
+        sections::OvernightQueueView::of_api(on, response).unwrap()
+    }
+
+    fn overnight_listed(number: u32) -> sections::OvernightQueueView {
+        overnight_listed_on(&Machine::Local, number)
     }
 
     #[test]
@@ -20954,26 +21710,253 @@ mod tests {
         let asks = |app: &mut App| {
             app.take_effects()
                 .iter()
-                .filter(|effect| matches!(effect, Effect::ListOvernightQueue))
+                .filter(|effect| {
+                    matches!(effect, Effect::ListOvernightQueue { on: Machine::Local })
+                })
                 .count()
         };
         app.follow(Asked::Section(Showing::Flows), now);
         assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
         assert_eq!(asks(&mut app), 1);
 
-        let removed = || Event::OvernightQueueChanged(Ok("Removed 7".to_owned()));
+        let removed = || Event::OvernightQueueChanged {
+            on: Machine::Local,
+            changed: Ok("Removed 7".to_owned()),
+        };
         app.handle_at(removed(), now);
         assert_eq!(asks(&mut app), 0, "one listing is in flight at a time");
-        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(7))), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(7)),
+            },
+            now,
+        );
         assert!(!sidebar_text(&mut app, now).contains("o/r #7"));
         assert_eq!(asks(&mut app), 1, "the outdated listing is asked again");
 
-        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(8))), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(8)),
+            },
+            now,
+        );
         assert!(sidebar_text(&mut app, now).contains("o/r #8"));
         app.handle_at(removed(), now);
         assert_eq!(asks(&mut app), 1, "a change lists the queue at once");
-        app.handle_at(Event::OvernightQueue(Err("busy".to_owned())), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Err("busy".to_owned()),
+            },
+            now,
+        );
         assert!(sidebar_text(&mut app, now).contains("o/r #8"));
+    }
+
+    #[test]
+    fn remote_ssh_machines_are_polled_for_overnight_queues_and_errors_stay_isolated() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
+        let asked: Vec<Machine> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ListOvernightQueue { on } => Some(on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, vec![Machine::Local, remote.clone()]);
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(11)),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 22)),
+            },
+            now,
+        );
+        let drawn = sidebar_text(&mut app, now);
+        assert!(drawn.contains("o/r #11"), "{drawn}");
+        assert!(drawn.contains("o/r #22"), "{drawn}");
+        assert!(drawn.contains("box"), "{drawn}");
+
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        let polled_again: Vec<Machine> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ListOvernightQueue { on } => Some(on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(polled_again, vec![remote.clone()]);
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote,
+                listed: Err("timeout".to_owned()),
+            },
+            now,
+        );
+        let drawn_after_error = sidebar_text(&mut app, now);
+        assert!(drawn_after_error.contains("o/r #11"), "{drawn_after_error}");
+        assert!(drawn_after_error.contains("o/r #22"), "{drawn_after_error}");
+    }
+
+    #[test]
+    fn forgetting_a_remote_prunes_its_overnight_queue_and_drops_inflight_replies() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(11)),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 22)),
+            },
+            now,
+        );
+        assert!(sidebar_text(&mut app, now).contains("o/r #22"));
+
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+        let drawn_after_forget = sidebar_text(&mut app, now);
+        assert!(
+            drawn_after_forget.contains("o/r #11"),
+            "{drawn_after_forget}"
+        );
+        assert!(
+            !drawn_after_forget.contains("o/r #22"),
+            "{drawn_after_forget}"
+        );
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 23)),
+            },
+            now,
+        );
+        let drawn_after_late = sidebar_text(&mut app, now);
+        assert!(!drawn_after_late.contains("o/r #23"), "{drawn_after_late}");
+        assert!(!app.overnight_listings.contains_key(&remote));
+    }
+
+    #[test]
+    fn refusing_overnight_effects_does_not_requeue_onto_a_full_effects_queue() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.refuse_effect(
+            Effect::ListOvernightQueue { on: remote.clone() },
+            EFFECTS_QUEUE_FULL.to_owned(),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.refuse_effect(
+            Effect::PruneOvernightQueue { on: remote.clone() },
+            EFFECTS_QUEUE_FULL.to_owned(),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        let issue = GitHubIssuePage::parse("https://github.com/o/r/issues/7").unwrap();
+        assert_eq!(
+            overnight_error_notice(&Machine::Local, "busy"),
+            "overnight queue: busy"
+        );
+        assert_eq!(
+            overnight_error_notice(&remote, "busy"),
+            "overnight queue on box: busy"
+        );
+        assert_eq!(
+            overnight_removed_notice(&remote, &issue),
+            "Removed https://github.com/o/r/issues/7 from box's overnight queue"
+        );
+        assert_eq!(
+            overnight_cleared_notice(&remote, 2),
+            "Cleared 2 overnight orders on box"
+        );
     }
 
     #[test]
@@ -21737,6 +22720,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -24024,6 +25008,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 ],
                 shown: Some(show_response::laid::Shown::Tiled(98)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -24086,6 +25071,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             views,
             shown: Some(show_response::laid::Shown::Tiled(focused)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap()
@@ -24934,6 +25920,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -26022,7 +27009,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 30,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: talk.to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            reported_status: Some(api::agent::ReportedStatus::Idle(())),
             terminal: Some(api::TerminalKey { id: 30, made_at }),
             topic: Some("the morning brief".to_owned()),
             telemetry: Some(api::AgentTelemetry {
@@ -26420,6 +27407,140 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let mut reply = String::new();
         peer.read_to_string(&mut reply).unwrap();
         assert_eq!(reply, "speed-unsaved 125\n");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn idle_controls_and_speed_bounds_report_notices_while_hush_stays_quiet() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        assert!(!app.context().aloud_active());
+
+        app.hush();
+        assert_eq!(app.sidebar.notices().newest(), None);
+
+        assert!(app.control_aloud(Control::Toggle));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+        assert!(app.control_aloud(Control::Stop));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 0.75x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at minimum (0.75x)")
+        );
+
+        app.state_folder = Some(state::Folder::at(state.path().to_owned()));
+        for _ in 0..5 {
+            assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        }
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 2x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at maximum (2x)")
+        );
+
+        let _quiet = app.aloud.as_mut().unwrap().test_reading();
+        assert!(app.context().aloud_active());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_hears_idle_control_and_speed_bound_replies() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        let (holder, mut peer) = UnixStream::pair().unwrap();
+        let voiced = voiced::VOICE.unwrap();
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peer(
+                voiced,
+                1,
+                peers::VoicePeered::Came(holder),
+            )),
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Hush,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Toggle,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Stop,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        app.state_folder = None;
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        assert_eq!(app.sidebar.notices().newest(), None);
+        drop(app);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).unwrap();
+        assert_eq!(
+            reply,
+            "nothing-playing\nnothing-playing\nspeed 75\nspeed-bound 75\n"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_window_keeps_aloud_active_for_remote_voice_controls() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, _holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        assert!(matches!(app.desktop.reader(), Reader::Another(_)));
+        assert!(app.context().aloud_active());
     }
 
     #[cfg(feature = "voice")]
@@ -27084,7 +28205,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -27132,7 +28253,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -27213,6 +28334,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(9)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap()
@@ -27259,7 +28381,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 7,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: "/w/lune-issue-7".to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Waiting.into())),
+            reported_status: Some(api::agent::ReportedStatus::Blocked(
+                api::BlockedStatus::default(),
+            )),
             terminal: Some(api::TerminalKey { id: 3, made_at }),
             topic: Some("asks first".to_owned()),
             ..api::Agent::default()
@@ -27520,6 +28644,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ],
             shown: Some(show_response::laid::Shown::Tiled(10)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -27614,6 +28739,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -27847,6 +28973,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -29893,7 +31020,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         force,
                     } => {
                         ran = true;
-                        let (review, findings) = run_review_findings_sync(&state_dir, &target);
+                        let (review, findings) =
+                            run_review_findings_sync(state_dir.as_deref(), None, &target);
                         app.handle_at(
                             Event::ReviewFindingsSynced {
                                 generation,
@@ -29905,16 +31033,24 @@ diff --git a/src/two.rs b/src/two.rs\n\
                             now,
                         );
                     }
-                    Effect::ListPastReviews { token, state_dir } => {
+                    Effect::ListPastReviews {
+                        token,
+                        on: Machine::Local,
+                        state_dir: Some(state_dir),
+                    } => {
                         ran = true;
-                        let listed = luned::flows::review_store::list_reviews(&state_dir);
+                        let listed =
+                            luned::flows::review_store::list_reviews(&state_dir).map(|reviews| {
+                                reviews.into_iter().map(PastReview::from_local).collect()
+                            });
                         app.handle_at(Event::PastReviewsListed { token, listed }, now);
                     }
                     Effect::MutateReview { id, mutation } => {
                         ran = true;
-                        let dir = mutation.dir.clone();
-                        let result = crate::review_findings::execute_review_mutation(&mutation);
-                        app.handle_at(Event::ReviewMutated { id, dir, result }, now);
+                        let target = (mutation.source.clone(), mutation.head_sha.clone());
+                        let result =
+                            crate::review_findings::execute_review_mutation(&mutation, None);
+                        app.handle_at(Event::ReviewMutated { id, target, result }, now);
                     }
                     _ => {}
                 }
@@ -30003,6 +31139,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -30400,6 +31537,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -30666,6 +31804,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -30744,7 +31883,8 @@ diff --git a/src/lib.rs b/src/lib.rs
                 _ => None,
             })
             .expect("a forced sync goes to a worker");
-        let (read_before, findings_before) = run_review_findings_sync(&state_dir, &target);
+        let (read_before, findings_before) =
+            run_review_findings_sync(state_dir.as_deref(), None, &target);
 
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('x')))),
@@ -30754,7 +31894,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(saves.len(), 1);
         let (id, save) = saves.remove(0);
         let read_revision = save.expected_revision;
-        let written = crate::review_findings::execute_review_mutation(&save);
+        let written = crate::review_findings::execute_review_mutation(&save, None);
         assert!(matches!(
             written,
             Ok(luned::flows::review_store::UpdateOutcome::Saved { .. })
@@ -30762,7 +31902,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         app.handle_at(
             Event::ReviewMutated {
                 id,
-                dir: review_dir.clone(),
+                target: (
+                    ReviewSource::Local(review_dir.clone()),
+                    save.head_sha.clone(),
+                ),
                 result: written,
             },
             now,
@@ -30798,7 +31941,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "the pane keeps the revision the save wrote, not the one the sync read"
         );
         assert!(matches!(
-            crate::review_findings::execute_review_mutation(&next),
+            crate::review_findings::execute_review_mutation(&next, None),
             Ok(luned::flows::review_store::UpdateOutcome::Saved { .. })
         ));
     }
@@ -30818,7 +31961,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             Machine::Local,
             worktree,
             GitHubPullPage::of(PullPage::parse(ON_A_REVIEW_PR).unwrap()).unwrap(),
-            older_dir,
+            ReviewSource::Local(older_dir),
             lune_domain::flows::GitOid::parse(older_sha).unwrap(),
         ));
 
@@ -30900,6 +32043,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31076,6 +32220,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31167,13 +32312,13 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let mut executed = 0usize;
         let (id1, mut1) = initial_mutations.into_iter().next().unwrap();
-        let dir1 = mut1.dir.clone();
-        let res1 = crate::review_findings::execute_review_mutation(&mut1);
+        let target1 = (mut1.source.clone(), mut1.head_sha.clone());
+        let res1 = crate::review_findings::execute_review_mutation(&mut1, None);
         executed += 1;
         app.handle_at(
             Event::ReviewMutated {
                 id: id1,
-                dir: dir1,
+                target: target1,
                 result: res1,
             },
             now,
@@ -31192,10 +32337,10 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             assert_eq!(next_muts.len(), 1);
             let (id, mutation) = next_muts.into_iter().next().unwrap();
-            let dir = mutation.dir.clone();
-            let result = crate::review_findings::execute_review_mutation(&mutation);
+            let target = (mutation.source.clone(), mutation.head_sha.clone());
+            let result = crate::review_findings::execute_review_mutation(&mutation, None);
             executed += 1;
-            app.handle_at(Event::ReviewMutated { id, dir, result }, now);
+            app.handle_at(Event::ReviewMutated { id, target, result }, now);
         }
         assert_eq!(executed, 3, "all 3 queued mutations must execute in order");
 
@@ -31345,6 +32490,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31420,7 +32566,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "stale generation result must not trigger queued follow-up"
         );
 
-        let (review, findings) = run_review_findings_sync(&state_dir, &target);
+        let (review, findings) = run_review_findings_sync(state_dir.as_deref(), None, &target);
         app.handle_at(
             Event::ReviewFindingsSynced {
                 generation,
@@ -31533,6 +32679,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31636,14 +32783,17 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let issue_url = "https://github.com/lorenzolfm/lune/issues/360";
         let filed = luned::issues::Filed::page(issue_url, prepared.draft().title()).unwrap();
+        let recorded = issue::record_followup_filed(&followup_target, &filed, None);
         app.handle_at(
             Event::Filed {
                 number: prepared.number(),
                 repository: test_issue_repository(),
                 to: prepared.to().clone(),
                 words: Said::new(prepared.words().to_owned()).unwrap(),
-                followup: Some(followup_target),
-                filed: Ok(filed),
+                outcome: issue::FilingOutcome::FollowUp {
+                    target: followup_target,
+                    filed: Ok(issue::FiledFollowUp { filed, recorded }),
+                },
             },
             now,
         );
@@ -31720,8 +32870,12 @@ diff --git a/src/lib.rs b/src/lib.rs
                 repository: test_issue_repository(),
                 to: f3_prepared.to().clone(),
                 words: Said::new(f3_prepared.words().to_owned()).unwrap(),
-                followup: Some(f3_target),
-                filed: Err(Unfiled::Refused("gh not logged in".to_owned())),
+                outcome: issue::FilingOutcome::FollowUp {
+                    target: f3_target,
+                    filed: Err(luned::issues::Unfiled::Refused(
+                        "gh not logged in".to_owned(),
+                    )),
+                },
             },
             now,
         );
@@ -31759,6 +32913,627 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::FileIssue(_))),
             "stale modal must not file an issue after disk finding became fixed"
+        );
+    }
+
+    #[test]
+    fn remote_worktree_findings_load_mutate_followup_refresh_and_open_past_reviews() {
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        let far_dest: Destination = "far".parse().unwrap();
+        let far_machine = Machine::Remote(far_dest.clone());
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let pr = GitHubPullPage::parse(pr_url).unwrap();
+        let reviewed_sha = "1111111111111111111111111111111111111111";
+        let reviewed_oid = lune_domain::flows::GitOid::parse(reviewed_sha).unwrap();
+        let wt_id = WorktreeId::of(100).unwrap();
+
+        let make_remote_host = |flow_status: Option<luned::api::flow_summary::Status>| {
+            let mut host = busy_host(2, "local");
+            let mut remote_projects = host.projects.clone();
+            if let Some(status) = flow_status
+                && let Some(luned::api::projects::Held::Kept(kept)) =
+                    remote_projects.as_mut().and_then(|p| p.held.as_mut())
+                && let Some(luned::api::project::Holds::Clone(clone)) =
+                    kept.projects[0].holds.as_mut()
+            {
+                clone.worktrees[0].flow = Some(luned::api::FlowSummary {
+                    worktree: wt_id.get(),
+                    flow_name: "review".to_owned(),
+                    mode: luned::api::FlowMode::Unattended.into(),
+                    step_number: 1,
+                    step_total: 1,
+                    stage_label: "triage".to_owned(),
+                    badge: "reviewed".to_owned(),
+                    status: Some(status),
+                    ..luned::api::FlowSummary::default()
+                });
+            }
+            let pr_api = lune_protocol::github::PullRequest {
+                page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+                state: lune_protocol::github::State::Open {
+                    draft: false,
+                    checks: None,
+                    mergeability: None,
+                },
+                stale: false,
+            }
+            .to_api("/w/lune");
+            host.remotes.push(luned::api::Remote {
+                destination: "far".to_owned(),
+                reached: Some(luned::api::remote::Reached::Host(
+                    luned::api::remote::Host {
+                        projects: remote_projects,
+                        pull_requests: vec![pr_api],
+                        ..luned::api::remote::Host::default()
+                    },
+                )),
+            });
+            host
+        };
+
+        app.handle_at(
+            Event::Daemon(Ok(make_remote_host(Some(
+                luned::api::flow_summary::Status::Running(()),
+            )))),
+            now,
+        );
+        app.open_findings_for(&far_machine, wt_id, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                owns_size: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
+
+        let loading_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            loading_screen.contains("Loading review findings"),
+            "remote findings view should open immediately in loading state:\n{loading_screen}"
+        );
+        assert!(
+            !loading_screen.contains("Open the PR on the machine"),
+            "{loading_screen}"
+        );
+
+        let (generation, target, state_dir, force) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    state_dir,
+                    force,
+                } => Some((generation, target, state_dir, force)),
+                _ => None,
+            })
+            .expect("opening remote findings emits SyncReviewFindings");
+        assert_eq!(target.on, far_machine);
+        assert!(state_dir.is_none());
+
+        let remote_source = ReviewSource::remote(far_dest.clone(), pr.clone());
+        let report = lune_domain::reviews::ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{reviewed_sha}","mode":"own-pr","summary":"Remote summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"Check shift","body":"Use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"Add jitter","body":"Use bounded jitter"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let loaded = LoadedFindings {
+            source: remote_source.clone(),
+            report: report.clone(),
+            pr_summary: Some("Remote summary".to_owned()),
+        };
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation,
+                target: Box::new(target),
+                force,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Available {
+                        pr: pr.clone(),
+                        source: remote_source.clone(),
+                        head_sha: reviewed_oid.clone(),
+                        worktree_head: None,
+                    },
+                    outcome: Some(LoadOutcome::Loaded(Box::new(loaded))),
+                })),
+            },
+            now,
+        );
+        let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(screen.contains("Remote summary"), "{screen}");
+        assert!(screen.contains("Check shift"), "{screen}");
+        assert!(screen.contains("Add jitter"), "{screen}");
+
+        app.handle_at(
+            Event::Daemon(Ok(make_remote_host(Some(
+                luned::api::flow_summary::Status::Running(()),
+            )))),
+            now,
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { .. })),
+            "unchanged remote daemon tick must not re-poll remote findings"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('x')))),
+            now,
+        );
+        let mut saves = take_review_mutations(&mut app);
+        assert_eq!(saves.len(), 1);
+        let (mut_id, mutation) = saves.remove(0);
+        assert_eq!(mutation.source, remote_source);
+        assert_eq!(mutation.expected_revision, 0);
+
+        let mut latest = report.clone();
+        let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
+        latest.edit_finding_draft(&f1, "remote change").unwrap();
+        latest.bump_revision().unwrap();
+        app.handle_at(
+            Event::ReviewMutated {
+                id: mut_id,
+                target: (remote_source.clone(), reviewed_oid.clone()),
+                result: Ok(luned::flows::review_store::UpdateOutcome::Conflict {
+                    latest_report: latest,
+                    latest_summary: Some("Remote summary".to_owned()),
+                }),
+            },
+            now,
+        );
+        let conflict_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            conflict_screen.contains("remote change"),
+            "{conflict_screen}"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Issue(_))));
+        let remotes_effect = app.take_effects();
+        assert!(
+            remotes_effect
+                .iter()
+                .any(|e| matches!(e, Effect::IssueRemotes { on, .. } if *on == far_machine)),
+            "remote follow-up modal must resolve remotes on the remote machine"
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let prepared = app
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::FileIssue(prepared) => Some(prepared),
+                _ => None,
+            })
+            .expect("confirming remote follow-up must emit Effect::FileIssue");
+        assert_eq!(prepared.followup().unwrap().source, remote_source);
+
+        app.handle_at(
+            Event::Daemon(Ok(make_remote_host(Some(
+                luned::api::flow_summary::Status::Reviewed(()),
+            )))),
+            now,
+        );
+        assert!(
+            app.take_effects().iter().any(|e| matches!(
+                e,
+                Effect::SyncReviewFindings {
+                    target,
+                    force: true,
+                    ..
+                } if target.on == far_machine
+            )),
+            "finishing a remote review flow must trigger a forced remote findings refresh"
+        );
+
+        app.open_past_reviews(now.system);
+        let token = app
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::ListPastReviews {
+                    token,
+                    on,
+                    state_dir,
+                } => {
+                    assert_eq!(on, far_machine);
+                    assert!(state_dir.is_none());
+                    Some(token)
+                }
+                _ => None,
+            })
+            .expect("Space r h on remote worktree emits remote ListPastReviews");
+        let past = PastReview::from_remote(
+            far_dest.clone(),
+            luned::review_findings::SavedReviewSummary {
+                pr: pr.clone(),
+                head_sha: reviewed_oid.clone(),
+                mode: lune_domain::reviews::ReviewMode::OwnPr,
+                summary: Some("Past remote review".to_owned()),
+                modified: SystemTime::UNIX_EPOCH,
+                counts: luned::flows::review_store::SavedReviewCounts {
+                    total: 2,
+                    picked: 1,
+                    fixed: 0,
+                    posted: 0,
+                    filed: 0,
+                },
+                stage: lune_domain::reviews::ReviewStage::Findings,
+            },
+        );
+        app.handle_at(
+            Event::PastReviewsListed {
+                token,
+                listed: Ok(vec![past]),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let pinned_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            pinned_screen.contains("Loading review findings"),
+            "{pinned_screen}"
+        );
+        assert!(
+            app.take_effects().iter().any(|e| matches!(
+                e,
+                Effect::SyncReviewFindings { target, .. }
+                    if target.pinned_findings.as_ref().is_some_and(|p| p.source == remote_source)
+            )),
+            "opening a remote past review must sync it by remote source"
+        );
+    }
+
+    #[test]
+    fn remote_worktree_shows_unreachable_and_older_daemon_and_retries_on_reconnect() {
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        let far_dest: Destination = "far".parse().unwrap();
+        let far_machine = Machine::Remote(far_dest.clone());
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let wt_id = WorktreeId::of(100).unwrap();
+
+        let base = busy_host(2, "local");
+        let cached_projects = base.projects.clone();
+
+        let mut unreached_host = base.clone();
+        unreached_host.remotes.push(luned::api::Remote {
+            destination: "far".to_owned(),
+            reached: Some(luned::api::remote::Reached::Unreached(
+                luned::api::remote::Unreached {
+                    projects: cached_projects.clone(),
+                    ..luned::api::remote::Unreached::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(unreached_host)), now);
+
+        app.open_findings_for(&far_machine, wt_id, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                owns_size: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+
+        let unreachable_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            unreachable_screen.contains("Remote machine unreachable"),
+            "unreachable remote must report unreachable rather than unknown PR:\n{unreachable_screen}"
+        );
+        let _ = app.take_effects();
+
+        let pr_api = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        }
+        .to_api("/w/lune");
+        let mut reached_host = base;
+        reached_host.remotes.push(luned::api::Remote {
+            destination: "far".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: cached_projects,
+                    pull_requests: vec![pr_api],
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(reached_host)), now);
+
+        let (generation, target, force) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("reconnecting remote machine must trigger a findings sync");
+        assert!(force);
+
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation,
+                target: Box::new(target),
+                force,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(
+                        FindingsUnavailableReason::DaemonTooOld {
+                            machine: "far".to_owned(),
+                        },
+                    ),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+        let old_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            old_screen.contains("too old to serve findings"),
+            "older remote daemon must report version mismatch:\n{old_screen}"
+        );
+    }
+
+    #[test]
+    fn remote_findings_resync_after_switching_worktrees_or_reopening_pane() {
+        use luned::api::{show_request, show_response};
+
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        let far_dest: Destination = "far".parse().unwrap();
+        let far_machine = Machine::Remote(far_dest.clone());
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let wt_id = WorktreeId::of(100).unwrap();
+
+        let base = busy_host(2, "local");
+        let pr_api = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        }
+        .to_api("/w/lune");
+        let mut reached_host = base.clone();
+        reached_host.remotes.push(luned::api::Remote {
+            destination: "far".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: base.projects.clone(),
+                    pull_requests: vec![pr_api],
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(reached_host.clone())), now);
+
+        let make_laid = |view_id: u64| {
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: view_id,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(view_id)),
+                version: None,
+                owns_size: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        app.open_findings_for(&far_machine, wt_id, now.system);
+        let viewed_first = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                viewed_first,
+                luned::Heard::Laid {
+                    laid: make_laid(10),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let (gen1, target1, force1) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("initial remote findings sync");
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation: gen1,
+                target: Box::new(target1),
+                force: force1,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::NoReviewYet),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Daemon(Ok(reached_host.clone())), now);
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { .. })),
+            "unchanged remote tick on same viewed pane must not re-poll"
+        );
+
+        app.handle_at(
+            Event::Shown(
+                viewed_first,
+                luned::Heard::Laid {
+                    laid: make_laid(11),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let (gen2, target2, force2) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("reopening a findings pane with a new ViewId must sync");
+
+        app.go_worktree(&Machine::Local, wt_id, None, now.system);
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation: gen2,
+                target: Box::new(target2),
+                force: force2,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::NoReviewYet),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+
+        app.go_worktree(&far_machine, wt_id, None, now.system);
+        let viewed_second = app.viewed().unwrap().number();
+        assert_ne!(viewed_second, viewed_first);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Shown(
+                viewed_second,
+                luned::Heard::Laid {
+                    laid: make_laid(11),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { target, .. } if target.on == far_machine)),
+            "switching back to a remote worktree must not be suppressed by a prior or discarded sync"
         );
     }
 
@@ -31897,6 +33672,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 )),
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
@@ -31925,6 +33701,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 esc_again: luned::accessibility::EscAgainPolicy::Unlimited,
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, too_late.system);
@@ -31938,6 +33715,87 @@ diff --git a/src/lib.rs b/src/lib.rs
             vec![esc],
             "unlimited esc_again forwards Escape after 30 s"
         );
+    }
+
+    #[test]
+    fn accessibility_applies_dictation_mode_and_speech_timing() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        app.releases = true;
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Auto
+        );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::HoldOrTap);
+        assert_eq!(
+            app.speech_timing,
+            luned::accessibility::SpeechTiming::DEFAULT
+        );
+
+        let timing = luned::accessibility::SpeechTiming::DEFAULT
+            .with_pause_ms(Some(15_000))
+            .expect("15s pause is valid")
+            .with_unspoken_s(None)
+            .expect("unlimited unspoken is valid")
+            .with_max_turn_s(Some(3_000))
+            .expect("50m max turn is valid");
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                dictation_mode: luned::accessibility::DictationMode::Toggle,
+                speech_timing: timing,
+                ..luned::accessibility::AccessibilityConfig::default()
+            },
+        ));
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Toggle
+        );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::Toggle);
+        assert_eq!(app.speech_timing, timing);
+
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11), (2, 12)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while sidebar has focus"
+        );
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(app.over.is_none());
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("focus an unlocked terminal to dictate")
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert!(
+            app.context().fits(crate::actions::Action::Dictate),
+            "dictate is offered on an unlocked terminal"
+        );
+
+        let locked = app.focused_terminal_view().expect("focused terminal");
+        assert_eq!(app.locked.try_lock(locked.clone()), LockOutcome::Locked);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while focused terminal is locked"
+        );
+        assert!(app.locked.unlock(&locked));
+
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(matches!(app.over, Some(Over::Dictation(..))));
     }
 
     #[test]
@@ -32096,7 +33954,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             assert_eq!(app.window_move(), WindowMove::Idle);
         }
 
-        app.run_shortcut(Shortcut::Swap, now.system);
+        app.run_shortcut(Shortcut::Swap, now);
         assert!(
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
@@ -32206,6 +34064,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![view_of(1, 0, 1), view_of(2, 40, 2)],
             shown: Some(luned::api::show_response::laid::Shown::Full(1)),
             version: None,
+            owns_size: None,
             tabs: vec![luned::api::LaidTab {
                 views: vec![1, 2],
                 focus: 1,
@@ -32381,7 +34240,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         status: luned::api::Status,
         duplicate_topics: bool,
     ) -> Host {
-        use luned::api::{self, Harness, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, Status, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
             .map(|id| api::Terminal {
@@ -32415,12 +34274,22 @@ diff --git a/src/lib.rs b/src/lib.rs
             projects: vec![project],
             version: None,
         };
+        let reported_status = match status {
+            Status::Busy => Some(ReportedStatus::Working(())),
+            Status::Idle => Some(ReportedStatus::Idle(())),
+            Status::Stopped => Some(ReportedStatus::Stopped(())),
+            Status::Done => Some(ReportedStatus::Done(api::DoneStatus::default())),
+            Status::Waiting => Some(ReportedStatus::Blocked(api::BlockedStatus::default())),
+            Status::Error => Some(ReportedStatus::Error(api::ErrorStatus::default())),
+            Status::Shell => Some(ReportedStatus::Shell(())),
+            Status::Unspecified => None,
+        };
         let agents = (1..=agent_count)
             .map(|id| api::Agent {
                 pid: id,
                 harness: Some(Harness::ClaudeCode.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(status.into())),
+                reported_status: reported_status.clone(),
                 status_since: None,
                 terminal: Some(api::TerminalKey { id, made_at }),
                 topic: Some(if duplicate_topics {
@@ -32504,6 +34373,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             }],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -33202,7 +35072,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::WidenSidebar, now.system);
+        app.run_shortcut(Shortcut::WidenSidebar, now);
         assert_eq!(app.width.columns(), initial + crate::width::STEP);
         assert!(
             app.take_effects()
@@ -33210,7 +35080,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::NarrowSidebar, now.system);
+        app.run_shortcut(Shortcut::NarrowSidebar, now);
         assert_eq!(app.width.columns(), initial);
         assert!(
             app.take_effects()

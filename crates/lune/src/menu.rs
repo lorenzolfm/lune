@@ -14,7 +14,7 @@ use lune_domain::projects::{
     self, Argv, Arranged, CloseTarget, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::{FlowRow, NonTerminalKind};
-use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
+use lune_protocol::github::{self, GitHubIssuePage, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::keys::SingleKeyShortcuts;
@@ -47,7 +47,7 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
-use crate::sections::{CLEAR_LEFT_ORDERS, Section, Showing};
+use crate::sections::{CLEAR_LEFT_ORDERS, OvernightOrderEntry, Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -215,7 +215,10 @@ impl std::fmt::Display for Label {
 pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::two('j', 'k'), "Next row, row before"),
     (SidebarChord::Go.label(), "First row"),
-    (SidebarChord::Close.label(), "Close the view or worktree"),
+    (
+        SidebarChord::Close.label(),
+        "Close the view, worktree or project",
+    ),
     (
         SidebarChord::Yank.label(),
         "Yank the row's PR or issue link",
@@ -2208,7 +2211,9 @@ pub struct Context {
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
     hands_free: bool,
+    can_dictate: bool,
     pane_layout: PaneLayout,
+    aloud_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2412,7 +2417,7 @@ enum Offer<'t> {
         mode: FlowMode,
     },
     FlowControl(WorktreeId, FlowControl),
-    FlowControlHarness(WorktreeId, FlowControl),
+    FlowControlHarness(WorktreeId, FlowHarnessAction, FlowHarnessState),
     Brief(Briefed),
     Shortcut(Shortcut),
     Ask,
@@ -2492,7 +2497,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2505,7 +2512,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2526,7 +2535,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2549,7 +2560,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2574,7 +2587,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2599,13 +2614,21 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
         self.hands_free = hands_free;
+        self
+    }
+
+    #[must_use]
+    pub fn with_dictation_target(mut self, can_dictate: bool) -> Context {
+        self.can_dictate = can_dictate;
         self
     }
 
@@ -2622,10 +2645,30 @@ impl Context {
     }
 
     #[must_use]
+    pub fn with_aloud_active(mut self, aloud_active: bool) -> Context {
+        self.aloud_active = aloud_active;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn aloud_active(&self) -> bool {
+        self.aloud_active
+    }
+
+    #[must_use]
     pub fn action_label(&self, action: Action) -> &'static str {
         match action {
             Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
             Action::TalkHandsFree => "Hands-free (off)",
+            Action::FlowPause
+                if self
+                    .worktree_flow()
+                    .and_then(|(_, flow)| flow)
+                    .is_some_and(|flow| flow.status.waits_for_agent_quota()) =>
+            {
+                "Cancel auto-resume"
+            }
             _ => action.name(),
         }
     }
@@ -2926,13 +2969,24 @@ impl Context {
             }
             Action::FlowResumeWithHarness | Action::FlowRetryStepWithHarness => {
                 let (worktree, flow) = self.worktree_flow()?;
-                let control = action
-                    .flow_control_with_harness()
-                    .expect("matched flow control harness actions above");
-                if !flow.is_some_and(|flow| flow.has_control(control)) {
-                    return None;
-                }
-                Offer::FlowControlHarness(worktree, control)
+                let harness_action = match action {
+                    Action::FlowResumeWithHarness => FlowHarnessAction::Resume,
+                    Action::FlowRetryStepWithHarness => FlowHarnessAction::RetryStep,
+                    _ => unreachable!("matched flow control harness actions above"),
+                };
+                let flow = flow.filter(|flow| {
+                    flow.is_paused() && flow.has_control(harness_action.control())
+                })?;
+                Offer::FlowControlHarness(worktree, harness_action, FlowHarnessState::of(flow))
+            }
+            Action::FlowSwitchHarness => {
+                let (worktree, flow) = self.worktree_flow()?;
+                let flow = flow.filter(|flow| flow.can_switch_active_harness())?;
+                Offer::FlowControlHarness(
+                    worktree,
+                    FlowHarnessAction::Switch,
+                    FlowHarnessState::of(flow),
+                )
             }
             Action::NewReview => match &self.focus {
                 Focus::View { worktree, view, .. } => {
@@ -3119,12 +3173,19 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud
-            | Action::PauseAloud
-            | Action::StopAloud
-            | Action::ReadFaster
-            | Action::ReadSlower
-            | Action::NormalSpeed => {
+            Action::ReadAloud | Action::ReadFaster | Action::ReadSlower | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
+            Action::PauseAloud | Action::StopAloud => {
+                if !self.aloud_active {
+                    return None;
+                }
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
+            Action::Dictate => {
+                if !self.can_dictate {
+                    return None;
+                }
                 Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
             }
             Action::ShowTabs => {
@@ -3200,8 +3261,7 @@ impl Context {
             | Action::NormalMode
             | Action::LockMode
             | Action::Menu
-            | Action::Palette
-            | Action::Dictate => return None,
+            | Action::Palette => return None,
         };
         Some(offer)
     }
@@ -3841,6 +3901,17 @@ pub enum Done {
         control: FlowControl,
         harness: Option<FlowHarness>,
     },
+    RemoveOvernightOrder {
+        on: Machine,
+        issue: GitHubIssuePage,
+    },
+    RemoveOvernightOrders {
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
+    },
+    PruneOvernightQueues {
+        machines: Vec<Machine>,
+    },
     Said(String),
     Warned(String),
     Rename(Machine, Rename),
@@ -4247,6 +4318,217 @@ fn launch_option_line(key: char, label: &str, value: &str, inner: usize) -> Line
     ])
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OvernightConfirm(OvernightConfirmKind);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OvernightConfirmKind {
+    Remove {
+        on: Machine,
+        issue: GitHubIssuePage,
+    },
+    ClearFiltered {
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
+        scope: String,
+    },
+    Prune {
+        machines: Vec<Machine>,
+        count: NonZeroUsize,
+    },
+}
+
+fn overnight_remove_prompt(on: &Machine, issue: &GitHubIssuePage) -> String {
+    let name = format!("{} #{}", issue.repository(), issue.number().get());
+    match on.destination() {
+        Some(dest) => format!("Remove {name} from {dest}'s overnight queue?"),
+        None => format!("Remove {name} from the overnight queue?"),
+    }
+}
+
+fn machine_right(on: &Machine) -> String {
+    on.destination()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+impl OvernightConfirm {
+    #[must_use]
+    pub fn remove(on: Machine, issue: GitHubIssuePage) -> Self {
+        Self(OvernightConfirmKind::Remove { on, issue })
+    }
+
+    #[must_use]
+    pub fn clear_filtered(
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
+        scope: String,
+    ) -> Option<Self> {
+        if issues.is_empty() || scope.trim().is_empty() {
+            return None;
+        }
+        assert!(!issues.is_empty(), "filtered clear has at least one issue");
+        assert_ne!(scope.trim(), "", "filtered clear has a non-blank scope");
+        Some(Self(OvernightConfirmKind::ClearFiltered {
+            on,
+            issues,
+            scope,
+        }))
+    }
+
+    #[must_use]
+    pub fn prune(machines: BTreeSet<Machine>, count: NonZeroUsize) -> Option<Self> {
+        if machines.is_empty() || count.get() < machines.len() {
+            return None;
+        }
+        let machines: Vec<Machine> = machines.into_iter().collect();
+        assert!(!machines.is_empty(), "prune confirmation has a machine");
+        assert!(count.get() >= machines.len());
+        Some(Self(OvernightConfirmKind::Prune { machines, count }))
+    }
+
+    #[must_use]
+    pub fn context_machine(&self) -> &Machine {
+        match &self.0 {
+            OvernightConfirmKind::Remove { on, .. }
+            | OvernightConfirmKind::ClearFiltered { on, .. } => on,
+            OvernightConfirmKind::Prune { machines, .. } => {
+                machines.first().expect("prune confirmation has a machine")
+            }
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match &self.0 {
+            OvernightConfirmKind::Remove { .. } => "Remove overnight order",
+            OvernightConfirmKind::ClearFiltered { .. } | OvernightConfirmKind::Prune { .. } => {
+                "Clear overnight orders"
+            }
+        }
+    }
+
+    fn right(&self) -> String {
+        match &self.0 {
+            OvernightConfirmKind::Remove { on, .. }
+            | OvernightConfirmKind::ClearFiltered { on, .. } => machine_right(on),
+            OvernightConfirmKind::Prune { machines, .. } => match machines.as_slice() {
+                [on] => machine_right(on),
+                _ => String::new(),
+            },
+        }
+    }
+
+    fn prompt(&self) -> String {
+        match &self.0 {
+            OvernightConfirmKind::Remove { on, issue } => overnight_remove_prompt(on, issue),
+            OvernightConfirmKind::ClearFiltered { on, issues, scope } => {
+                let count = issues.len();
+                assert!(count > 0);
+                let noun = if count == 1 { "order" } else { "orders" };
+                match on.destination() {
+                    Some(dest) => {
+                        format!(
+                            "Clear {count} overnight {noun} that need you in {scope} on {dest}?"
+                        )
+                    }
+                    None => format!("Clear {count} overnight {noun} that need you in {scope}?"),
+                }
+            }
+            OvernightConfirmKind::Prune { machines, count } => {
+                let count = count.get();
+                assert!(count >= machines.len());
+                let noun = if count == 1 { "order" } else { "orders" };
+                match machines.as_slice() {
+                    [on] => match on.destination() {
+                        Some(dest) => {
+                            format!("Clear {count} overnight {noun} that need you on {dest}?")
+                        }
+                        None => format!("Clear {count} overnight {noun} that need you?"),
+                    },
+                    many => {
+                        assert!(many.len() >= 2);
+                        format!(
+                            "Clear {count} overnight {noun} that need you across {} machines?",
+                            many.len()
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fn done(self) -> Done {
+        match self.0 {
+            OvernightConfirmKind::Remove { on, issue } => Done::RemoveOvernightOrder { on, issue },
+            OvernightConfirmKind::ClearFiltered { on, issues, .. } => {
+                assert!(!issues.is_empty(), "filtered clear has at least one issue");
+                Done::RemoveOvernightOrders { on, issues }
+            }
+            OvernightConfirmKind::Prune { machines, .. } => {
+                assert!(!machines.is_empty(), "prune confirmation has a machine");
+                Done::PruneOvernightQueues { machines }
+            }
+        }
+    }
+}
+
+enum OvernightConfirmStage {
+    Direct(OvernightConfirm),
+    FromOrder(OvernightOrderEntry),
+}
+
+impl OvernightConfirmStage {
+    fn from_order(order: OvernightOrderEntry) -> Self {
+        assert!(!order.is_starting(), "starting order cannot be removed");
+        Self::FromOrder(order)
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.title(),
+            OvernightConfirmStage::FromOrder(_) => "Remove overnight order",
+        }
+    }
+
+    fn right(&self) -> String {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.right(),
+            OvernightConfirmStage::FromOrder(order) => machine_right(&order.on),
+        }
+    }
+
+    fn prompt(&self) -> String {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.prompt(),
+            OvernightConfirmStage::FromOrder(order) => {
+                overnight_remove_prompt(&order.on, &order.issue)
+            }
+        }
+    }
+
+    fn has_back(&self) -> bool {
+        matches!(self, OvernightConfirmStage::FromOrder(_))
+    }
+
+    fn done(self) -> Done {
+        match self {
+            OvernightConfirmStage::Direct(confirm) => confirm.done(),
+            OvernightConfirmStage::FromOrder(order) => {
+                assert!(!order.is_starting());
+                Done::RemoveOvernightOrder {
+                    on: order.on,
+                    issue: order.issue,
+                }
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn overnight_issue_link(issue: &GitHubIssuePage) -> PageLink {
+    PageLink::GitHub(Link::issue(issue.repository().clone(), issue.number()))
+}
+
 enum InteractiveStage {
     Choosing(Keys),
     NewAgent {
@@ -4281,8 +4563,58 @@ enum InteractiveStage {
     FlowHarness {
         keys: Keys,
         worktree: WorktreeId,
-        control: FlowControl,
+        action: FlowHarnessAction,
+        state: FlowHarnessState,
     },
+    OvernightOrder {
+        order: OvernightOrderEntry,
+    },
+    OvernightConfirm(OvernightConfirmStage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowHarnessAction {
+    Switch,
+    Resume,
+    RetryStep,
+}
+
+impl FlowHarnessAction {
+    const fn control(self) -> FlowControl {
+        match self {
+            FlowHarnessAction::Switch | FlowHarnessAction::Resume => FlowControl::Resume,
+            FlowHarnessAction::RetryStep => FlowControl::RetryStep,
+        }
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            FlowHarnessAction::Switch => "Switch harness",
+            FlowHarnessAction::Resume => "Resume with harness",
+            FlowHarnessAction::RetryStep => "Retry step with harness",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlowHarnessState {
+    current: Option<Harness>,
+    next: Option<FlowHarness>,
+    overnight: bool,
+}
+
+impl FlowHarnessState {
+    fn of(flow: &FlowRow) -> Self {
+        Self {
+            current: flow.harness,
+            next: flow.harness_next,
+            overnight: flow.overnight,
+        }
+    }
+
+    const fn allows(self, harness: FlowHarness) -> bool {
+        !self.overnight || harness.allowed_for_overnight()
+    }
 }
 
 enum MakingStage {
@@ -4422,6 +4754,34 @@ impl InteractiveMenu {
     }
 
     #[must_use]
+    pub fn overnight_order(
+        number: MenuId,
+        context: Context,
+        order: OvernightOrderEntry,
+    ) -> InteractiveMenu {
+        InteractiveMenu {
+            number,
+            context,
+            stage: InteractiveStage::OvernightOrder { order },
+            skills_asked: None,
+        }
+    }
+
+    #[must_use]
+    pub fn overnight_confirm(
+        number: MenuId,
+        context: Context,
+        confirm: OvernightConfirm,
+    ) -> InteractiveMenu {
+        InteractiveMenu {
+            number,
+            context,
+            stage: InteractiveStage::OvernightConfirm(OvernightConfirmStage::Direct(confirm)),
+            skills_asked: None,
+        }
+    }
+
+    #[must_use]
     pub fn choosing_from(mut self, choices: LaunchChoices) -> InteractiveMenu {
         if let InteractiveStage::PullChoosing { launch, .. } = &mut self.stage {
             *launch = LaunchForm::new(choices);
@@ -4457,7 +4817,9 @@ impl InteractiveMenu {
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Typing { .. }
             | InteractiveStage::Skills { .. }
-            | InteractiveStage::FlowHarness { .. } => None,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm(_) => None,
         }
     }
 
@@ -4471,7 +4833,9 @@ impl InteractiveMenu {
             | InteractiveStage::Swept { .. }
             | InteractiveStage::Typing { .. }
             | InteractiveStage::Skills { .. }
-            | InteractiveStage::FlowHarness { .. } => None,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm(_) => None,
         }
     }
 
@@ -4490,7 +4854,9 @@ impl InteractiveMenu {
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
-            | InteractiveStage::FlowHarness { .. } => false,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm(_) => false,
         }
     }
 
@@ -4728,11 +5094,12 @@ impl InteractiveMenu {
                 control,
                 harness: None,
             }),
-            Offer::FlowControlHarness(worktree, control) => stays(
+            Offer::FlowControlHarness(worktree, action, state) => stays(
                 InteractiveStage::FlowHarness {
                     keys,
                     worktree,
-                    control,
+                    action,
+                    state,
                 },
                 InteractiveWants::Nothing,
                 skills_asked,
@@ -5060,7 +5427,8 @@ impl InteractiveMenu {
             InteractiveStage::FlowHarness {
                 keys,
                 worktree,
-                control,
+                action,
+                state,
             } => {
                 if closes(key) {
                     InteractiveDid::Closed(Done::Nothing)
@@ -5075,11 +5443,12 @@ impl InteractiveMenu {
                     && let Some(harness) = FlowHarness::ALL
                         .into_iter()
                         .find(|harness| flow_harness_key(*harness) == c)
+                    && state.allows(harness)
                 {
                     InteractiveDid::Closed(Done::ControlFlow {
                         on: context.machine().clone(),
                         worktree,
-                        control,
+                        control: action.control(),
                         harness: Some(harness),
                     })
                 } else {
@@ -5087,13 +5456,63 @@ impl InteractiveMenu {
                         InteractiveStage::FlowHarness {
                             keys,
                             worktree,
-                            control,
+                            action,
+                            state,
                         },
                         InteractiveWants::Nothing,
                         skills_asked,
                     )
                 }
             }
+            InteractiveStage::OvernightOrder { order } => {
+                if key.kind == KeyEventKind::Repeat {
+                    stays(
+                        InteractiveStage::OvernightOrder { order },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                } else if closes(key) {
+                    InteractiveDid::Closed(Done::Nothing)
+                } else if bare(key) && matches!(key.code, KeyCode::Char('o') | KeyCode::Enter) {
+                    InteractiveDid::Closed(Done::Browse(overnight_issue_link(&order.issue)))
+                } else if bare(key) && key.code == KeyCode::Char('y') {
+                    InteractiveDid::Closed(Done::Copy(overnight_issue_link(&order.issue)))
+                } else if bare(key)
+                    && matches!(key.code, KeyCode::Char('d') | KeyCode::Delete)
+                    && !order.is_starting()
+                {
+                    stays(
+                        InteractiveStage::OvernightConfirm(OvernightConfirmStage::from_order(
+                            order,
+                        )),
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                } else {
+                    stays(
+                        InteractiveStage::OvernightOrder { order },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                }
+            }
+            InteractiveStage::OvernightConfirm(stage) => match answer(key, None) {
+                Answer::Yes => InteractiveDid::Closed(stage.done()),
+                Answer::Back => match stage {
+                    OvernightConfirmStage::FromOrder(order) => stays(
+                        InteractiveStage::OvernightOrder { order },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    ),
+                    OvernightConfirmStage::Direct(_) => InteractiveDid::Closed(Done::Nothing),
+                },
+                Answer::Close => InteractiveDid::Closed(Done::Nothing),
+                Answer::Nothing => stays(
+                    InteractiveStage::OvernightConfirm(stage),
+                    InteractiveWants::Nothing,
+                    skills_asked,
+                ),
+            },
         }
     }
 
@@ -5171,7 +5590,9 @@ impl InteractiveMenu {
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
-            | InteractiveStage::FlowHarness { .. } => false,
+            | InteractiveStage::FlowHarness { .. }
+            | InteractiveStage::OvernightOrder { .. }
+            | InteractiveStage::OvernightConfirm(_) => false,
         }
     }
 
@@ -5323,24 +5744,75 @@ impl InteractiveMenu {
                     keyed(width, &moves),
                 )
             }
-            InteractiveStage::FlowHarness { control, .. } => {
+            InteractiveStage::FlowHarness { action, state, .. } => {
                 let mut body = Vec::with_capacity(FlowHarness::ALL.len());
                 for (row, harness) in FlowHarness::ALL.into_iter().enumerate() {
                     let key = flow_harness_key(harness);
                     let target = harness.harness();
-                    let label = format!("{} {}", icons::harness(target), agents::name(target));
+                    let allowed = state.allows(harness);
+                    let note = flow_harness_note(*state, harness);
+                    let label =
+                        format!("{} {}{note}", icons::harness(target), agents::name(target));
+                    if allowed {
+                        spots.add(
+                            row,
+                            0..width,
+                            Choice::Key(KeyEvent::from(KeyCode::Char(key))),
+                        );
+                        body.push(keys_line_of(&key.to_string(), 1, &label, inner));
+                    } else {
+                        body.push(muted_keys_line_of(&key.to_string(), 1, &label, inner));
+                    }
+                }
+                (
+                    action.title().to_owned(),
+                    right,
+                    body,
+                    keyed(width, &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]),
+                )
+            }
+            InteractiveStage::OvernightOrder { order } => {
+                let mut items: Vec<(char, &str)> =
+                    vec![('o', "Open issue"), ('y', "Copy issue URL")];
+                if !order.is_starting() {
+                    items.push(('d', "Remove order"));
+                }
+                let mut body = Vec::with_capacity(items.len());
+                for (row, (key, label)) in items.into_iter().enumerate() {
                     spots.add(
                         row,
                         0..width,
                         Choice::Key(KeyEvent::from(KeyCode::Char(key))),
                     );
-                    body.push(keys_line_of(&key.to_string(), 1, &label, inner));
+                    body.push(keys_line_of(&key.to_string(), 1, label, inner));
                 }
+                let title = format!(
+                    "{} #{}",
+                    order.issue.repository(),
+                    order.issue.number().get()
+                );
+                let right = order
+                    .on
+                    .destination()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                (title, right, body, keyed(width, &[(Hint::Esc, "Close")]))
+            }
+            InteractiveStage::OvernightConfirm(stage) => {
+                let hints: &[(Hint, &str)] = if stage.has_back() {
+                    &[
+                        (Hint::Char('y'), "Yes"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Cancel"),
+                    ]
+                } else {
+                    &[(Hint::Char('y'), "Yes"), (Hint::Esc, "Cancel")]
+                };
                 (
-                    format!("{} with harness", control.label()),
-                    right,
-                    body,
-                    keyed(width, &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]),
+                    stage.title().to_owned(),
+                    stage.right(),
+                    wrap(&stage.prompt(), width, Style::new().fg(NAME)),
+                    keyed(width, hints),
                 )
             }
         };
@@ -6958,7 +7430,7 @@ impl AllKeys {
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
             chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
-            chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
+            chord_row(crate::dictation::KEY, "Voice: Dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
         let visual = named(&VISUAL_KEYS);
@@ -7146,15 +7618,61 @@ const fn flow_harness_key(harness: FlowHarness) -> char {
     }
 }
 
-fn keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
+const fn flow_harness_note(state: FlowHarnessState, harness: FlowHarness) -> &'static str {
+    if !state.allows(harness) {
+        return " · unavailable overnight";
+    }
+    let is_current = match state.current {
+        Some(current) => current.is(harness.harness()),
+        None => false,
+    };
+    let is_next = match state.next {
+        Some(next) => next.harness().is(harness.harness()),
+        None => false,
+    };
+    if is_current && state.next.is_some() {
+        " · current (clears next)"
+    } else if is_current {
+        " · current"
+    } else if is_next {
+        " · next"
+    } else {
+        ""
+    }
+}
+
+fn keys_line_styled(
+    keys: &str,
+    column: usize,
+    does: &str,
+    inner: usize,
+    key_style: Style,
+    name_style: Style,
+) -> Line<'static> {
     let room = inner.saturating_sub(column + GAP);
     let pad = column.saturating_sub(keys.width()) + GAP;
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(keys.to_owned(), Style::new().fg(ACCENT)),
+        Span::styled(keys.to_owned(), key_style),
         Span::raw(" ".repeat(pad)),
-        Span::styled(sidebar::cut(does, room), Style::new().fg(NAME)),
+        Span::styled(sidebar::cut(does, room), name_style),
     ])
+}
+
+fn keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
+    keys_line_styled(
+        keys,
+        column,
+        does,
+        inner,
+        Style::new().fg(ACCENT),
+        Style::new().fg(NAME),
+    )
+}
+
+fn muted_keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
+    let muted = Style::new().fg(moonlight::MUTE);
+    keys_line_styled(keys, column, does, inner, muted, muted)
 }
 
 fn all_keys_line(inner: usize) -> Line<'static> {
@@ -8097,6 +8615,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: None,
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: vec![
@@ -8112,12 +8631,40 @@ mod tests {
             ],
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
             directory("/w/lune"),
             flowing,
+            Origin::Sidebar,
+        );
+        let mut active_flowing = worktree_row_data();
+        active_flowing.flow = Some(Box::new(FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
+            flow_name: label("default"),
+            mode: FlowMode::Unattended,
+            step: StepAt::of(1, 4).unwrap(),
+            stage_label: label("implement"),
+            stage_skills: None,
+            badge: "1/4 implement".to_owned(),
+            status: lune_domain::flows::FlowStatus::Running,
+            detail: None,
+            limit_resets_at: None,
+            active_view: None,
+            resume_session: None,
+            controls: vec![FlowControl::Pause, FlowControl::Abort],
+            step_limits: None,
+            landing: false,
+            overnight: false,
+            since: None,
+        }));
+        let active_flowing_ctx = Context::of_worktree(
+            Machine::Local,
+            directory("/w/lune"),
+            active_flowing,
             Origin::Sidebar,
         );
         let mut agent_row = row();
@@ -8159,15 +8706,18 @@ mod tests {
         let contexts = [
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
+            own_view().with_dictation_target(true),
             view_row(),
             agent_view,
             sleeping_view,
             worktree_on(Machine::Local),
             worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding),
             flowing_ctx,
+            active_flowing_ctx,
             open_pr_ctx,
             project_on(Machine::Local),
             Context::of_machine(vps, Origin::Sidebar),
+            Context::of_machine(Machine::Local, Origin::Views).with_aloud_active(true),
             view_context_arranged(Machine::Local, row(), Some(Grouped::Panes)),
         ];
         for action in Action::ALL
@@ -10899,6 +11449,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some("uncommitted files".to_owned()),
+            limit_resets_at: None,
             active_view: None,
             resume_session: Some(lune_domain::flows::SessionId::parse("sess-1").unwrap()),
             controls: vec![
@@ -10909,6 +11460,7 @@ mod tests {
             ],
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         let mut wt_row = worktree_row_data();
@@ -10956,6 +11508,53 @@ mod tests {
     }
 
     #[test]
+    fn flow_pause_is_labeled_cancel_auto_resume_only_for_agent_quota_wait() {
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
+        let context_for = |status| {
+            let mut wt_row = worktree_row_data();
+            wt_row.flow = Some(Box::new(FlowRow {
+                harness: Some(lune_domain::agent::Harness::ClaudeCode),
+                harness_next: None,
+                flow_name: label("default"),
+                mode: FlowMode::Unattended,
+                step: StepAt::of(2, 4).unwrap(),
+                stage_label: label("implement"),
+                stage_skills: None,
+                badge: "agent quota limit".to_owned(),
+                status,
+                detail: None,
+                limit_resets_at: None,
+                active_view: None,
+                resume_session: None,
+                controls: vec![FlowControl::Pause, FlowControl::Abort],
+                step_limits: None,
+                landing: false,
+                overnight: false,
+                since: None,
+            }));
+            Context::of_worktree(
+                Machine::Local,
+                directory("/w/lune"),
+                wt_row,
+                Origin::Sidebar,
+            )
+        };
+        let quota_ctx = context_for(lune_domain::flows::FlowStatus::Paused {
+            reason: lune_domain::flows::PauseReason::AgentQuotaLimited,
+            taken_over: false,
+            notice_dismissed: false,
+        });
+        assert_eq!(
+            quota_ctx.action_label(Action::FlowPause),
+            "Cancel auto-resume"
+        );
+        let running_ctx = context_for(lune_domain::flows::FlowStatus::Running);
+        assert_eq!(running_ctx.action_label(Action::FlowPause), "Pause");
+        let queued_ctx = context_for(lune_domain::flows::FlowStatus::Queued);
+        assert_eq!(queued_ctx.action_label(Action::FlowPause), "Pause");
+    }
+
+    #[test]
     fn flow_control_harness_picker_selects_any_flow_harness_for_resume_and_retry() {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
@@ -10973,6 +11572,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some("out of quota. Retry or resume with another harness".to_owned()),
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: vec![
@@ -10982,6 +11582,7 @@ mod tests {
             ],
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         let mut wt_row = worktree_row_data();
@@ -11024,6 +11625,183 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn active_flow_switch_harness_offers_annotated_picker_and_blocks_overnight_disallowed() {
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
+        let make_target = |status: lune_domain::flows::FlowStatus,
+                           landing: bool,
+                           harness_next: Option<FlowHarness>,
+                           overnight: bool| {
+            let flow = FlowRow {
+                harness: Some(lune_domain::agent::Harness::ClaudeCode),
+                harness_next,
+                flow_name: label("default"),
+                mode: FlowMode::Unattended,
+                step: StepAt::of(1, 4).unwrap(),
+                stage_label: label("implement"),
+                stage_skills: None,
+                badge: "1/4 implement".to_owned(),
+                status,
+                detail: None,
+                limit_resets_at: None,
+                active_view: None,
+                resume_session: None,
+                controls: vec![FlowControl::Pause, FlowControl::Abort],
+                step_limits: None,
+                landing,
+                overnight,
+                since: None,
+            };
+            let mut wt_row = worktree_row_data();
+            wt_row.flow = Some(Box::new(flow));
+            Context::of_worktree(
+                Machine::Local,
+                directory("/w/lune"),
+                wt_row,
+                Origin::Sidebar,
+            )
+        };
+
+        for (status, landing) in [
+            (lune_domain::flows::FlowStatus::Running, false),
+            (lune_domain::flows::FlowStatus::Queued, false),
+            (lune_domain::flows::FlowStatus::Running, true),
+        ] {
+            let target = make_target(status, landing, Some(FlowHarness::Codex), false);
+            let (menu, _) = stays(opened(target, Some('s')));
+            let (picker, _) = stays(menu.key(&char('h')));
+            let shown = text(&picker.lines(56, 10, SpinnerFrame::REST).0);
+            assert!(shown[0].contains("Switch harness"), "{shown:?}");
+            assert!(
+                shown
+                    .iter()
+                    .any(|line| line.contains("claude · current (clears next)")),
+                "{shown:?}"
+            );
+            assert!(
+                shown.iter().any(|line| line.contains("codex · next")),
+                "{shown:?}"
+            );
+            assert_eq!(
+                closed(picker.key(&char('c'))),
+                Done::ControlFlow {
+                    on: Machine::Local,
+                    worktree: worktree(),
+                    control: FlowControl::Resume,
+                    harness: Some(FlowHarness::ClaudeCode),
+                }
+            );
+        }
+
+        let overnight = make_target(lune_domain::flows::FlowStatus::Running, false, None, true);
+        let (menu, _) = stays(opened(overnight, Some('s')));
+        let (picker, _) = stays(menu.key(&char('h')));
+        let shown = text(&picker.lines(56, 10, SpinnerFrame::REST).0);
+        assert!(
+            shown.iter().any(|line| line.contains("claude · current")),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|line| line.contains("pi · unavailable overnight")),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|line| line.contains("codex · unavailable overnight")),
+            "{shown:?}"
+        );
+        let (picker, _) = stays(picker.key(&char('p')));
+        let (picker, _) = stays(picker.key(&char('x')));
+        assert_eq!(
+            closed(picker.key(&char('a'))),
+            Done::ControlFlow {
+                on: Machine::Local,
+                worktree: worktree(),
+                control: FlowControl::Resume,
+                harness: Some(FlowHarness::Antigravity),
+            }
+        );
+
+        let finished = make_target(lune_domain::flows::FlowStatus::Merged, false, None, false);
+        assert!(finished.offer(Action::FlowSwitchHarness).is_none());
+
+        let make_with_controls = |status: lune_domain::flows::FlowStatus,
+                                  controls: Vec<FlowControl>| {
+            let flow = FlowRow {
+                harness: Some(lune_domain::agent::Harness::ClaudeCode),
+                harness_next: None,
+                flow_name: label("default"),
+                mode: FlowMode::Unattended,
+                step: StepAt::of(1, 4).unwrap(),
+                stage_label: label("implement"),
+                stage_skills: None,
+                badge: "1/4 implement".to_owned(),
+                status,
+                detail: None,
+                limit_resets_at: None,
+                active_view: None,
+                resume_session: None,
+                controls,
+                step_limits: None,
+                landing: false,
+                overnight: false,
+                since: None,
+            };
+            let mut wt_row = worktree_row_data();
+            wt_row.flow = Some(Box::new(flow));
+            Context::of_worktree(
+                Machine::Local,
+                directory("/w/lune"),
+                wt_row,
+                Origin::Sidebar,
+            )
+        };
+
+        for (status, controls) in [
+            (
+                lune_domain::flows::FlowStatus::WaitingInteractive,
+                vec![FlowControl::RetryStep, FlowControl::Abort],
+            ),
+            (
+                lune_domain::flows::FlowStatus::ConfirmMerge,
+                vec![FlowControl::Resume, FlowControl::Abort],
+            ),
+            (
+                lune_domain::flows::FlowStatus::Running,
+                vec![
+                    FlowControl::RetryStep,
+                    FlowControl::Pause,
+                    FlowControl::Abort,
+                ],
+            ),
+        ] {
+            let active = make_with_controls(status, controls);
+            assert!(active.offer(Action::FlowSwitchHarness).is_some());
+            assert!(active.offer(Action::FlowResumeWithHarness).is_none());
+            assert!(active.offer(Action::FlowRetryStepWithHarness).is_none());
+        }
+
+        let quota_wait = make_with_controls(
+            lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::AgentQuotaLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            vec![
+                FlowControl::Resume,
+                FlowControl::RetryStep,
+                FlowControl::Pause,
+                FlowControl::Abort,
+            ],
+        );
+        assert!(quota_wait.offer(Action::FlowSwitchHarness).is_none());
+        assert!(quota_wait.offer(Action::FlowResumeWithHarness).is_some());
+        assert!(quota_wait.offer(Action::FlowRetryStepWithHarness).is_some());
     }
 
     #[test]
@@ -12137,6 +12915,23 @@ mod tests {
     }
 
     #[test]
+    fn voice_menu_hides_pause_and_stop_when_aloud_is_idle() {
+        let idle = Context::of_machine(Machine::Local, Origin::Views);
+        assert!(!idle.aloud_active());
+        assert!(idle.offer(Action::ReadAloud).is_some());
+        assert!(idle.offer(Action::ReadFaster).is_some());
+        assert!(idle.offer(Action::ReadSlower).is_some());
+        assert!(idle.offer(Action::NormalSpeed).is_some());
+        assert!(idle.offer(Action::PauseAloud).is_none());
+        assert!(idle.offer(Action::StopAloud).is_none());
+
+        let active = idle.with_aloud_active(true);
+        assert!(active.aloud_active());
+        assert!(active.offer(Action::PauseAloud).is_some());
+        assert!(active.offer(Action::StopAloud).is_some());
+    }
+
+    #[test]
     fn all_keys_reflects_single_key_shortcuts_mode() {
         let rendered = |mode: SingleKeyShortcuts| -> String {
             AllKeys::rows(80, mode)
@@ -12149,6 +12944,10 @@ mod tests {
         let enabled = rendered(SingleKeyShortcuts::Enabled);
         assert!(enabled.contains("i / a / Enter"), "{enabled}");
         assert!(enabled.contains("Flash jump"), "{enabled}");
+        assert!(
+            enabled.contains("Close the view, worktree or project"),
+            "{enabled}"
+        );
 
         let disabled = rendered(SingleKeyShortcuts::Disabled);
         assert!(!disabled.contains("i / a / Enter"), "{disabled}");
@@ -12450,5 +13249,65 @@ mod tests {
                 "zoomed tab hides {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn overnight_confirm_rejects_empty_and_mismatched_bulk_targets() {
+        let issue = GitHubIssuePage::parse("https://github.com/o/r/issues/7").unwrap();
+        let remote = Machine::Remote("box".parse().unwrap());
+        let one = NonZeroUsize::new(1).unwrap();
+        let two = NonZeroUsize::new(2).unwrap();
+
+        assert!(
+            OvernightConfirm::clear_filtered(Machine::Local, Vec::new(), "lune".to_owned())
+                .is_none()
+        );
+        assert!(
+            OvernightConfirm::clear_filtered(Machine::Local, vec![issue.clone()], "  ".to_owned())
+                .is_none()
+        );
+        let filtered =
+            OvernightConfirm::clear_filtered(Machine::Local, vec![issue], "lune".to_owned())
+                .unwrap();
+        assert_eq!(filtered.context_machine(), &Machine::Local);
+
+        assert!(OvernightConfirm::prune(BTreeSet::new(), one).is_none());
+        let both = BTreeSet::from([remote.clone(), Machine::Local]);
+        assert!(OvernightConfirm::prune(both.clone(), one).is_none());
+        let pruned = OvernightConfirm::prune(both, two).unwrap();
+        assert_eq!(pruned.context_machine(), &Machine::Local);
+        assert!(pruned.prompt().contains("across 2 machines"));
+        assert_eq!(
+            pruned.done(),
+            Done::PruneOvernightQueues {
+                machines: vec![Machine::Local, remote],
+            }
+        );
+    }
+
+    #[test]
+    fn dictate_is_offered_in_voice_menu_only_when_a_dictation_target_exists() {
+        let without_target = view_row();
+        assert!(without_target.offer(Action::Dictate).is_none());
+        let (menu, _) = stays(opened(without_target, Some('v')));
+        let hidden = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(
+            !hidden.iter().any(|line| line.contains(" d  Dictate")),
+            "{hidden:?}"
+        );
+
+        let context = view_row().with_dictation_target(true);
+        assert_eq!(context.action_label(Action::Dictate), "Dictate");
+        let (menu, wants) = stays(opened(context, Some('v')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        let lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(
+            lines.iter().any(|line| line.contains(" d  Dictate")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            closed(menu.key(&char('d'))),
+            Done::Shortcut(Shortcut::Dictate)
+        );
     }
 }

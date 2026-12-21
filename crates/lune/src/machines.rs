@@ -8,7 +8,7 @@ use luned::{Destination, HOSTS_FILE, HOSTS_MAX, HostsParsed};
 
 use crate::state;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Machine {
     #[default]
     Local,

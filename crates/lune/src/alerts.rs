@@ -779,9 +779,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use luned::Destination;
-    use luned::api::agent::{ReportedStatus, Status as Reported, WaitingFor as Waits};
+    use luned::api::agent::ReportedStatus;
     use luned::api::blocked_status::Reason as ApiBlockedReason;
-    use luned::api::{BlockedStatus, DoneStatus, ErrorStatus, Status, WaitingFor};
+    use luned::api::{BlockedStatus, DoneStatus, ErrorStatus, WaitingFor};
 
     use super::*;
     use crate::sidebar::Mark;
@@ -1043,18 +1043,20 @@ mod tests {
 
     #[test]
     fn a_dialog_you_opened_says_nothing() {
-        let waiting = |pid, waiting_for| Agent {
+        let waiting = |pid, reason| Agent {
             pid,
-            status: Some(Reported::KnownStatus(Status::Waiting.into())),
-            waiting_for,
+            reported_status: Some(ReportedStatus::Blocked(BlockedStatus {
+                reason,
+                message: None,
+            })),
             ..Agent::default()
         };
-        let known = |waits: WaitingFor| Some(Waits::KnownWaitingFor(waits.into()));
+        let known = |waits: WaitingFor| Some(ApiBlockedReason::Known(waits.into()));
         let dialog = waiting(1, known(WaitingFor::DialogOpen));
         assert_eq!(Doing::of(&dialog), Doing::Quiet);
         let newer = waiting(
             2,
-            Some(Waits::OtherWaitingFor("sandbox request".to_owned())),
+            Some(ApiBlockedReason::Other("sandbox request".to_owned())),
         );
         let other = Wait::Other(Said::new("sandbox request".to_owned()).unwrap());
         assert_eq!(
@@ -1065,7 +1067,7 @@ mod tests {
                 since: None
             }
         );
-        let blank_other = waiting(4, Some(Waits::OtherWaitingFor("   ".to_owned())));
+        let blank_other = waiting(4, Some(ApiBlockedReason::Other("   ".to_owned())));
         assert_eq!(
             Doing::of(&blank_other),
             Doing::Waiting {
@@ -1074,7 +1076,7 @@ mod tests {
                 since: None
             }
         );
-        let unsaid = waiting(3, Some(Waits::KnownWaitingFor(99)));
+        let unsaid = waiting(3, Some(ApiBlockedReason::Known(99)));
         assert_eq!(
             Doing::of(&unsaid),
             Doing::Waiting {
@@ -1146,7 +1148,7 @@ mod tests {
     fn a_turn_over_with_a_command_running_on_says_nothing_until_the_agent_is_done() {
         let shell = Agent {
             pid: 1,
-            status: Some(Reported::KnownStatus(Status::Shell.into())),
+            reported_status: Some(ReportedStatus::Shell(())),
             ..Agent::default()
         };
         assert_eq!(Doing::of(&shell), Doing::Quiet);

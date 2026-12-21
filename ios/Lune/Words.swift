@@ -309,6 +309,21 @@ extension Flow {
         case .running, .landing, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
+
+    var displayDetail: String? {
+        guard let resetsAt = limitResetsAt else { return detail }
+        switch state {
+        case .waitingForAgentQuota:
+            let formatted = resetsAt.formatted(date: .abbreviated, time: .shortened)
+            return "Waiting for agent quota · Resets \(formatted)"
+        case .waitingForGithub:
+            let formatted = resetsAt.formatted(date: .abbreviated, time: .shortened)
+            return "Waiting for GitHub rate limit · Resets \(formatted)"
+        case .queued, .running, .landing, .waitingInteractive, .held, .confirmMerge, .paused,
+            .merged, .readyToMerge, .reviewed:
+            return detail
+        }
+    }
 }
 
 extension FlowControl {
@@ -324,6 +339,13 @@ extension FlowControl {
         case .dismissNotice: "Dismiss notice"
         case .abort: "Abort flow"
         }
+    }
+
+    func title(for state: FlowState) -> String {
+        if self == .pause, state == .waitingForAgentQuota {
+            return "Cancel auto-resume"
+        }
+        return title
     }
 
     var systemImage: String {

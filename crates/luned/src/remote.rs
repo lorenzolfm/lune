@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::ParsedGitStatuses;
 use lune_protocol::github::{ParsedIssues, ParsedPullRequests};
 use lune_protocol::watch::{LocalVersion, WatchedLocalAfter};
@@ -1072,6 +1073,12 @@ fn sanitize_remote_host(
     }
     let mut normalized_telemetry = 0usize;
     for agent in &mut host.agents {
+        let clean_status = AgentStatus::of_api(agent).to_api();
+        agent.reported_status = clean_status;
+        agent.status = None;
+        agent.waiting_for = None;
+        assert_eq!(agent.status, None);
+        assert_eq!(agent.waiting_for, None);
         let Some(raw) = agent.telemetry.take() else {
             continue;
         };
@@ -2023,6 +2030,77 @@ mod tests {
             USAGE_WINDOWS_MAX
         );
         assert_eq!(host.agents[1].telemetry, None);
+    }
+
+    #[test]
+    fn remote_host_sanitization_canonicalizes_and_strips_legacy_agent_statuses() {
+        use lune_protocol::program_status::MESSAGE_BYTES_MAX;
+
+        let destination: Destination = "nixos".parse().unwrap();
+        #[expect(
+            deprecated,
+            reason = "a remote PROTOCOL = 1 daemon can still send legacy status fields"
+        )]
+        let legacy_waiting = api::Agent {
+            pid: 1,
+            status: Some(api::agent::Status::KnownStatus(api::Status::Waiting.into())),
+            waiting_for: Some(api::agent::WaitingFor::KnownWaitingFor(
+                api::WaitingFor::PermissionPrompt.into(),
+            )),
+            ..api::Agent::default()
+        };
+        #[expect(
+            deprecated,
+            reason = "a remote peer can send conflicting legacy fields alongside reported_status"
+        )]
+        let conflicting = api::Agent {
+            pid: 2,
+            status: Some(api::agent::Status::KnownStatus(api::Status::Busy.into())),
+            waiting_for: Some(api::agent::WaitingFor::KnownWaitingFor(
+                api::WaitingFor::Auth.into(),
+            )),
+            reported_status: Some(api::agent::ReportedStatus::Error(api::ErrorStatus {
+                message: Some(format!(
+                    "  \u{202e}{}  ",
+                    "x".repeat(MESSAGE_BYTES_MAX + 16)
+                )),
+            })),
+            ..api::Agent::default()
+        };
+        let blank_other = api::Agent {
+            pid: 3,
+            reported_status: Some(api::agent::ReportedStatus::OtherReportedStatus(
+                "   ".to_owned(),
+            )),
+            ..api::Agent::default()
+        };
+        let mut host = api::remote::Host {
+            agents: vec![legacy_waiting, conflicting, blank_other],
+            ..api::remote::Host::default()
+        };
+        let mut anomalies = Troubles::default();
+        sanitize_remote_host(&destination, &mut host, &mut anomalies);
+
+        for agent in &host.agents {
+            assert_eq!(agent.status, None);
+            assert_eq!(agent.waiting_for, None);
+        }
+        assert_eq!(
+            host.agents[0].reported_status,
+            Some(api::agent::ReportedStatus::Blocked(api::BlockedStatus {
+                reason: Some(api::blocked_status::Reason::Known(
+                    api::WaitingFor::PermissionPrompt.into(),
+                )),
+                message: None,
+            }))
+        );
+        assert_eq!(
+            host.agents[1].reported_status,
+            Some(api::agent::ReportedStatus::Error(api::ErrorStatus {
+                message: Some("x".repeat(MESSAGE_BYTES_MAX)),
+            }))
+        );
+        assert_eq!(host.agents[2].reported_status, None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ mod vpio;
 pub use echo::{AVAILABLE as ECHO_CANCELLATION, Echo};
 pub use mic::microphone_there;
 pub use speaker::{Quiet, speakers_there};
-pub use speech::{Ears, Ends, Hearing, SpeechFile};
+pub use speech::{Ears, Ends, Hearing, SpeechFile, SpeechTiming};
 pub use voice::{Mouth, VoiceFiles};
 
 #[cfg(test)]

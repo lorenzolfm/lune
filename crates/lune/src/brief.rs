@@ -675,6 +675,24 @@ const READ_KEY: char = match aloud::KEY {
     _ => panic!("the key that reads aloud is Alt and a letter, as the footer offers it"),
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WrittenLayoutKey {
+    inner: usize,
+    lines_room: usize,
+}
+
+#[derive(Debug)]
+struct WrittenLayout {
+    key: WrittenLayoutKey,
+    lines: Vec<Line<'static>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LayoutStats {
+    wraps: usize,
+}
+
 #[derive(Debug)]
 enum Stage {
     Asking {
@@ -684,6 +702,7 @@ enum Stage {
     Written {
         written: Written,
         read: bool,
+        layout: Option<WrittenLayout>,
     },
 }
 
@@ -699,6 +718,8 @@ pub struct Briefing {
     number: BriefId,
     title: String,
     stage: Stage,
+    #[cfg(test)]
+    stats: LayoutStats,
 }
 
 impl Briefing {
@@ -710,6 +731,8 @@ impl Briefing {
                 harness,
                 read_once_written: false,
             },
+            #[cfg(test)]
+            stats: LayoutStats::default(),
         }
     }
 
@@ -728,6 +751,7 @@ impl Briefing {
         self.stage = Stage::Written {
             written,
             read: read_once_written,
+            layout: None,
         };
         read
     }
@@ -745,7 +769,7 @@ impl Briefing {
                 *read_once_written = true;
                 ReadAloud::OnceWritten
             }
-            Stage::Written { written, read } => {
+            Stage::Written { written, read, .. } => {
                 *read = true;
                 ReadAloud::Now(written.shown().to_owned())
             }
@@ -778,73 +802,96 @@ impl Briefing {
         matches!(self.stage, Stage::Asking { .. })
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime, reads: bool) -> Cadence {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+        reads: bool,
+    ) -> Cadence {
         let mut cadence = Cadence::default();
-        let Some((inner, room)) = room(over) else {
+        let Some(box_room) = BoxRoom::of(over) else {
             return cadence;
         };
+        let (inner, room) = (box_room.inner(), box_room.room());
         let dim = Style::new().add_modifier(Modifier::DIM);
         let offers = reads && self.aloud_unasked();
-        let (mut lines, closes, at, spinner) = match &self.stage {
+        let read_key = (Hint::Alt(READ_KEY), "Read aloud");
+        match &mut self.stage {
             Stage::Asking {
                 harness,
                 read_once_written,
-                ..
             } => {
                 let mut asking = format!("Asking {}…", headless::writer(*harness, MODEL));
                 if *read_once_written {
                     asking.push_str(" It is read aloud once written.");
                 }
-                let asking = menu::waiting(&asking, inner, dim, sidebar::frame(wall));
-                let spinner = (!asking.is_empty()).then_some(0);
-                (asking, Hint::Esc, None, spinner)
+                let mut lines = menu::waiting(&asking, inner, dim, sidebar::frame(wall));
+                let spinner = (!lines.is_empty()).then_some(0);
+                let keys: &[(Hint, &str)] = if offers {
+                    &[read_key, (Hint::Esc, "Close")]
+                } else {
+                    &[(Hint::Esc, "Close")]
+                };
+                let footer = [Line::default(), menu::keys_line(inner, keys)];
+                let lines_room = room.saturating_sub(footer.len());
+                let mut kept_spinner = inner > 0 && spinner.is_some_and(|index| index < lines_room);
+                if lines.len() > lines_room {
+                    let kept = lines_room.saturating_sub(1);
+                    lines.truncate(kept);
+                    kept_spinner = inner > 0 && spinner.is_some_and(|index| index < kept);
+                    lines.extend((lines_room > 0).then(|| Line::styled(" …", dim)));
+                }
+                box_room.draw(buffer, &self.title, "", lines.iter().chain(&footer));
+                if kept_spinner {
+                    cadence.spin();
+                }
             }
             Stage::Written {
                 written: Written { at, said },
+                layout,
                 ..
             } => {
-                let lines = match said {
-                    Ok(said) => paragraphs(said, inner, Style::new()),
-                    Err(why) => paragraphs(why, inner, Style::new().fg(moonlight::RED)),
-                };
                 let closes = if offers {
                     Hint::AnyOtherKey
                 } else {
                     Hint::AnyKey
                 };
-                (
-                    lines,
-                    closes,
-                    at.as_ref().map(|at| format!("at {at}")),
-                    None,
-                )
+                let keys: &[(Hint, &str)] = if offers {
+                    &[read_key, (closes, "Close")]
+                } else {
+                    &[(closes, "Close")]
+                };
+                let footer = [Line::default(), menu::keys_line(inner, keys)];
+                let lines_room = room.saturating_sub(footer.len());
+                let key = WrittenLayoutKey { inner, lines_room };
+                let cached = match layout {
+                    Some(cached) if cached.key == key => cached,
+                    slot => {
+                        let (text, style) = match said {
+                            Ok(said) => (said.as_str(), Style::new()),
+                            Err(why) => (why.as_str(), Style::new().fg(moonlight::RED)),
+                        };
+                        let lines = bounded_paragraphs(text, inner, style, lines_room, dim);
+                        #[cfg(test)]
+                        {
+                            self.stats.wraps += 1;
+                        }
+                        slot.insert(WrittenLayout { key, lines })
+                    }
+                };
+                assert!(
+                    cached.lines.len() <= lines_room,
+                    "cached written brief fits within lines_room"
+                );
+                let at = at.as_ref().map(|at| format!("at {at}"));
+                box_room.draw(
+                    buffer,
+                    &self.title,
+                    at.as_deref().unwrap_or(""),
+                    cached.lines.iter().chain(&footer),
+                );
             }
-        };
-        let read_key = (Hint::Alt(READ_KEY), "Read aloud");
-        let keys: &[(Hint, &str)] = if offers {
-            &[read_key, (closes, "Close")]
-        } else {
-            &[(closes, "Close")]
-        };
-        let footer = [Line::default(), menu::keys_line(inner, keys)];
-        let lines_room = room.saturating_sub(footer.len());
-        let mut kept_spinner = inner > 0 && spinner.is_some_and(|index| index < lines_room);
-        if lines.len() > lines_room {
-            let kept = lines_room.saturating_sub(1);
-            lines.truncate(kept);
-            kept_spinner = inner > 0 && spinner.is_some_and(|index| index < kept);
-            lines.extend((lines_room > 0).then(|| Line::styled(" …", dim)));
-        }
-        lines.extend(footer);
-        boxed(
-            buffer,
-            over,
-            &self.title,
-            at.as_deref().unwrap_or(""),
-            &lines,
-        );
-        if kept_spinner {
-            cadence.spin();
         }
         cadence
     }
@@ -934,6 +981,63 @@ pub fn boxed(
     Some(BoxRoom::of(over)?.draw(buffer, title, right, lines))
 }
 
+fn clean_paragraph_line(line: &str) -> String {
+    let cleaned: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.trim_end().to_owned()
+}
+
+fn bounded_paragraphs(
+    text: &str,
+    width: usize,
+    style: Style,
+    lines_room: usize,
+    ellipsis_style: Style,
+) -> Vec<Line<'static>> {
+    if lines_room == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    for line in text.lines() {
+        if lines.len() >= lines_room {
+            truncated = true;
+            break;
+        }
+        let line = clean_paragraph_line(line);
+        if line.is_empty() {
+            lines.push(Line::default());
+        } else {
+            lines.extend(
+                menu::wrap_joined(&line, width, style)
+                    .into_iter()
+                    .map(|(line, _)| line),
+            );
+        }
+        if lines.len() > lines_room {
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        let kept = lines_room.saturating_sub(1);
+        lines.truncate(kept);
+        lines.push(Line::styled(" …", ellipsis_style));
+        assert_eq!(
+            lines.len(),
+            lines_room,
+            "truncated brief fills lines_room with its ellipsis"
+        );
+    }
+    assert!(
+        lines.len() <= lines_room,
+        "bounded brief paragraphs fit within lines_room"
+    );
+    lines
+}
+
 pub fn paragraphs(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     paragraphs_joined(text, width, style)
         .into_iter()
@@ -948,15 +1052,11 @@ pub fn paragraphs_joined(
 ) -> Vec<(Line<'static>, Option<Join>)> {
     let mut lines = Vec::new();
     for line in text.lines() {
-        let line: String = line
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let line = line.trim_end();
+        let line = clean_paragraph_line(line);
         if line.is_empty() {
             lines.push((Line::default(), None));
         } else {
-            lines.extend(menu::wrap_joined(line, width, style));
+            lines.extend(menu::wrap_joined(&line, width, style));
         }
     }
     assert!(
@@ -1615,7 +1715,7 @@ Its transcript is unknown: its harness names none for it.
         Briefing::pending(BriefId::of(number), title.to_owned(), Harness::ClaudeCode)
     }
 
-    fn shown(briefing: &Briefing, width: u16, height: u16) -> Vec<String> {
+    fn shown(briefing: &mut Briefing, width: u16, height: u16) -> Vec<String> {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
         for row in area.rows() {
@@ -1647,7 +1747,7 @@ Its transcript is unknown: its harness names none for it.
     fn a_brief_shows_over_the_session_until_a_key_closes_it() {
         let mut briefing = asked(1, "Brief of every session");
         assert_eq!(
-            shown(&briefing, 66, 9),
+            shown(&mut briefing, 66, 9),
             [
                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
@@ -1672,7 +1772,7 @@ Its transcript is unknown: its harness names none for it.
             said: Ok(said.to_owned()),
         });
         assert_eq!(
-            shown(&briefing, 66, 9)[..8],
+            shown(&mut briefing, 66, 9)[..8],
             [
                 "zzz╭─ Brief of every session ────────────────────── at 18:42 ─╮zzz",
                 "zzz│ You have 2 sessions open:                                │zzz",
@@ -1688,12 +1788,12 @@ Its transcript is unknown: its harness names none for it.
         assert!(briefing.clicked());
         assert!(!briefing.turning());
 
-        let before = shown(&briefing, 66, 9);
+        let before = shown(&mut briefing, 66, 9);
         briefing.written(Written {
             at: Some("19:00".to_owned()),
             said: Err("late overwrite".to_owned()),
         });
-        assert_eq!(shown(&briefing, 66, 9), before);
+        assert_eq!(shown(&mut briefing, 66, 9), before);
     }
 
     #[test]
@@ -1721,7 +1821,7 @@ Its transcript is unknown: its harness names none for it.
 
     #[test]
     fn the_box_offers_alt_u_only_where_something_reads_aloud_and_until_it_is_pressed() {
-        let footer = |briefing: &Briefing, reads: bool| {
+        let footer = |briefing: &mut Briefing, reads: bool| {
             let area = Rect::new(0, 0, 66, 9);
             let mut buffer = Buffer::empty(area);
             briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, reads);
@@ -1732,11 +1832,11 @@ Its transcript is unknown: its harness names none for it.
         };
         let mut briefing = asked(1, "Brief of lune");
         assert_eq!(
-            footer(&briefing, true),
+            footer(&mut briefing, true),
             ["   │ <Alt u> - Read aloud, <ESC> - Close                      │   "]
         );
         assert_eq!(
-            footer(&briefing, false),
+            footer(&mut briefing, false),
             ["   │ <ESC> - Close                                            │   "]
         );
         let _ = briefing.written(Written {
@@ -1744,12 +1844,12 @@ Its transcript is unknown: its harness names none for it.
             said: Ok("- lune: done".to_owned()),
         });
         assert_eq!(
-            footer(&briefing, true),
+            footer(&mut briefing, true),
             ["   │ <Alt u> - Read aloud, <any other key> - Close            │   "]
         );
         let _ = briefing.read_aloud();
         assert_eq!(
-            footer(&briefing, true),
+            footer(&mut briefing, true),
             ["   │ <any key> - Close                                        │   "]
         );
     }
@@ -1783,7 +1883,7 @@ Its transcript is unknown: its harness names none for it.
             said: Ok(said),
         });
         assert_eq!(
-            shown(&briefing, 40, 8),
+            shown(&mut briefing, 40, 8),
             [
                 "╭─ Brief of lune ──────────────────────╮",
                 "│ - line 1                             │",
@@ -1802,19 +1902,19 @@ Its transcript is unknown: its harness names none for it.
             said: Err(why),
         });
         assert_eq!(
-            shown(&briefing, 40, 8)[2],
+            shown(&mut briefing, 40, 8)[2],
             "│ brief: claude is not on the PATH     │"
         );
     }
 
     #[test]
     fn a_waiting_brief_spins_only_when_the_waiting_line_fits_in_the_box() {
-        let briefing = asked(1, "Brief of every session");
+        let mut briefing = asked(1, "Brief of every session");
         let drawn = crate::clock::Moment {
             steady: std::time::Instant::now(),
             system: SystemTime::UNIX_EPOCH,
         };
-        let paint = |width: u16, height: u16| {
+        let mut paint = |width: u16, height: u16| {
             let area = Rect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(area);
             briefing.draw(&mut buffer, area, drawn.system, false)
@@ -1834,5 +1934,91 @@ Its transcript is unknown: its harness names none for it.
             Some(sidebar::SPIN),
             "height 5 draws the waiting spinner"
         );
+    }
+
+    #[test]
+    fn written_brief_caches_wrapped_lines_until_dimensions_change() {
+        let mut briefing = asked(1, "Brief of every session");
+        let long_brief = (0..60)
+            .map(|i| {
+                format!(
+                    "- session-{i}: working on caching wrapped overlay layouts across spinner ticks."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        briefing.written(Written {
+            at: Some("18:42".to_owned()),
+            said: Ok(long_brief),
+        });
+        let area = Rect::new(0, 0, 100, 14);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut first = Buffer::empty(area);
+        briefing.draw(&mut first, area, t0, true);
+        assert_eq!(briefing.stats.wraps, 1);
+
+        for frame in 1..=10u64 {
+            let wall = t0 + Duration::from_millis(frame * 100);
+            let mut next = Buffer::empty(area);
+            briefing.draw(&mut next, area, wall, true);
+            assert_eq!(next, first);
+        }
+        assert_eq!(
+            briefing.stats.wraps, 1,
+            "repeated redraws reuse cached written brief lines"
+        );
+
+        let mut no_read = Buffer::empty(area);
+        briefing.draw(&mut no_read, area, t0, false);
+        let _ = briefing.read_aloud();
+        briefing.draw(&mut no_read, area, t0, true);
+        assert_eq!(
+            briefing.stats.wraps, 1,
+            "footer changes do not rewrap written brief lines"
+        );
+
+        let narrower = Rect::new(0, 0, 64, 14);
+        let mut narrower_buf = Buffer::empty(narrower);
+        briefing.draw(&mut narrower_buf, narrower, t0, true);
+        assert_eq!(briefing.stats.wraps, 2);
+        briefing.draw(&mut narrower_buf, narrower, t0, true);
+        assert_eq!(briefing.stats.wraps, 2);
+
+        let taller = Rect::new(0, 0, 64, 18);
+        let mut taller_buf = Buffer::empty(taller);
+        briefing.draw(&mut taller_buf, taller, t0, true);
+        assert_eq!(briefing.stats.wraps, 3);
+        briefing.draw(&mut taller_buf, taller, t0, true);
+        assert_eq!(briefing.stats.wraps, 3);
+    }
+
+    #[test]
+    fn bounded_paragraphs_matches_truncated_full_paragraphs() {
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let style = Style::new();
+        let samples = [
+            "",
+            "single short line",
+            "line 1\nline 2\nline 3",
+            "line 1\n\nline 3\twith\x1b[31mcontrol\nline 4\nline 5\nline 6",
+            "a very long single line that wraps into many terminal rows when the inner width is small enough to split every word",
+        ];
+        for text in samples {
+            for width in [0, 1, 10, 24, 60] {
+                for lines_room in 0..=6 {
+                    let mut expected = paragraphs(text, width, style);
+                    if expected.len() > lines_room {
+                        let kept = lines_room.saturating_sub(1);
+                        expected.truncate(kept);
+                        expected.extend((lines_room > 0).then(|| Line::styled(" …", dim)));
+                    }
+                    let actual = bounded_paragraphs(text, width, style, lines_room, dim);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for width={width} lines_room={lines_room} text={text:?}"
+                    );
+                }
+            }
+        }
     }
 }

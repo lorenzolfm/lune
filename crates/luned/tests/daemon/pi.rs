@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::program_status::{MESSAGE_BYTES_MAX, Message};
 use lune_waits::eventually;
-use luned::api::agent::Status as Reported;
+use luned::api::agent::ReportedStatus;
 use luned::api::{
     Agent, Harness, Name, Status, TranscriptEndsRequest, TranscriptEndsResponse, UnreadFile,
 };
@@ -122,12 +122,28 @@ impl Pi {
     }
 }
 
+fn matches_status(agent: &Agent, status: Status) -> bool {
+    assert_ne!(status, Status::Unspecified);
+    matches!(
+        (&agent.reported_status, status),
+        (Some(ReportedStatus::Working(())), Status::Busy)
+            | (Some(ReportedStatus::Idle(())), Status::Idle)
+            | (Some(ReportedStatus::Stopped(())), Status::Stopped)
+            | (Some(ReportedStatus::Done(_)), Status::Done)
+            | (Some(ReportedStatus::Blocked(_)), Status::Waiting)
+            | (Some(ReportedStatus::Error(_)), Status::Error)
+            | (Some(ReportedStatus::Shell(())), Status::Shell)
+    )
+}
+
 fn as_status(host: &Host, pid: u32, status: Status) -> Agent {
-    eventually(&format!("the agent is {status:?}"), || {
+    let agent = eventually(&format!("the agent is {status:?}"), || {
         let mut agents = host.agents().into_iter();
-        let listed = Some(Reported::KnownStatus(status.into()));
-        agents.find(|agent| agent.pid == pid && agent.status == listed)
-    })
+        agents.find(|agent| agent.pid == pid && matches_status(agent, status))
+    });
+    assert_eq!(agent.status, None);
+    assert_eq!(agent.waiting_for, None);
+    agent
 }
 
 fn named(host: &Host, pid: u32, name: Option<&str>) -> Agent {
@@ -311,10 +327,9 @@ fn a_pi_agent_shows_the_name_its_session_has() {
     pi.says(&json!({ "setName": "review" }));
     pi.says(&json!({ "type": "session_info_changed", "name": "review" }));
     let renamed = named(&host, pid, Some("review"));
-    assert_eq!(
-        renamed.status,
-        Some(Reported::KnownStatus(Status::Stopped.into()))
-    );
+    assert_eq!(renamed.reported_status, Some(ReportedStatus::Stopped(())));
+    assert_eq!(renamed.status, None);
+    assert_eq!(renamed.waiting_for, None);
     assert_eq!(since_in(&file), since, "a new name is no new status");
 
     let written = fs::metadata(&file).unwrap().ino();

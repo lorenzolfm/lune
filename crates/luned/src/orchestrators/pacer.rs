@@ -87,7 +87,8 @@ impl Standing {
         }
     }
 
-    fn status(&self) -> Option<&AgentStatus> {
+    #[must_use]
+    pub fn status(&self) -> Option<&AgentStatus> {
         match self {
             Standing::Running { agent, .. } => agent.as_ref().map(|agent| &agent.status),
             Standing::Looking | Standing::Asleep { .. } | Standing::Ended => None,
