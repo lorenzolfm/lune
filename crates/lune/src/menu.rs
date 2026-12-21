@@ -2213,6 +2213,7 @@ pub struct Context {
     hands_free: bool,
     can_dictate: bool,
     pane_layout: PaneLayout,
+    aloud_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2498,6 +2499,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2512,6 +2514,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2534,6 +2537,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2558,6 +2562,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2584,6 +2589,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2610,6 +2616,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2635,6 +2642,18 @@ impl Context {
     #[must_use]
     pub fn hands_free(&self) -> bool {
         self.hands_free
+    }
+
+    #[must_use]
+    pub fn with_aloud_active(mut self, aloud_active: bool) -> Context {
+        self.aloud_active = aloud_active;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn aloud_active(&self) -> bool {
+        self.aloud_active
     }
 
     #[must_use]
@@ -3154,12 +3173,13 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud
-            | Action::PauseAloud
-            | Action::StopAloud
-            | Action::ReadFaster
-            | Action::ReadSlower
-            | Action::NormalSpeed => {
+            Action::ReadAloud | Action::ReadFaster | Action::ReadSlower | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
+            Action::PauseAloud | Action::StopAloud => {
+                if !self.aloud_active {
+                    return None;
+                }
                 Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
             }
             Action::Dictate => {
@@ -8697,6 +8717,7 @@ mod tests {
             open_pr_ctx,
             project_on(Machine::Local),
             Context::of_machine(vps, Origin::Sidebar),
+            Context::of_machine(Machine::Local, Origin::Views).with_aloud_active(true),
             view_context_arranged(Machine::Local, row(), Some(Grouped::Panes)),
         ];
         for action in Action::ALL
@@ -12891,6 +12912,23 @@ mod tests {
                 .expect("TalkHandsFree entry present");
             assert_eq!(entry.label, expected);
         }
+    }
+
+    #[test]
+    fn voice_menu_hides_pause_and_stop_when_aloud_is_idle() {
+        let idle = Context::of_machine(Machine::Local, Origin::Views);
+        assert!(!idle.aloud_active());
+        assert!(idle.offer(Action::ReadAloud).is_some());
+        assert!(idle.offer(Action::ReadFaster).is_some());
+        assert!(idle.offer(Action::ReadSlower).is_some());
+        assert!(idle.offer(Action::NormalSpeed).is_some());
+        assert!(idle.offer(Action::PauseAloud).is_none());
+        assert!(idle.offer(Action::StopAloud).is_none());
+
+        let active = idle.with_aloud_active(true);
+        assert!(active.aloud_active());
+        assert!(active.offer(Action::PauseAloud).is_some());
+        assert!(active.offer(Action::StopAloud).is_some());
     }
 
     #[test]

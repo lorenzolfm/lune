@@ -11497,6 +11497,7 @@ mod tests {
 
     #[test]
     fn the_voice_palette_runs_playback_controls() {
+        let context = Context::of_machine(Machine::Local, Origin::Views).with_aloud_active(true);
         for (word, action) in [
             ("pause", Action::PauseAloud),
             ("resume", Action::PauseAloud),
@@ -11504,7 +11505,13 @@ mod tests {
             ("slower", Action::ReadSlower),
             ("normal", Action::NormalSpeed),
         ] {
-            let mut picker = palette(Origin::Views);
+            let mut picker = palette_on(
+                Listing::default(),
+                Palette {
+                    context: context.clone(),
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            );
             typed(&mut picker, "voice");
             assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
             assert_eq!(picker.active_domain(), Some(Domain::Voice));

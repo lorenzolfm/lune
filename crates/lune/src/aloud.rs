@@ -26,11 +26,12 @@ use crate::voiced::{Echo, Voiced};
 
 mod speed;
 
-pub use speed::{Change, Percent, Speed};
+pub use speed::{Bound, Change, Changed, Percent, Speed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Control {
     Toggle,
+    Hush,
     Stop,
     Speed(Change),
 }
@@ -84,6 +85,15 @@ impl fmt::Display for NothingToRead {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NothingPlaying;
+
+impl fmt::Display for NothingPlaying {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("nothing is reading aloud")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unread {
     Nothing(NothingToRead),
@@ -106,6 +116,7 @@ pub enum Shown {
     Reading {
         whose: Whose,
         text: String,
+        speed: Percent,
         paused: bool,
     },
     Fetching {
@@ -123,15 +134,31 @@ impl Shown {
 
     pub fn line(&self, width: usize) -> (Line<'static>, Spots<Button>) {
         let room = width.saturating_sub(2 * BUTTON);
-        let mut line = self.said(room);
+        let badge = match self {
+            Shown::Reading { speed, .. } => Some(speed.label()),
+            Shown::Fetching { .. } => None,
+        };
+        let badge_slot = badge.as_ref().map_or(0, |label| label.width() + 1);
+        let show_badge = badge_slot > 0 && room >= 2 + badge_slot;
+        let said_room = if show_badge { room - badge_slot } else { room };
+        let mut line = self.said(said_room);
+        let mut used = drawn_width(&line, width);
+        if let Some(label) = badge
+            && show_badge
+            && used + badge_slot <= room
+        {
+            let gap = room - badge_slot - used;
+            line.spans.push(Span::raw(" ".repeat(gap + 1)));
+            line.spans.push(Span::styled(label, Style::new().fg(NAME)));
+            used = room;
+        }
         let toggle = if self.paused() {
             Button::GoOn
         } else {
             Button::Pause
         };
-        let said = drawn_width(&line, width);
-        let from = room.max(said);
-        let filler = " ".repeat(from - said);
+        let from = room.max(used);
+        let filler = " ".repeat(from - used);
         let buttons = format!("{filler} {}  {} ", toggle.icon(), Button::Stop.icon());
         line.spans
             .push(Span::styled(buttons, Style::new().fg(ACCENT)));
@@ -262,7 +289,9 @@ impl Queue {
         match does {
             Some(Does::InTurn(utterance)) => self.after(waiting(utterance)),
             Some(Does::Now(utterance)) => self.first(waiting(utterance)),
-            Some(Does::Stop(())) => self.stop(),
+            Some(Does::Stop(())) => {
+                let _ = self.stop();
+            }
             None => {}
         }
     }
@@ -282,27 +311,33 @@ impl Queue {
         self.now = None;
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
+        let active = self.busy() || self.paused;
         self.now = None;
         self.at_once = None;
         self.in_turn.clear();
         self.paused = false;
+        active
     }
 
-    fn pause(&mut self, now: Instant) {
+    fn pause(&mut self, now: Instant) -> bool {
         if !self.paused {
             self.at_once.take_if(|waiting| waiting.stale(now));
             self.in_turn.retain(|waiting| !waiting.stale(now));
             self.paused = self.busy();
+            return self.paused;
         }
+        false
     }
 
-    fn unpause(&mut self) {
+    fn unpause(&mut self) -> bool {
         if self.paused {
             self.paused = false;
             let waiting = self.at_once.iter_mut().chain(&mut self.in_turn);
             waiting.for_each(|waiting| waiting.came = None);
+            return true;
         }
+        false
     }
 
     fn waits(&self) -> bool {
@@ -670,7 +705,7 @@ impl Aloud {
         if text.is_empty() {
             return Err(Unread::Nothing(NothingToRead));
         }
-        self.queue.unpause();
+        let _ = self.queue.unpause();
         let came = Some(Instant::now());
         self.queue.after(Waiting {
             whose: Whose::Brief,
@@ -683,25 +718,26 @@ impl Aloud {
         Ok(())
     }
 
-    pub fn toggle(&mut self) {
+    pub fn toggle(&mut self) -> bool {
         self.press(if self.queue.paused {
             Button::GoOn
         } else {
             Button::Pause
-        });
+        })
     }
 
     pub fn paused(&self) -> bool {
         self.queue.paused
     }
 
-    pub fn press(&mut self, button: Button) {
-        match button {
+    pub fn press(&mut self, button: Button) -> bool {
+        let changed = match button {
             Button::Pause => self.queue.pause(Instant::now()),
             Button::GoOn => self.queue.unpause(),
             Button::Stop => self.queue.stop(),
-        }
+        };
         self.keep_held();
+        changed
     }
 
     pub fn hold(&mut self, dictating: bool) {
@@ -737,7 +773,7 @@ impl Aloud {
                 }
                 Err(why) => {
                     self.model = VoiceModel::Unfetched;
-                    self.press(Button::Stop);
+                    let _ = self.press(Button::Stop);
                     Some(format!("the voice did not come: {why}"))
                 }
             },
@@ -770,7 +806,7 @@ impl Aloud {
                     return None;
                 }
                 Err(busy) => {
-                    self.press(Button::Stop);
+                    let _ = self.press(Button::Stop);
                     return Some(format!("the voice did not come: {busy}"));
                 }
             },
@@ -813,12 +849,17 @@ impl Aloud {
         quiet
     }
 
+    pub fn active(&self) -> bool {
+        self.queue.busy()
+    }
+
     pub fn shown(&self) -> Option<Shown> {
         let paused = self.queue.paused;
         if let Some(Now { whose, text, .. }) = &self.queue.now {
             return Some(Shown::Reading {
                 whose: whose.clone(),
                 text: text.clone(),
+                speed: self.speed.current(),
                 paused,
             });
         }
@@ -1172,7 +1213,9 @@ mod tests {
     #[test]
     fn a_pause_ends_with_what_it_paused() {
         let ended: [fn(&mut Aloud); 3] = [
-            |aloud| aloud.press(Button::Stop),
+            |aloud| {
+                let _ = aloud.press(Button::Stop);
+            },
             |aloud| drop(aloud.ended(1, Ok(()))),
             |aloud| {
                 let _ = aloud.hear(here(Vec::new()), true);
@@ -1194,8 +1237,9 @@ mod tests {
     #[test]
     fn a_button_with_nothing_left_to_do_does_nothing() {
         let mut aloud = Aloud::new(voiced(), Echo::default(), crate::host::events().0);
-        for button in [Button::Pause, Button::GoOn] {
-            aloud.press(button);
+        assert!(!aloud.toggle());
+        for button in [Button::Pause, Button::GoOn, Button::Stop] {
+            assert!(!aloud.press(button));
             assert!(!aloud.queue.paused);
             assert!(!aloud.queue.busy());
         }
@@ -1205,14 +1249,17 @@ mod tests {
     #[test]
     fn a_button_drawn_before_a_change_does_what_it_shows_or_nothing() {
         let (mut aloud, quiet) = aloud_reading();
-        aloud.press(Button::GoOn);
+        assert!(!aloud.press(Button::GoOn));
         assert!(!quiet.held.load(Ordering::Relaxed), "what plays plays on");
-        aloud.press(Button::Pause);
-        aloud.press(Button::Pause);
+        assert!(aloud.press(Button::Pause));
+        assert!(!aloud.press(Button::Pause));
         assert!(
             quiet.held.load(Ordering::Relaxed),
             "what is paused stays paused"
         );
+        assert!(aloud.press(Button::GoOn));
+        assert!(aloud.press(Button::Stop));
+        assert!(!aloud.press(Button::Stop));
     }
 
     #[test]
@@ -1372,6 +1419,7 @@ mod tests {
                     let (line, spots) = Shown::Reading {
                         whose,
                         text,
+                        speed: Percent::parse("125").unwrap(),
                         paused,
                     }
                     .line(width.into());
@@ -1400,6 +1448,7 @@ mod tests {
             let (line, spots) = Shown::Reading {
                 whose,
                 text,
+                speed: Percent::NORMAL,
                 paused: false,
             }
             .line(31);
@@ -1606,6 +1655,7 @@ mod tests {
             let line = Shown::Reading {
                 whose,
                 text,
+                speed: Percent::NORMAL,
                 paused: false,
             }
             .said(40);
@@ -1623,5 +1673,33 @@ mod tests {
             format!("{MARK} far · the tests pass")
         );
         assert_eq!(line(Whose::Brief), format!("{MARK} brief · the tests pass"));
+    }
+
+    #[test]
+    fn reading_line_shows_speed_and_truncates_snippet_before_speed_or_buttons() {
+        let speed = Percent::parse("125").unwrap();
+        let shown = Shown::Reading {
+            whose: Whose::Selection,
+            text: "a long sentence that should truncate before the speed badge".to_owned(),
+            speed,
+            paused: false,
+        };
+        for width in [20u16, 28, 40] {
+            let (line, spots) = shown.line(usize::from(width));
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            buffer.set_line(0, 0, &line, width);
+            let row: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+            assert!(row.contains("1.25x"), "width {width}: {row:?}");
+            let placed = spots.placed(area);
+            let pause_x = (0..width)
+                .find(|x| buffer[(*x, 0)].symbol() == PAUSE)
+                .expect("pause icon drawn");
+            let stop_x = (0..width)
+                .find(|x| buffer[(*x, 0)].symbol() == STOP)
+                .expect("stop icon drawn");
+            assert_eq!(placed.at(Position::new(pause_x, 0)), Some(&Button::Pause));
+            assert_eq!(placed.at(Position::new(stop_x, 0)), Some(&Button::Stop));
+        }
     }
 }

@@ -8596,6 +8596,8 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
+        self.sidebar
+            .remote_reader(matches!(self.desktop.reader(), Reader::Another(_)));
         self.sidebar.aloud(self.aloud_shown())
     }
 
@@ -10054,6 +10056,7 @@ impl App {
             .with_hands_free(self.hands_free.talk.on())
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
+            .with_aloud_active(self.aloud_active())
     }
 
     fn palette(&self) -> Palette {
@@ -11285,7 +11288,7 @@ impl App {
             Hit::Menu(..) => {}
             Hit::Aloud(button) => {
                 if let Some(aloud) = &mut self.aloud {
-                    aloud.press(button);
+                    let _ = aloud.press(button);
                 }
             }
         }
@@ -14237,6 +14240,11 @@ impl App {
         self.aloud.as_ref().and_then(Aloud::shown)
     }
 
+    fn aloud_active(&self) -> bool {
+        self.aloud.as_ref().is_some_and(Aloud::active)
+            || matches!(self.desktop.reader(), Reader::Another(_))
+    }
+
     fn nameable(&self, number: NonZeroU64, under: &Where) -> Skills {
         let Where::Session(Some(agent)) = under else {
             return Skills::Found(Vec::new());
@@ -14370,33 +14378,62 @@ impl App {
     fn control_reader(&mut self, voiced: Voiced, control: Control, from: Option<u64>) -> bool {
         let aloud = self.aloud(voiced);
         match control {
-            Control::Toggle => aloud.toggle(),
-            Control::Stop => aloud.press(aloud::Button::Stop),
-            Control::Speed(change) => {
-                let percent = aloud.speed.change(change);
-                let saved = self.state_folder.as_ref().map_or_else(
-                    || Err(state::Unset.to_string()),
-                    |folder| percent.keep(folder),
-                );
+            Control::Hush => {
+                let _ = aloud.press(aloud::Button::Stop);
+            }
+            Control::Toggle | Control::Stop => {
+                let changed = if control == Control::Toggle {
+                    aloud.toggle()
+                } else {
+                    aloud.press(aloud::Button::Stop)
+                };
+                if changed {
+                    return false;
+                }
                 if let Some(from) = from {
-                    let reply = match saved {
-                        Ok(()) => peers::FromVoiceHolder::Speed(percent),
-                        Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
-                    };
-                    self.desktop.voice_reply(from, reply);
-                }
-                if let Err(why) = saved {
-                    self.sidebar.notify(
-                        Level::Warn,
-                        format!("{}, could not save: {why}", percent.notice()),
-                    );
-                    return true;
-                }
-                if from.is_none() {
-                    self.sidebar.notify(Level::Info, percent.notice());
+                    self.desktop
+                        .voice_reply(from, peers::FromVoiceHolder::NothingPlaying);
+                } else {
+                    self.sidebar
+                        .notify(Level::Info, aloud::NothingPlaying.to_string());
                     return true;
                 }
             }
+            Control::Speed(change) => match aloud.speed.change(change) {
+                aloud::Changed::To(percent) => {
+                    let saved = self.state_folder.as_ref().map_or_else(
+                        || Err(state::Unset.to_string()),
+                        |folder| percent.keep(folder),
+                    );
+                    if let Some(from) = from {
+                        let reply = match saved {
+                            Ok(()) => peers::FromVoiceHolder::Speed(percent),
+                            Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
+                        };
+                        self.desktop.voice_reply(from, reply);
+                    }
+                    if let Err(why) = saved {
+                        self.sidebar.notify(
+                            Level::Warn,
+                            format!("{}, could not save: {why}", percent.notice()),
+                        );
+                        return true;
+                    }
+                    if from.is_none() {
+                        self.sidebar.notify(Level::Info, percent.notice());
+                        return true;
+                    }
+                }
+                aloud::Changed::AtBound(bound) => {
+                    if let Some(from) = from {
+                        self.desktop
+                            .voice_reply(from, peers::FromVoiceHolder::SpeedBound(bound));
+                    } else {
+                        self.sidebar.notify(Level::Info, bound.notice());
+                        return true;
+                    }
+                }
+            },
         }
         false
     }
@@ -14407,10 +14444,10 @@ impl App {
                 if let Some(aloud) = &mut self.aloud
                     && aloud.shown().is_some()
                 {
-                    aloud.press(aloud::Button::Stop);
+                    let _ = aloud.press(aloud::Button::Stop);
                 }
             }
-            Reader::Another(holder) => holder.control(Control::Stop),
+            Reader::Another(holder) => holder.control(Control::Hush),
             Reader::Nobody(_) => {}
         }
     }
@@ -27374,6 +27411,140 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     #[cfg(feature = "voice")]
     #[test]
+    fn idle_controls_and_speed_bounds_report_notices_while_hush_stays_quiet() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        assert!(!app.context().aloud_active());
+
+        app.hush();
+        assert_eq!(app.sidebar.notices().newest(), None);
+
+        assert!(app.control_aloud(Control::Toggle));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+        assert!(app.control_aloud(Control::Stop));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 0.75x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at minimum (0.75x)")
+        );
+
+        app.state_folder = Some(state::Folder::at(state.path().to_owned()));
+        for _ in 0..5 {
+            assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        }
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 2x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at maximum (2x)")
+        );
+
+        let _quiet = app.aloud.as_mut().unwrap().test_reading();
+        assert!(app.context().aloud_active());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_hears_idle_control_and_speed_bound_replies() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        let (holder, mut peer) = UnixStream::pair().unwrap();
+        let voiced = voiced::VOICE.unwrap();
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peer(
+                voiced,
+                1,
+                peers::VoicePeered::Came(holder),
+            )),
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Hush,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Toggle,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Stop,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        app.state_folder = None;
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        assert_eq!(app.sidebar.notices().newest(), None);
+        drop(app);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).unwrap();
+        assert_eq!(
+            reply,
+            "nothing-playing\nnothing-playing\nspeed 75\nspeed-bound 75\n"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_window_keeps_aloud_active_for_remote_voice_controls() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, _holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        assert!(matches!(app.desktop.reader(), Reader::Another(_)));
+        assert!(app.context().aloud_active());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
     fn resuming_before_the_next_tick_discards_events_from_the_old_mic() {
         let (mut app, _inbox, state) = test_app(120, 30);
         let now = Moment::now();
@@ -28034,7 +28205,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -28082,7 +28253,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
