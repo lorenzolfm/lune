@@ -130,37 +130,47 @@ struct TalkBriefContent: View {
 }
 
 struct TalkHostMenu: View {
-    let machines: [String]
+    let machines: [Machine]
     let current: String
     let select: (String) -> Void
 
-    init(machines: [String], current: String, select: @escaping (String) -> Void) {
+    init(machines: [Machine], current: String, select: @escaping (String) -> Void) {
         precondition(machines.count > 1, "talk host menu requires multiple machines")
         precondition(
-            machines.contains(current), "current machine must be among available machines")
+            machines.contains { $0.name == current },
+            "current machine must be among available machines")
         self.machines = machines
         self.current = current
         self.select = select
     }
 
+    private var currentMachine: Machine? {
+        machines.first { $0.name == current }
+    }
+
     var body: some View {
+        let reached = currentMachine?.reached
+        let hostColor = reached?.hostLabelColor(online: Palette.text) ?? Palette.text
         Menu {
-            Picker(
-                "Machine",
+            MachineReachabilityPicker(
+                machines: machines,
                 selection: Binding(
                     get: { current },
                     set: { select($0) }
                 )
-            ) {
-                ForEach(machines, id: \.self) { machine in
-                    Text(machine).tag(machine)
-                }
-            }
+            )
         } label: {
             HStack(spacing: 4) {
+                if let reached, !reached.isReached {
+                    Image(systemName: reached.toolbarIndicatorSymbol)
+                        .font(.caption2)
+                        .foregroundStyle(reached.toolbarIndicatorColor)
+                        .accessibilityHidden(true)
+                }
                 Text(current)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .foregroundStyle(hostColor)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2)
                     .accessibilityHidden(true)
@@ -169,7 +179,14 @@ struct TalkHostMenu: View {
             .touchTarget()
         }
         .accessibilityLabel("Machine")
-        .accessibilityValue(Text(verbatim: current))
+        .accessibilityValue(
+            Text(
+                verbatim: MachineReachability.selectorAccessibilityValue(
+                    host: current,
+                    reached: reached
+                )
+            )
+        )
     }
 }
 

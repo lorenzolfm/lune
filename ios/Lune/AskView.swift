@@ -45,6 +45,16 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
+            if let machine = activeMachineModel, !machine.reached.isReached {
+                Section {
+                    OfflineHostBanner(
+                        machine: machine,
+                        switchTarget: place.isTalk ? alternateOnlineHost : nil,
+                        onSwitch: place.isTalk ? { selectedHost = $0 } : nil,
+                        framed: false
+                    )
+                }
+            }
             if place.isTalk {
                 TalkBriefContent(
                     status: briefStatus,
@@ -126,6 +136,9 @@ struct AskView: View {
             resetForHostChange()
         }
         .refreshable {
+            if activeMachineModel?.reached.isReached != true {
+                await luned.refresh()
+            }
             if place.isTalk {
                 await loadBrief()
                 if briefStatus.isPreparing {
@@ -142,20 +155,27 @@ struct AskView: View {
 }
 
 extension AskView {
-    private var talkMachines: [String] {
-        luned.model?.machines.map(\.name) ?? []
+    private var talkMachines: [Machine] {
+        luned.model?.machines ?? []
     }
 
     private var activeMachine: String? {
         guard place.isTalk else { return place.machine }
-        let machines = talkMachines
-        if let selectedHost, machines.contains(selectedHost) {
-            return selectedHost
-        }
-        if let machine = place.machine, machines.contains(machine) {
-            return machine
-        }
-        return machines.first
+        return MachineReachability.preferredHost(
+            in: talkMachines,
+            selected: selectedHost,
+            fallback: place.machine
+        )
+    }
+
+    private var activeMachineModel: Machine? {
+        guard let name = activeMachine else { return nil }
+        return talkMachines.first { $0.name == name }
+    }
+
+    private var alternateOnlineHost: String? {
+        guard let name = activeMachine else { return nil }
+        return MachineReachability.alternateOnlineHost(in: talkMachines, excluding: name)
     }
 
     private var busy: Bool {
@@ -169,7 +189,7 @@ extension AskView {
     private var talkPollKey: TalkPollKey {
         guard place.isTalk, scenePhase == .active else { return .inactive }
         let machine = activeMachine
-        let reached = luned.model?.machines.first { $0.name == machine }?.reached.isReached == true
+        let reached = activeMachineModel?.reached.isReached == true
         return .active(
             machine: machine, epoch: hostEpoch, reached: reached, retryCount: briefRetryCount)
     }
@@ -191,7 +211,7 @@ extension AskView {
         asking = nil
         resending = false
         pendingEdit = nil
-        let draft = outbox.outgoing == .typing ? outbox.typed : ""
+        let draft = outbox.unsentDraft
         let nextOutbox = Outbox()
         nextOutbox.typed = draft
         outbox = nextOutbox

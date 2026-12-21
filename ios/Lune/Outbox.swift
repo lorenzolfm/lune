@@ -12,6 +12,13 @@ final class Outbox {
         !locked && !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    var unsentDraft: String {
+        switch outgoing {
+        case .typing, .failed: typed
+        case .sending, .sent: ""
+        }
+    }
+
     func send(_ going: (String) async throws -> Void) async {
         guard let sending = outgoing.send(typed: typed), case .sending(let words) = sending
         else { return }
