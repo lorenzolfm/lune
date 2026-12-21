@@ -6596,6 +6596,7 @@ impl SidebarState {
         statusbar::Snapshot {
             focus,
             away,
+            zoomed: false,
             tallies,
             machine,
             hardware,

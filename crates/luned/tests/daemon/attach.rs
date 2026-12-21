@@ -695,11 +695,11 @@ fn ctrl_w_splits_stretches_zooms_and_swaps_the_focused_pane() {
     });
     window.send(&format!("{WINDOW}z"));
     eventually("Ctrl w z fills the tab with the pane", || {
-        (seam(&window).is_none() && window.shows(" ZOOM ╮")).then_some(())
+        (seam(&window).is_none() && window.shows(" ZOOM (Ctrl+w z) ╮")).then_some(())
     });
     window.send(&format!("{WINDOW}z"));
     eventually("Ctrl w z again tiles the panes", || {
-        (seam(&window).is_some() && !window.shows(" ZOOM ╮")).then_some(())
+        (seam(&window).is_some() && !window.shows(" ZOOM (Ctrl+w z) ╮")).then_some(())
     });
     window.send(&format!("{WINDOW}Hi"));
     eventually("Ctrl w H swaps the pane to the left, still focused", || {
