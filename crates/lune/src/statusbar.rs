@@ -317,6 +317,7 @@ impl NoticeInfo {
 pub struct Snapshot {
     pub focus: BarFocus,
     pub away: bool,
+    pub zoomed: bool,
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
     pub hardware: Option<Use>,
@@ -364,6 +365,10 @@ impl FitTier {
     ];
 
     const fn show_lock_hint(self) -> bool {
+        (self as u8) <= (Self::NoContext as u8)
+    }
+
+    const fn show_zoom_hint(self) -> bool {
         (self as u8) <= (Self::NoContext as u8)
     }
 
@@ -632,14 +637,20 @@ pub fn draw(
 
     let built = fit(snapshot, inner, spinner_frame, wall);
     if built.needed_width() > inner {
-        let minimal = match snapshot.away {
-            false => MOON,
-            true if width >= AWAY.width() => AWAY,
-            true if width >= "AWAY".width() => "AWAY",
-            true => "!",
+        let (minimal, style) = match (snapshot.away, snapshot.zoomed) {
+            (true, _) if width >= AWAY.width() => (AWAY, luneta_style(snapshot)),
+            (true, _) if width >= "AWAY".width() => ("AWAY", luneta_style(snapshot)),
+            (true, _) => ("!", luneta_style(snapshot)),
+            (false, true) if width >= "ZOOM".width() => (
+                "ZOOM",
+                Style::new()
+                    .fg(moonlight::INK)
+                    .bg(moonlight::YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            (false, _) => (MOON, luneta_style(snapshot)),
         };
         let pad = pad.min(width - minimal.width());
-        let style = luneta_style(snapshot);
         buffer.set_stringn(
             area.x + u16::try_from(pad).unwrap_or(0),
             area.y,
@@ -866,6 +877,21 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
     }
 }
 
+fn zoom_pill(hint: bool) -> [Span<'static>; 3] {
+    let colour = moonlight::YELLOW;
+    let cap = Style::new().fg(colour);
+    let inside = Style::new()
+        .fg(moonlight::INK)
+        .bg(colour)
+        .add_modifier(Modifier::BOLD);
+    let label = if hint { "ZOOM (Ctrl+w z)" } else { "ZOOM" };
+    [
+        Span::styled(PILL_LEFT, cap),
+        Span::styled(label, inside),
+        Span::styled(PILL_RIGHT, cap),
+    ]
+}
+
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
     let mode = snapshot.focus.mode();
     let label = if snapshot.away { AWAY } else { MOON };
@@ -877,6 +903,10 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
             format!(" ({key})"),
             Style::new().fg(moonlight::MUTE),
         ));
+    }
+    if snapshot.zoomed {
+        spans.push(Span::raw(" "));
+        spans.extend(zoom_pill(policy.tier().show_zoom_hint()));
     }
     if !policy.tier().show_tallies() || !snapshot.focus.sidebar_collapsed() {
         return spans;
@@ -1609,6 +1639,7 @@ mod tests {
                 collapsed: false,
             },
             away: false,
+            zoomed: false,
             tallies: CollapsedTallies::default(),
             machine: None,
             hardware: None,
@@ -1956,6 +1987,7 @@ mod tests {
                 collapsed: true,
             },
             away: false,
+            zoomed: false,
             tallies: CollapsedTallies {
                 waiting: 2,
                 unread: 1,
@@ -3005,5 +3037,66 @@ mod tests {
                 assert!(row.contains("+3 more"), "width={width} keeps count: {row}");
             }
         }
+    }
+
+    #[test]
+    fn zoomed_status_bar_shows_hint_and_shortens_on_narrow_widths() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let unzoomed = Snapshot::default();
+        let unzoomed_area = Rect::new(0, 0, 80, 1);
+        let mut unzoomed_buf = Buffer::empty(unzoomed_area);
+        draw(
+            &mut unzoomed_buf,
+            unzoomed_area,
+            &unzoomed,
+            SpinnerFrame::REST,
+            wall,
+        );
+        assert!(!row_text(&unzoomed_buf, unzoomed_area).contains("ZOOM"));
+
+        let zoomed = Snapshot {
+            zoomed: true,
+            ..Snapshot::default()
+        };
+
+        let wide_area = Rect::new(0, 0, 80, 1);
+        let mut wide_buf = Buffer::empty(wide_area);
+        draw(&mut wide_buf, wide_area, &zoomed, SpinnerFrame::REST, wall);
+        let wide_row = row_text(&wide_buf, wide_area);
+        assert!(
+            wide_row.contains(&format!("{PILL_LEFT}ZOOM (Ctrl+w z){PILL_RIGHT}")),
+            "{wide_row}"
+        );
+        moonlight::assert_buffer_contrast(&wide_buf, "statusbar zoomed wide");
+
+        let compact_area = Rect::new(0, 0, 22, 1);
+        let mut compact_buf = Buffer::empty(compact_area);
+        draw(
+            &mut compact_buf,
+            compact_area,
+            &zoomed,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let compact_row = row_text(&compact_buf, compact_area);
+        assert!(
+            compact_row.contains(&format!("{PILL_LEFT}ZOOM{PILL_RIGHT}")),
+            "{compact_row}"
+        );
+        assert!(!compact_row.contains("Ctrl+w z"), "{compact_row}");
+        moonlight::assert_buffer_contrast(&compact_buf, "statusbar zoomed compact");
+
+        let narrow_area = Rect::new(0, 0, 9, 1);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        draw(
+            &mut narrow_buf,
+            narrow_area,
+            &zoomed,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let narrow_row = row_text(&narrow_buf, narrow_area);
+        assert!(narrow_row.contains("ZOOM"), "{narrow_row}");
+        moonlight::assert_buffer_contrast(&narrow_buf, "statusbar zoomed narrow");
     }
 }

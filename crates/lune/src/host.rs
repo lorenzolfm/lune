@@ -8039,6 +8039,7 @@ impl App {
             focus,
             wall,
         );
+        snapshot.zoomed = self.viewed().is_some_and(Viewed::zoomed);
         snapshot.update = self.updates.mark();
         snapshot.talk = self.hands_free.talk.mark();
         if let Machine::Remote(destination) = target.machine() {
@@ -9036,20 +9037,28 @@ impl App {
             *window_move = WindowMove::Idle;
             match window_command(key.code, key.modifiers) {
                 Some(WindowCommand::Step(direction)) => self.step(direction, no_box, now.system),
-                Some(WindowCommand::Zoom) => self.on_pane(now.system, Viewed::zoom_pane),
+                Some(WindowCommand::Zoom) => self.on_pane_notice(now.system, Viewed::zoom_pane),
                 Some(WindowCommand::Split(towards)) => self.on_pane(now.system, |right| {
                     right.open(Opens::Shell, Placing::SplitTowards(towards));
                 }),
                 Some(WindowCommand::Swap(direction)) => {
-                    self.on_pane(now.system, |right| right.swap_pane(direction));
+                    self.on_pane_notice(now.system, |right| right.swap_pane(direction));
                 }
                 Some(WindowCommand::Resize { side, growth }) => {
-                    self.on_pane(now.system, |right| right.resize_pane(side, growth));
+                    self.on_pane_notice(now.system, |right| right.resize_pane(side, growth));
                 }
                 Some(WindowCommand::Stretch { along, growth }) => {
-                    self.on_pane(now.system, |right| right.stretch_pane(along, growth));
+                    self.on_pane_notice(now.system, |right| right.stretch_pane(along, growth));
                 }
-                None => {}
+                None => {
+                    if key.code != KeyCode::Esc {
+                        let label = menu::Label::Key(key.code, key.modifiers);
+                        self.sidebar.notify(
+                            Level::Info,
+                            format!("unknown window command: Ctrl+w {label}"),
+                        );
+                    }
+                }
             }
             return true;
         }
@@ -9510,6 +9519,19 @@ impl App {
         let _ = self.pane.with_viewed_mut(change);
     }
 
+    fn on_pane_notice(
+        &mut self,
+        now: SystemTime,
+        change: impl FnOnce(&mut Viewed) -> Option<&'static str>,
+    ) {
+        if self.pane.is_sidebar() {
+            self.enter_normal(now);
+        }
+        if let Some(Some(notice)) = self.pane.with_viewed_mut(change) {
+            self.sidebar.notify(Level::Info, notice.to_owned());
+        }
+    }
+
     fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
         match shortcut {
             Shortcut::Revive => self.revive_view(),
@@ -9527,12 +9549,12 @@ impl App {
             Shortcut::Swap => self.swap_focus(wall),
             Shortcut::Grow => self.resize_view(Growth::Grow, wall),
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
-            Shortcut::ZoomPane => self.on_pane(wall, Viewed::zoom_pane),
+            Shortcut::ZoomPane => self.on_pane_notice(wall, Viewed::zoom_pane),
             Shortcut::SwapPane(direction) => {
-                self.on_pane(wall, |right| right.swap_pane(direction));
+                self.on_pane_notice(wall, |right| right.swap_pane(direction));
             }
             Shortcut::ResizePane { side, growth } => {
-                self.on_pane(wall, |right| right.resize_pane(side, growth));
+                self.on_pane_notice(wall, |right| right.resize_pane(side, growth));
             }
             Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
             Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
@@ -9571,7 +9593,12 @@ impl App {
                 None => menu::Context::of_machine(Machine::Local, Origin::Views),
             },
         };
-        context.with_hands_free(self.hands_free.talk.on())
+        let (multi_pane, zoomed) = self.viewed().map_or((false, false), |viewed| {
+            (viewed.can_zoom(), viewed.zoomed())
+        });
+        context
+            .with_hands_free(self.hands_free.talk.on())
+            .with_pane_layout(multi_pane, zoomed)
     }
 
     fn palette(&self) -> Palette {
@@ -32069,6 +32096,125 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
         );
+    }
+
+    #[test]
+    fn layout_notices_invalid_ctrl_w_chords_and_zoom_snapshot_wire_through_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        assert!(!app.status_bar_snapshot(now.system).zoomed);
+        assert!(!app.context().fits(crate::actions::Action::ZoomPane));
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "cannot zoom a single pane");
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "unknown window command: Ctrl+w q");
+
+        let count_before_esc = app.sidebar.notices().toasts().len();
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.sidebar.notices().toasts().len(), count_before_esc);
+
+        let view_of = |id, column, terminal_id| luned::api::show_response::View {
+            id,
+            rect: Some(luned::api::show_response::Rect {
+                column,
+                row: 0,
+                columns: 40,
+                rows: 20,
+            }),
+            found: Some(luned::api::show_response::view::Found::Key(
+                luned::api::TerminalKey::from(TerminalKey {
+                    id: std::num::NonZeroU32::new(terminal_id).unwrap(),
+                    made: lune_domain::mux::OwnMade::from_nanos(1),
+                }),
+            )),
+            phone_size: None,
+        };
+        let zoomed = luned::Laid::heard(luned::api::show_response::Laid {
+            worktree: 100,
+            size: Some(luned::api::show_request::Size {
+                columns: 80,
+                rows: 20,
+            }),
+            views: vec![view_of(1, 0, 1), view_of(2, 40, 2)],
+            shown: Some(luned::api::show_response::laid::Shown::Full(1)),
+            version: None,
+            tabs: vec![luned::api::LaidTab {
+                views: vec![1, 2],
+                focus: 1,
+                full: true,
+            }],
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: zoomed,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert!(app.status_bar_snapshot(now.system).zoomed);
+        assert!(app.context().fits(crate::actions::Action::ZoomPane));
+        assert!(!app.context().fits(crate::actions::Action::SwapLeft));
+        assert!(!app.context().fits(crate::actions::Action::GrowRight));
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('H'),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "unzoom first to swap panes");
     }
 
     #[test]
