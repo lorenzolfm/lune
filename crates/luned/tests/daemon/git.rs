@@ -13,7 +13,7 @@ use luned::api::change_projects_request::{Change, CloseWorktree, ForgetProject};
 use luned::api::checkout::Head;
 use luned::api::git_status::{NoCheckout, Stands};
 use luned::api::projects::Held;
-use luned::api::{self, Branch, Changes, Checkout, PullRequestState, Upstream};
+use luned::api::{self, Branch, Changes, Checkout, Upstream};
 use luned::checks::PullPage;
 use luned::{GIT_STATUS_SWEEP, SETTLE, WATCH, parked_watch};
 use prost::Message as _;
@@ -1234,32 +1234,29 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
     let (tree_id, _) = watched(&host, &top);
     worktree(&host, tree_id, &twin);
     watched(&host, &beside);
-    let found = || -> BTreeMap<
-        String,
-        (
-            u32,
-            PullRequestState,
-            String,
-            Option<lune_protocol::github::Mergeability>,
-        ),
-    > {
+    let found = || -> BTreeMap<String, (u32, lune_protocol::github::State, String)> {
         let pull_requests = host.host().pull_requests.into_iter();
         pull_requests
             .map(|it| {
                 let parsed = lune_protocol::github::PullRequest::of_api(&it).unwrap();
-                (
-                    it.dir.clone(),
-                    (number(&it), it.state(), it.url, parsed.mergeability()),
-                )
+                (it.dir.clone(), (number(&it), parsed.state, it.url))
             })
             .collect()
     };
 
+    let failing = Some(lune_protocol::github::Checks {
+        pending: 1,
+        failed: 1,
+        passed: 1,
+    });
     let open = (
         7,
-        PullRequestState::Open,
+        lune_protocol::github::State::Open {
+            draft: false,
+            checks: failing,
+            mergeability: Some(lune_protocol::github::Mergeability::Conflicting),
+        },
         page(7),
-        Some(lune_protocol::github::Mergeability::Conflicting),
     );
     let all = eventually("gh finds main's pull request in all three", || {
         let found = found();
@@ -1268,25 +1265,16 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
     let wanted = [top.clone(), src.clone(), beside.clone()].map(|dir| (dir, open.clone()));
     assert_eq!(all, BTreeMap::from(wanted));
     assert_eq!(host.gh.asked(), ["main", "main"]);
-    let checks = host
-        .host()
-        .pull_requests
-        .into_iter()
-        .map(|it| it.checks)
-        .collect::<Vec<_>>();
-    let failing = Some(api::Checks {
-        pending: 1,
-        failed: 1,
-        passed: 1,
-    });
-    assert_eq!(checks, vec![failing; 3]);
 
     assert!(git(&tree, &["switch", "-q", "-c", "fold"]));
     let draft = (
         8,
-        PullRequestState::Draft,
+        lune_protocol::github::State::Open {
+            draft: true,
+            checks: None,
+            mergeability: Some(lune_protocol::github::Mergeability::Mergeable),
+        },
         page(8),
-        Some(lune_protocol::github::Mergeability::Mergeable),
     );
     eventually("gh finds fold's pull request in tree", || {
         (found().get(&top) == Some(&draft)).then_some(())
@@ -1528,10 +1516,19 @@ fn pending_checks_are_asked_about_again_soon_and_stand_stale_where_gh_fails() {
         pull_requests
             .into_iter()
             .find(|it| it.dir == cwd)
-            .map(|it| (it.checks, it.stale))
+            .map(|it| {
+                let parsed = lune_protocol::github::PullRequest::of_api(&it).unwrap();
+                let checks = match parsed.state {
+                    lune_protocol::github::State::Open { checks, .. } => checks,
+                    lune_protocol::github::State::Merged | lune_protocol::github::State::Closed => {
+                        None
+                    }
+                };
+                (checks, parsed.stale)
+            })
     };
     let soon = |what: &str, wanted| eventually(what, || (shown() == Some(wanted)).then_some(()));
-    let pending = Some(api::Checks {
+    let pending = Some(lune_protocol::github::Checks {
         pending: 1,
         failed: 0,
         passed: 0,
@@ -1545,7 +1542,7 @@ fn pending_checks_are_asked_about_again_soon_and_stand_stale_where_gh_fails() {
 
     host.gh.open("main", &checked("SUCCESS"));
     host.gh.mend("main");
-    let passed = Some(api::Checks {
+    let passed = Some(lune_protocol::github::Checks {
         pending: 0,
         failed: 0,
         passed: 1,
@@ -1692,8 +1689,15 @@ fn passed_run(name: &str) -> serde_json::Value {
 }
 
 fn checks_shown(host: &Host, dir: &str) -> Option<api::Checks> {
-    let pull_requests = host.host().pull_requests.into_iter();
-    pull_requests.into_iter().find(|it| it.dir == dir)?.checks
+    let pull = host
+        .host()
+        .pull_requests
+        .into_iter()
+        .find(|it| it.dir == dir)?;
+    match pull.detail? {
+        api::pull_request::Detail::Open(open) => open.checks,
+        api::pull_request::Detail::Merged(()) | api::pull_request::Detail::Closed(()) => None,
+    }
 }
 
 const HEAD: &str = "0000000000000000000000000000000000000000";
@@ -1878,7 +1882,14 @@ fn a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does() {
                 return None;
             };
             let draft = snapshot.pull_requests.iter().any(|pr| {
-                pr.dir == cwd && number(pr) == 7 && pr.state() == PullRequestState::Draft
+                pr.dir == cwd
+                    && number(pr) == 7
+                    && lune_protocol::github::PullRequest::of_api(pr).is_some_and(|parsed| {
+                        matches!(
+                            parsed.state,
+                            lune_protocol::github::State::Open { draft: true, .. }
+                        )
+                    })
             });
             (second != first && draft && host.gh.asked().len() > asked).then_some(second)
         },

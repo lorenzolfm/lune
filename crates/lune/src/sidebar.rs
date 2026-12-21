@@ -20161,15 +20161,9 @@ mod tests {
         }
         host.pull_requests.push(api::PullRequest {
             dir: "/w/f".to_owned(),
-            state: api::PullRequestState::Merged.into(),
             url: owner_s_page(99).url().to_owned(),
-            checks: None,
-            stale: false,
-            detail: Some(api::pull_request::Detail::Open(api::pull_request::Open {
-                draft: false,
-                checks: None,
-                mergeability: api::Mergeability::Conflicting.into(),
-            })),
+            detail: None,
+            ..api::PullRequest::default()
         });
         let mut sidebar = fresh();
         sidebar.hear(host);

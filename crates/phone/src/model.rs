@@ -2731,16 +2731,14 @@ mod tests {
         let mergeable = Some(Mergeability::Mergeable);
         let corrupt_merged = api::PullRequest {
             dir: "/w/lune/merged".to_owned(),
-            state: api::PullRequestState::Merged.into(),
             url: "https://github.com/o/r/pull/1".to_owned(),
-            checks: None,
-            stale: false,
-            detail: Some(api::pull_request::Detail::Open(api::pull_request::Open {
-                draft: false,
-                checks: None,
-                mergeability: api::Mergeability::Conflicting.into(),
-            })),
+            detail: None,
+            ..api::PullRequest::default()
         };
+        #[expect(
+            deprecated,
+            reason = "verifies legacy state without detail is rejected"
+        )]
         let legacy_open = api::PullRequest {
             dir: "/w/lune/legacy".to_owned(),
             state: api::PullRequestState::Open.into(),

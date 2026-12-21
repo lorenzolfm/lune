@@ -625,37 +625,22 @@ fn flow_line(
 }
 
 fn pull_open(pull: &api::PullRequest) -> Option<(bool, bool, Checks)> {
-    let checks = |said: Option<&api::Checks>| {
-        said.map_or_else(Checks::default, |said| Checks {
+    let Some(api::pull_request::Detail::Open(open)) = &pull.detail else {
+        return None;
+    };
+    let conflicting = Mergeability::of_api(open.mergeability)
+        .ok()
+        .flatten()
+        .is_some_and(Mergeability::is_conflicting);
+    let checks = open
+        .checks
+        .as_ref()
+        .map_or_else(Checks::default, |said| Checks {
             pending: said.pending,
             failed: said.failed,
             passed: said.passed,
-        })
-    };
-    match &pull.detail {
-        Some(api::pull_request::Detail::Open(open)) => {
-            let conflicting = Mergeability::of_api(open.mergeability)
-                .ok()
-                .flatten()
-                .is_some_and(Mergeability::is_conflicting);
-            Some((
-                open.draft,
-                conflicting,
-                checks(open.checks.as_ref().or(pull.checks.as_ref())),
-            ))
-        }
-        Some(api::pull_request::Detail::Merged(()) | api::pull_request::Detail::Closed(())) => None,
-        None => match api::PullRequestState::try_from(pull.state) {
-            Ok(api::PullRequestState::Open) => Some((false, false, checks(pull.checks.as_ref()))),
-            Ok(api::PullRequestState::Draft) => Some((true, false, checks(pull.checks.as_ref()))),
-            Ok(
-                api::PullRequestState::Merged
-                | api::PullRequestState::Closed
-                | api::PullRequestState::Unspecified,
-            )
-            | Err(_) => None,
-        },
-    }
+        });
+    Some((open.draft, conflicting, checks))
 }
 
 fn pull_number(url: &str) -> String {

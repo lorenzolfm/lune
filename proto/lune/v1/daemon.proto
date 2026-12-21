@@ -610,9 +610,9 @@ enum Mergeability {
 
 message PullRequest {
   string dir = 1;
-  PullRequestState state = 2;
+  PullRequestState state = 2 [deprecated = true];
   string url = 3;
-  Checks checks = 4;
+  Checks checks = 4 [deprecated = true];
   bool stale = 5;
   oneof detail {
     Open open = 6;
@@ -629,8 +629,8 @@ message PullRequest {
 
 message Issue {
   string dir = 1;
-  string url = 2;
-  IssueState state = 3;
+  string url = 2 [deprecated = true];
+  IssueState state = 3 [deprecated = true];
   uint32 others = 4;
   oneof kind {
     GitHub github = 5;

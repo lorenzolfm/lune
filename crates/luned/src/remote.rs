@@ -1884,15 +1884,9 @@ mod tests {
         let dup = pull("/a", "https://github.com/o/r/pull/2", State::Merged);
         let invalid = api::PullRequest {
             dir: "/bad".to_owned(),
-            state: api::PullRequestState::Merged.into(),
             url: "https://github.com/o/r/pull/3".to_owned(),
-            checks: None,
-            stale: false,
-            detail: Some(api::pull_request::Detail::Open(api::pull_request::Open {
-                draft: false,
-                checks: None,
-                mergeability: api::Mergeability::Conflicting.into(),
-            })),
+            detail: None,
+            ..api::PullRequest::default()
         };
         let empty_dir = pull("", "https://github.com/o/r/pull/4", State::Closed);
         let valid_status = GitStatus::Outside.to_api("/a");
