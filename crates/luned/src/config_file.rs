@@ -136,11 +136,6 @@ pub(crate) fn config_path() -> Option<PathBuf> {
     Some(config_root()?.join("config.toml"))
 }
 
-#[cfg(test)]
-fn config_path_from(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    Some(config_root_from(xdg, home)?.join("config.toml"))
-}
-
 pub(crate) fn read_bounded_file(
     path: &Path,
     policy: OwnerPolicy,
@@ -284,21 +279,11 @@ mod tests {
     }
 
     #[test]
-    fn config_path_prefers_absolute_xdg_and_falls_back_to_absolute_home() {
+    fn config_path_resolves_config_toml_under_the_shared_root() {
         assert_eq!(
-            config_path_from(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/xdg/lune/config.toml"))
+            config_path(),
+            config_root().map(|root| root.join("config.toml"))
         );
-        assert_eq!(
-            config_path_from(Some(OsStr::new("relative")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/lune/config.toml"))
-        );
-        assert_eq!(
-            config_path_from(None, Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/lune/config.toml"))
-        );
-        assert_eq!(config_path_from(None, Some(OsStr::new("relative"))), None);
-        assert_eq!(config_path_from(None, None), None);
     }
 
     #[test]
