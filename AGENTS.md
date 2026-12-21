@@ -46,6 +46,14 @@ docker build site
 - To check a document root you already have, pass its path. For example, `node site/validate.js site` checks the working tree without building an image.
 - `docker build site` validates the static site container image build without pushing.
 
+## Garimpo Image Validation
+
+When modifying `fuzz/`, `nix/garimpo.nix`, `garimpo.toml`, or `lune-mux` transitive inputs, run the local Garimpo image smoke test on Linux. The `validate` job in `.github/workflows/garimpo.yml` also runs this check on pull requests that touch those paths.
+
+```sh
+nix build -L -f nix/garimpo.nix smoke && ./result/bin/check-garimpo-images
+```
+
 ## Repository Lint Rules
 
 - Run `nix build .#checks.x86_64-linux.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
