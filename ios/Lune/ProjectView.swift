@@ -114,12 +114,7 @@ struct ProjectView: View {
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
-            onSensory: { sensory.fire($0) },
-            onAnnounce: { announcements.announce($0) },
-            onFailure: {
-                announcements.cancelPending()
-                failed = ActionFailure("Couldn’t abort flow", detail: $0)
-            }
+            feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
@@ -160,12 +155,7 @@ struct ProjectView: View {
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
                 busyAnnouncement: Spoken.startingFlow(worktree: name, interactive: interactive),
-                onSensory: { sensory.fire($0) },
-                onAnnounce: { announcements.announce($0) },
-                onFailure: {
-                    announcements.cancelPending()
-                    failed = ActionFailure("Couldn’t start flow", detail: $0)
-                },
+                feedback: flowFeedback(failureTitle: "Couldn’t start flow"),
                 operation: {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: worktree.id, interactive: interactive)
@@ -181,14 +171,20 @@ struct ProjectView: View {
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
                 control, harness: harness, on: target, in: luned,
-                onSensory: { sensory.fire($0) },
-                onAnnounce: { announcements.announce($0) },
-                onFailure: {
-                    announcements.cancelPending()
-                    failed = ActionFailure("Couldn’t update flow", detail: $0)
-                }
+                feedback: flowFeedback(failureTitle: "Couldn’t update flow")
             )
         }
+    }
+
+    private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
+        FlowControlFeedback(
+            onSensory: { sensory.fire($0) },
+            onAnnounce: { announcements.announce($0) },
+            onFailure: {
+                announcements.cancelPending()
+                failed = ActionFailure(failureTitle, detail: $0)
+            }
+        )
     }
 
     private func fail(_ title: String, detail: String) {

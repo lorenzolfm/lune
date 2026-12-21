@@ -90,13 +90,7 @@ struct FlowsView: View {
                                         harness: harness,
                                         on: FlowControlTarget(entry: entry),
                                         in: luned,
-                                        onSensory: { sensory.fire($0) },
-                                        onAnnounce: { announcements.announce($0) },
-                                        onFailure: {
-                                            announcements.cancelPending()
-                                            failed = ActionFailure(
-                                                "Couldn’t update flow", detail: $0)
-                                        }
+                                        feedback: flowFeedback(failureTitle: "Couldn’t update flow")
                                     )
                                 }
                             }
@@ -127,15 +121,21 @@ struct FlowsView: View {
         }
         .flowAbortConfirmation(
             flowCoordinator,
+            feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
+        )
+        .actionFailureAlert($failed)
+        .sensoryCue(sensory)
+    }
+
+    private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
+        FlowControlFeedback(
             onSensory: { sensory.fire($0) },
             onAnnounce: { announcements.announce($0) },
             onFailure: {
                 announcements.cancelPending()
-                failed = ActionFailure("Couldn’t abort flow", detail: $0)
+                failed = ActionFailure(failureTitle, detail: $0)
             }
         )
-        .actionFailureAlert($failed)
-        .sensoryCue(sensory)
     }
 
     private var reachedMachines: [String] {

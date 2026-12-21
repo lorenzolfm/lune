@@ -168,17 +168,9 @@ extension FlowControl {
         case .pause:
             Spoken("Paused \(worktree)")
         case .resume:
-            if let harness {
-                Spoken("Resumed \(worktree) with \(harness.title)")
-            } else {
-                Spoken("Resumed \(worktree)")
-            }
+            Self.withHarness("Resumed \(worktree)", harness)
         case .retryStep:
-            if let harness {
-                Spoken("Retried step on \(worktree) with \(harness.title)")
-            } else {
-                Spoken("Retried step on \(worktree)")
-            }
+            Self.withHarness("Retried step on \(worktree)", harness)
         case .skipStep:
             Spoken("Skipped step on \(worktree)")
         case .takeOver:
@@ -188,6 +180,11 @@ extension FlowControl {
         case .abort:
             Spoken("Aborted flow on \(worktree)")
         }
+    }
+
+    private static func withHarness(_ base: String, _ harness: Harness?) -> Spoken {
+        guard let harness else { return Spoken(base) }
+        return Spoken("\(base) with \(harness.title)")
     }
 }
 
