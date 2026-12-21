@@ -1914,6 +1914,41 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
 }
 
 #[test]
+fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
+    let held = |notice_dismissed| FlowLine {
+        harness: Some(Harness::ClaudeCode),
+        harness_next: None,
+        name: "default".to_owned(),
+        place: place("lune", "hold-land"),
+        step: StepAt::of(3, 3).unwrap(),
+        stage: "land".to_owned(),
+        badge: "held".to_owned(),
+        status: FlowStatus::Held { notice_dismissed },
+        detail: Some("waiting for deploy".to_owned()),
+        since: Some(wall() - Duration::from_secs(30)),
+        jump: wt_jump(Machine::Local, 1),
+    };
+
+    let board = board_single(Vec::new(), vec![held(false)], Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let wide = screen(&mut pane, 160, 32).join("\n");
+    assert!(
+        wide.contains("held before land: waiting for deploy"),
+        "{wide}"
+    );
+
+    let dismissed_board = board_single(Vec::new(), vec![held(true)], Vec::new());
+    pane.show(Arc::new(dismissed_board));
+    let dismissed_wide = screen(&mut pane, 160, 32).join("\n");
+    assert!(dismissed_wide.contains("1 held"), "{dismissed_wide}");
+    assert!(
+        dismissed_wide.contains("waiting for deploy"),
+        "{dismissed_wide}"
+    );
+}
+
+#[test]
 fn a_pending_harness_switch_outlasts_the_machine_name_on_a_narrow_row() {
     let mut fixture = mock_fixture();
     let machine = fixture.machines[0].0.name.clone();
@@ -2067,6 +2102,70 @@ fn resolve_follows_a_need_across_refreshes_and_requires_a_visible_selection() {
     );
     screen_buffer(&mut pane, 80, 12, false);
     assert_eq!(pane.key(&resolve), DashboardAction::None);
+}
+
+#[test]
+fn dashboard_shows_only_valid_open_pull_details() {
+    use luned::api::{self, pull_request};
+
+    let open = |mergeability| {
+        pull_request::Detail::Open(pull_request::Open {
+            draft: true,
+            checks: None,
+            mergeability,
+        })
+    };
+    #[expect(
+        deprecated,
+        reason = "obsolete checks must not fill in missing open checks"
+    )]
+    let pull = api::PullRequest {
+        dir: "/w/repo".to_owned(),
+        url: "https://github.com/o/r/pull/7".to_owned(),
+        detail: Some(open(api::Mergeability::Conflicting.into())),
+        checks: Some(api::Checks {
+            failed: 1,
+            ..api::Checks::default()
+        }),
+        ..api::PullRequest::default()
+    };
+    let host = api::Host {
+        projects: Some(api::Projects {
+            held: Some(api::projects::Held::Kept(api::projects::Kept::default())),
+        }),
+        pull_requests: vec![
+            api::PullRequest {
+                detail: Some(open(99)),
+                ..pull.clone()
+            },
+            api::PullRequest {
+                url: String::new(),
+                ..pull.clone()
+            },
+            api::PullRequest {
+                detail: None,
+                ..pull.clone()
+            },
+            api::PullRequest {
+                detail: Some(pull_request::Detail::Merged(())),
+                ..pull.clone()
+            },
+            pull,
+        ],
+        ..api::Host::default()
+    };
+    let projected = crate::projected::Projected::adapted(&host).unwrap();
+    let work = Work::of(&host, &projected, "here");
+    assert_eq!(
+        work.machines[0].pulls,
+        [PullLine {
+            number: "#7".to_owned(),
+            spot: None,
+            draft: true,
+            conflicting: true,
+            checks: Checks::default(),
+        }]
+    );
 }
 
 #[test]

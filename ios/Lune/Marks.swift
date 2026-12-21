@@ -10,16 +10,9 @@ struct StatusDot: View {
     }
 }
 
-struct NewDot: View {
-    var body: some View {
-        Circle()
-            .fill(Palette.accent)
-            .frame(width: 8, height: 8)
-            .accessibilityLabel("new")
-    }
-}
-
 struct StatusPill: View {
+    static let new = StatusPill("New", hue: .accent)
+
     let text: String
     let hue: MoonlightHue
 
@@ -75,22 +68,41 @@ struct FlowBadge: View {
     }
 }
 
-struct BadgeMark: View {
-    let badge: Badge
+struct WaitingBadge: View {
+    let count: UInt32
+
+    var text: String { "●\(count)" }
+    var accessibilityLabel: String { "\(count) waiting" }
 
     var body: some View {
+        Text(text)
+            .monospacedDigit()
+            .fontWeight(.bold)
+            .foregroundStyle(Palette.accent)
+            .textCase(nil)
+            .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+enum BadgeMark: View {
+    case waiting(WaitingBadge)
+    case pill(StatusPill)
+
+    init(badge: Badge) {
         switch badge {
         case .waiting(let count):
-            Text("●\(count)")
-                .monospacedDigit()
-                .fontWeight(.bold)
-                .foregroundStyle(Palette.accent)
-                .textCase(nil)
-                .accessibilityLabel("\(count) waiting")
+            self = .waiting(WaitingBadge(count: count))
         case .new:
-            NewDot()
+            self = .pill(.new)
         case .busy:
-            StatusDot(tint: Palette.yellow, status: "busy")
+            self = .pill(StatusPill("Busy", hue: .yellow))
+        }
+    }
+
+    var body: some View {
+        switch self {
+        case .waiting(let badge): badge
+        case .pill(let pill): pill
         }
     }
 }

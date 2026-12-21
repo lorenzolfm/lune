@@ -30,7 +30,7 @@ Run these at once:
 - `lune journal --since <that time>`, or `--since 2h` on a first pass: what
   happened since. Read flows paused, landed and done, pull requests merged,
   checks failing, and needs opened and done.
-- `lune flow list`: every flow on this machine, running, queued, paused,
+- `lune flow list`: every flow on this machine, running, queued, paused, held,
   landing, or done.
 - `lune needs`: what you (or another orchestrator) already asked the user for,
   with ids.
@@ -86,6 +86,20 @@ lune start '#<issue>' --ship --harness <claude|agy|pi|codex>
 lune start <pull request link> --ship --harness <claude|agy|pi|codex>
 ```
 
+- When a pull request must wait before it merges (on a deploy, another pull
+  request, or the user's review), hold land on the same flow instead of
+  starting a separate no-land flow:
+
+  ```sh
+  lune start '#<issue>' --ship --hold "<why>" --harness <claude|agy|pi|codex>
+  lune start '#<issue>' --ship --land-after <PR link|#N|worktree dir> --harness <claude|agy|pi|codex>
+  ```
+
+  A held flow runs implement and review, then waits as `held` before land with
+  no agent, no timers, and no landing turn. Release a manual hold in the same
+  flow with `lune flow advance --dir <worktree>`. `--land-after` releases itself
+  once the target pull request merges or flow lands, and pauses if it closes
+  unmerged or aborts.
 - Always ship flows, never bare agents, so everything is reviewed.
 - Hard work (new subsystems, protocol, schema or state-machine changes,
   cross-crate refactors, concurrency) goes to the strongest harness your brief

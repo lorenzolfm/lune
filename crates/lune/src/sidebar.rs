@@ -4990,13 +4990,13 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn refold(&mut self, wall: SystemTime) -> bool {
-        self.edit_if(|state| state.refold(wall))
+    pub fn refold(&mut self, update: crate::folds::Update, wall: SystemTime) -> bool {
+        self.edit_if(|state| state.refold(update, wall))
     }
 
     #[must_use]
-    pub fn reread(&mut self, wall: SystemTime) -> bool {
-        self.edit_if(|state| state.reread(wall))
+    pub fn reread(&mut self, update: crate::news::Update, wall: SystemTime) -> bool {
+        self.edit_if(|state| state.reread(update, wall))
     }
 
     pub fn heard(&mut self, host: Host, wall: SystemTime) {
@@ -5678,16 +5678,16 @@ impl SidebarState {
         false
     }
 
-    fn refold(&mut self, wall: SystemTime) -> bool {
-        if self.folds.reload() {
+    fn refold(&mut self, update: crate::folds::Update, wall: SystemTime) -> bool {
+        if self.folds.apply(update) {
             self.rebuild(wall);
             return true;
         }
         false
     }
 
-    fn reread(&mut self, wall: SystemTime) -> bool {
-        if self.news.reload() {
+    fn reread(&mut self, update: crate::news::Update, wall: SystemTime) -> bool {
+        if self.news.apply(update) {
             self.rebuild(wall);
             return true;
         }
@@ -6596,6 +6596,7 @@ impl SidebarState {
         statusbar::Snapshot {
             focus,
             away,
+            zoomed: false,
             tallies,
             machine,
             hardware,
@@ -7004,10 +7005,16 @@ impl SidebarState {
                         notice_dismissed: false,
                         ..
                     } => Level::Warn,
-                    FlowStatus::ConfirmMerge => Level::Info,
+                    FlowStatus::ConfirmMerge
+                    | FlowStatus::Held {
+                        notice_dismissed: false,
+                    } => Level::Info,
                     FlowStatus::Paused {
                         notice_dismissed: true,
                         ..
+                    }
+                    | FlowStatus::Held {
+                        notice_dismissed: true,
                     }
                     | FlowStatus::Queued
                     | FlowStatus::Running
@@ -15045,8 +15052,8 @@ pub(crate) const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool)
         FlowBadgeKind::Queued => ("◦ ", false),
         FlowBadgeKind::Running => ("▸ ", false),
         FlowBadgeKind::WaitingInteractive => ("◈ ", false),
+        FlowBadgeKind::Held | FlowBadgeKind::Paused => ("⏸ ", true),
         FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
-        FlowBadgeKind::Paused => ("⏸ ", true),
         FlowBadgeKind::Merged => ("✓ ", false),
         FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => ("✓ ", true),
     }
@@ -15063,7 +15070,7 @@ fn flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, Styl
             let (glyph, style) = Mark::Waiting.glyph(spinner_frame);
             (glyph, style, false)
         }
-        FlowBadgeKind::ConfirmMerge => {
+        FlowBadgeKind::Held | FlowBadgeKind::ConfirmMerge => {
             let (glyph, style) = Mark::Waiting.glyph(spinner_frame);
             (glyph, style, true)
         }
@@ -15120,6 +15127,14 @@ fn flow_line_text(flow: &FlowRow) -> String {
             ),
             None => format!("{} {}", flow.step, flow.stage_label),
         }
+    } else if matches!(flow.status, FlowStatus::Held { .. })
+        && let Some(detail) = flow
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+    {
+        format!("{} · {detail}", flow.badge)
     } else {
         flow.badge.clone()
     }
@@ -15863,6 +15878,7 @@ mod tests {
                     state: None,
                     role: None,
                     orchestrator: None,
+                    ship_log: Some(false),
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {
@@ -20146,15 +20162,9 @@ mod tests {
         }
         host.pull_requests.push(api::PullRequest {
             dir: "/w/f".to_owned(),
-            state: api::PullRequestState::Merged.into(),
             url: owner_s_page(99).url().to_owned(),
-            checks: None,
-            stale: false,
-            detail: Some(api::pull_request::Detail::Open(api::pull_request::Open {
-                draft: false,
-                checks: None,
-                mergeability: api::Mergeability::Conflicting.into(),
-            })),
+            detail: None,
+            ..api::PullRequest::default()
         });
         let mut sidebar = fresh();
         sidebar.hear(host);

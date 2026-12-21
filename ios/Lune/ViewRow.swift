@@ -6,6 +6,7 @@ struct ViewRow: View {
     @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
+    @Environment(AnnouncementBus.self) private var announcements
     @State private var closing = false
     @State private var confirmation: DestructiveConfirmation?
 
@@ -44,7 +45,7 @@ struct ViewRow: View {
                 Button("Close", systemImage: "xmark") {
                     confirmClose(terminal)
                 }
-                .tint(Palette.red)
+                .tint(Palette.fillRed)
                 .disabled(closing)
             }
         }
@@ -68,14 +69,19 @@ struct ViewRow: View {
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
+        let title = view.title
         sensory.fire(.warning)
         closing = true
+        let pending = announcements.post(
+            Spoken.closingView(title), settles: AnnouncementBus.busySettle)
         Task {
             do {
                 try await luned.close(terminal)
+                announcements.post(Spoken.closedView(title))
                 sensory.fire(.success)
             } catch {
-                failed = ActionFailure("Couldn’t close \(view.title)", detail: reason(error))
+                announcements.cancel(pending)
+                failed = ActionFailure("Couldn’t close \(title)", detail: reason(error))
                 sensory.fire(.error)
             }
             closing = false
@@ -91,8 +97,8 @@ struct ViewRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                 AdaptiveRowHeader {
-                    HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.inline) {
-                        if mark?.isNews == true { NewDot() }
+                    AdaptiveStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.inline) {
+                        if mark?.isNews == true { StatusPill.new }
                         Text(view.title)
                             .font(Palette.Typography.rowTitle)
                             .fontWeight(waits ? .bold : .regular)
@@ -100,7 +106,7 @@ struct ViewRow: View {
                     }
                 } trailing: {
                     if closing {
-                        InlineBusyLabel("Closing…")
+                        InlineBusyLabel("Closing…", announces: false)
                     } else if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(Palette.Typography.metadata)

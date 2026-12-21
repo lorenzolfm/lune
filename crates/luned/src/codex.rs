@@ -312,8 +312,8 @@ impl Threads {
                 .map(|(_, session)| session.as_str())
                 .collect();
             let observed = self.rollouts.observe(&written);
-            let names = self.names().clone();
-            build_held(sessions, &observed, &names)
+            let names = self.names();
+            build_held(sessions, &observed, names)
         };
         self.troubles.done();
         assert!(held.len() <= codex.len());
@@ -441,8 +441,8 @@ impl Threads {
             }
         }
         let observed = self.rollouts.observe(&all_sessions);
-        let names = self.names().clone();
-        let held = build_held(held_sessions, &observed, &names);
+        let names = self.names();
+        let held = build_held(held_sessions, &observed, names);
         let mut reported = Vec::with_capacity(candidates.len());
         for (id, cwd, started_at, terminal, session) in candidates {
             let name = names.get(session.as_str()).map(|text| Name {
@@ -911,5 +911,64 @@ mod tests {
             "read-only",
             "review",
         ])));
+    }
+
+    #[test]
+    fn discovered_sweeps_resolve_and_invalidate_cached_session_names() {
+        let home = tempfile::tempdir().unwrap();
+        let codex = home.path().canonicalize().unwrap();
+        let named = |name: &str| format!("{{\"id\":\"{OLDER}\",\"thread_name\":\"{name}\"}}\n");
+        fs::write(codex.join(NAMES), named("lighthouse")).unwrap();
+
+        let pid = std::process::id();
+        let start = process::start(pid).unwrap();
+        let scanned = process::Mine {
+            found: vec![process::Found {
+                id: process::Id { pid, start },
+                program: (),
+                argv: vec![
+                    OsString::from("codex"),
+                    OsString::from("resume"),
+                    OsString::from(OLDER),
+                ],
+                environ: Vec::new(),
+            }],
+            unreadable: Vec::new(),
+        };
+        let mut threads = Threads::new(codex.clone());
+
+        let (held, first) = threads.discovered(&[], &scanned);
+        assert!(held.is_empty());
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].seen().name.as_ref().and_then(Name::auto),
+            Some("lighthouse")
+        );
+        let first_stamp = threads.index.stamp;
+        assert!(first_stamp.is_some());
+
+        let (_, unchanged) = threads.discovered(&[], &scanned);
+        assert_eq!(unchanged.len(), 1);
+        assert_eq!(
+            unchanged[0].seen().name.as_ref().and_then(Name::auto),
+            Some("lighthouse")
+        );
+        assert_eq!(threads.index.stamp, first_stamp);
+
+        let updated_index = [named("lighthouse"), named("the keeper")].concat();
+        fs::write(codex.join(NAMES), updated_index).unwrap();
+        let (_, updated) = threads.discovered(&[], &scanned);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(
+            updated[0].seen().name.as_ref().and_then(Name::auto),
+            Some("the keeper")
+        );
+        assert_ne!(threads.index.stamp, first_stamp);
+
+        fs::remove_file(codex.join(NAMES)).unwrap();
+        let (_, deleted) = threads.discovered(&[], &scanned);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].seen().name, None);
+        assert_eq!(threads.index, Index::default());
     }
 }

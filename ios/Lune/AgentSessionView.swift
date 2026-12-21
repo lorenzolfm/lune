@@ -1,22 +1,53 @@
 import LunePhone
 import SwiftUI
 
-private enum AgentSessionMode: Hashable {
+enum AgentSessionMode: Hashable {
     case summary
     case terminal
+}
+
+enum AgentSessionState: Equatable {
+    case summary
+    case terminal
+    case summaryWithTerminal
+
+    init(initialMode: AgentSessionMode = .summary) {
+        switch initialMode {
+        case .summary: self = .summary
+        case .terminal: self = .terminal
+        }
+    }
+
+    var mode: AgentSessionMode {
+        get { self == .terminal ? .terminal : .summary }
+        set {
+            switch newValue {
+            case .terminal: self = .terminal
+            case .summary: self = terminalMounted ? .summaryWithTerminal : .summary
+            }
+        }
+    }
+
+    var terminalMounted: Bool { self != .summary }
 }
 
 struct AgentSessionView: View {
     let terminal: TerminalKey
     @Environment(Luned.self) private var luned
-    @State private var mode = AgentSessionMode.summary
-    @State private var terminalMounted = false
+    @State private var session: AgentSessionState
     @State private var asking: AskPlace?
+
+    init(terminal: TerminalKey, initialMode: AgentSessionMode = .summary) {
+        self.terminal = terminal
+        _session = State(initialValue: AgentSessionState(initialMode: initialMode))
+    }
+
+    private var mode: AgentSessionMode { session.mode }
 
     var body: some View {
         let agent = luned.agent(at: terminal)
         VStack(spacing: 0) {
-            Picker("Session view", selection: $mode) {
+            Picker("Session view", selection: $session.mode) {
                 Text("Summary").tag(AgentSessionMode.summary)
                 Text("Terminal").tag(AgentSessionMode.terminal)
             }
@@ -32,7 +63,7 @@ struct AgentSessionView: View {
                     .opacity(mode == .summary ? 1 : 0)
                     .allowsHitTesting(mode == .summary)
                     .accessibilityHidden(mode != .summary)
-                if terminalMounted {
+                if session.terminalMounted {
                     TerminalContent(terminal: terminal, isActive: mode == .terminal)
                         .opacity(mode == .terminal ? 1 : 0)
                         .allowsHitTesting(mode == .terminal)
@@ -60,11 +91,6 @@ struct AgentSessionView: View {
         }
         .onAppear { luned.saw(terminal) }
         .onDisappear { luned.saw(terminal) }
-        .onChange(of: mode) { _, selected in
-            if selected == .terminal {
-                terminalMounted = true
-            }
-            luned.saw(terminal)
-        }
+        .onChange(of: mode) { luned.saw(terminal) }
     }
 }

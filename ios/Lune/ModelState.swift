@@ -199,7 +199,8 @@ private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
         && lhs.worktree == rhs.worktree
         && lhs.worktreeName == rhs.worktreeName
         && lhs.flow == rhs.flow
-        && sameTerminal(lhs.terminal, rhs.terminal)
+        && sameTerminal(lhs.terminal?.key, rhs.terminal?.key)
+        && lhs.terminal?.title == rhs.terminal?.title
 }
 
 private func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {

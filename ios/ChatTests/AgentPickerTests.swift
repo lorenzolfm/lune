@@ -32,8 +32,13 @@ final class ChatTests: XCTestCase {
             let item = app.buttons[name].firstMatch
             XCTAssertTrue(item.exists)
             item.tap()
-            XCTAssertEqual(
-                app.buttons["Choose agent and machine"].value as? String, name + ", localhost")
+            let expected = [
+                "\(name), localhost",
+                "\(name), localhost, reaching",
+                "\(name), localhost, offline",
+            ]
+            let actual = app.buttons["Choose agent and machine"].value as? String ?? ""
+            XCTAssertTrue(expected.contains(actual), "unexpected selector value: \(actual)")
         }
         app.buttons["Codex"].firstMatch.tap()
         let field = app.textFields.firstMatch

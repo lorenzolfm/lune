@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,11 +14,11 @@ use lune_protocol::telemetry::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::agent::{FILE_BYTES_MAX, Name, Sighting, Source, terminal_or_trouble};
+use crate::agent::{Name, Sighting, Source, terminal_or_trouble};
 use crate::hook::{
     self, ChainSource, ExternalCommand, FileLock, FileStamp, HookAction, HookScanner, ScanRead,
-    atomic_write, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs,
-    read_bounded_file, read_settings, render_script, shell_quote, write_script,
+    atomic_write, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs, read_settings,
+    render_script, shell_quote, write_script,
 };
 use crate::mux;
 use crate::process::AgentId;
@@ -157,8 +156,11 @@ impl AgentFiles {
         let install_retry = self.ensure_installed();
         let (agents, scan_retry) = self.scanner.scan(
             &mut self.troubles,
-            |path, id, started, previous, troubles| match read(path, id.start().as_str(), started)?
-            {
+            |status, id, started, previous, troubles| match parse_status(
+                status,
+                id.start().as_str(),
+                started,
+            )? {
                 Some(snapshot) => {
                     let terminal = previous.map_or_else(
                         || {
@@ -407,11 +409,13 @@ pub(crate) fn update_of_file(bytes: &[u8], modified: SystemTime) -> io::Result<R
     Ok(update_of(state_of(&envelope.state), modified))
 }
 
-fn read(path: &Path, start: &str, started: SystemTime) -> io::Result<Option<Snapshot>> {
+fn parse_status(
+    status: hook::StatusFile,
+    start: &str,
+    started: SystemTime,
+) -> io::Result<Option<Snapshot>> {
     assert_ne!(start, "");
-    let file = File::open(path)?;
-    let modified = file.metadata()?.modified()?;
-    let bytes = read_bounded_file(file, FILE_BYTES_MAX)?;
+    let hook::StatusFile { bytes, modified } = status;
     let envelope: Envelope = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
     let proof = match &envelope.proc_start {

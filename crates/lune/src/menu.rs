@@ -2192,6 +2192,14 @@ impl Close {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneLayout {
+    #[default]
+    Single,
+    Split,
+    Zoomed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
@@ -2200,6 +2208,7 @@ pub struct Context {
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
     hands_free: bool,
+    pane_layout: PaneLayout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2483,6 +2492,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2495,6 +2505,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2515,6 +2526,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2537,6 +2549,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2561,6 +2574,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2585,12 +2599,19 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
         self.hands_free = hands_free;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pane_layout(mut self, pane_layout: PaneLayout) -> Context {
+        self.pane_layout = pane_layout;
         self
     }
 
@@ -3126,8 +3147,11 @@ impl Context {
             Action::Swap => Offer::Shortcut(Shortcut::Swap),
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
-            Action::ZoomPane
-            | Action::SwapLeft
+            Action::ZoomPane => match self.pane_layout {
+                PaneLayout::Single => return None,
+                PaneLayout::Split | PaneLayout::Zoomed => Offer::Shortcut(action.shortcut()?),
+            },
+            Action::SwapLeft
             | Action::SwapDown
             | Action::SwapUp
             | Action::SwapRight
@@ -3138,7 +3162,10 @@ impl Context {
             | Action::ShrinkLeft
             | Action::ShrinkDown
             | Action::ShrinkUp
-            | Action::ShrinkRight => Offer::Shortcut(action.shortcut()?),
+            | Action::ShrinkRight => match self.pane_layout {
+                PaneLayout::Split => Offer::Shortcut(action.shortcut()?),
+                PaneLayout::Single | PaneLayout::Zoomed => return None,
+            },
             Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
@@ -7271,46 +7298,22 @@ pub fn skill_list(
     width: usize,
     rows_max: usize,
 ) -> (Vec<Line<'static>>, Spots<Name>) {
-    let mut spots = Spots::default();
-    if rows_max == 0 {
-        return (Vec::new(), spots);
-    }
-    let dim = Style::new().add_modifier(Modifier::DIM);
-    let note_line = |note: &str, style: Style| {
-        let inner = width.saturating_sub(1);
-        let note = Line::styled(format!(" {}", sidebar::cut(note, inner)), style);
-        (vec![note], Spots::default())
-    };
-    let matched = match search.listing() {
-        Listing::Finding => return note_line("finding skills…", dim),
-        Listing::Failed(why) => return note_line(why, Style::new().fg(moonlight::RED)),
-        Listing::Empty => return note_line("no skills here", dim),
-        Listing::NoMatch => return note_line("no match", dim),
-        Listing::Matched(matched) => matched,
-    };
-    let selected_index = matched.selected();
-    let start_index = (selected_index + 1).saturating_sub(rows_max);
-    let shown = matched.iter().enumerate().skip(start_index).take(rows_max);
-    let mut lines = Vec::with_capacity(rows_max.min(matched.count()));
-    for (at_index, (skill, hits)) in shown {
-        spots.add(lines.len(), 0..width, skill.name.clone());
-        lines.push(skill_line(
-            skill.name.as_str(),
-            &skill.description,
-            hits,
-            at_index == selected_index,
-            width,
-        ));
-    }
-    assert_ne!(lines.len(), 0);
-    assert!(lines.len() <= rows_max);
-    (lines, spots)
+    skill_rows(search, None, width, rows_max)
 }
 
 #[must_use]
 pub fn skill_checklist(
     search: &Search,
     checked: &[lune_domain::flows::SkillName],
+    width: usize,
+    rows_max: usize,
+) -> (Vec<Line<'static>>, Spots<Name>) {
+    skill_rows(search, Some(checked), width, rows_max)
+}
+
+fn skill_rows(
+    search: &Search,
+    checked: Option<&[lune_domain::flows::SkillName]>,
     width: usize,
     rows_max: usize,
 ) -> (Vec<Line<'static>>, Spots<Name>) {
@@ -7337,10 +7340,12 @@ pub fn skill_checklist(
     let mut lines = Vec::with_capacity(rows_max.min(matched.count()));
     for (at_index, (skill, hits)) in shown {
         spots.add(lines.len(), 0..width, skill.name.clone());
-        let is_checked = checked
-            .iter()
-            .any(|picked| picked.as_str() == skill.name.as_str());
-        lines.push(skill_check_line(
+        let is_checked = checked.map(|picked| {
+            picked
+                .iter()
+                .any(|entry| entry.as_str() == skill.name.as_str())
+        });
+        lines.push(skill_row(
             skill.name.as_str(),
             &skill.description,
             hits,
@@ -7354,21 +7359,23 @@ pub fn skill_checklist(
     (lines, spots)
 }
 
-fn skill_check_line(
+fn skill_row(
     name: &str,
     description: &str,
     hits: &[usize],
-    checked: bool,
+    checked: Option<bool>,
     selected: bool,
     width: usize,
 ) -> Line<'static> {
-    let prefix = if checked { " [x] " } else { " [ ] " };
-    let prefix_style = if checked {
-        Style::new()
-            .fg(moonlight::GREEN)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::new().add_modifier(Modifier::DIM)
+    let (prefix, prefix_style) = match checked {
+        None => (" ", Style::default()),
+        Some(true) => (
+            " [x] ",
+            Style::new()
+                .fg(moonlight::GREEN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(false) => (" [ ] ", Style::new().add_modifier(Modifier::DIM)),
     };
     let inner = width.saturating_sub(prefix.width());
     let name = sidebar::cut(&format!("/{name}"), inner);
@@ -7412,38 +7419,6 @@ fn search_lines(
     lines.resize(1 + list_rows, Line::default());
     assert_eq!(lines.len(), 1 + list_rows);
     (lines, spots.map(Choice::Skill).down(1))
-}
-
-fn skill_line(
-    name: &str,
-    description: &str,
-    hits: &[usize],
-    selected: bool,
-    width: usize,
-) -> Line<'static> {
-    let inner = width.saturating_sub(1);
-    let name = sidebar::cut(&format!("/{name}"), inner);
-    let lit = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let mut spans = vec![Span::raw(" ")];
-    for (at, c) in name.chars().enumerate() {
-        let hit = at > 0 && hits.contains(&(at - 1));
-        spans.push(Span::styled(
-            c.to_string(),
-            if hit { lit } else { Style::new().fg(NAME) },
-        ));
-    }
-    let room = inner.saturating_sub(name.width() + GAP);
-    if room > 0 && !description.is_empty() {
-        spans.push(Span::raw(" ".repeat(GAP)));
-        let dim = Style::new().add_modifier(Modifier::DIM);
-        spans.push(Span::styled(sidebar::cut(description, room), dim));
-    }
-    let line = Line::from(spans);
-    if selected {
-        moonlight::line_on(line, BOX_HIGHLIGHT)
-    } else {
-        line
-    }
 }
 
 #[cfg(test)]
@@ -8183,6 +8158,7 @@ mod tests {
         ));
         let contexts = [
             own_view(),
+            own_view().with_pane_layout(PaneLayout::Split),
             view_row(),
             agent_view,
             sleeping_view,
@@ -11942,7 +11918,10 @@ mod tests {
                 },
             ),
         ] {
-            let (menu, _) = stays(opened(own_view(), Some('l')));
+            let (menu, _) = stays(opened(
+                own_view().with_pane_layout(PaneLayout::Split),
+                Some('l'),
+            ));
             assert_eq!(
                 closed(menu.key(&char(key))),
                 Done::Shortcut(shortcut),
@@ -11956,10 +11935,10 @@ mod tests {
         let area = Rect::new(0, 0, 30, 6);
         let mut buffer = Buffer::empty(area);
         let lines = [
-            skill_line("review", "", &[], true, 28),
-            skill_line("other", "", &[], false, 28),
-            skill_check_line("review", "", &[], true, true, 28),
-            skill_check_line("other", "", &[], true, false, 28),
+            skill_row("review", "", &[], None, true, 28),
+            skill_row("other", "", &[], None, false, 28),
+            skill_row("review", "", &[], Some(true), true, 28),
+            skill_row("other", "", &[], Some(true), false, 28),
         ];
         boxed(&mut buffer, area, &rule("Skills", "", 28), &lines);
         for y in [1, 3] {
@@ -11973,6 +11952,142 @@ mod tests {
                 buffer[(7, y + 1)].modifier.contains(Modifier::REVERSED)
             );
         }
+    }
+
+    #[test]
+    fn skill_list_and_checklist_return_empty_when_rows_max_is_zero() {
+        let ask = skills::AskId::first();
+        let mut search = Search::new(main_dir(), ask, CLAUDE);
+        assert!(search.fill(ask, CLAUDE, Ok(skills(&["review", "lint"]))));
+        let checked = [lune_domain::flows::SkillName::parse("review").unwrap()];
+
+        let (list_lines, list_spots) = skill_list(&search, 30, 0);
+        assert_eq!(list_lines, Vec::new());
+        assert_eq!(list_spots, Spots::default());
+
+        let (check_lines, check_spots) = skill_checklist(&search, &checked, 30, 0);
+        assert_eq!(check_lines, Vec::new());
+        assert_eq!(check_spots, Spots::default());
+    }
+
+    #[test]
+    fn skill_list_and_checklist_render_all_non_matched_listing_states() {
+        let checked = [lune_domain::flows::SkillName::parse("review").unwrap()];
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let red = Style::new().fg(moonlight::RED);
+
+        let ask = skills::AskId::first();
+        let finding = Search::new(main_dir(), ask, CLAUDE);
+
+        let mut failed = Search::new(main_dir(), ask, CLAUDE);
+        assert!(failed.fill(ask, CLAUDE, Err("timed out".to_owned())));
+
+        let mut empty = Search::new(main_dir(), ask, CLAUDE);
+        assert!(empty.fill(ask, CLAUDE, Ok(Vec::new())));
+
+        let mut no_match = Search::new(main_dir(), ask, CLAUDE);
+        assert!(no_match.fill(ask, CLAUDE, Ok(skills(&["review"]))));
+        no_match.push_str("zzzz");
+
+        for (search, expected_text, expected_style) in [
+            (&finding, " finding skills…", dim),
+            (&failed, " timed out", red),
+            (&empty, " no skills here", dim),
+            (&no_match, " no match", dim),
+        ] {
+            let (list_lines, list_spots) = skill_list(search, 30, 3);
+            assert_eq!(text(&list_lines), [expected_text]);
+            assert_eq!(list_lines[0].style, expected_style);
+            assert_eq!(list_spots, Spots::default());
+
+            let (check_lines, check_spots) = skill_checklist(search, &checked, 30, 3);
+            assert_eq!(text(&check_lines), [expected_text]);
+            assert_eq!(check_lines[0].style, expected_style);
+            assert_eq!(check_spots, Spots::default());
+        }
+    }
+
+    #[test]
+    fn skill_list_and_checklist_scroll_window_spots_and_checked_prefixes() {
+        let ask = skills::AskId::first();
+        let mut search = Search::new(main_dir(), ask, CLAUDE);
+        assert!(search.fill(
+            ask,
+            CLAUDE,
+            Ok(skills(&["alpha", "beta", "gamma", "delta"]))
+        ));
+        search.move_by(2);
+        let checked = [
+            lune_domain::flows::SkillName::parse("beta").unwrap(),
+            lune_domain::flows::SkillName::parse("delta").unwrap(),
+        ];
+
+        let (list_lines, list_spots) = skill_list(&search, 30, 2);
+        assert_eq!(text(&list_lines), [" /beta  beta it", " /gamma  gamma it"]);
+        assert_eq!(list_lines[0].style.bg, None);
+        assert_eq!(list_lines[1].style.bg, Some(BOX_HIGHLIGHT));
+        assert_eq!(
+            list_spots.at(Position::new(0, 0)).map(Name::as_str),
+            Some("beta")
+        );
+        assert_eq!(
+            list_spots.at(Position::new(29, 1)).map(Name::as_str),
+            Some("gamma")
+        );
+        assert_eq!(list_spots.at(Position::new(30, 1)), None);
+
+        let (check_lines, check_spots) = skill_checklist(&search, &checked, 30, 2);
+        assert_eq!(
+            text(&check_lines),
+            [" [x] /beta  beta it", " [ ] /gamma  gamma it"]
+        );
+        assert_eq!(
+            check_lines[0].spans[0].style,
+            Style::new()
+                .fg(moonlight::GREEN)
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(check_lines[0].style.bg, None);
+        assert_eq!(
+            check_lines[1].spans[0].style,
+            Style::new().add_modifier(Modifier::DIM)
+        );
+        assert_eq!(check_lines[1].style.bg, Some(BOX_HIGHLIGHT));
+        assert_eq!(
+            check_spots.at(Position::new(0, 0)).map(Name::as_str),
+            Some("beta")
+        );
+        assert_eq!(
+            check_spots.at(Position::new(29, 1)).map(Name::as_str),
+            Some("gamma")
+        );
+        assert_eq!(check_spots.at(Position::new(30, 1)), None);
+    }
+
+    #[test]
+    fn skill_list_and_checklist_preserve_prefixes_at_narrow_widths() {
+        let ask = skills::AskId::first();
+        let mut search = Search::new(main_dir(), ask, CLAUDE);
+        assert!(search.fill(ask, CLAUDE, Ok(skills(&["review", "lint"]))));
+        let checked = [lune_domain::flows::SkillName::parse("review").unwrap()];
+
+        let (list_zero, _) = skill_list(&search, 0, 2);
+        assert_eq!(text(&list_zero), [" ", " "]);
+
+        let (list_one, _) = skill_list(&search, 1, 2);
+        assert_eq!(text(&list_one), [" ", " "]);
+
+        let (list_four, _) = skill_list(&search, 4, 2);
+        assert_eq!(text(&list_four), [" /r…", " /l…"]);
+
+        let (check_four, _) = skill_checklist(&search, &checked, 4, 2);
+        assert_eq!(text(&check_four), [" [x] ", " [ ] "]);
+
+        let (check_five, _) = skill_checklist(&search, &checked, 5, 2);
+        assert_eq!(text(&check_five), [" [x] ", " [ ] "]);
+
+        let (check_eight, _) = skill_checklist(&search, &checked, 8, 2);
+        assert_eq!(text(&check_eight), [" [x] /r…", " [ ] /l…"]);
     }
 
     #[test]
@@ -12287,5 +12402,53 @@ mod tests {
             filter_clear_hint(SingleKeyShortcuts::Disabled),
             "Space p f clears"
         );
+    }
+
+    #[test]
+    fn layout_menu_gates_pane_actions_on_multi_pane_and_zoom_state() {
+        let pane_mutators = [
+            Action::SwapLeft,
+            Action::SwapDown,
+            Action::SwapUp,
+            Action::SwapRight,
+            Action::GrowLeft,
+            Action::GrowDown,
+            Action::GrowUp,
+            Action::GrowRight,
+            Action::ShrinkLeft,
+            Action::ShrinkDown,
+            Action::ShrinkUp,
+            Action::ShrinkRight,
+        ];
+
+        let single = own_view().with_pane_layout(PaneLayout::Single);
+        assert!(single.offer(Action::ZoomPane).is_none());
+        for action in pane_mutators {
+            assert!(
+                single.offer(action).is_none(),
+                "single-pane tab hides {action:?}"
+            );
+        }
+
+        let split = own_view().with_pane_layout(PaneLayout::Split);
+        assert!(split.offer(Action::ZoomPane).is_some());
+        for action in pane_mutators {
+            assert!(
+                split.offer(action).is_some(),
+                "multi-pane unzoomed tab offers {action:?}"
+            );
+        }
+
+        let zoomed = own_view().with_pane_layout(PaneLayout::Zoomed);
+        assert!(
+            zoomed.offer(Action::ZoomPane).is_some(),
+            "zoomed tab still offers unzoom"
+        );
+        for action in pane_mutators {
+            assert!(
+                zoomed.offer(action).is_none(),
+                "zoomed tab hides {action:?}"
+            );
+        }
     }
 }

@@ -471,8 +471,8 @@ pub enum Event {
         from: u64,
         control: Control,
     },
-    Folds,
-    News,
+    Folds(folds::Update),
+    News(Box<news::Update>),
     Agent,
     Work {
         number: HomeId,
@@ -2556,6 +2556,9 @@ enum FlowState {
     Queued,
     Running,
     WaitingInteractive,
+    Held {
+        notice_dismissed: bool,
+    },
     ConfirmMerge,
     Paused {
         notice_dismissed: bool,
@@ -2574,6 +2577,7 @@ impl FlowState {
                 FlowState::Running
             }
             flows::FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
+            flows::FlowStatus::Held { notice_dismissed } => FlowState::Held { notice_dismissed },
             flows::FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
             flows::FlowStatus::Paused {
                 notice_dismissed, ..
@@ -2596,6 +2600,10 @@ enum FlowTransition {
         detail: String,
     },
     ConfirmMerge {
+        name: String,
+        detail: String,
+    },
+    Held {
         name: String,
         detail: String,
     },
@@ -5835,9 +5843,8 @@ impl App {
         } = arriving;
         let (width, width_unread) = Width::kept(state_folder);
         let folds = Folds::shared(state_folder);
-        let folds_dirs = folds.dirs();
-        let folds_watched = (!folds_dirs.is_empty())
-            .then(|| folds::watch(&folds_dirs, events.to_loop()))
+        let folds_watched = (!folds.dirs().is_empty())
+            .then(|| folds::watch(&folds, events.to_loop()))
             .transpose();
         let news_watched = news::watch(&news, events.to_loop());
         let (agent, agent_unread) = Kept::shared(state_folder);
@@ -7144,7 +7151,9 @@ impl App {
             Event::Copy(clip) => self.clip(clip),
             Event::Image(went) => self.image_went(went, now.system),
             Event::ImageSlow(on) => self.sidebar.image_going(Some(on)),
-            Event::Folds => self.sidebar.refold(now.system) && self.sidebar_changed(),
+            Event::Folds(update) => {
+                self.sidebar.refold(update, now.system) && self.sidebar_changed()
+            }
             Event::Alerted(read) => {
                 if self.alerts.read(&read) {
                     self.desktop.post(read.alert);
@@ -7809,7 +7818,9 @@ impl App {
                 );
                 self.control_reader(voiced, control, Some(from))
             }
-            Event::News => self.sidebar.reread(now.system) && self.sidebar_changed(),
+            Event::News(update) => {
+                self.sidebar.reread(*update, now.system) && self.sidebar_changed()
+            }
             Event::Agent => self.sidebar.reagent(),
         };
         if relists {
@@ -8028,6 +8039,7 @@ impl App {
             focus,
             wall,
         );
+        snapshot.zoomed = self.viewed().is_some_and(Viewed::zoomed);
         snapshot.update = self.updates.mark();
         snapshot.talk = self.hands_free.talk.mark();
         if let Machine::Remote(destination) = target.machine() {
@@ -9025,20 +9037,28 @@ impl App {
             *window_move = WindowMove::Idle;
             match window_command(key.code, key.modifiers) {
                 Some(WindowCommand::Step(direction)) => self.step(direction, no_box, now.system),
-                Some(WindowCommand::Zoom) => self.on_pane(now.system, Viewed::zoom_pane),
+                Some(WindowCommand::Zoom) => self.on_pane_notice(now.system, Viewed::zoom_pane),
                 Some(WindowCommand::Split(towards)) => self.on_pane(now.system, |right| {
                     right.open(Opens::Shell, Placing::SplitTowards(towards));
                 }),
                 Some(WindowCommand::Swap(direction)) => {
-                    self.on_pane(now.system, |right| right.swap_pane(direction));
+                    self.on_pane_notice(now.system, |right| right.swap_pane(direction));
                 }
                 Some(WindowCommand::Resize { side, growth }) => {
-                    self.on_pane(now.system, |right| right.resize_pane(side, growth));
+                    self.on_pane_notice(now.system, |right| right.resize_pane(side, growth));
                 }
                 Some(WindowCommand::Stretch { along, growth }) => {
-                    self.on_pane(now.system, |right| right.stretch_pane(along, growth));
+                    self.on_pane_notice(now.system, |right| right.stretch_pane(along, growth));
                 }
-                None => {}
+                None => {
+                    if key.code != KeyCode::Esc {
+                        let label = menu::Label::Key(key.code, key.modifiers);
+                        self.sidebar.notify(
+                            Level::Info,
+                            format!("unknown window command: Ctrl+w {label}"),
+                        );
+                    }
+                }
             }
             return true;
         }
@@ -9499,6 +9519,24 @@ impl App {
         let _ = self.pane.with_viewed_mut(change);
     }
 
+    fn on_pane_notice(
+        &mut self,
+        now: SystemTime,
+        change: impl FnOnce(&mut Viewed) -> Option<&'static str>,
+    ) {
+        match self.pane.with_viewed_mut(change) {
+            Some(None) => {
+                if self.pane.is_sidebar() {
+                    self.enter_normal(now);
+                }
+            }
+            Some(Some(notice)) => {
+                self.sidebar.notify(Level::Info, notice.to_owned());
+            }
+            None => {}
+        }
+    }
+
     fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
         match shortcut {
             Shortcut::Revive => self.revive_view(),
@@ -9516,12 +9554,12 @@ impl App {
             Shortcut::Swap => self.swap_focus(wall),
             Shortcut::Grow => self.resize_view(Growth::Grow, wall),
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
-            Shortcut::ZoomPane => self.on_pane(wall, Viewed::zoom_pane),
+            Shortcut::ZoomPane => self.on_pane_notice(wall, Viewed::zoom_pane),
             Shortcut::SwapPane(direction) => {
-                self.on_pane(wall, |right| right.swap_pane(direction));
+                self.on_pane_notice(wall, |right| right.swap_pane(direction));
             }
             Shortcut::ResizePane { side, growth } => {
-                self.on_pane(wall, |right| right.resize_pane(side, growth));
+                self.on_pane_notice(wall, |right| right.resize_pane(side, growth));
             }
             Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
             Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
@@ -9560,7 +9598,12 @@ impl App {
                 None => menu::Context::of_machine(Machine::Local, Origin::Views),
             },
         };
-        context.with_hands_free(self.hands_free.talk.on())
+        let pane_layout = self
+            .viewed()
+            .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
+        context
+            .with_hands_free(self.hands_free.talk.on())
+            .with_pane_layout(pane_layout)
     }
 
     fn palette(&self) -> Palette {
@@ -11570,6 +11613,14 @@ impl App {
                     );
                     self.desktop
                         .tell(Told::flow(format!("Flow ready to merge — {name}"), detail));
+                }
+                FlowTransition::Held { name, detail } => {
+                    self.sidebar
+                        .notify(Level::Info, format!("flow {name}: held — {detail}"));
+                    self.desktop.tell(Told::flow(
+                        format!("Flow held before land — {name}"),
+                        detail,
+                    ));
                 }
                 FlowTransition::Merged { name } => {
                     self.sidebar
@@ -15729,10 +15780,22 @@ fn flow_transition(
             notice_dismissed: true,
             ..
         }
+        | flows::FlowStatus::Held {
+            notice_dismissed: true,
+        }
         | flows::FlowStatus::Queued
         | flows::FlowStatus::Running
         | flows::FlowStatus::StoppingForTakeOver
         | flows::FlowStatus::WaitingInteractive => None,
+        flows::FlowStatus::Held {
+            notice_dismissed: false,
+        } => (!matches!(before, Some(FlowState::Held { .. }))).then(|| FlowTransition::Held {
+            name: name.to_owned(),
+            detail: flow
+                .detail
+                .clone()
+                .unwrap_or_else(|| "waiting before land".to_owned()),
+        }),
         flows::FlowStatus::ConfirmMerge => {
             (!matches!(before, Some(FlowState::ConfirmMerge))).then(|| {
                 FlowTransition::ConfirmMerge {
@@ -17685,8 +17748,10 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            events.0.try_send(Incoming::Event(Event::Folds)),
-            Err(TrySendError::Full(Incoming::Event(Event::Folds)))
+            events
+                .0
+                .try_send(Incoming::Event(Event::Folds(folds::Update::default()))),
+            Err(TrySendError::Full(Incoming::Event(Event::Folds(_))))
         ));
     }
 
@@ -17765,8 +17830,10 @@ mod tests {
             }
         }
         assert!(matches!(
-            events.0.try_send(Incoming::Event(Event::Folds)),
-            Err(TrySendError::Full(Incoming::Event(Event::Folds)))
+            events
+                .0
+                .try_send(Incoming::Event(Event::Folds(folds::Update::default()))),
+            Err(TrySendError::Full(Incoming::Event(Event::Folds(_))))
         ));
         sent
     }
@@ -17817,7 +17884,7 @@ mod tests {
         let (events, _heard) = events();
         let worker = events.to_loop();
         let _looping = Looping::begun();
-        let _ = worker.send(Event::Folds);
+        let _ = worker.send(Event::Folds(folds::Update::default()));
     }
 
     #[test]
@@ -27707,12 +27774,19 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
-        let folded_project = state
-            .path()
-            .join("folded")
-            .join(format!("project-{:016x}", project.get()));
+        let folded_name = format!("project-{:016x}", project.get());
+        let folded_project = state.path().join("folded").join(&folded_name);
         std::fs::write(&folded_project, b"").unwrap();
-        app.handle_at(Event::Folds, now);
+        app.handle_at(
+            Event::Folds(folds::Update::Delta {
+                observed: crate::state::Observed::LATEST,
+                changes: vec![folds::FoldChange::Sessions {
+                    name: folded_name,
+                    present: true,
+                }],
+            }),
+            now,
+        );
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(
@@ -32026,6 +32100,159 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
+        );
+    }
+
+    #[test]
+    fn layout_notices_invalid_ctrl_w_chords_and_zoom_snapshot_wire_through_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        assert!(!app.status_bar_snapshot(now.system).zoomed);
+        assert!(!app.context().fits(crate::actions::Action::ZoomPane));
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            "rejected pane notice keeps sidebar focus"
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "cannot zoom a single pane");
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "cannot zoom a single pane");
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "unknown window command: Ctrl+w q");
+
+        let count_before_esc = app.sidebar.notices().toasts().len();
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.sidebar.notices().toasts().len(), count_before_esc);
+
+        let view_of = |id, column, terminal_id| luned::api::show_response::View {
+            id,
+            rect: Some(luned::api::show_response::Rect {
+                column,
+                row: 0,
+                columns: 40,
+                rows: 20,
+            }),
+            found: Some(luned::api::show_response::view::Found::Key(
+                luned::api::TerminalKey::from(TerminalKey {
+                    id: std::num::NonZeroU32::new(terminal_id).unwrap(),
+                    made: lune_domain::mux::OwnMade::from_nanos(1),
+                }),
+            )),
+            phone_size: None,
+        };
+        let zoomed = luned::Laid::heard(luned::api::show_response::Laid {
+            worktree: 100,
+            size: Some(luned::api::show_request::Size {
+                columns: 80,
+                rows: 20,
+            }),
+            views: vec![view_of(1, 0, 1), view_of(2, 40, 2)],
+            shown: Some(luned::api::show_response::laid::Shown::Full(1)),
+            version: None,
+            tabs: vec![luned::api::LaidTab {
+                views: vec![1, 2],
+                focus: 1,
+                full: true,
+            }],
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: zoomed,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert!(app.status_bar_snapshot(now.system).zoomed);
+        assert!(app.context().fits(crate::actions::Action::ZoomPane));
+        assert!(!app.context().fits(crate::actions::Action::SwapLeft));
+        assert!(!app.context().fits(crate::actions::Action::GrowRight));
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('H'),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "unzoom first to swap panes");
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Normal),
+            "accepted pane action from sidebar enters Normal on the session"
         );
     }
 
