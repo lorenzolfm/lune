@@ -728,52 +728,81 @@ impl Telling {
     }
 }
 
+enum AgentSeat {
+    Unattached,
+    Attached {
+        terminal: Arc<TerminalKey>,
+        seated: bool,
+    },
+}
+
+struct NotedAgent {
+    stamp: Stamp,
+    seat: AgentSeat,
+}
+
 #[derive(Default)]
 struct Noting {
-    agents: Vec<Stamp>,
-    seated: Vec<bool>,
-    terminals: Vec<Option<Arc<TerminalKey>>>,
+    agents: Vec<NotedAgent>,
     at: HashMap<Spot, Stamp>,
 }
 
 impl Noting {
     fn of(seat: &Seat<'_>) -> Noting {
-        let agents: Vec<Stamp> = seat.agents.iter().map(marks::of_agent).collect();
-        let mut terminals = Vec::with_capacity(seat.agents.len());
+        let mut agents = Vec::with_capacity(seat.agents.len());
         let mut seats: HashMap<Spot, usize> = HashMap::with_capacity(seat.agents.len());
         for (index, agent) in seat.agents.iter().enumerate() {
-            let key = agent
+            let stamp = marks::of_agent(agent);
+            let agent_seat = match agent
                 .terminal
                 .as_ref()
-                .and_then(|key| TerminalKey::of(seat.name, key).ok());
-            if let Some(key) = &key {
-                seats
-                    .entry(key.spot())
-                    .and_modify(|seated| {
-                        if agent.seat_rank() < seat.agents[*seated].seat_rank() {
-                            *seated = index;
-                        }
-                    })
-                    .or_insert(index);
-            }
-            terminals.push(key);
+                .and_then(|key| TerminalKey::of(seat.name, key).ok())
+            {
+                Some(terminal) => {
+                    assert_eq!(terminal.machine_name(), seat.name);
+                    seats
+                        .entry(terminal.spot())
+                        .and_modify(|seated| {
+                            if agent.seat_rank() < seat.agents[*seated].seat_rank() {
+                                *seated = index;
+                            }
+                        })
+                        .or_insert(index);
+                    AgentSeat::Attached {
+                        terminal,
+                        seated: false,
+                    }
+                }
+                None => AgentSeat::Unattached,
+            };
+            agents.push(NotedAgent {
+                stamp,
+                seat: agent_seat,
+            });
         }
-        let mut seated = vec![false; seat.agents.len()];
         let mut at = HashMap::with_capacity(seats.len());
+        let mut seated_count = 0usize;
         for (spot, index) in seats {
-            assert!(!seated[index], "an agent sits in one terminal");
-            seated[index] = true;
-            at.insert(spot, agents[index].clone());
+            if let AgentSeat::Attached { seated, .. } = &mut agents[index].seat {
+                assert!(!*seated, "an agent sits in one terminal");
+                *seated = true;
+                seated_count += 1;
+            }
+            at.insert(spot, agents[index].stamp.clone());
         }
         assert_eq!(agents.len(), seat.agents.len());
-        assert_eq!(terminals.len(), seat.agents.len());
-        assert_eq!(seated.iter().filter(|it| **it).count(), at.len());
-        Noting {
-            agents,
-            seated,
-            terminals,
-            at,
-        }
+        assert_eq!(seated_count, at.len());
+        assert_eq!(
+            !at.is_empty(),
+            agents
+                .iter()
+                .any(|agent| matches!(agent.seat, AgentSeat::Attached { .. }))
+        );
+        Noting { agents, at }
+    }
+
+    fn has_terminals(&self) -> bool {
+        !self.at.is_empty()
     }
 
     fn stamp(&self, key: &TerminalKey, shell: Option<&api::Shell>) -> Option<Stamp> {
@@ -787,23 +816,18 @@ impl Noting {
 fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     let noting = Noting::of(seat);
     let (held, main_orchestrator) = held_of(seat, &noting);
-    let placements = if noting.terminals.iter().any(Option::is_some) {
-        placements_of(&held, main_orchestrator.as_ref())
+    let placements = if noting.has_terminals() {
+        Placements::of(seat.name, &held, main_orchestrator.as_ref())
     } else {
-        HashMap::new()
+        Placements::empty(seat.name)
     };
-    let noted = noting
-        .agents
-        .into_iter()
-        .zip(noting.seated)
-        .zip(noting.terminals);
     let mut usage = Vec::new();
     let agents: Vec<Agent> = seat
         .agents
         .iter()
-        .zip(noted)
-        .map(|(agent, ((stamp, seated), terminal))| {
-            let (row, reading) = agent_of(seat, &placements, agent, terminal, stamp, seated);
+        .zip(noting.agents)
+        .map(|(agent, noted)| {
+            let (row, reading) = agent_of(seat, &placements, agent, noted);
             if let (Some(harness), Some(reading)) = (row.harness, reading)
                 && reading.has_windows()
             {
@@ -892,11 +916,35 @@ impl Model {
     }
 }
 
+fn project_orchestrators_of<'a>(
+    machine: &str,
+    projects: &'a [Project],
+) -> HashMap<&'a str, Option<&'a Arc<TerminalKey>>> {
+    assert!(!machine.is_empty(), "a machine has a name");
+    let mut by_name: HashMap<&'a str, Option<&'a Arc<TerminalKey>>> =
+        HashMap::with_capacity(projects.len());
+    for project in projects {
+        by_name.entry(project.tag.name.as_str()).or_insert_with(|| {
+            let key = project
+                .orchestrator
+                .as_ref()
+                .and_then(|pinned| pinned.view.key());
+            if let Some(key) = key {
+                assert_eq!(key.machine_name(), machine);
+            }
+            key
+        });
+    }
+    assert!(by_name.len() <= projects.len());
+    by_name
+}
+
 fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
     let open: Vec<_> = lune_protocol::needs::open(needs).collect();
     if open.is_empty() {
         return Vec::new();
     }
+    assert!(open.len() <= lune_protocol::needs::OPEN_MAX);
     let projects = match &machine.held {
         Held::Kept { projects } => projects.as_slice(),
         Held::Unkept { .. } | Held::Untold => &[],
@@ -906,21 +954,12 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
             .iter()
             .any(|(_, need)| need.project != lune_protocol::needs::MAIN)
     {
-        let mut by_name: HashMap<&str, Option<&Arc<TerminalKey>>> =
-            HashMap::with_capacity(projects.len());
-        for project in projects {
-            by_name.entry(project.tag.name.as_str()).or_insert_with(|| {
-                project
-                    .orchestrator
-                    .as_ref()
-                    .and_then(|pinned| pinned.view.key())
-            });
-        }
-        by_name
+        project_orchestrators_of(machine.name.as_str(), projects)
     } else {
         HashMap::new()
     };
-    open.into_iter()
+    let resolved: Vec<Need> = open
+        .into_iter()
         .map(|(id, need)| {
             let terminal = if need.project == lune_protocol::needs::MAIN {
                 machine
@@ -934,6 +973,9 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
                     .flatten()
                     .cloned()
             };
+            if let Some(key) = &terminal {
+                assert_eq!(key.machine_name(), machine.name);
+            }
             Need {
                 id: id.get(),
                 machine: machine.name.clone(),
@@ -946,7 +988,9 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
                 terminal,
             }
         })
-        .collect()
+        .collect();
+    assert!(resolved.len() <= lune_protocol::needs::OPEN_MAX);
+    resolved
 }
 
 fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
@@ -1477,77 +1521,112 @@ impl Placement<'_> {
     }
 }
 
-fn placements_of<'a>(
-    held: &'a Held,
-    main_orchestrator: Option<&'a PinnedOrchestrator>,
-) -> HashMap<Spot, Placement<'a>> {
-    let capacity = usize::from(main_orchestrator.is_some())
-        + match held {
-            Held::Kept { projects } => projects
-                .iter()
-                .map(|project| {
-                    usize::from(project.orchestrator.is_some())
-                        + project
-                            .holds
-                            .worktrees()
-                            .iter()
-                            .map(|worktree| worktree.views.len())
-                            .sum::<usize>()
-                })
-                .sum(),
-            Held::Unkept { .. } | Held::Untold => 0,
-        };
-    let mut placements = HashMap::with_capacity(capacity);
-    if let Some(main) = main_orchestrator
-        && let Some(key) = main.view.key()
-    {
-        placements.entry(key.spot()).or_insert(Placement {
-            project: &main.project,
-            worktree: main.worktree,
-            worktree_name: main.worktree_name.as_str(),
-        });
-    }
-    let Held::Kept { projects } = held else {
-        return placements;
-    };
-    for project in projects {
-        if let Some(orch) = &project.orchestrator
-            && let Some(key) = orch.view.key()
-        {
-            placements.entry(key.spot()).or_insert(Placement {
-                project: &project.tag,
-                worktree: orch.worktree,
-                worktree_name: orch.worktree_name.as_str(),
-            });
+struct Placements<'a> {
+    machine: &'a str,
+    by_spot: HashMap<Spot, Placement<'a>>,
+}
+
+impl<'a> Placements<'a> {
+    fn empty(machine: &'a str) -> Placements<'a> {
+        assert!(!machine.is_empty(), "a machine has a name");
+        Placements {
+            machine,
+            by_spot: HashMap::new(),
         }
-        for worktree in project.holds.worktrees() {
-            for view in &worktree.views {
-                if let Some(key) = view.key() {
-                    placements.entry(key.spot()).or_insert(Placement {
-                        project: &project.tag,
-                        worktree: worktree.id,
-                        worktree_name: worktree.name.as_str(),
-                    });
+    }
+
+    fn of(
+        machine: &'a str,
+        held: &'a Held,
+        main_orchestrator: Option<&'a PinnedOrchestrator>,
+    ) -> Placements<'a> {
+        assert!(!machine.is_empty(), "a machine has a name");
+        let capacity = usize::from(main_orchestrator.is_some())
+            + match held {
+                Held::Kept { projects } => projects
+                    .iter()
+                    .map(|project| {
+                        usize::from(project.orchestrator.is_some())
+                            + project
+                                .holds
+                                .worktrees()
+                                .iter()
+                                .map(|worktree| worktree.views.len())
+                                .sum::<usize>()
+                    })
+                    .sum(),
+                Held::Unkept { .. } | Held::Untold => 0,
+            };
+        let mut by_spot = HashMap::with_capacity(capacity);
+        let mut record = |view: &View, placement: Placement<'a>| {
+            if let Some(key) = view.key() {
+                assert_eq!(key.machine_name(), machine);
+                by_spot.entry(key.spot()).or_insert(placement);
+            }
+        };
+        if let Some(main) = main_orchestrator {
+            record(
+                &main.view,
+                Placement {
+                    project: &main.project,
+                    worktree: main.worktree,
+                    worktree_name: main.worktree_name.as_str(),
+                },
+            );
+        }
+        if let Held::Kept { projects } = held {
+            for project in projects {
+                if let Some(orchestrator) = &project.orchestrator {
+                    record(
+                        &orchestrator.view,
+                        Placement {
+                            project: &project.tag,
+                            worktree: orchestrator.worktree,
+                            worktree_name: orchestrator.worktree_name.as_str(),
+                        },
+                    );
+                }
+                for worktree in project.holds.worktrees() {
+                    for view in &worktree.views {
+                        record(
+                            view,
+                            Placement {
+                                project: &project.tag,
+                                worktree: worktree.id,
+                                worktree_name: worktree.name.as_str(),
+                            },
+                        );
+                    }
                 }
             }
         }
+        assert!(by_spot.len() <= capacity);
+        Placements { machine, by_spot }
     }
-    placements
+
+    fn get(&self, terminal: &TerminalKey) -> Option<Placed> {
+        assert_eq!(terminal.machine_name(), self.machine);
+        self.by_spot
+            .get(&terminal.spot())
+            .copied()
+            .map(Placement::to_placed)
+    }
 }
 
 fn agent_of(
     seat: &Seat<'_>,
-    placements: &HashMap<Spot, Placement<'_>>,
+    placements: &Placements<'_>,
     agent: &api::Agent,
-    terminal: Option<Arc<TerminalKey>>,
-    stamp: Stamp,
-    seated: bool,
+    noted: NotedAgent,
 ) -> (Agent, Option<AgentUsage>) {
-    let placed = terminal
-        .as_ref()
-        .and_then(|terminal| placements.get(&terminal.spot()))
-        .copied()
-        .map(Placement::to_placed);
+    let (terminal, placed, seated) = match noted.seat {
+        AgentSeat::Attached { terminal, seated } => {
+            assert_eq!(terminal.machine_name(), seat.name);
+            let placed = placements.get(&terminal);
+            (Some(terminal), placed, seated)
+        }
+        AgentSeat::Unattached => (None, None, false),
+    };
     let usage = agent
         .telemetry
         .as_ref()
@@ -1567,8 +1646,8 @@ fn agent_of(
         name: name_of(agent),
         placed,
         status: status_of(agent),
-        mark: stamp.mark,
-        since: stamp.since,
+        mark: noted.stamp.mark,
+        since: noted.stamp.since,
         seated,
     };
     (row, usage)
@@ -4210,5 +4289,66 @@ mod tests {
             Some(TerminalKey::of("devbox", &key(7)).unwrap())
         );
         assert_eq!(model.machines.len(), 4);
+    }
+
+    #[test]
+    fn main_only_host_places_its_agent_and_resolves_main_need_without_projects() {
+        let main_project = api::Project {
+            id: 40,
+            name: "Main".to_owned(),
+            dir: "/state/main".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 400,
+                name: "Main".to_owned(),
+                folder: "/state/main".to_owned(),
+                terminals: vec![api::Terminal {
+                    id: 41,
+                    folder: "/state/main".to_owned(),
+                    role: Some(api::TerminalRole::MainOrchestrator.into()),
+                    found: Some(terminal::Found::Key(key(41))),
+                    ..api::Terminal::default()
+                }],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let host = api::Host {
+            projects: Some(kept(vec![main_project])),
+            agents: vec![agent(1, api::Status::Busy, 10, Some(41))],
+            needs: vec![api::Need {
+                id: 1,
+                project: "main".to_owned(),
+                what: "check".to_owned(),
+                action: "review".to_owned(),
+                since: None,
+            }],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        assert_eq!(
+            model.machines[0].held,
+            Held::Kept {
+                projects: Vec::new()
+            }
+        );
+        assert_eq!(
+            model.inbox[0]
+                .placed
+                .as_ref()
+                .map(|placed| (placed.project.name.as_str(), placed.worktree)),
+            Some(("Main", 400))
+        );
+        assert_eq!(
+            model.needs[0].terminal,
+            Some(TerminalKey::of("nixos", &key(41)).unwrap())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn placements_rejects_lookup_from_another_machine() {
+        let placements = Placements::empty("nixos");
+        let far = TerminalKey::of("devbox", &key(7)).unwrap();
+        let _ = placements.get(&far);
     }
 }
