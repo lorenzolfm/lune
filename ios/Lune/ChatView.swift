@@ -125,6 +125,13 @@ struct ChatView: View {
     }
 }
 
+private struct ScrollFollow: Equatable {
+    let lastTurn: AskTurn.ID?
+    let steps: Int
+    let stopped: TurnStop?
+    let waiting: Bool
+}
+
 private struct ChatTranscript: View {
     let thread: ChatThread
     let machines: [MachineReach]
@@ -165,8 +172,17 @@ private struct ChatTranscript: View {
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(
+                TapGesture().onEnded { _ in typing = false },
+                including: typing ? .all : .subviews
+            )
             .onChange(of: thread.turns.last?.id) { _, _ in
                 reader.scrollTo("end", anchor: .bottom)
+            }
+            .onChange(of: scrollFollow) { _, _ in
+                if !awayFromEnd {
+                    reader.scrollTo("end", anchor: .bottom)
+                }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height - geometry.visibleRect.maxY > 100
@@ -254,6 +270,15 @@ private struct ChatTranscript: View {
 
     private var waiting: Bool { thread.busy && !thread.outbox.locked }
 
+    private var scrollFollow: ScrollFollow {
+        ScrollFollow(
+            lastTurn: thread.turns.last?.id,
+            steps: thread.turns.last?.steps.count ?? 0,
+            stopped: thread.turns.last?.stopped,
+            waiting: waiting
+        )
+    }
+
     private var welcomeColumns: [GridItem] {
         if dynamicTypeSize.isAccessibilitySize {
             return [GridItem(.flexible(), spacing: 10)]
@@ -322,6 +347,10 @@ private struct ChatTranscript: View {
         }
         .defaultScrollAnchor(.center, for: .alignment)
         .scrollDismissesKeyboard(.interactively)
+        .simultaneousGesture(
+            TapGesture().onEnded { _ in typing = false },
+            including: typing ? .all : .subviews
+        )
     }
 }
 
