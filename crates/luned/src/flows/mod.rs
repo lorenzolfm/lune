@@ -12049,7 +12049,7 @@ mod tests {
         while layouts_rx.try_recv().is_ok() {}
         actor.summaries_built_count.set(0);
 
-        let started = Instant::now();
+        let started = lune_waits::Began::now();
         for _ in 0..100 {
             actor.show_ship_logs();
             actor.admit_queued(&worker_tx);
@@ -12059,7 +12059,7 @@ mod tests {
             actor.sync_watched_pulls();
             actor.sync_after_step();
         }
-        let elapsed = started.elapsed();
+        let lasted = started.lasted();
         let mut show_ship_logs_count = 0usize;
         while let Ok(command) = layouts_rx.try_recv() {
             if matches!(command, layouts::Command::ShowShipLogs(_)) {
@@ -12070,10 +12070,7 @@ mod tests {
         assert_eq!(show_ship_logs_count, 0);
         assert_eq!(summary_rebuilds, 0);
         eprintln!(
-            "AFTER_BENCH elapsed_ms={:.3} show_ship_logs={} summary_rebuilds={}",
-            elapsed.as_secs_f64() * 1000.0,
-            show_ship_logs_count,
-            summary_rebuilds,
+            "AFTER_BENCH lasted={lasted:?} show_ship_logs={show_ship_logs_count} summary_rebuilds={summary_rebuilds}",
         );
     }
 
