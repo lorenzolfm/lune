@@ -13,8 +13,8 @@ use prost_types::Timestamp;
 use crate::api;
 use crate::log;
 use crate::transcripts::{
-    AgyWorkspaces, Folders, SessionFile, SessionId, TITLE_CHARS, TranscriptHarness, extract_line,
-    one_line,
+    AgyWorkspaces, ExtractMode, Folders, SessionFile, SessionId, TITLE_CHARS, TranscriptHarness,
+    extract_line, extract_line_parsed, line_might_matter, one_line,
 };
 
 pub const SESSIONS_LIMIT_DEFAULT: u32 = 50;
@@ -572,6 +572,7 @@ impl SessionIndex {
         if req.query.is_empty() {
             return self.list_sessions_at(folders, ctx, &req.list, now);
         }
+        let prefilter = QueryPrefilter::new(&req.query);
         let mut bytes_left = SEARCH_TOTAL_BYTES_MAX;
         let mut unsearched = false;
         let mut hits: Vec<(SessionMatch, SessionSummary)> = Vec::new();
@@ -585,7 +586,7 @@ impl SessionIndex {
                 return ControlFlow::Continue(());
             };
             bytes_left -= tail.bytes_read;
-            match search_tail(file.harness, meta, cwd, &req.query, &tail) {
+            match search_tail(file.harness, meta, cwd, &req.query, &prefilter, &tail) {
                 Some(matched) => {
                     let found = summary(file, meta, cwd, ctx, Some(matched.clone()));
                     hits.push((matched, found));
@@ -742,13 +743,55 @@ fn summary(
     }
 }
 
+fn normalize_plain_into(text: &str, out: &mut String) {
+    out.clear();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else if !ch.is_control() {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+}
+
 fn plain(text: &str) -> String {
-    let shown: String = text
-        .chars()
-        .filter(|ch| ch.is_whitespace() || !ch.is_control())
-        .collect();
-    let words: Vec<&str> = shown.split_whitespace().collect();
-    words.join(" ")
+    let mut out = String::with_capacity(text.len());
+    normalize_plain_into(text, &mut out);
+    out
+}
+
+fn lowercase_into(text: &str, out: &mut String) {
+    out.clear();
+    if text.is_ascii() {
+        out.push_str(text);
+        out.make_ascii_lowercase();
+        return;
+    }
+    if text.contains('Σ') {
+        out.push_str(&text.to_lowercase());
+        return;
+    }
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lowered in ch.to_lowercase() {
+                out.push(lowered);
+            }
+        }
+    }
+}
+
+fn has_visible_plain_char(text: &str) -> bool {
+    text.chars()
+        .any(|ch| !ch.is_whitespace() && !ch.is_control())
 }
 
 fn plain_line(text: &str, chars_max: usize) -> Option<String> {
@@ -765,28 +808,44 @@ struct Tail {
 fn read_tail(path: &Path, bytes_max: u64) -> io::Result<Tail> {
     assert!(bytes_max > 0, "a tail holds at least one byte");
     let mut file = File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(bytes_max);
+    let file_len = file.metadata()?.len();
+    let start = file_len.saturating_sub(bytes_max);
+    let to_read = usize::try_from((file_len - start).min(bytes_max)).unwrap_or(0);
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(to_read);
     file.take(bytes_max).read_to_end(&mut bytes)?;
     let bytes_read = u64::try_from(bytes.len()).expect("a tail's length is a u64");
     assert!(bytes_read <= bytes_max);
     let cut = start > 0;
-    let whole = match bytes.iter().position(|&byte| byte == b'\n') {
-        Some(end) if cut => &bytes[end + 1..],
-        _ => &bytes[..],
+    let text = if cut {
+        let whole = match bytes.iter().position(|&byte| byte == b'\n') {
+            Some(end) => &bytes[end + 1..],
+            None => &bytes[..],
+        };
+        String::from_utf8_lossy(whole).into_owned()
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
     };
     Ok(Tail {
-        text: String::from_utf8_lossy(whole).into_owned(),
+        text,
         bytes_read,
         cut,
     })
 }
 
 fn read_head(path: &Path, bytes_max: u64) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(bytes_max).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let to_read = usize::try_from(file_len.min(bytes_max)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(to_read);
+    file.take(bytes_max).read_to_end(&mut bytes)?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
 }
 
 fn extract_file_metadata(file: &SessionFile) -> io::Result<SessionMeta> {
@@ -800,26 +859,169 @@ fn extract_file_metadata(file: &SessionFile) -> io::Result<SessionMeta> {
     let mut title = None;
     let mut first_prompt = None;
     let mut latest_reply = None;
+    let has_transcript_cwd = file.harness != TranscriptHarness::Antigravity;
+    let has_transcript_title = file.harness == TranscriptHarness::Claude;
+
     for line in head.lines().chain(tail.text.lines()) {
-        let extracted = extract_line(file.harness, line);
+        let need_cwd = has_transcript_cwd && cwd.is_none();
+        let need_first_prompt = first_prompt.is_none();
+        if !need_cwd && !need_first_prompt {
+            break;
+        }
+        let mode = ExtractMode::Metadata {
+            need_cwd,
+            need_title: false,
+            need_first_prompt,
+            need_latest_reply: false,
+        };
+        let extracted = extract_line(file.harness, mode, line);
         cwd = cwd.or(extracted.cwd);
-        title = extracted.title.or(title);
         if first_prompt.is_none() {
             first_prompt = extracted
                 .user_text
+                .filter(|prompt| has_visible_plain_char(prompt))
                 .and_then(|prompt| plain_line(&prompt, PROMPT_CHARS_MAX));
         }
-        let reply = extracted
-            .assistant_text
-            .and_then(|reply| plain_line(&reply, REPLY_CHARS_MAX));
-        latest_reply = reply.or(latest_reply);
     }
+
+    for line in tail.text.lines().rev().chain(head.lines().rev()) {
+        let need_title = has_transcript_title && title.is_none();
+        let need_latest_reply = latest_reply.is_none();
+        if !need_title && !need_latest_reply {
+            break;
+        }
+        let mode = ExtractMode::Metadata {
+            need_cwd: false,
+            need_title,
+            need_first_prompt: false,
+            need_latest_reply,
+        };
+        let extracted = extract_line(file.harness, mode, line);
+        if title.is_none() {
+            title = extracted.title;
+        }
+        if latest_reply.is_none() {
+            latest_reply = extracted
+                .assistant_text
+                .filter(|reply| has_visible_plain_char(reply));
+        }
+    }
+
     Ok(SessionMeta {
         cwd,
         title: title.and_then(|title| plain_line(&title, TITLE_CHARS)),
         first_prompt,
-        latest_reply,
+        latest_reply: latest_reply.and_then(|reply| plain_line(&reply, REPLY_CHARS_MAX)),
     })
+}
+
+struct AsciiNeedle<'a> {
+    bytes: &'a [u8],
+    skip: [usize; 256],
+}
+
+impl<'a> AsciiNeedle<'a> {
+    fn new(needle_lower: &'a [u8]) -> Self {
+        let len = needle_lower.len();
+        let mut skip = [len.max(1); 256];
+        if let Some((_, init)) = needle_lower.split_last() {
+            for (index, &byte) in init.iter().enumerate() {
+                let step = len - 1 - index;
+                skip[usize::from(byte)] = step;
+                if byte.is_ascii_lowercase() {
+                    skip[usize::from(byte.to_ascii_uppercase())] = step;
+                }
+            }
+        }
+        Self {
+            bytes: needle_lower,
+            skip,
+        }
+    }
+
+    fn matches(&self, haystack: &[u8]) -> bool {
+        let len = self.bytes.len();
+        if len == 0 {
+            return true;
+        }
+        if len > haystack.len() {
+            return false;
+        }
+        let last_idx = len - 1;
+        let last_byte = self.bytes[last_idx];
+        let mut pos = 0;
+        let limit = haystack.len() - len;
+        while pos <= limit {
+            let tail = haystack[pos + last_idx];
+            if tail.eq_ignore_ascii_case(&last_byte)
+                && haystack[pos..pos + last_idx].eq_ignore_ascii_case(&self.bytes[..last_idx])
+            {
+                return true;
+            }
+            pos += self.skip[usize::from(tail)];
+        }
+        false
+    }
+}
+
+struct QueryPrefilter<'a> {
+    terms: Option<Vec<Vec<AsciiNeedle<'a>>>>,
+}
+
+impl<'a> QueryPrefilter<'a> {
+    fn new(query: &'a Query) -> Self {
+        let mut terms = Vec::with_capacity(query.terms().len());
+        for term in query.terms() {
+            let text = term.as_str();
+            if !is_safe_ascii_term(text) {
+                return Self { terms: None };
+            }
+            let tokens = match term {
+                QueryTerm::Keyword(_) => vec![AsciiNeedle::new(text.as_bytes())],
+                QueryTerm::Phrase(_) => text
+                    .split(' ')
+                    .map(|word| AsciiNeedle::new(word.as_bytes()))
+                    .collect(),
+            };
+            terms.push(tokens);
+        }
+        Self { terms: Some(terms) }
+    }
+
+    fn might_match(&self, harness: TranscriptHarness, text: &str) -> bool {
+        let Some(terms) = &self.terms else {
+            return true;
+        };
+        let bytes = text.as_bytes();
+        if terms
+            .iter()
+            .any(|tokens| tokens.iter().all(|token| token.matches(bytes)))
+        {
+            return true;
+        }
+        contains_unicode_escape(text)
+            || (harness == TranscriptHarness::Claude && text.contains("<pasted_content"))
+    }
+}
+
+fn contains_unicode_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find('\\') {
+        let at = pos + rel;
+        if bytes.get(at + 1) == Some(&b'u') {
+            return true;
+        }
+        pos = at + 1;
+    }
+    false
+}
+
+fn is_safe_ascii_term(term: &str) -> bool {
+    !term.is_empty()
+        && term
+            .bytes()
+            .all(|byte| byte.is_ascii() && !matches!(byte, b'\\' | b'"' | b'/'))
 }
 
 struct Tally<'a> {
@@ -827,6 +1029,8 @@ struct Tally<'a> {
     seen: Vec<bool>,
     count: u32,
     snippet: Option<String>,
+    shown: String,
+    lower: String,
 }
 
 impl<'a> Tally<'a> {
@@ -838,15 +1042,17 @@ impl<'a> Tally<'a> {
             seen: vec![false; terms.len()],
             count: 0,
             snippet: None,
+            shown: String::new(),
+            lower: String::new(),
         }
     }
 
     fn read(&mut self, text: &str) {
-        let shown = plain(text);
-        let lower = shown.to_lowercase();
+        normalize_plain_into(text, &mut self.shown);
+        lowercase_into(&self.shown, &mut self.lower);
         let mut first: Option<usize> = None;
         for (term, seen) in self.terms.iter().zip(&mut self.seen) {
-            for (at, _) in lower.match_indices(term.as_str()) {
+            for (at, _) in self.lower.match_indices(term.as_str()) {
                 *seen = true;
                 self.count = self.count.saturating_add(1);
                 first = Some(first.map_or(at, |first| first.min(at)));
@@ -855,7 +1061,10 @@ impl<'a> Tally<'a> {
         if self.snippet.is_none()
             && let Some(at) = first
         {
-            self.snippet = Some(snippet_around(&shown, chars_lowered_before(&shown, at)));
+            self.snippet = Some(snippet_around(
+                &self.shown,
+                chars_lowered_before(&self.shown, at),
+            ));
         }
     }
 
@@ -875,16 +1084,25 @@ fn search_tail(
     meta: &SessionMeta,
     cwd: Option<&Dir>,
     query: &Query,
+    prefilter: &QueryPrefilter<'_>,
     tail: &Tail,
 ) -> Option<SessionMatch> {
     let mut tally = Tally::new(query);
-    for line in tail.text.lines() {
-        let extracted = extract_line(harness, line);
-        for text in [extracted.user_text, extracted.assistant_text]
-            .into_iter()
-            .flatten()
-        {
-            tally.read(&text);
+    if prefilter.might_match(harness, &tail.text) {
+        for line in tail.text.lines() {
+            if !line_might_matter(harness, ExtractMode::Search, line) {
+                continue;
+            }
+            if !prefilter.might_match(harness, line) {
+                continue;
+            }
+            let extracted = extract_line_parsed(harness, line);
+            for text in [extracted.user_text, extracted.assistant_text]
+                .into_iter()
+                .flatten()
+            {
+                tally.read(&text);
+            }
         }
     }
     if tail.cut
@@ -1511,6 +1729,297 @@ mod tests {
         let part = SessionsPage::of_api(vec![undated, summary.to_api()], false);
         assert_eq!(part.sessions, [summary]);
         assert!(part.truncated);
+    }
+
+    #[test]
+    fn prefilter_skips_noise_and_handles_spaced_json_across_all_harnesses() {
+        let (dir, folders) = temp_folders();
+
+        let claude_id = "aaaaaaaa-1111-4111-8111-111111111111";
+        write_lines(
+            &dir.path()
+                .join("claude/projects/p")
+                .join(format!("{claude_id}.jsonl")),
+            &[
+                r#"{ "type" : "progress" , "data" : "noise_token" }"#.to_owned(),
+                r#"{ "type" : "ai-title" , "aiTitle" : "Spaced Claude Title" }"#.to_owned(),
+                r#"{ "type" : "user" , "cwd" : "/repo/spaced" , "message" : { "content" : "Spaced claude prompt" } }"#.to_owned(),
+                r#"{ "type" : "assistant" , "message" : { "content" : [ { "type" : "text" , "text" : "Spaced claude reply" } ] } }"#.to_owned(),
+            ],
+        );
+
+        let agy_id = "bbbbbbbb-2222-4222-8222-222222222222";
+        write_lines(
+            &dir.path()
+                .join("agy/brain")
+                .join(agy_id)
+                .join(".system_generated/logs/transcript.jsonl"),
+            &[
+                r#"{ "type" : "TOOL_OUTPUT" , "content" : "noise_token" }"#.to_owned(),
+                r#"{ "type" : "USER_INPUT" , "source" : "USER_EXPLICIT" , "content" : "<USER_REQUEST>\nSpaced agy prompt\n</USER_REQUEST>" }"#.to_owned(),
+                r#"{ "type" : "PLANNER_RESPONSE" , "content" : "Spaced agy reply" }"#.to_owned(),
+            ],
+        );
+
+        let pi_id = "cccccccc-3333-4333-8333-333333333333";
+        write_lines(
+            &dir.path()
+                .join("pi/sessions/proj")
+                .join(format!("20261219_{pi_id}.jsonl")),
+            &[
+                r#"{ "type" : "session" , "version" : 3 , "id" : "cccccccc-3333-4333-8333-333333333333" , "cwd" : "/repo/pi" }"#.to_owned(),
+                r#"{ "type" : "message" , "message" : { "role" : "toolResult" , "content" : [ { "type" : "text" , "text" : "noise_token" } ] } }"#.to_owned(),
+                r#"{ "type" : "message" , "message" : { "role" : "user" , "content" : [ { "type" : "text" , "text" : "Spaced pi prompt" } ] } }"#.to_owned(),
+                r#"{ "type" : "message" , "message" : { "role" : "assistant" , "content" : [ { "type" : "text" , "text" : "Spaced pi reply" } ] } }"#.to_owned(),
+            ],
+        );
+
+        let codex_id = "019a0000-0000-7000-8000-000000000099";
+        write_lines(
+            &dir.path()
+                .join("codex/sessions/2026/12/19")
+                .join(format!("rollout-2026-12-19-{codex_id}.jsonl")),
+            &[
+                r#"{ "type" : "session_meta" , "payload" : { "id" : "019a0000-0000-7000-8000-000000000099" , "cwd" : "/repo/codex" } }"#.to_owned(),
+                r#"{ "type" : "response_item" , "payload" : { "type" : "function_call_output" , "call_id" : "c1" , "output" : "noise_token" } }"#.to_owned(),
+                r#"{ "type" : "response_item" , "payload" : { "type" : "message" , "role" : "user" , "content" : [ { "type" : "input_text" , "text" : "Spaced codex prompt" } ] } }"#.to_owned(),
+                r#"{ "type" : "event_msg" , "payload" : { "type" : "task_complete" , "last_agent_message" : "Spaced codex reply" } }"#.to_owned(),
+            ],
+        );
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let listed = index.list_sessions(&folders, &ctx, &listing(SessionScope::All));
+        assert_eq!(listed.sessions.len(), 4);
+
+        let claude = listed
+            .sessions
+            .iter()
+            .find(|s| s.harness == Harness::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.cwd, Some(dir_at("/repo/spaced")));
+        assert_eq!(claude.title.as_deref(), Some("Spaced Claude Title"));
+        assert_eq!(claude.first_prompt.as_deref(), Some("Spaced claude prompt"));
+        assert_eq!(claude.latest_reply.as_deref(), Some("Spaced claude reply"));
+
+        let agy = listed
+            .sessions
+            .iter()
+            .find(|s| s.harness == Harness::Antigravity)
+            .unwrap();
+        assert_eq!(agy.first_prompt.as_deref(), Some("Spaced agy prompt"));
+        assert_eq!(agy.latest_reply.as_deref(), Some("Spaced agy reply"));
+
+        let pi = listed
+            .sessions
+            .iter()
+            .find(|s| s.harness == Harness::Pi)
+            .unwrap();
+        assert_eq!(pi.cwd, Some(dir_at("/repo/pi")));
+        assert_eq!(pi.first_prompt.as_deref(), Some("Spaced pi prompt"));
+        assert_eq!(pi.latest_reply.as_deref(), Some("Spaced pi reply"));
+
+        let codex = listed
+            .sessions
+            .iter()
+            .find(|s| s.harness == Harness::Codex)
+            .unwrap();
+        assert_eq!(codex.cwd, Some(dir_at("/repo/codex")));
+        assert_eq!(codex.first_prompt.as_deref(), Some("Spaced codex prompt"));
+        assert_eq!(codex.latest_reply.as_deref(), Some("Spaced codex reply"));
+
+        let noise = index.search_sessions(&folders, &ctx, &searching("noise_token"));
+        assert_eq!(noise.sessions, []);
+
+        let spaced_all = index.search_sessions(&folders, &ctx, &searching("spaced"));
+        assert_eq!(spaced_all.sessions.len(), 4);
+    }
+
+    #[test]
+    fn sidechain_filtering_excludes_true_and_keeps_false() {
+        let (dir, folders) = temp_folders();
+        write_lines(
+            &claude_file(&dir, 1),
+            &[
+                json!({
+                    "type": "user",
+                    "cwd": "/w",
+                    "isSidechain": true,
+                    "message": {"content": "sidechain hidden prompt"}
+                })
+                .to_string(),
+                json!({
+                    "type": "user",
+                    "cwd": "/w",
+                    "isSidechain": false,
+                    "message": {"content": "mainstream visible prompt"}
+                })
+                .to_string(),
+                json!({
+                    "type": "assistant",
+                    "isSidechain": false,
+                    "message": {"content": [{"type": "text", "text": "mainstream visible reply"}]}
+                })
+                .to_string(),
+                json!({
+                    "type": "assistant",
+                    "isSidechain": true,
+                    "message": {"content": [{"type": "text", "text": "sidechain hidden reply"}]}
+                })
+                .to_string(),
+            ],
+        );
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let listed = index.list_sessions(&folders, &ctx, &listing(SessionScope::All));
+        assert_eq!(
+            listed.sessions[0].first_prompt.as_deref(),
+            Some("mainstream visible prompt")
+        );
+        assert_eq!(
+            listed.sessions[0].latest_reply.as_deref(),
+            Some("mainstream visible reply")
+        );
+
+        let hidden = index.search_sessions(&folders, &ctx, &searching("hidden"));
+        assert_eq!(hidden.sessions, []);
+
+        let visible = index.search_sessions(&folders, &ctx, &searching("mainstream"));
+        assert_eq!(visible.sessions.len(), 1);
+        assert_eq!(visible.sessions[0].matched.as_ref().unwrap().count.get(), 2);
+    }
+
+    #[test]
+    fn search_handles_unicode_escapes_and_non_ascii_case_folding() {
+        let (dir, folders) = temp_folders();
+        write_lines(
+            &claude_file(&dir, 1),
+            &[
+                r#"{"type":"user","cwd":"/w","message":{"content":"Check \u0077\u0061\u006c\u0072\u0075\u0073 and \u0063\u0061\u0066\u00e9"}}"#.to_owned(),
+                claude_reply("Greek name ΟΔΥΣΣΕΥΣ resolved"),
+            ],
+        );
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+
+        let ascii_escaped = index.search_sessions(&folders, &ctx, &searching("walrus"));
+        assert_eq!(ascii_escaped.sessions.len(), 1);
+        assert_eq!(
+            ascii_escaped.sessions[0]
+                .matched
+                .as_ref()
+                .unwrap()
+                .count
+                .get(),
+            1
+        );
+
+        let accented = index.search_sessions(&folders, &ctx, &searching("CAFÉ"));
+        assert_eq!(accented.sessions.len(), 1);
+        assert_eq!(
+            accented.sessions[0].matched.as_ref().unwrap().count.get(),
+            1
+        );
+
+        let sigma = index.search_sessions(&folders, &ctx, &searching("οδυσσευς"));
+        assert_eq!(sigma.sessions.len(), 1);
+        assert_eq!(sigma.sessions[0].matched.as_ref().unwrap().count.get(), 1);
+    }
+
+    #[test]
+    fn search_matches_multi_word_phrases_across_newlines_and_cross_line_and() {
+        let (dir, folders) = temp_folders();
+        write_lines(
+            &claude_file(&dir, 1),
+            &[
+                claude_user("/w", "alpha\n\tbeta\r\ngamma"),
+                claude_reply("separate line has DELTA marker"),
+            ],
+        );
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let page = index.search_sessions(&folders, &ctx, &searching(r#""alpha beta gamma" delta"#));
+        assert_eq!(page.sessions.len(), 1);
+        let matched = page.sessions[0].matched.as_ref().unwrap();
+        assert_eq!(matched.count.get(), 2);
+        assert!(matched.snippet.contains("alpha beta gamma"));
+    }
+
+    #[test]
+    fn search_handles_claude_pasted_content_tags() {
+        let (dir, folders) = temp_folders();
+        write_lines(
+            &claude_file(&dir, 1),
+            &[claude_user(
+                "/w",
+                r#"Check foo<pasted_content id="1">bar</pasted_content>baz token"#,
+            )],
+        );
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let page = index.search_sessions(&folders, &ctx, &searching("foobarbaz"));
+        assert_eq!(page.sessions.len(), 1);
+        let matched = page.sessions[0].matched.as_ref().unwrap();
+        assert_eq!(matched.count.get(), 1);
+        assert!(matched.snippet.contains("foobarbaz"));
+    }
+
+    #[test]
+    fn control_only_assistant_reply_does_not_overwrite_earlier_reply() {
+        let (dir, folders) = temp_folders();
+        write_lines(
+            &claude_file(&dir, 1),
+            &[
+                claude_user("/w", "\u{1b}\u{7}   \n\t"),
+                claude_user("/w", "valid first prompt"),
+                claude_reply("valid earlier reply"),
+                claude_reply("\u{1b}\u{7}   \r\n"),
+            ],
+        );
+
+        let listed = SessionIndex::new().list_sessions(
+            &folders,
+            &ProjectContext::default(),
+            &listing(SessionScope::All),
+        );
+        assert_eq!(
+            listed.sessions[0].first_prompt.as_deref(),
+            Some("valid first prompt")
+        );
+        assert_eq!(
+            listed.sessions[0].latest_reply.as_deref(),
+            Some("valid earlier reply")
+        );
+    }
+
+    #[test]
+    fn reusable_normalization_and_lowercasing_buffers_match_reference() {
+        let mut shown = String::new();
+        let mut lower = String::new();
+
+        normalize_plain_into("  Hello\t\n\u{7}World  ", &mut shown);
+        assert_eq!(shown, "Hello World");
+        lowercase_into(&shown, &mut lower);
+        assert_eq!(lower, "hello world");
+
+        let shown_cap = shown.capacity();
+        let lower_cap = lower.capacity();
+        normalize_plain_into("  \u{1b}abc\u{7}  ", &mut shown);
+        assert_eq!(shown, "abc");
+        assert_eq!(shown.capacity(), shown_cap);
+        lowercase_into(&shown, &mut lower);
+        assert_eq!(lower, "abc");
+        assert_eq!(lower.capacity(), lower_cap);
+
+        normalize_plain_into("  \u{7} \t\n ", &mut shown);
+        assert_eq!(shown, "");
+
+        lowercase_into("CAFÉ ΟΔΥΣΣΕΥΣ", &mut lower);
+        assert_eq!(lower, "CAFÉ ΟΔΥΣΣΕΥΣ".to_lowercase());
     }
 
     #[test]
