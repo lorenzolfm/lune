@@ -728,44 +728,81 @@ impl Telling {
     }
 }
 
+enum AgentSeat {
+    Unattached,
+    Attached {
+        terminal: Arc<TerminalKey>,
+        seated: bool,
+    },
+}
+
+struct NotedAgent {
+    stamp: Stamp,
+    seat: AgentSeat,
+}
+
 #[derive(Default)]
 struct Noting {
-    agents: Vec<Stamp>,
-    seated: Vec<bool>,
+    agents: Vec<NotedAgent>,
     at: HashMap<Spot, Stamp>,
 }
 
 impl Noting {
     fn of(seat: &Seat<'_>) -> Noting {
-        let agents: Vec<Stamp> = seat.agents.iter().map(marks::of_agent).collect();
+        let mut agents = Vec::with_capacity(seat.agents.len());
         let mut seats: HashMap<Spot, usize> = HashMap::with_capacity(seat.agents.len());
         for (index, agent) in seat.agents.iter().enumerate() {
-            let key = agent
+            let stamp = marks::of_agent(agent);
+            let agent_seat = match agent
                 .terminal
                 .as_ref()
-                .map(|key| TerminalKey::of(seat.name, key));
-            let Some(Ok(key)) = key else {
-                continue;
-            };
-            seats
-                .entry(key.spot())
-                .and_modify(|seated| {
-                    if agent.seat_rank() < seat.agents[*seated].seat_rank() {
-                        *seated = index;
+                .and_then(|key| TerminalKey::of(seat.name, key).ok())
+            {
+                Some(terminal) => {
+                    assert_eq!(terminal.machine_name(), seat.name);
+                    seats
+                        .entry(terminal.spot())
+                        .and_modify(|seated| {
+                            if agent.seat_rank() < seat.agents[*seated].seat_rank() {
+                                *seated = index;
+                            }
+                        })
+                        .or_insert(index);
+                    AgentSeat::Attached {
+                        terminal,
+                        seated: false,
                     }
-                })
-                .or_insert(index);
+                }
+                None => AgentSeat::Unattached,
+            };
+            agents.push(NotedAgent {
+                stamp,
+                seat: agent_seat,
+            });
         }
-        let mut seated = vec![false; seat.agents.len()];
         let mut at = HashMap::with_capacity(seats.len());
+        let mut seated_count = 0usize;
         for (spot, index) in seats {
-            assert!(!seated[index], "an agent sits in one terminal");
-            seated[index] = true;
-            at.insert(spot, agents[index].clone());
+            if let AgentSeat::Attached { seated, .. } = &mut agents[index].seat {
+                assert!(!*seated, "an agent sits in one terminal");
+                *seated = true;
+                seated_count += 1;
+            }
+            at.insert(spot, agents[index].stamp.clone());
         }
         assert_eq!(agents.len(), seat.agents.len());
-        assert_eq!(seated.iter().filter(|it| **it).count(), at.len());
-        Noting { agents, seated, at }
+        assert_eq!(seated_count, at.len());
+        assert_eq!(
+            !at.is_empty(),
+            agents
+                .iter()
+                .any(|agent| matches!(agent.seat, AgentSeat::Attached { .. }))
+        );
+        Noting { agents, at }
+    }
+
+    fn has_terminals(&self) -> bool {
+        !self.at.is_empty()
     }
 
     fn stamp(&self, key: &TerminalKey, shell: Option<&api::Shell>) -> Option<Stamp> {
@@ -779,21 +816,18 @@ impl Noting {
 fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     let noting = Noting::of(seat);
     let (held, main_orchestrator) = held_of(seat, &noting);
-    let noted = noting.agents.into_iter().zip(noting.seated);
+    let placements = if noting.has_terminals() {
+        Placements::of(seat.name, &held, main_orchestrator.as_ref())
+    } else {
+        Placements::empty(seat.name)
+    };
     let mut usage = Vec::new();
     let agents: Vec<Agent> = seat
         .agents
         .iter()
-        .zip(noted)
-        .map(|(agent, (stamp, seated))| {
-            let (row, reading) = agent_of(
-                seat,
-                &held,
-                main_orchestrator.as_ref(),
-                agent,
-                stamp,
-                seated,
-            );
+        .zip(noting.agents)
+        .map(|(agent, noted)| {
+            let (row, reading) = agent_of(seat, &placements, agent, noted);
             if let (Some(harness), Some(reading)) = (row.harness, reading)
                 && reading.has_windows()
             {
@@ -882,12 +916,50 @@ impl Model {
     }
 }
 
+fn project_orchestrators_of<'a>(
+    machine: &str,
+    projects: &'a [Project],
+) -> HashMap<&'a str, Option<&'a Arc<TerminalKey>>> {
+    assert!(!machine.is_empty(), "a machine has a name");
+    let mut by_name: HashMap<&'a str, Option<&'a Arc<TerminalKey>>> =
+        HashMap::with_capacity(projects.len());
+    for project in projects {
+        by_name.entry(project.tag.name.as_str()).or_insert_with(|| {
+            let key = project
+                .orchestrator
+                .as_ref()
+                .and_then(|pinned| pinned.view.key());
+            if let Some(key) = key {
+                assert_eq!(key.machine_name(), machine);
+            }
+            key
+        });
+    }
+    assert!(by_name.len() <= projects.len());
+    by_name
+}
+
 fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
+    let open: Vec<_> = lune_protocol::needs::open(needs).collect();
+    if open.is_empty() {
+        return Vec::new();
+    }
+    assert!(open.len() <= lune_protocol::needs::OPEN_MAX);
     let projects = match &machine.held {
         Held::Kept { projects } => projects.as_slice(),
         Held::Unkept { .. } | Held::Untold => &[],
     };
-    lune_protocol::needs::open(needs)
+    let orchestrators = if !projects.is_empty()
+        && open
+            .iter()
+            .any(|(_, need)| need.project != lune_protocol::needs::MAIN)
+    {
+        project_orchestrators_of(machine.name.as_str(), projects)
+    } else {
+        HashMap::new()
+    };
+    let resolved: Vec<Need> = open
+        .into_iter()
         .map(|(id, need)| {
             let terminal = if need.project == lune_protocol::needs::MAIN {
                 machine
@@ -895,12 +967,15 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
                     .as_ref()
                     .and_then(|pinned| pinned.view.key().cloned())
             } else {
-                projects
-                    .iter()
-                    .find(|project| project.tag.name == need.project)
-                    .and_then(|project| project.orchestrator.as_ref())
-                    .and_then(|pinned| pinned.view.key().cloned())
+                orchestrators
+                    .get(need.project.as_str())
+                    .copied()
+                    .flatten()
+                    .cloned()
             };
+            if let Some(key) = &terminal {
+                assert_eq!(key.machine_name(), machine.name);
+            }
             Need {
                 id: id.get(),
                 machine: machine.name.clone(),
@@ -913,7 +988,9 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
                 terminal,
             }
         })
-        .collect()
+        .collect();
+    assert!(resolved.len() <= lune_protocol::needs::OPEN_MAX);
+    resolved
 }
 
 fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
@@ -1427,53 +1504,129 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Placement<'a> {
+    project: &'a ProjectTag,
+    worktree: u64,
+    worktree_name: &'a str,
+}
+
+impl Placement<'_> {
+    fn to_placed(self) -> Placed {
+        Placed {
+            project: self.project.clone(),
+            worktree: self.worktree,
+            worktree_name: self.worktree_name.to_owned(),
+        }
+    }
+}
+
+struct Placements<'a> {
+    machine: &'a str,
+    by_spot: HashMap<Spot, Placement<'a>>,
+}
+
+impl<'a> Placements<'a> {
+    fn empty(machine: &'a str) -> Placements<'a> {
+        assert!(!machine.is_empty(), "a machine has a name");
+        Placements {
+            machine,
+            by_spot: HashMap::new(),
+        }
+    }
+
+    fn of(
+        machine: &'a str,
+        held: &'a Held,
+        main_orchestrator: Option<&'a PinnedOrchestrator>,
+    ) -> Placements<'a> {
+        assert!(!machine.is_empty(), "a machine has a name");
+        let capacity = usize::from(main_orchestrator.is_some())
+            + match held {
+                Held::Kept { projects } => projects
+                    .iter()
+                    .map(|project| {
+                        usize::from(project.orchestrator.is_some())
+                            + project
+                                .holds
+                                .worktrees()
+                                .iter()
+                                .map(|worktree| worktree.views.len())
+                                .sum::<usize>()
+                    })
+                    .sum(),
+                Held::Unkept { .. } | Held::Untold => 0,
+            };
+        let mut by_spot = HashMap::with_capacity(capacity);
+        let mut record = |view: &View, placement: Placement<'a>| {
+            if let Some(key) = view.key() {
+                assert_eq!(key.machine_name(), machine);
+                by_spot.entry(key.spot()).or_insert(placement);
+            }
+        };
+        if let Some(main) = main_orchestrator {
+            record(
+                &main.view,
+                Placement {
+                    project: &main.project,
+                    worktree: main.worktree,
+                    worktree_name: main.worktree_name.as_str(),
+                },
+            );
+        }
+        if let Held::Kept { projects } = held {
+            for project in projects {
+                if let Some(orchestrator) = &project.orchestrator {
+                    record(
+                        &orchestrator.view,
+                        Placement {
+                            project: &project.tag,
+                            worktree: orchestrator.worktree,
+                            worktree_name: orchestrator.worktree_name.as_str(),
+                        },
+                    );
+                }
+                for worktree in project.holds.worktrees() {
+                    for view in &worktree.views {
+                        record(
+                            view,
+                            Placement {
+                                project: &project.tag,
+                                worktree: worktree.id,
+                                worktree_name: worktree.name.as_str(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        assert!(by_spot.len() <= capacity);
+        Placements { machine, by_spot }
+    }
+
+    fn get(&self, terminal: &TerminalKey) -> Option<Placed> {
+        assert_eq!(terminal.machine_name(), self.machine);
+        self.by_spot
+            .get(&terminal.spot())
+            .copied()
+            .map(Placement::to_placed)
+    }
+}
+
 fn agent_of(
     seat: &Seat<'_>,
-    held: &Held,
-    main_orchestrator: Option<&PinnedOrchestrator>,
+    placements: &Placements<'_>,
     agent: &api::Agent,
-    stamp: Stamp,
-    seated: bool,
+    noted: NotedAgent,
 ) -> (Agent, Option<AgentUsage>) {
-    let terminal = agent
-        .terminal
-        .as_ref()
-        .and_then(|key| TerminalKey::of(seat.name, key).ok());
-    let placed = terminal.as_ref().and_then(|terminal| {
-        if let Some(main) = main_orchestrator
-            && main.view.key() == Some(terminal)
-        {
-            return Some(Placed {
-                project: main.project.clone(),
-                worktree: main.worktree,
-                worktree_name: main.worktree_name.clone(),
-            });
+    let (terminal, placed, seated) = match noted.seat {
+        AgentSeat::Attached { terminal, seated } => {
+            assert_eq!(terminal.machine_name(), seat.name);
+            let placed = placements.get(&terminal);
+            (Some(terminal), placed, seated)
         }
-        let Held::Kept { projects } = held else {
-            return None;
-        };
-        projects.iter().find_map(|project| {
-            if let Some(orch) = &project.orchestrator
-                && orch.view.key() == Some(terminal)
-            {
-                return Some(Placed {
-                    project: project.tag.clone(),
-                    worktree: orch.worktree,
-                    worktree_name: orch.worktree_name.clone(),
-                });
-            }
-            project
-                .holds
-                .worktrees()
-                .iter()
-                .find(|worktree| worktree.views.iter().any(|it| it.key() == Some(terminal)))
-                .map(|worktree| Placed {
-                    project: project.tag.clone(),
-                    worktree: worktree.id,
-                    worktree_name: worktree.name.clone(),
-                })
-        })
-    });
+        AgentSeat::Unattached => (None, None, false),
+    };
     let usage = agent
         .telemetry
         .as_ref()
@@ -1493,8 +1646,8 @@ fn agent_of(
         name: name_of(agent),
         placed,
         status: status_of(agent),
-        mark: stamp.mark,
-        since: stamp.since,
+        mark: noted.stamp.mark,
+        since: noted.stamp.since,
         seated,
     };
     (row, usage)
@@ -3744,5 +3897,458 @@ mod tests {
 
         summary.harness_next = Some(api::Harness::Unspecified.into());
         assert_eq!(flow_of(5, &summary).unwrap().harness_next, None);
+    }
+
+    #[test]
+    fn agent_placement_prefers_main_orchestrator_then_project_orchestrator_then_first_view() {
+        let terminal_with = |id: u64, key_id: u32, role: Option<api::TerminalRole>| api::Terminal {
+            id,
+            found: Some(terminal::Found::Key(key(key_id))),
+            folder: "/w".to_owned(),
+            role: role.map(Into::into),
+            ..api::Terminal::default()
+        };
+        let main_project = api::Project {
+            id: 1,
+            name: "Main".to_owned(),
+            dir: "/w/main".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 10,
+                name: "main-wt".to_owned(),
+                folder: "/w/main".to_owned(),
+                terminals: vec![terminal_with(
+                    100,
+                    10,
+                    Some(api::TerminalRole::MainOrchestrator),
+                )],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let first_project = api::Project {
+            id: 2,
+            name: "first".to_owned(),
+            dir: "/w/first".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![
+                    api::Worktree {
+                        id: 20,
+                        name: "first-plain-wt".to_owned(),
+                        folder: "/w/first/plain".to_owned(),
+                        terminals: vec![
+                            terminal_with(200, 10, None),
+                            terminal_with(202, 20, None),
+                            terminal_with(203, 30, None),
+                            terminal_with(204, 40, None),
+                        ],
+                        ..api::Worktree::default()
+                    },
+                    api::Worktree {
+                        id: 21,
+                        name: "first-orch-wt".to_owned(),
+                        folder: "/w/first/orch".to_owned(),
+                        terminals: vec![
+                            terminal_with(201, 20, Some(api::TerminalRole::ProjectOrchestrator)),
+                            terminal_with(205, 40, None),
+                        ],
+                        ..api::Worktree::default()
+                    },
+                ],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let second_project = api::Project {
+            id: 3,
+            name: "second".to_owned(),
+            dir: "/w/second".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: 30,
+                    name: "second-orch-wt".to_owned(),
+                    folder: "/w/second/orch".to_owned(),
+                    terminals: vec![
+                        terminal_with(300, 30, Some(api::TerminalRole::ProjectOrchestrator)),
+                        terminal_with(301, 10, None),
+                    ],
+                    ..api::Worktree::default()
+                }],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let third_project = api::Project {
+            id: 4,
+            name: "third".to_owned(),
+            dir: "/w/third".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 40,
+                name: "third-orch-wt".to_owned(),
+                folder: "/w/third".to_owned(),
+                terminals: vec![terminal_with(
+                    400,
+                    10,
+                    Some(api::TerminalRole::ProjectOrchestrator),
+                )],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let host = api::Host {
+            projects: Some(kept(vec![
+                main_project,
+                first_project,
+                second_project,
+                third_project,
+            ])),
+            agents: vec![
+                agent(1, api::Status::Busy, 40, Some(10)),
+                agent(2, api::Status::Busy, 30, Some(20)),
+                agent(3, api::Status::Busy, 20, Some(30)),
+                agent(4, api::Status::Busy, 10, Some(40)),
+            ],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let placed = |pid: u32| -> (&str, u64, &str) {
+            let row = model
+                .inbox
+                .iter()
+                .find(|row| row.pid == pid)
+                .and_then(|row| row.placed.as_ref())
+                .unwrap();
+            (
+                row.project.name.as_str(),
+                row.worktree,
+                row.worktree_name.as_str(),
+            )
+        };
+        assert_eq!(placed(1), ("Main", 10, "main-wt"));
+        assert_eq!(placed(2), ("first", 21, "first-orch-wt"));
+        assert_eq!(placed(3), ("first", 20, "first-plain-wt"));
+        assert_eq!(placed(4), ("first", 20, "first-plain-wt"));
+    }
+
+    #[test]
+    fn needs_of_keeps_first_matching_project_even_without_an_orchestrator() {
+        let orch = |id: u32, role: api::TerminalRole| api::Terminal {
+            id: u64::from(id),
+            folder: "/w".to_owned(),
+            role: Some(role.into()),
+            found: Some(terminal::Found::Key(key(id))),
+            ..api::Terminal::default()
+        };
+        let project_with = |id: u64, name: &str, terminals: Vec<api::Terminal>| api::Project {
+            id,
+            name: name.to_owned(),
+            dir: format!("/w/{name}-{id}"),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: id * 10,
+                name: "main".to_owned(),
+                folder: format!("/w/{name}-{id}"),
+                terminals,
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let need = |id: u32, project: &str, since: i64| api::Need {
+            id,
+            project: project.to_owned(),
+            what: format!("need-{id}"),
+            action: "act".to_owned(),
+            since: Some(Timestamp {
+                seconds: since,
+                nanos: 0,
+            }),
+        };
+        let host = api::Host {
+            projects: Some(kept(vec![
+                project_with(
+                    1,
+                    "Main",
+                    vec![orch(11, api::TerminalRole::MainOrchestrator)],
+                ),
+                project_with(2, "lune", vec![]),
+                project_with(
+                    3,
+                    "lune",
+                    vec![orch(31, api::TerminalRole::ProjectOrchestrator)],
+                ),
+                project_with(
+                    4,
+                    "alpha",
+                    vec![orch(41, api::TerminalRole::ProjectOrchestrator)],
+                ),
+                project_with(
+                    5,
+                    "alpha",
+                    vec![orch(51, api::TerminalRole::ProjectOrchestrator)],
+                ),
+            ])),
+            needs: vec![
+                need(1, "lune", 400),
+                need(2, "alpha", 300),
+                need(3, "main", 200),
+                need(4, "missing", 100),
+            ],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let terminal_of = |id: u32| {
+            model
+                .needs
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+                .terminal
+                .clone()
+        };
+        assert_eq!(terminal_of(1), None);
+        assert_eq!(
+            terminal_of(2),
+            Some(TerminalKey::of("nixos", &key(41)).unwrap())
+        );
+        assert_eq!(
+            terminal_of(3),
+            Some(TerminalKey::of("nixos", &key(11)).unwrap())
+        );
+        assert_eq!(terminal_of(4), None);
+
+        let unkept_host = api::Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Unkept("disk error".to_owned())),
+            }),
+            needs: vec![need(10, "alpha", 100)],
+            ..api::Host::default()
+        };
+        assert_eq!(told("nixos", &unkept_host).needs[0].terminal, None);
+    }
+
+    #[test]
+    fn agents_with_invalid_terminal_keys_or_unkept_projects_stay_unplaced() {
+        let mut zero_id = agent(1, api::Status::Busy, 30, None);
+        zero_id.terminal = Some(key(0));
+        let mut missing_made_at = agent(2, api::Status::Busy, 20, None);
+        missing_made_at.terminal = Some(api::TerminalKey {
+            id: 9,
+            made_at: None,
+        });
+        let valid = agent(3, api::Status::Busy, 10, Some(9));
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![worktree_with(5, "wt", 9)])])),
+            agents: vec![zero_id, missing_made_at, valid.clone()],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let by_pid = |pid: u32| model.inbox.iter().find(|row| row.pid == pid).unwrap();
+        assert_eq!(by_pid(1).terminal, None);
+        assert_eq!(by_pid(1).placed, None);
+        assert!(!by_pid(1).seated);
+        assert_eq!(by_pid(2).terminal, None);
+        assert_eq!(by_pid(2).placed, None);
+        assert!(!by_pid(2).seated);
+        assert!(by_pid(3).terminal.is_some());
+        assert!(by_pid(3).placed.is_some());
+        assert!(by_pid(3).seated);
+
+        for projects in [
+            Some(api::Projects {
+                held: Some(projects::Held::Unkept("unreadable".to_owned())),
+            }),
+            None,
+        ] {
+            let unplaced_host = api::Host {
+                projects,
+                agents: vec![valid.clone()],
+                ..api::Host::default()
+            };
+            let unplaced = told("nixos", &unplaced_host);
+            assert_eq!(unplaced.inbox.len(), 1);
+            assert!(unplaced.inbox[0].terminal.is_some());
+            assert_eq!(unplaced.inbox[0].placed, None);
+            assert!(unplaced.inbox[0].seated);
+        }
+    }
+
+    #[test]
+    fn bridged_machines_place_agents_and_needs_against_their_own_projects() {
+        let orch = |id: u32| api::Terminal {
+            id: u64::from(id),
+            folder: "/w".to_owned(),
+            role: Some(api::TerminalRole::ProjectOrchestrator.into()),
+            found: Some(terminal::Found::Key(key(id))),
+            ..api::Terminal::default()
+        };
+        let local_project = api::Project {
+            id: 1,
+            name: "app".to_owned(),
+            dir: "/w/app".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: 10,
+                    name: "local-wt".to_owned(),
+                    folder: "/w/app/local".to_owned(),
+                    terminals: vec![orch(7)],
+                    ..api::Worktree::default()
+                }],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let remote_project = api::Project {
+            id: 2,
+            name: "app".to_owned(),
+            dir: "/r/app".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: 20,
+                    name: "remote-wt".to_owned(),
+                    folder: "/r/app/remote".to_owned(),
+                    terminals: vec![orch(7)],
+                    ..api::Worktree::default()
+                }],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let need = |id: u32, since: i64| api::Need {
+            id,
+            project: "app".to_owned(),
+            what: format!("check-{id}"),
+            action: "review".to_owned(),
+            since: Some(Timestamp {
+                seconds: since,
+                nanos: 0,
+            }),
+        };
+        let host = api::Host {
+            id: 1,
+            projects: Some(kept(vec![local_project])),
+            agents: vec![agent(1, api::Status::Busy, 20, Some(7))],
+            needs: vec![need(1, 20)],
+            remotes: vec![
+                api::Remote {
+                    destination: "devbox".to_owned(),
+                    reached: Some(remote::Reached::Host(remote::Host {
+                        id: 2,
+                        projects: Some(kept(vec![remote_project.clone()])),
+                        agents: vec![agent(2, api::Status::Busy, 10, Some(7))],
+                        needs: vec![need(2, 10)],
+                        ..remote::Host::default()
+                    })),
+                },
+                api::Remote {
+                    destination: "offline".to_owned(),
+                    reached: Some(remote::Reached::Unreached(remote::Unreached {
+                        why: "ssh timed out".to_owned(),
+                        since: None,
+                        projects: Some(kept(vec![remote_project])),
+                        ..remote::Unreached::default()
+                    })),
+                },
+                api::Remote {
+                    destination: "connecting".to_owned(),
+                    reached: Some(remote::Reached::Reaching(())),
+                },
+            ],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let local_agent = model.inbox.iter().find(|row| row.pid == 1).unwrap();
+        let remote_agent = model.inbox.iter().find(|row| row.pid == 2).unwrap();
+        assert_eq!(
+            local_agent
+                .placed
+                .as_ref()
+                .map(|placed| (placed.worktree, placed.worktree_name.as_str())),
+            Some((10, "local-wt"))
+        );
+        assert_eq!(
+            remote_agent
+                .placed
+                .as_ref()
+                .map(|placed| (placed.worktree, placed.worktree_name.as_str())),
+            Some((20, "remote-wt"))
+        );
+        assert_eq!(
+            local_agent.terminal,
+            Some(TerminalKey::of("nixos", &key(7)).unwrap())
+        );
+        assert_eq!(
+            remote_agent.terminal,
+            Some(TerminalKey::of("devbox", &key(7)).unwrap())
+        );
+        let local_need = model.needs.iter().find(|entry| entry.id == 1).unwrap();
+        let remote_need = model.needs.iter().find(|entry| entry.id == 2).unwrap();
+        assert_eq!(
+            local_need.terminal,
+            Some(TerminalKey::of("nixos", &key(7)).unwrap())
+        );
+        assert_eq!(
+            remote_need.terminal,
+            Some(TerminalKey::of("devbox", &key(7)).unwrap())
+        );
+        assert_eq!(model.machines.len(), 4);
+    }
+
+    #[test]
+    fn main_only_host_places_its_agent_and_resolves_main_need_without_projects() {
+        let main_project = api::Project {
+            id: 40,
+            name: "Main".to_owned(),
+            dir: "/state/main".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 400,
+                name: "Main".to_owned(),
+                folder: "/state/main".to_owned(),
+                terminals: vec![api::Terminal {
+                    id: 41,
+                    folder: "/state/main".to_owned(),
+                    role: Some(api::TerminalRole::MainOrchestrator.into()),
+                    found: Some(terminal::Found::Key(key(41))),
+                    ..api::Terminal::default()
+                }],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let host = api::Host {
+            projects: Some(kept(vec![main_project])),
+            agents: vec![agent(1, api::Status::Busy, 10, Some(41))],
+            needs: vec![api::Need {
+                id: 1,
+                project: "main".to_owned(),
+                what: "check".to_owned(),
+                action: "review".to_owned(),
+                since: None,
+            }],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        assert_eq!(
+            model.machines[0].held,
+            Held::Kept {
+                projects: Vec::new()
+            }
+        );
+        assert_eq!(
+            model.inbox[0]
+                .placed
+                .as_ref()
+                .map(|placed| (placed.project.name.as_str(), placed.worktree)),
+            Some(("Main", 400))
+        );
+        assert_eq!(
+            model.needs[0].terminal,
+            Some(TerminalKey::of("nixos", &key(41)).unwrap())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn placements_rejects_lookup_from_another_machine() {
+        let placements = Placements::empty("nixos");
+        let far = TerminalKey::of("devbox", &key(7)).unwrap();
+        let _ = placements.get(&far);
     }
 }
