@@ -1738,6 +1738,32 @@ impl Actor {
         }
     }
 
+    fn persist_transactional(&mut self, was_dirty: bool) -> Result<(), String> {
+        if self.persist_blocked {
+            self.dirty = was_dirty;
+            return Err(
+                "flows state cannot be saved until the unreadable flows file is moved".to_owned(),
+            );
+        }
+        match self.store.save(&self.registry) {
+            Ok(()) => {
+                self.dirty = false;
+                self.persist_failure = None;
+                Ok(())
+            }
+            Err(why) => {
+                if was_dirty {
+                    if self.persist_failure.as_ref() != Some(&why) {
+                        log::say(&format!("flows state not saved, retrying: {why}"));
+                    }
+                    self.persist_failure = Some(why.clone());
+                }
+                self.dirty = was_dirty;
+                Err(format!("flows state not saved: {why}"))
+            }
+        }
+    }
+
     fn warnings(&self) -> Vec<String> {
         let mut warnings = self.config.warnings.clone();
         warnings.extend(self.load_warning.clone());
@@ -2294,32 +2320,8 @@ impl Actor {
         };
         if reported.effect == ReportStepEffect::Recorded {
             let was_dirty = self.dirty;
-            let persist_error = if self.persist_blocked {
-                Some(
-                    "flows state cannot be saved until the unreadable flows file is moved"
-                        .to_owned(),
-                )
-            } else {
-                match self.store.save(&self.registry) {
-                    Ok(()) => {
-                        self.dirty = false;
-                        self.persist_failure = None;
-                        None
-                    }
-                    Err(why) => {
-                        if was_dirty {
-                            if self.persist_failure.as_ref() != Some(&why) {
-                                log::say(&format!("flows state not saved, retrying: {why}"));
-                            }
-                            self.persist_failure = Some(why.clone());
-                        }
-                        Some(format!("flows state not saved: {why}"))
-                    }
-                }
-            };
-            if let Some(why) = persist_error {
+            if let Err(why) = self.persist_transactional(was_dirty) {
                 self.registry.revert_report_step(worktree);
-                self.dirty = was_dirty;
                 self.say(worktree, &format!("report not saved: {why}"));
                 return Err(why);
             }
@@ -2473,35 +2475,11 @@ impl Actor {
             );
         }
         self.dirty = true;
-        if control == FlowControl::DismissNotice {
-            let persist_error = if self.persist_blocked {
-                Some(
-                    "flows state cannot be saved until the unreadable flows file is moved"
-                        .to_owned(),
-                )
-            } else {
-                match self.store.save(&self.registry) {
-                    Ok(()) => {
-                        self.dirty = false;
-                        self.persist_failure = None;
-                        None
-                    }
-                    Err(why) => {
-                        if was_dirty {
-                            if self.persist_failure.as_ref() != Some(&why) {
-                                log::say(&format!("flows state not saved, retrying: {why}"));
-                            }
-                            self.persist_failure = Some(why.clone());
-                        }
-                        Some(format!("flows state not saved: {why}"))
-                    }
-                }
-            };
-            if let Some(why) = persist_error {
-                self.registry.revert_dismiss_notice(worktree);
-                self.dirty = was_dirty;
-                return ControlOutcome::refused(why);
-            }
+        if control == FlowControl::DismissNotice
+            && let Err(why) = self.persist_transactional(was_dirty)
+        {
+            self.registry.revert_dismiss_notice(worktree);
+            return ControlOutcome::refused(why);
         }
         let after = self.registry.get(worktree);
         let moved = after.is_none_or(|run| *run.phase() != before);
@@ -9941,6 +9919,101 @@ mod tests {
             "failed report file write must revert flows.json too"
         );
         fs::remove_dir(&report_path).unwrap();
+    }
+
+    #[test]
+    fn report_flow_step_reverts_without_stale_warning_when_store_save_fails_clean() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _step_view = h.open_the_step();
+        h.actor.flush_dirty();
+        let (report_path, stamp) = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
+            .unwrap();
+        assert!(!h.actor.dirty);
+        assert!(h.actor.persist_failure.is_none());
+        assert!(h.actor.warnings().iter().all(|w| !w.contains("not saved")));
+
+        let blocker = h.folder.path().join(store::FILE);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+
+        let err = h
+            .actor
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
+            .unwrap_err();
+        assert!(err.contains("flows state not saved"), "{err}");
+        assert!(!h.actor.dirty, "reverted report leaves no unsaved state");
+        assert!(h.actor.persist_failure.is_none());
+        assert!(
+            h.actor.warnings().iter().all(|w| !w.contains("not saved")),
+            "reverted report does not stick a stale save warning: {:?}",
+            h.actor.warnings()
+        );
+        assert!(!report_path.exists());
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed store save must revert in-memory report"
+        );
+    }
+
+    #[test]
+    fn report_flow_step_reverts_and_preserves_dirty_state_when_store_save_fails_dirty() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _step_view = h.open_the_step();
+        let (report_path, stamp) = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
+            .unwrap();
+        h.actor.dirty = true;
+
+        let blocker = h.folder.path().join(store::FILE);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+
+        let err = h
+            .actor
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
+            .unwrap_err();
+        assert!(err.contains("flows state not saved"), "{err}");
+        assert!(
+            h.actor.dirty,
+            "failed report save must preserve prior dirty state"
+        );
+        let first_failure = h
+            .actor
+            .persist_failure
+            .clone()
+            .expect("dirty save failure must record persist_failure");
+        assert!(
+            h.actor
+                .warnings()
+                .iter()
+                .any(|w| w.contains("flows state not saved:")),
+            "dirty save failure must surface a persistence warning: {:?}",
+            h.actor.warnings()
+        );
+        assert!(!report_path.exists());
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed store save must revert in-memory report"
+        );
+
+        let repeat_err = h
+            .actor
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
+            .unwrap_err();
+        assert!(repeat_err.contains("flows state not saved"), "{repeat_err}");
+        assert!(h.actor.dirty);
+        assert_eq!(h.actor.persist_failure.as_ref(), Some(&first_failure));
     }
 
     #[test]
