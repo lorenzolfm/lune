@@ -270,13 +270,7 @@ impl Agent {
 
     #[must_use]
     pub fn to_api(&self, topic: Option<Said>, telemetry: Option<AgentTelemetry>) -> api::Agent {
-        let (status, waiting_for, reported_status) =
-            match self.status.status().map(ActiveStatus::to_api) {
-                Some((legacy, waiting_for, reported)) => {
-                    (Some(legacy), waiting_for, Some(reported))
-                }
-                None => (None, None, None),
-            };
+        let reported_status = self.status.status().map(ActiveStatus::to_api);
         let status_since = self.status.since().map(Into::into);
         let status_rung = self.status.rung().map(|rung| rung.to_api().into());
         let subagents = self
@@ -290,12 +284,12 @@ impl Agent {
             harness: Some(self.harness.to_api().into()),
             session_id: self.session_id.clone().map(String::from),
             cwd: self.cwd.clone().into(),
-            status,
+            status: None,
             status_since,
             started_at: self.started_at.map(Into::into),
             name: self.name.as_ref().map(Name::to_api),
             entrypoint: self.entrypoint.clone().map(String::from),
-            waiting_for,
+            waiting_for: None,
             terminal: self.terminal.map(Into::into),
             topic: topic.map(String::from),
             reported_status,

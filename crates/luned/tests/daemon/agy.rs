@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::{ChildStdin, ChildStdout, Stdio};
 
 use lune_waits::eventually;
-use luned::api::agent::{Status as Reported, WaitingFor as Waits};
-use luned::api::{Agent, Harness, Status, TranscriptEndsRequest, WaitingFor};
+use luned::api::agent::ReportedStatus;
+use luned::api::blocked_status::Reason;
+use luned::api::{Agent, BlockedStatus, Harness, Status, TranscriptEndsRequest, WaitingFor};
 use serde_json::{Value, json};
 
 use crate::agents::{Host, MADE_NANOS, terminal};
@@ -80,11 +81,25 @@ impl Agy {
     }
 }
 
+fn matches_status(agent: &Agent, status: Status) -> bool {
+    agent.status.is_none()
+        && agent.waiting_for.is_none()
+        && matches!(
+            (&agent.reported_status, status),
+            (Some(ReportedStatus::Working(())), Status::Busy)
+                | (Some(ReportedStatus::Idle(())), Status::Idle)
+                | (Some(ReportedStatus::Stopped(())), Status::Stopped)
+                | (Some(ReportedStatus::Done(_)), Status::Done)
+                | (Some(ReportedStatus::Blocked(_)), Status::Waiting)
+                | (Some(ReportedStatus::Error(_)), Status::Error)
+                | (Some(ReportedStatus::Shell(())), Status::Shell)
+        )
+}
+
 fn as_status(host: &Host, pid: u32, status: Status) -> Agent {
     eventually(&format!("the agy agent is {status:?}"), || {
         let mut agents = host.agents().into_iter();
-        let listed = Some(Reported::KnownStatus(status.into()));
-        agents.find(|agent| agent.pid == pid && agent.status == listed)
+        agents.find(|agent| agent.pid == pid && matches_status(agent, status))
     })
 }
 
@@ -189,8 +204,11 @@ fn an_agy_agent_reports_status_waits_and_keeps_status_since_across_updates() {
     }));
     let waiting = as_status(&host, pid, Status::Waiting);
     assert_eq!(
-        waiting.waiting_for,
-        Some(Waits::KnownWaitingFor(WaitingFor::PermissionPrompt.into()))
+        waiting.reported_status,
+        Some(ReportedStatus::Blocked(BlockedStatus {
+            reason: Some(Reason::Known(WaitingFor::PermissionPrompt.into())),
+            message: None,
+        }))
     );
 
     agy.sends(&json!({
@@ -201,13 +219,14 @@ fn an_agy_agent_reports_status_waits_and_keeps_status_since_across_updates() {
     }));
     let reviewing = eventually("the agent waits on input", || {
         let agent = host.agents().into_iter().find(|agent| agent.pid == pid)?;
-        let expected = Some(Waits::KnownWaitingFor(WaitingFor::InputNeeded.into()));
-        (agent.waiting_for == expected).then_some(agent)
+        let expected = Some(ReportedStatus::Blocked(BlockedStatus {
+            reason: Some(Reason::Known(WaitingFor::InputNeeded.into())),
+            message: None,
+        }));
+        (agent.reported_status == expected).then_some(agent)
     });
-    assert_eq!(
-        reviewing.status,
-        Some(Reported::KnownStatus(Status::Waiting.into()))
-    );
+    assert_eq!(reviewing.status, None);
+    assert_eq!(reviewing.waiting_for, None);
 
     agy.process.kill();
     eventually("the agy agent leaves the list once killed", || {

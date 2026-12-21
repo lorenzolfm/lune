@@ -25,22 +25,6 @@ impl BlockedReason {
     }
 
     #[must_use]
-    pub fn to_api_waiting_for(&self) -> Option<v1::agent::WaitingFor> {
-        let known =
-            |waits: v1::WaitingFor| Some(v1::agent::WaitingFor::KnownWaitingFor(waits.into()));
-        match self {
-            BlockedReason::Permission => known(v1::WaitingFor::PermissionPrompt),
-            BlockedReason::Question => known(v1::WaitingFor::InputNeeded),
-            BlockedReason::Auth => known(v1::WaitingFor::Auth),
-            BlockedReason::Dialog => known(v1::WaitingFor::DialogOpen),
-            BlockedReason::Other(word) => {
-                Some(v1::agent::WaitingFor::OtherWaitingFor(word.clone().into()))
-            }
-            BlockedReason::Unspecified => None,
-        }
-    }
-
-    #[must_use]
     pub fn to_api_reason(&self) -> Option<v1::blocked_status::Reason> {
         let known = |waits: v1::WaitingFor| Some(v1::blocked_status::Reason::Known(waits.into()));
         match self {
@@ -66,6 +50,10 @@ impl BlockedReason {
     }
 
     #[must_use]
+    #[expect(
+        deprecated,
+        reason = "legacy waiting_for fallback for older PROTOCOL = 1 daemons"
+    )]
     pub fn of_api_waiting_for(waits: Option<&v1::agent::WaitingFor>) -> Self {
         match waits {
             Some(v1::agent::WaitingFor::KnownWaitingFor(known)) => of_known_waiting_for(*known),
@@ -131,6 +119,14 @@ impl AgentStatus {
                 }
             };
         }
+        Self::of_legacy_api(agent)
+    }
+
+    #[expect(
+        deprecated,
+        reason = "legacy status fallback for older PROTOCOL = 1 daemons"
+    )]
+    fn of_legacy_api(agent: &v1::Agent) -> Self {
         match &agent.status {
             Some(v1::agent::Status::KnownStatus(known)) => match v1::Status::try_from(*known) {
                 Ok(v1::Status::Busy) => AgentStatus::Working,
@@ -233,6 +229,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        deprecated,
+        reason = "tests legacy status fallback for older PROTOCOL = 1 daemons"
+    )]
     fn legacy_status_falls_back_cleanly_without_reported_status() {
         let legacy_idle = v1::Agent {
             status: Some(v1::agent::Status::KnownStatus(v1::Status::Idle.into())),

@@ -2039,10 +2039,7 @@ impl Known {
             let view_id = terminal.id().view();
             let located = self.terminals.get(&view_id).unwrap_or(&Located::Looking);
             let (standing, agent) = orchestrator_standing(located, agents);
-            let api_status = agent.and_then(|agent| match agent.status {
-                Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
-                _ => None,
-            });
+            let api_status = agent.and_then(orchestrator_api_status);
             views.push(crate::orchestrators::OrchestratorFact {
                 project_id: project.id(),
                 project_name: project.name().as_str().to_owned(),
@@ -2136,18 +2133,18 @@ impl Known {
             if !seen_pids.insert(custom.id.pid().get()) {
                 continue;
             }
-            let (legacy, waiting_for, reported) = custom.status.to_api();
+            let reported = custom.status.to_api();
             agents.push(api::Agent {
                 pid: custom.id.pid().get(),
                 harness: Some(api::Harness::Custom.into()),
                 session_id: None,
                 cwd: custom.cwd.clone().into(),
-                status: Some(legacy),
+                status: None,
                 status_since: custom.at.map(Into::into),
                 started_at: custom.started_at.map(Into::into),
                 name: None,
                 entrypoint: custom_entrypoint.clone(),
-                waiting_for,
+                waiting_for: None,
                 terminal: Some(custom.terminal.into()),
                 topic: None,
                 reported_status: Some(reported),
@@ -2166,7 +2163,7 @@ impl Known {
                 harness: Some(api::Harness::Custom.into()),
                 session_id: None,
                 cwd: custom.cwd.clone().into(),
-                status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+                status: None,
                 status_since: custom.started_at.map(Into::into),
                 started_at: custom.started_at.map(Into::into),
                 name: None,
@@ -3225,6 +3222,19 @@ fn still_runs(pid: u32) -> bool {
     }
 }
 
+fn orchestrator_api_status(agent: &api::Agent) -> Option<api::Status> {
+    match AgentStatus::of_api(agent) {
+        AgentStatus::Working => Some(api::Status::Busy),
+        AgentStatus::Idle => Some(api::Status::Idle),
+        AgentStatus::Stopped => Some(api::Status::Stopped),
+        AgentStatus::Done { .. } => Some(api::Status::Done),
+        AgentStatus::Blocked { .. } => Some(api::Status::Waiting),
+        AgentStatus::Error { .. } => Some(api::Status::Error),
+        AgentStatus::Shell => Some(api::Status::Shell),
+        AgentStatus::Other(_) | AgentStatus::Unreported => None,
+    }
+}
+
 fn agent_waits(agent: &api::Agent) -> bool {
     matches!(
         lune_protocol::agent_status::AgentStatus::of_api(agent),
@@ -3255,9 +3265,10 @@ fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
     let named = agent_named(agent);
     let (kind, said, detail) = match change {
         AgentChange::Waits => {
-            let waits = lune_protocol::agent_status::BlockedReason::of_api_waiting_for(
-                agent.waiting_for.as_ref(),
-            );
+            let waits = match AgentStatus::of_api(agent) {
+                AgentStatus::Blocked { reason, .. } => reason,
+                _ => lune_protocol::agent_status::BlockedReason::Unspecified,
+            };
             let detail = match waits {
                 lune_protocol::agent_status::BlockedReason::Permission => "a permission prompt",
                 lune_protocol::agent_status::BlockedReason::Question => "an answer",
@@ -3341,7 +3352,7 @@ mod tests {
         let claude = api::Agent {
             pid: 9,
             harness: Some(api::Harness::ClaudeCode.into()),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            reported_status: Some(api::agent::ReportedStatus::Idle(())),
             terminal: Some(terminal.into()),
             ..api::Agent::default()
         };
@@ -3396,7 +3407,7 @@ mod tests {
             pid,
             harness: Some(harness.into()),
             started_at: seconds.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            reported_status: Some(api::agent::ReportedStatus::Idle(())),
             terminal: Some(key(1).into()),
             ..api::Agent::default()
         };
@@ -3422,35 +3433,45 @@ mod tests {
 
     #[test]
     fn agents_are_journaled_as_they_wait_stop_waiting_and_end() {
-        let agent = |pid: u32, status: api::Status| api::Agent {
+        let agent = |pid: u32, reported_status: api::agent::ReportedStatus| api::Agent {
             pid,
             session_id: Some(format!("session-{pid}")),
             cwd: format!("/w/{pid}"),
-            status: Some(api::agent::Status::KnownStatus(status.into())),
+            reported_status: Some(reported_status),
             ..api::Agent::default()
         };
+        let busy = || api::agent::ReportedStatus::Working(());
+        let idle = || api::agent::ReportedStatus::Idle(());
+        let waiting = |reason| {
+            api::agent::ReportedStatus::Blocked(api::BlockedStatus {
+                reason,
+                message: None,
+            })
+        };
         let asks = api::Agent {
-            waiting_for: Some(api::agent::WaitingFor::KnownWaitingFor(
-                api::WaitingFor::PermissionPrompt.into(),
-            )),
             name: Some(api::Name {
                 text: "fix the bug".to_owned(),
                 source: None,
             }),
-            ..agent(1, api::Status::Waiting)
+            ..agent(
+                1,
+                waiting(Some(api::blocked_status::Reason::Known(
+                    api::WaitingFor::PermissionPrompt.into(),
+                ))),
+            )
         };
         let was = [
-            agent(1, api::Status::Busy),
-            agent(2, api::Status::Waiting),
-            agent(3, api::Status::Busy),
-            agent(4, api::Status::Busy),
-            agent(5, api::Status::Idle),
+            agent(1, busy()),
+            agent(2, waiting(None)),
+            agent(3, busy()),
+            agent(4, busy()),
+            agent(5, idle()),
         ];
         let now = [
             asks,
-            agent(2, api::Status::Busy),
-            agent(5, api::Status::Waiting),
-            agent(6, api::Status::Waiting),
+            agent(2, busy()),
+            agent(5, waiting(None)),
+            agent(6, waiting(None)),
         ];
         let runs = |pid| pid == 4;
         let changes = agent_changes(&was, &now, runs);
@@ -5902,10 +5923,8 @@ osc_7501_app = "opencode"
         known.update_projects_and_views();
         let expected_agents = known.agents();
         let (expected_standing, expected_agent) = orchestrator_standing(&located, &expected_agents);
-        let expected_api_status = expected_agent.and_then(|agent| match agent.status {
-            Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
-            _ => None,
-        });
+        let expected_api_status = expected_agent.and_then(orchestrator_api_status);
+        assert_eq!(expected_api_status, Some(api::Status::Busy));
 
         let active = known.orchestrator_facts();
         assert!(active.kept);
