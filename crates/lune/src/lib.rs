@@ -48,6 +48,7 @@ mod live;
 mod log_window;
 mod machines;
 mod making;
+mod mcp_cli;
 mod menu;
 mod models;
 mod moonlight;
