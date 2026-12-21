@@ -271,8 +271,8 @@ private struct FlowRow: View {
                     control.title(for: entry.flow.state),
                     systemImage: control.systemImage
                 ) { perform(control, nil) }
-                    .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
-                    .disabled(busy)
+                .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
+                .disabled(busy)
             }
         }
         .contextMenu {
