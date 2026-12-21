@@ -1,17 +1,39 @@
 import LunePhone
 import SwiftUI
 
-private enum AgentSessionMode: Hashable {
+enum AgentSessionMode: Hashable {
     case summary
     case terminal
+
+    var mountsTerminalInitially: Bool {
+        self == .terminal
+    }
+}
+
+struct AgentSessionRoute: Hashable {
+    let terminal: TerminalKey
+    let initialMode: AgentSessionMode
+
+    init(terminal: TerminalKey, initialMode: AgentSessionMode = .summary) {
+        self.terminal = terminal
+        self.initialMode = initialMode
+    }
 }
 
 struct AgentSessionView: View {
     let terminal: TerminalKey
+    let initialMode: AgentSessionMode
     @Environment(Luned.self) private var luned
-    @State private var mode = AgentSessionMode.summary
-    @State private var terminalMounted = false
+    @State private var mode: AgentSessionMode
+    @State private var terminalMounted: Bool
     @State private var asking: AskPlace?
+
+    init(terminal: TerminalKey, initialMode: AgentSessionMode = .summary) {
+        self.terminal = terminal
+        self.initialMode = initialMode
+        _mode = State(initialValue: initialMode)
+        _terminalMounted = State(initialValue: initialMode.mountsTerminalInitially)
+    }
 
     var body: some View {
         let agent = luned.agent(at: terminal)

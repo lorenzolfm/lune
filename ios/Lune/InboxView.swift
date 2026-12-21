@@ -3,7 +3,7 @@ import SwiftUI
 
 struct InboxView: View {
     let model: Model
-    @State private var terminal: TerminalPlace?
+    @State private var openedTerminal: InboxTerminalDestination?
     @State private var only: String?
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
@@ -18,7 +18,14 @@ struct InboxView: View {
             onOpenTerminal: openTerminal,
             onAsk: openAsk
         )
-        .navigationDestination(item: $terminal) { TerminalPage(place: $0) }
+        .navigationDestination(item: $openedTerminal) { destination in
+            switch destination {
+            case .session(let route):
+                AgentSessionView(terminal: route.terminal, initialMode: route.initialMode)
+            case .terminal(let place):
+                TerminalPage(place: place)
+            }
+        }
         .toolbar {
             if model.machines.count > 1 {
                 let machine = shown(in: model)
@@ -51,10 +58,10 @@ struct InboxView: View {
         model.machines.contains { $0.name == only } ? only : nil
     }
 
-    private func openTerminal(_ place: TerminalPlace) {
-        guard terminal == nil else { return }
+    private func openTerminal(_ destination: InboxTerminalDestination) {
+        guard openedTerminal == nil else { return }
         triageTriggers &+= 1
-        terminal = place
+        openedTerminal = destination
     }
 
     private func openAsk(_ place: AskPlace) {
@@ -78,7 +85,7 @@ private struct InboxList: View {
     let only: String?
     let clearFilter: () -> Void
     @Binding var failed: ActionFailure?
-    let onOpenTerminal: (TerminalPlace) -> Void
+    let onOpenTerminal: (InboxTerminalDestination) -> Void
     let onAsk: (AskPlace) -> Void
     @Environment(Luned.self) private var luned
 

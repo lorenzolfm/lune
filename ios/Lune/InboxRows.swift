@@ -46,6 +46,29 @@ private enum Resolution {
     case done
 }
 
+enum InboxTerminalDestination: Hashable {
+    case session(AgentSessionRoute)
+    case terminal(TerminalPlace)
+
+    static func forAgent(_ agent: Agent) -> Self? {
+        if let terminal = agent.seatedTerminal {
+            return .session(AgentSessionRoute(terminal: terminal, initialMode: .terminal))
+        }
+        if let terminal = agent.terminal {
+            return .terminal(TerminalPlace(terminal: terminal, title: agent.name))
+        }
+        return nil
+    }
+
+    static func forNeed(_ need: Need, title: String, agent: Agent?) -> Self? {
+        guard let terminal = need.terminal else { return nil }
+        if agent?.seatedTerminal != nil {
+            return .session(AgentSessionRoute(terminal: terminal, initialMode: .terminal))
+        }
+        return .terminal(TerminalPlace(terminal: terminal, title: title))
+    }
+}
+
 struct NeedRow: View {
     let need: Need
     @Binding var failed: ActionFailure?
@@ -54,12 +77,19 @@ struct NeedRow: View {
     @State private var resolution: Resolution = .open
 
     var body: some View {
+        let agent = need.terminal.flatMap { luned.agent(at: $0) }
+        let destination = InboxTerminalDestination.forNeed(need, title: title, agent: agent)
         VStack(alignment: .leading, spacing: 8) {
-            if let terminal = need.terminal {
-                NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
+            switch destination {
+            case .session(let route):
+                NavigationLink(value: route) {
                     row
                 }
-            } else {
+            case .terminal(let place):
+                NavigationLink(value: place) {
+                    row
+                }
+            case nil:
                 row
             }
             triageBar
@@ -178,21 +208,26 @@ struct AgentRow: View {
     let agent: Agent
     let showProject: Bool
     let askPlace: AskPlace?
-    let onOpenTerminal: (TerminalPlace) -> Void
+    let onOpenTerminal: (InboxTerminalDestination) -> Void
     let onAsk: (AskPlace) -> Void
 
     var body: some View {
+        let terminalDestination = InboxTerminalDestination.forAgent(agent)
         Group {
             if let terminal = agent.seatedTerminal {
-                NavigationLink(value: terminal) { row }
+                NavigationLink(
+                    value: AgentSessionRoute(terminal: terminal, initialMode: .summary)
+                ) {
+                    row
+                }
             } else {
                 row
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            if let terminal = agent.terminal {
+            if let terminalDestination {
                 Button("Open terminal", systemImage: "terminal") {
-                    onOpenTerminal(TerminalPlace(terminal: terminal, title: agent.name))
+                    onOpenTerminal(terminalDestination)
                 }
                 .tint(Palette.fillAccent)
             }
@@ -204,9 +239,9 @@ struct AgentRow: View {
             }
         }
         .contextMenu {
-            if let terminal = agent.terminal {
+            if let terminalDestination {
                 Button("Open terminal", systemImage: "terminal") {
-                    onOpenTerminal(TerminalPlace(terminal: terminal, title: agent.name))
+                    onOpenTerminal(terminalDestination)
                 }
             }
             if let askPlace {
