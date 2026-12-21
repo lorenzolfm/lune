@@ -4977,7 +4977,15 @@ impl Sidebar {
     }
 
     pub fn set_single_key_shortcuts(&mut self, mode: SingleKeyShortcuts) {
-        self.edit_without_layout(|state| state.single_key_shortcuts = mode);
+        self.edit_without_layout(|state| {
+            state.single_key_shortcuts = mode;
+            let overnight = state.overnight_shown();
+            state.flows.set_header(
+                overnight
+                    .as_ref()
+                    .map_or_else(Vec::new, |queue| queue.header(mode)),
+            );
+        });
     }
 
     pub fn collapse(&mut self, framed: Rect) {
@@ -7212,7 +7220,7 @@ impl SidebarState {
         self.flows.set_header(
             overnight
                 .as_ref()
-                .map_or_else(Vec::new, OvernightQueueView::header),
+                .map_or_else(Vec::new, |queue| queue.header(self.single_key_shortcuts)),
         );
         let overnight = overnight.map_or_else(Vec::new, |queue| queue.orders);
         let Some(host) = self.host.as_ref() else {

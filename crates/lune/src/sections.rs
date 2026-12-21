@@ -15,6 +15,7 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::GitHubIssuePage;
 use lune_protocol::program_status::Title;
 use luned::flows::review_store::SavedReview;
+use luned::keys::SingleKeyShortcuts;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -1470,7 +1471,7 @@ impl OvernightQueueView {
     }
 
     #[must_use]
-    pub fn header(&self) -> Vec<String> {
+    pub fn header(&self, shortcuts: SingleKeyShortcuts) -> Vec<String> {
         let mut lines = Vec::new();
         match &self.limits {
             Ok(limits) if !self.orders.is_empty() => lines.push(format!(
@@ -1490,9 +1491,20 @@ impl OvernightQueueView {
                 .map(|notice| format!("notice: {notice}")),
         );
         if self.orders.iter().any(OvernightOrderEntry::waits) {
-            lines.push(format!(
-                "Del remove order · {CLEAR_LEFT_ORDERS} clear orders that need you"
-            ));
+            match shortcuts {
+                SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
+                    let clear = crate::menu::single_key_label(
+                        crate::menu::Label::char(CLEAR_LEFT_ORDERS),
+                        shortcuts,
+                    );
+                    lines.push(format!(
+                        "Del remove order · {clear} clear orders that need you"
+                    ));
+                }
+                SingleKeyShortcuts::Disabled => {
+                    lines.push("Del remove order".to_owned());
+                }
+            }
         } else if !self.orders.is_empty() {
             lines.push("Del remove order".to_owned());
         }
@@ -2129,7 +2141,7 @@ mod tests {
     fn overnight_sheet(view: &OvernightQueueView, flows: Vec<FlowEntry>) -> Sheet<FlowItem> {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let mut sheet = Sheet::default();
-        sheet.set_header(view.header());
+        sheet.set_header(view.header(SingleKeyShortcuts::Enabled));
         sheet.set(sorted_flow_items(flows, view.orders.clone(), wall));
         sheet
     }
@@ -2161,7 +2173,10 @@ mod tests {
         response.orders.clear();
         response.notices.clear();
         let quiet = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
-        assert_eq!(quiet.header(), Vec::<String>::new());
+        assert_eq!(
+            quiet.header(SingleKeyShortcuts::Enabled),
+            Vec::<String>::new()
+        );
 
         response.admission = Some(Admission::Stopped("bad settings".to_owned()));
         let stopped = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
@@ -2177,6 +2192,29 @@ mod tests {
         let mut unknown = overnight_response();
         unknown.orders[0].state = None;
         assert!(OvernightQueueView::of_api(&Machine::Local, unknown).is_err());
+    }
+
+    #[test]
+    fn overnight_queue_header_adapts_clear_hint_to_single_key_shortcuts_mode() {
+        let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        assert_eq!(
+            view.header(SingleKeyShortcuts::Enabled)
+                .last()
+                .map(String::as_str),
+            Some("Del remove order · P clear orders that need you")
+        );
+        assert_eq!(
+            view.header(SingleKeyShortcuts::Alt)
+                .last()
+                .map(String::as_str),
+            Some("Del remove order · Alt P clear orders that need you")
+        );
+        assert_eq!(
+            view.header(SingleKeyShortcuts::Disabled)
+                .last()
+                .map(String::as_str),
+            Some("Del remove order")
+        );
     }
 
     #[test]

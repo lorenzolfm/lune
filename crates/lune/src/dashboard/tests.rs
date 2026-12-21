@@ -9,6 +9,7 @@ use lune_domain::flows::{FlowStatus, PauseReason, StepAt};
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::telemetry::{AgentUsage, TelemetryText, UsageWindow, UsedPermille};
 use luned::hardware::Use;
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
@@ -732,30 +733,41 @@ fn tab_shift_tab_j_unfold_and_enter_work_across_all_six_sections() {
         Section::NeedsYou,
     ];
     for next in expected {
-        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+        assert_eq!(
+            pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
         assert_eq!(pane.focused_section(), next);
     }
-    assert_eq!(pane.key(&press(KeyCode::BackTab)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::BackTab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
     assert_eq!(pane.focused_section(), Section::Machines);
-    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
     assert_eq!(pane.focused_section(), Section::NeedsYou);
 
-    let DashboardAction::Jump(first_jump) = pane.key(&press(KeyCode::Enter)) else {
+    let DashboardAction::Jump(first_jump) =
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled)
+    else {
         panic!("Enter on Needs you item returns its Jump");
     };
     assert_eq!(first_jump, wt_jump(remote("mac"), 44));
 
     assert_eq!(
-        pane.key(&press(KeyCode::Char('j'))),
+        pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     assert_eq!(
-        pane.key(&press(KeyCode::Char('j'))),
+        pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     assert_eq!(pane.focused_section(), Section::NeedsYou);
     assert_eq!(
-        pane.key(&press(KeyCode::Char('j'))),
+        pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     assert_eq!(
@@ -764,17 +776,20 @@ fn tab_shift_tab_j_unfold_and_enter_work_across_all_six_sections() {
         "j past last row of Needs you enters Flows"
     );
 
-    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
     assert_eq!(pane.focused_section(), Section::Agents);
     for _ in 0..4 {
         assert_eq!(
-            pane.key(&press(KeyCode::Char('j'))),
+            pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
             DashboardAction::Redraw
         );
     }
     assert_eq!(pane.focused_section(), Section::Agents);
     assert_eq!(
-        pane.key(&press(KeyCode::Enter)),
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw,
         "Enter on + 3 idle unfolds Agents"
     );
@@ -801,15 +816,21 @@ fn cursor_and_focused_section_survive_board_refresh_and_reordering() {
         Vec::new(),
     )));
     let _ = screen(&mut pane, 120, 34);
-    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
-    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
-    assert_eq!(pane.focused_section(), Section::Agents);
     assert_eq!(
-        pane.key(&press(KeyCode::Char('j'))),
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     assert_eq!(
-        pane.key(&press(KeyCode::Enter)),
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(pane.focused_section(), Section::Agents);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
         DashboardAction::Jump(view_jump(Machine::Local, 2, 4))
     );
 
@@ -823,7 +844,7 @@ fn cursor_and_focused_section_survive_board_refresh_and_reordering() {
     )));
     assert_eq!(pane.focused_section(), Section::Agents);
     assert_eq!(
-        pane.key(&press(KeyCode::Enter)),
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
         DashboardAction::Jump(view_jump(Machine::Local, 2, 4)),
         "blocking one moves it to Needs you without moving cursor off two"
     );
@@ -865,7 +886,7 @@ fn tall_board_at_80x24_can_scroll_every_line_into_view_including_usage_and_machi
     collect(&mut pane);
 
     for _ in 0..80 {
-        let action = pane.key(&press(KeyCode::Char('j')));
+        let action = pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled);
         collect(&mut pane);
         if action == DashboardAction::None {
             break;
@@ -1195,33 +1216,45 @@ fn narrow_scroll_keeps_cursor_visible_when_entering_tall_section_from_below() {
     pane.show(Arc::new(board_single(agents, Vec::new(), Vec::new())));
     let _ = screen(&mut pane, 80, 24);
 
-    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
-    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
     assert_eq!(pane.focused_section(), Section::Agents);
     for _ in 0..32 {
         let before = pane.focused_section();
-        let _ = pane.key(&press(KeyCode::Enter));
+        let _ = pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled);
         let _ = screen(&mut pane, 80, 24);
         if before != Section::Agents {
             break;
         }
-        let _ = pane.key(&press(KeyCode::Char('j')));
+        let _ = pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled);
         if pane.focused_section() == Section::PullRequests {
             break;
         }
     }
     assert_eq!(pane.focused_section(), Section::PullRequests);
     assert_eq!(
-        pane.key(&press(KeyCode::Char('G'))),
+        pane.key(&press(KeyCode::Char('G')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     let _ = screen(&mut pane, 80, 24);
-    assert_eq!(pane.key(&press(KeyCode::BackTab)), DashboardAction::Redraw);
-    assert_eq!(pane.key(&press(KeyCode::BackTab)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::BackTab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::BackTab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
     assert_eq!(pane.focused_section(), Section::PullRequests);
     let _ = screen(&mut pane, 80, 24);
     assert_eq!(
-        pane.key(&press(KeyCode::Char('k'))),
+        pane.key(&press(KeyCode::Char('k')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     assert_eq!(pane.focused_section(), Section::Agents);
@@ -1374,7 +1407,10 @@ fn usage_blank_spacer_never_draws_cursor_marker_and_compact_wrap_aligns_windows(
     pane.show(Arc::new(mock_fixture()));
     let _ = screen(&mut pane, 120, 40);
     for _ in 0..4 {
-        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+        assert_eq!(
+            pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
     }
     assert_eq!(pane.focused_section(), Section::Usage);
     for _ in 0..12 {
@@ -1388,7 +1424,8 @@ fn usage_blank_spacer_never_draws_cursor_marker_and_compact_wrap_aligns_windows(
                 );
             }
         }
-        if pane.key(&press(KeyCode::Char('j'))) == DashboardAction::None
+        if pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled)
+            == DashboardAction::None
             || pane.focused_section() != Section::Usage
         {
             break;
@@ -1521,8 +1558,8 @@ fn cached_plan_matches_fresh_renders_across_steady_frames_and_navigation() {
 
         for key in &keys {
             rebuild_plan(&mut fresh);
-            let cached_action = cached.key(key);
-            let fresh_action = fresh.key(key);
+            let cached_action = cached.key(key, SingleKeyShortcuts::Enabled);
+            let fresh_action = fresh.key(key, SingleKeyShortcuts::Enabled);
             assert_eq!(cached_action, fresh_action);
             rebuild_plan(&mut fresh);
             assert_eq!(
@@ -1597,7 +1634,7 @@ fn cached_plan_reuses_plan_on_steady_frames_and_wide_navigation_and_rebuilds_on_
         press(KeyCode::Char('G')),
         press(KeyCode::Char('g')),
     ] {
-        let _ = pane.key(&key);
+        let _ = pane.key(&key, SingleKeyShortcuts::Enabled);
         pane.draw(&mut wide_buf, wide_area, true);
         assert_eq!(
             plan_identity(&pane),
@@ -1628,7 +1665,10 @@ fn cached_plan_reuses_plan_on_steady_frames_and_wide_navigation_and_rebuilds_on_
         "narrow plan depends only on dimensions, not origin"
     );
 
-    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
     let after_narrow_tab = plan_identity(&pane).expect("narrow plan rebuilt on focus change");
     assert_ne!(after_narrow_tab.0, narrow_id.0);
 
@@ -1665,7 +1705,10 @@ fn working_agents(count: usize) -> Vec<AgentLine> {
 fn unfold_agents(pane: &mut DashboardPane, width: u16, height: u16) {
     let _ = screen(pane, width, height);
     while pane.focused_section() != Section::Agents {
-        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+        assert_eq!(
+            pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
     }
     for _ in 0..40 {
         if screen(pane, width, height)
@@ -1675,17 +1718,23 @@ fn unfold_agents(pane: &mut DashboardPane, width: u16, height: u16) {
             break;
         }
         assert_eq!(
-            pane.key(&press(KeyCode::Char('j'))),
+            pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
             DashboardAction::Redraw
         );
     }
-    assert_eq!(pane.key(&press(KeyCode::Enter)), DashboardAction::Redraw);
     assert_eq!(
-        pane.key(&press(KeyCode::Char('g'))),
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('g')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     while pane.focused_section() != Section::Agents {
-        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+        assert_eq!(
+            pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
     }
 }
 
@@ -1746,7 +1795,7 @@ fn wheel_over_a_wide_section_scrolls_only_that_section_and_leaves_the_cursor() {
     }
 
     assert_eq!(
-        pane.key(&press(KeyCode::Enter)),
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
         DashboardAction::Jump(view_jump(Machine::Local, 2, 10)),
         "Enter opens worker-00, where the cursor stayed"
     );
@@ -1755,7 +1804,7 @@ fn wheel_over_a_wide_section_scrolls_only_that_section_and_leaves_the_cursor() {
 
     wheel(&mut pane, MouseEventKind::ScrollDown, 10, 12);
     assert_eq!(
-        pane.key(&press(KeyCode::Char('j'))),
+        pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     let moved = screen(&mut pane, 120, 40);
@@ -1796,7 +1845,7 @@ fn wheel_over_the_narrow_layout_scrolls_the_whole_board() {
     assert!(top[1].contains("Needs you"), "{}", top.join("\n"));
 
     assert_eq!(
-        pane.key(&press(KeyCode::Char('j'))),
+        pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     let moved = screen(&mut pane, 80, 24);
@@ -1817,7 +1866,7 @@ fn a_key_that_cannot_move_the_cursor_still_brings_a_wheeled_board_back() {
     )));
     unfold_agents(&mut pane, 80, 24);
     assert_eq!(
-        pane.key(&press(KeyCode::Char('g'))),
+        pane.key(&press(KeyCode::Char('g')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     let top = screen(&mut pane, 80, 24);
@@ -1825,12 +1874,15 @@ fn a_key_that_cannot_move_the_cursor_still_brings_a_wheeled_board_back() {
     assert_ne!(screen(&mut pane, 80, 24), top);
 
     assert_eq!(
-        pane.key(&press(KeyCode::Char('k'))),
+        pane.key(&press(KeyCode::Char('k')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw,
         "k cannot move above the first row, yet it brings the held board back"
     );
     assert_eq!(screen(&mut pane, 80, 24), top);
-    assert_eq!(pane.key(&press(KeyCode::Char('k'))), DashboardAction::None);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('k')), SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
 }
 
 #[test]
@@ -1964,7 +2016,10 @@ fn asked_rows_jump_to_orchestrator_resolve_with_r_and_show_action_in_narrow_layo
     let mut pane = DashboardPane::default();
     pane.show(Arc::new(fixture));
 
-    assert_eq!(pane.key(&press(KeyCode::Char('r'))), DashboardAction::None);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('r')), SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
     let wide = screen(&mut pane, 120, 40);
     assert!(
         wide[39].contains("r resolve"),
@@ -1974,14 +2029,20 @@ fn asked_rows_jump_to_orchestrator_resolve_with_r_and_show_action_in_narrow_layo
 
     let repeat =
         KeyEvent::new_with_kind(KeyCode::Char('r'), KeyModifiers::NONE, KeyEventKind::Repeat);
-    assert_eq!(pane.key(&repeat), DashboardAction::None);
-    assert_eq!(pane.key(&press(KeyCode::Char('d'))), DashboardAction::None);
     assert_eq!(
-        pane.key(&press(KeyCode::Enter)),
+        pane.key(&repeat, SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('d')), SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
         DashboardAction::Jump(target_jump)
     );
     assert_eq!(
-        pane.key(&press(KeyCode::Char('r'))),
+        pane.key(&press(KeyCode::Char('r')), SingleKeyShortcuts::Enabled),
         DashboardAction::ResolveNeed(NeedTarget {
             on: Machine::Local,
             id: NonZeroU32::new(9).unwrap(),
@@ -1989,10 +2050,13 @@ fn asked_rows_jump_to_orchestrator_resolve_with_r_and_show_action_in_narrow_layo
     );
 
     assert_eq!(
-        pane.key(&press(KeyCode::Char('j'))),
+        pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
-    assert_eq!(pane.key(&press(KeyCode::Char('r'))), DashboardAction::None);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('r')), SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
     let after_move = screen(&mut pane, 120, 40);
     assert!(
         !after_move[39].contains("r resolve"),
@@ -2001,7 +2065,7 @@ fn asked_rows_jump_to_orchestrator_resolve_with_r_and_show_action_in_narrow_layo
     );
 
     assert_eq!(
-        pane.key(&press(KeyCode::Char('k'))),
+        pane.key(&press(KeyCode::Char('k')), SingleKeyShortcuts::Enabled),
         DashboardAction::Redraw
     );
     let narrow = screen(&mut pane, 80, 24).join("\n");
@@ -2030,18 +2094,24 @@ fn resolve_follows_a_need_across_refreshes_and_requires_a_visible_selection() {
         id: NonZeroU32::new(2).unwrap(),
     });
     screen(&mut pane, 80, 12);
-    assert_eq!(pane.key(&press(KeyCode::Down)), DashboardAction::Redraw);
-    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    assert_eq!(
+        pane.key(&press(KeyCode::Down), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&resolve, SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
     screen(&mut pane, 80, 12);
-    assert_eq!(pane.key(&resolve), second);
+    assert_eq!(pane.key(&resolve, SingleKeyShortcuts::Enabled), second);
 
     board.machines[0].0.asks.remove(0);
     board.machines[0].0.asks[0].jump = view_jump(Machine::Local, 20, 22);
     pane.show(Arc::new(board.clone()));
     screen(&mut pane, 80, 12);
-    assert_eq!(pane.key(&resolve), second);
+    assert_eq!(pane.key(&resolve, SingleKeyShortcuts::Enabled), second);
     assert_eq!(
-        pane.key(&press(KeyCode::Enter)),
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
         DashboardAction::Jump(view_jump(Machine::Local, 20, 22))
     );
     screen(&mut pane, 80, 8);
@@ -2049,24 +2119,36 @@ fn resolve_follows_a_need_across_refreshes_and_requires_a_visible_selection() {
     let scrolled = screen(&mut pane, 80, 8);
     assert!(!scrolled.join("\n").contains("request 2"));
     assert!(!scrolled.join("\n").contains("r resolve"), "{scrolled:?}");
-    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    assert_eq!(
+        pane.key(&resolve, SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
 
-    assert_eq!(pane.key(&press(KeyCode::Home)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::Home), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
     screen(&mut pane, 80, 12);
-    assert_eq!(pane.key(&resolve), second);
+    assert_eq!(pane.key(&resolve, SingleKeyShortcuts::Enabled), second);
     board.machines[0].0.asks.remove(0);
     pane.show(Arc::new(board));
-    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    assert_eq!(
+        pane.key(&resolve, SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
     screen(&mut pane, 80, 12);
     assert_eq!(
-        pane.key(&resolve),
+        pane.key(&resolve, SingleKeyShortcuts::Enabled),
         DashboardAction::ResolveNeed(NeedTarget {
             on: Machine::Local,
             id: NonZeroU32::new(3).unwrap(),
         })
     );
     screen_buffer(&mut pane, 80, 12, false);
-    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    assert_eq!(
+        pane.key(&resolve, SingleKeyShortcuts::Enabled),
+        DashboardAction::None
+    );
 }
 
 #[test]
@@ -2193,4 +2275,79 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
     let projected = crate::projected::Projected::adapted(&host).unwrap();
     let work = Work::of(&host, &projected, "here");
     assert_eq!(work.machines[0].asks[1].jump, Jump::Machine(Machine::Local));
+}
+
+#[test]
+fn dashboard_respects_single_key_shortcuts_modes() {
+    let mut fixture = mock_fixture();
+    let target_jump = Jump::View {
+        on: Machine::Local,
+        worktree: WorktreeId::of(70).unwrap(),
+        view: ViewId::of(71).unwrap(),
+    };
+    fixture.machines[0].0.asks.push(AskLine {
+        id: NonZeroU32::new(9).unwrap(),
+        project: "elo".to_owned(),
+        what: "token expired".to_owned(),
+        action: "gh auth login".to_owned(),
+        since: Some(wall() - Duration::from_secs(3600)),
+        jump: target_jump.clone(),
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(fixture));
+    let _ = screen(&mut pane, 120, 40);
+
+    for ch in ['j', 'k', 'g', 'G', 'r'] {
+        assert_eq!(
+            pane.key(&press(KeyCode::Char(ch)), SingleKeyShortcuts::Disabled),
+            DashboardAction::None,
+            "bare {ch} suppressed in Disabled mode"
+        );
+        assert_eq!(
+            pane.key(&press(KeyCode::Char(ch)), SingleKeyShortcuts::Alt),
+            DashboardAction::None,
+            "bare {ch} suppressed in Alt mode"
+        );
+    }
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+            SingleKeyShortcuts::Alt
+        ),
+        DashboardAction::None,
+        "Alt+r stays free for dictation"
+    );
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('R'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            SingleKeyShortcuts::Alt
+        ),
+        DashboardAction::ResolveNeed(NeedTarget {
+            on: Machine::Local,
+            id: NonZeroU32::new(9).unwrap(),
+        })
+    );
+    assert_eq!(
+        pane.key(
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT),
+            SingleKeyShortcuts::Alt
+        ),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Up), SingleKeyShortcuts::Disabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Disabled),
+        DashboardAction::Jump(target_jump)
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Disabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::BackTab), SingleKeyShortcuts::Disabled),
+        DashboardAction::Redraw
+    );
 }

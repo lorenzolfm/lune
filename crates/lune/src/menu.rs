@@ -791,6 +791,38 @@ pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifier
 
 const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
 
+pub(crate) const PANE_ALT_REMAPS: [(char, char); 2] = [('r', 'R'), ('u', 'z')];
+
+pub(crate) fn pane_shortcut_char(key: &KeyEvent, mode: SingleKeyShortcuts) -> Option<char> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    let KeyCode::Char(mut character) = key.code else {
+        return None;
+    };
+    let allow_shift = !character.is_ascii_lowercase();
+    let modifiers = if allow_shift {
+        key.modifiers.difference(KeyModifiers::SHIFT)
+    } else {
+        key.modifiers
+    };
+    if modifiers != shortcut_modifiers(mode)? {
+        return None;
+    }
+    if mode == SingleKeyShortcuts::Alt {
+        for (plain, alternate) in PANE_ALT_REMAPS {
+            if character == plain {
+                return None;
+            }
+            if character == alternate {
+                character = plain;
+                break;
+            }
+        }
+    }
+    Some(character)
+}
+
 #[must_use]
 pub fn filter_clear_hint(mode: SingleKeyShortcuts) -> String {
     match mode {
@@ -836,7 +868,9 @@ impl BareKey {
                     break;
                 }
             }
-            Top::of(character)?;
+            if Top::of(character).is_none() && character != CLEAR_LEFT_ORDERS {
+                return None;
+            }
         }
         Some(Self {
             code: KeyCode::Char(character),
@@ -6843,7 +6877,11 @@ const _: () = {
     }
 };
 
-fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+fn format_single_key_label(
+    label: Label,
+    keys: SingleKeyShortcuts,
+    remaps: &[(char, char)],
+) -> String {
     match (label, keys) {
         (Label::Key(KeyCode::Char(' '), KeyModifiers::NONE), _) => label.to_string(),
         (
@@ -6853,20 +6891,44 @@ fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
             SingleKeyShortcuts::Disabled,
         ) => "off".to_owned(),
         (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
-            let key = ALT_REMAPS
-                .into_iter()
+            let key = remaps
+                .iter()
+                .copied()
                 .find_map(|(plain, alternate)| (c == plain).then_some(alternate))
                 .unwrap_or(c);
             format!("Alt {key}")
         }
         (Label::Two(first, second), SingleKeyShortcuts::Alt) => {
+            let first = remaps
+                .iter()
+                .copied()
+                .find_map(|(plain, alternate)| (first.get() == plain).then_some(alternate))
+                .unwrap_or(first.get());
+            let second = remaps
+                .iter()
+                .copied()
+                .find_map(|(plain, alternate)| (second.get() == plain).then_some(alternate))
+                .unwrap_or(second.get());
             format!("Alt {first} / Alt {second}")
         }
         (Label::Chord(first, second), SingleKeyShortcuts::Alt) => {
+            let first = remaps
+                .iter()
+                .copied()
+                .find_map(|(plain, alternate)| (first.get() == plain).then_some(alternate))
+                .unwrap_or(first.get());
             format!("Alt {first} {second}")
         }
         _ => label.to_string(),
     }
+}
+
+pub(crate) fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    format_single_key_label(label, keys, &ALT_REMAPS)
+}
+
+fn pane_single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    format_single_key_label(label, keys, &PANE_ALT_REMAPS)
 }
 
 impl AllKeys {
@@ -6881,6 +6943,13 @@ impl AllKeys {
         let named_normal = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: single_key_label(*label, keys),
+                does: (*does).to_owned(),
+            };
+            entries.iter().map(row).collect()
+        };
+        let named_pane = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
+            let row = |(label, does): &(Label, &str)| KeysRow {
+                keys: pane_single_key_label(*label, keys),
                 does: (*does).to_owned(),
             };
             entries.iter().map(row).collect()
@@ -6934,9 +7003,9 @@ impl AllKeys {
             chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
-        let visual = named(&VISUAL_KEYS);
-        let review = named(&REVIEW_KEYS);
-        let dashboard = named(&DASHBOARD_KEYS);
+        let visual = named_pane(&VISUAL_KEYS);
+        let review = named_pane(&REVIEW_KEYS);
+        let dashboard = named_pane(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
@@ -12052,6 +12121,162 @@ mod tests {
         assert!(alt.contains("Alt m"), "{alt}");
         assert!(alt.contains("Alt 1"), "{alt}");
         assert!(alt.contains("Alt ?"), "{alt}");
+        assert!(alt.contains("Alt h / Alt l"), "{alt}");
+        assert!(alt.contains("Alt g t"), "{alt}");
+        assert!(alt.contains("Alt g T"), "{alt}");
+        assert!(alt.contains("Alt ) / Alt ("), "{alt}");
+        assert!(alt.contains("Alt F"), "{alt}");
+        assert!(alt.contains("Alt R"), "{alt}");
+
+        let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
+        for group_name in ["Visual", "Review", "Dashboard"] {
+            let rows = &disabled_groups
+                .iter()
+                .find(|(name, _)| *name == group_name)
+                .expect("group exists")
+                .1;
+            assert!(
+                rows.iter().any(|row| row.keys == "off"),
+                "{group_name} shows off in Disabled mode"
+            );
+            for row in rows {
+                let is_single_char = row.keys.chars().count() == 1;
+                assert!(
+                    !is_single_char,
+                    "{group_name} must not show bare char key {:?} in Disabled mode",
+                    row.keys
+                );
+            }
+        }
+        let alt_groups = AllKeys::groups(SingleKeyShortcuts::Alt);
+        let dashboard_rows = &alt_groups
+            .iter()
+            .find(|(name, _)| *name == "Dashboard")
+            .expect("Dashboard group exists")
+            .1;
+        assert!(
+            dashboard_rows
+                .iter()
+                .any(|row| row.keys == "Alt R" && row.does == "Resolve open need"),
+            "Dashboard Resolve open need remaps to Alt R in Alt mode"
+        );
+    }
+
+    #[test]
+    fn pane_shortcut_char_enforces_mode_and_remaps_voice_collisions() {
+        let press = KeyEvent::new;
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert_eq!(
+            pane_shortcut_char(&release, SingleKeyShortcuts::Enabled),
+            None
+        );
+
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('j'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled
+            ),
+            Some('j')
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('j'), KeyModifiers::SHIFT),
+                SingleKeyShortcuts::Enabled
+            ),
+            None
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                SingleKeyShortcuts::Enabled
+            ),
+            Some('G')
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                SingleKeyShortcuts::Enabled
+            ),
+            None
+        );
+
+        for c in ['j', 'G', 'r', 'u', '?', 'R', 'z'] {
+            assert_eq!(
+                pane_shortcut_char(
+                    &press(KeyCode::Char(c), KeyModifiers::NONE),
+                    SingleKeyShortcuts::Disabled
+                ),
+                None
+            );
+            assert_eq!(
+                pane_shortcut_char(
+                    &press(KeyCode::Char(c), KeyModifiers::ALT),
+                    SingleKeyShortcuts::Disabled
+                ),
+                None
+            );
+        }
+
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('j'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Alt
+            ),
+            None
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('j'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            Some('j')
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('G'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                SingleKeyShortcuts::Alt
+            ),
+            Some('G')
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('r'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            None
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('R'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                SingleKeyShortcuts::Alt
+            ),
+            Some('r')
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('R'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            Some('r')
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('u'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            None
+        );
+        assert_eq!(
+            pane_shortcut_char(
+                &press(KeyCode::Char('z'), KeyModifiers::ALT),
+                SingleKeyShortcuts::Alt
+            ),
+            Some('u')
+        );
     }
 
     #[test]

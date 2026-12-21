@@ -7,6 +7,7 @@ mod tests;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
@@ -283,7 +284,12 @@ impl Nav {
         }
     }
 
-    fn navigate(&mut self, key: &KeyEvent, loaded: &mut LoadedBoard) -> DashboardAction {
+    fn navigate(
+        &mut self,
+        key: &KeyEvent,
+        loaded: &mut LoadedBoard,
+        shortcuts: SingleKeyShortcuts,
+    ) -> DashboardAction {
         let mode = self.last_area.map_or(LayoutMode::Wide, layout_mode);
         let cur_sec = self.focused;
         let cur_idx = cur_sec.index();
@@ -294,8 +300,11 @@ impl Nav {
         let cur_last = cur_len.saturating_sub(1);
         self.rows[cur_idx] = self.rows[cur_idx].min(cur_last);
 
-        match key.code {
-            KeyCode::Tab => {
+        let bare = key.modifiers.is_empty();
+        let bare_or_shift = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+        let shortcut = crate::menu::pane_shortcut_char(key, shortcuts);
+        match (key.code, shortcut) {
+            (KeyCode::Tab, _) if bare_or_shift => {
                 self.focused = if key.modifiers.contains(KeyModifiers::SHIFT) {
                     cur_sec.prev()
                 } else {
@@ -305,13 +314,13 @@ impl Nav {
                 self.sync_chosen(loaded);
                 DashboardAction::Redraw
             }
-            KeyCode::BackTab => {
+            (KeyCode::BackTab, _) if bare_or_shift => {
                 self.focused = cur_sec.prev();
                 self.rows[self.focused.index()] = 0;
                 self.sync_chosen(loaded);
                 DashboardAction::Redraw
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            (KeyCode::Down, _) if bare => {
                 if self.rows[cur_idx] < cur_last {
                     self.rows[cur_idx] += 1;
                     self.sync_chosen(loaded);
@@ -325,7 +334,21 @@ impl Nav {
                     DashboardAction::None
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            (_, Some('j')) => {
+                if self.rows[cur_idx] < cur_last {
+                    self.rows[cur_idx] += 1;
+                    self.sync_chosen(loaded);
+                    DashboardAction::Redraw
+                } else if cur_sec != Section::Machines {
+                    self.focused = cur_sec.next();
+                    self.rows[self.focused.index()] = 0;
+                    self.sync_chosen(loaded);
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            (KeyCode::Up, _) if bare => {
                 if self.rows[cur_idx] > 0 {
                     self.rows[cur_idx] -= 1;
                     self.sync_chosen(loaded);
@@ -341,7 +364,23 @@ impl Nav {
                     DashboardAction::None
                 }
             }
-            KeyCode::Char('g') | KeyCode::Home => {
+            (_, Some('k')) => {
+                if self.rows[cur_idx] > 0 {
+                    self.rows[cur_idx] -= 1;
+                    self.sync_chosen(loaded);
+                    DashboardAction::Redraw
+                } else if cur_sec != Section::NeedsYou {
+                    self.focused = cur_sec.prev();
+                    let prev_idx = self.focused.index();
+                    let plans = loaded.sections(self);
+                    self.rows[prev_idx] = plans[prev_idx].rows().len().saturating_sub(1);
+                    self.sync_chosen_in(plans);
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            (KeyCode::Home, _) if bare => {
                 if self.focused == Section::NeedsYou
                     && self.rows[0] == 0
                     && self.box_scroll[0].top() == 0
@@ -356,7 +395,22 @@ impl Nav {
                 self.sync_chosen(loaded);
                 DashboardAction::Redraw
             }
-            KeyCode::Char('G') | KeyCode::End => {
+            (_, Some('g')) => {
+                if self.focused == Section::NeedsYou
+                    && self.rows[0] == 0
+                    && self.box_scroll[0].top() == 0
+                    && self.narrow_scroll.top() == 0
+                {
+                    return DashboardAction::None;
+                }
+                self.focused = Section::NeedsYou;
+                self.rows[0] = 0;
+                self.box_scroll[0] = Scroll::default();
+                self.narrow_scroll = Scroll::default();
+                self.sync_chosen(loaded);
+                DashboardAction::Redraw
+            }
+            (KeyCode::End, _) if bare => {
                 let prev_focus = self.focused;
                 let prev_row = self.rows[Section::Machines.index()];
                 self.focused = Section::Machines;
@@ -372,7 +426,23 @@ impl Nav {
                 self.sync_chosen_in(plans);
                 DashboardAction::Redraw
             }
-            KeyCode::PageDown => {
+            (_, Some('G')) => {
+                let prev_focus = self.focused;
+                let prev_row = self.rows[Section::Machines.index()];
+                self.focused = Section::Machines;
+                let plans = loaded.sections(self);
+                let last = plans[Section::Machines.index()]
+                    .rows()
+                    .len()
+                    .saturating_sub(1);
+                if prev_focus == Section::Machines && prev_row == last {
+                    return DashboardAction::None;
+                }
+                self.rows[Section::Machines.index()] = last;
+                self.sync_chosen_in(plans);
+                DashboardAction::Redraw
+            }
+            (KeyCode::PageDown, _) if bare => {
                 let page = cur_viewport.max(1);
                 if self.rows[cur_idx] < cur_last {
                     self.rows[cur_idx] = (self.rows[cur_idx] + page).min(cur_last);
@@ -387,7 +457,7 @@ impl Nav {
                     DashboardAction::None
                 }
             }
-            KeyCode::PageUp => {
+            (KeyCode::PageUp, _) if bare => {
                 let page = cur_viewport.max(1);
                 if self.rows[cur_idx] > 0 {
                     self.rows[cur_idx] = self.rows[cur_idx].saturating_sub(page);
@@ -404,7 +474,7 @@ impl Nav {
                     DashboardAction::None
                 }
             }
-            KeyCode::Enter => {
+            (KeyCode::Enter, _) if bare => {
                 let kind = loaded.sections(self)[cur_idx]
                     .rows()
                     .get(self.rows[cur_idx])
@@ -421,7 +491,7 @@ impl Nav {
                     Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
             }
-            KeyCode::Char('r') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+            (_, Some('r')) if key.kind == KeyEventKind::Press => {
                 let Some(target) = &self.visible_need else {
                     return DashboardAction::None;
                 };
@@ -452,19 +522,22 @@ impl PartialEq for DashboardPane {
     }
 }
 
-const fn navigates(code: KeyCode) -> bool {
-    matches!(
-        code,
-        KeyCode::Tab
-            | KeyCode::BackTab
-            | KeyCode::Char('j' | 'k' | 'g' | 'G')
-            | KeyCode::Down
-            | KeyCode::Up
-            | KeyCode::Home
-            | KeyCode::End
-            | KeyCode::PageDown
-            | KeyCode::PageUp
-    )
+fn navigates(key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> bool {
+    let bare = key.modifiers.is_empty();
+    let bare_or_shift = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+    match key.code {
+        KeyCode::Tab | KeyCode::BackTab => bare_or_shift,
+        KeyCode::Down
+        | KeyCode::Up
+        | KeyCode::Home
+        | KeyCode::End
+        | KeyCode::PageDown
+        | KeyCode::PageUp => bare,
+        _ => matches!(
+            crate::menu::pane_shortcut_char(key, shortcuts),
+            Some('j' | 'k' | 'g' | 'G')
+        ),
+    }
 }
 
 impl Eq for DashboardPane {}
@@ -532,20 +605,17 @@ impl DashboardPane {
     }
 
     #[must_use]
-    pub fn key(&mut self, key: &KeyEvent) -> DashboardAction {
+    pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> DashboardAction {
         if key.kind == KeyEventKind::Release {
-            return DashboardAction::None;
-        }
-        if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return DashboardAction::None;
         }
         let Some(loaded) = &mut self.loaded else {
             return DashboardAction::None;
         };
-        let action = self.nav.navigate(key, loaded);
+        let action = self.nav.navigate(key, loaded, shortcuts);
         let follows = match action {
             DashboardAction::Redraw => true,
-            DashboardAction::None => navigates(key.code),
+            DashboardAction::None => navigates(key, shortcuts),
             DashboardAction::Jump(_) | DashboardAction::ResolveNeed(_) => false,
         };
         if !follows {

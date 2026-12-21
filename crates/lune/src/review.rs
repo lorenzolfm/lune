@@ -29,12 +29,14 @@ use lune_protocol::diff::ReadDiff;
 use lune_protocol::said::Said;
 use luned::api::ReadDiffResponse;
 use luned::flows::review_store::UpdateOutcome;
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
+use crate::menu;
 use crate::moonlight;
 use crate::review_findings::{
     COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, DraftEditor,
@@ -849,10 +851,15 @@ impl ReviewPane {
 
     #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent) -> ReviewAction {
-        self.key_with_capacity(key, true)
+        self.key_with_capacity(key, true, SingleKeyShortcuts::Enabled)
     }
 
-    pub fn key_with_capacity(&mut self, key: &KeyEvent, has_capacity: bool) -> ReviewAction {
+    pub fn key_with_capacity(
+        &mut self,
+        key: &KeyEvent,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
         if key.kind == KeyEventKind::Release {
             return ReviewAction::None;
         }
@@ -868,16 +875,16 @@ impl ReviewPane {
             return self.search_key(key, body);
         }
         let bare = key.modifiers.is_empty();
-        let shift = key.modifiers == KeyModifiers::SHIFT;
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        if bare && key.code == KeyCode::Char('r') {
+        let shortcut = menu::pane_shortcut_char(key, shortcuts);
+        if shortcut == Some('r') {
             return ReviewAction::Reload;
         }
         let viewport = usize::from(body.height).max(1);
         let half_page = viewport.div_ceil(2);
         let last_area = self.last_area;
 
-        if key.code == KeyCode::Char('C') && (bare || shift) {
+        if shortcut == Some('C') {
             self.local_editor = CommentDialog::browse(&self.local_comments);
             return ReviewAction::None;
         }
@@ -886,21 +893,21 @@ impl ReviewPane {
             PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused() && !viewer.is_selecting()
         );
         if in_diff {
-            match key.code {
-                KeyCode::Char('F') if shift || bare => {
+            match (key.code, shortcut) {
+                (_, Some('F')) => {
                     return ReviewAction::OpenFindings {
                         selected: self.current_finding_id(),
                     };
                 }
-                KeyCode::Char(')') if shift || bare => {
+                (_, Some(')')) => {
                     self.step_finding(StepDirection::Next, body);
                     return ReviewAction::None;
                 }
-                KeyCode::Char('(') if shift || bare => {
+                (_, Some('(')) => {
                     self.step_finding(StepDirection::Prev, body);
                     return ReviewAction::None;
                 }
-                KeyCode::Char('i') if bare => {
+                (_, Some('i')) => {
                     if self.current_finding_id().is_some() {
                         return self.open_edit_for_current();
                     }
@@ -909,18 +916,21 @@ impl ReviewPane {
                     }
                     return self.open_edit_for_current();
                 }
-                KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                (KeyCode::Delete | KeyCode::Backspace, _)
                     if bare && key.kind == KeyEventKind::Press =>
                 {
                     return self.delete_local_comment_at_cursor(body);
                 }
-                KeyCode::Char('u') if bare && key.kind == KeyEventKind::Press => {
+                (_, Some('d')) if key.kind == KeyEventKind::Press => {
+                    return self.delete_local_comment_at_cursor(body);
+                }
+                (_, Some('u')) if key.kind == KeyEventKind::Press => {
                     return self.undo_delete_local_comment(body, has_capacity);
                 }
-                KeyCode::Char('x') if bare => {
+                (_, Some('x')) => {
                     return self.toggle_pick_for_current();
                 }
-                KeyCode::Char('a') if bare => {
+                (_, Some('a')) => {
                     return self.act_on_picked();
                 }
                 _ => {}
@@ -932,11 +942,11 @@ impl ReviewPane {
             PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused()
         );
         if can_comment {
-            match key.code {
-                KeyCode::Char('c') if bare => {
+            match shortcut {
+                Some('c') => {
                     return self.open_new_local_comment_editor();
                 }
-                KeyCode::Char('S') if (shift || bare) && key.kind == KeyEventKind::Press => {
+                Some('S') if key.kind == KeyEventKind::Press => {
                     return self.send_local_comments();
                 }
                 _ => {}
@@ -949,109 +959,124 @@ impl ReviewPane {
         let mut geometry_changed = false;
         let mut cursor_moved = false;
         match viewer.focus() {
-            ViewerFocus::Tree => match key.code {
-                KeyCode::Char('j') | KeyCode::Down if bare => viewer.move_down(1, viewport),
-                KeyCode::Char('k') | KeyCode::Up if bare => viewer.move_up(1, viewport),
-                KeyCode::Char('d') if ctrl => viewer.move_down(half_page, viewport),
-                KeyCode::Char('u') if ctrl => viewer.move_up(half_page, viewport),
-                KeyCode::PageDown if bare => viewer.move_down(viewport, viewport),
-                KeyCode::PageUp if bare => viewer.move_up(viewport, viewport),
-                KeyCode::Char('g') | KeyCode::Home if bare => viewer.top(viewport),
-                KeyCode::Char('G') if shift || bare => viewer.bottom(viewport),
-                KeyCode::End if bare => viewer.bottom(viewport),
-                KeyCode::Char('f') if bare => {
+            ViewerFocus::Tree => match (key.code, shortcut) {
+                (KeyCode::Down, _) if bare => viewer.move_down(1, viewport),
+                (_, Some('j')) => viewer.move_down(1, viewport),
+                (KeyCode::Up, _) if bare => viewer.move_up(1, viewport),
+                (_, Some('k')) => viewer.move_up(1, viewport),
+                (KeyCode::Char('d'), _) if ctrl => viewer.move_down(half_page, viewport),
+                (KeyCode::Char('u'), _) if ctrl => viewer.move_up(half_page, viewport),
+                (KeyCode::PageDown, _) if bare => viewer.move_down(viewport, viewport),
+                (KeyCode::PageUp, _) if bare => viewer.move_up(viewport, viewport),
+                (KeyCode::Home, _) if bare => viewer.top(viewport),
+                (_, Some('g')) => viewer.top(viewport),
+                (KeyCode::End, _) if bare => viewer.bottom(viewport),
+                (_, Some('G')) => viewer.bottom(viewport),
+                (_, Some('f')) => {
                     viewer.toggle_sidebar();
                     geometry_changed = true;
                 }
-                KeyCode::Tab if bare => {
+                (KeyCode::Tab, _) if bare => {
                     viewer.toggle_focus(can_show_tree);
                     geometry_changed = true;
                 }
-                KeyCode::Char('m') if bare => viewer.toggle_viewed(),
-                KeyCode::Enter if bare => {
+                (_, Some('m')) => viewer.toggle_viewed(),
+                (KeyCode::Enter, _) if bare => {
                     viewer.activate_tree_entry(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Esc if bare => viewer.unfocus_sidebar(),
+                (KeyCode::Esc, _) if bare => viewer.unfocus_sidebar(),
                 _ => {}
             },
-            ViewerFocus::Diff { .. } => match key.code {
-                KeyCode::Char('j') | KeyCode::Down if bare => {
+            ViewerFocus::Diff { .. } => match (key.code, shortcut) {
+                (KeyCode::Down, _) if bare => {
                     viewer.move_down(1, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('k') | KeyCode::Up if bare => {
+                (_, Some('j')) => {
+                    viewer.move_down(1, viewport);
+                    cursor_moved = true;
+                }
+                (KeyCode::Up, _) if bare => {
                     viewer.move_up(1, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('d') if ctrl => {
+                (_, Some('k')) => {
+                    viewer.move_up(1, viewport);
+                    cursor_moved = true;
+                }
+                (KeyCode::Char('d'), _) if ctrl => {
                     viewer.move_down(half_page, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('u') if ctrl => {
+                (KeyCode::Char('u'), _) if ctrl => {
                     viewer.move_up(half_page, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::PageDown if bare => {
+                (KeyCode::PageDown, _) if bare => {
                     viewer.move_down(viewport, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::PageUp if bare => {
+                (KeyCode::PageUp, _) if bare => {
                     viewer.move_up(viewport, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('g') | KeyCode::Home if bare => {
+                (KeyCode::Home, _) if bare => {
                     viewer.top(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('G') if shift || bare => {
+                (_, Some('g')) => {
+                    viewer.top(viewport);
+                    cursor_moved = true;
+                }
+                (KeyCode::End, _) if bare => {
                     viewer.bottom(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::End if bare => {
+                (_, Some('G')) => {
                     viewer.bottom(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char(']') if bare => {
+                (_, Some(']')) => {
                     viewer.next_hunk(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('[') if bare => {
+                (_, Some('[')) => {
                     viewer.prev_hunk(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('}') if shift || bare => {
+                (_, Some('}')) => {
                     viewer.next_file(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('{') if shift || bare => {
+                (_, Some('{')) => {
                     viewer.prev_file(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('s') if bare => {
+                (_, Some('s')) => {
                     viewer.toggle_layout(body.width);
                     cursor_moved = true;
                 }
-                KeyCode::Char('f') if bare => {
+                (_, Some('f')) => {
                     viewer.toggle_sidebar();
                     geometry_changed = true;
                 }
-                KeyCode::Tab if bare => {
+                (KeyCode::Tab, _) if bare => {
                     viewer.toggle_focus(can_show_tree);
                     geometry_changed = true;
                 }
-                KeyCode::Char('m') if bare => viewer.toggle_viewed(),
-                KeyCode::Char('v') if bare => viewer.toggle_select(),
-                KeyCode::Char('/') if bare => viewer.start_search(),
-                KeyCode::Char('n') if bare => {
+                (_, Some('m')) => viewer.toggle_viewed(),
+                (_, Some('v')) => viewer.toggle_select(),
+                (_, Some('/')) => viewer.start_search(),
+                (_, Some('n')) => {
                     viewer.search_next(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('N') if shift || bare => {
+                (_, Some('N')) => {
                     viewer.search_prev(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Esc if bare => {
+                (KeyCode::Esc, _) if bare => {
                     if viewer.is_selecting() {
                         viewer.clear_select();
                     } else if viewer.committed_search().is_some() {
@@ -1060,12 +1085,12 @@ impl ReviewPane {
                         state.selected_finding = None;
                     }
                 }
-                KeyCode::Char('e') if bare => {
+                (_, Some('e')) => {
                     if let Some(excerpt) = viewer.selected_excerpt() {
                         return ReviewAction::Explain(excerpt);
                     }
                 }
-                KeyCode::Char('?') if shift || bare => {
+                (_, Some('?')) => {
                     if let Some(excerpt) = viewer.selected_excerpt() {
                         return ReviewAction::Ask(excerpt);
                     }
@@ -6475,5 +6500,161 @@ diff --git a/src/sample.rs b/src/sample.rs
             "active viewed filename should promote to TEXT on LIFTED"
         );
         moonlight::assert_buffer_contrast(&viewed_buf, "review active viewed file tree row");
+    }
+
+    #[test]
+    fn review_pane_respects_single_key_shortcuts_modes_and_preserves_search_and_editor() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        let area = Rect::new(0, 0, 110, 12);
+        pane.draw(&mut Buffer::empty(area), area, true, None);
+
+        for ch in [
+            'r', 'C', 'F', ')', '(', 'i', 'd', 'u', 'x', 'a', 'c', 'S', 'j', 'k', 'g', 'G', 'f',
+            'm', ']', '[', '}', '{', 's', 'v', '/', 'n', 'N', 'e', '?',
+        ] {
+            let mods = if ch.is_ascii_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            let ev = KeyEvent::new(KeyCode::Char(ch), mods);
+            assert_eq!(
+                pane.key_with_capacity(&ev, true, SingleKeyShortcuts::Disabled),
+                ReviewAction::None,
+                "bare/shifted {ch} suppressed in Disabled mode"
+            );
+            assert_eq!(
+                pane.key_with_capacity(&ev, true, SingleKeyShortcuts::Alt),
+                ReviewAction::None,
+                "bare/shifted {ch} suppressed in Alt mode"
+            );
+        }
+        assert!(!pane.is_capturing_keys());
+        assert!(!pane.is_searching());
+
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('R'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::Reload
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('F'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::OpenFindings { selected: None }
+        );
+
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert!(pane.is_searching(), "Alt+/ starts search");
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Char('r')),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Esc),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert!(!pane.is_searching());
+
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Down),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Down),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert!(pane.is_capturing_keys(), "Alt+c opens local comment editor");
+        for ch in ['o', 'k'] {
+            assert_eq!(
+                pane.key_with_capacity(
+                    &KeyEvent::from(KeyCode::Char(ch)),
+                    true,
+                    SingleKeyShortcuts::Disabled
+                ),
+                ReviewAction::None
+            );
+        }
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert!(!pane.is_capturing_keys());
+        assert_eq!(pane.local_comments().len(), 1);
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Delete),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::Info(COMMENT_DELETED_NOTICE)
+        );
+        assert!(pane.local_comments().is_empty());
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(pane.local_comments().len(), 1);
     }
 }
