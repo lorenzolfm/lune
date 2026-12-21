@@ -83,11 +83,14 @@ impl FlowRow {
                 FlowStatus::Paused {
                     notice_dismissed: false,
                     ..
+                } | FlowStatus::Held {
+                    notice_dismissed: false,
                 }
             )
         {
             return Err(
-                "Dismiss notice is offered only while a paused flow's notice is shown".to_owned(),
+                "Dismiss notice is offered only while a paused or held flow's notice is shown"
+                    .to_owned(),
             );
         }
         let active_view = match said.active_view {
@@ -172,6 +175,7 @@ impl FlowRow {
             FlowStatus::Queued
             | FlowStatus::Running
             | FlowStatus::WaitingInteractive
+            | FlowStatus::Held { .. }
             | FlowStatus::ConfirmMerge
             | FlowStatus::Paused { .. }
             | FlowStatus::StoppingForTakeOver => false,
@@ -1645,6 +1649,51 @@ mod tests {
         let row = FlowRow::of_api(&stopping_take_over).unwrap();
         assert!(row.status.is_stopping_for_take_over());
         assert!(!row.status.is_taken_over());
+
+        let mut held = valid();
+        held.badge = "held".to_owned();
+        held.detail = Some("waiting for deploy".to_owned());
+        held.status = Some(api::flow_summary::Status::Held(api::FlowHeldStatus {
+            notice_dismissed: false,
+        }));
+        held.controls = vec![
+            api::FlowControl::Advance.into(),
+            api::FlowControl::DismissNotice.into(),
+            api::FlowControl::Abort.into(),
+        ];
+        let held_row = FlowRow::of_api(&held).unwrap();
+        assert_eq!(
+            held_row.status,
+            FlowStatus::Held {
+                notice_dismissed: false
+            }
+        );
+        assert!(held_row.status.needs_you());
+        assert!(!held_row.is_finished());
+        assert!(held_row.has_control(FlowControl::Advance));
+        assert!(held_row.has_control(FlowControl::DismissNotice));
+
+        let mut held_dismissed_bad = held.clone();
+        held_dismissed_bad.status = Some(api::flow_summary::Status::Held(api::FlowHeldStatus {
+            notice_dismissed: true,
+        }));
+        assert!(FlowRow::of_api(&held_dismissed_bad).is_err());
+
+        let mut held_dismissed = held;
+        held_dismissed.status = Some(api::flow_summary::Status::Held(api::FlowHeldStatus {
+            notice_dismissed: true,
+        }));
+        held_dismissed.controls = vec![
+            api::FlowControl::Advance.into(),
+            api::FlowControl::Abort.into(),
+        ];
+        let held_dismissed_row = FlowRow::of_api(&held_dismissed).unwrap();
+        assert!(held_dismissed_row.status.is_notice_dismissed());
+        assert!(!held_dismissed_row.status.needs_you());
+        assert_eq!(
+            held_dismissed_row.status.hue(),
+            lune_protocol::moonlight::Hue::Mute
+        );
 
         let mut bad_limits = valid();
         bad_limits.step_limits = Some(api::FlowStepLimits {

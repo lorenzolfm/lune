@@ -1914,6 +1914,41 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
 }
 
 #[test]
+fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
+    let held = |notice_dismissed| FlowLine {
+        harness: Some(Harness::ClaudeCode),
+        harness_next: None,
+        name: "default".to_owned(),
+        place: place("lune", "hold-land"),
+        step: StepAt::of(3, 3).unwrap(),
+        stage: "land".to_owned(),
+        badge: "held".to_owned(),
+        status: FlowStatus::Held { notice_dismissed },
+        detail: Some("waiting for deploy".to_owned()),
+        since: Some(wall() - Duration::from_secs(30)),
+        jump: wt_jump(Machine::Local, 1),
+    };
+
+    let board = board_single(Vec::new(), vec![held(false)], Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let wide = screen(&mut pane, 160, 32).join("\n");
+    assert!(
+        wide.contains("held before land: waiting for deploy"),
+        "{wide}"
+    );
+
+    let dismissed_board = board_single(Vec::new(), vec![held(true)], Vec::new());
+    pane.show(Arc::new(dismissed_board));
+    let dismissed_wide = screen(&mut pane, 160, 32).join("\n");
+    assert!(dismissed_wide.contains("1 held"), "{dismissed_wide}");
+    assert!(
+        dismissed_wide.contains("waiting for deploy"),
+        "{dismissed_wide}"
+    );
+}
+
+#[test]
 fn a_pending_harness_switch_outlasts_the_machine_name_on_a_narrow_row() {
     let mut fixture = mock_fixture();
     let machine = fixture.machines[0].0.name.clone();

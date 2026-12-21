@@ -211,7 +211,7 @@ extension Flow {
         switch state {
         case .merged, .readyToMerge, .reviewed: true
         case .queued, .running, .landing, .waitingForGithub, .waitingForAgentQuota,
-            .waitingInteractive, .confirmMerge, .paused:
+            .waitingInteractive, .held, .confirmMerge, .paused:
             false
         }
     }
@@ -219,7 +219,7 @@ extension Flow {
     var showsDetail: Bool {
         switch state {
         case .paused(let noticeDismissed): !noticeDismissed
-        case .confirmMerge, .queued, .waitingForGithub, .waitingForAgentQuota: true
+        case .held, .confirmMerge, .queued, .waitingForGithub, .waitingForAgentQuota: true
         case .running, .landing, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
