@@ -3174,19 +3174,37 @@ fn draw_with_comment_boxes(
             } => {
                 assert!(box_index < plan.boxes.len());
                 let rendered = &plan.boxes[box_index];
+                let row_area = Rect::new(area.x, y, area.width, 1);
                 match rendered.content {
                     BoxContent::Finding(finding_index) => {
                         if let Some(loaded) = loaded
                             && let Some(finding) = loaded.report.findings().get(finding_index)
                         {
                             let is_selected = selected_finding.is_some_and(|id| id == finding.id());
-                            draw_comment_box_line(
+                            let inactive_border_fg = if finding.is_terminal() {
+                                moonlight::GREEN
+                            } else if !finding.is_picked() {
+                                moonlight::MUTE
+                            } else {
+                                moonlight::BLUE
+                            };
+                            let body_fg = if finding.is_skipped() {
+                                moonlight::MUTE
+                            } else {
+                                moonlight::TEXT
+                            };
+                            draw_rounded_comment_box_line(
                                 buffer,
-                                Rect::new(area.x, y, area.width, 1),
-                                finding,
+                                row_area,
                                 rendered,
                                 line_index,
                                 is_selected && focused,
+                                CommentBoxStyle {
+                                    inactive_border_fg,
+                                    active_hint: " i edit · t tag · x skip ",
+                                    body_fg,
+                                },
+                                || finding_comment_box_header(finding, rendered.out_of_diff),
                             );
                         }
                     }
@@ -3198,13 +3216,18 @@ fn draw_with_comment_boxes(
                                     .get(comment_index)
                                     .and_then(|anchor| anchor.diff_row())
                                     == Some(viewer.cursor());
-                            draw_local_comment_box_line(
+                            draw_rounded_comment_box_line(
                                 buffer,
-                                Rect::new(area.x, y, area.width, 1),
-                                comment,
+                                row_area,
                                 rendered,
                                 line_index,
                                 active,
+                                CommentBoxStyle {
+                                    inactive_border_fg: moonlight::CYAN,
+                                    active_hint: " i edit · Del delete · C list · S send ",
+                                    body_fg: moonlight::TEXT,
+                                },
+                                || local_comment_box_header(comment, rendered.out_of_diff),
                             );
                         }
                     }
@@ -3458,13 +3481,90 @@ fn draw_unified_single_row(
     );
 }
 
-fn draw_comment_box_line(
+struct CommentBoxHeader {
+    title: String,
+    badges: Vec<(Cow<'static, str>, Color)>,
+}
+
+#[derive(Clone, Copy)]
+struct CommentBoxStyle {
+    inactive_border_fg: Color,
+    active_hint: &'static str,
+    body_fg: Color,
+}
+
+fn finding_comment_box_header(finding: &ReviewFinding, out_of_diff: bool) -> CommentBoxHeader {
+    let checkbox = if finding.is_terminal() {
+        "[✓]"
+    } else if finding.is_picked() {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    let mut title = format!(
+        " {checkbox} {} · {}",
+        finding.id(),
+        finding.location_label()
+    );
+    if finding.side() == DiffSide::Left {
+        title.push_str(" [LEFT]");
+    }
+    write!(title, " · {}", finding.skill()).expect("writing to String is infallible");
+    let mut badges = Vec::new();
+    if out_of_diff {
+        badges.push((Cow::Borrowed(" ⚠ line not in diff"), moonlight::YELLOW));
+    }
+    if finding.is_edited() {
+        badges.push((Cow::Borrowed(" [edited]"), moonlight::CYAN));
+    }
+    if let Some(sha) = finding.fixed_sha() {
+        badges.push((
+            Cow::Owned(format!(" [fixed in {}]", short_sha(sha))),
+            moonlight::GREEN,
+        ));
+    }
+    if let Some(reason) = finding.not_fixed_reason() {
+        badges.push((
+            Cow::Owned(format!(
+                " [not fixed: {}]",
+                sidebar::cut(reason.as_str(), 28)
+            )),
+            moonlight::YELLOW,
+        ));
+    }
+    if finding.is_posted() {
+        badges.push((Cow::Borrowed(" [posted]"), moonlight::GREEN));
+    }
+    if let Some(url) = finding.issue_url() {
+        badges.push((
+            Cow::Owned(format!(" [filed: {}]", url.issue_number())),
+            moonlight::GREEN,
+        ));
+    }
+    CommentBoxHeader { title, badges }
+}
+
+fn local_comment_box_header(comment: &InlineComment, out_of_diff: bool) -> CommentBoxHeader {
+    let title = format!(
+        " [note] {} · {}",
+        comment.id(),
+        comment.anchor().location_label()
+    );
+    let mut badges = Vec::new();
+    if out_of_diff {
+        badges.push((Cow::Borrowed(" ⚠ line not in diff"), moonlight::YELLOW));
+    }
+    CommentBoxHeader { title, badges }
+}
+
+fn draw_rounded_comment_box_line(
     buffer: &mut Buffer,
     row_area: Rect,
-    finding: &ReviewFinding,
     rendered: &RenderedBox,
     line_index: usize,
     active: bool,
+    style: CommentBoxStyle,
+    build_header: impl FnOnce() -> CommentBoxHeader,
 ) {
     assert!(line_index < rendered.height());
     if row_area.width < 6 {
@@ -3481,12 +3581,8 @@ fn draw_comment_box_line(
         ACCENT
     } else if rendered.out_of_diff {
         moonlight::YELLOW
-    } else if finding.is_terminal() {
-        moonlight::GREEN
-    } else if !finding.is_picked() {
-        moonlight::MUTE
     } else {
-        moonlight::BLUE
+        style.inactive_border_fg
     };
     let border_style = if active {
         Style::new()
@@ -3501,47 +3597,7 @@ fn draw_comment_box_line(
     let last_line = rendered.height().saturating_sub(1);
 
     if line_index == 0 {
-        let checkbox = if finding.is_terminal() {
-            "[✓]"
-        } else if finding.is_picked() {
-            "[x]"
-        } else {
-            "[ ]"
-        };
-        let mut title = format!(
-            " {checkbox} {} · {}",
-            finding.id(),
-            finding.location_label()
-        );
-        if finding.side() == DiffSide::Left {
-            title.push_str(" [LEFT]");
-        }
-        write!(title, " · {}", finding.skill()).expect("writing to String is infallible");
-        let mut badges: Vec<(String, Color)> = Vec::new();
-        if rendered.out_of_diff {
-            badges.push((" ⚠ line not in diff".to_owned(), moonlight::YELLOW));
-        }
-        if finding.is_edited() {
-            badges.push((" [edited]".to_owned(), moonlight::CYAN));
-        }
-        if let Some(sha) = finding.fixed_sha() {
-            badges.push((format!(" [fixed in {}]", short_sha(sha)), moonlight::GREEN));
-        }
-        if let Some(reason) = finding.not_fixed_reason() {
-            badges.push((
-                format!(" [not fixed: {}]", sidebar::cut(reason.as_str(), 28)),
-                moonlight::YELLOW,
-            ));
-        }
-        if finding.is_posted() {
-            badges.push((" [posted]".to_owned(), moonlight::GREEN));
-        }
-        if let Some(url) = finding.issue_url() {
-            badges.push((
-                format!(" [filed: {}]", url.issue_number()),
-                moonlight::GREEN,
-            ));
-        }
+        let CommentBoxHeader { title, badges } = build_header();
         let badges_width: usize = badges.iter().map(|(text, _)| text.width()).sum();
         let title_room = inner_width.saturating_sub(badges_width + 3);
         let shown_title = sidebar::cut(&title, title_room);
@@ -3569,138 +3625,9 @@ fn draw_comment_box_line(
             spans.push(Span::styled("─".repeat(fill_dashes), border_style));
         }
         spans.push(Span::styled("╮", border_style));
-        let line = Line::from(spans);
-        buffer.set_line(box_x, row_area.y, &line, box_w);
-    } else if line_index == last_line {
-        let hint = if active {
-            " i edit · t tag · x skip "
-        } else {
-            ""
-        };
-        let line = if !hint.is_empty() && inner_width >= hint.width() + 2 {
-            let right_dashes = inner_width.saturating_sub(hint.width() + 1);
-            Line::from(vec![
-                Span::styled("╰─", border_style),
-                Span::styled(hint, Style::new().fg(moonlight::MUTE).bg(bg)),
-                Span::styled("─".repeat(right_dashes), border_style),
-                Span::styled("╯", border_style),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("╰", border_style),
-                Span::styled("─".repeat(inner_width), border_style),
-                Span::styled("╯", border_style),
-            ])
-        };
-        buffer.set_line(box_x, row_area.y, &line, box_w);
-    } else {
-        let body_idx = line_index - 1;
-        let text = rendered.body_lines.get(body_idx).map_or("", String::as_str);
-        let text_room = inner_width.saturating_sub(2);
-        assert_eq!(text_room, comment_box_text_cols(row_area.width));
-        let shown = sidebar::cut(text, text_room);
-        let pad = text_room.saturating_sub(shown.width());
-        let text_fg = if finding.is_skipped() {
-            moonlight::MUTE
-        } else {
-            moonlight::TEXT
-        };
-        let line = Line::from(vec![
-            Span::styled("│ ", border_style),
-            Span::styled(shown, Style::new().fg(text_fg).bg(bg)),
-            Span::styled(" ".repeat(pad), Style::new().bg(bg)),
-            Span::styled(" │", border_style),
-        ]);
-        buffer.set_line(box_x, row_area.y, &line, box_w);
-    }
-}
-
-fn draw_local_comment_box_line(
-    buffer: &mut Buffer,
-    row_area: Rect,
-    comment: &InlineComment,
-    rendered: &RenderedBox,
-    line_index: usize,
-    active: bool,
-) {
-    assert!(line_index < rendered.height());
-    if row_area.width < 6 {
-        return;
-    }
-    let (box_x, box_w) = if row_area.width >= 8 {
-        (row_area.x + 1, row_area.width - 2)
-    } else {
-        (row_area.x, row_area.width)
-    };
-    let box_rect = Rect::new(box_x, row_area.y, box_w, 1);
-    let bg = moonlight::SURFACE;
-    let border_fg = if active {
-        ACCENT
-    } else if rendered.out_of_diff {
-        moonlight::YELLOW
-    } else {
-        moonlight::CYAN
-    };
-    let border_style = if active {
-        Style::new()
-            .fg(border_fg)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::new().fg(border_fg).bg(bg)
-    };
-    fill_row(buffer, box_rect, Style::new().bg(bg));
-    let inner_width = usize::from(box_w).saturating_sub(2);
-    let last_line = rendered.height().saturating_sub(1);
-
-    if line_index == 0 {
-        let title = format!(
-            " [note] {} · {}",
-            comment.id(),
-            comment.anchor().location_label()
-        );
-        let badge = if rendered.out_of_diff {
-            " ⚠ line not in diff"
-        } else {
-            ""
-        };
-        let badge_width = badge.width();
-        let title_room = inner_width.saturating_sub(badge_width + 3);
-        let shown_title = sidebar::cut(&title, title_room);
-        let used = 1 + shown_title.width() + badge_width + 1;
-        let fill_dashes = inner_width.saturating_sub(used);
-
-        let mut spans = vec![
-            Span::styled("╭─", border_style),
-            Span::styled(
-                shown_title,
-                Style::new()
-                    .fg(if active { ACCENT } else { moonlight::TEXT })
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if !badge.is_empty() {
-            spans.push(Span::styled(
-                badge,
-                Style::new()
-                    .fg(moonlight::YELLOW)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        spans.push(Span::styled(" ", Style::new().bg(bg)));
-        if fill_dashes > 0 {
-            spans.push(Span::styled("─".repeat(fill_dashes), border_style));
-        }
-        spans.push(Span::styled("╮", border_style));
         buffer.set_line(box_x, row_area.y, &Line::from(spans), box_w);
     } else if line_index == last_line {
-        let hint = if active {
-            " i edit · Del delete · C list · S send "
-        } else {
-            ""
-        };
+        let hint = if active { style.active_hint } else { "" };
         let line = if !hint.is_empty() && inner_width >= hint.width() + 2 {
             let right_dashes = inner_width.saturating_sub(hint.width() + 1);
             Line::from(vec![
@@ -3726,7 +3653,7 @@ fn draw_local_comment_box_line(
         let pad = text_room.saturating_sub(shown.width());
         let line = Line::from(vec![
             Span::styled("│ ", border_style),
-            Span::styled(shown, Style::new().fg(moonlight::TEXT).bg(bg)),
+            Span::styled(shown, Style::new().fg(style.body_fg).bg(bg)),
             Span::styled(" ".repeat(pad), Style::new().bg(bg)),
             Span::styled(" │", border_style),
         ]);
@@ -6532,5 +6459,177 @@ diff --git a/src/sample.rs b/src/sample.rs
             "active viewed filename should promote to TEXT on LIFTED"
         );
         moonlight::assert_buffer_contrast(&viewed_buf, "review active viewed file tree row");
+    }
+
+    #[test]
+    fn rounded_comment_box_skips_rendering_below_minimum_width() {
+        let rendered = RenderedBox {
+            content: BoxContent::Finding(0),
+            out_of_diff: false,
+            body_lines: vec!["hello".to_owned()],
+        };
+        let style = CommentBoxStyle {
+            inactive_border_fg: moonlight::BLUE,
+            active_hint: " hint ",
+            body_fg: moonlight::TEXT,
+        };
+        for width in 0..6 {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buf = Buffer::empty(area);
+            for line_index in 0..rendered.height() {
+                draw_rounded_comment_box_line(
+                    &mut buf,
+                    area,
+                    &rendered,
+                    line_index,
+                    true,
+                    style,
+                    || panic!("header closure must not run when width < 6"),
+                );
+            }
+            assert!(
+                buf.content()
+                    .iter()
+                    .all(|cell| cell.symbol() == " " && cell.bg == Color::Reset),
+                "width {width} should leave buffer untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn rounded_comment_box_omits_horizontal_inset_at_widths_six_and_seven() {
+        let rendered = RenderedBox {
+            content: BoxContent::LocalComment(0),
+            out_of_diff: true,
+            body_lines: vec!["abcdef".to_owned()],
+        };
+        let style = CommentBoxStyle {
+            inactive_border_fg: moonlight::CYAN,
+            active_hint: " i edit ",
+            body_fg: moonlight::MUTE,
+        };
+
+        for width in [6_u16, 7_u16] {
+            let area = Rect::new(0, 0, width, 3);
+            let mut buf = Buffer::empty(area);
+            for line_index in 0..rendered.height() {
+                draw_rounded_comment_box_line(
+                    &mut buf,
+                    Rect::new(0, u16::try_from(line_index).unwrap(), width, 1),
+                    &rendered,
+                    line_index,
+                    false,
+                    style,
+                    || {
+                        assert_eq!(line_index, 0);
+                        CommentBoxHeader {
+                            title: " title".to_owned(),
+                            badges: Vec::new(),
+                        }
+                    },
+                );
+            }
+
+            assert_eq!(buf[(0, 0)].symbol(), "╭");
+            assert_eq!(buf[(width - 1, 0)].symbol(), "╮");
+            assert_eq!(buf[(0, 0)].fg, moonlight::YELLOW);
+            assert_eq!(buf[(0, 0)].bg, moonlight::SURFACE);
+
+            assert_eq!(buf[(0, 1)].symbol(), "│");
+            assert_eq!(buf[(width - 1, 1)].symbol(), "│");
+            assert_eq!(buf[(2, 1)].fg, moonlight::MUTE);
+            assert_eq!(buf[(2, 1)].bg, moonlight::SURFACE);
+
+            assert_eq!(buf[(0, 2)].symbol(), "╰");
+            assert_eq!(buf[(width - 1, 2)].symbol(), "╯");
+            assert_eq!(buf[(width - 1, 2)].fg, moonlight::YELLOW);
+        }
+
+        let area = Rect::new(0, 0, 8, 3);
+        let mut buf = Buffer::empty(area);
+        for line_index in 0..rendered.height() {
+            draw_rounded_comment_box_line(
+                &mut buf,
+                Rect::new(0, u16::try_from(line_index).unwrap(), 8, 1),
+                &rendered,
+                line_index,
+                true,
+                style,
+                || {
+                    assert_eq!(line_index, 0);
+                    CommentBoxHeader {
+                        title: " title".to_owned(),
+                        badges: Vec::new(),
+                    }
+                },
+            );
+        }
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+        assert_eq!(buf[(0, 0)].bg, Color::Reset);
+        assert_eq!(buf[(1, 0)].symbol(), "╭");
+        assert_eq!(buf[(1, 0)].fg, ACCENT);
+        assert!(buf[(1, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(6, 0)].symbol(), "╮");
+        assert_eq!(buf[(7, 0)].symbol(), " ");
+        assert_eq!(buf[(7, 0)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn rounded_comment_box_bottom_hint_falls_back_when_inner_width_is_too_narrow() {
+        let rendered = RenderedBox {
+            content: BoxContent::Finding(0),
+            out_of_diff: false,
+            body_lines: vec!["body".to_owned()],
+        };
+        let hint = " i edit · t tag · x skip ";
+        let style = CommentBoxStyle {
+            inactive_border_fg: moonlight::BLUE,
+            active_hint: hint,
+            body_fg: moonlight::TEXT,
+        };
+        let last_line = rendered.height() - 1;
+        let min_inner_for_hint = hint.width() + 2;
+        let min_row_width_for_hint = u16::try_from(min_inner_for_hint + 4).unwrap();
+
+        let narrow_area = Rect::new(0, 0, min_row_width_for_hint - 1, 1);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        draw_rounded_comment_box_line(
+            &mut narrow_buf,
+            narrow_area,
+            &rendered,
+            last_line,
+            true,
+            style,
+            || panic!("header closure must not run on bottom border"),
+        );
+        let narrow_text = buffer_text(&narrow_buf, narrow_area);
+        assert!(
+            !narrow_text.contains(hint),
+            "expected plain bottom border fallback:\n{narrow_text}"
+        );
+        assert_eq!(
+            narrow_text.trim(),
+            format!("╰{}╯", "─".repeat(min_inner_for_hint - 1))
+        );
+
+        let exact_area = Rect::new(0, 0, min_row_width_for_hint, 1);
+        let mut exact_buf = Buffer::empty(exact_area);
+        draw_rounded_comment_box_line(
+            &mut exact_buf,
+            exact_area,
+            &rendered,
+            last_line,
+            true,
+            style,
+            || panic!("header closure must not run on bottom border"),
+        );
+        let exact_text = buffer_text(&exact_buf, exact_area);
+        assert!(
+            exact_text.contains(hint),
+            "expected bottom hint at exact minimum width:\n{exact_text}"
+        );
+        assert_eq!(exact_text.trim(), format!("╰─{hint}─╯"));
+        assert_eq!(exact_buf[(3, 0)].fg, moonlight::MUTE);
+        assert_eq!(exact_buf[(3, 0)].bg, moonlight::SURFACE);
     }
 }

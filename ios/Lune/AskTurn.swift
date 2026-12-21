@@ -26,7 +26,7 @@ struct AskTurn: Identifiable, Equatable {
 
 extension [AskTurn] {
     mutating func restart(_ turn: AskTurn) -> Int? {
-        guard let stale = firstIndex(where: { $0.id == turn.id }), self[stale].failed != nil
+        guard let stale = firstIndex(where: { $0.id == turn.id }), self[stale].stopped != nil
         else { return nil }
         remove(at: stale)
         append(AskTurn(words: turn.words, tackles: turn.tackles))
@@ -59,25 +59,25 @@ struct TurnStopNotice: View {
     let edit: (() -> Void)?
 
     var body: some View {
-        switch stopped {
-        case .failed(let why):
-            VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            switch stopped {
+            case .failed(let why):
                 ErrorNotice(why)
-                if retry != nil || edit != nil {
-                    HStack(spacing: 12) {
-                        if let retry {
-                            button("Retry", "arrow.clockwise", Palette.accent, retry)
-                        }
-                        if let edit {
-                            button("Edit", "pencil", Palette.text, edit)
-                        }
+            case .cancelled:
+                Label("Cancelled", systemImage: "stop.circle")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.mute)
+            }
+            if retry != nil || edit != nil {
+                HStack(spacing: 12) {
+                    if let retry {
+                        button("Retry", "arrow.clockwise", Palette.accent, retry)
+                    }
+                    if let edit {
+                        button("Edit", "pencil", Palette.text, edit)
                     }
                 }
             }
-        case .cancelled:
-            Label("Cancelled", systemImage: "stop.circle")
-                .font(.footnote)
-                .foregroundStyle(Palette.mute)
         }
     }
 

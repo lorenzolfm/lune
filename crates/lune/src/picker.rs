@@ -1445,6 +1445,29 @@ enum CommandStage {
     FlowSkills(Box<FlowSkillsState>),
 }
 
+enum ClosePlanOutcome {
+    Failed(String),
+    Ask { plan: Plan, asks: String },
+    Act(Act),
+}
+
+fn resolve_close_plan(agreed: Option<&Plan>, plan: Result<Plan, String>) -> ClosePlanOutcome {
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(why) => return ClosePlanOutcome::Failed(why),
+    };
+    let asks = if agreed == Some(&plan) {
+        None
+    } else {
+        plan.question()
+    };
+    if let Some(asks) = asks {
+        ClosePlanOutcome::Ask { plan, asks }
+    } else {
+        ClosePlanOutcome::Act(plan.into_act())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowSkillsKind {
     Ship,
@@ -3792,31 +3815,22 @@ impl Picker {
                 else {
                     unreachable!("matched a browse planning stage");
                 };
-                let plan = match plan {
-                    Ok(plan) => plan,
-                    Err(why) => {
+                match resolve_close_plan(agreed.as_ref(), plan) {
+                    ClosePlanOutcome::Failed(why) => {
                         *stage = BrowseStage::Search { error: Some(why) };
-                        return Picked::Nothing;
+                        Picked::Nothing
                     }
-                };
-                let asks = if agreed.as_ref() == Some(&plan) {
-                    None
-                } else {
-                    plan.question()
-                };
-                if let Some(asks) = asks {
-                    *stage = BrowseStage::Asking {
-                        on,
-                        session,
-                        scope,
-                        plan,
-                        asks,
-                    };
-                    return Picked::Nothing;
-                }
-                Picked::Act {
-                    on,
-                    act: plan.into_act(),
+                    ClosePlanOutcome::Ask { plan, asks } => {
+                        *stage = BrowseStage::Asking {
+                            on,
+                            session,
+                            scope,
+                            plan,
+                            asks,
+                        };
+                        Picked::Nothing
+                    }
+                    ClosePlanOutcome::Act(act) => Picked::Act { on, act },
                 }
             }
             Mode::Commands { stage, .. } => {
@@ -3832,31 +3846,25 @@ impl Picker {
                 else {
                     unreachable!("matched a command planning stage");
                 };
-                let plan = match plan {
-                    Ok(plan) => plan,
-                    Err(why) => {
+                match resolve_close_plan(agreed.as_ref(), plan) {
+                    ClosePlanOutcome::Failed(why) => {
                         *stage = CommandStage::Search { error: Some(why) };
-                        return Picked::Nothing;
+                        Picked::Nothing
                     }
-                };
-                let asks = if agreed.as_ref() == Some(&plan) {
-                    None
-                } else {
-                    plan.question()
-                };
-                if let Some(asks) = asks {
-                    *stage = CommandStage::Asking {
-                        on,
-                        session,
-                        scope,
-                        plan,
-                        asks,
-                    };
-                    return Picked::Nothing;
-                }
-                Picked::Done {
-                    done: Done::Act(on, plan.into_act()),
-                    origin: self.palette.context.origin(),
+                    ClosePlanOutcome::Ask { plan, asks } => {
+                        *stage = CommandStage::Asking {
+                            on,
+                            session,
+                            scope,
+                            plan,
+                            asks,
+                        };
+                        Picked::Nothing
+                    }
+                    ClosePlanOutcome::Act(act) => Picked::Done {
+                        done: Done::Act(on, act),
+                        origin: self.palette.context.origin(),
+                    },
                 }
             }
         }
@@ -12839,6 +12847,35 @@ mod tests {
             "{box_text}"
         );
         assert_eq!(super_k(&mut project_picker), Picked::Close);
+    }
+
+    #[test]
+    fn palette_close_plan_error_restores_search_with_message() {
+        let mut picker = palette(Origin::Sidebar);
+        typed(&mut picker, "terminal");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "close");
+        let planning = Picked::Plan {
+            on: Machine::Local,
+            session: fix().project.listed().clone(),
+            scope: close::Scope::View(ViewKey::terminal(3)),
+        };
+        assert_eq!(press(&mut picker, KeyCode::Enter), planning);
+
+        let gone = "view terminal 3 is no longer open";
+        assert_eq!(picker.planned(Err(gone.to_owned())), Picked::Nothing);
+        assert!(
+            matches!(
+                &picker.mode,
+                Mode::Commands {
+                    stage: CommandStage::Search { error: Some(error) },
+                    ..
+                } if error == gone
+            ),
+            "command mode should restore Search with the plan error"
+        );
+        assert!(said(&picker).contains(gone), "{}", said(&picker));
+        assert_eq!(picker.term.as_str(), "close");
     }
 
     #[test]

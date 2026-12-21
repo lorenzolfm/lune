@@ -2,8 +2,8 @@ use lune_protocol::github::PullPage;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FlowDone, FlowPhase, FlowRegistry, FlowRun, LandState, REASON_BYTES_MAX, WorktreeId,
-    clamp_bytes,
+    FlowDone, FlowPhase, FlowRegistry, FlowRun, HeldLand, LandAfter, LandState, REASON_BYTES_MAX,
+    WorktreeId, clamp_bytes,
 };
 
 pub const LOG_LINE_BYTES_MAX: usize = 2 * REASON_BYTES_MAX;
@@ -103,6 +103,31 @@ impl FlowRun {
                 LogTone::NeedsYou,
                 format!("Ready to merge, once you say so · {}", turn.pr.url()),
             ),
+            FlowPhase::HeldLand { hold, .. } => match hold {
+                HeldLand::Manual { reason: Some(why) } => (
+                    LogTone::NeedsYou,
+                    self.with_page(&format!("Held before land · {}", why.as_str())),
+                ),
+                HeldLand::Manual { reason: None } => {
+                    (LogTone::NeedsYou, self.with_page("Held before land"))
+                }
+                HeldLand::After(LandAfter::PullRequest { pr }) => (
+                    LogTone::Waiting,
+                    format!("Held before land · waiting for {} to merge", pr.url()),
+                ),
+                HeldLand::After(LandAfter::Worktree { label, .. }) => (
+                    LogTone::Waiting,
+                    format!("Held before land · waiting for {label} to land"),
+                ),
+                HeldLand::WaitingSlot(LandAfter::PullRequest { pr }) => (
+                    LogTone::Waiting,
+                    format!("Waiting for a free slot to land · {} merged", pr.url()),
+                ),
+                HeldLand::WaitingSlot(LandAfter::Worktree { label, .. }) => (
+                    LogTone::Waiting,
+                    format!("Waiting for a free slot to land · {label} landed"),
+                ),
+            },
             FlowPhase::Landing(land) => return self.landing_line(land, in_line, agent),
             FlowPhase::Done(FlowDone::Merged) => (LogTone::Done, self.with_page("Landed")),
             FlowPhase::Done(FlowDone::PrOpen) => (

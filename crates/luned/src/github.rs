@@ -1015,6 +1015,99 @@ pub(crate) fn confirm_merge(
     })
 }
 
+pub(crate) fn pull_state_checked(
+    page: &PullPage,
+    caller: &str,
+    cache_max_age: Option<Duration>,
+) -> Result<Option<lune_domain::flows::PrState>, GitHubError> {
+    use lune_domain::flows::PrState;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PullStatus {
+        state: Stands,
+        #[serde(default)]
+        is_draft: bool,
+        url: String,
+    }
+
+    if let Some(max_age) = cache_max_age
+        && let Some(cached) = client().cached_pull_by_page(page, max_age)
+    {
+        let state = match cached.pulled.pull_request.state {
+            State::Merged => PrState::Merged,
+            State::Closed => PrState::Closed,
+            State::Open { draft: true, .. } => PrState::Draft,
+            State::Open { draft: false, .. } => PrState::Open,
+        };
+        return Ok(Some(state));
+    }
+
+    let repo = RepositoryName::of_page(page);
+    let number = page.number().get().to_string();
+    let asked = format!("gh pr view {number} of {repo}");
+    let mut gh = Command::new("gh");
+    git::local(gh.args(["pr", "view", "--json", "state,isDraft,url", "--", &number]))
+        .env("GH_REPO", repo.to_string());
+    let said = match client().run_gh(Resource::GraphQl, caller, &mut gh, &asked, LIMIT) {
+        Ok(said) => said,
+        Err(GitHubError::Failed(why))
+            if why
+                .strip_prefix(&format!("{asked}: "))
+                .is_some_and(|message| NONE.iter().any(|none| message.starts_with(none))) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let status: PullStatus = serde_json::from_slice(&said)
+        .map_err(|why| GitHubError::Failed(format!("{asked}: {why}")))?;
+    let found = PullPage::parse(&status.url).map_err(GitHubError::Failed)?;
+    if !page.same_repository(&found) || page.number() != found.number() {
+        return Ok(None);
+    }
+    Ok(Some(match status.state {
+        Stands::Merged => PrState::Merged,
+        Stands::Closed => PrState::Closed,
+        Stands::Open if status.is_draft => PrState::Draft,
+        Stands::Open => PrState::Open,
+    }))
+}
+
+pub(crate) fn pull_page_of_number(
+    dir: &Dir,
+    number: std::num::NonZeroU32,
+) -> Result<PullPage, String> {
+    #[derive(Deserialize)]
+    struct PullUrl {
+        url: String,
+    }
+
+    if let Some(repo) = local_repository(dir) {
+        let url = format!("https://{}/{}/pull/{number}", repo.host(), repo.repository);
+        return PullPage::parse(&url);
+    }
+
+    let num = number.get().to_string();
+    let asked = format!("gh pr view {num} in {dir}");
+    let mut gh = Command::new("gh");
+    git::local(
+        gh.args(["pr", "view", "--json", "url", "--", &num])
+            .current_dir(dir),
+    );
+    let said = client()
+        .run_gh(
+            Resource::GraphQl,
+            "flows::land_after",
+            &mut gh,
+            &asked,
+            LIMIT,
+        )
+        .map_err(|error| error.to_string())?;
+    let viewed: PullUrl = serde_json::from_slice(&said).map_err(|why| format!("{asked}: {why}"))?;
+    PullPage::parse(&viewed.url)
+}
+
 fn suites_may_pend(pulled: &Pulled) -> bool {
     match pulled.pull_request.state {
         State::Open {

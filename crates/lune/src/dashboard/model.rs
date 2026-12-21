@@ -8,7 +8,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_domain::rows::{self, FlowRow};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
-use lune_protocol::github::Mergeability;
+use lune_protocol::github::{PullRequest, State as PullState};
 use lune_protocol::telemetry::{self, AgentUsage, UsageWindow, UsedPermille};
 use luned::api::{self, Host};
 use luned::hardware::Use;
@@ -446,13 +446,21 @@ fn machine_work(
         .pulls
         .iter()
         .filter_map(|pull| {
-            let (draft, conflicting, checks) = pull_open(pull)?;
+            let parsed = PullRequest::of_api(pull)?;
+            let PullState::Open { draft, checks, .. } = parsed.state else {
+                return None;
+            };
+            let checks = checks.unwrap_or_default();
             Some(PullLine {
-                number: pull_number(&pull.url),
+                number: format!("#{}", parsed.number().get()),
                 spot: spot_of_folder(&pull.dir),
                 draft,
-                conflicting,
-                checks,
+                conflicting: parsed.has_conflicts(),
+                checks: Checks {
+                    pending: checks.pending,
+                    failed: checks.failed,
+                    passed: checks.passed,
+                },
             })
         })
         .collect();
@@ -621,40 +629,6 @@ fn flow_line(
         detail: flow.detail.as_deref().map(sanitize_inline),
         since: flow.since,
         jump,
-    }
-}
-
-fn pull_open(pull: &api::PullRequest) -> Option<(bool, bool, Checks)> {
-    let checks = |said: Option<&api::Checks>| {
-        said.map_or_else(Checks::default, |said| Checks {
-            pending: said.pending,
-            failed: said.failed,
-            passed: said.passed,
-        })
-    };
-    match &pull.detail {
-        Some(api::pull_request::Detail::Open(open)) => {
-            let conflicting = Mergeability::of_api(open.mergeability)
-                .ok()
-                .flatten()
-                .is_some_and(Mergeability::is_conflicting);
-            Some((
-                open.draft,
-                conflicting,
-                checks(open.checks.as_ref().or(pull.checks.as_ref())),
-            ))
-        }
-        Some(api::pull_request::Detail::Merged(()) | api::pull_request::Detail::Closed(())) => None,
-        None => match api::PullRequestState::try_from(pull.state) {
-            Ok(api::PullRequestState::Open) => Some((false, false, checks(pull.checks.as_ref()))),
-            Ok(api::PullRequestState::Draft) => Some((true, false, checks(pull.checks.as_ref()))),
-            Ok(
-                api::PullRequestState::Merged
-                | api::PullRequestState::Closed
-                | api::PullRequestState::Unspecified,
-            )
-            | Err(_) => None,
-        },
     }
 }
 
@@ -839,6 +813,7 @@ pub(super) struct NeedsItem<'a> {
 pub(super) enum QuietFlowStatus {
     Running,
     Queued,
+    Held,
     Paused,
     Done,
 }
@@ -1062,6 +1037,24 @@ impl<'a> BoardView<'a> {
                             machine: machine_name,
                         });
                     }
+                    FlowStatus::Held {
+                        notice_dismissed: false,
+                    } => {
+                        needs_flows += 1;
+                        let wide = match flow_detail(flow) {
+                            Some(text) => format!("held before land: {text}"),
+                            None => "held before land".to_owned(),
+                        };
+                        needs.push(NeedsItem {
+                            kind: NeedsKind::Flow(flow),
+                            name: flow.name.as_str(),
+                            place: flow.place.named(),
+                            why_wide: wide,
+                            why_narrow: "held".to_owned(),
+                            since: flow.since,
+                            machine: machine_name,
+                        });
+                    }
                     FlowStatus::ConfirmMerge => {
                         needs_flows += 1;
                         needs.push(NeedsItem {
@@ -1082,6 +1075,13 @@ impl<'a> BoardView<'a> {
                     FlowStatus::Queued => flows.push(FlowItem {
                         flow,
                         status: QuietFlowStatus::Queued,
+                        machine: machine_name,
+                    }),
+                    FlowStatus::Held {
+                        notice_dismissed: true,
+                    } => flows.push(FlowItem {
+                        flow,
+                        status: QuietFlowStatus::Held,
                         machine: machine_name,
                     }),
                     FlowStatus::Paused {

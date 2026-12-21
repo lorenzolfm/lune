@@ -70,7 +70,7 @@ pub(crate) enum ReadError {
     WrongOwner { owner: u32 },
     WritableByOthers,
     Read(io::Error),
-    TooLarge,
+    TooLarge { limit: usize },
     InvalidUtf8(FromUtf8Error),
 }
 
@@ -87,7 +87,7 @@ impl ReadError {
             Self::WritableByOthers => {
                 format!("{} is writable by group or others", path.display())
             }
-            Self::TooLarge => format!("{} exceeds {CONFIG_BYTES_MAX} bytes", path.display()),
+            Self::TooLarge { limit } => format!("{} exceeds {limit} bytes", path.display()),
             Self::InvalidUtf8(_) => format!("{} is not valid UTF-8", path.display()),
         }
     }
@@ -100,7 +100,7 @@ impl ReadError {
             Self::WrongOwner { .. } => "config file is not owned by the current user".to_owned(),
             Self::WritableByOthers => "config file must not be group- or world-writable".to_owned(),
             Self::Read(error) => format!("could not read: {error}"),
-            Self::TooLarge => format!("exceeds {CONFIG_BYTES_MAX} bytes"),
+            Self::TooLarge { limit } => format!("exceeds {limit} bytes"),
             Self::InvalidUtf8(error) => format!("not valid UTF-8: {error}"),
         }
     }
@@ -119,25 +119,39 @@ pub(crate) struct StampedReadError {
 }
 
 #[must_use]
-pub(crate) fn config_path() -> Option<PathBuf> {
+pub(crate) fn config_root() -> Option<PathBuf> {
     let xdg = env::var_os("XDG_CONFIG_HOME");
     let home = env::var_os("HOME");
-    config_path_from(xdg.as_deref(), home.as_deref())
+    config_root_from(xdg.as_deref(), home.as_deref())
 }
 
-fn config_path_from(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+fn config_root_from(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     let abs = |value: Option<&OsStr>| value.map(PathBuf::from).filter(|path| path.is_absolute());
     let dir = abs(xdg).or_else(|| abs(home).map(|home_dir| home_dir.join(".config")))?;
-    Some(dir.join("lune").join("config.toml"))
+    Some(dir.join("lune"))
+}
+
+#[must_use]
+pub(crate) fn config_path() -> Option<PathBuf> {
+    Some(config_root()?.join("config.toml"))
+}
+
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    policy: OwnerPolicy,
+    bytes_max: usize,
+) -> Result<Option<String>, ReadError> {
+    let uid = rustix::process::getuid().as_raw();
+    read_file_with_stamp_for_uid(path, policy, bytes_max, uid)
+        .map(|found| found.map(|read| read.content))
+        .map_err(|failed| failed.error)
 }
 
 pub(crate) fn read_config_file(
     path: &Path,
     policy: OwnerPolicy,
 ) -> Result<Option<String>, ReadError> {
-    read_config_file_with_stamp(path, policy)
-        .map(|found| found.map(|read| read.content))
-        .map_err(|failed| failed.error)
+    read_bounded_file(path, policy, CONFIG_BYTES_MAX)
 }
 
 pub(crate) fn read_config_file_with_stamp(
@@ -145,7 +159,7 @@ pub(crate) fn read_config_file_with_stamp(
     policy: OwnerPolicy,
 ) -> Result<Option<StampedRead>, StampedReadError> {
     let uid = rustix::process::getuid().as_raw();
-    read_config_file_with_stamp_for_uid(path, policy, uid)
+    read_file_with_stamp_for_uid(path, policy, CONFIG_BYTES_MAX, uid)
 }
 
 #[cfg(test)]
@@ -154,7 +168,7 @@ fn read_config_file_for_uid(
     policy: OwnerPolicy,
     current_uid: u32,
 ) -> Result<Option<String>, ReadError> {
-    read_config_file_with_stamp_for_uid(path, policy, current_uid)
+    read_file_with_stamp_for_uid(path, policy, CONFIG_BYTES_MAX, current_uid)
         .map(|found| found.map(|read| read.content))
         .map_err(|failed| failed.error)
 }
@@ -166,11 +180,13 @@ fn open_without_waiting(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn read_config_file_with_stamp_for_uid(
+fn read_file_with_stamp_for_uid(
     path: &Path,
     policy: OwnerPolicy,
+    bytes_max: usize,
     current_uid: u32,
 ) -> Result<Option<StampedRead>, StampedReadError> {
+    assert!(bytes_max > 0);
     let file = match open_without_waiting(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -210,21 +226,24 @@ fn read_config_file_with_stamp_for_uid(
             stamp: Some(stamp),
         });
     }
-    let limit = u64::try_from(CONFIG_BYTES_MAX).expect("config byte limit fits u64");
+    let limit = u64::try_from(bytes_max)
+        .expect("byte limit fits u64")
+        .checked_add(1)
+        .expect("byte limit + 1 fits u64");
     let mut bytes = Vec::new();
-    if let Err(error) = file.take(limit + 1).read_to_end(&mut bytes) {
+    if let Err(error) = file.take(limit).read_to_end(&mut bytes) {
         return Err(StampedReadError {
             error: ReadError::Read(error),
             stamp: Some(stamp),
         });
     }
-    if bytes.len() > CONFIG_BYTES_MAX {
+    if bytes.len() > bytes_max {
         return Err(StampedReadError {
-            error: ReadError::TooLarge,
+            error: ReadError::TooLarge { limit: bytes_max },
             stamp: Some(stamp),
         });
     }
-    assert!(bytes.len() <= CONFIG_BYTES_MAX);
+    assert!(bytes.len() <= bytes_max);
     match String::from_utf8(bytes) {
         Ok(content) => Ok(Some(StampedRead { content, stamp })),
         Err(error) => Err(StampedReadError {
@@ -242,21 +261,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_path_prefers_absolute_xdg_and_falls_back_to_absolute_home() {
+    fn config_root_prefers_absolute_xdg_and_falls_back_to_absolute_home() {
         assert_eq!(
-            config_path_from(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/xdg/lune/config.toml"))
+            config_root_from(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/xdg/lune"))
         );
         assert_eq!(
-            config_path_from(Some(OsStr::new("relative")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/lune/config.toml"))
+            config_root_from(Some(OsStr::new("relative")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/lune"))
         );
         assert_eq!(
-            config_path_from(None, Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/lune/config.toml"))
+            config_root_from(None, Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/lune"))
         );
-        assert_eq!(config_path_from(None, Some(OsStr::new("relative"))), None);
-        assert_eq!(config_path_from(None, None), None);
+        assert_eq!(config_root_from(None, Some(OsStr::new("relative"))), None);
+        assert_eq!(config_root_from(None, None), None);
+    }
+
+    #[test]
+    fn config_path_resolves_config_toml_under_the_shared_root() {
+        assert_eq!(
+            config_path(),
+            config_root().map(|root| root.join("config.toml"))
+        );
     }
 
     #[test]
@@ -344,7 +371,12 @@ mod tests {
         let oversized = vec![b'a'; CONFIG_BYTES_MAX + 1];
         fs::write(&path, oversized).unwrap();
         let err = read_config_file(&path, OwnerPolicy::CurrentUserOnly).unwrap_err();
-        assert!(matches!(err, ReadError::TooLarge));
+        assert!(matches!(
+            err,
+            ReadError::TooLarge {
+                limit: CONFIG_BYTES_MAX
+            }
+        ));
         assert_eq!(
             err.format_with_path(&path),
             format!("{} exceeds {CONFIG_BYTES_MAX} bytes", path.display())
@@ -353,6 +385,32 @@ mod tests {
             err.format_reason(),
             format!("exceeds {CONFIG_BYTES_MAX} bytes")
         );
+    }
+
+    #[test]
+    fn enforces_custom_byte_limit_on_bounded_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brief.md");
+        let custom_limit = 16;
+
+        let exact = "b".repeat(custom_limit);
+        fs::write(&path, &exact).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_bounded_file(&path, OwnerPolicy::CurrentUserOrRoot, custom_limit).unwrap(),
+            Some(exact)
+        );
+
+        let oversized = vec![b'b'; custom_limit + 1];
+        fs::write(&path, oversized).unwrap();
+        let err =
+            read_bounded_file(&path, OwnerPolicy::CurrentUserOrRoot, custom_limit).unwrap_err();
+        assert!(matches!(err, ReadError::TooLarge { limit } if limit == custom_limit));
+        assert_eq!(
+            err.format_with_path(&path),
+            format!("{} exceeds {custom_limit} bytes", path.display())
+        );
+        assert_eq!(err.format_reason(), format!("exceeds {custom_limit} bytes"));
     }
 
     #[test]
