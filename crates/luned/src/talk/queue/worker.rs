@@ -1,5 +1,6 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,14 +11,14 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::FlowHarness;
 use lune_domain::projects::{Ask, Change, CloneTarget, Dir, ShipAt};
 use lune_protocol::github::{IssuePage, IssueState};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
 use tokio::sync::watch as tokio_watch;
 
 use super::super::config::{self, CachedConfig};
-use super::super::stamp::Stamp;
+use super::super::stamp::FileStamp;
 use super::{
-    FILE, Order, Prepared, QueueLimits, State, budget, edit, limits, limits_from, night, open,
-    origin, read, tz,
+    FILE, ORDERS_MAX, Order, Prepared, QueueLimits, State, budget, edit, limits, limits_from,
+    night, open, origin, read, tz,
 };
 use crate::{core, flows, git, github, journal, layouts, links, log, projects};
 
@@ -25,7 +26,6 @@ const POLL: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_mins(1);
 const MIN_WAIT: Duration = Duration::from_secs(1);
 const WINDOW_WAIT_MAX: Duration = Duration::from_mins(15);
-const CONFIG_FILE: &str = "config.toml";
 
 const _: () = assert!(MIN_WAIT.as_secs() > 0);
 const _: () = assert!(POLL.as_secs() >= MIN_WAIT.as_secs());
@@ -36,14 +36,39 @@ const _: () = assert!(WINDOW_WAIT_MAX.as_secs() >= RETRY.as_secs());
 enum Wait {
     Idle,
     Window(Duration),
-    Delay(Duration),
+    RetryOnChange(Duration),
+    Backoff(Duration),
+    Error,
+}
+
+#[derive(PartialEq, Eq)]
+enum PathProbe {
+    Missing,
+    Present(FileStamp),
+    Unknown,
+}
+
+fn probe_no_follow(path: &Path) -> PathProbe {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => PathProbe::Present(FileStamp::of(&meta)),
+        Err(error) if error.kind() == ErrorKind::NotFound => PathProbe::Missing,
+        Err(_) => PathProbe::Unknown,
+    }
 }
 
 #[derive(Default)]
-struct QueueCache {
-    root: Option<PathBuf>,
-    stamp: Stamp,
-    orders: Vec<Order>,
+enum QueueCache {
+    #[default]
+    Empty,
+    Transient(Vec<Order>),
+    Missing {
+        root: PathBuf,
+    },
+    Loaded {
+        root: PathBuf,
+        stamp: FileStamp,
+        orders: Vec<Order>,
+    },
 }
 
 impl QueueCache {
@@ -52,86 +77,169 @@ impl QueueCache {
         root: &Path,
         read_orders: impl FnOnce(&Path) -> Result<Vec<Order>, String>,
     ) -> Result<&[Order], String> {
-        if self.root.as_deref() != Some(root) {
-            self.root = Some(root.to_path_buf());
-            self.stamp = Stamp::Unchecked;
-        }
+        assert!(!root.as_os_str().is_empty());
         let path = root.join(FILE);
-        if self.stamp.renew(&path) {
-            match read_orders(root) {
-                Ok(orders) => self.orders = orders,
+        let before = probe_no_follow(&path);
+        let hit = match (&*self, &before) {
+            (Self::Missing { root: cached }, PathProbe::Missing) => cached == root,
+            (
+                Self::Loaded {
+                    root: cached,
+                    stamp,
+                    ..
+                },
+                PathProbe::Present(current),
+            ) => cached == root && current == stamp,
+            _ => false,
+        };
+        if !hit {
+            let orders = match read_orders(root) {
+                Ok(orders) => orders,
                 Err(why) => {
-                    self.stamp = Stamp::Unchecked;
+                    *self = Self::Empty;
                     return Err(why);
                 }
-            }
+            };
+            assert!(orders.len() <= ORDERS_MAX);
+            let after = probe_no_follow(&path);
+            *self = match (before, after) {
+                (PathProbe::Missing, PathProbe::Missing) if orders.is_empty() => Self::Missing {
+                    root: root.to_path_buf(),
+                },
+                (PathProbe::Present(before), PathProbe::Present(after)) if before == after => {
+                    Self::Loaded {
+                        root: root.to_path_buf(),
+                        stamp: after,
+                        orders,
+                    }
+                }
+                _ => Self::Transient(orders),
+            };
         }
-        Ok(&self.orders)
+        match self {
+            Self::Missing { .. } => Ok(&[]),
+            Self::Loaded { orders, .. } | Self::Transient(orders) => {
+                assert!(orders.len() <= ORDERS_MAX);
+                Ok(orders)
+            }
+            Self::Empty => unreachable!("cache hit or load always populates state"),
+        }
     }
 }
 
 #[derive(Default)]
 struct FollowState {
     orders: QueueCache,
+    config_path: Option<PathBuf>,
     config: CachedConfig,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirIdentity {
+    link: (u64, u64),
+    target: (u64, u64),
+    is_symlink: bool,
 }
 
 struct DirWatch {
     dir: PathBuf,
-    identity: (u64, u64),
+    target: OsString,
+    identity: DirIdentity,
+    invalid: Arc<AtomicBool>,
     _watcher: RecommendedWatcher,
 }
 
-struct QueueWatches {
-    changed: tokio_watch::Sender<u64>,
-    events: tokio_watch::Receiver<u64>,
-    queue: Option<DirWatch>,
-    config: Option<DirWatch>,
-    last_queue_error: Option<String>,
-    last_config_error: Option<String>,
+enum SlotState {
+    Absent,
+    Watching(DirWatch),
+    Failed(String),
 }
 
-impl QueueWatches {
+struct WatchSlot {
+    changed: tokio_watch::Sender<u64>,
+    events: tokio_watch::Receiver<u64>,
+    state: SlotState,
+}
+
+impl WatchSlot {
     fn new() -> Self {
         let (changed, events) = tokio_watch::channel(0_u64);
         Self {
             changed,
             events,
-            queue: None,
-            config: None,
-            last_queue_error: None,
-            last_config_error: None,
+            state: SlotState::Absent,
         }
     }
 
-    fn sync(&mut self, queue_dir: Option<&Path>, config_path: Option<&Path>) {
-        sync_dir_watch(
-            &mut self.queue,
-            &mut self.last_queue_error,
-            &self.changed,
-            queue_dir,
-            FILE,
-        );
-        let config_dir = config_path.and_then(Path::parent);
-        let config_name = config_path
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str)
-            .unwrap_or(CONFIG_FILE);
-        sync_dir_watch(
-            &mut self.config,
-            &mut self.last_config_error,
-            &self.changed,
-            config_dir,
-            config_name,
-        );
+    fn sync(&mut self, spec: Option<(&Path, &OsStr)>) {
+        let Some((dir, target)) = spec else {
+            self.state = SlotState::Absent;
+            return;
+        };
+        assert!(!dir.as_os_str().is_empty());
+        assert!(!target.is_empty());
+        let identity = match dir_identity(dir) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                self.state = SlotState::Absent;
+                return;
+            }
+            Err(error) => {
+                self.record_failure(dir, error.to_string());
+                return;
+            }
+        };
+        if let SlotState::Watching(current) = &self.state
+            && current.dir == dir
+            && current.target == target
+            && current.identity == identity
+            && !current.invalid.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if matches!(self.state, SlotState::Watching(_)) {
+            self.state = SlotState::Absent;
+        }
+        let invalid = Arc::new(AtomicBool::new(false));
+        match attach_dir_watch(dir, target, self.changed.clone(), Arc::clone(&invalid)) {
+            Ok(watcher) => {
+                self.state = SlotState::Watching(DirWatch {
+                    dir: dir.to_path_buf(),
+                    target: target.to_os_string(),
+                    identity,
+                    invalid,
+                    _watcher: watcher,
+                });
+            }
+            Err(error) if crate::watch::missing(&error) => {
+                self.state = SlotState::Absent;
+            }
+            Err(error) => {
+                self.record_failure(dir, error.to_string());
+            }
+        }
     }
 
-    fn queue_active(&self) -> bool {
-        self.queue.is_some()
+    fn record_failure(&mut self, dir: &Path, message: String) {
+        let already_logged = matches!(&self.state, SlotState::Failed(prev) if prev == &message);
+        if !already_logged {
+            log::say(&format!(
+                "Talk queue watch on {} fell back to polling: {message}",
+                dir.display()
+            ));
+        }
+        self.state = SlotState::Failed(message);
     }
 
-    fn config_active(&self, config_path: Option<&Path>) -> bool {
-        config_path.and_then(Path::parent).is_none() || self.config.is_some()
+    fn is_covered(&self, dir: &Path, target: &OsStr) -> bool {
+        let SlotState::Watching(current) = &self.state else {
+            return false;
+        };
+        current.dir == dir
+            && current.target == target
+            && !current.identity.is_symlink
+            && !current.invalid.load(Ordering::Acquire)
+            && !is_symlink_file(&dir.join(target))
     }
 
     fn mark_unchanged(&mut self) {
@@ -140,103 +248,188 @@ impl QueueWatches {
 
     async fn changed(&mut self) {
         let Ok(()) = self.events.changed().await else {
-            unreachable!("QueueWatches holds its own sender");
+            unreachable!("WatchSlot holds its own sender");
         };
     }
 }
 
-fn dir_identity(path: &Path) -> Option<(u64, u64)> {
-    let meta = fs::metadata(path).ok()?;
-    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+struct QueueWatches {
+    queue: WatchSlot,
+    config: WatchSlot,
 }
 
-fn is_target_event(event: &notify::Result<Event>, target: &str) -> bool {
-    let Ok(event) = event else {
-        return true;
+impl QueueWatches {
+    fn new() -> Self {
+        Self {
+            queue: WatchSlot::new(),
+            config: WatchSlot::new(),
+        }
+    }
+
+    fn sync(&mut self, queue_dir: Option<&Path>, config_path: Option<&Path>) {
+        self.queue
+            .sync(queue_dir.map(|dir| (dir, OsStr::new(FILE))));
+        self.config.sync(config_path.and_then(watch_target));
+    }
+
+    fn queue_covered(&self, queue_dir: &Path) -> bool {
+        self.queue.is_covered(queue_dir, OsStr::new(FILE))
+    }
+
+    fn config_covered(&self, config_path: Option<&Path>) -> bool {
+        match config_path {
+            None => true,
+            Some(path) => match watch_target(path) {
+                Some((dir, name)) => self.config.is_covered(dir, name),
+                None => false,
+            },
+        }
+    }
+
+    fn mark_unchanged(&mut self) {
+        self.queue.mark_unchanged();
+        self.config.mark_unchanged();
+    }
+
+    async fn queue_changed(&mut self) {
+        self.queue.changed().await;
+    }
+
+    async fn config_changed(&mut self) {
+        self.config.changed().await;
+    }
+
+    async fn any_changed(&mut self) {
+        tokio::select! {
+            () = self.queue.changed() => {}
+            () = self.config.changed() => {}
+        }
+    }
+}
+
+fn watch_target(path: &Path) -> Option<(&Path, &OsStr)> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())?;
+    let name = path.file_name().filter(|name| !name.is_empty())?;
+    Some((dir, name))
+}
+
+fn is_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn dir_identity(path: &Path) -> io::Result<Option<DirIdentity>> {
+    let link_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
-    if event.need_rescan() || event.paths.is_empty() {
-        return true;
+    let link = (link_meta.dev(), link_meta.ino());
+    let is_symlink = link_meta.file_type().is_symlink();
+    let target = if is_symlink {
+        let target_meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !target_meta.is_dir() {
+            return Ok(None);
+        }
+        (target_meta.dev(), target_meta.ino())
+    } else {
+        if !link_meta.is_dir() {
+            return Ok(None);
+        }
+        link
+    };
+    Ok(Some(DirIdentity {
+        link,
+        target,
+        is_symlink,
+    }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventAction {
+    Ignore,
+    Wake,
+    Invalidate,
+}
+
+fn classify_event(
+    event: &notify::Result<Event>,
+    root: &Path,
+    canonical: &Path,
+    target: &OsStr,
+) -> EventAction {
+    assert!(!target.is_empty());
+    let Ok(event) = event else {
+        return EventAction::Invalidate;
+    };
+    if event.need_rescan() {
+        return EventAction::Invalidate;
     }
-    if !matches!(
-        event.kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
-    ) {
-        return false;
+    if event.kind.is_access() {
+        return EventAction::Ignore;
     }
-    event
+    if event
         .paths
         .iter()
-        .any(|path| path.file_name().and_then(OsStr::to_str) == Some(target))
+        .any(|path| path == root || path == canonical)
+    {
+        return EventAction::Invalidate;
+    }
+    if event.paths.is_empty() {
+        return EventAction::Wake;
+    }
+    if event
+        .paths
+        .iter()
+        .any(|path| path.file_name() == Some(target))
+    {
+        return EventAction::Wake;
+    }
+    EventAction::Ignore
 }
 
-fn sync_dir_watch(
-    slot: &mut Option<DirWatch>,
-    last_error: &mut Option<String>,
-    changed: &tokio_watch::Sender<u64>,
-    dir: Option<&Path>,
-    target: &str,
-) {
-    let Some(dir) = dir else {
-        *slot = None;
-        *last_error = None;
-        return;
-    };
-    let Some(identity) = dir_identity(dir) else {
-        *slot = None;
-        return;
-    };
-    if slot
-        .as_ref()
-        .is_some_and(|current| current.dir == dir && current.identity == identity)
-    {
-        return;
-    }
-    *slot = None;
-    let notify = changed.clone();
-    let target_name = target.to_owned();
-    let handler = move |event: notify::Result<Event>| {
-        if is_target_event(&event, &target_name) {
-            notify.send_modify(|generation| {
+fn attach_dir_watch(
+    dir: &Path,
+    target: &OsStr,
+    changed: tokio_watch::Sender<u64>,
+    invalid: Arc<AtomicBool>,
+) -> notify::Result<RecommendedWatcher> {
+    assert!(!dir.as_os_str().is_empty());
+    assert!(!target.is_empty());
+    let root = dir.to_path_buf();
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| root.clone());
+    let target_name = target.to_os_string();
+    let handler = move |event: notify::Result<Event>| match classify_event(
+        &event,
+        &root,
+        &canonical,
+        &target_name,
+    ) {
+        EventAction::Ignore => {}
+        EventAction::Wake => {
+            changed.send_modify(|generation| {
+                *generation = generation.wrapping_add(1);
+            });
+        }
+        EventAction::Invalidate => {
+            if let Err(error) = &event {
+                log::say(&format!("Talk queue watch on {}: {error}", root.display()));
+            }
+            invalid.store(true, Ordering::Release);
+            changed.send_modify(|generation| {
                 *generation = generation.wrapping_add(1);
             });
         }
     };
     let config = notify::Config::default().with_follow_symlinks(false);
-    let watcher = match RecommendedWatcher::new(handler, config) {
-        Ok(mut watcher) => match watcher.watch(dir, RecursiveMode::NonRecursive) {
-            Ok(()) => {
-                *last_error = None;
-                watcher
-            }
-            Err(error) => {
-                let message = error.to_string();
-                if last_error.as_ref() != Some(&message) {
-                    log::say(&format!(
-                        "Talk queue watch on {} fell back to polling: {message}",
-                        dir.display()
-                    ));
-                    *last_error = Some(message);
-                }
-                return;
-            }
-        },
-        Err(error) => {
-            let message = error.to_string();
-            if last_error.as_ref() != Some(&message) {
-                log::say(&format!(
-                    "Talk queue watch on {} fell back to polling: {message}",
-                    dir.display()
-                ));
-                *last_error = Some(message);
-            }
-            return;
-        }
-    };
-    *slot = Some(DirWatch {
-        dir: dir.to_path_buf(),
-        identity,
-        _watcher: watcher,
-    });
+    let mut watcher = RecommendedWatcher::new(handler, config)?;
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
 }
 
 #[must_use]
@@ -245,6 +438,8 @@ fn next_boundary_wait(local: tz::LocalDateTime, limits: QueueLimits) -> Duration
     let now_secs = local.seconds_since_midnight();
     let from_secs = limits.from.time().seconds_since_midnight();
     let until_secs = limits.until.time().seconds_since_midnight();
+    assert!(from_secs > until_secs);
+    assert!((0..DAY_SECS).contains(&now_secs));
     let remaining = if open(local, limits) {
         if now_secs < until_secs {
             until_secs - now_secs
@@ -254,8 +449,13 @@ fn next_boundary_wait(local: tz::LocalDateTime, limits: QueueLimits) -> Duration
     } else {
         from_secs - now_secs
     };
-    let secs = u64::try_from(remaining.max(1)).expect("positive seconds fit u64");
-    Duration::from_secs(secs).clamp(MIN_WAIT, WINDOW_WAIT_MAX)
+    assert!(remaining > 0);
+    assert!(remaining < DAY_SECS);
+    let secs = u64::try_from(remaining).expect("positive seconds fit u64");
+    let wait = Duration::from_secs(secs).clamp(MIN_WAIT, WINDOW_WAIT_MAX);
+    assert!(wait >= MIN_WAIT);
+    assert!(wait <= WINDOW_WAIT_MAX);
+    wait
 }
 
 type QueueRootFn = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
@@ -310,84 +510,98 @@ pub(crate) async fn follow(
 }
 
 async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHooks) {
+    assert!(!hooks.fallback.is_zero());
+    assert!(hooks.fallback <= WINDOW_WAIT_MAX);
     let mut watches = QueueWatches::new();
     let mut state = FollowState::default();
     let mut last_error = None;
     loop {
-        let queue_root = (hooks.queue_root)();
-        let config_path = (hooks.config_path)();
-        watches.sync(
-            queue_root.as_ref().ok().map(PathBuf::as_path),
-            config_path.as_deref(),
-        );
-        watches.mark_unchanged();
-
         let worker = worker.clone();
         let pending = Arc::clone(&pending);
         let hooks_step = hooks.clone();
-        let step_config_path = config_path.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let queue_root = (hooks_step.queue_root)();
+            let config_path = (hooks_step.config_path)();
+            let queue_dir = queue_root.as_ref().ok().map(PathBuf::as_path);
+            watches.sync(queue_dir, config_path.as_deref());
+            watches.mark_unchanged();
+            let queue_covered = queue_dir.is_some_and(|dir| watches.queue_covered(dir));
+            let config_covered = watches.config_covered(config_path.as_deref());
             let outcome = follow_step(
                 &worker,
                 &mut state,
                 &pending,
                 queue_root,
-                step_config_path.as_deref(),
+                config_path.as_deref(),
                 &hooks_step,
             );
-            (state, outcome)
+            (state, watches, queue_covered, config_covered, outcome)
         })
         .await;
-        let wait = match result {
-            Ok((next_state, Ok(wait))) => {
+        let (queue_covered, config_covered, wait) = match result {
+            Ok((next_state, next_watches, queue_covered, config_covered, Ok(wait))) => {
                 state = next_state;
+                watches = next_watches;
                 last_error = None;
-                wait
+                (queue_covered, config_covered, wait)
             }
-            Ok((next_state, Err(why))) => {
+            Ok((next_state, next_watches, queue_covered, config_covered, Err(why))) => {
                 state = next_state;
+                watches = next_watches;
                 if last_error.as_ref() != Some(&why) {
                     log::say(&format!("Talk queue: {why}"));
                     last_error = Some(why);
                 }
-                Wait::Delay(hooks.fallback)
+                (queue_covered, config_covered, Wait::Error)
             }
             Err(error) => {
                 log::say(&format!("Talk queue stopped: {error}"));
                 return;
             }
         };
-        let queue_watched = watches.queue_active();
-        let config_watched = watches.config_active(config_path.as_deref());
         match wait {
-            Wait::Idle if queue_watched => {
-                watches.changed().await;
+            Wait::Idle if queue_covered => {
+                watches.queue_changed().await;
             }
             Wait::Idle => {
                 tokio::select! {
-                    () = watches.changed() => {}
+                    () = watches.queue_changed() => {}
                     () = tokio::time::sleep(hooks.fallback) => {}
                 }
             }
             Wait::Window(delay) => {
                 assert!(delay >= MIN_WAIT);
                 assert!(delay <= WINDOW_WAIT_MAX);
-                let delay = if queue_watched && config_watched {
+                let delay = if queue_covered && config_covered {
                     delay
                 } else {
                     delay.min(hooks.fallback)
                 };
                 tokio::select! {
-                    () = watches.changed() => {}
+                    () = watches.any_changed() => {}
                     () = tokio::time::sleep(delay) => {}
                 }
             }
-            Wait::Delay(delay) => {
-                assert!(delay >= MIN_WAIT.min(hooks.fallback));
+            Wait::RetryOnChange(delay) => {
+                assert!(delay >= MIN_WAIT);
                 assert!(delay <= WINDOW_WAIT_MAX);
                 tokio::select! {
-                    () = watches.changed() => {}
+                    () = watches.any_changed() => {}
                     () = tokio::time::sleep(delay) => {}
+                }
+            }
+            Wait::Backoff(delay) => {
+                assert!(delay >= MIN_WAIT);
+                assert!(delay <= WINDOW_WAIT_MAX);
+                tokio::select! {
+                    () = watches.config_changed() => {}
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+            Wait::Error => {
+                tokio::select! {
+                    () = watches.any_changed() => {}
+                    () = tokio::time::sleep(hooks.fallback) => {}
                 }
             }
         }
@@ -413,11 +627,19 @@ fn follow_step(
     if !waiting {
         return Ok(Wait::Idle);
     }
-    let config = match config_path {
-        Some(path) => state.config.current_at(path),
-        None => state.config.current(),
+    let limits = if let Some(path) = config_path {
+        if state.config_path.as_deref() != Some(path) {
+            state.config_path = Some(path.to_path_buf());
+            state.config = CachedConfig::default();
+        }
+        limits_from(state.config.current_at(path))?
+    } else {
+        if state.config_path.is_some() {
+            state.config_path = None;
+            state.config = CachedConfig::default();
+        }
+        QueueLimits::default()
     };
-    let limits = limits_from(config)?;
     worker.tick_at(&root, orders, limits, (hooks.now)())
 }
 
@@ -509,7 +731,7 @@ impl Worker {
                 || (order.night < tonight && !matches!(order.state, State::Left(_)))
         }) {
             leave_overdue(root, limits, local)?;
-            return Ok(Wait::Delay(POLL));
+            return Ok(Wait::Backoff(POLL));
         }
         let Some(order) = orders
             .iter()
@@ -533,7 +755,7 @@ impl Worker {
                     Ok(true)
                 })?;
                 if !claimed {
-                    return Ok(Wait::Delay(POLL));
+                    return Ok(Wait::RetryOnChange(POLL));
                 }
                 expected.state = State::Starting;
                 self.start(order, admission, &mut prepared)
@@ -580,7 +802,7 @@ impl Worker {
         if changed {
             journal::note(event);
         }
-        Ok(Wait::Delay(delay))
+        Ok(Wait::Backoff(delay))
     }
 
     fn running(&self, root: Dir) -> Result<Vec<FlowHarness>, String> {
@@ -954,6 +1176,7 @@ mod tests {
         }
     }
 
+    const CONFIG_FILE: &str = "config.toml";
     const BEYOND_POLL: lune_waits::Span = lune_waits::Span::of(Duration::from_secs(6));
     const SHORT_QUIET: lune_waits::Span = lune_waits::Span::of(Duration::from_millis(500));
 
@@ -1239,6 +1462,279 @@ mod tests {
             || {
                 let current = parses.load(Ordering::Acquire);
                 (current > settled).then_some(current)
+            },
+        )
+        .await;
+        task.abort();
+    }
+
+    #[test]
+    fn queue_cache_rejects_dangling_symlink_and_concurrent_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(FILE);
+        let mut cache = QueueCache::default();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let count_read = |dir: &Path| {
+            reads.fetch_add(1, Ordering::AcqRel);
+            read(dir)
+        };
+
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap(), []);
+        assert_eq!(reads.load(Ordering::Acquire), 1);
+
+        std::os::unix::fs::symlink(root.path().join("does-not-exist"), &file).unwrap();
+        assert!(cache.load_with(root.path(), count_read).is_err());
+        assert_eq!(reads.load(Ordering::Acquire), 2);
+        fs::remove_file(&file).unwrap();
+
+        let created = cache
+            .load_with(root.path(), |dir| {
+                reads.fetch_add(1, Ordering::AcqRel);
+                edit(dir, |orders| {
+                    orders.push(order(1, State::Queued));
+                    Ok(())
+                })
+                .unwrap();
+                read(dir)
+            })
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(reads.load(Ordering::Acquire), 3);
+
+        fs::remove_file(&file).unwrap();
+        assert_eq!(cache.load_with(root.path(), count_read).unwrap(), []);
+        assert_eq!(reads.load(Ordering::Acquire), 4);
+    }
+
+    #[tokio::test]
+    async fn held_orders_respect_backoff_without_self_waking_and_wake_on_config_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_file = config_dir.path().join(CONFIG_FILE);
+        fs::write(
+            &config_file,
+            "[talk]\nqueue_from='20:00'\nqueue_until='08:00'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        edit(root.path(), |orders| {
+            orders.push(order(1, State::Queued));
+            orders.push(order(2, State::Queued));
+            Ok(())
+        })
+        .unwrap();
+
+        let queue_dir = root.path().to_path_buf();
+        let config_hook = config_file.clone();
+        let parses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parses_hook = Arc::clone(&parses);
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let steps_hook = Arc::clone(&steps);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || Ok(queue_dir.clone())),
+            config_path: Arc::new(move || {
+                steps_hook.fetch_add(1, Ordering::AcqRel);
+                Some(config_hook.clone())
+            }),
+            now: Arc::new(|| local_at(22, 0, 0)),
+            read_orders: Arc::new(move |dir| {
+                parses_hook.fetch_add(1, Ordering::AcqRel);
+                read(dir)
+            }),
+            fallback: RETRY,
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("first order is held and rotated to back", async || {
+            let orders = read(root.path()).ok()?;
+            matches!(orders.get(1).map(|o| &o.state), Some(State::Held { .. })).then_some(())
+        })
+        .await;
+        let baseline_steps = steps.load(Ordering::Acquire);
+        let baseline_parses = parses.load(Ordering::Acquire);
+
+        lune_waits::through_async(
+            SHORT_QUIET,
+            "self-written ship-queue.json does not cancel hold backoff",
+            || {
+                let current_steps = steps.load(Ordering::Acquire);
+                if current_steps > baseline_steps {
+                    return Some(("steps", current_steps));
+                }
+                let current_parses = parses.load(Ordering::Acquire);
+                if current_parses > baseline_parses {
+                    return Some(("parses", current_parses));
+                }
+                None
+            },
+        )
+        .await;
+
+        super::super::write_private_atomic(
+            &config_file,
+            b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+        )
+        .unwrap();
+        lune_waits::eventually_async("config edit wakes held worker immediately", async || {
+            let orders = read(root.path()).ok()?;
+            orders
+                .iter()
+                .all(|o| matches!(o.state, State::Held { .. }))
+                .then_some(())
+        })
+        .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn removed_and_recreated_queue_dir_reattaches_watch_from_idle() {
+        let base = tempfile::tempdir().unwrap();
+        let queue_dir = base.path().join("Talk");
+        fs::create_dir(&queue_dir).unwrap();
+        let queue_dir_hook = queue_dir.clone();
+        let parses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parses_hook = Arc::clone(&parses);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || Ok(queue_dir_hook.clone())),
+            config_path: Arc::new(|| None),
+            now: Arc::new(|| local_at(12, 0, 0)),
+            read_orders: Arc::new(move |dir| {
+                parses_hook.fetch_add(1, Ordering::AcqRel);
+                read(dir)
+            }),
+            fallback: Duration::from_millis(50),
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("initial idle check completes on existing dir", async || {
+            (parses.load(Ordering::Acquire) >= 1).then_some(())
+        })
+        .await;
+        let baseline = parses.load(Ordering::Acquire);
+        lune_waits::through_async(SHORT_QUIET, "idle dir does not poll", || {
+            let current = parses.load(Ordering::Acquire);
+            (current > baseline).then_some(current)
+        })
+        .await;
+
+        fs::remove_dir_all(&queue_dir).unwrap();
+        edit(&queue_dir, |orders| {
+            orders.push(order(1, State::Queued));
+            Ok(())
+        })
+        .unwrap();
+        lune_waits::eventually_async(
+            "recreated queue dir wakes worker and sets pending",
+            async || pending.load(Ordering::Acquire).then_some(()),
+        )
+        .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn symlinked_config_falls_back_to_polling_for_target_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_file = target_dir.path().join("real-config.toml");
+        fs::write(
+            &target_file,
+            "[talk]\nqueue_from='20:00'\nqueue_until='08:00'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let config_link = config_dir.path().join(CONFIG_FILE);
+        std::os::unix::fs::symlink(&target_file, &config_link).unwrap();
+
+        let mut watches = QueueWatches::new();
+        watches.sync(Some(root.path()), Some(&config_link));
+        assert!(watches.queue_covered(root.path()));
+        assert!(!watches.config_covered(Some(&config_link)));
+
+        edit(root.path(), |orders| {
+            orders.push(order(1, State::Queued));
+            Ok(())
+        })
+        .unwrap();
+
+        let queue_dir = root.path().to_path_buf();
+        let config_hook = config_link.clone();
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let steps_hook = Arc::clone(&steps);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || Ok(queue_dir.clone())),
+            config_path: Arc::new(move || {
+                steps_hook.fetch_add(1, Ordering::AcqRel);
+                Some(config_hook.clone())
+            }),
+            now: Arc::new(|| local_at(12, 0, 0)),
+            read_orders: Arc::new(read),
+            fallback: Duration::from_millis(50),
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("symlinked config daytime wait loads", async || {
+            pending.load(Ordering::Acquire).then_some(())
+        })
+        .await;
+        let baseline = steps.load(Ordering::Acquire);
+        lune_waits::eventually_async("symlinked config polls on fallback cadence", async || {
+            (steps.load(Ordering::Acquire) > baseline).then_some(())
+        })
+        .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_worker_ignores_unrelated_config_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_file = config_dir.path().join(CONFIG_FILE);
+        fs::write(
+            &config_file,
+            "[talk]\nqueue_from='20:00'\nqueue_until='08:00'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let queue_dir = root.path().to_path_buf();
+        let config_hook = config_file.clone();
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let steps_hook = Arc::clone(&steps);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hooks = FollowHooks {
+            queue_root: Arc::new(move || Ok(queue_dir.clone())),
+            config_path: Arc::new(move || {
+                steps_hook.fetch_add(1, Ordering::AcqRel);
+                Some(config_hook.clone())
+            }),
+            now: Arc::new(|| local_at(12, 0, 0)),
+            read_orders: Arc::new(read),
+            fallback: RETRY,
+        };
+        let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
+
+        lune_waits::eventually_async("initial idle check runs", async || {
+            (steps.load(Ordering::Acquire) >= 1).then_some(())
+        })
+        .await;
+        let baseline = steps.load(Ordering::Acquire);
+
+        super::super::write_private_atomic(
+            &config_file,
+            b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+        )
+        .unwrap();
+        lune_waits::through_async(
+            SHORT_QUIET,
+            "config edits do not wake an idle queue worker",
+            || {
+                let current = steps.load(Ordering::Acquire);
+                (current > baseline).then_some(current)
             },
         )
         .await;
