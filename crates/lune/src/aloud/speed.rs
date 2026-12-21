@@ -36,6 +36,18 @@ pub struct Speed(Arc<AtomicU8>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Percent(u8);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Changed {
+    To(Percent),
+    AtBound(Percent),
+}
+
+impl Default for Percent {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
 impl Default for Speed {
     fn default() -> Self {
         Self(Arc::new(AtomicU8::new(NORMAL)))
@@ -56,7 +68,7 @@ impl Speed {
         Ok(())
     }
 
-    fn current(&self) -> Percent {
+    pub fn current(&self) -> Percent {
         Percent::new(self.0.load(Ordering::Relaxed)).expect("only reading speeds are stored")
     }
 
@@ -64,16 +76,19 @@ impl Speed {
         self.current().factor()
     }
 
-    pub fn change(&self, change: Change) -> Percent {
+    pub fn change(&self, change: Change) -> Changed {
         let current = self.current().0;
-        let percent = match change {
+        let next = match change {
             Change::Faster => (current + STEP).min(MAX),
             Change::Slower => (current - STEP).max(MIN),
             Change::Normal => NORMAL,
         };
-        let percent = Percent::new(percent).expect("a step stays on the reading speed scale");
+        let percent = Percent::new(next).expect("a step stays on the reading speed scale");
+        if next == current && matches!(change, Change::Faster | Change::Slower) {
+            return Changed::AtBound(percent);
+        }
         self.0.store(percent.0, Ordering::Relaxed);
-        percent
+        Changed::To(percent)
     }
 }
 
@@ -95,6 +110,8 @@ fn read_bounded(path: &Path) -> io::Result<String> {
 }
 
 impl Percent {
+    pub const NORMAL: Self = Self(NORMAL);
+
     const fn new(value: u8) -> Option<Self> {
         if value >= MIN && value <= MAX && value.is_multiple_of(STEP) {
             Some(Self(value))
@@ -109,6 +126,14 @@ impl Percent {
 
     pub fn value(self) -> u8 {
         self.0
+    }
+
+    pub fn is_bound(self) -> bool {
+        matches!(self.0, MIN | MAX)
+    }
+
+    pub fn label(self) -> String {
+        format!("{}x", self.factor())
     }
 
     fn factor(self) -> f32 {
@@ -129,7 +154,15 @@ impl Percent {
     }
 
     pub fn notice(self) -> String {
-        format!("Reading speed {}x", self.factor())
+        format!("Reading speed {}", self.label())
+    }
+
+    pub fn bound_notice(self) -> String {
+        match self.0 {
+            MIN => format!("Reading speed already at minimum ({})", self.label()),
+            MAX => format!("Reading speed already at maximum ({})", self.label()),
+            _ => self.notice(),
+        }
     }
 }
 
@@ -142,19 +175,44 @@ mod tests {
         let speed = Speed::default();
         let job = speed.clone();
         for (change, expected) in [
-            (Change::Slower, 75),
-            (Change::Slower, 75),
-            (Change::Faster, 100),
-            (Change::Faster, 125),
-            (Change::Faster, 150),
-            (Change::Faster, 175),
-            (Change::Faster, 200),
-            (Change::Faster, 200),
-            (Change::Normal, 100),
+            (Change::Slower, Changed::To(Percent::new(75).unwrap())),
+            (Change::Slower, Changed::AtBound(Percent::new(75).unwrap())),
+            (Change::Faster, Changed::To(Percent::new(100).unwrap())),
+            (Change::Faster, Changed::To(Percent::new(125).unwrap())),
+            (Change::Faster, Changed::To(Percent::new(150).unwrap())),
+            (Change::Faster, Changed::To(Percent::new(175).unwrap())),
+            (Change::Faster, Changed::To(Percent::new(200).unwrap())),
+            (Change::Faster, Changed::AtBound(Percent::new(200).unwrap())),
+            (Change::Normal, Changed::To(Percent::NORMAL)),
+            (Change::Normal, Changed::To(Percent::NORMAL)),
         ] {
-            assert_eq!(speed.change(change).value(), expected);
-            assert!((job.factor() * 100.0 - f32::from(expected)).abs() < f32::EPSILON);
+            let changed = speed.change(change);
+            assert_eq!(changed, expected);
+            let percent = match changed {
+                Changed::To(percent) | Changed::AtBound(percent) => percent,
+            };
+            assert!((job.factor() * 100.0 - f32::from(percent.value())).abs() < f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn speed_labels_and_bound_notices_report_the_limits() {
+        let min = Percent::new(MIN).unwrap();
+        let normal = Percent::NORMAL;
+        let max = Percent::new(MAX).unwrap();
+        assert!(min.is_bound());
+        assert!(!normal.is_bound());
+        assert!(max.is_bound());
+        assert_eq!(min.label(), "0.75x");
+        assert_eq!(normal.label(), "1x");
+        assert_eq!(Percent::new(125).unwrap().label(), "1.25x");
+        assert_eq!(max.label(), "2x");
+        assert_eq!(
+            min.bound_notice(),
+            "Reading speed already at minimum (0.75x)"
+        );
+        assert_eq!(max.bound_notice(), "Reading speed already at maximum (2x)");
+        assert_eq!(normal.bound_notice(), "Reading speed 1x");
     }
 
     #[test]

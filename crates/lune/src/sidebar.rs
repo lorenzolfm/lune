@@ -4286,6 +4286,7 @@ pub struct SidebarState {
     told: told::Told<Topic>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
+    aloud_active: bool,
     hands_free: bool,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
@@ -5266,6 +5267,10 @@ impl Sidebar {
         self.edit_if(|state| state.aloud(shown))
     }
 
+    pub fn aloud_active(&mut self, active: bool) {
+        self.edit_without_layout(|state| state.aloud_active = active);
+    }
+
     pub fn hands_free(&mut self, on: bool) {
         self.edit_without_layout(|state| state.hands_free = on);
     }
@@ -5687,6 +5692,7 @@ impl SidebarState {
             told: told::Told::default(),
             image_going: None,
             aloud: None,
+            aloud_active: false,
             hands_free: false,
             making: BTreeMap::new(),
             making_here: None,
@@ -10052,16 +10058,18 @@ impl SidebarState {
     }
 
     fn open_menu(&mut self) -> Asked {
+        let context = self
+            .row_context()
+            .with_hands_free(self.hands_free)
+            .with_aloud_active(self.aloud.is_some() || self.aloud_active);
         if self.showing == Showing::Flows
             && let Some(order) = self.flows.lit().and_then(FlowItem::overnight).cloned()
         {
-            let context = self.row_context().with_hands_free(self.hands_free);
             let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
                 InteractiveMenu::overnight_order(number, context, order)
             });
             return Asked::Nothing;
         }
-        let context = self.row_context().with_hands_free(self.hands_free);
         self.open_menu_for(context);
         Asked::Nothing
     }
@@ -27942,6 +27950,7 @@ mod tests {
         let _ = sidebar.aloud(Some(aloud::Shown::Reading {
             whose,
             text,
+            speed: aloud::Percent::parse("125").unwrap(),
             paused: false,
         }));
         let rows = marked(&mut sidebar);
@@ -27951,6 +27960,7 @@ mod tests {
             "what is read aloud marks no project's row: {rows:#?}"
         );
         assert!(rows[0].contains("nixos · the tests pass"), "{rows:#?}");
+        assert!(rows[0].contains("1.25x"), "{rows:#?}");
 
         let _ = sidebar.aloud(None);
         assert_eq!(marked(&mut sidebar), [""; 0]);
@@ -27963,6 +27973,7 @@ mod tests {
             Some(aloud::Shown::Reading {
                 whose,
                 text,
+                speed: aloud::Percent::NORMAL,
                 paused,
             })
         };
@@ -28027,6 +28038,7 @@ mod tests {
                 marked(aloud::Shown::Reading {
                     whose,
                     text,
+                    speed: aloud::Percent::NORMAL,
                     paused
                 }),
                 paused
@@ -28833,6 +28845,7 @@ mod tests {
         let _ = sidebar.aloud(Some(aloud::Shown::Reading {
             whose: aloud::Whose::Selection,
             text: "reading aloud".to_owned(),
+            speed: aloud::Percent::NORMAL,
             paused: false,
         }));
         let tall_stop = Position::new(tall.right() - 3, tall.bottom() - 3);

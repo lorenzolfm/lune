@@ -18,7 +18,7 @@ use luned::{FolderNames, folder};
 use rustix::fs::{Mode, OFlags};
 
 use crate::alerts::Key;
-use crate::aloud::{Change, Control, NothingToRead, Percent};
+use crate::aloud::{Change, Control, NothingPlaying, NothingToRead, Percent};
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
 use crate::notices::{Level, Standing};
@@ -158,8 +158,10 @@ enum FromHolder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FromVoiceHolder {
     NothingToRead,
+    NothingPlaying,
     Speed(Percent),
     SpeedUnsaved(Percent),
+    SpeedBound(Percent),
 }
 
 const SELECTION: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -263,8 +265,15 @@ impl FromVoiceHolder {
         let mut words = text.split_whitespace();
         let line = match words.next()? {
             "nothing-to-read" => FromVoiceHolder::NothingToRead,
+            "nothing-playing" => FromVoiceHolder::NothingPlaying,
             "speed" => FromVoiceHolder::Speed(Percent::parse(words.next()?)?),
             "speed-unsaved" => FromVoiceHolder::SpeedUnsaved(Percent::parse(words.next()?)?),
+            "speed-bound" => {
+                let percent = Percent::parse(words.next()?)?;
+                percent
+                    .is_bound()
+                    .then_some(FromVoiceHolder::SpeedBound(percent))?
+            }
             _ => return None,
         };
         words.next().is_none().then_some(line)
@@ -273,10 +282,12 @@ impl FromVoiceHolder {
     fn said(self) -> String {
         match self {
             FromVoiceHolder::NothingToRead => "nothing-to-read\n".to_owned(),
+            FromVoiceHolder::NothingPlaying => "nothing-playing\n".to_owned(),
             FromVoiceHolder::Speed(percent) => format!("speed {}\n", percent.value()),
             FromVoiceHolder::SpeedUnsaved(percent) => {
                 format!("speed-unsaved {}\n", percent.value())
             }
+            FromVoiceHolder::SpeedBound(percent) => format!("speed-bound {}\n", percent.value()),
         }
     }
 }
@@ -934,11 +945,13 @@ fn talk_voice(
             for line in lines(reads, FromVoiceHolder::parse) {
                 let (level, message) = match line {
                     FromVoiceHolder::NothingToRead => (Level::Info, NothingToRead.to_string()),
+                    FromVoiceHolder::NothingPlaying => (Level::Info, NothingPlaying.to_string()),
                     FromVoiceHolder::Speed(percent) => (Level::Info, percent.notice()),
                     FromVoiceHolder::SpeedUnsaved(percent) => (
                         Level::Warn,
                         format!("{}, could not save it for next time", percent.notice()),
                     ),
+                    FromVoiceHolder::SpeedBound(percent) => (Level::Info, percent.bound_notice()),
                 };
                 let event = Event::Notice(
                     level,
@@ -1126,16 +1139,25 @@ mod tests {
         for text in ["", "hello", "brief !!", "focused", "nothing-to-read"] {
             assert_eq!(ToVoiceHolder::parse(text), None, "{text:?}");
         }
-        assert_eq!(
-            FromVoiceHolder::parse(&FromVoiceHolder::NothingToRead.said()),
-            Some(FromVoiceHolder::NothingToRead)
-        );
+        for reply in [
+            FromVoiceHolder::NothingToRead,
+            FromVoiceHolder::NothingPlaying,
+            FromVoiceHolder::Speed(Percent::parse("125").unwrap()),
+            FromVoiceHolder::SpeedUnsaved(Percent::parse("150").unwrap()),
+            FromVoiceHolder::SpeedBound(Percent::parse("75").unwrap()),
+            FromVoiceHolder::SpeedBound(Percent::parse("200").unwrap()),
+        ] {
+            assert_eq!(FromVoiceHolder::parse(&reply.said()), Some(reply));
+        }
         for text in [
             ToVoiceHolder::Control(Control::Stop).said().as_str(),
             "nothing-to-read x",
+            "nothing-playing x",
             "speed 42",
             "speed 100 125",
             "speed-unsaved 0",
+            "speed-bound 100",
+            "speed-bound 42",
             "voiceless",
         ] {
             assert_eq!(FromVoiceHolder::parse(text), None, "{text:?}");
@@ -1346,6 +1368,13 @@ mod tests {
             warning,
             "Reading speed 1.25x, could not save it for next time"
         );
+        peers.reply(
+            number,
+            FromVoiceHolder::SpeedBound(Percent::parse("200").unwrap()),
+        );
+        assert_eq!(note(&clicked), "Reading speed already at maximum (2x)");
+        peers.reply(number, FromVoiceHolder::NothingPlaying);
+        assert_eq!(note(&clicked), NothingPlaying.to_string());
     }
 
     #[cfg(feature = "voice")]
