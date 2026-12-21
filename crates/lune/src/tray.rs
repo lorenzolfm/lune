@@ -796,7 +796,7 @@ fn watch(
                     link = Link::Lost(why);
                 }
                 Ok(Event::News(update)) => {
-                    let _ = sidebar.reread(update, SystemTime::now());
+                    let _ = sidebar.reread(*update, SystemTime::now());
                 }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {

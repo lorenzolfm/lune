@@ -3,14 +3,12 @@ use std::fmt::{self, Debug};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use lune_domain::projects::{ProjectId, ViewId};
 use serde::{Deserialize, Serialize};
 
-use crate::state;
+use crate::state::{self, LocalWrites, Observed, WriteClock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
@@ -145,7 +143,7 @@ enum Backing<M> {
     Through {
         dir: PathBuf,
         unfinished: String,
-        leftovers: BTreeSet<M>,
+        leftovers: BTreeMap<M, BTreeSet<String>>,
     },
     Lost(Lost),
 }
@@ -212,7 +210,11 @@ pub enum Change<M> {
     Moment(M, SystemTime),
     Invalid(M),
     Removed(M),
-    Leftover { mark: M, present: bool },
+    Leftover {
+        mark: M,
+        file: String,
+        present: bool,
+    },
 }
 
 impl<M: Copy> Change<M> {
@@ -226,17 +228,65 @@ impl<M: Copy> Change<M> {
     }
 }
 
+pub type Leftovers<M> = BTreeMap<M, BTreeSet<String>>;
+
+pub struct Scanned<M> {
+    pub moments: BTreeMap<M, SystemTime>,
+    pub leftovers: Leftovers<M>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update<M> {
     Delta {
-        observed: u64,
+        observed: Observed,
         changes: Vec<Change<M>>,
     },
     Snapshot {
-        observed: u64,
+        observed: Observed,
         moments: BTreeMap<M, SystemTime>,
-        leftovers: BTreeSet<M>,
+        leftovers: Leftovers<M>,
     },
+}
+
+fn insert_leftover<M: Mark>(leftovers: &mut BTreeMap<M, BTreeSet<String>>, mark: M, file: String) {
+    let files = leftovers.entry(mark).or_default();
+    files.insert(file);
+    assert!(!files.is_empty(), "a mark's leftover set is never empty");
+}
+
+fn remove_leftover<M: Mark>(leftovers: &mut BTreeMap<M, BTreeSet<String>>, mark: M, file: &str) {
+    let empty = match leftovers.get_mut(&mark) {
+        Some(files) => {
+            files.remove(file);
+            files.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        leftovers.remove(&mark);
+    }
+}
+
+fn kept_sets_equal<M: Mark>(
+    left_moments: &BTreeMap<M, SystemTime>,
+    left_leftovers: &BTreeMap<M, BTreeSet<String>>,
+    right_moments: &BTreeMap<M, SystemTime>,
+    right_leftovers: &BTreeMap<M, BTreeSet<String>>,
+) -> bool {
+    if left_leftovers.is_empty() && right_leftovers.is_empty() {
+        return left_moments.keys().eq(right_moments.keys());
+    }
+    let left_kept: BTreeSet<M> = left_moments
+        .keys()
+        .chain(left_leftovers.keys())
+        .copied()
+        .collect();
+    let right_kept: BTreeSet<M> = right_moments
+        .keys()
+        .chain(right_leftovers.keys())
+        .copied()
+        .collect();
+    left_kept == right_kept
 }
 
 pub fn read_path<M: Mark>(path: &Path) -> Option<Change<M>> {
@@ -252,16 +302,18 @@ pub fn read_path<M: Mark>(path: &Path) -> Option<Change<M>> {
         };
     }
     let mark = of_file::<M>(name)?;
+    let present = state::path_present(path)?;
     Some(Change::Leftover {
         mark,
-        present: path.exists(),
+        file: name.to_owned(),
+        present,
     })
 }
 
-pub fn scan<M: Mark>(dir: &Path) -> Option<(BTreeMap<M, SystemTime>, BTreeSet<M>)> {
+pub fn scan<M: Mark>(dir: &Path) -> Option<Scanned<M>> {
     let entries = fs::read_dir(dir).ok()?;
     let mut moments = BTreeMap::new();
-    let mut leftovers = BTreeSet::new();
+    let mut leftovers = BTreeMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -279,17 +331,20 @@ pub fn scan<M: Mark>(dir: &Path) -> Option<(BTreeMap<M, SystemTime>, BTreeSet<M>
             Some((mark, moment)) => {
                 moments.insert(mark, moment);
             }
-            None => leftovers.extend(of_file::<M>(name)),
+            None => {
+                if let Some(mark) = of_file::<M>(name) {
+                    insert_leftover(&mut leftovers, mark, name.to_owned());
+                }
+            }
         }
     }
-    Some((moments, leftovers))
+    Some(Scanned { moments, leftovers })
 }
 
 pub struct Ledger<M> {
     marks: Marks<M>,
     backing: Backing<M>,
-    write_gen: Arc<AtomicU64>,
-    local_writes: BTreeMap<M, u64>,
+    writes: LocalWrites<M>,
 }
 
 impl<M: Mark> Ledger<M> {
@@ -300,7 +355,7 @@ impl<M: Mark> Ledger<M> {
                 Backing::Through {
                     dir,
                     unfinished: state::unfinished(),
-                    leftovers: BTreeSet::new(),
+                    leftovers: BTreeMap::new(),
                 }
             }
             Err(error) => Backing::Lost(Lost::Io(dir, error)),
@@ -308,8 +363,7 @@ impl<M: Mark> Ledger<M> {
         let mut ledger = Ledger {
             marks: Marks::default(),
             backing,
-            write_gen: Arc::new(AtomicU64::new(0)),
-            local_writes: BTreeMap::new(),
+            writes: LocalWrites::default(),
         };
         ledger.reload();
         ledger
@@ -322,8 +376,8 @@ impl<M: Mark> Ledger<M> {
         }
     }
 
-    pub fn write_gen(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.write_gen)
+    pub fn write_clock(&self) -> WriteClock {
+        self.writes.clock()
     }
 
     pub fn lost(&self) -> Option<&Lost> {
@@ -339,7 +393,7 @@ impl<M: Mark> Ledger<M> {
 
     pub fn kept(&self) -> impl Iterator<Item = M> + '_ {
         let leftovers = match &self.backing {
-            Backing::Through { leftovers, .. } => Some(leftovers.iter().copied()),
+            Backing::Through { leftovers, .. } => Some(leftovers.keys().copied()),
             Backing::Lost(_) => None,
         };
         self.marks.kept().chain(leftovers.into_iter().flatten())
@@ -349,26 +403,30 @@ impl<M: Mark> Ledger<M> {
         self.marks.kept_revision()
     }
 
-    fn record_local_write(&mut self, mark: M) {
-        let generation = self.write_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.local_writes.insert(mark, generation);
-    }
-
     pub fn set(&mut self, mark: M, moment: Option<SystemTime>) -> bool {
         let mut lost = false;
-        let mut wrote = false;
+        let mut wrote = None;
+        let mut leftover_removed = false;
         if let Backing::Through {
             dir,
             unfinished,
             leftovers,
-        } = &self.backing
+        } = &mut self.backing
         {
-            match write(dir, unfinished, mark, moment) {
-                Ok(()) => wrote = true,
+            let guard = self.writes.begin();
+            let result = write(dir, unfinished, mark, moment);
+            let settled = guard.finish();
+            match result {
+                Ok(()) => {
+                    let had_leftover = leftovers.contains_key(&mark);
+                    remove_leftover(leftovers, mark, &mark.name());
+                    leftover_removed = had_leftover && !leftovers.contains_key(&mark);
+                    wrote = Some(settled);
+                }
                 Err(why) => {
                     let had_leftovers = !leftovers.is_empty();
                     self.backing = Backing::Lost(why);
-                    self.local_writes.clear();
+                    self.writes.clear();
                     if had_leftovers {
                         self.marks.kept_changed();
                     }
@@ -376,11 +434,34 @@ impl<M: Mark> Ledger<M> {
                 }
             }
         }
+        let had_moment = self.marks.moments.contains_key(&mark);
         self.marks.set(mark, moment);
-        if wrote {
-            self.record_local_write(mark);
+        if leftover_removed && !had_moment && moment.is_none() {
+            self.marks.kept_changed();
+        }
+        if let Some(settled) = wrote {
+            self.writes.record(mark, settled);
         }
         lost
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        moments: BTreeMap<M, SystemTime>,
+        next_leftovers: BTreeMap<M, BTreeSet<String>>,
+    ) -> bool {
+        let Backing::Through { leftovers, .. } = &mut self.backing else {
+            return false;
+        };
+        if !kept_sets_equal(&self.marks.moments, leftovers, &moments, &next_leftovers) {
+            self.marks.kept_changed();
+        }
+        *leftovers = next_leftovers;
+        if moments == self.marks.moments {
+            return false;
+        }
+        self.marks.moments = moments;
+        true
     }
 
     pub fn apply(&mut self, update: Update<M>) -> bool {
@@ -389,45 +470,51 @@ impl<M: Mark> Ledger<M> {
         };
         match update {
             Update::Delta { observed, changes } => {
-                self.local_writes
-                    .retain(|_, written_at| *written_at > observed);
+                assert!(!changes.is_empty(), "a ledger delta carries changes");
+                if !self.writes.accept(observed) {
+                    return false;
+                }
                 let mut changed = false;
                 for change in changes {
                     let mark = change.mark();
-                    if self.local_writes.contains_key(&mark) {
+                    if self.writes.protects(&mark) {
                         continue;
                     }
                     let was_kept =
-                        self.marks.moments.contains_key(&mark) || leftovers.contains(&mark);
+                        self.marks.moments.contains_key(&mark) || leftovers.contains_key(&mark);
                     match change {
                         Change::Moment(mark, at) => {
                             if self.marks.moments.insert(mark, at) != Some(at) {
                                 changed = true;
                             }
-                            leftovers.remove(&mark);
+                            remove_leftover(leftovers, mark, &mark.name());
                         }
                         Change::Invalid(mark) => {
                             if self.marks.moments.remove(&mark).is_some() {
                                 changed = true;
                             }
-                            leftovers.insert(mark);
+                            insert_leftover(leftovers, mark, mark.name());
                         }
                         Change::Removed(mark) => {
                             if self.marks.moments.remove(&mark).is_some() {
                                 changed = true;
                             }
-                            leftovers.remove(&mark);
+                            remove_leftover(leftovers, mark, &mark.name());
                         }
-                        Change::Leftover { mark, present } => {
+                        Change::Leftover {
+                            mark,
+                            file,
+                            present,
+                        } => {
                             if present {
-                                leftovers.insert(mark);
+                                insert_leftover(leftovers, mark, file);
                             } else {
-                                leftovers.remove(&mark);
+                                remove_leftover(leftovers, mark, &file);
                             }
                         }
                     }
                     let is_kept =
-                        self.marks.moments.contains_key(&mark) || leftovers.contains(&mark);
+                        self.marks.moments.contains_key(&mark) || leftovers.contains_key(&mark);
                     if was_kept != is_kept {
                         self.marks.kept_changed();
                     }
@@ -439,9 +526,10 @@ impl<M: Mark> Ledger<M> {
                 mut moments,
                 leftovers: mut next_leftovers,
             } => {
-                self.local_writes
-                    .retain(|_, written_at| *written_at > observed);
-                for &mark in self.local_writes.keys() {
+                if !self.writes.accept(observed) {
+                    return false;
+                }
+                for &mark in self.writes.protected() {
                     match self.marks.moments.get(&mark).copied() {
                         Some(at) => {
                             moments.insert(mark, at);
@@ -450,45 +538,28 @@ impl<M: Mark> Ledger<M> {
                             moments.remove(&mark);
                         }
                     }
-                    if leftovers.contains(&mark) {
-                        next_leftovers.insert(mark);
-                    } else {
-                        next_leftovers.remove(&mark);
+                    match leftovers.get(&mark) {
+                        Some(files) => {
+                            next_leftovers.insert(mark, files.clone());
+                        }
+                        None => {
+                            next_leftovers.remove(&mark);
+                        }
                     }
                 }
-                let kept_same = self
-                    .marks
-                    .moments
-                    .keys()
-                    .chain(leftovers.iter())
-                    .copied()
-                    .eq(moments.keys().chain(&next_leftovers).copied());
-                if !kept_same {
-                    self.marks.kept_changed();
-                }
-                *leftovers = next_leftovers;
-                if moments == self.marks.moments {
-                    return false;
-                }
-                self.marks.moments = moments;
-                true
+                self.apply_snapshot(moments, next_leftovers)
             }
         }
     }
 
     pub fn reload(&mut self) -> bool {
-        let observed = self.write_gen.load(Ordering::Acquire);
         let Backing::Through { dir, .. } = &self.backing else {
             return false;
         };
-        let Some((moments, leftovers)) = scan(dir) else {
+        let Some(Scanned { moments, leftovers }) = scan(dir) else {
             return false;
         };
-        self.apply(Update::Snapshot {
-            observed,
-            moments,
-            leftovers,
-        })
+        self.apply_snapshot(moments, leftovers)
     }
 
     pub fn forget(&mut self, gone: &BTreeSet<M>) -> bool {
@@ -503,7 +574,7 @@ impl<M: Mark> Ledger<M> {
         }
         if let Backing::Through { leftovers, .. } = &mut self.backing {
             let before = leftovers.len();
-            leftovers.retain(|mark| !gone.contains(mark));
+            leftovers.retain(|mark, _| !gone.contains(mark));
             if leftovers.len() < before {
                 self.marks.kept_changed();
             }
@@ -515,6 +586,7 @@ impl<M: Mark> Ledger<M> {
         let Backing::Through { dir, .. } = &self.backing else {
             return lost;
         };
+        let guard = self.writes.begin();
         let Ok(entries) = fs::read_dir(dir) else {
             return lost;
         };
@@ -527,9 +599,9 @@ impl<M: Mark> Ledger<M> {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        let generation = self.write_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let settled = guard.finish();
         for &mark in gone {
-            self.local_writes.insert(mark, generation);
+            self.writes.record(mark, settled);
         }
         lost
     }
@@ -853,23 +925,23 @@ mod tests {
         writer.set(one, Some(at(10)));
         let change = read_path::<Key>(&one_path).unwrap();
         assert!(incremental.apply(Update::Delta {
-            observed: incremental.write_gen().load(Ordering::Acquire),
+            observed: incremental.write_clock().load(),
             changes: vec![change.clone()],
         }));
         assert!(!incremental.apply(Update::Delta {
-            observed: incremental.write_gen().load(Ordering::Acquire),
+            observed: incremental.write_clock().load(),
             changes: vec![change],
         }));
         assert!(full.reload());
         assert_eq!(incremental.get(one), full.get(one));
 
         fs::write(&two_path, "not-a-timestamp\n").unwrap();
-        let rev_before = incremental.kept_revision();
+        let revision_before = incremental.kept_revision();
         assert!(!incremental.apply(Update::Delta {
-            observed: incremental.write_gen().load(Ordering::Acquire),
+            observed: incremental.write_clock().load(),
             changes: vec![read_path::<Key>(&two_path).unwrap()],
         }));
-        assert!(incremental.kept_revision() > rev_before);
+        assert!(incremental.kept_revision() > revision_before);
         full.reload();
         assert_eq!(
             incremental.kept().collect::<BTreeSet<_>>(),
@@ -877,12 +949,12 @@ mod tests {
         );
 
         fs::write(&three_half, "5\n").unwrap();
-        let rev_before = incremental.kept_revision();
+        let revision_before = incremental.kept_revision();
         assert!(!incremental.apply(Update::Delta {
-            observed: incremental.write_gen().load(Ordering::Acquire),
+            observed: incremental.write_clock().load(),
             changes: vec![read_path::<Key>(&three_half).unwrap()],
         }));
-        assert!(incremental.kept_revision() > rev_before);
+        assert!(incremental.kept_revision() > revision_before);
         full.reload();
         assert_eq!(
             incremental.kept().collect::<BTreeSet<_>>(),
@@ -890,12 +962,12 @@ mod tests {
         );
 
         fs::remove_file(&three_half).unwrap();
-        let rev_before = incremental.kept_revision();
+        let revision_before = incremental.kept_revision();
         assert!(!incremental.apply(Update::Delta {
-            observed: incremental.write_gen().load(Ordering::Acquire),
+            observed: incremental.write_clock().load(),
             changes: vec![read_path::<Key>(&three_half).unwrap()],
         }));
-        assert!(incremental.kept_revision() > rev_before);
+        assert!(incremental.kept_revision() > revision_before);
         full.reload();
         assert_eq!(
             incremental.kept().collect::<BTreeSet<_>>(),
@@ -904,7 +976,7 @@ mod tests {
 
         writer.set(one, None);
         assert!(incremental.apply(Update::Delta {
-            observed: incremental.write_gen().load(Ordering::Acquire),
+            observed: incremental.write_clock().load(),
             changes: vec![read_path::<Key>(&one_path).unwrap()],
         }));
         assert!(full.reload());
@@ -915,9 +987,9 @@ mod tests {
         );
 
         writer.set(one, Some(at(42)));
-        let (moments, leftovers) = scan::<Key>(&dir).unwrap();
+        let Scanned { moments, leftovers } = scan::<Key>(&dir).unwrap();
         assert!(incremental.apply(Update::Snapshot {
-            observed: incremental.write_gen().load(Ordering::Acquire),
+            observed: incremental.write_clock().load(),
             moments,
             leftovers,
         }));
@@ -938,20 +1010,23 @@ mod tests {
         let other = key(10, 2);
         local.set(mark, Some(at(10)));
 
-        let gen_before_write = local.write_gen().load(Ordering::Acquire);
+        let observed_before_write = local.write_clock().load();
         let mark_path = dir.join(mark.name());
         let stale_change = read_path::<Key>(&mark_path).unwrap();
-        let (stale_moments, stale_leftovers) = scan::<Key>(&dir).unwrap();
+        let Scanned {
+            moments: stale_moments,
+            leftovers: stale_leftovers,
+        } = scan::<Key>(&dir).unwrap();
 
-        let write_gen = local.write_gen();
+        let write_clock = local.write_clock();
         let read_started = std::sync::Arc::new(std::sync::Barrier::new(2));
         let write_done = std::sync::Arc::new(std::sync::Barrier::new(2));
         let bg = {
             let dir = dir.clone();
-            let read_started = Arc::clone(&read_started);
-            let write_done = Arc::clone(&write_done);
+            let read_started = std::sync::Arc::clone(&read_started);
+            let write_done = std::sync::Arc::clone(&write_done);
             std::thread::spawn(move || {
-                let observed = write_gen.load(Ordering::Acquire);
+                let observed = write_clock.load();
                 let change = read_path::<Key>(&dir.join(mark.name())).unwrap();
                 read_started.wait();
                 write_done.wait();
@@ -971,13 +1046,13 @@ mod tests {
         assert_eq!(local.get(mark), Some(at(25)));
 
         assert!(!local.apply(Update::Delta {
-            observed: gen_before_write,
+            observed: observed_before_write,
             changes: vec![stale_change],
         }));
         assert_eq!(local.get(mark), Some(at(25)));
 
         assert!(!local.apply(Update::Snapshot {
-            observed: gen_before_write,
+            observed: observed_before_write,
             moments: stale_moments,
             leftovers: stale_leftovers,
         }));
@@ -985,20 +1060,20 @@ mod tests {
 
         let mut peer = Ledger::within(dir.clone());
         peer.set(other, Some(at(30)));
-        let fresh_gen = local.write_gen().load(Ordering::Acquire);
+        let fresh_observed = local.write_clock().load();
         let fresh = read_path::<Key>(&dir.join(other.name())).unwrap();
         assert!(local.apply(Update::Delta {
-            observed: fresh_gen,
+            observed: fresh_observed,
             changes: vec![fresh],
         }));
         assert_eq!(local.get(mark), Some(at(25)));
         assert_eq!(local.get(other), Some(at(30)));
 
         peer.set(mark, Some(at(99)));
-        let settled_gen = local.write_gen().load(Ordering::Acquire);
+        let settled_observed = local.write_clock().load();
         let settled = read_path::<Key>(&mark_path).unwrap();
         assert!(local.apply(Update::Delta {
-            observed: settled_gen,
+            observed: settled_observed,
             changes: vec![settled],
         }));
         assert_eq!(local.get(mark), Some(at(99)));
@@ -1011,11 +1086,122 @@ mod tests {
         let mut ledger = Ledger::within(dir.clone());
         let mark = key(10, 1);
         let update = Update::Delta {
-            observed: ledger.write_gen().load(Ordering::Acquire),
+            observed: ledger.write_clock().load(),
             changes: vec![Change::Moment(mark, at(77))],
         };
         fs::remove_dir_all(&dir).unwrap();
         assert!(ledger.apply(update));
         assert_eq!(ledger.get(mark), Some(at(77)));
+    }
+
+    #[test]
+    fn incremental_leftovers_track_each_file_separately_and_match_scan() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("seen");
+        let mut incremental = Ledger::within(dir.clone());
+        let mut full = Ledger::within(dir.clone());
+        let mut writer = Ledger::within(dir.clone());
+
+        let one = key(10, 1);
+        let two = key(10, 2);
+        let one_path = dir.join(one.name());
+        let one_half_a = dir.join(format!("{}.aaa.new", one.name()));
+        let one_half_b = dir.join(format!("{}.bbb.new", one.name()));
+        let two_path = dir.join(two.name());
+        let two_half = dir.join(format!("{}.ccc.new", two.name()));
+
+        writer.set(one, Some(at(10)));
+        fs::write(&one_half_a, "1\n").unwrap();
+        fs::write(&one_half_b, "2\n").unwrap();
+        assert!(incremental.apply(Update::Delta {
+            observed: incremental.write_clock().load(),
+            changes: vec![
+                read_path::<Key>(&one_path).unwrap(),
+                read_path::<Key>(&one_half_a).unwrap(),
+                read_path::<Key>(&one_half_b).unwrap(),
+            ],
+        }));
+
+        writer.set(one, Some(at(20)));
+        assert!(incremental.apply(Update::Delta {
+            observed: incremental.write_clock().load(),
+            changes: vec![read_path::<Key>(&one_path).unwrap()],
+        }));
+        writer.set(one, None);
+        assert!(incremental.apply(Update::Delta {
+            observed: incremental.write_clock().load(),
+            changes: vec![read_path::<Key>(&one_path).unwrap()],
+        }));
+        full.reload();
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+        assert!(incremental.kept().any(|mark| mark == one));
+
+        fs::remove_file(&one_half_a).unwrap();
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_clock().load(),
+            changes: vec![read_path::<Key>(&one_half_a).unwrap()],
+        }));
+        full.reload();
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+        assert!(incremental.kept().any(|mark| mark == one));
+
+        fs::remove_file(&one_half_b).unwrap();
+        let revision_before = incremental.kept_revision();
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_clock().load(),
+            changes: vec![read_path::<Key>(&one_half_b).unwrap()],
+        }));
+        assert!(incremental.kept_revision() > revision_before);
+        full.reload();
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+
+        fs::write(&two_path, "bad\n").unwrap();
+        fs::write(&two_half, "3\n").unwrap();
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_clock().load(),
+            changes: vec![
+                read_path::<Key>(&two_path).unwrap(),
+                read_path::<Key>(&two_half).unwrap(),
+            ],
+        }));
+        fs::remove_file(&two_half).unwrap();
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_clock().load(),
+            changes: vec![read_path::<Key>(&two_half).unwrap()],
+        }));
+        assert!(incremental.kept().any(|mark| mark == two));
+        let revision_before = incremental.kept_revision();
+        assert!(!incremental.set(two, None));
+        assert!(incremental.kept_revision() > revision_before);
+        assert!(incremental.kept().all(|mark| mark != two));
+    }
+
+    #[test]
+    fn reload_preserves_protection_against_inflight_stale_updates() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("seen");
+        let mut local = Ledger::within(dir.clone());
+        let mark = key(10, 1);
+        local.set(mark, Some(at(10)));
+
+        let stale_observed = local.write_clock().load();
+        let stale_change = read_path::<Key>(&dir.join(mark.name())).unwrap();
+
+        local.set(mark, Some(at(25)));
+        assert!(!local.reload());
+        assert!(!local.apply(Update::Delta {
+            observed: stale_observed,
+            changes: vec![stale_change],
+        }));
+        assert_eq!(local.get(mark), Some(at(25)));
     }
 }

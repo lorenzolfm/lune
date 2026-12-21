@@ -472,7 +472,7 @@ pub enum Event {
         control: Control,
     },
     Folds(folds::Update),
-    News(news::Update),
+    News(Box<news::Update>),
     Agent,
     Work {
         number: HomeId,
@@ -7819,7 +7819,7 @@ impl App {
                 self.control_reader(voiced, control, Some(from))
             }
             Event::News(update) => {
-                self.sidebar.reread(update, now.system) && self.sidebar_changed()
+                self.sidebar.reread(*update, now.system) && self.sidebar_changed()
             }
             Event::Agent => self.sidebar.reagent(),
         };
@@ -27747,7 +27747,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         std::fs::write(&folded_project, b"").unwrap();
         app.handle_at(
             Event::Folds(folds::Update::Delta {
-                observed: u64::MAX,
+                observed: crate::state::Observed::LATEST,
                 changes: vec![folds::FoldChange::Sessions {
                     name: folded_name,
                     present: true,

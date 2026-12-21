@@ -1,9 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_protocol::said::Said;
@@ -14,7 +11,7 @@ use crate::host::{Event, ToLoop};
 use crate::ledger::{self, Key, Ledger, Mark, Marks, Session};
 use crate::live::{Lists, Missing};
 use crate::machines::Machine;
-use crate::state::{self, Changes};
+use crate::state::{self, Changes, DirTarget, Loaded, Observed, ReadOutcome, WriteClock};
 
 const DWELL: Duration = Duration::from_secs(1);
 
@@ -172,7 +169,8 @@ impl Ledgers {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 pub struct Update {
     pub seen: Option<ledger::Update<Key>>,
     pub stayed: Option<ledger::Update<Session>>,
@@ -428,69 +426,86 @@ impl News {
     }
 }
 
+enum LoadedLedger<M> {
+    Delta(Vec<ledger::Change<M>>),
+    Snapshot(ledger::Scanned<M>),
+}
+
+impl<M> LoadedLedger<M> {
+    fn into_update(self, observed: Observed) -> ledger::Update<M> {
+        match self {
+            LoadedLedger::Delta(changes) => ledger::Update::Delta { observed, changes },
+            LoadedLedger::Snapshot(ledger::Scanned { moments, leftovers }) => {
+                ledger::Update::Snapshot {
+                    observed,
+                    moments,
+                    leftovers,
+                }
+            }
+        }
+    }
+}
+
 struct Target {
-    dir: PathBuf,
-    canonical: Option<PathBuf>,
-    write_gen: Arc<AtomicU64>,
+    dir: DirTarget,
+    write_clock: WriteClock,
 }
 
 impl Target {
     fn of<M: Mark>(ledger: &Ledger<M>) -> Option<Self> {
         let dir = ledger.dir()?.to_owned();
-        let canonical = fs::canonicalize(&dir).ok();
         Some(Self {
-            dir,
-            canonical,
-            write_gen: ledger.write_gen(),
+            dir: DirTarget::new(dir),
+            write_clock: ledger.write_clock(),
         })
     }
 
-    fn matches_dir(&self, path: &Path) -> bool {
-        path == self.dir || self.canonical.as_deref() == Some(path)
+    fn read_snapshot<M: Mark>(&self) -> Option<LoadedLedger<M>> {
+        ledger::scan(self.dir.dir()).map(LoadedLedger::Snapshot)
     }
 
-    fn owns(&self, path: &Path) -> bool {
-        path.parent().is_some_and(|parent| self.matches_dir(parent))
-    }
-
-    fn scan<M: Mark>(&self, observed: u64) -> Option<ledger::Update<M>> {
-        let (moments, leftovers) = ledger::scan(&self.dir)?;
-        Some(ledger::Update::Snapshot {
-            observed,
-            moments,
-            leftovers,
-        })
-    }
-
-    fn load<M: Mark>(&self, changes: &Changes) -> Option<ledger::Update<M>> {
-        let observed = self.write_gen.load(Ordering::Acquire);
+    fn read_changes<M: Mark>(&self, changes: &Changes) -> Option<LoadedLedger<M>> {
         match changes {
-            Changes::Rescan => self.scan(observed),
+            Changes::Rescan => self.read_snapshot(),
             Changes::Paths(paths) => {
+                assert!(!paths.is_empty(), "watched news paths are never empty");
+                assert!(
+                    paths.len() <= state::PATHS_MAX,
+                    "watched news paths never exceed PATHS_MAX"
+                );
                 let mut rescan = false;
                 let mut deltas = Vec::new();
                 for path in paths {
-                    if self.matches_dir(path) {
+                    if self.dir.matches_dir(path) {
                         rescan = true;
                         break;
                     }
-                    if self.owns(path)
+                    if self.dir.owns(path)
                         && let Some(change) = ledger::read_path::<M>(path)
                     {
                         deltas.push(change);
                     }
                 }
                 if rescan {
-                    self.scan(observed)
+                    self.read_snapshot()
                 } else if deltas.is_empty() {
                     None
                 } else {
-                    Some(ledger::Update::Delta {
-                        observed,
-                        changes: deltas,
-                    })
+                    Some(LoadedLedger::Delta(deltas))
                 }
             }
+        }
+    }
+
+    fn load<M: Mark>(&self, changes: &Changes) -> (Option<ledger::Update<M>>, bool) {
+        match self
+            .write_clock
+            .read_stable(|| self.read_changes::<M>(changes))
+        {
+            ReadOutcome::Settled(observed, loaded) => (Some(loaded.into_update(observed)), false),
+            ReadOutcome::Raced(observed, loaded) => (Some(loaded.into_update(observed)), true),
+            ReadOutcome::Empty => (None, false),
+            ReadOutcome::RacedEmpty => (None, true),
         }
     }
 }
@@ -502,13 +517,26 @@ struct Targets {
 }
 
 impl Targets {
-    fn load(&self, changes: &Changes) -> Option<Update> {
+    fn load(&self, changes: &Changes) -> (Option<Update>, bool) {
+        let (seen, seen_raced) = self
+            .seen
+            .as_ref()
+            .map_or((None, false), |target| target.load(changes));
+        let (stayed, stayed_raced) = self
+            .stayed
+            .as_ref()
+            .map_or((None, false), |target| target.load(changes));
+        let (unread, unread_raced) = self
+            .unread
+            .as_ref()
+            .map_or((None, false), |target| target.load(changes));
         let update = Update {
-            seen: self.seen.as_ref().and_then(|target| target.load(changes)),
-            stayed: self.stayed.as_ref().and_then(|target| target.load(changes)),
-            unread: self.unread.as_ref().and_then(|target| target.load(changes)),
+            seen,
+            stayed,
+            unread,
         };
-        (!update.is_empty()).then_some(update)
+        let raced = seen_raced || stayed_raced || unread_raced;
+        ((!update.is_empty()).then_some(update), raced)
     }
 }
 
@@ -516,10 +544,17 @@ pub fn watch(news: &News, events: ToLoop) -> notify::Result<RecommendedWatcher> 
     let dirs = news.dirs();
     let targets = news.targets();
     state::watch(&dirs, events, move |changes| {
-        targets
-            .as_ref()
-            .and_then(|targets| targets.load(&changes))
-            .map(Event::News)
+        let Some(targets) = targets.as_ref() else {
+            return Loaded {
+                event: None,
+                raced: false,
+            };
+        };
+        let (update, raced) = targets.load(changes);
+        Loaded {
+            event: update.map(|update| Event::News(Box::new(update))),
+            raced,
+        }
     })
 }
 
@@ -918,7 +953,9 @@ mod tests {
         peer.mark_unread(unnotified_key, at(501));
 
         let changed_path = runtime.join("unread").join(target_key.name());
-        let update = targets.load(&Changes::Paths(vec![changed_path])).unwrap();
+        let (update, raced) = targets.load(&Changes::Paths(vec![changed_path]));
+        assert!(!raced);
+        let update = update.unwrap();
         assert!(update.seen.is_none());
         assert!(update.stayed.is_none());
         match &update.unread {
@@ -945,17 +982,19 @@ mod tests {
 
         let _ = peer.ledgers.stayed_set(session(10), Some(at(250)));
         let stayed_path = runtime.join("stayed").join(session(10).name());
-        let stayed_update = targets.load(&Changes::Paths(vec![stayed_path])).unwrap();
+        let (stayed_update, raced) = targets.load(&Changes::Paths(vec![stayed_path]));
+        assert!(!raced);
         assert!(
-            !here.apply(stayed_update),
+            !here.apply(stayed_update.unwrap()),
             "stayed-only updates do not trigger a sidebar row rebuild"
         );
         assert_eq!(here.last_seen(session(10)), Some(at(250)));
 
         peer.mark_unread(view(1), at(300));
         peer.read(view(2), finished(view(2)), at(301));
-        let rescan = targets.load(&Changes::Rescan).unwrap();
-        assert!(here.apply(rescan));
+        let (rescan, raced) = targets.load(&Changes::Rescan);
+        assert!(!raced);
+        assert!(here.apply(rescan.unwrap()));
         assert!(here.is_unread(view(1)));
         assert!(!here.is_new(view(2), finished(view(2))));
         assert!(!here.reload());
@@ -975,7 +1014,7 @@ mod tests {
         let mut peer = News::within(&runtime);
         peer.mark_unread(view(1), at(400));
         eventually("news marked elsewhere", || match heard.try_recv().ok()? {
-            Event::News(update) => here.apply(update).then_some(()),
+            Event::News(update) => here.apply(*update).then_some(()),
             _ => None,
         });
         assert!(here.is_unread(view(1)));

@@ -1,10 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use lune_domain::projects::{ProjectId, WorktreeId};
 use luned::Destination;
@@ -12,7 +10,9 @@ use notify::RecommendedWatcher;
 
 use crate::host::{Event, ToLoop};
 use crate::machines::Machine;
-use crate::state::{self, Changes};
+use crate::state::{
+    self, Changes, DirTarget, Loaded, LocalWrites, Observed, ReadOutcome, WriteClock,
+};
 
 const LOCAL: &str = "-";
 
@@ -92,20 +92,21 @@ pub enum FoldChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
     Delta {
-        observed: u64,
+        observed: Observed,
         changes: Vec<FoldChange>,
     },
     Snapshot {
-        observed: u64,
+        observed: Observed,
         sessions: Option<BTreeSet<String>>,
         machines: Option<BTreeSet<String>>,
     },
 }
 
+#[cfg(test)]
 impl Default for Update {
     fn default() -> Self {
         Update::Delta {
-            observed: 0,
+            observed: Observed::ZERO,
             changes: Vec::new(),
         }
     }
@@ -117,8 +118,7 @@ pub struct Folds {
     machines: BTreeSet<String>,
     heard: HashMap<Machine, BTreeSet<(Kept, String)>>,
     sharing: Sharing,
-    write_gen: Arc<AtomicU64>,
-    local_writes: BTreeMap<(Kept, String), u64>,
+    writes: LocalWrites<(Kept, String)>,
 }
 
 #[derive(Default)]
@@ -207,13 +207,14 @@ impl Folds {
 
     fn set_file(&mut self, kept: Kept, name: String, folded: bool) -> FoldSet {
         let mut lost = false;
-        let mut wrote = false;
+        let mut wrote = None;
         if let Sharing::Folders { sessions, machines } = &self.sharing {
             let dir = match kept {
                 Kept::Sessions => sessions,
                 Kept::Machines => machines,
             };
             let path = dir.join(&name);
+            let guard = self.writes.begin();
             let written = if folded {
                 fs::write(&path, "")
             } else {
@@ -222,18 +223,18 @@ impl Folds {
                     _ => Err(error),
                 })
             };
+            let settled = guard.finish();
             match written {
-                Ok(()) => wrote = true,
+                Ok(()) => wrote = Some(settled),
                 Err(error) => {
                     self.sharing = Sharing::Lost(format!("{}: {error}", path.display()));
-                    self.local_writes.clear();
+                    self.writes.clear();
                     lost = true;
                 }
             }
         }
-        if wrote {
-            let generation = self.write_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            self.local_writes.insert((kept, name.clone()), generation);
+        if let Some(settled) = wrote {
+            self.writes.record((kept, name.clone()), settled);
         }
         let names = match kept {
             Kept::Sessions => &mut self.sessions,
@@ -260,21 +261,44 @@ impl Folds {
         }
     }
 
+    fn apply_snapshot(
+        &mut self,
+        sessions: Option<BTreeSet<String>>,
+        machines: Option<BTreeSet<String>>,
+    ) -> bool {
+        let mut changed = false;
+        for (current, read) in [
+            (&mut self.sessions, sessions),
+            (&mut self.machines, machines),
+        ] {
+            let Some(read) = read else {
+                continue;
+            };
+            if read != *current {
+                *current = read;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn apply(&mut self, update: Update) -> bool {
         let Sharing::Folders { .. } = &self.sharing else {
             return false;
         };
         match update {
             Update::Delta { observed, changes } => {
-                self.local_writes
-                    .retain(|_, written_at| *written_at > observed);
+                assert!(!changes.is_empty(), "a fold delta carries changes");
+                if !self.writes.accept(observed) {
+                    return false;
+                }
                 let mut changed = false;
                 for change in changes {
                     let (kept, name, present) = match change {
                         FoldChange::Sessions { name, present } => (Kept::Sessions, name, present),
                         FoldChange::Machines { name, present } => (Kept::Machines, name, present),
                     };
-                    if self.local_writes.contains_key(&(kept, name.clone())) {
+                    if self.writes.protects(&(kept, name.clone())) {
                         continue;
                     }
                     let names = match kept {
@@ -291,20 +315,20 @@ impl Folds {
             }
             Update::Snapshot {
                 observed,
-                sessions,
-                machines,
+                mut sessions,
+                mut machines,
             } => {
-                self.local_writes
-                    .retain(|_, written_at| *written_at > observed);
-                let mut changed = false;
+                if !self.writes.accept(observed) {
+                    return false;
+                }
                 for (kept, current, read) in [
-                    (Kept::Sessions, &mut self.sessions, sessions),
-                    (Kept::Machines, &mut self.machines, machines),
+                    (Kept::Sessions, &self.sessions, &mut sessions),
+                    (Kept::Machines, &self.machines, &mut machines),
                 ] {
-                    let Some(mut read) = read else {
+                    let Some(read) = read.as_mut() else {
                         continue;
                     };
-                    for (local_kept, name) in self.local_writes.keys() {
+                    for (local_kept, name) in self.writes.protected() {
                         if *local_kept != kept {
                             continue;
                         }
@@ -314,27 +338,19 @@ impl Folds {
                             read.remove(name);
                         }
                     }
-                    if read != *current {
-                        *current = read;
-                        changed = true;
-                    }
                 }
-                changed
+                self.apply_snapshot(sessions, machines)
             }
         }
     }
 
     pub fn reload(&mut self) -> bool {
-        let observed = self.write_gen.load(Ordering::Acquire);
         let Sharing::Folders { sessions, machines } = &self.sharing else {
             return false;
         };
-        let update = Update::Snapshot {
-            observed,
-            sessions: scan_dir(sessions),
-            machines: scan_dir(machines),
-        };
-        self.apply(update)
+        let sessions = scan_dir(sessions);
+        let machines = scan_dir(machines);
+        self.apply_snapshot(sessions, machines)
     }
 
     fn targets(&self) -> Option<Targets> {
@@ -344,7 +360,7 @@ impl Folds {
         Some(Targets {
             sessions: DirTarget::new(sessions.clone()),
             machines: DirTarget::new(machines.clone()),
-            write_gen: Arc::clone(&self.write_gen),
+            write_clock: self.writes.clock(),
         })
     }
 }
@@ -358,42 +374,52 @@ fn scan_dir(dir: &Path) -> Option<BTreeSet<String>> {
     )
 }
 
-struct DirTarget {
-    dir: PathBuf,
-    canonical: Option<PathBuf>,
+enum LoadedFolds {
+    Delta(Vec<FoldChange>),
+    Snapshot {
+        sessions: Option<BTreeSet<String>>,
+        machines: Option<BTreeSet<String>>,
+    },
 }
 
-impl DirTarget {
-    fn new(dir: PathBuf) -> Self {
-        let canonical = fs::canonicalize(&dir).ok();
-        Self { dir, canonical }
-    }
-
-    fn matches_dir(&self, path: &Path) -> bool {
-        path == self.dir || self.canonical.as_deref() == Some(path)
-    }
-
-    fn owns(&self, path: &Path) -> bool {
-        path.parent().is_some_and(|parent| self.matches_dir(parent))
+impl LoadedFolds {
+    fn into_update(self, observed: Observed) -> Update {
+        match self {
+            LoadedFolds::Delta(changes) => Update::Delta { observed, changes },
+            LoadedFolds::Snapshot { sessions, machines } => Update::Snapshot {
+                observed,
+                sessions,
+                machines,
+            },
+        }
     }
 }
 
 struct Targets {
     sessions: DirTarget,
     machines: DirTarget,
-    write_gen: Arc<AtomicU64>,
+    write_clock: WriteClock,
 }
 
 impl Targets {
-    fn load(&self, changes: &Changes) -> Option<Update> {
-        let observed = self.write_gen.load(Ordering::Acquire);
+    fn read_snapshot(&self) -> Option<LoadedFolds> {
+        let sessions = scan_dir(self.sessions.dir());
+        let machines = scan_dir(self.machines.dir());
+        if sessions.is_none() && machines.is_none() {
+            return None;
+        }
+        Some(LoadedFolds::Snapshot { sessions, machines })
+    }
+
+    fn read_changes(&self, changes: &Changes) -> Option<LoadedFolds> {
         match changes {
-            Changes::Rescan => Some(Update::Snapshot {
-                observed,
-                sessions: scan_dir(&self.sessions.dir),
-                machines: scan_dir(&self.machines.dir),
-            }),
+            Changes::Rescan => self.read_snapshot(),
             Changes::Paths(paths) => {
+                assert!(!paths.is_empty(), "watched fold paths are never empty");
+                assert!(
+                    paths.len() <= state::PATHS_MAX,
+                    "watched fold paths never exceed PATHS_MAX"
+                );
                 let mut rescan = false;
                 let mut deltas = Vec::new();
                 for path in paths {
@@ -408,32 +434,32 @@ impl Targets {
                         continue;
                     };
                     if self.sessions.owns(path) {
-                        deltas.push(FoldChange::Sessions {
-                            name,
-                            present: path.exists(),
-                        });
-                    } else if self.machines.owns(path) {
-                        deltas.push(FoldChange::Machines {
-                            name,
-                            present: path.exists(),
-                        });
+                        if let Some(present) = state::path_present(path) {
+                            deltas.push(FoldChange::Sessions { name, present });
+                        }
+                    } else if self.machines.owns(path)
+                        && let Some(present) = state::path_present(path)
+                    {
+                        deltas.push(FoldChange::Machines { name, present });
                     }
                 }
                 if rescan {
-                    Some(Update::Snapshot {
-                        observed,
-                        sessions: scan_dir(&self.sessions.dir),
-                        machines: scan_dir(&self.machines.dir),
-                    })
+                    self.read_snapshot()
                 } else if deltas.is_empty() {
                     None
                 } else {
-                    Some(Update::Delta {
-                        observed,
-                        changes: deltas,
-                    })
+                    Some(LoadedFolds::Delta(deltas))
                 }
             }
+        }
+    }
+
+    fn load(&self, changes: &Changes) -> (Option<Update>, bool) {
+        match self.write_clock.read_stable(|| self.read_changes(changes)) {
+            ReadOutcome::Settled(observed, loaded) => (Some(loaded.into_update(observed)), false),
+            ReadOutcome::Raced(observed, loaded) => (Some(loaded.into_update(observed)), true),
+            ReadOutcome::Empty => (None, false),
+            ReadOutcome::RacedEmpty => (None, true),
         }
     }
 }
@@ -442,10 +468,17 @@ pub fn watch(folds: &Folds, events: ToLoop) -> notify::Result<RecommendedWatcher
     let dirs = folds.dirs();
     let targets = folds.targets();
     state::watch(&dirs, events, move |changes| {
-        targets
-            .as_ref()
-            .and_then(|targets| targets.load(&changes))
-            .map(Event::Folds)
+        let Some(targets) = targets.as_ref() else {
+            return Loaded {
+                event: None,
+                raced: false,
+            };
+        };
+        let (update, raced) = targets.load(changes);
+        Loaded {
+            event: update.map(Event::Folds),
+            raced,
+        }
     })
 }
 
@@ -625,10 +658,7 @@ mod tests {
         let _watcher = watch(&here, events.to_loop()).unwrap();
         goes_quiet("the watch goes quiet", || heard.try_recv().ok());
         for _ in 0..crate::host::EVENTS_MAX {
-            events
-                .to_loop()
-                .send(Event::News(crate::news::Update::default()))
-                .unwrap();
+            events.to_loop().send(Event::News(Box::default())).unwrap();
         }
 
         within(scratch.path()).set(project(1), true);
@@ -656,22 +686,26 @@ mod tests {
             .path()
             .join("folded")
             .join("project-0000000000000001");
-        let delta = targets.load(&Changes::Paths(vec![path.clone()])).unwrap();
+        let (delta, raced) = targets.load(&Changes::Paths(vec![path.clone()]));
+        assert!(!raced);
+        let delta = delta.unwrap();
         assert!(incremental.apply(delta.clone()));
         assert!(!incremental.apply(delta));
         assert!(full.reload());
         assert_eq!(incremental.contains(project(1)), full.contains(project(1)));
 
         peer.set(project(1), false);
-        let removed = targets.load(&Changes::Paths(vec![path])).unwrap();
-        assert!(incremental.apply(removed));
+        let (removed, raced) = targets.load(&Changes::Paths(vec![path]));
+        assert!(!raced);
+        assert!(incremental.apply(removed.unwrap()));
         assert!(full.reload());
         assert!(!incremental.contains(project(1)));
 
         let vps = Machine::Remote("vps".parse().unwrap());
         peer.set(Fold::Machine(&vps), true);
-        let snapshot = targets.load(&Changes::Rescan).unwrap();
-        assert!(incremental.apply(snapshot));
+        let (snapshot, raced) = targets.load(&Changes::Rescan);
+        assert!(!raced);
+        assert!(incremental.apply(snapshot.unwrap()));
         assert!(full.reload());
         assert!(incremental.contains(Fold::Machine(&vps)));
     }
@@ -687,18 +721,18 @@ mod tests {
             .path()
             .join("folded")
             .join("project-0000000000000001");
-        let stale_delta = targets.load(&Changes::Paths(vec![path.clone()])).unwrap();
-        let stale_snapshot = targets.load(&Changes::Rescan).unwrap();
+        let stale_delta = targets.load(&Changes::Paths(vec![path.clone()])).0.unwrap();
+        let stale_snapshot = targets.load(&Changes::Rescan).0.unwrap();
 
         let read_started = std::sync::Arc::new(std::sync::Barrier::new(2));
         let write_done = std::sync::Arc::new(std::sync::Barrier::new(2));
         let bg = {
             let targets = local.targets().unwrap();
             let path = path.clone();
-            let read_started = Arc::clone(&read_started);
-            let write_done = Arc::clone(&write_done);
+            let read_started = std::sync::Arc::clone(&read_started);
+            let write_done = std::sync::Arc::clone(&write_done);
             std::thread::spawn(move || {
-                let update = targets.load(&Changes::Paths(vec![path])).unwrap();
+                let update = targets.load(&Changes::Paths(vec![path])).0.unwrap();
                 read_started.wait();
                 write_done.wait();
                 update
@@ -720,7 +754,7 @@ mod tests {
         assert!(!local.contains(project(1)));
 
         within(scratch.path()).set(project(1), true);
-        let fresh = targets.load(&Changes::Paths(vec![path])).unwrap();
+        let fresh = targets.load(&Changes::Paths(vec![path])).0.unwrap();
         assert!(local.apply(fresh));
         assert!(local.contains(project(1)));
     }
@@ -730,7 +764,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let mut folds = within(scratch.path());
         let update = Update::Delta {
-            observed: folds.write_gen.load(Ordering::Acquire),
+            observed: folds.writes.clock().load(),
             changes: vec![FoldChange::Sessions {
                 name: "project-0000000000000001".to_owned(),
                 present: true,
@@ -740,5 +774,28 @@ mod tests {
         fs::remove_dir_all(scratch.path().join("folded-machines")).unwrap();
         assert!(folds.apply(update));
         assert!(folds.contains(project(1)));
+    }
+
+    #[test]
+    fn reload_preserves_stale_fold_protection_and_missing_dirs_rescan_to_none() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut local = within(scratch.path());
+        let targets = local.targets().unwrap();
+        local.set(project(1), true);
+
+        let path = scratch
+            .path()
+            .join("folded")
+            .join("project-0000000000000001");
+        let stale_delta = targets.load(&Changes::Paths(vec![path])).0.unwrap();
+
+        assert_eq!(local.set(project(1), false), FoldSet::Changed);
+        assert!(!local.reload());
+        assert!(!local.apply(stale_delta));
+        assert!(!local.contains(project(1)));
+
+        fs::remove_dir_all(scratch.path().join("folded")).unwrap();
+        fs::remove_dir_all(scratch.path().join("folded-machines")).unwrap();
+        assert_eq!(targets.load(&Changes::Rescan), (None, false));
     }
 }
