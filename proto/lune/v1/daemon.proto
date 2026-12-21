@@ -88,6 +88,10 @@ service Daemon {
   rpc FocusView(FocusViewRequest) returns (google.protobuf.Empty);
   rpc SendInput(SendInputRequest) returns (google.protobuf.Empty);
   rpc DumpTerminal(DumpTerminalRequest) returns (DumpTerminalResponse);
+  rpc ReadReviewFindings(ReadReviewFindingsRequest) returns (ReadReviewFindingsResponse);
+  rpc UpdateReviewFindings(UpdateReviewFindingsRequest) returns (UpdateReviewFindingsResponse);
+  rpc RecordReviewFindingIssue(RecordReviewFindingIssueRequest) returns (RecordReviewFindingIssueResponse);
+  rpc ListSavedReviews(ListSavedReviewsRequest) returns (ListSavedReviewsResponse);
 }
 
 message On {
@@ -610,9 +614,9 @@ enum Mergeability {
 
 message PullRequest {
   string dir = 1;
-  PullRequestState state = 2;
+  PullRequestState state = 2 [deprecated = true];
   string url = 3;
-  Checks checks = 4;
+  Checks checks = 4 [deprecated = true];
   bool stale = 5;
   oneof detail {
     Open open = 6;
@@ -629,8 +633,8 @@ message PullRequest {
 
 message Issue {
   string dir = 1;
-  string url = 2;
-  IssueState state = 3;
+  string url = 2 [deprecated = true];
+  IssueState state = 3 [deprecated = true];
   uint32 others = 4;
   oneof kind {
     GitHub github = 5;
@@ -2693,4 +2697,133 @@ message SearchSessionsRequest {
 message SearchSessionsResponse {
   repeated SessionSummary sessions = 1;
   bool truncated = 2;
+}
+
+enum ReviewReportMode {
+  REVIEW_REPORT_MODE_UNSPECIFIED = 0;
+  REVIEW_REPORT_MODE_OTHERS_PR = 1;
+  REVIEW_REPORT_MODE_OWN_PR = 2;
+}
+
+enum SavedReviewStage {
+  SAVED_REVIEW_STAGE_UNSPECIFIED = 0;
+  SAVED_REVIEW_STAGE_FINDINGS = 1;
+  SAVED_REVIEW_STAGE_READY_TO_POST = 2;
+  SAVED_REVIEW_STAGE_POSTED = 3;
+  SAVED_REVIEW_STAGE_ACKED = 4;
+}
+
+message ReadReviewFindingsRequest {
+  On on = 1;
+  string pr_url = 2;
+  oneof target {
+    string exact_head_sha = 3;
+    string head_sha_or_latest = 4;
+    google.protobuf.Empty latest = 5;
+  }
+}
+
+message LoadedReviewFindings {
+  string head_sha = 1;
+  string report_json = 2;
+  optional string pr_summary = 3;
+}
+
+message ReadReviewFindingsResponse {
+  oneof outcome {
+    google.protobuf.Empty absent = 1;
+    LoadedReviewFindings loaded = 2;
+    string failed = 3;
+  }
+}
+
+message UpdateReviewFindingsRequest {
+  On on = 1;
+  string pr_url = 2;
+  string head_sha = 3;
+  uint64 expected_revision = 4;
+  oneof mutation {
+    EditFindingDraft edit_finding_draft = 5;
+    PickFindingWithDraft pick_finding_with_draft = 6;
+    ToggleFindingPicked toggle_finding_picked = 7;
+    EditReplyDraft edit_reply_draft = 8;
+    PickReplyWithDraft pick_reply_with_draft = 9;
+    ToggleReplyPicked toggle_reply_picked = 10;
+    EditDraftAck edit_draft_ack = 11;
+    google.protobuf.Empty toggle_draft_ack_kind = 12;
+  }
+
+  message EditFindingDraft {
+    string id = 1;
+    string draft = 2;
+  }
+
+  message PickFindingWithDraft {
+    string id = 1;
+    string draft = 2;
+  }
+
+  message ToggleFindingPicked {
+    string id = 1;
+  }
+
+  message EditReplyDraft {
+    string id = 1;
+    string draft = 2;
+  }
+
+  message PickReplyWithDraft {
+    string id = 1;
+    string draft = 2;
+  }
+
+  message ToggleReplyPicked {
+    string id = 1;
+  }
+
+  message EditDraftAck {
+    AckKind kind = 1;
+    string note = 2;
+  }
+}
+
+message UpdateReviewFindingsResponse {
+  oneof outcome {
+    LoadedReviewFindings saved = 1;
+    LoadedReviewFindings conflict = 2;
+  }
+}
+
+message RecordReviewFindingIssueRequest {
+  On on = 1;
+  string pr_url = 2;
+  string head_sha = 3;
+  string finding_id = 4;
+  string issue_url = 5;
+}
+
+message RecordReviewFindingIssueResponse {
+  LoadedReviewFindings saved = 1;
+}
+
+message ListSavedReviewsRequest {
+  On on = 1;
+}
+
+message SavedReviewEntry {
+  string pr_url = 1;
+  string head_sha = 2;
+  ReviewReportMode mode = 3;
+  optional string summary = 4;
+  google.protobuf.Timestamp modified = 5;
+  uint32 total = 6;
+  uint32 picked = 7;
+  uint32 fixed = 8;
+  uint32 posted = 9;
+  uint32 filed = 10;
+  SavedReviewStage stage = 11;
+}
+
+message ListSavedReviewsResponse {
+  repeated SavedReviewEntry reviews = 1;
 }

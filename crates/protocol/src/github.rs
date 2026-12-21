@@ -668,65 +668,38 @@ impl PullRequest {
 
     #[must_use]
     pub fn to_api(&self, dir: &str) -> v1::PullRequest {
-        let (state, checks, detail) = match self.state {
+        let detail = match self.state {
             State::Open {
                 draft,
                 checks,
                 mergeability,
             } => {
-                let state = if draft {
-                    v1::PullRequestState::Draft
-                } else {
-                    v1::PullRequestState::Open
-                };
                 let checks = checks.map(Checks::to_api);
                 let mergeability =
                     mergeability.map_or(v1::Mergeability::Unspecified, Mergeability::to_api);
-                let detail = v1::pull_request::Detail::Open(v1::pull_request::Open {
+                v1::pull_request::Detail::Open(v1::pull_request::Open {
                     draft,
                     checks,
                     mergeability: mergeability.into(),
-                });
-                (state, checks, detail)
+                })
             }
-            State::Merged => (
-                v1::PullRequestState::Merged,
-                None,
-                v1::pull_request::Detail::Merged(()),
-            ),
-            State::Closed => (
-                v1::PullRequestState::Closed,
-                None,
-                v1::pull_request::Detail::Closed(()),
-            ),
+            State::Merged => v1::pull_request::Detail::Merged(()),
+            State::Closed => v1::pull_request::Detail::Closed(()),
         };
         v1::PullRequest {
             dir: dir.to_owned(),
-            state: state.into(),
             url: self.page.url().to_owned(),
-            checks,
             stale: self.stale,
             detail: Some(detail),
+            ..v1::PullRequest::default()
         }
     }
 
     #[must_use]
     pub fn of_api(pull_request: &v1::PullRequest) -> Option<Self> {
         let page = PullPage::parse(&pull_request.url).ok()?;
-        let legacy_state = v1::PullRequestState::try_from(pull_request.state).ok()?;
         let state = match &pull_request.detail {
             Some(v1::pull_request::Detail::Open(open)) => {
-                let expected = if open.draft {
-                    v1::PullRequestState::Draft
-                } else {
-                    v1::PullRequestState::Open
-                };
-                if legacy_state != v1::PullRequestState::Unspecified && legacy_state != expected {
-                    return None;
-                }
-                if pull_request.checks.is_some() && pull_request.checks != open.checks {
-                    return None;
-                }
                 let mergeability = Mergeability::of_api(open.mergeability).ok()?;
                 State::Open {
                     draft: open.draft,
@@ -734,43 +707,9 @@ impl PullRequest {
                     mergeability,
                 }
             }
-            Some(v1::pull_request::Detail::Merged(())) => {
-                if legacy_state != v1::PullRequestState::Unspecified
-                    && legacy_state != v1::PullRequestState::Merged
-                {
-                    return None;
-                }
-                if pull_request.checks.is_some() {
-                    return None;
-                }
-                State::Merged
-            }
-            Some(v1::pull_request::Detail::Closed(())) => {
-                if legacy_state != v1::PullRequestState::Unspecified
-                    && legacy_state != v1::PullRequestState::Closed
-                {
-                    return None;
-                }
-                if pull_request.checks.is_some() {
-                    return None;
-                }
-                State::Closed
-            }
-            None => match legacy_state {
-                v1::PullRequestState::Unspecified => return None,
-                v1::PullRequestState::Open => State::Open {
-                    draft: false,
-                    checks: pull_request.checks.map(Checks::of_api),
-                    mergeability: None,
-                },
-                v1::PullRequestState::Draft => State::Open {
-                    draft: true,
-                    checks: pull_request.checks.map(Checks::of_api),
-                    mergeability: None,
-                },
-                v1::PullRequestState::Merged => State::Merged,
-                v1::PullRequestState::Closed => State::Closed,
-            },
+            Some(v1::pull_request::Detail::Merged(())) => State::Merged,
+            Some(v1::pull_request::Detail::Closed(())) => State::Closed,
+            None => return None,
         };
         Some(PullRequest {
             page,
@@ -992,66 +931,46 @@ impl Issue {
 
     #[must_use]
     pub fn to_api(&self, dir: &str) -> v1::Issue {
-        let (url, state, kind) = match &self.kind {
+        let kind = match &self.kind {
             IssueKind::GitHub { page, state } => {
                 let url = page.url().to_owned();
                 let state = state.to_api();
                 assert_ne!(url, "");
                 assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
                 assert_ne!(state, v1::IssueState::Unspecified);
-                let kind = v1::issue::Kind::Github(v1::issue::GitHub {
-                    url: url.clone(),
+                v1::issue::Kind::Github(v1::issue::GitHub {
+                    url,
                     state: state.into(),
-                });
-                (url, state, kind)
+                })
             }
             IssueKind::Linear(page) => {
                 let url = page.url().to_owned();
                 assert_ne!(url, "");
                 assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
-                let kind = v1::issue::Kind::Linear(v1::issue::Linear { url });
-                (String::new(), v1::IssueState::Unspecified, kind)
+                v1::issue::Kind::Linear(v1::issue::Linear { url })
             }
         };
         v1::Issue {
             dir: dir.to_owned(),
-            url,
-            state: state.into(),
             others: self.others.get(),
             kind: Some(kind),
+            ..v1::Issue::default()
         }
     }
 
     #[must_use]
     pub fn of_api(issue: &v1::Issue) -> Option<Self> {
-        let legacy_state = v1::IssueState::try_from(issue.state).ok()?;
         let kind = match &issue.kind {
             Some(v1::issue::Kind::Github(github)) => {
                 let page = GitHubIssuePage::parse(&github.url).ok()?;
                 let state = IssueState::of_api(github.state)?;
-                if !issue.url.is_empty() && issue.url != github.url {
-                    return None;
-                }
-                if legacy_state != v1::IssueState::Unspecified && legacy_state != state.to_api() {
-                    return None;
-                }
                 IssueKind::GitHub { page, state }
             }
             Some(v1::issue::Kind::Linear(linear)) => {
-                if !issue.url.is_empty() && issue.url != linear.url {
-                    return None;
-                }
-                if legacy_state != v1::IssueState::Unspecified {
-                    return None;
-                }
                 let page = LinearIssuePage::parse(&linear.url).ok()?;
                 IssueKind::Linear(page)
             }
-            None => {
-                let page = GitHubIssuePage::parse(&issue.url).ok()?;
-                let state = IssueState::of_api(issue.state)?;
-                IssueKind::GitHub { page, state }
-            }
+            None => return None,
         };
         Some(Issue {
             kind,
@@ -1204,40 +1123,82 @@ mod tests {
                     stale,
                 };
                 let api = pull_request.to_api("/w/repo");
+                #[expect(
+                    deprecated,
+                    reason = "verifies deprecated wire fields stay at defaults"
+                )]
+                {
+                    assert_eq!(api.state, i32::from(v1::PullRequestState::Unspecified));
+                    assert_eq!(api.checks, None);
+                }
                 assert_eq!(PullRequest::of_api(&api), Some(pull_request));
             }
         }
 
-        for (legacy_state, expected) in [
-            (
-                v1::PullRequestState::Open,
-                State::Open {
-                    draft: false,
-                    checks,
-                    mergeability: None,
-                },
-            ),
-            (
-                v1::PullRequestState::Draft,
-                State::Open {
-                    draft: true,
-                    checks,
-                    mergeability: None,
-                },
-            ),
-            (v1::PullRequestState::Merged, State::Merged),
-            (v1::PullRequestState::Closed, State::Closed),
+        let url = "https://github.com/owner/repo/pull/126";
+        let other_checks = Some(v1::Checks {
+            pending: 0,
+            failed: 0,
+            passed: 1,
+        });
+        #[expect(
+            deprecated,
+            reason = "verifies legacy wire fields without detail are rejected"
+        )]
+        for legacy_state in [
+            i32::from(v1::PullRequestState::Unspecified),
+            i32::from(v1::PullRequestState::Open),
+            i32::from(v1::PullRequestState::Draft),
+            i32::from(v1::PullRequestState::Merged),
+            i32::from(v1::PullRequestState::Closed),
+            99,
         ] {
             let legacy = v1::PullRequest {
                 dir: "/w/repo".to_owned(),
-                state: legacy_state.into(),
+                state: legacy_state,
                 url: page.url().to_owned(),
                 checks: checks.map(Checks::to_api),
                 stale: false,
                 detail: None,
             };
+            assert_eq!(PullRequest::of_api(&legacy), None, "{legacy:?}");
+        }
+
+        #[expect(
+            deprecated,
+            reason = "verifies deprecated wire fields are ignored when detail is set"
+        )]
+        for (legacy_state, detail, expected) in [
+            (
+                i32::from(v1::PullRequestState::Merged),
+                v1::pull_request::Detail::Open(v1::pull_request::Open {
+                    draft: false,
+                    checks: checks.map(Checks::to_api),
+                    mergeability: v1::Mergeability::Conflicting.into(),
+                }),
+                State::Open {
+                    draft: false,
+                    checks,
+                    mergeability: Some(Mergeability::Conflicting),
+                },
+            ),
+            (
+                i32::from(v1::PullRequestState::Open),
+                v1::pull_request::Detail::Merged(()),
+                State::Merged,
+            ),
+            (99, v1::pull_request::Detail::Closed(()), State::Closed),
+        ] {
+            let with_legacy = v1::PullRequest {
+                dir: "/w/repo".to_owned(),
+                state: legacy_state,
+                url: url.to_owned(),
+                checks: other_checks,
+                stale: false,
+                detail: Some(detail),
+            };
             assert_eq!(
-                PullRequest::of_api(&legacy),
+                PullRequest::of_api(&with_legacy),
                 Some(PullRequest {
                     page: page.clone(),
                     state: expected,
@@ -1246,144 +1207,34 @@ mod tests {
             );
         }
 
-        let open = i32::from(v1::PullRequestState::Open);
-        let merged = i32::from(v1::PullRequestState::Merged);
-        let closed = i32::from(v1::PullRequestState::Closed);
-        let unspecified = i32::from(v1::PullRequestState::Unspecified);
-        let url = "https://github.com/owner/repo/pull/126";
-        let detail_only = v1::PullRequest {
-            dir: "/w/repo".to_owned(),
-            state: unspecified,
-            url: url.to_owned(),
-            checks: None,
-            stale: false,
-            detail: Some(v1::pull_request::Detail::Open(v1::pull_request::Open {
-                draft: false,
-                checks: checks.map(Checks::to_api),
-                mergeability: v1::Mergeability::Conflicting.into(),
-            })),
-        };
-        assert_eq!(
-            PullRequest::of_api(&detail_only),
-            Some(PullRequest {
-                page: page.clone(),
-                state: State::Open {
-                    draft: false,
-                    checks,
-                    mergeability: Some(Mergeability::Conflicting),
-                },
-                stale: false,
-            })
-        );
-        let other_checks = Some(v1::Checks {
-            pending: 0,
-            failed: 0,
-            passed: 1,
-        });
         let unread = [
             v1::PullRequest {
                 dir: "/w/repo".to_owned(),
-                state: open,
                 url: String::new(),
-                checks: None,
-                stale: false,
-                detail: None,
+                detail: Some(v1::pull_request::Detail::Merged(())),
+                ..v1::PullRequest::default()
             },
             v1::PullRequest {
                 dir: "/w/repo".to_owned(),
-                state: open,
                 url: "https://github.com/owner/repo/issues/126".to_owned(),
-                checks: None,
-                stale: false,
-                detail: None,
+                detail: Some(v1::pull_request::Detail::Merged(())),
+                ..v1::PullRequest::default()
             },
             v1::PullRequest {
                 dir: "/w/repo".to_owned(),
-                state: unspecified,
                 url: url.to_owned(),
-                checks: None,
-                stale: false,
                 detail: None,
+                ..v1::PullRequest::default()
             },
             v1::PullRequest {
                 dir: "/w/repo".to_owned(),
-                state: 99,
                 url: url.to_owned(),
-                checks: None,
-                stale: false,
-                detail: None,
-            },
-            v1::PullRequest {
-                dir: "/w/repo".to_owned(),
-                state: open,
-                url: url.to_owned(),
-                checks: None,
-                stale: false,
                 detail: Some(v1::pull_request::Detail::Open(v1::pull_request::Open {
                     draft: false,
                     checks: None,
                     mergeability: 99,
                 })),
-            },
-            v1::PullRequest {
-                dir: "/w/repo".to_owned(),
-                state: merged,
-                url: url.to_owned(),
-                checks: None,
-                stale: false,
-                detail: Some(v1::pull_request::Detail::Open(v1::pull_request::Open {
-                    draft: false,
-                    checks: None,
-                    mergeability: v1::Mergeability::Conflicting.into(),
-                })),
-            },
-            v1::PullRequest {
-                dir: "/w/repo".to_owned(),
-                state: open,
-                url: url.to_owned(),
-                checks: None,
-                stale: false,
-                detail: Some(v1::pull_request::Detail::Merged(())),
-            },
-            v1::PullRequest {
-                dir: "/w/repo".to_owned(),
-                state: open,
-                url: url.to_owned(),
-                checks: other_checks,
-                stale: false,
-                detail: Some(v1::pull_request::Detail::Open(v1::pull_request::Open {
-                    draft: false,
-                    checks: checks.map(Checks::to_api),
-                    mergeability: v1::Mergeability::Mergeable.into(),
-                })),
-            },
-            v1::PullRequest {
-                dir: "/w/repo".to_owned(),
-                state: open,
-                url: url.to_owned(),
-                checks: other_checks,
-                stale: false,
-                detail: Some(v1::pull_request::Detail::Open(v1::pull_request::Open {
-                    draft: false,
-                    checks: None,
-                    mergeability: v1::Mergeability::Mergeable.into(),
-                })),
-            },
-            v1::PullRequest {
-                dir: "/w/repo".to_owned(),
-                state: merged,
-                url: url.to_owned(),
-                checks: other_checks,
-                stale: false,
-                detail: Some(v1::pull_request::Detail::Merged(())),
-            },
-            v1::PullRequest {
-                dir: "/w/repo".to_owned(),
-                state: closed,
-                url: url.to_owned(),
-                checks: other_checks,
-                stale: false,
-                detail: Some(v1::pull_request::Detail::Closed(())),
+                ..v1::PullRequest::default()
             },
         ];
         for pull_request in unread {
@@ -1503,11 +1354,9 @@ mod tests {
         let second = open(2, Mergeability::Mergeable);
         let invalid = v1::PullRequest {
             dir: "/w/bad".to_owned(),
-            state: i32::from(v1::PullRequestState::Unspecified),
             url: page(3).url().to_owned(),
-            checks: None,
-            stale: false,
             detail: None,
+            ..v1::PullRequest::default()
         };
         let blank_dir = first.to_api("");
         let items = [
@@ -1543,6 +1392,14 @@ mod tests {
             let issue = Issue::github(page.clone(), state, Others::new(others).unwrap());
             let told = issue.to_api("/w/issue-299");
             assert_eq!(told.dir, "/w/issue-299");
+            #[expect(
+                deprecated,
+                reason = "verifies deprecated wire fields stay at defaults"
+            )]
+            {
+                assert_eq!(told.url, "");
+                assert_eq!(told.state, i32::from(v1::IssueState::Unspecified));
+            }
             assert_eq!(
                 told.kind,
                 Some(v1::issue::Kind::Github(v1::issue::GitHub {
@@ -1551,62 +1408,61 @@ mod tests {
                 }))
             );
             assert_eq!(Issue::of_api(&told), Some(issue.clone()));
+            #[expect(
+                deprecated,
+                reason = "verifies legacy wire fields without kind are rejected"
+            )]
             let legacy_only = v1::Issue {
+                url: page.url().to_owned(),
+                state: state.to_api().into(),
                 kind: None,
                 ..told.clone()
             };
             assert_eq!(
                 Issue::of_api(&legacy_only),
-                Some(issue.clone()),
-                "legacy GitHub wire format without kind still decodes"
+                None,
+                "legacy GitHub wire format without kind is rejected"
             );
-            let kind_only = v1::Issue {
-                url: String::new(),
-                state: v1::IssueState::Unspecified.into(),
-                ..told.clone()
+            #[expect(
+                deprecated,
+                reason = "verifies deprecated wire fields are ignored when kind is set"
+            )]
+            let with_legacy = v1::Issue {
+                url: "https://github.com/owner/repo/issues/300".to_owned(),
+                state: 7,
+                ..told
             };
             assert_eq!(
-                Issue::of_api(&kind_only),
+                Issue::of_api(&with_legacy),
                 Some(issue),
-                "GitHub kind decodes without legacy fields"
+                "populated deprecated fields are ignored when kind is set"
             );
         }
         let unsaid = v1::Issue {
             dir: "/w/issue-299".to_owned(),
-            url: page.url().to_owned(),
-            state: v1::IssueState::Unspecified.into(),
             others: 0,
-            kind: None,
+            kind: Some(v1::issue::Kind::Github(v1::issue::GitHub {
+                url: page.url().to_owned(),
+                state: v1::IssueState::Unspecified.into(),
+            })),
+            ..v1::Issue::default()
         };
         assert_eq!(Issue::of_api(&unsaid), None, "an issue in no state");
-        let unknown = v1::Issue { state: 7, ..unsaid };
+        let unknown = v1::Issue {
+            kind: Some(v1::issue::Kind::Github(v1::issue::GitHub {
+                url: page.url().to_owned(),
+                state: 7,
+            })),
+            ..unsaid
+        };
         assert_eq!(
             Issue::of_api(&unknown),
             None,
             "an issue in a state not known"
         );
-        let mismatched_github = v1::Issue {
-            state: v1::IssueState::Closed.into(),
-            ..Issue::github(page.clone(), IssueState::Open, Others::NONE).to_api("/w/issue-299")
-        };
-        assert_eq!(
-            Issue::of_api(&mismatched_github),
-            None,
-            "disagreeing legacy state and kind state are rejected"
-        );
-        let mismatched_url = v1::Issue {
-            url: "https://github.com/owner/repo/issues/300".to_owned(),
-            ..Issue::github(page, IssueState::Open, Others::NONE).to_api("/w/issue-299")
-        };
-        assert_eq!(
-            Issue::of_api(&mismatched_url),
-            None,
-            "disagreeing legacy url and kind url are rejected"
-        );
         let most = v1::Issue {
-            state: v1::IssueState::Open.into(),
             others: Others::MAX,
-            ..unknown
+            ..Issue::github(page, IssueState::Open, Others::NONE).to_api("/w/issue-299")
         };
         assert_eq!(
             Issue::of_api(&most).map(|it| it.others.get()),
@@ -1622,31 +1478,35 @@ mod tests {
         let linked = Issue::linear(linear.clone(), Others::new(1).unwrap());
         let told = linked.to_api("/w/eng-123");
         assert_eq!(told.dir, "/w/eng-123");
-        assert_eq!(told.url, "");
-        assert_eq!(told.state, i32::from(v1::IssueState::Unspecified));
+        #[expect(
+            deprecated,
+            reason = "verifies deprecated wire fields stay at defaults"
+        )]
+        {
+            assert_eq!(told.url, "");
+            assert_eq!(told.state, i32::from(v1::IssueState::Unspecified));
+        }
         assert_eq!(
             told.kind,
             Some(v1::issue::Kind::Linear(v1::issue::Linear {
                 url: linear.url().to_owned(),
             }))
         );
-        assert_eq!(Issue::of_api(&told), Some(linked));
-        for illegal in [v1::IssueState::Open, v1::IssueState::Closed] {
-            let bad = v1::Issue {
-                state: illegal.into(),
-                ..told.clone()
-            };
-            assert_eq!(
-                Issue::of_api(&bad),
-                None,
-                "a Linear issue rejects legacy state {illegal:?}"
-            );
-        }
-        let linear_wrong_url = v1::Issue {
+        assert_eq!(Issue::of_api(&told), Some(linked.clone()));
+        #[expect(
+            deprecated,
+            reason = "verifies deprecated wire fields are ignored for Linear issues"
+        )]
+        let linear_with_legacy = v1::Issue {
             url: "https://linear.app/acme/issue/ENG-999".to_owned(),
+            state: v1::IssueState::Open.into(),
             ..told.clone()
         };
-        assert_eq!(Issue::of_api(&linear_wrong_url), None);
+        assert_eq!(Issue::of_api(&linear_with_legacy), Some(linked));
+        #[expect(
+            deprecated,
+            reason = "verifies legacy wire fields without kind are rejected"
+        )]
         let legacy_linear = v1::Issue {
             url: linear.url().to_owned(),
             state: v1::IssueState::Open.into(),

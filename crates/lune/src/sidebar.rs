@@ -136,6 +136,10 @@ const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(
     Label::char(SidebarChord::Close.follow().get()),
     "This worktree",
 )];
+const CLOSE_PROJECT_KEYS: [(Label, &str); 1] = [(
+    Label::char(SidebarChord::Close.follow().get()),
+    "This project",
+)];
 const YANK: &str = "Yank";
 const YANK_KEYS: [(Label, &str); 1] = [(
     Label::char(SidebarChord::Yank.follow().get()),
@@ -4328,32 +4332,65 @@ enum ChordWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closes {
     View(CloseTarget),
+    Sleeping { worktree: WorktreeId, view: ViewId },
     Worktree(WorktreeId),
+    Project(ProjectId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Closable {
-    spot: Spot,
+    machine: Machine,
     closes: Closes,
 }
 
 impl Closable {
-    fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
-        let closes = match focus {
+    fn of(context: &Context) -> Option<Closable> {
+        let closes = match context.focus() {
+            Focus::Project(target) => Closes::Project(target.project.id()),
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
-            _ => Closes::View(focus.close_target()?),
+            Focus::View { view, .. } => Closes::View(CloseTarget::Terminal(view.key)),
+            Focus::Sleeping {
+                worktree,
+                view,
+                rest: Rest::Asleep,
+                ..
+            } => Closes::Sleeping {
+                worktree: worktree.place.worktree,
+                view: *view,
+            },
+            Focus::NonTerminal { view, .. } => Closes::View(CloseTarget::ViewById(*view)),
+            Focus::Machine
+            | Focus::Sleeping {
+                rest: Rest::Waking, ..
+            } => return None,
         };
-        Some(Closable { spot, closes })
-    }
-
-    fn same(&self, other: &Closable) -> bool {
-        self.spot.same(&other.spot) && self.closes == other.closes
+        let closable = Closable {
+            machine: context.machine().clone(),
+            closes,
+        };
+        let expected_target = match closable.closes {
+            Closes::View(target) => Some(target),
+            Closes::Sleeping { view, .. } => Some(CloseTarget::ViewById(view)),
+            Closes::Worktree(_) | Closes::Project(_) => None,
+        };
+        assert_eq!(
+            context.focus().close_target(),
+            expected_target,
+            "closable row agrees with focus close target"
+        );
+        assert!(
+            context.fits(closable.action()),
+            "a closable row fits its close action"
+        );
+        Some(closable)
     }
 
     fn action(&self) -> Action {
         let scope = match self.closes {
             Closes::View(target) => Scope::from(target),
+            Closes::Sleeping { view, .. } => Scope::ViewById(view),
             Closes::Worktree(worktree) => Scope::Worktree(worktree),
+            Closes::Project(_) => Scope::Project,
         };
         scope.action()
     }
@@ -4382,8 +4419,9 @@ impl Lead {
             Lead::Go => (GO, &GO_KEYS),
             Lead::Fold => (FOLD, &FOLD_KEYS),
             Lead::Close(closable) => match closable.closes {
-                Closes::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
+                Closes::View(_) | Closes::Sleeping { .. } => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
+                Closes::Project(_) => (CLOSE, &CLOSE_PROJECT_KEYS),
             },
             Lead::Yank => (YANK, &YANK_KEYS),
         }
@@ -4998,13 +5036,13 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn refold(&mut self, wall: SystemTime) -> bool {
-        self.edit_if(|state| state.refold(wall))
+    pub fn refold(&mut self, update: crate::folds::Update, wall: SystemTime) -> bool {
+        self.edit_if(|state| state.refold(update, wall))
     }
 
     #[must_use]
-    pub fn reread(&mut self, wall: SystemTime) -> bool {
-        self.edit_if(|state| state.reread(wall))
+    pub fn reread(&mut self, update: crate::news::Update, wall: SystemTime) -> bool {
+        self.edit_if(|state| state.reread(update, wall))
     }
 
     pub fn heard(&mut self, host: Host, wall: SystemTime) {
@@ -5390,6 +5428,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn is_remote_unreached(&self, destination: &luned::Destination) -> bool {
+        self.state().is_remote_unreached(destination)
+    }
+
+    #[must_use]
     pub fn home_context(&self, on: &Machine, project: ProjectId) -> Context {
         self.state().home_context(on, project)
     }
@@ -5686,16 +5729,16 @@ impl SidebarState {
         false
     }
 
-    fn refold(&mut self, wall: SystemTime) -> bool {
-        if self.folds.reload() {
+    fn refold(&mut self, update: crate::folds::Update, wall: SystemTime) -> bool {
+        if self.folds.apply(update) {
             self.rebuild(wall);
             return true;
         }
         false
     }
 
-    fn reread(&mut self, wall: SystemTime) -> bool {
-        if self.news.reload() {
+    fn reread(&mut self, update: crate::news::Update, wall: SystemTime) -> bool {
+        if self.news.apply(update) {
             self.rebuild(wall);
             return true;
         }
@@ -5705,8 +5748,8 @@ impl SidebarState {
     fn heard(&mut self, host: Host, wall: SystemTime) {
         self.shelve(&host);
         if let Mode::Pending(Pending::Chord(Lead::Close(armed), _)) = self.modes.mode()
-            && let Some(Place::Sleeping(place)) = armed.spot.place()
-            && self.rest_at(&armed.spot.machine(), place) != Some(Rest::Asleep)
+            && let Closes::Sleeping { worktree, view } = armed.closes
+            && self.rest_at(&armed.machine, worktree, view) != Some(Rest::Asleep)
         {
             self.unpend();
         }
@@ -6604,6 +6647,7 @@ impl SidebarState {
         statusbar::Snapshot {
             focus,
             away,
+            zoomed: false,
             tallies,
             machine,
             hardware,
@@ -9272,7 +9316,7 @@ impl SidebarState {
                     let Some((lit, context)) = self.lit_closable() else {
                         return Asked::Nothing;
                     };
-                    if armed.same(&lit) {
+                    if armed == lit {
                         let agent = self.agent_for(&context);
                         return self.act_in_menu(&context, lit.action(), agent, Begun::Chord, wall);
                     }
@@ -9917,7 +9961,7 @@ impl SidebarState {
                     return None;
                 };
                 let context = self.row_context();
-                let closable = Closable::of(spot.clone(), context.focus())?;
+                let closable = Closable::of(&context)?;
                 assert_eq!(
                     &spot.machine(),
                     context.machine(),
@@ -9928,9 +9972,8 @@ impl SidebarState {
             Showing::Orchestrators => {
                 let entry = self.orchestrators.lit()?;
                 let place = entry.place()?;
-                let spot = Spot::on(&entry.on, place.clone());
                 let context = self.context_at(&entry.on, place, Origin::Sidebar)?;
-                let closable = Closable::of(spot, context.focus())?;
+                let closable = Closable::of(&context)?;
                 assert_eq!(
                     &entry.on,
                     context.machine(),
@@ -10090,9 +10133,9 @@ impl SidebarState {
         }
     }
 
-    fn rest_at(&self, machine: &Machine, place: &SleepingPlace) -> Option<Rest> {
-        let (_, known) = self.find_worktree(machine, place.worktree.worktree)?;
-        let sleeping = known.sleeping().find(|it| it.id == place.view)?;
+    fn rest_at(&self, machine: &Machine, worktree: WorktreeId, view: ViewId) -> Option<Rest> {
+        let (_, known) = self.find_worktree(machine, worktree)?;
+        let sleeping = known.sleeping().find(|it| it.id == view)?;
         Some(sleeping.rest)
     }
 
@@ -10126,7 +10169,9 @@ impl SidebarState {
                 let worktree = self.worktree_row_of(machine, &place.worktree)?;
                 let rest = match origin {
                     Origin::Views => Rest::Asleep,
-                    Origin::Sidebar => self.rest_at(machine, &place)?,
+                    Origin::Sidebar => {
+                        self.rest_at(machine, place.worktree.worktree, place.view)?
+                    }
                 };
                 let watched = self.watched_pr_of(machine, &worktree);
                 Some(
@@ -10869,6 +10914,18 @@ impl SidebarState {
 
     fn has_keys(&self) -> bool {
         self.keys == Keys::Sidebar && !self.modes.is_afloat()
+    }
+
+    fn is_remote_unreached(&self, destination: &luned::Destination) -> bool {
+        let Some(host) = self.host.as_ref() else {
+            return false;
+        };
+        let machines = machines(host, &self.shelves);
+        machines
+            .others
+            .into_iter()
+            .find(|(other, _)| other == destination)
+            .is_some_and(|(_, seen)| seen.is_err())
     }
 
     fn seen(&self, machine: &Machine) -> Option<Seen<'_>> {
@@ -16603,14 +16660,205 @@ mod tests {
         let project = Place::Session(Listed::new_project("lune", 7));
         sidebar.light(Spot::Local(project.clone()));
         assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Chord);
+        assert!(sidebar.ticked(pressed + PAUSE, true));
+        assert!(
+            matches!(sidebar.bottom(), Bottom::Keys(CLOSE, keys) if *keys == CLOSE_PROJECT_KEYS),
+            "on a project's row it names the project"
+        );
+        assert_eq!(
+            sidebar.key(&KeyEvent::from(KeyCode::Esc), pressed),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert_eq!(lit_place(&sidebar), Some(project));
+        assert!(sidebar.open().is_none());
+
+        let mut with_machines = fresh();
+        with_machines.hear(machines());
+        with_machines.focus(Keys::Sidebar, test_wall());
+        with_machines.light(Spot::Machine(Machine::Local));
+        assert_eq!(with_machines.key(&char('d'), pressed), Asked::Nothing);
+        assert_eq!(
+            with_machines.holding(),
+            Holding::Nothing,
+            "a machine's row waits for no d"
+        );
+        assert_eq!(with_machines.key(&char('d'), pressed), Asked::Nothing);
+        assert!(with_machines.open().is_none());
+    }
+
+    #[test]
+    fn d_d_on_a_project_asks_and_only_y_confirms() {
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let esc = KeyEvent::from(KeyCode::Esc);
+
+        let mut sidebar = fresh();
+        let views = vec![
+            view(1, 0, "/w/lune/fix", "claude"),
+            view(2, 1, "/w/lune/main", "claude"),
+            view(3, 1, "/w/lune/main", "fish"),
+        ];
+        let agents = vec![
+            agent("lune", 1, Status::Busy, Some("build")),
+            agent("lune", 2, Status::Idle, Some("review")),
+        ];
+        let mut local = host(vec![session("lune", 10, views)], agents);
+        kept_of(&mut local)
+            .projects
+            .push(a_project(8, "empty", Vec::new()));
+        sidebar.hear(local);
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        let lune = Place::Session(listed("lune", 10));
+        sidebar.light(Spot::Local(lune));
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        for (key, said) in [(held, "a held d"), (char('d'), "a third d")] {
+            assert_eq!(sidebar.key(&key, moment(160_000)), Asked::Nothing, "{said}");
+            let lines = screen(&mut sidebar, true, 120, 16);
+            let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+            assert!(
+                lines.contains(&"Close project lune? 2 agents, 1 busy"),
+                "{said} leaves the question asked: {lines:#?}"
+            );
+        }
+        assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Nothing);
+        assert!(sidebar.open().is_none(), "Esc cancels the question");
+
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let close_lune = project_closed(
+            "lune",
+            10,
+            &[tab_of(10, 0).get(), tab_of(10, 1).get()],
+            &[
+                view_id_in(10, 1).get(),
+                view_id_in(10, 2).get(),
+                view_id_in(10, 3).get(),
+            ],
+        );
+        assert_eq!(
+            sidebar.key(&char('y'), moment(160_000)),
+            close_here(close_lune, 1)
+        );
+        assert!(sidebar.open().is_none());
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         assert_eq!(
             sidebar.holding(),
             Holding::Nothing,
-            "a project's row waits for no d"
+            "a closing project waits for no d"
         );
-        assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
-        assert_eq!(lit_place(&sidebar), Some(project));
+
+        let empty = Place::Session(Listed::new_project("empty", 8));
+        let only_empty = Host {
+            projects: Some(kept(vec![a_project(8, "empty", Vec::new())])),
+            ..host(Vec::new(), Vec::new())
+        };
+        sidebar.hear(only_empty.clone());
+        assert_eq!(
+            lit_place(&sidebar),
+            Some(empty.clone()),
+            "closing a project lands past its worktrees and views onto the next project"
+        );
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let lines = screen(&mut sidebar, true, 120, 16);
+        let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+        assert!(
+            lines.contains(&"Close project empty? no agent"),
+            "an empty project still asks first: {lines:#?}"
+        );
+        assert_eq!(
+            sidebar.key(&char('y'), moment(160_000)),
+            close_here(project_closed("empty", 8, &[], &[]), 2)
+        );
         assert!(sidebar.open().is_none());
+
+        let mut moved_sidebar = fresh();
+        moved_sidebar.hear(Host {
+            projects: Some(kept(vec![
+                a_project(10, "lune", Vec::new()),
+                a_project(8, "empty", Vec::new()),
+            ])),
+            ..host(Vec::new(), Vec::new())
+        });
+        moved_sidebar.focus(Keys::Sidebar, test_wall());
+        moved_sidebar.light(Spot::Local(Place::Session(Listed::new_project("lune", 10))));
+        assert_eq!(
+            moved_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        assert_eq!(moved_sidebar.holding(), Holding::Chord);
+        moved_sidebar.hear(only_empty);
+        assert_eq!(lit_place(&moved_sidebar), Some(empty));
+        assert_eq!(
+            moved_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing,
+            "a d on another project re-arms instead of asking to close it"
+        );
+        assert_eq!(moved_sidebar.holding(), Holding::Chord);
+        assert!(moved_sidebar.open().is_none());
+
+        let mut remote_sidebar = fresh();
+        let mut remote_host = machines();
+        let remote_views = vec![view(1, 0, "/w/b", "claude"), view(2, 0, "/w/b", "fish")];
+        let remote_agents = vec![agent("main", 1, Status::Waiting, Some("fix"))];
+        remote_host.remotes[0] = remote(
+            "nixos",
+            up(vec![session("main", 20, remote_views)], remote_agents),
+        );
+        remote_sidebar.hear(remote_host);
+        remote_sidebar.focus(Keys::Sidebar, test_wall());
+        remote_sidebar.light(Spot::Remote(nixos(), Place::Session(listed("main", 20))));
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        for (key, said) in [(held, "a held d"), (char('d'), "a third d")] {
+            assert_eq!(
+                remote_sidebar.key(&key, moment(160_000)),
+                Asked::Nothing,
+                "{said}"
+            );
+            let lines = screen(&mut remote_sidebar, true, 120, 16);
+            let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+            assert!(
+                lines.contains(&"Close project main? 1 agent, 1 waiting"),
+                "{said} leaves the remote question asked: {lines:#?}"
+            );
+        }
+        assert_eq!(remote_sidebar.key(&esc, moment(160_000)), Asked::Nothing);
+        assert!(remote_sidebar.open().is_none());
+
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        let close_remote = project_closed(
+            "main",
+            20,
+            &[tab_of(20, 0).get()],
+            &[view_id_in(20, 1).get(), view_id_in(20, 2).get()],
+        );
+        assert_eq!(
+            remote_sidebar.key(&char('y'), moment(160_000)),
+            Asked::Close {
+                on: Machine::Remote(nixos()),
+                act: close_remote,
+                ticket: 1,
+            }
+        );
+        assert!(remote_sidebar.open().is_none());
     }
 
     #[test]
@@ -20169,15 +20417,9 @@ mod tests {
         }
         host.pull_requests.push(api::PullRequest {
             dir: "/w/f".to_owned(),
-            state: api::PullRequestState::Merged.into(),
             url: owner_s_page(99).url().to_owned(),
-            checks: None,
-            stale: false,
-            detail: Some(api::pull_request::Detail::Open(api::pull_request::Open {
-                draft: false,
-                checks: None,
-                mergeability: api::Mergeability::Conflicting.into(),
-            })),
+            detail: None,
+            ..api::PullRequest::default()
         });
         let mut sidebar = fresh();
         sidebar.hear(host);

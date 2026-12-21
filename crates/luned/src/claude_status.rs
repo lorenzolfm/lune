@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,11 +13,10 @@ use lune_protocol::telemetry::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::agent::FILE_BYTES_MAX;
 use crate::hook::{
     self, ChainSource, ExternalCommand, FileLock, FileStamp, HookAction, HookScanner, ScanRead,
-    atomic_write_if, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs,
-    read_bounded_file, read_settings, render_script, shell_quote, write_script,
+    atomic_write_if, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs, read_settings,
+    render_script, shell_quote, write_script,
 };
 use crate::process::AgentId;
 use crate::talk::queue::ClaudeUsageCache;
@@ -169,11 +168,18 @@ impl StatusFiles {
         self.scanner.dir()
     }
 
+    fn set_efforts(&mut self, efforts: EffortSettings) {
+        if self.efforts != efforts {
+            self.efforts = efforts;
+            self.scanner.invalidate();
+        }
+    }
+
     fn ensure_installed(&mut self) -> bool {
         let Some(claude) = self.claude.as_ref().filter(|claude| claude.is_dir()) else {
             self.installed = None;
             self.install_note = None;
-            self.efforts = EffortSettings::default();
+            self.set_efforts(EffortSettings::default());
             return false;
         };
         let current = current_install_stamp(claude);
@@ -193,7 +199,7 @@ impl StatusFiles {
                 note,
             }) => {
                 self.installed = Some(stamp);
-                self.efforts = efforts;
+                self.set_efforts(efforts);
                 if let Some(note) = &note {
                     self.troubles.say(note.clone());
                 }
@@ -207,11 +213,11 @@ impl StatusFiles {
             Ok(InstallOutcome::Failed { efforts, why }) => {
                 self.installed = None;
                 self.install_note = None;
-                self.efforts = efforts;
                 self.troubles.say(format!(
                     "claude's statusLine hook in {}: {why}",
                     claude.display()
                 ));
+                self.set_efforts(efforts);
             }
             Err(error) => {
                 self.installed = None;
@@ -229,21 +235,25 @@ impl StatusFiles {
     pub fn scan(&mut self) -> (Vec<ClaudeTelemetry>, bool) {
         let install_retry = self.ensure_installed();
         let efforts = &self.efforts;
-        let (mut entries, scan_retry) =
-            self.scanner
-                .scan(&mut self.troubles, |path, id, started, _, _| {
-                    match read(path, id.start().as_str(), started, efforts)? {
-                        ReadOutcome::Live(Some((session_id, telemetry))) => {
-                            Ok(ScanRead::Live(ClaudeTelemetry {
-                                agent: id.clone(),
-                                session_id,
-                                telemetry,
-                            }))
-                        }
-                        ReadOutcome::Live(None) => Ok(ScanRead::Skip),
-                        ReadOutcome::Stale => Ok(ScanRead::Stale),
-                    }
-                });
+        let (mut entries, scan_retry) = self.scanner.scan(
+            &mut self.troubles,
+            |status, id, started, _, _| match parse_status(
+                status,
+                id.start().as_str(),
+                started,
+                efforts,
+            )? {
+                ReadOutcome::Live(Some((session_id, telemetry))) => {
+                    Ok(ScanRead::Live(ClaudeTelemetry {
+                        agent: id.clone(),
+                        session_id,
+                        telemetry,
+                    }))
+                }
+                ReadOutcome::Live(None) => Ok(ScanRead::Skip),
+                ReadOutcome::Stale => Ok(ScanRead::Stale),
+            },
+        );
         share_windows(entries.iter_mut().map(|entry| &mut entry.telemetry));
         let live = entries.iter().filter_map(|entry| entry.telemetry.usage());
         if let Some(Err(why)) = self.usage.as_mut().map(|usage| usage.keep(live)) {
@@ -260,16 +270,14 @@ enum ReadOutcome {
     Live(Option<(Option<Said>, AgentTelemetry)>),
 }
 
-fn read(
-    path: &Path,
+fn parse_status(
+    status: hook::StatusFile,
     start: &str,
     started: SystemTime,
     efforts: &EffortSettings,
 ) -> io::Result<ReadOutcome> {
     assert_ne!(start, "");
-    let file = File::open(path)?;
-    let modified = file.metadata()?.modified()?;
-    let bytes = read_bounded_file(file, FILE_BYTES_MAX)?;
+    let hook::StatusFile { bytes, modified } = status;
     let envelope: Envelope = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
     let valid = match &envelope.proc_start {
@@ -1439,5 +1447,60 @@ mod tests {
             Some(UNIX_EPOCH + Duration::from_secs(1_800_000_007))
         );
         assert_eq!(usage.session_cost_micro_usd(), None);
+    }
+
+    #[test]
+    fn scan_recomputes_unchanged_status_files_when_effort_defaults_change() {
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let lune = scratch.path().join("lune");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(lune.join(FOLDER)).unwrap();
+
+        let settings_path = claude.join(SETTINGS_FILE);
+        hook::atomic_write(
+            &settings_path,
+            json!({ "effortLevel": "high" }).to_string().as_bytes(),
+            0o600,
+        )
+        .unwrap();
+
+        let pid = std::process::id();
+        let start = process::start(pid).unwrap();
+        let status_file = lune.join(FOLDER).join(format!("{pid}.json"));
+        let envelope = json!({
+            "procStart": start.as_str(),
+            "state": {
+                "session_id": "s1",
+                "model": { "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6" }
+            }
+        });
+        hook::atomic_write(&status_file, envelope.to_string().as_bytes(), 0o600).unwrap();
+
+        let mut files = StatusFiles::new(&lune, Some(claude), None);
+        let (first, retry) = files.scan();
+        assert!(!retry);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].telemetry.effort().map(TelemetryText::as_str),
+            Some("high")
+        );
+
+        let (cached, retry) = files.scan();
+        assert!(!retry);
+        assert_eq!(cached, first);
+
+        let mut updated: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        updated["effortLevel"] = json!("medium");
+        hook::atomic_write(&settings_path, updated.to_string().as_bytes(), 0o600).unwrap();
+
+        let (recomputed, retry) = files.scan();
+        assert!(!retry);
+        assert_eq!(recomputed.len(), 1);
+        assert_eq!(
+            recomputed[0].telemetry.effort().map(TelemetryText::as_str),
+            Some("medium")
+        );
     }
 }

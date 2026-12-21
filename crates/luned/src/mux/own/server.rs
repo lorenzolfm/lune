@@ -1262,10 +1262,8 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
                 }
                 None => lune_domain::flows::TerminalExit::Unknown,
             };
-            let (statuses, status_warnings) = match ended_statuses {
-                Some(scoped) => EndedProgramStatuses::of_ended_mux(Some(scoped), key.id.get())?,
-                None => EndedProgramStatuses::of_mux(terminal.statuses, key.id.get())?,
-            };
+            let (statuses, status_warnings) =
+                EndedProgramStatuses::of_ended_mux(ended_statuses, key.id.get())?;
             warnings.extend(status_warnings);
             Is::Ended { exit, statuses }
         }
@@ -1303,8 +1301,7 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
             };
             let (resumes, resume_warnings) = TerminalResumes::of_mux(runs.resumes, key.id.get());
             warnings.extend(resume_warnings);
-            let (statuses, status_warnings) =
-                ProgramStatuses::of_mux(runs.statuses.or(terminal.statuses), key.id.get())?;
+            let (statuses, status_warnings) = ProgramStatuses::of_mux(runs.statuses, key.id.get())?;
             warnings.extend(status_warnings);
             let last_input_at = runs.last_input_at.and_then(|ts| {
                 if let Ok(at) = SystemTime::try_from(ts) {
@@ -2514,15 +2511,17 @@ mod tests {
             seconds: 60,
             nanos: 0,
         });
-        let running = Some(api::terminal::Program::Runs(api::Running {
-            pid: 70,
-            foreground: None,
-            ran: None,
-            resumes: None,
-            statuses: None,
-            viewers: 0,
-            last_input_at: None,
-        }));
+        let running_with = |statuses| {
+            Some(api::terminal::Program::Runs(api::Running {
+                pid: 70,
+                foreground: None,
+                ran: None,
+                resumes: None,
+                statuses,
+                viewers: 0,
+                last_input_at: None,
+            }))
+        };
         let working = |progress| api::ProgramStatus {
             phase: Some(Phase::Working(api::ProgramStatusWorking { progress })),
             ..api::ProgramStatus::default()
@@ -2535,8 +2534,7 @@ mod tests {
             key: Some(api::TerminalKey { id: 1, made_at }),
             tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
-            program: running.clone(),
-            statuses: Some(api::ProgramStatuses {
+            program: running_with(Some(api::ProgramStatuses {
                 root: Some(working(Some(50))),
                 children: vec![
                     child("good", working(Some(25))),
@@ -2564,7 +2562,7 @@ mod tests {
                         },
                     ),
                 ],
-            }),
+            })),
             ..api::Terminal::default()
         };
         let excess_children = (0..=lune_protocol::PROGRAM_STATUS_RECORDS_MAX)
@@ -2574,26 +2572,27 @@ mod tests {
             key: Some(api::TerminalKey { id: 2, made_at }),
             tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
-            program: running,
-            statuses: Some(api::ProgramStatuses {
+            program: running_with(Some(api::ProgramStatuses {
                 root: None,
                 children: excess_children,
-            }),
+            })),
             ..api::Terminal::default()
         };
-        let ended_non_terminal = api::Terminal {
+        let ended_missing_phase = api::Terminal {
             key: Some(api::TerminalKey { id: 3, made_at }),
             tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
-            program: Some(api::terminal::Program::Ended(api::Exit::default())),
-            statuses: Some(api::ProgramStatuses {
-                root: Some(working(None)),
-                children: Vec::new(),
-            }),
+            program: Some(api::terminal::Program::Ended(api::Exit {
+                how: None,
+                statuses: Some(api::EndedProgramStatuses {
+                    root: Some(api::EndedProgramStatus::default()),
+                    children: Vec::new(),
+                }),
+            })),
             ..api::Terminal::default()
         };
         let (terminals, unread, unsaid) =
-            super::terminals(vec![bad_terminal, excess_terminal, ended_non_terminal]);
+            super::terminals(vec![bad_terminal, excess_terminal, ended_missing_phase]);
         let terminals: Vec<&Terminal> = terminals.values().collect();
         assert_eq!(terminals.len(), 2);
         let Is::Running { statuses, .. } = &terminals[0].is else {
@@ -2629,10 +2628,6 @@ mod tests {
                     children: Vec::new(),
                 }),
             })),
-            statuses: Some(api::ProgramStatuses {
-                root: Some(working(None)),
-                children: Vec::new(),
-            }),
             ..api::Terminal::default()
         };
         let (scoped, scoped_unread, scoped_unsaid) = super::terminals(vec![scoped_ended]);

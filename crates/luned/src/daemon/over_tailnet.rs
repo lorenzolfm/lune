@@ -785,6 +785,34 @@ impl Daemon for OverTailnet {
     ) -> Result<Response<Self::TunnelStream>, Status> {
         Err(unserved("Tunnel").into())
     }
+
+    async fn read_review_findings(
+        &self,
+        _: Request<api::ReadReviewFindingsRequest>,
+    ) -> Result<Response<api::ReadReviewFindingsResponse>, Status> {
+        Err(unserved("ReadReviewFindings").into())
+    }
+
+    async fn update_review_findings(
+        &self,
+        _: Request<api::UpdateReviewFindingsRequest>,
+    ) -> Result<Response<api::UpdateReviewFindingsResponse>, Status> {
+        Err(unserved("UpdateReviewFindings").into())
+    }
+
+    async fn record_review_finding_issue(
+        &self,
+        _: Request<api::RecordReviewFindingIssueRequest>,
+    ) -> Result<Response<api::RecordReviewFindingIssueResponse>, Status> {
+        Err(unserved("RecordReviewFindingIssue").into())
+    }
+
+    async fn list_saved_reviews(
+        &self,
+        _: Request<api::ListSavedReviewsRequest>,
+    ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
+        Err(unserved("ListSavedReviews").into())
+    }
 }
 
 #[cfg(test)]
@@ -1060,288 +1088,319 @@ mod tests {
                 .await
                 .unwrap();
             let mut device = DaemonClient::new(channel);
-            let refused = [
-                ("Info", device.info(()).await.map(drop)),
-                (
-                    "OpenTerminal",
-                    device
-                        .open_terminal(api::OpenTerminalRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "FocusView",
-                    device
-                        .focus_view(api::FocusViewRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "SendInput",
-                    device
-                        .send_input(api::SendInputRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "DumpTerminal",
-                    device
-                        .dump_terminal(api::DumpTerminalRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                ("ListAgents", device.list_agents(()).await.map(drop)),
-                (
-                    "ListSkills",
-                    device
-                        .list_skills(api::ListSkillsRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "KeepChecks",
-                    device
-                        .keep_checks(api::KeepChecksRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "KeepPrinted",
-                    device
-                        .keep_printed(api::KeepPrintedRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "ListRepositories",
-                    device
-                        .list_repositories(api::ListRepositoriesRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "ListGithubRepositories",
-                    device
-                        .list_github_repositories(api::ListGithubRepositoriesRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "CloneRepository",
-                    device
-                        .clone_repository(api::CloneRepositoryRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "NewProject",
-                    device
-                        .new_project(api::NewProjectRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "ListContents",
-                    device
-                        .list_contents(api::ListContentsRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Hardware",
-                    device
-                        .hardware(api::HardwareRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Builds",
-                    device.builds(api::BuildsRequest::default()).await.map(drop),
-                ),
-                (
-                    "UpdateMux",
-                    device
-                        .update_mux(api::UpdateMuxRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Journal",
-                    device
-                        .journal(api::JournalRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "TranscriptEnds",
-                    device
-                        .transcript_ends(api::TranscriptEndsRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Paste",
-                    device.paste(api::PasteRequest::default()).await.map(drop),
-                ),
-                (
-                    "KeepImage",
-                    device
-                        .keep_image(tokio_stream::iter(Vec::<KeepImageRequest>::new()))
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Say",
-                    device.say(api::SayRequest::default()).await.map(drop),
-                ),
-                (
-                    "ReadDiff",
-                    device
-                        .read_diff(api::ReadDiffRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "DraftIssue",
-                    device
-                        .draft_issue(api::DraftIssueRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "CreateIssue",
-                    device
-                        .create_issue(api::CreateIssueRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "InspectPullAck",
-                    device
-                        .inspect_pull_ack(api::InspectPullAckRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "PostPullAck",
-                    device
-                        .post_pull_ack(api::PostPullAckRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "InspectReviewPost",
-                    device
-                        .inspect_review_post(api::InspectReviewPostRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "PostReviewComments",
-                    device
-                        .post_review_comments(api::PostReviewCommentsRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "WatchReview",
-                    device
-                        .watch_review(api::WatchReviewRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "UnwatchReview",
-                    device
-                        .unwatch_review(api::UnwatchReviewRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "AskReview",
-                    device
-                        .ask_review(api::AskReviewRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Ask review_only",
-                    device
-                        .ask(api::AskRequest {
-                            review_only: true,
-                            ..Default::default()
-                        })
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Ask on another machine",
-                    device
-                        .ask(api::AskRequest {
-                            on: Some(api::On {
-                                destination: "far".to_owned(),
-                            }),
-                            talk: true,
-                            ..Default::default()
-                        })
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Ask on another machine",
-                    device
-                        .ask(api::AskRequest {
-                            on: Some(api::On {
-                                destination: "far".to_owned(),
-                            }),
-                            ..Default::default()
-                        })
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "Show",
-                    device
-                        .show(tokio_stream::iter(Vec::<ShowRequest>::new()))
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "ListResume",
-                    device
-                        .list_resume(api::ListResumeRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "ReloadResume",
-                    device
-                        .reload_resume(api::ReloadResumeRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "ReportFlowStep",
-                    device
-                        .report_flow_step(api::ReportFlowStepRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "WatchLocalChanges",
-                    device
-                        .watch_local_changes(api::WatchLocalChangesRequest::default())
-                        .await
-                        .map(drop),
-                ),
-                (
-                    "NoteInput",
-                    device
-                        .note_input(api::NoteInputRequest::default())
-                        .await
-                        .map(drop),
-                ),
-            ];
+            let refused =
+                [
+                    ("Info", device.info(()).await.map(drop)),
+                    (
+                        "OpenTerminal",
+                        device
+                            .open_terminal(api::OpenTerminalRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "FocusView",
+                        device
+                            .focus_view(api::FocusViewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "SendInput",
+                        device
+                            .send_input(api::SendInputRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "DumpTerminal",
+                        device
+                            .dump_terminal(api::DumpTerminalRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    ("ListAgents", device.list_agents(()).await.map(drop)),
+                    (
+                        "ListSkills",
+                        device
+                            .list_skills(api::ListSkillsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "KeepChecks",
+                        device
+                            .keep_checks(api::KeepChecksRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "KeepPrinted",
+                        device
+                            .keep_printed(api::KeepPrintedRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ListRepositories",
+                        device
+                            .list_repositories(api::ListRepositoriesRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ListGithubRepositories",
+                        device
+                            .list_github_repositories(api::ListGithubRepositoriesRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "CloneRepository",
+                        device
+                            .clone_repository(api::CloneRepositoryRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "NewProject",
+                        device
+                            .new_project(api::NewProjectRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ListContents",
+                        device
+                            .list_contents(api::ListContentsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Hardware",
+                        device
+                            .hardware(api::HardwareRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Builds",
+                        device.builds(api::BuildsRequest::default()).await.map(drop),
+                    ),
+                    (
+                        "UpdateMux",
+                        device
+                            .update_mux(api::UpdateMuxRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Journal",
+                        device
+                            .journal(api::JournalRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "TranscriptEnds",
+                        device
+                            .transcript_ends(api::TranscriptEndsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Paste",
+                        device.paste(api::PasteRequest::default()).await.map(drop),
+                    ),
+                    (
+                        "KeepImage",
+                        device
+                            .keep_image(tokio_stream::iter(Vec::<KeepImageRequest>::new()))
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Say",
+                        device.say(api::SayRequest::default()).await.map(drop),
+                    ),
+                    (
+                        "ReadDiff",
+                        device
+                            .read_diff(api::ReadDiffRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "DraftIssue",
+                        device
+                            .draft_issue(api::DraftIssueRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "CreateIssue",
+                        device
+                            .create_issue(api::CreateIssueRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "InspectPullAck",
+                        device
+                            .inspect_pull_ack(api::InspectPullAckRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "PostPullAck",
+                        device
+                            .post_pull_ack(api::PostPullAckRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "InspectReviewPost",
+                        device
+                            .inspect_review_post(api::InspectReviewPostRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "PostReviewComments",
+                        device
+                            .post_review_comments(api::PostReviewCommentsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "WatchReview",
+                        device
+                            .watch_review(api::WatchReviewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "UnwatchReview",
+                        device
+                            .unwatch_review(api::UnwatchReviewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ReadReviewFindings",
+                        device
+                            .read_review_findings(api::ReadReviewFindingsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "UpdateReviewFindings",
+                        device
+                            .update_review_findings(api::UpdateReviewFindingsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "RecordReviewFindingIssue",
+                        device
+                            .record_review_finding_issue(
+                                api::RecordReviewFindingIssueRequest::default(),
+                            )
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ListSavedReviews",
+                        device
+                            .list_saved_reviews(api::ListSavedReviewsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "AskReview",
+                        device
+                            .ask_review(api::AskReviewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Ask review_only",
+                        device
+                            .ask(api::AskRequest {
+                                review_only: true,
+                                ..Default::default()
+                            })
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Ask on another machine",
+                        device
+                            .ask(api::AskRequest {
+                                on: Some(api::On {
+                                    destination: "far".to_owned(),
+                                }),
+                                talk: true,
+                                ..Default::default()
+                            })
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Ask on another machine",
+                        device
+                            .ask(api::AskRequest {
+                                on: Some(api::On {
+                                    destination: "far".to_owned(),
+                                }),
+                                ..Default::default()
+                            })
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "Show",
+                        device
+                            .show(tokio_stream::iter(Vec::<ShowRequest>::new()))
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ListResume",
+                        device
+                            .list_resume(api::ListResumeRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ReloadResume",
+                        device
+                            .reload_resume(api::ReloadResumeRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ReportFlowStep",
+                        device
+                            .report_flow_step(api::ReportFlowStepRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "WatchLocalChanges",
+                        device
+                            .watch_local_changes(api::WatchLocalChangesRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "NoteInput",
+                        device
+                            .note_input(api::NoteInputRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                ];
             let changed = |change| api::ChangeProjectsRequest {
                 on: None,
                 change: Some(change),
@@ -1772,6 +1831,30 @@ mod tests {
                 &self,
                 _: Request<api::DumpTerminalRequest>,
             ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn read_review_findings(
+                &self,
+                _: Request<api::ReadReviewFindingsRequest>,
+            ) -> Result<Response<api::ReadReviewFindingsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_review_findings(
+                &self,
+                _: Request<api::UpdateReviewFindingsRequest>,
+            ) -> Result<Response<api::UpdateReviewFindingsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn record_review_finding_issue(
+                &self,
+                _: Request<api::RecordReviewFindingIssueRequest>,
+            ) -> Result<Response<api::RecordReviewFindingIssueResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_saved_reviews(
+                &self,
+                _: Request<api::ListSavedReviewsRequest>,
+            ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(

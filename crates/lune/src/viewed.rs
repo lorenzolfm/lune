@@ -54,7 +54,7 @@ use crate::review::{
 };
 use crate::review_findings::{
     self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome,
-    ReviewMutation, ReviewMutationOrigin,
+    ReviewMutation, ReviewMutationOrigin, ReviewSource,
 };
 use crate::sidebar::colour_of;
 use crate::visual::{
@@ -115,7 +115,13 @@ const ZOOM_BADGE: &str = " ZOOM ";
 
 const ZOOM_BADGE_COLUMNS: u16 = 6;
 
+const ZOOM_BADGE_HINT: &str = " ZOOM (Ctrl+w z) ";
+
+const ZOOM_BADGE_HINT_COLUMNS: u16 = 17;
+
 const _: () = assert!(ZOOM_BADGE.len() == ZOOM_BADGE_COLUMNS as usize);
+const _: () = assert!(ZOOM_BADGE_HINT.len() == ZOOM_BADGE_HINT_COLUMNS as usize);
+const _: () = assert!(ZOOM_BADGE_COLUMNS < ZOOM_BADGE_HINT_COLUMNS);
 
 const UNSENT_MAX: usize = 256;
 
@@ -175,6 +181,7 @@ enum Moused {
     Nothing,
     Go(WorktreeId),
     Focus(ViewId),
+    Unzoom,
     TakeBack(ViewId),
     Sent(TerminalKey, api::Mouse),
 }
@@ -1461,6 +1468,33 @@ impl Layout {
             .is_some_and(|laid| laid.shows() == Some(Shows::Full))
     }
 
+    fn has_neighbor(&self, direction: Direction) -> bool {
+        let Some(laid) = self.laid() else {
+            return false;
+        };
+        let Some(focused) = laid.focused() else {
+            return false;
+        };
+        let rect = focused.rect;
+        let (columns, rows) = laid.size().get();
+        let right = rect
+            .column
+            .checked_add(rect.columns)
+            .expect("focused pane right edge fits in u16");
+        let bottom = rect
+            .row
+            .checked_add(rect.rows)
+            .expect("focused pane bottom edge fits in u16");
+        assert!(right <= columns, "focused pane stays within layout columns");
+        assert!(bottom <= rows, "focused pane stays within layout rows");
+        match direction {
+            Direction::Left => rect.column > 0,
+            Direction::Right => right < columns,
+            Direction::Up => rect.row > 0,
+            Direction::Down => bottom < rows,
+        }
+    }
+
     fn stretched_side(&self, along: Towards) -> Option<Direction> {
         let laid = self.laid()?;
         let rect = laid.focused()?.rect;
@@ -1484,8 +1518,10 @@ impl Layout {
             return Vec::new();
         };
         let mut width = outer.width.saturating_sub(2);
-        if self.zoomed() && badges_zoom(outer) {
-            width -= ZOOM_BADGE_COLUMNS + 1;
+        if self.zoomed()
+            && let Some((_, columns)) = zoom_badge_text(outer)
+        {
+            width -= columns + 1;
         }
         if width == 0 {
             return Vec::new();
@@ -1589,6 +1625,16 @@ impl Layout {
                 Some(_) | None => Moused::Nothing,
             };
         };
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.zoomed()
+            && let Some((_, placed)) = self.laid().and_then(Laid::focused_at)
+        {
+            let outer = view_rect(Rect::default(), placed);
+            let views = Rect::new(0, 0, width, outer.bottom());
+            if zoom_badge(views, outer).is_some_and(|(badge, _)| badge.contains(spot)) {
+                return Moused::Unzoom;
+            }
+        }
         let under = self.tab_under(spot).or_else(|| {
             let drawn = self.drawn().into_iter();
             let mut under =
@@ -2065,8 +2111,32 @@ fn draw_pending_go_border(buffer: &mut Buffer, views: Rect, outer: Rect) {
     );
 }
 
-fn badges_zoom(outer: Rect) -> bool {
-    outer.width.saturating_sub(2) > ZOOM_BADGE_COLUMNS + 1
+fn zoom_badge_text(outer: Rect) -> Option<(&'static str, u16)> {
+    let inner = outer.width.saturating_sub(2);
+    if inner > ZOOM_BADGE_HINT_COLUMNS + 1 {
+        Some((ZOOM_BADGE_HINT, ZOOM_BADGE_HINT_COLUMNS))
+    } else if inner > ZOOM_BADGE_COLUMNS + 1 {
+        Some((ZOOM_BADGE, ZOOM_BADGE_COLUMNS))
+    } else {
+        None
+    }
+}
+
+fn zoom_badge(views: Rect, outer: Rect) -> Option<(Rect, &'static str)> {
+    let shown = outer.intersection(views);
+    if shown.is_empty() || shown.y != outer.y {
+        return None;
+    }
+    let (text, columns) = zoom_badge_text(shown)?;
+    let end = views.right().min(outer.right() - 1);
+    let start = end - columns;
+    let badge = Rect::new(start, outer.y, columns, 1);
+    assert!(start > shown.x, "a zoom badge leaves its border's corner");
+    assert!(
+        badge.right() <= views.right(),
+        "a zoom badge stays within the visible viewport"
+    );
+    Some((badge, text))
 }
 
 fn draw_zoom_badge(buffer: &mut Buffer, views: Rect, outer: Rect) {
@@ -2074,18 +2144,14 @@ fn draw_zoom_badge(buffer: &mut Buffer, views: Rect, outer: Rect) {
         buffer.area.union(views) == buffer.area,
         "a zoom badge is drawn inside the buffer"
     );
-    let shown = outer.intersection(views);
-    if shown.is_empty() || !badges_zoom(shown) || shown.y != outer.y {
+    let Some((badge, text)) = zoom_badge(views, outer) else {
         return;
-    }
-    let end = views.right().min(outer.right() - 1);
-    let start = end - ZOOM_BADGE_COLUMNS;
-    assert!(start > shown.x, "a zoom badge leaves its border's corner");
+    };
     let style = Style::new()
         .fg(moonlight::INK)
         .bg(moonlight::YELLOW)
         .add_modifier(Modifier::BOLD);
-    buffer.set_string(start, outer.y, ZOOM_BADGE, style);
+    buffer.set_string(badge.x, badge.y, text, style);
 }
 
 fn draw_view_tabs(
@@ -2556,6 +2622,16 @@ impl Viewed {
         self.layout.has_findings()
     }
 
+    #[must_use]
+    pub fn review_findings_view_ids(&self) -> (Vec<ViewId>, Vec<ViewId>) {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        assert!(self.layout.findings.len() <= LAYOUT_VIEWS_MAX);
+        (
+            self.layout.reviews.keys().copied().collect(),
+            self.layout.findings.keys().copied().collect(),
+        )
+    }
+
     pub fn review_needs_load(&self) -> bool {
         self.layout.review_needs_load()
     }
@@ -2573,7 +2649,7 @@ impl Viewed {
     #[must_use]
     pub fn review_needs_findings_sync(
         &self,
-        dir: &Path,
+        source: &ReviewSource,
         expected_head: &lune_domain::flows::GitOid,
         force: bool,
     ) -> bool {
@@ -2581,27 +2657,29 @@ impl Viewed {
         self.layout
             .reviews
             .values()
-            .any(|pane| pane.needs_findings_sync(dir, expected_head, force))
+            .any(|pane| pane.needs_findings_sync(source, expected_head, force))
     }
 
     #[must_use]
     pub fn apply_review_findings_sync(
         &mut self,
-        dir: &Path,
+        source: &ReviewSource,
         expected_head: &lune_domain::flows::GitOid,
         outcome: &LoadOutcome,
         force: bool,
     ) -> bool {
-        assert!(
-            dir.is_absolute(),
-            "review findings dir must be absolute: {}",
-            dir.display()
-        );
+        if let ReviewSource::Local(dir) = source {
+            assert!(
+                dir.is_absolute(),
+                "review findings dir must be absolute: {}",
+                dir.display()
+            );
+        }
         assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         let mut dirty = false;
         for pane in self.layout.reviews.values_mut() {
             dirty |= pane.apply_findings_sync(
-                dir.to_path_buf(),
+                source.clone(),
                 expected_head.clone(),
                 outcome.clone(),
                 force,
@@ -2621,10 +2699,38 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn set_review_findings_loading_if_unloaded(&mut self) -> bool {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        let mut dirty = false;
+        for pane in self.layout.reviews.values_mut() {
+            dirty |= pane.set_findings_loading_if_unloaded();
+        }
+        dirty
+    }
+
+    #[must_use]
     pub fn set_findings_unavailable(&mut self, reason: &FindingsUnavailableReason) -> bool {
         let mut dirty = false;
         for pane in self.layout.findings.values_mut() {
             dirty |= pane.set_unavailable(reason.clone());
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn set_findings_loading_if_unloaded(&mut self) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.set_loading_if_unloaded();
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn set_findings_loading_for_pin(&mut self) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.set_loading_for_pin();
         }
         dirty
     }
@@ -2647,7 +2753,7 @@ impl Viewed {
         force: bool,
     ) -> Option<(
         lune_protocol::github::GitHubPullPage,
-        PathBuf,
+        ReviewSource,
         lune_domain::flows::GitOid,
     )> {
         self.layout
@@ -2666,14 +2772,14 @@ impl Viewed {
     pub fn findings_needs_sync(
         &self,
         pr: &lune_protocol::github::GitHubPullPage,
-        exact_dir: Option<&Path>,
+        exact_source: Option<&ReviewSource>,
         diff_head: Option<&lune_domain::flows::GitOid>,
         force: bool,
     ) -> bool {
         self.layout
             .findings
             .values()
-            .any(|pane| pane.needs_sync(pr, exact_dir, diff_head, force))
+            .any(|pane| pane.needs_sync(pr, exact_source, diff_head, force))
     }
 
     #[must_use]
@@ -2705,17 +2811,33 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn apply_pinned_findings_unavailable(
+        &mut self,
+        reason: &FindingsUnavailableReason,
+    ) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.apply_pinned_unavailable(reason.clone());
+        }
+        dirty
+    }
+
+    #[must_use]
     pub fn apply_pinned_findings_refresh(
         &mut self,
-        dir: &Path,
+        source: &ReviewSource,
         head_sha: &lune_domain::flows::GitOid,
         worktree_head: Option<&lune_domain::flows::GitOid>,
         outcome: &LoadOutcome,
     ) -> bool {
         let mut dirty = false;
         for pane in self.layout.findings.values_mut() {
-            dirty |=
-                pane.apply_pinned_refresh(dir, head_sha, worktree_head.cloned(), outcome.clone());
+            dirty |= pane.apply_pinned_refresh(
+                source,
+                head_sha,
+                worktree_head.cloned(),
+                outcome.clone(),
+            );
         }
         dirty
     }
@@ -2754,13 +2876,13 @@ impl Viewed {
                     }
                     if let Some((report, summary)) = &updated_report {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
                 if let Some((report, summary)) = &updated_report {
                     for pane in self.layout.reviews.values_mut() {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
             }
@@ -2779,13 +2901,13 @@ impl Viewed {
                     }
                     if let Some((report, summary)) = &updated_report {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
                 if let Some((report, summary)) = &updated_report {
                     for pane in self.layout.findings.values_mut() {
                         dirty |=
-                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                            pane.apply_external_update(&mutation.source, report, summary.as_ref());
                     }
                 }
             }
@@ -2872,14 +2994,14 @@ impl Viewed {
                 FindingsAction::AckPull { pr } => ReviewAction::AckPull { pr: Some(pr) },
                 FindingsAction::FileFollowUp {
                     pr,
-                    review_dir,
+                    source,
                     head_sha,
-                    finding_id,
+                    finding,
                 } => ReviewAction::FileFollowUp {
                     pr: Some(pr),
-                    review_dir,
+                    source,
                     head_sha,
-                    finding_id,
+                    finding,
                 },
             };
         }
@@ -3230,32 +3352,113 @@ impl Viewed {
         });
     }
 
-    pub fn resize_pane(&mut self, side: Direction, growth: Growth) {
+    #[must_use]
+    pub fn resize_pane(&mut self, side: Direction, growth: Growth) -> Option<&'static str> {
+        match self.pane_layout() {
+            menu::PaneLayout::Zoomed => return Some("unzoom first to resize panes"),
+            menu::PaneLayout::Single => return Some("no other pane to resize"),
+            menu::PaneLayout::Split => {}
+        }
+        if !self.layout.has_neighbor(side) {
+            return Some(match side {
+                Direction::Left => "no pane to the left to resize",
+                Direction::Right => "no pane to the right to resize",
+                Direction::Up => "no pane above to resize",
+                Direction::Down => "no pane below to resize",
+            });
+        }
         self.ask(LayoutAsked::Resize {
             sides: Sides::One(side),
             growth,
         });
+        None
     }
 
-    pub fn stretch_pane(&mut self, along: Towards, growth: Growth) {
-        if let Some(side) = self.layout.stretched_side(along) {
-            self.resize_pane(side, growth);
+    #[must_use]
+    pub fn stretch_pane(&mut self, along: Towards, growth: Growth) -> Option<&'static str> {
+        match self.pane_layout() {
+            menu::PaneLayout::Zoomed => return Some("unzoom first to resize panes"),
+            menu::PaneLayout::Single => return Some("no other pane to resize"),
+            menu::PaneLayout::Split => {}
         }
+        let side = self
+            .layout
+            .stretched_side(along)
+            .expect("a split tab focuses a pane");
+        if !self.layout.has_neighbor(side) {
+            let opposite = match along {
+                Towards::Right => Direction::Right,
+                Towards::Down => Direction::Down,
+            };
+            assert!(
+                !self.layout.has_neighbor(opposite),
+                "stretched_side prefers the far side when a neighbor exists there"
+            );
+            return Some(match along {
+                Towards::Right => "no pane to the left or right to resize",
+                Towards::Down => "no pane above or below to resize",
+            });
+        }
+        self.ask(LayoutAsked::Resize {
+            sides: Sides::One(side),
+            growth,
+        });
+        None
     }
 
-    pub fn swap_pane(&mut self, direction: Direction) {
+    #[must_use]
+    pub fn swap_pane(&mut self, direction: Direction) -> Option<&'static str> {
+        match self.pane_layout() {
+            menu::PaneLayout::Zoomed => return Some("unzoom first to swap panes"),
+            menu::PaneLayout::Single => return Some("no other pane to swap"),
+            menu::PaneLayout::Split => {}
+        }
+        if !self.layout.has_neighbor(direction) {
+            return Some(match direction {
+                Direction::Left => "no pane to the left to swap",
+                Direction::Right => "no pane to the right to swap",
+                Direction::Up => "no pane above to swap",
+                Direction::Down => "no pane below to swap",
+            });
+        }
         self.ask(LayoutAsked::Move(Step::Direction(direction)));
+        None
     }
 
-    fn can_zoom(&self) -> bool {
+    #[must_use]
+    pub fn zoomed(&self) -> bool {
+        self.layout.zoomed()
+    }
+
+    #[must_use]
+    pub fn can_zoom(&self) -> bool {
         self.layout
             .laid()
             .is_some_and(|laid| laid.in_tab().nth(1).is_some())
     }
 
-    pub fn zoom_pane(&mut self) {
-        if self.can_zoom() {
-            self.ask(LayoutAsked::Fullscreen);
+    #[must_use]
+    pub fn pane_layout(&self) -> menu::PaneLayout {
+        let zoomed = self.zoomed();
+        let can_zoom = self.can_zoom();
+        if zoomed {
+            assert!(can_zoom, "a zoomed tab holds more than one pane");
+            menu::PaneLayout::Zoomed
+        } else if can_zoom {
+            menu::PaneLayout::Split
+        } else {
+            menu::PaneLayout::Single
+        }
+    }
+
+    #[must_use]
+    pub fn zoom_pane(&mut self) -> Option<&'static str> {
+        match self.pane_layout() {
+            menu::PaneLayout::Single => Some("cannot zoom a single pane"),
+            menu::PaneLayout::Split | menu::PaneLayout::Zoomed => {
+                self.ask(LayoutAsked::Fullscreen);
+                None
+            }
         }
     }
 
@@ -3574,16 +3777,16 @@ impl Viewed {
                 }
                 FindingsAction::FileFollowUp {
                     pr,
-                    review_dir,
+                    source,
                     head_sha,
-                    finding_id,
+                    finding,
                 } => (
                     Heeded::Changed,
                     ReviewAction::FileFollowUp {
                         pr: Some(pr),
-                        review_dir,
+                        source,
                         head_sha,
-                        finding_id,
+                        finding,
                     },
                 ),
             };
@@ -3685,6 +3888,14 @@ impl Viewed {
             Moused::Go(worktree) => Some(worktree),
             Moused::Focus(terminal) => {
                 self.focus_view(terminal);
+                None
+            }
+            Moused::Unzoom => {
+                let refused = self.zoom_pane();
+                assert!(
+                    refused.is_none(),
+                    "clicking the zoom badge always unzooms a zoomed pane"
+                );
                 None
             }
             Moused::TakeBack(view) => {
@@ -4820,7 +5031,11 @@ mod tests {
         let up = mouse(MouseEventKind::Up(MouseButton::Left));
         let at = |moused: Moused| match moused {
             Moused::Sent(key, said) => Some((key.id.get(), said.row, said.column)),
-            Moused::Nothing | Moused::Go(_) | Moused::Focus(_) | Moused::TakeBack(_) => None,
+            Moused::Nothing
+            | Moused::Go(_)
+            | Moused::Focus(_)
+            | Moused::Unzoom
+            | Moused::TakeBack(_) => None,
         };
         assert_eq!(
             layout.moused(down, spot(2, 14), 22),
@@ -7703,5 +7918,228 @@ diff --git a/src/lib.rs b/src/lib.rs
             !narrow.is_empty(),
             "a border too narrow for both keeps its tabs"
         );
+    }
+
+    #[test]
+    fn zoom_badge_adapts_to_pane_width_and_unzooms_on_left_click() {
+        use show_response::laid::Shown as Said;
+        let zoomed_at = |columns: u16| {
+            let mut layout = split_layout();
+            let cols = u32::from(columns);
+            let half = cols / 2;
+            let full = Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: cols,
+                    rows: 4,
+                }),
+                views: vec![
+                    view(11, (0, 0, half, 4), Some(1)),
+                    view(12, (half, 0, cols - half, 4), Some(2)),
+                ],
+                shown: Some(Said::Full(11)),
+                version: None,
+                tabs: vec![luned::api::LaidTab {
+                    views: vec![11, 12],
+                    focus: 11,
+                    full: true,
+                }],
+            })
+            .unwrap();
+            layout.laid_out(full);
+            layout
+        };
+
+        let mut wide = zoomed_at(28);
+        let wide_area = Rect::new(0, 0, 28, 5);
+        let mut wide_buf = Buffer::empty(wide_area);
+        wide.draw(Clean::of_empty(&mut wide_buf, wide_area), None, None);
+        let wide_border = row(&wide_buf, 1, 0, 28);
+        assert!(
+            wide_border.ends_with("─ ZOOM (Ctrl+w z) ╮"),
+            "{wide_border:?}"
+        );
+        let left = mouse(MouseEventKind::Down(MouseButton::Left));
+        let right = mouse(MouseEventKind::Down(MouseButton::Right));
+        assert_eq!(wide.moused(left, spot(1, 10), 28), Moused::Unzoom);
+        assert_eq!(wide.moused(left, spot(1, 26), 28), Moused::Unzoom);
+        assert_eq!(wide.moused(right, spot(1, 15), 28), Moused::Nothing);
+        assert_eq!(wide.moused(left, spot(1, 2), 28), Moused::Nothing);
+
+        let mut medium = zoomed_at(16);
+        let med_area = Rect::new(0, 0, 16, 5);
+        let mut med_buf = Buffer::empty(med_area);
+        medium.draw(Clean::of_empty(&mut med_buf, med_area), None, None);
+        let med_border = row(&med_buf, 1, 0, 16);
+        assert!(med_border.ends_with("─ ZOOM ╮"), "{med_border:?}");
+        assert_eq!(medium.moused(left, spot(1, 10), 16), Moused::Unzoom);
+        assert_eq!(medium.moused(left, spot(1, 8), 16), Moused::Nothing);
+
+        let mut narrow = zoomed_at(9);
+        let narrow_area = Rect::new(0, 0, 9, 5);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        narrow.draw(Clean::of_empty(&mut narrow_buf, narrow_area), None, None);
+        let narrow_border = row(&narrow_buf, 1, 0, 9);
+        assert!(!narrow_border.contains("ZOOM"), "{narrow_border:?}");
+        assert_eq!(narrow.moused(left, spot(1, 4), 9), Moused::Nothing);
+
+        let clipped_area = Rect::new(0, 0, 16, 5);
+        let mut clipped_buf = Buffer::empty(clipped_area);
+        wide.draw(Clean::of_empty(&mut clipped_buf, clipped_area), None, None);
+        let clipped_border = row(&clipped_buf, 1, 0, 16);
+        assert!(clipped_border.ends_with("─ ZOOM "), "{clipped_border:?}");
+        assert_eq!(wide.moused(left, spot(1, 10), 16), Moused::Unzoom);
+        assert_eq!(wide.moused(left, spot(1, 15), 16), Moused::Unzoom);
+        assert_eq!(wide.moused(left, spot(1, 9), 16), Moused::Nothing);
+        assert_eq!(wide.moused(left, spot(1, 4), 9), Moused::Nothing);
+    }
+
+    #[test]
+    fn layout_actions_return_feedback_notices_when_inapplicable() {
+        use show_response::laid::Shown as Said;
+        let dir = tempfile::tempdir().unwrap();
+        let served = dir.path().join("served");
+        luned::folder::make(&served).unwrap();
+        let (events, _heard) = crate::host::events();
+        let size = layout_size(NonZeroU16::new(24).unwrap(), NonZeroU16::new(6).unwrap());
+        let greeting = Greeting {
+            foreground: None,
+            background: None,
+        };
+        let (mut viewed, shown) = Viewed::start(
+            1,
+            RuntimeFolder::new(served),
+            Machine::Local,
+            worktree(1),
+            size,
+            greeting,
+            None,
+            &events,
+        );
+        shown.unwrap();
+        viewed.watched_at = Some(Instant::now());
+        let single = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![view(11, (0, 0, 24, 6), Some(1))],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                tabs: vec![luned::api::LaidTab {
+                    views: vec![11],
+                    focus: 11,
+                    full: false,
+                }],
+            })
+            .unwrap(),
+            heard: Echoed::Through(AskNumber::HELLO),
+        };
+        assert!(matches!(viewed.heard(single), Heeded::Changed));
+        assert!(!viewed.zoomed());
+        assert!(!viewed.can_zoom());
+        assert_eq!(viewed.pane_layout(), menu::PaneLayout::Single);
+        assert!(viewed.zoom_pane().is_some());
+        assert!(viewed.resize_pane(Direction::Right, Growth::Grow).is_some());
+        assert!(viewed.stretch_pane(Towards::Right, Growth::Grow).is_some());
+        assert!(viewed.swap_pane(Direction::Right).is_some());
+
+        let split = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![
+                    view(11, (0, 0, 12, 6), Some(1)),
+                    view(12, (12, 0, 12, 6), Some(2)),
+                ],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                tabs: vec![luned::api::LaidTab {
+                    views: vec![11, 12],
+                    focus: 11,
+                    full: false,
+                }],
+            })
+            .unwrap(),
+            heard: Echoed::Unnumbered,
+        };
+        assert!(matches!(viewed.heard(split), Heeded::Changed));
+        assert!(!viewed.zoomed());
+        assert!(viewed.can_zoom());
+        assert!(viewed.resize_pane(Direction::Left, Growth::Grow).is_some());
+        assert!(viewed.swap_pane(Direction::Left).is_some());
+        assert_eq!(
+            viewed.stretch_pane(Towards::Down, Growth::Grow),
+            Some("no pane above or below to resize")
+        );
+        assert_eq!(viewed.pane_layout(), menu::PaneLayout::Split);
+        assert_eq!(viewed.resize_pane(Direction::Right, Growth::Grow), None);
+        assert_eq!(viewed.stretch_pane(Towards::Right, Growth::Grow), None);
+        assert_eq!(viewed.swap_pane(Direction::Right), None);
+        assert_eq!(viewed.zoom_pane(), None);
+
+        let zoomed = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![
+                    view(11, (0, 0, 12, 6), Some(1)),
+                    view(12, (12, 0, 12, 6), Some(2)),
+                ],
+                shown: Some(Said::Full(11)),
+                version: None,
+                tabs: vec![luned::api::LaidTab {
+                    views: vec![11, 12],
+                    focus: 11,
+                    full: true,
+                }],
+            })
+            .unwrap(),
+            heard: Echoed::Unnumbered,
+        };
+        assert!(matches!(viewed.heard(zoomed), Heeded::Changed));
+        assert!(viewed.zoomed());
+        assert_eq!(viewed.pane_layout(), menu::PaneLayout::Zoomed);
+        assert!(viewed.resize_pane(Direction::Right, Growth::Grow).is_some());
+        assert!(viewed.stretch_pane(Towards::Right, Growth::Grow).is_some());
+        assert!(viewed.swap_pane(Direction::Right).is_some());
+        assert_eq!(viewed.zoom_pane(), None);
+
+        let stacked = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![
+                    view(11, (0, 0, 24, 3), Some(1)),
+                    view(12, (0, 3, 24, 3), Some(2)),
+                ],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                tabs: vec![luned::api::LaidTab {
+                    views: vec![11, 12],
+                    focus: 11,
+                    full: false,
+                }],
+            })
+            .unwrap(),
+            heard: Echoed::Unnumbered,
+        };
+        assert!(matches!(viewed.heard(stacked), Heeded::Changed));
+        assert_eq!(
+            viewed.stretch_pane(Towards::Right, Growth::Grow),
+            Some("no pane to the left or right to resize")
+        );
+        assert_eq!(viewed.stretch_pane(Towards::Down, Growth::Grow), None);
     }
 }

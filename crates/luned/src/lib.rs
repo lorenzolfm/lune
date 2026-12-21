@@ -60,6 +60,7 @@ mod remote;
 pub mod repositories;
 pub mod restart;
 pub mod resume;
+pub mod review_findings;
 pub mod review_post;
 pub mod review_watch;
 pub mod sayings;

@@ -1210,6 +1210,34 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in dumps no terminal"))
     }
 
+    async fn read_review_findings(
+        &self,
+        _: Request<api::ReadReviewFindingsRequest>,
+    ) -> Result<Response<api::ReadReviewFindingsResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+
+    async fn update_review_findings(
+        &self,
+        _: Request<api::UpdateReviewFindingsRequest>,
+    ) -> Result<Response<api::UpdateReviewFindingsResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+
+    async fn record_review_finding_issue(
+        &self,
+        _: Request<api::RecordReviewFindingIssueRequest>,
+    ) -> Result<Response<api::RecordReviewFindingIssueResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+
+    async fn list_saved_reviews(
+        &self,
+        _: Request<api::ListSavedReviewsRequest>,
+    ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,
