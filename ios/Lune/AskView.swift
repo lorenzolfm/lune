@@ -5,6 +5,7 @@ import SwiftUI
 struct AskView: View {
     let place: AskPlace
     let opening: Opening?
+    var onDismissSheet: (() -> Void)?
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -19,6 +20,7 @@ struct AskView: View {
     @State private var asking: Asking?
     @State private var resending = false
     @State private var pendingEdit: String?
+    @State private var confirmation: DestructiveConfirmation?
     @State private var listener = AskListener()
     @FocusState private var typing: Bool
 
@@ -56,19 +58,18 @@ struct AskView: View {
         .toolbar {
             if place.isTalk, machines.count > 1, let current = activeMachine {
                 ToolbarItem(placement: .topBarTrailing) {
-                    TalkHostMenu(
-                        machines: machines,
-                        current: current,
-                        select: { selectedHost = $0 }
-                    )
+                    TalkHostMenu(machines: machines, current: current) { selectedHost = $0 }
                 }
             }
-            if !place.isTalk || opening != nil {
+            if !place.isTalk || opening != nil || onDismissSheet != nil {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") { requestDismiss() }
                 }
             }
         }
+        .interactiveDismissDisabled(busy)
+        .navigationBarBackButtonHidden(busy)
+        .destructiveConfirmation($confirmation)
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: outbox,
@@ -86,33 +87,26 @@ struct AskView: View {
             typing = false
             dictation.stop()
         }
-        .onChange(of: typing) { _, focused in
-            if focused { dictation.stop() }
-        }
+        .onChange(of: typing) { _, focused in if focused { dictation.stop() } }
         .onChange(of: scenePhase) { _, now in
             if now == .background || (now == .inactive && dictation.isListening) {
                 dictation.stop()
             }
         }
         .onChange(of: busy) { _, active in
-            if active { dictation.stop() }
-        }
-        .onChange(of: machines, initial: true) { _, _ in
-            latchTalkHost()
-        }
-        .onChange(of: activeMachine) { _, _ in
-            resetForHostChange()
-        }
-        .refreshable {
-            let isReached = activeMachineReach?.isReached ?? false
-            if !isReached {
-                await luned.refresh()
+            if active {
+                dictation.stop()
+            } else {
+                confirmation = nil
             }
+        }
+        .onChange(of: machines, initial: true) { _, _ in latchTalkHost() }
+        .onChange(of: activeMachine) { _, _ in resetForHostChange() }
+        .refreshable {
+            if !(activeMachineReach?.isReached ?? false) { await luned.refresh() }
             if place.isTalk {
                 await loadBrief()
-                if briefStatus.isPreparing {
-                    briefRetryCount &+= 1
-                }
+                if briefStatus.isPreparing { briefRetryCount &+= 1 }
             }
         }
         .task(id: talkPollKey) {
@@ -188,6 +182,7 @@ extension AskView {
         asking = nil
         resending = false
         pendingEdit = nil
+        confirmation = nil
         let draft = outbox.typed
         let nextOutbox = Outbox()
         nextOutbox.typed = draft
@@ -197,6 +192,7 @@ extension AskView {
         turns = []
         assert(turns.isEmpty, "turns must be cleared on host change")
         assert(asking == nil, "asking must be cleared on host change")
+        assert(confirmation == nil, "confirmation must be cleared on host change")
         assert(!outbox.locked, "new outbox must start unlocked")
     }
 
@@ -213,6 +209,21 @@ extension AskView {
     private func cancelTurn() {
         listener.sending?.cancel()
         listener.listening?.cancel()
+    }
+
+    private func requestDismiss() {
+        if busy {
+            confirmation = DestructiveConfirmation.cancelActiveTurn {
+                listener.cancelAll()
+                performDismiss()
+            }
+        } else {
+            performDismiss()
+        }
+    }
+
+    private func performDismiss() {
+        if let onDismissSheet { onDismissSheet() } else { dismiss() }
     }
 
     private func tackle() {
@@ -259,9 +270,7 @@ extension AskView {
         } catch {
             guard !Task.isCancelled, !(error is CancellationError), hostEpoch == epoch,
                 activeMachine == target, briefRetryCount == retryCount
-            else {
-                return
-            }
+            else { return }
             briefStatus = .failed(existing: briefStatus.loaded, message: reason(error))
         }
     }
@@ -282,14 +291,8 @@ extension AskView {
         for _ in 0..<briefPollAttemptsMax {
             guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target,
                 briefStatus.isPreparing
-            else {
-                return
-            }
-            do {
-                try await Task.sleep(for: briefPollInterval)
-            } catch {
-                return
-            }
+            else { return }
+            guard (try? await Task.sleep(for: briefPollInterval)) != nil else { return }
             await loadBrief()
         }
         if !Task.isCancelled, hostEpoch == epoch, activeMachine == target, briefStatus.isPreparing {
