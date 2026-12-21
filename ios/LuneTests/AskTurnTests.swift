@@ -112,4 +112,38 @@ struct AskTurnTests {
         #expect(words == "keep me")
         #expect(outbox.typed == "keep me")
     }
+
+    @Test func listenerCancelAllCancelsActiveSendingAndListeningTasks() async {
+        let listener = AskListener()
+        let listeningTask = Task {
+            try? await Task.sleep(for: .seconds(600))
+        }
+        let sendingTask = Task {
+            try? await Task.sleep(for: .seconds(600))
+        }
+        listener.listening = listeningTask
+        listener.sending = sendingTask
+
+        listener.cancelAll()
+
+        #expect(listener.listening == nil)
+        #expect(listener.sending == nil)
+        #expect(listeningTask.isCancelled)
+        #expect(sendingTask.isCancelled)
+        await listeningTask.value
+        await sendingTask.value
+    }
+
+    @Test func cancelActiveTurnConfirmationInvokesAction() {
+        var cancelled = false
+        let confirmation = DestructiveConfirmation.cancelActiveTurn {
+            cancelled = true
+        }
+
+        #expect(!confirmation.title.isEmpty)
+        #expect(!confirmation.actionTitle.isEmpty)
+        #expect(!confirmation.message.isEmpty)
+        confirmation.action()
+        #expect(cancelled)
+    }
 }

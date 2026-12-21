@@ -5,6 +5,7 @@ import SwiftUI
 struct AskView: View {
     let place: AskPlace
     let opening: Opening?
+    var onDismissSheet: (() -> Void)?
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -19,6 +20,7 @@ struct AskView: View {
     @State private var asking: Asking?
     @State private var resending = false
     @State private var pendingEdit: String?
+    @State private var confirmation: DestructiveConfirmation?
     @State private var listener = AskListener()
     @FocusState private var typing: Bool
 
@@ -65,10 +67,13 @@ struct AskView: View {
             }
             if !place.isTalk || opening != nil {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") { requestDismiss() }
                 }
             }
         }
+        .interactiveDismissDisabled(busy)
+        .navigationBarBackButtonHidden(busy)
+        .destructiveConfirmation($confirmation)
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: outbox,
@@ -213,6 +218,25 @@ extension AskView {
     private func cancelTurn() {
         listener.sending?.cancel()
         listener.listening?.cancel()
+    }
+
+    private func requestDismiss() {
+        if busy {
+            confirmation = DestructiveConfirmation.cancelActiveTurn {
+                listener.cancelAll()
+                performDismiss()
+            }
+        } else {
+            performDismiss()
+        }
+    }
+
+    private func performDismiss() {
+        if let onDismissSheet {
+            onDismissSheet()
+        } else {
+            dismiss()
+        }
     }
 
     private func tackle() {

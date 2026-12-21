@@ -9,6 +9,7 @@ struct WorkView: View {
     @State private var listing: Listing?
     @State private var request = Request.idle
     @State private var tackling: Marked?
+    @State private var searchText = ""
 
     private enum Request {
         case idle
@@ -18,98 +19,168 @@ struct WorkView: View {
         var failure: String? { if case .failed(let why) = self { why } else { nil } }
     }
 
+    private var hasSelectableItems: Bool {
+        listing?.hasSelectableItems == true
+    }
+
     var body: some View {
-        MoonList {
-            if case .failed(let failed) = request {
-                Section {
-                    ErrorNotice(failed, retry: { Task { await load() } })
+        content
+            .navigationTitle("Tackle")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchableWhen(
+                hasSelectableItems,
+                text: $searchText,
+                prompt: "Filter issues and pull requests"
+            )
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                if (listing?.selectedCount ?? 0) > 0 {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Clear") { listing?.clear() }
+                    }
                 }
             }
-            switch listing?.listed {
-            case .work(let open, let shownPulls, let morePulls)?:
-                Section("Issues") {
-                    switch open {
-                    case .open(let shown, let more):
-                        ForEach(shown, id: \.number) { issue in
-                            Marking(
-                                number: issue.number,
-                                title: issue.title,
-                                subtitle: nil,
-                                badges: issue.badges,
-                                marked: marks(\.issues)
-                            )
-                        }
-                        if shown.isEmpty {
-                            Text("No open issues").foregroundStyle(Palette.mute)
-                        }
-                        if more {
-                            Text(
-                                shown.count == 1
-                                    ? "Showing 1 open issue; more are on GitHub."
-                                    : "Showing \(shown.count) open issues; more are on GitHub."
-                            )
-                            .font(.caption)
-                            .foregroundStyle(Palette.mute)
-                        }
-                    case .off:
-                        Text("The repository has issues off").foregroundStyle(Palette.mute)
+            .safeAreaInset(edge: .bottom) {
+                if hasSelectableItems {
+                    TackleBar(selectedCount: listing?.selectedCount ?? 0) {
+                        guard let marked = listing?.marked else { return }
+                        tackling = marked
                     }
                 }
-                Section("Pull requests") {
-                    ForEach(shownPulls, id: \.number) { pull in
-                        let author = pull.author.map { " by \($0)" } ?? ""
-                        Marking(
-                            number: pull.number,
-                            title: pull.title,
-                            subtitle: "\(pull.branch)\(author)",
-                            badges: pull.badges,
-                            marked: marks(\.pulls)
-                        )
-                    }
-                    if shownPulls.isEmpty {
-                        Text("No open pull requests").foregroundStyle(Palette.mute)
-                    }
-                    if morePulls {
-                        Text(
-                            shownPulls.count == 1
-                                ? "Showing 1 open pull request; more are on GitHub."
-                                : "Showing \(shownPulls.count) open pull requests; more are on GitHub."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(Palette.mute)
+            }
+            .navigationDestination(item: $tackling) { marked in
+                AskView(
+                    place: AskPlace(
+                        machine: machine, target: .folder(project.dir), title: project.tag.name),
+                    opening: .tackle(marked: marked, asked: marked.asked),
+                    onDismissSheet: { dismiss() }
+                )
+            }
+            .announce(request.failure.map(Spoken.error))
+            .refreshable { await load() }
+            .task { await load() }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if let listing, !listing.hasSelectableItems, request.failure == nil {
+            emptyState(for: listing.listed)
+        } else if let filtered = listing?.filtered(by: searchText),
+            filtered.isFiltering,
+            !filtered.hasMatches,
+            request.failure == nil
+        {
+            ContentUnavailableView.search(text: searchText)
+                .moonlit()
+        } else {
+            MoonList {
+                if case .failed(let failed) = request {
+                    Section {
+                        ErrorNotice(failed, retry: { Task { await load() } })
                     }
                 }
-            case .unhosted?:
-                Text("\(project.tag.name) has no repository on GitHub")
-                    .foregroundStyle(Palette.mute)
-            case nil:
-                if case .loading = request {
+                if let filtered = listing?.filtered(by: searchText) {
+                    issuesSection(filtered.issues, isFiltering: filtered.isFiltering)
+                    pullsSection(
+                        filtered.pulls,
+                        morePulls: filtered.morePulls,
+                        isFiltering: filtered.isFiltering
+                    )
+                } else if case .loading = request {
                     LabeledProgressView("Loading issues and pull requests")
                 }
             }
         }
-        .navigationTitle("Tackle")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismiss() }
+    }
+
+    @ViewBuilder
+    private func emptyState(for listed: Listed) -> some View {
+        switch listed {
+        case .unhosted:
+            ContentUnavailableView(
+                "No GitHub repository",
+                systemImage: "folder.badge.questionmark",
+                description: Text("\(project.tag.name) has no repository on GitHub.")
+            )
+            .moonlit()
+        case .work(let open, _, _):
+            ContentUnavailableView(
+                "No open work",
+                systemImage: "checkmark.circle",
+                description: Text(
+                    open.isOff
+                        ? "Issues are turned off and there are no open pull requests."
+                        : "There are no open issues or pull requests in \(project.tag.name)."
+                )
+            )
+            .moonlit()
+        }
+    }
+
+    private func issuesSection(_ open: Issues, isFiltering: Bool) -> some View {
+        Section("Issues") {
+            switch open {
+            case .open(let shown, let more):
+                ForEach(shown, id: \.number) { issue in
+                    Marking(
+                        number: issue.number,
+                        title: issue.title,
+                        subtitle: nil,
+                        badges: issue.badges,
+                        marked: marks(\.issues)
+                    )
+                }
+                if shown.isEmpty {
+                    Text(isFiltering ? "No matching issues" : "No open issues")
+                        .foregroundStyle(Palette.mute)
+                }
+                if more, !isFiltering {
+                    Text(
+                        shown.count == 1
+                            ? "Showing 1 open issue; more are on GitHub."
+                            : "Showing \(shown.count) open issues; more are on GitHub."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                }
+            case .off:
+                Text("The repository has issues off").foregroundStyle(Palette.mute)
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            TackleBar(selectedCount: listing?.selectedCount ?? 0) {
-                guard let marked = listing?.marked else { return }
-                tackling = marked
+    }
+
+    private func pullsSection(
+        _ shownPulls: [LunePhone.Pull],
+        morePulls: Bool,
+        isFiltering: Bool
+    ) -> some View {
+        Section("Pull requests") {
+            ForEach(shownPulls, id: \.number) { pull in
+                let author = pull.author.map { " by \($0)" } ?? ""
+                Marking(
+                    number: pull.number,
+                    title: pull.title,
+                    subtitle: "\(pull.branch)\(author)",
+                    badges: pull.badges,
+                    marked: marks(\.pulls)
+                )
+            }
+            if shownPulls.isEmpty {
+                Text(isFiltering ? "No matching pull requests" : "No open pull requests")
+                    .foregroundStyle(Palette.mute)
+            }
+            if morePulls, !isFiltering {
+                Text(
+                    shownPulls.count == 1
+                        ? "Showing 1 open pull request; more are on GitHub."
+                        : "Showing \(shownPulls.count) open pull requests; more are on GitHub."
+                )
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
             }
         }
-        .navigationDestination(item: $tackling) { marked in
-            AskView(
-                place: AskPlace(
-                    machine: machine, target: .folder(project.dir), title: project.tag.name),
-                opening: .tackle(marked: marked, asked: marked.asked))
-        }
-        .announce(request.failure.map(Spoken.error))
-        .refreshable { await load() }
-        .task { await load() }
     }
 
     private func marks<Number: Hashable>(
@@ -125,10 +196,29 @@ struct WorkView: View {
         request = .loading
         do {
             let listed = try await luned.work(on: machine, project: project.tag.id)
-            listing = Listing(listed, keeping: listing)
+            let updated = Listing(listed, keeping: listing)
+            listing = updated
+            if !updated.hasSelectableItems {
+                searchText = ""
+            }
             request = .idle
         } catch {
             request = .failed(reason(error))
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    fileprivate func searchableWhen(
+        _ enabled: Bool,
+        text: Binding<String>,
+        prompt: String
+    ) -> some View {
+        if enabled {
+            searchable(text: text, prompt: prompt)
+        } else {
+            self
         }
     }
 }
@@ -156,103 +246,6 @@ private struct TackleBar: View {
             .padding()
         }
         .background(Palette.surface)
-    }
-}
-
-private struct Listing {
-    let listed: Listed
-    var issues: Set<IssueNumber>
-    var pulls: Set<PullNumber>
-
-    init(_ listed: Listed, keeping kept: Listing?) {
-        self.listed = listed
-        issues = (kept?.issues ?? []).intersection(listed.issueNumbers)
-        pulls = (kept?.pulls ?? []).intersection(listed.pullNumbers)
-    }
-
-    var selectedCount: Int { issues.count + pulls.count }
-
-    var marked: Marked? {
-        guard selectedCount > 0 else { return nil }
-        return Marked(
-            issues: issues.sorted { $0.raw() < $1.raw() },
-            pulls: pulls.sorted { $0.raw() < $1.raw() })
-    }
-}
-
-private protocol WorkItemNumber: Hashable {
-    func label() -> String
-}
-
-extension IssueNumber: WorkItemNumber {}
-extension PullNumber: WorkItemNumber {}
-
-extension Marked {
-    fileprivate var asked: String {
-        precondition(!issues.isEmpty || !pulls.isEmpty, "tackle requires at least one item")
-        let named = issues.map { $0.label() } + pulls.map { $0.label() }
-        return "Tackle \(named.joined(separator: ", "))"
-    }
-}
-
-extension Listed {
-    fileprivate var issueNumbers: Set<IssueNumber> {
-        guard case .work(.open(let shown, _), _, _) = self else { return [] }
-        return Set(shown.map(\.number))
-    }
-
-    fileprivate var pullNumbers: Set<PullNumber> {
-        guard case .work(_, let shown, _) = self else { return [] }
-        return Set(shown.map(\.number))
-    }
-}
-
-private enum WorkBadgeTone {
-    case conflict
-    case draft
-    case label
-
-    var foreground: Color {
-        switch self {
-        case .conflict: Palette.red
-        case .draft: Palette.yellow
-        case .label: Palette.textOnLifted
-        }
-    }
-
-    var background: Color {
-        switch self {
-        case .conflict: Palette.red.opacity(0.16)
-        case .draft: Palette.yellow.opacity(0.16)
-        case .label: Palette.lifted
-        }
-    }
-}
-
-private struct WorkBadge: Identifiable {
-    let id: String
-    let text: String
-    let tone: WorkBadgeTone
-}
-
-extension Issue {
-    fileprivate var badges: [WorkBadge] {
-        labels.enumerated().map { index, label in
-            WorkBadge(id: "label-\(index)-\(label)", text: label, tone: .label)
-        }
-    }
-}
-
-extension LunePhone.Pull {
-    fileprivate var badges: [WorkBadge] {
-        var result: [WorkBadge] = []
-        if mergeability == .conflicting {
-            result.append(WorkBadge(id: "conflict", text: "conflicts", tone: .conflict))
-        }
-        if draft {
-            result.append(WorkBadge(id: "draft", text: "draft", tone: .draft))
-        }
-        return result
     }
 }
 

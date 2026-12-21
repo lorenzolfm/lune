@@ -125,6 +125,15 @@ struct DestructiveConfirmation {
             action: action
         )
     }
+
+    static func cancelActiveTurn(action: @escaping () -> Void) -> Self {
+        Self(
+            title: "Cancel active turn?",
+            actionTitle: "Cancel turn and close",
+            message: "Closing now will cancel the response Claude is still working on.",
+            action: action
+        )
+    }
 }
 
 struct ActionFailure: Equatable {
