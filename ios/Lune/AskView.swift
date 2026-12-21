@@ -26,13 +26,10 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
-            if let away = activeMachineReach?.away {
-                Section {
-                    OfflineHostBanner(away: away, switchAction: talkSwitchAction, style: .inline)
-                }
-            }
             if place.isTalk {
-                TalkBriefContent(status: briefStatus, retry: retryBrief)
+                TalkBriefContent(
+                    status: briefStatus, showFailure: activeMachineReach?.away == nil,
+                    retry: retryBrief)
             }
             if showEmptyHint {
                 Text(place.emptyHint).foregroundStyle(Palette.mute)
@@ -44,7 +41,7 @@ struct AskView: View {
                 LabeledProgressView("Waiting for Claude")
             }
         }
-        .announce(briefStatus.failure.map(Spoken.error))
+        .announce(activeMachineReach?.away == nil ? briefStatus.failure.map(Spoken.error) : nil)
         .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
         .announceNews(of: turns.last)
         .defaultScrollAnchor(.bottom)
@@ -70,6 +67,9 @@ struct AskView: View {
         .interactiveDismissDisabled(busy)
         .navigationBarBackButtonHidden(busy)
         .destructiveConfirmation($confirmation)
+        .offlineHostBannerInset(
+            away: activeMachineReach?.away, switchAction: talkSwitchAction
+        ) { Task { await luned.refresh() } }
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: outbox,
@@ -104,7 +104,7 @@ struct AskView: View {
         .onChange(of: activeMachine) { _, _ in resetForHostChange() }
         .refreshable {
             if !(activeMachineReach?.isReached ?? false) { await luned.refresh() }
-            if place.isTalk {
+            if place.isTalk, activeMachineReach?.isReached == true {
                 await loadBrief()
                 if briefStatus.isPreparing { briefRetryCount &+= 1 }
             }
@@ -152,11 +152,9 @@ extension AskView {
     }
 
     private var talkPollKey: TalkPollKey {
-        guard place.isTalk, scenePhase == .active else { return .inactive }
-        let machine = activeMachine
-        let reached = activeMachineReach?.isReached ?? false
-        return .active(
-            machine: machine, epoch: hostEpoch, reached: reached, retryCount: briefRetryCount)
+        TalkPollKey.resolve(
+            isTalk: place.isTalk, sceneActive: scenePhase == .active, reach: activeMachineReach,
+            epoch: hostEpoch, retryCount: briefRetryCount)
     }
 
     private func latchTalkHost() {

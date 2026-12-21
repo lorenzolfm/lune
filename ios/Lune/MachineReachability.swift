@@ -44,6 +44,11 @@ enum AwayReach: Equatable {
         case .unreached: "offline"
         }
     }
+
+    var isUnreached: Bool {
+        if case .unreached = self { return true }
+        return false
+    }
 }
 
 struct AwayMachine: Equatable {
@@ -271,16 +276,23 @@ struct OfflineHostBanner: View {
 
     let away: AwayMachine
     let switchAction: HostSwitchAction?
+    let retry: (() -> Void)?
     let style: Style
 
     init(
         away: AwayMachine,
         switchAction: HostSwitchAction? = nil,
+        retry: (() -> Void)? = nil,
         style: Style = .card
     ) {
         self.away = away
         self.switchAction = switchAction
+        self.retry = retry
         self.style = style
+    }
+
+    var showsRetry: Bool {
+        switchAction == nil && retry != nil && away.status.isUnreached
     }
 
     var body: some View {
@@ -311,8 +323,34 @@ struct OfflineHostBanner: View {
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
+            } else if showsRetry, let retry {
+                Button(action: retry) {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(Palette.Typography.rowSubtitle.weight(.medium))
+                        .foregroundStyle(Palette.accent)
+                        .touchTarget()
+                }
+                .buttonStyle(.borderless)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension View {
+    func offlineHostBannerInset(
+        away: AwayMachine?,
+        switchAction: HostSwitchAction? = nil,
+        retry: (() -> Void)? = nil
+    ) -> some View {
+        safeAreaInset(edge: .top, spacing: 0) {
+            if let away {
+                OfflineHostBanner(away: away, switchAction: switchAction, retry: retry)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .background(Palette.ink)
+            }
+        }
     }
 }

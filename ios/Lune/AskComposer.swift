@@ -20,7 +20,18 @@ nonisolated final class AskListener {
 
 enum TalkPollKey: Equatable {
     case inactive
-    case active(machine: String?, epoch: UInt64, reached: Bool, retryCount: UInt64)
+    case active(machine: String, epoch: UInt64, retryCount: UInt64)
+
+    static func resolve(
+        isTalk: Bool,
+        sceneActive: Bool,
+        reach: MachineReach?,
+        epoch: UInt64,
+        retryCount: UInt64
+    ) -> TalkPollKey {
+        guard isTalk, sceneActive, let reach, reach.isReached else { return .inactive }
+        return .active(machine: reach.name, epoch: epoch, retryCount: retryCount)
+    }
 }
 
 enum AskTarget: Hashable {
@@ -118,6 +129,7 @@ enum BriefStatus: Equatable {
 
 struct TalkBriefContent: View {
     let status: BriefStatus
+    var showFailure = true
     let retry: () -> Void
 
     var body: some View {
@@ -150,8 +162,10 @@ struct TalkBriefContent: View {
         case .ready:
             EmptyView()
         case .failed(_, let message, _):
-            Section {
-                ErrorNotice(message, retry: retry)
+            if showFailure {
+                Section {
+                    ErrorNotice(message, retry: retry)
+                }
             }
         }
     }

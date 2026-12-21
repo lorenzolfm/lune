@@ -1,0 +1,162 @@
+import Foundation
+import LunePhone
+import Testing
+
+@testable import Lune
+
+@MainActor
+struct OfflineRecoveryTests {
+    private var offline: Reached {
+        .unreached(why: Explained("offline"), since: nil)
+    }
+
+    private var offlineAway: AwayReach {
+        .unreached(why: Explained("offline"), since: nil)
+    }
+
+    private func reach(_ name: String, via: String? = nil, reached: Reached = .reached)
+        -> MachineReach
+    {
+        MachineReach(name: name, via: via ?? name, reached: reached)
+    }
+
+    @Test func talkPollKeyIsInactiveWhenHostIsUnreachedReachingOrMissing() {
+        let unreached = reach("mac", reached: offline)
+        let reaching = reach("mac", reached: .reaching)
+        let reached = reach("mac", reached: .reached)
+
+        #expect(
+            TalkPollKey.resolve(
+                isTalk: true, sceneActive: true, reach: unreached, epoch: 1, retryCount: 0
+            ) == .inactive
+        )
+        #expect(
+            TalkPollKey.resolve(
+                isTalk: true, sceneActive: true, reach: reaching, epoch: 1, retryCount: 0
+            ) == .inactive
+        )
+        #expect(
+            TalkPollKey.resolve(
+                isTalk: true, sceneActive: true, reach: nil, epoch: 1, retryCount: 0
+            ) == .inactive
+        )
+        #expect(
+            TalkPollKey.resolve(
+                isTalk: false, sceneActive: true, reach: reached, epoch: 1, retryCount: 0
+            ) == .inactive
+        )
+        #expect(
+            TalkPollKey.resolve(
+                isTalk: true, sceneActive: false, reach: reached, epoch: 1, retryCount: 0
+            ) == .inactive
+        )
+    }
+
+    @Test func talkPollKeyResumesActiveWhenHostReconnects() {
+        let before = TalkPollKey.resolve(
+            isTalk: true,
+            sceneActive: true,
+            reach: reach("mac", reached: offline),
+            epoch: 2,
+            retryCount: 1
+        )
+        #expect(before == .inactive)
+
+        let after = TalkPollKey.resolve(
+            isTalk: true,
+            sceneActive: true,
+            reach: reach("mac", reached: .reached),
+            epoch: 2,
+            retryCount: 1
+        )
+        #expect(after == .active(machine: "mac", epoch: 2, retryCount: 1))
+        #expect(after != before)
+    }
+
+    @Test func chatHistoryCarriesDraftOnOfflineSwitchWithoutLeavingRecentStub() throws {
+        var chats = ChatHistory()
+        chats.pick("mac", .claudeCode)
+        let source = try #require(chats.current)
+        source.outbox.typed = "ship the fix"
+
+        chats.pick("linux", .claudeCode, carryDraft: true)
+
+        let target = try #require(chats.current)
+        #expect(target.machine == "linux")
+        #expect(target.harness == .claudeCode)
+        #expect(target.outbox.typed == "ship the fix")
+        #expect(source.outbox.typed.isEmpty)
+        #expect(chats.recent.isEmpty)
+    }
+
+    @Test func chatHistoryDoesNotClobberExistingTargetDraftOnOfflineSwitch() throws {
+        var chats = ChatHistory()
+        chats.pick("linux", .claudeCode)
+        let existingTarget = try #require(chats.current)
+        existingTarget.outbox.typed = "existing linux draft"
+
+        chats.pick("mac", .claudeCode)
+        let offlineSource = try #require(chats.current)
+        offlineSource.outbox.typed = "offline mac draft"
+
+        chats.pick("linux", .claudeCode, carryDraft: true)
+
+        let active = try #require(chats.current)
+        #expect(active === existingTarget)
+        #expect(active.outbox.typed == "existing linux draft")
+        #expect(offlineSource.outbox.typed == "offline mac draft")
+        #expect(chats.recent.contains { $0 === offlineSource })
+    }
+
+    @Test func chatHistoryRegularPickDoesNotTransferDraft() throws {
+        var chats = ChatHistory()
+        chats.pick("mac", .claudeCode)
+        let source = try #require(chats.current)
+        source.outbox.typed = "stay on mac"
+
+        chats.pick("linux", .claudeCode)
+
+        let target = try #require(chats.current)
+        #expect(target.machine == "linux")
+        #expect(target.outbox.typed.isEmpty)
+        #expect(source.outbox.typed == "stay on mac")
+        #expect(chats.recent.contains { $0 === source })
+    }
+
+    @Test func offlineHostBannerShowsRetryOnlyWhenUnreachedWithoutSwitchAndWithCallback() {
+        let unreached = AwayMachine(name: "mac", via: "hub", status: offlineAway)
+        let reaching = AwayMachine(name: "mac", via: "hub", status: .reaching)
+        let switchAction = HostSwitchAction(target: "linux") {}
+
+        var retried = false
+        let eligible = OfflineHostBanner(away: unreached, switchAction: nil) {
+            retried = true
+        }
+        #expect(eligible.showsRetry)
+        eligible.retry?()
+        #expect(retried)
+
+        let whileReaching = OfflineHostBanner(away: reaching, switchAction: nil) {}
+        #expect(!whileReaching.showsRetry)
+
+        let withSwitch = OfflineHostBanner(away: unreached, switchAction: switchAction) {}
+        #expect(!withSwitch.showsRetry)
+
+        let withoutCallback = OfflineHostBanner(away: unreached, switchAction: nil, retry: nil)
+        #expect(!withoutCallback.showsRetry)
+    }
+
+    @Test func machineReachPickerTitleAndSymbolMatchReachabilityStates() {
+        let online = reach("mac", reached: .reached)
+        #expect(online.pickerTitle == "mac · Online")
+        #expect(online.reached.pickerSymbol == "checkmark.circle")
+
+        let reaching = reach("linux", reached: .reaching)
+        #expect(reaching.pickerTitle == "linux · Reaching…")
+        #expect(reaching.reached.pickerSymbol == "arrow.clockwise")
+
+        let unreached = reach("box", reached: offline)
+        #expect(unreached.pickerTitle == "box · Offline")
+        #expect(unreached.reached.pickerSymbol == "wifi.exclamationmark")
+    }
+}
