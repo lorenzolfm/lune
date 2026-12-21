@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 const REDUCED_MOTION_POLL: Duration = Duration::from_secs(1);
 const ACCESSIBILITY_REFRESH: Duration = Duration::from_secs(5);
 
+const _: () = assert!(REDUCED_MOTION_POLL.as_millis() > STOP_POLL.as_millis());
+const _: () = assert!(ACCESSIBILITY_REFRESH.as_millis() >= REDUCED_MOTION_POLL.as_millis());
+
 struct KeptOutput {
     file: fs::File,
     path: PathBuf,
@@ -109,6 +112,7 @@ impl<W: Write> Renderer<W> {
 
     pub(super) fn terminal(&mut self) {
         self.view.terminal_here();
+        self.view.reduced_motion = luned::accessibility::load().config().reduced_motion;
         self.last_accessibility_check = Instant::now();
     }
 
@@ -322,7 +326,7 @@ impl<W: Write> Renderer<W> {
         if self.live_widths.is_empty() {
             return;
         }
-        self.last_draw = None;
+        self.invalidate_reduced_motion_draw();
         let physical = self
             .live_widths
             .drain(..)
@@ -336,44 +340,59 @@ impl<W: Write> Renderer<W> {
         }
     }
 
-    pub(super) fn tick(&mut self) {
-        if self.view.columns.is_none() {
-            return;
-        }
-        self.refresh_accessibility();
-        let poll = if self.view.reduced_motion() && !self.live_widths.is_empty() {
-            REDUCED_MOTION_POLL
-        } else {
-            STOP_POLL
-        };
-        if self.last_draw.is_some_and(|t| t.elapsed() < poll) {
-            return;
-        }
-        let (width, height) = terminal_size();
-        self.draw_live(width, height);
-    }
-
-    fn refresh_accessibility(&mut self) {
-        if self.last_accessibility_check.elapsed() < ACCESSIBILITY_REFRESH {
-            return;
-        }
-        self.last_accessibility_check = Instant::now();
-        let reduced = luned::accessibility::load().config().reduced_motion;
-        if reduced != self.view.reduced_motion() {
-            self.view.set_reduced_motion(reduced);
+    fn invalidate_reduced_motion_draw(&mut self) {
+        if self.view.reduced_motion {
             self.last_draw = None;
         }
     }
 
-    fn draw_live(&mut self, width: u16, height: u16) {
+    pub(super) fn tick(&mut self) {
+        self.tick_at(Instant::now(), terminal_size, || {
+            luned::accessibility::load().config().reduced_motion
+        });
+    }
+
+    fn tick_at(
+        &mut self,
+        now: Instant,
+        size: impl FnOnce() -> (u16, u16),
+        reduced_motion: impl FnOnce() -> bool,
+    ) {
+        if self.view.columns.is_none() {
+            return;
+        }
+        if now.duration_since(self.last_accessibility_check) >= ACCESSIBILITY_REFRESH {
+            self.last_accessibility_check = now;
+            let reduced = reduced_motion();
+            if reduced != self.view.reduced_motion {
+                self.view.reduced_motion = reduced;
+                self.last_draw = None;
+            }
+        }
+        let poll = if self.view.reduced_motion && !self.live_widths.is_empty() {
+            REDUCED_MOTION_POLL
+        } else {
+            STOP_POLL
+        };
+        if self
+            .last_draw
+            .is_some_and(|last| now.duration_since(last) < poll)
+        {
+            return;
+        }
+        let (width, height) = size();
+        self.draw_live(width, height, now);
+    }
+
+    fn draw_live(&mut self, width: u16, height: u16, now: Instant) {
         self.erase_live(width, height);
         self.view.columns = Some(usize::from(width));
-        let lines = self.view.live(usize::from(height));
+        let lines = self.view.live(usize::from(height), now);
         assert!(lines.len() <= usize::from(height));
         self.live_widths = lines.iter().map(|line| view::row_width(line)).collect();
         self.refresh_heading(width, height, lines.len());
         self.write(&lines.join("\n"));
-        self.last_draw = Some(Instant::now());
+        self.last_draw = Some(now);
     }
 
     fn refresh_heading(&mut self, width: u16, height: u16, live_rows: usize) {
@@ -510,7 +529,7 @@ impl<W: Write> Renderer<W> {
         if let Some(lost) = self.view.start(call) {
             self.print_row(lost);
         }
-        self.last_draw = None;
+        self.invalidate_reduced_motion_draw();
     }
 
     pub(super) fn end_tool(&mut self, call: &ToolCall, outcome: &ToolOutcome) {
@@ -530,7 +549,7 @@ impl<W: Write> Renderer<W> {
         for row in self.view.end(call, outcome) {
             self.print_row(row);
         }
-        self.last_draw = None;
+        self.invalidate_reduced_motion_draw();
     }
 
     pub(super) fn note(&mut self, note: &str) {
@@ -603,7 +622,7 @@ mod tests {
             Some("cargo test --package application --features integration -- --nocapture"),
         );
         renderer.start_tool(&call);
-        renderer.draw_live(100, 15);
+        renderer.draw_live(100, 15, Instant::now());
 
         let mut screen = Screen::new(Size::new(100, 15).unwrap(), 64 * 1024).unwrap();
         let drain = |renderer: &mut Renderer<Vec<u8>>, screen: &mut Screen| {
@@ -615,7 +634,7 @@ mod tests {
         };
         assert!(drain(&mut renderer, &mut screen).contains("--nocapture"));
         screen.resize(Size::new(60, 15).unwrap()).unwrap();
-        renderer.draw_live(60, 15);
+        renderer.draw_live(60, 15, Instant::now());
         let narrow = drain(&mut renderer, &mut screen);
         assert!(
             narrow.contains("A permanent paragraph.") && narrow.contains("cargo test"),
@@ -761,47 +780,77 @@ mod tests {
         let mut renderer = Renderer::new(Vec::new());
         renderer.keep_in(&dir.path().join("step.log"));
         renderer.view.columns = Some(80);
-        renderer.view.set_reduced_motion(true);
+        renderer.view.reduced_motion = true;
         renderer.start_tool(&ToolCall::new(Some("1"), "bash", Some("cargo check")));
 
-        renderer.tick();
+        let start = renderer.last_accessibility_check;
+        let size = || (80, 24);
+        let early = || panic!("accessibility refresh before five seconds");
+        renderer.tick_at(start, size, early);
         let first = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
         assert!(first.contains("⠋ cargo check"), "{first}");
         assert_eq!(renderer.live_widths.len(), 2);
 
-        renderer.last_draw = Some(
-            Instant::now()
-                .checked_sub(Duration::from_millis(300))
-                .unwrap(),
-        );
-        renderer.tick();
-        assert!(
-            renderer.out.is_empty(),
-            "reduced motion suppresses 250 ms redraw churn"
-        );
+        let added_at = start + STOP_POLL;
+        renderer.tick_at(added_at, size, early);
+        assert_eq!(renderer.out.as_slice(), b"");
 
         renderer.start_tool(&ToolCall::new(Some("2"), "bash", Some("cargo test")));
-        renderer.tick();
+        renderer.tick_at(added_at, size, early);
         let added = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
         assert!(added.contains("⠋ cargo test"), "{added}");
 
-        renderer.last_draw = Some(
-            Instant::now()
-                .checked_sub(Duration::from_millis(1_100))
-                .unwrap(),
-        );
-        renderer.tick();
+        renderer.tick_at(added_at + Duration::from_millis(999), size, early);
+        assert_eq!(renderer.out.as_slice(), b"");
+        renderer.tick_at(added_at + Duration::from_secs(1), size, early);
         let second_tick = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
         assert!(second_tick.contains("Working"), "{second_tick}");
 
-        renderer.view.set_reduced_motion(false);
-        renderer.last_draw = Some(
-            Instant::now()
-                .checked_sub(Duration::from_millis(300))
-                .unwrap(),
+        renderer.resize(60, 24);
+        renderer.out.clear();
+        renderer.tick_at(added_at + Duration::from_secs(1), || (60, 24), early);
+        let resized = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
+        assert!(resized.contains("⠋ cargo test"), "{resized}");
+    }
+
+    #[test]
+    fn motion_refresh_redraws_immediately_and_restores_the_normal_tool_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(&dir.path().join("step.log"));
+        let start = renderer.last_accessibility_check;
+        let size = || (80, 24);
+        let early = || panic!("unexpected accessibility read");
+        let refresh = start + Duration::from_secs(5);
+        let mut plain = Renderer::new(Vec::new());
+        plain.tick_at(
+            plain.last_accessibility_check + ACCESSIBILITY_REFRESH,
+            size,
+            early,
         );
-        renderer.tick();
-        let motion_tick = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
-        assert!(motion_tick.contains("Working"), "{motion_tick}");
+        assert_eq!(plain.out.as_slice(), b"");
+
+        renderer.view.columns = Some(80);
+        renderer.tick_at(start + Duration::from_millis(4_999), size, early);
+        assert_ne!(renderer.out.as_slice(), b"");
+        renderer.out.clear();
+        renderer.tick_at(refresh, size, || true);
+        assert!(renderer.view.reduced_motion);
+        assert_ne!(renderer.out.as_slice(), b"");
+
+        let resume = refresh + Duration::from_secs(5);
+        renderer.tick_at(refresh + Duration::from_millis(4_999), size, early);
+        renderer.out.clear();
+        renderer.tick_at(resume, size, || false);
+        assert!(!renderer.view.reduced_motion);
+        assert_ne!(renderer.out.as_slice(), b"");
+        renderer.out.clear();
+
+        renderer.start_tool(&ToolCall::new(Some("1"), "bash", Some("cargo check")));
+        renderer.tick_at(resume + Duration::from_millis(249), size, early);
+        assert_eq!(renderer.out.as_slice(), b"");
+        renderer.tick_at(resume + Duration::from_millis(250), size, early);
+        let live = String::from_utf8(renderer.out).unwrap();
+        assert!(live.contains("cargo check"), "{live}");
     }
 }

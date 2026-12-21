@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr as _;
 use super::tool::{Activity, Label, ToolCall, ToolOutcome, bounded_label};
 use super::{printable, truncate_utf8};
 use crate::moonlight::{Appearance, Look};
+use crate::sidebar::SpinnerFrame;
 
 const PENDING_MAX: usize = 128;
 pub(crate) const MESSAGE_BYTES: usize = 32 * 1024;
@@ -72,7 +73,7 @@ pub(crate) enum Shown {
 pub(crate) struct View {
     pub columns: Option<usize>,
     theme: Option<Theme>,
-    reduced_motion: bool,
+    pub(super) reduced_motion: bool,
     cwd: PathBuf,
     since: Instant,
     pending: VecDeque<Running>,
@@ -205,15 +206,6 @@ impl View {
             Look::Moonlight(scheme, contrast) => Some(Theme::of(scheme, contrast)),
             Look::Colourless => None,
         };
-        self.reduced_motion = luned::accessibility::load().config().reduced_motion;
-    }
-
-    pub fn set_reduced_motion(&mut self, reduced: bool) {
-        self.reduced_motion = reduced;
-    }
-
-    pub const fn reduced_motion(&self) -> bool {
-        self.reduced_motion
     }
 
     pub fn terminal_here(&mut self) {
@@ -502,13 +494,22 @@ impl View {
         result
     }
 
-    pub fn live(&self, rows: usize) -> Vec<String> {
+    pub fn live(&self, rows: usize, now: Instant) -> Vec<String> {
         let limit = (rows / 2).clamp(1, 10);
+        let duration = now.duration_since(self.since);
         let spinner = if self.reduced_motion {
-            crate::sidebar::SpinnerFrame::REST.glyph()
+            SpinnerFrame::REST
         } else {
-            ["⠋", "⠙", "⠹", "⠸"][(self.since.elapsed().as_millis() / 250 % 4) as usize]
-        };
+            let frames = [
+                SpinnerFrame::F0,
+                SpinnerFrame::F1,
+                SpinnerFrame::F2,
+                SpinnerFrame::F3,
+            ];
+            let ticks = duration.as_millis() / super::STOP_POLL.as_millis();
+            frames[(ticks % frames.len() as u128) as usize]
+        }
+        .glyph();
         let mut lines = Vec::new();
         if !self.message.is_empty() {
             let markdown = self.markdown(&self.message);
@@ -535,7 +536,7 @@ impl View {
         for run in self.pending.iter().skip(hidden) {
             lines.push(self.row(
                 &format!("   {spinner} {}", run.label.text),
-                &elapsed(run.since.elapsed()),
+                &elapsed(now.duration_since(run.since)),
                 Hue::Blue,
                 "",
             ));
@@ -545,12 +546,7 @@ impl View {
         } else {
             format!("Working · {hidden} more running")
         };
-        lines.push(self.row(
-            &format!(" {status}"),
-            &elapsed(self.since.elapsed()),
-            Hue::Mute,
-            "",
-        ));
+        lines.push(self.row(&format!(" {status}"), &elapsed(duration), Hue::Mute, ""));
         lines
     }
 
@@ -708,7 +704,7 @@ mod tests {
         let search = ToolCall::new(Some("b"), "bash", Some("rg broken src"));
         view.start(&build);
         view.start(&search);
-        let live = view.live(24).join("\n");
+        let live = view.live(24, Instant::now()).join("\n");
         assert!(live.contains("cargo build") && live.contains("rg broken src"));
         let failed = view.end(
             &ToolCall::new(Some("b"), "", None),
@@ -767,7 +763,7 @@ mod tests {
         view.end(&read, &ToolOutcome::default());
         view.start(&ToolCall::new(Some("1"), "bash", None));
         view.start(&ToolCall::new(Some("1"), "bash", Some("cargo build")));
-        let live = view.live(1);
+        let live = view.live(1, Instant::now());
         assert_eq!(live.len(), 1);
         assert!(live[0].contains("1 more running"));
         let finished = view.end(&ToolCall::new(Some("1"), "", None), &ToolOutcome::default());
@@ -803,32 +799,32 @@ mod tests {
     fn live_spinner_stays_at_rest_when_reduced_motion_is_enabled() {
         let mut view = View::new();
         view.start(&ToolCall::new(Some("1"), "bash", Some("cargo test")));
-        let offsets = [50, 300, 550, 800];
-        let expected_motion = ["⠋", "⠙", "⠹", "⠸"];
-
-        assert!(!view.reduced_motion());
-        for (offset, glyph) in offsets.iter().zip(expected_motion) {
-            view.since = Instant::now()
-                .checked_sub(Duration::from_millis(*offset))
-                .expect("monotonic clock is past one second");
-            let live = view.live(24).join("\n");
+        let frames = [
+            (0, "⠋"),
+            (249, "⠋"),
+            (250, "⠙"),
+            (500, "⠹"),
+            (750, "⠸"),
+            (1000, "⠋"),
+        ];
+        assert!(!view.reduced_motion);
+        for (offset_ms, glyph) in frames {
+            let now = view.since + Duration::from_millis(offset_ms);
+            let live = view.live(24, now).join("\n");
             assert!(
                 live.contains(&format!("   {glyph} cargo test")),
-                "expected {glyph} at {offset}ms: {live}"
+                "expected {glyph} at {offset_ms}ms: {live}"
             );
         }
 
-        view.set_reduced_motion(true);
-        assert!(view.reduced_motion());
-        let rest = crate::sidebar::SpinnerFrame::REST.glyph();
-        for offset in offsets {
-            view.since = Instant::now()
-                .checked_sub(Duration::from_millis(offset))
-                .expect("monotonic clock is past one second");
-            let live = view.live(24).join("\n");
+        view.reduced_motion = true;
+        let rest = SpinnerFrame::REST.glyph();
+        for (offset_ms, _) in frames {
+            let now = view.since + Duration::from_millis(offset_ms);
+            let live = view.live(24, now).join("\n");
             assert!(
                 live.contains(&format!("   {rest} cargo test")),
-                "expected static {rest} at {offset}ms: {live}"
+                "expected static {rest} at {offset_ms}ms: {live}"
             );
         }
     }
