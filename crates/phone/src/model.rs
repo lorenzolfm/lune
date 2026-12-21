@@ -417,6 +417,7 @@ pub struct Flow {
     pub badge: String,
     pub state: FlowState,
     pub detail: Option<String>,
+    pub awaiting_idle: Option<String>,
     pub limit_resets_at: Option<SystemTime>,
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
@@ -1358,6 +1359,13 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     {
         return Err("flow detail exceeds limit".to_owned());
     }
+    if said
+        .awaiting_idle
+        .as_ref()
+        .is_some_and(|why| why.len() > lune_domain::flows::REASON_BYTES_MAX)
+    {
+        return Err("flow awaiting_idle exceeds limit".to_owned());
+    }
     if let Some(limits) = said.step_limits.as_ref() {
         let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
     }
@@ -1427,6 +1435,12 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
+    let awaiting_idle = said
+        .awaiting_idle
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
     let limit_resets_at = match &said.status {
         Some(api::flow_summary::Status::Paused(paused)) => match paused.limit_resets_at_secs {
             Some(secs)
@@ -1475,6 +1489,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         badge: said.badge.clone(),
         state,
         detail,
+        awaiting_idle,
         limit_resets_at,
         controls,
         interactive,
@@ -1924,6 +1939,7 @@ mod tests {
             stage_label: "illegal-states".to_owned(),
             badge: "paused".to_owned(),
             detail: Some("working tree has uncommitted changes".to_owned()),
+            awaiting_idle: None,
             active_view: Some(109),
             resume_session: Some("sess-123".to_owned()),
             controls: vec![
@@ -3222,6 +3238,7 @@ mod tests {
             stage_label: "land".to_owned(),
             badge: "4/4 merge?".to_owned(),
             detail: None,
+            awaiting_idle: None,
             active_view: None,
             resume_session: None,
             controls: vec![api::FlowControl::Advance.into()],
@@ -3241,6 +3258,21 @@ mod tests {
         .unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);
         assert_eq!(confirming.progress, "4/4 merge?");
+        assert_eq!(confirming.awaiting_idle, None);
+
+        let mut settling = paused(5);
+        settling.awaiting_idle = Some("  current step is still ending  ".to_owned());
+        let mapped = flow_of(5, &settling).unwrap();
+        assert_eq!(
+            mapped.awaiting_idle.as_deref(),
+            Some("current step is still ending")
+        );
+
+        settling.awaiting_idle = Some("   ".to_owned());
+        assert_eq!(flow_of(5, &settling).unwrap().awaiting_idle, None);
+
+        settling.awaiting_idle = Some("w".repeat(lune_domain::flows::REASON_BYTES_MAX + 1));
+        assert!(flow_of(5, &settling).is_err());
 
         let missing_status = summary(None);
         assert!(flow_of(5, &missing_status).is_err());

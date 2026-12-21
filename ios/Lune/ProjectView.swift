@@ -284,6 +284,10 @@ private struct WorktreeHeader: View {
                         .textCase(nil)
                         .adaptiveLineLimit(2)
                 }
+                if let waiting = worktree.flow.active?.awaitingIdleText {
+                    InlineBusyLabel(waiting, announces: false)
+                        .textCase(nil)
+                }
             }
             Spacer()
             if let busy {

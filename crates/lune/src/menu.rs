@@ -617,6 +617,7 @@ enum RootEntry {
         domain: Domain,
         name: &'static str,
         entries: Vec<SubEntry>,
+        note: Option<String>,
     },
     Leaf {
         key: char,
@@ -662,11 +663,23 @@ fn domain_tree(context: &Context) -> Vec<RootEntry> {
             })
             .collect();
         assert!(!entries.is_empty(), "non-empty domain group has entries");
+        let note = (domain == Domain::Ship)
+            .then(|| {
+                context
+                    .worktree_flow()
+                    .and_then(|(_, flow)| flow)
+                    .and_then(|flow| flow.awaiting_idle.as_deref())
+                    .map(str::trim)
+                    .filter(|why| !why.is_empty())
+                    .map(|why| format!("Recovery unavailable: {why}"))
+            })
+            .flatten();
         root.push(RootEntry::Group {
             key: domain.key(),
             domain,
             name: domain.name(),
             entries,
+            note,
         });
     }
     root
@@ -707,7 +720,7 @@ impl Keys {
         }
     }
 
-    fn open_group(&self) -> Option<(Domain, &'static str, &[SubEntry])> {
+    fn open_group(&self) -> Option<(Domain, &'static str, &[SubEntry], Option<&str>)> {
         let KeysAt::Domain(idx) = self.at else {
             return None;
         };
@@ -716,15 +729,16 @@ impl Keys {
                 domain,
                 name,
                 entries,
+                note,
                 ..
-            }) => Some((*domain, *name, entries.as_slice())),
+            }) => Some((*domain, *name, entries.as_slice(), note.as_deref())),
             Some(RootEntry::Leaf { .. }) | None => None,
         }
     }
 
     fn starts(&self) -> bool {
         self.open_group()
-            .is_some_and(|(domain, _, _)| domain.launches_agent())
+            .is_some_and(|(domain, _, _, _)| domain.launches_agent())
     }
 
     fn key(&mut self, key: &KeyEvent) -> Pressed {
@@ -6680,31 +6694,35 @@ fn shown_keys(keys: &Keys, choosing: bool, right: String, width: usize) -> Shown
     let inner = width.saturating_sub(1);
     let mut spots = Spots::default();
     let tab = Choice::Key(KeyEvent::from(KeyCode::Tab));
-    let (title, body, (footer, footer_keys)) = if let Some((_, _, entries)) = keys.open_group() {
-        let back: &[(Hint, &str)] = &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")];
-        let mut body: Vec<_> = entries.iter().map(|entry| sub_line(entry, inner)).collect();
-        if choosing {
-            spots = sub_spots(entries, width).map(Choice::Key);
-        }
-        if keys.starts() {
+    let (title, body, (footer, footer_keys)) =
+        if let Some((_, _, entries, note)) = keys.open_group() {
+            let back: &[(Hint, &str)] = &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")];
+            let mut body: Vec<_> = entries.iter().map(|entry| sub_line(entry, inner)).collect();
             if choosing {
-                spots.add(body.len(), 0..width, tab);
+                spots = sub_spots(entries, width).map(Choice::Key);
             }
-            body.push(agent_line(keys.agent, inner));
-        }
-        (title(keys), body, keyed(width, back))
-    } else {
-        let back: &[(Hint, &str)] = &[(Hint::Esc, "Close")];
-        let body: Vec<_> = keys
-            .root
-            .iter()
-            .map(|entry| root_line(entry, inner))
-            .collect();
-        if choosing {
-            spots = root_spots(&keys.root, width).map(Choice::Key);
-        }
-        (title(keys), body, keyed(width, back))
-    };
+            if let Some(note) = note {
+                body.extend(wrap(note, inner, Style::new().fg(TAG)));
+            }
+            if keys.starts() {
+                if choosing {
+                    spots.add(body.len(), 0..width, tab);
+                }
+                body.push(agent_line(keys.agent, inner));
+            }
+            (title(keys), body, keyed(width, back))
+        } else {
+            let back: &[(Hint, &str)] = &[(Hint::Esc, "Close")];
+            let body: Vec<_> = keys
+                .root
+                .iter()
+                .map(|entry| root_line(entry, inner))
+                .collect();
+            if choosing {
+                spots = root_spots(&keys.root, width).map(Choice::Key);
+            }
+            (title(keys), body, keyed(width, back))
+        };
     Shown {
         title,
         right,
@@ -7073,7 +7091,7 @@ fn goes_lines(goes: &[prunes::Goes], width: usize, room: usize) -> Vec<Line<'sta
 
 fn title(keys: &Keys) -> String {
     keys.open_group()
-        .map_or_else(|| TITLE.to_owned(), |(_, name, _)| name.to_owned())
+        .map_or_else(|| TITLE.to_owned(), |(_, name, _, _)| name.to_owned())
 }
 
 pub fn sidebar_hint(
@@ -8595,6 +8613,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: None,
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: None,
@@ -8632,6 +8651,7 @@ mod tests {
             badge: "1/4 implement".to_owned(),
             status: lune_domain::flows::FlowStatus::Running,
             detail: None,
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: None,
@@ -11428,6 +11448,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some("uncommitted files".to_owned()),
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: Some(lune_domain::flows::SessionId::parse("sess-1").unwrap()),
@@ -11484,6 +11505,68 @@ mod tests {
                 harness: None,
             }
         );
+
+        let mut settling_wt = worktree_row_data();
+        settling_wt.flow = Some(Box::new(FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
+            flow_name: label("default"),
+            mode: FlowMode::Unattended,
+            step: StepAt::of(2, 4).unwrap(),
+            stage_label: label("implement"),
+            stage_skills: None,
+            badge: "paused".to_owned(),
+            status: lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::UserPaused,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            detail: Some("paused by user".to_owned()),
+            awaiting_idle: Some("current step is still ending".to_owned()),
+            limit_resets_at: None,
+            active_view: None,
+            resume_session: None,
+            controls: vec![FlowControl::DismissNotice, FlowControl::Abort],
+            step_limits: None,
+            landing: false,
+            overnight: false,
+            since: None,
+        }));
+        let settling_target = Context::of_worktree(
+            Machine::Local,
+            directory("/w/lune"),
+            settling_wt,
+            Origin::Sidebar,
+        );
+        let (menu, _) = stays(opened(settling_target, Some('s')));
+        let (lines, spots, _) = menu.lines(56, 12, SpinnerFrame::REST);
+        let rendered = text(&lines);
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("Recovery unavailable: current step is still ending")),
+            "{rendered:?}"
+        );
+        let note_line = rendered
+            .iter()
+            .position(|line| line.contains("Recovery unavailable:"))
+            .unwrap();
+        assert!(
+            spots
+                .at(Position::new(2, u16::try_from(note_line).unwrap()))
+                .is_none(),
+            "wait note is not clickable"
+        );
+        let (menu, _) = stays(menu.key(&char('r')));
+        assert_eq!(
+            closed(menu.key(&char('x'))),
+            Done::ControlFlow {
+                on: Machine::Local,
+                worktree: worktree(),
+                control: FlowControl::Abort,
+                harness: None,
+            }
+        );
     }
 
     #[test]
@@ -11502,6 +11585,7 @@ mod tests {
                 badge: "agent quota limit".to_owned(),
                 status,
                 detail: None,
+                awaiting_idle: None,
                 limit_resets_at: None,
                 active_view: None,
                 resume_session: None,
@@ -11551,6 +11635,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some("out of quota. Retry or resume with another harness".to_owned()),
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: None,
@@ -11624,6 +11709,7 @@ mod tests {
                 badge: "1/4 implement".to_owned(),
                 status,
                 detail: None,
+                awaiting_idle: None,
                 limit_resets_at: None,
                 active_view: None,
                 resume_session: None,
@@ -11722,6 +11808,7 @@ mod tests {
                 badge: "1/4 implement".to_owned(),
                 status,
                 detail: None,
+                awaiting_idle: None,
                 limit_resets_at: None,
                 active_view: None,
                 resume_session: None,

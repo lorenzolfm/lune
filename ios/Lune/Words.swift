@@ -310,6 +310,24 @@ extension Flow {
         }
     }
 
+    var awaitingIdleText: String? {
+        guard let why = awaitingIdle?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !why.isEmpty
+        else {
+            return nil
+        }
+        return "Waiting: \(why)"
+    }
+
+    var awaitingIdleMenuText: String? {
+        guard let why = awaitingIdle?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !why.isEmpty
+        else {
+            return nil
+        }
+        return "Recovery unavailable: \(why)"
+    }
+
     var displayDetail: String? {
         guard let resetsAt = limitResetsAt else { return detail }
         switch state {

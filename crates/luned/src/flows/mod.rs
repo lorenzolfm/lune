@@ -218,11 +218,11 @@ impl BusyWait {
         }
     }
 
-    fn status_note(self) -> String {
+    fn status_note(self) -> &'static str {
         match self {
-            BusyWait::Opening => "a step is still opening".to_owned(),
-            BusyWait::NetworkRetry => "a network retry is still in flight".to_owned(),
-            BusyWait::StepRunning(view) => format!("the step in view {view} is still ending"),
+            BusyWait::Opening => "a step is still opening",
+            BusyWait::NetworkRetry => "a network retry is still in flight",
+            BusyWait::StepRunning(_) => "current step is still ending",
         }
     }
 }
@@ -1658,7 +1658,7 @@ impl Actor {
             summary = summary.waiting_for_network(&detail);
         }
         if let Some(busy) = self.paused_busy(worktree, run) {
-            summary = summary.awaiting_idle(&busy.status_note());
+            summary = summary.awaiting_idle(busy.status_note());
             assert!(
                 summary
                     .controls
@@ -6306,6 +6306,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         stage_label: summary.stage_label.as_str().to_owned(),
         badge: summary.badge.clone(),
         detail: summary.detail.clone(),
+        awaiting_idle: summary.awaiting_idle.clone(),
         active_view: summary.active_view.map(ViewId::get),
         resume_session: summary
             .resume_session
@@ -7304,24 +7305,24 @@ mod tests {
                 .contains(&api::FlowControl::Resume.into()),
             "pause withholds resume while the step still runs: {paused_summary:?}"
         );
+        assert_eq!(
+            paused_summary.awaiting_idle.as_deref(),
+            Some("current step is still ending")
+        );
         assert!(
             paused_summary
-                .detail
+                .awaiting_idle
                 .as_deref()
-                .is_some_and(|detail| detail.contains("is still ending")),
+                .is_none_or(|note| !note.contains("view ")),
             "{:?}",
-            paused_summary.detail
+            paused_summary.awaiting_idle
         );
         let listed_while_running = &h.actor.summaries()[&wt(1)];
         assert!(!listed_while_running.controls.contains(&FlowControl::Resume));
         assert!(listed_while_running.controls.contains(&FlowControl::Abort));
-        assert!(
-            listed_while_running
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("is still ending")),
-            "{:?}",
-            listed_while_running.detail
+        assert_eq!(
+            listed_while_running.awaiting_idle.as_deref(),
+            Some("current step is still ending")
         );
 
         let refused = h
@@ -7333,14 +7334,7 @@ mod tests {
         h.leave_exit(TerminalExit::Code(1));
         let listed_after_exit = &h.actor.summaries()[&wt(1)];
         assert!(listed_after_exit.controls.contains(&FlowControl::Resume));
-        assert!(
-            listed_after_exit
-                .detail
-                .as_deref()
-                .is_none_or(|detail| !detail.contains("is still ending")),
-            "{:?}",
-            listed_after_exit.detail
-        );
+        assert_eq!(listed_after_exit.awaiting_idle, None);
         h.actor
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
             .unwrap();
@@ -8010,13 +8004,9 @@ mod tests {
         let opening_summary = &h.actor.summaries()[&wt(1)];
         assert!(!opening_summary.controls.contains(&FlowControl::TakeOver));
         assert!(!opening_summary.controls.contains(&FlowControl::Resume));
-        assert!(
-            opening_summary
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("a step is still opening")),
-            "{:?}",
-            opening_summary.detail
+        assert_eq!(
+            opening_summary.awaiting_idle.as_deref(),
+            Some("a step is still opening")
         );
         let refused = h
             .actor
@@ -11384,13 +11374,9 @@ mod tests {
                 .contains(&api::FlowControl::Resume.into()),
             "pause withholds resume while a network retry is in flight: {paused_summary:?}"
         );
-        assert!(
-            paused_summary
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("a network retry is still in flight")),
-            "{:?}",
-            paused_summary.detail
+        assert_eq!(
+            paused_summary.awaiting_idle.as_deref(),
+            Some("a network retry is still in flight")
         );
         let listed_while_retrying = &h.actor.summaries()[&wt(1)];
         assert!(
@@ -11399,13 +11385,9 @@ mod tests {
                 .contains(&FlowControl::Resume)
         );
         assert!(listed_while_retrying.controls.contains(&FlowControl::Abort));
-        assert!(
-            listed_while_retrying
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("a network retry is still in flight")),
-            "{:?}",
-            listed_while_retrying.detail
+        assert_eq!(
+            listed_while_retrying.awaiting_idle.as_deref(),
+            Some("a network retry is still in flight")
         );
         assert!(
             !h.actor
@@ -11452,14 +11434,7 @@ mod tests {
         ));
         let listed_after_retry = &h.actor.summaries()[&wt(1)];
         assert!(listed_after_retry.controls.contains(&FlowControl::Resume));
-        assert!(
-            listed_after_retry
-                .detail
-                .as_deref()
-                .is_none_or(|detail| !detail.contains("a network retry is still in flight")),
-            "{:?}",
-            listed_after_retry.detail
-        );
+        assert_eq!(listed_after_retry.awaiting_idle, None);
 
         h.control_at(FlowControl::Resume, Revision::default())
             .unwrap();

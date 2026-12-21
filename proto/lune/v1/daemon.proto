@@ -1885,6 +1885,7 @@ message FlowSummary {
   optional string effort = 33;
   optional Harness harness_next = 34;
   bool overnight = 36;
+  optional string awaiting_idle = 37;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }

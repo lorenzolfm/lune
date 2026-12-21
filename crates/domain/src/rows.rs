@@ -30,6 +30,7 @@ pub struct FlowRow {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub awaiting_idle: Option<String>,
     pub limit_resets_at: Option<SystemTime>,
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
@@ -51,6 +52,11 @@ impl FlowRow {
         let bounded = [
             ("badge", Some(&said.badge), BADGE_BYTES_MAX),
             ("detail", said.detail.as_ref(), REASON_BYTES_MAX),
+            (
+                "awaiting_idle",
+                said.awaiting_idle.as_ref(),
+                REASON_BYTES_MAX,
+            ),
         ];
         for (field, text, bytes_max) in bounded {
             if let Some(text) = text
@@ -133,6 +139,12 @@ impl FlowRow {
             },
             _ => None,
         };
+        let awaiting_idle = said
+            .awaiting_idle
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
         let row = FlowRow {
             harness: Harness::said(Some(said.harness)).ok(),
             harness_next: said
@@ -147,6 +159,7 @@ impl FlowRow {
             badge: said.badge.clone(),
             status,
             detail: said.detail.clone(),
+            awaiting_idle,
             limit_resets_at,
             active_view,
             resume_session,
@@ -1472,6 +1485,7 @@ mod tests {
             stage_label: "tigerstyle".to_owned(),
             badge: "2/4 tigerstyle".to_owned(),
             detail: None,
+            awaiting_idle: None,
             active_view: Some(21),
             resume_session: None,
             controls: vec![
@@ -1515,6 +1529,21 @@ mod tests {
         let mut bad_mode = valid();
         bad_mode.mode = api::FlowMode::Unspecified.into();
         assert!(FlowRow::of_api(&bad_mode).is_err());
+
+        let mut settling = valid();
+        settling.awaiting_idle = Some("  current step is still ending  ".to_owned());
+        assert_eq!(
+            FlowRow::of_api(&settling).unwrap().awaiting_idle.as_deref(),
+            Some("current step is still ending")
+        );
+
+        let mut blank_wait = valid();
+        blank_wait.awaiting_idle = Some("   ".to_owned());
+        assert_eq!(FlowRow::of_api(&blank_wait).unwrap().awaiting_idle, None);
+
+        let mut long_wait = valid();
+        long_wait.awaiting_idle = Some("x".repeat(REASON_BYTES_MAX + 1));
+        assert!(FlowRow::of_api(&long_wait).is_err());
 
         let mut missing_status = valid();
         missing_status.status = None;

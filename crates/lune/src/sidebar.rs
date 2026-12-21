@@ -15285,6 +15285,14 @@ fn flow_line_text(flow: &FlowRow) -> String {
             .filter(|detail| !detail.is_empty())
     {
         format!("{} · {detail}", flow.badge)
+    } else if matches!(flow.status, FlowStatus::Paused { .. })
+        && let Some(why) = flow
+            .awaiting_idle
+            .as_deref()
+            .map(str::trim)
+            .filter(|why| !why.is_empty())
+    {
+        format!("{} · {why}", flow.badge)
     } else {
         flow.badge.clone()
     }
@@ -23180,6 +23188,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some(detail.to_owned()),
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: None,
@@ -23355,6 +23364,7 @@ mod tests {
                  (skill make-illegal-states-unrepresentable); resume when ready"
                     .to_owned(),
             ),
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: None,
@@ -23390,6 +23400,21 @@ mod tests {
             notice_dismissed: false,
         };
         assert_eq!(flow_line_text(&not_taken), "paused");
+        let mut settling = not_taken.clone();
+        settling.awaiting_idle = Some("current step is still ending".to_owned());
+        assert_eq!(
+            flow_line_text(&settling),
+            "paused · current step is still ending"
+        );
+        settling.status = FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: true,
+        };
+        assert_eq!(
+            flow_line_text(&settling),
+            "paused · current step is still ending"
+        );
 
         let mut sidebar = own_two_sessions();
         let mut target_wt = None;
@@ -31920,6 +31945,7 @@ mod tests {
             badge: "review".to_owned(),
             status,
             detail: None,
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: None,

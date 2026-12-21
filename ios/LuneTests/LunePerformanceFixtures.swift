@@ -107,6 +107,7 @@ nonisolated func sampleFlowEntry(
             badge: "running",
             state: state,
             detail: detail,
+            awaitingIdle: nil,
             limitResetsAt: nil,
             controls: [],
             interactive: false,
