@@ -14371,4 +14371,45 @@ mod tests {
         assert_eq!(sessions_asked(&mut picker), None);
         assert!(said(&picker).contains("History · All"));
     }
+
+    #[test]
+    fn agents_picker_rows_emit_distinct_status_glyphs_under_colourless() {
+        use std::collections::HashSet;
+
+        let listing = Listing {
+            local: agents(vec![
+                seated("work", 20, 1, "waiter", Mark::Waiting),
+                seated("work", 20, 2, "idler", Mark::Idle),
+                seated("work", 20, 3, "finisher", Mark::Finished),
+                seated("work", 20, 4, "errored", Mark::Error),
+                seated("work", 20, 5, "ended", Mark::Ended),
+                seated("work", 20, 6, "worker", Mark::Busy),
+            ]),
+            ..Listing::default()
+        };
+        let picker = Picker::open(1, List::Agents, listing, Machine::Local, at_host());
+        let mut buffer = drawn(&picker);
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        let (results, _) = parts();
+        let lines = text(&buffer, results);
+
+        let expected = [
+            ("waiter", "◈"),
+            ("idler", "●"),
+            ("finisher", "✓"),
+            ("errored", "✗"),
+            ("ended", "○"),
+            ("worker", SpinnerFrame::REST.glyph()),
+        ];
+        let mut glyphs = HashSet::new();
+        for (name, glyph) in expected {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(name))
+                .unwrap_or_else(|| panic!("missing {name} in {lines:?}"));
+            assert!(line.starts_with(&format!("{glyph} {name}")), "{line:?}");
+            glyphs.insert(glyph);
+        }
+        assert_eq!(glyphs.len(), expected.len());
+    }
 }

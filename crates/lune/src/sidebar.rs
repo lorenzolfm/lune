@@ -81,7 +81,7 @@ use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
 #[cfg(test)]
 use crate::indicators::LINEAR_ISSUE_COLOUR;
-use crate::indicators::PullRequestState;
+use crate::indicators::{self, PullRequestState};
 use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
@@ -170,8 +170,6 @@ pub const COLLAPSED: u16 = COLLAPSED_ROWS + 1;
 
 const HERE_MARK: &str = "▌";
 pub const STATUS_DOT: &str = "●";
-
-const ENDED_DOT: &str = "○";
 
 pub const ENDED: &str = "ended";
 const NEW: &str = "•";
@@ -971,34 +969,23 @@ impl Mark {
 
     pub fn glyph(&self, spinner_frame: SpinnerFrame) -> (String, Style) {
         let style = Style::new();
-        match self {
-            Mark::Waiting => (STATUS_DOT.to_owned(), Look::Waiting.label()),
-            Mark::Idle => (STATUS_DOT.to_owned(), style.fg(SECONDARY)),
-            Mark::Finished | Mark::Passed => (STATUS_DOT.to_owned(), Look::Done.label()),
-            Mark::Busy => (spinner_frame.glyph().to_owned(), style.fg(WORKING)),
-            Mark::Error | Mark::Failed => (STATUS_DOT.to_owned(), Look::Failed.label()),
-            Mark::Shell => ("$".to_owned(), style.add_modifier(Modifier::DIM)),
-            Mark::Sleeping => ("☾".to_owned(), Look::Seen.label()),
-            Mark::Ended => (ENDED_DOT.to_owned(), style.fg(SECONDARY)),
-            Mark::Other(letter) => (letter.to_string(), style.fg(TAG)),
-            Mark::Unreported => ("?".to_owned(), style.add_modifier(Modifier::DIM)),
-            Mark::Ran => ("$".to_owned(), style),
-        }
+        let glyph = indicators::agent_mark_glyph(self, spinner_frame);
+        let style = match self {
+            Mark::Waiting => Look::Waiting.label(),
+            Mark::Idle | Mark::Ended => style.fg(SECONDARY),
+            Mark::Finished | Mark::Passed => Look::Done.label(),
+            Mark::Busy => style.fg(WORKING),
+            Mark::Error | Mark::Failed => Look::Failed.label(),
+            Mark::Shell | Mark::Unreported => style.add_modifier(Modifier::DIM),
+            Mark::Sleeping => Look::Seen.label(),
+            Mark::Other(_) => style.fg(TAG),
+            Mark::Ran => style,
+        };
+        (glyph, style)
     }
 
     fn tray_glyph(&self) -> String {
-        match self {
-            Mark::Idle | Mark::Finished | Mark::Passed => "✓".to_owned(),
-            Mark::Error | Mark::Failed => "✗".to_owned(),
-            Mark::Waiting
-            | Mark::Busy
-            | Mark::Shell
-            | Mark::Sleeping
-            | Mark::Ended
-            | Mark::Other(_)
-            | Mark::Unreported
-            | Mark::Ran => self.glyph(SpinnerFrame::REST).0,
-        }
+        self.glyph(SpinnerFrame::REST).0
     }
 }
 
@@ -6245,7 +6232,7 @@ impl SidebarState {
                         .map(|badge| format!("● {badge}"))
                         .or_else(|| {
                             flow.as_ref().map(|flow| {
-                                let (glyph, _) = text_flow_glyph(flow.status.kind());
+                                let (glyph, _) = indicators::text_flow_glyph(flow.status.kind());
                                 format!("{glyph}{}", flow.badge)
                             })
                         });
@@ -15290,43 +15277,19 @@ fn checkout_line(
     (Line::from(spans), numbers, room)
 }
 
-pub(crate) const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
-    match kind {
-        FlowBadgeKind::Queued => ("◦ ", false),
-        FlowBadgeKind::Running => ("▸ ", false),
-        FlowBadgeKind::WaitingInteractive => ("◈ ", false),
-        FlowBadgeKind::Held | FlowBadgeKind::Paused => ("⏸ ", true),
-        FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
-        FlowBadgeKind::Merged => ("✓ ", false),
-        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => ("✓ ", true),
-    }
-}
-
 fn flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, Style, bool) {
-    match kind {
-        FlowBadgeKind::Queued => ("◦".to_owned(), Style::new().fg(SECONDARY), false),
-        FlowBadgeKind::Running => {
-            let (glyph, style) = Mark::Busy.glyph(spinner_frame);
-            (glyph, style, false)
+    let (glyph, bold) = indicators::live_flow_glyph(kind, spinner_frame);
+    let style = match kind {
+        FlowBadgeKind::Queued | FlowBadgeKind::Paused => Style::new().fg(SECONDARY),
+        FlowBadgeKind::Running => Style::new().fg(WORKING),
+        FlowBadgeKind::WaitingInteractive | FlowBadgeKind::Held | FlowBadgeKind::ConfirmMerge => {
+            Look::Waiting.label()
         }
-        FlowBadgeKind::WaitingInteractive => {
-            let (glyph, style) = Mark::Waiting.glyph(spinner_frame);
-            (glyph, style, false)
+        FlowBadgeKind::Merged | FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => {
+            Look::Done.label()
         }
-        FlowBadgeKind::Held | FlowBadgeKind::ConfirmMerge => {
-            let (glyph, style) = Mark::Waiting.glyph(spinner_frame);
-            (glyph, style, true)
-        }
-        FlowBadgeKind::Paused => ("⏸".to_owned(), Style::new().fg(SECONDARY), true),
-        FlowBadgeKind::Merged => {
-            let (glyph, style) = Mark::Finished.glyph(spinner_frame);
-            (glyph, style, false)
-        }
-        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => {
-            let (glyph, style) = Mark::Finished.glyph(spinner_frame);
-            (glyph, style, true)
-        }
-    }
+    };
+    (glyph, style, bold)
 }
 
 fn under_worktree(
@@ -17232,13 +17195,13 @@ mod tests {
         assert_eq!(
             screen(&mut sidebar, false, 32, 11),
             [
-                " ☾ lune  2 projects         ●1",
+                " ☾ lune  2 projects         ◈1",
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
-                " ▾ \u{f108} MAC                    ●1",
+                " ▾ \u{f108} MAC                    ◈1",
                 "",
-                " \u{f07c} older                    ●1",
-                " ▾ \u{e725} Tab #1                 ●1",
-                "▌  ● \u{ec82} fold                 1m",
+                " \u{f07c} older                    ◈1",
+                " ▾ \u{e725} Tab #1                 ◈1",
+                "▌  ◈ \u{ec82} fold                 1m",
                 " ▾ \u{e725} Tab #2",
                 "     \u{e6ae} nvim src/main.rs",
                 "",
@@ -17288,7 +17251,7 @@ mod tests {
         for (focused, looks) in [(false, dim), (true, lit), (false, dim)] {
             assert_eq!(
                 screen(&mut sidebar, focused, 32, 3)[0],
-                " ☾ lune  2 projects         ●1"
+                " ☾ lune  2 projects         ◈1"
             );
             let buffer = drawn(&mut sidebar, focused, 32, 3);
             assert_eq!([1, 3].map(|x| look(&buffer, x)), looks, "{focused}");
@@ -17899,7 +17862,7 @@ mod tests {
             let _ = state.folds.set(Fold::Machine(&Machine::Local), true);
         });
         sidebar.rebuild(test_wall());
-        let folded = " ▸ \u{f108} MAC                    ●1";
+        let folded = " ▸ \u{f108} MAC                    ◈1";
         assert_eq!(screen(&mut sidebar, false, 32, 5)[2], folded);
         let view = own_view_of("older", 1, 1);
         sit(&mut sidebar, &view);
@@ -17978,18 +17941,18 @@ mod tests {
         let down = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
         let up = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         let shown = |sidebar: &mut Sidebar| screen(sidebar, true, 32, 6)[HEADER..5].to_vec();
-        let older = " \u{f07c} older                    ●1";
+        let older = " \u{f07c} older                    ◈1";
         assert_eq!(
             shown(&mut sidebar),
-            [" ▾ \u{f108} MAC                    ●1", "", older]
+            [" ▾ \u{f108} MAC                    ◈1", "", older]
         );
         sidebar.key(&down, moment(160_000));
         assert_eq!(
             shown(&mut sidebar),
             [
                 older,
-                " ▾ \u{e725} Tab #1                 ●1",
-                "▌  ● \u{ec82} fold                 1m"
+                " ▾ \u{e725} Tab #1                 ◈1",
+                "▌  ◈ \u{ec82} fold                 1m"
             ]
         );
         for _ in 0..3 {
@@ -18471,7 +18434,7 @@ mod tests {
         assert_eq!(
             lines[6..],
             [
-                "  •● \u{ec82} fold                 1m",
+                "  •✓ \u{ec82} fold                 1m",
                 " ▾ \u{e725} Tab #2",
                 "     \u{e6ae} sudo -k nvim x",
                 " ▾ \u{e725} Tab #3",
@@ -18500,7 +18463,7 @@ mod tests {
         let lines = screen(&mut sidebar, false, 32, 13);
         assert_eq!(
             [6, 8, 10].map(|at| start(&lines[at])),
-            ["  •● \u{f03ff} x", "  •● \u{ec82} x", "  •● \u{e6ae} x"]
+            ["  •✓ \u{f03ff} x", "  •✓ \u{ec82} x", "  •✓ \u{e6ae} x"]
         );
     }
 
@@ -18943,17 +18906,17 @@ mod tests {
         assert_eq!(
             screen(&mut sidebar, false, 32, 15),
             [
-                " ☾ lune  1 project  ●1  •3  ⠋1",
+                " ☾ lune  1 project  ◈1  •3  ⠋1",
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
-                " ▾ \u{f108} MAC                    ●1",
+                " ▾ \u{f108} MAC                    ◈1",
                 "",
-                " \u{f07c} s                        ●1",
-                " ▾ \u{e725} Tab #1                 ●1",
+                " \u{f07c} s                        ◈1",
+                " ▾ \u{e725} Tab #1                 ◈1",
                 "   ⠋ \u{e795} cargo build --release",
-                "▌  ● \u{e795} sudo -k true        59s",
+                "▌  ◈ \u{e795} sudo -k true        59s",
                 "     \u{e6ae} nvim notes",
-                "  •● \u{e795} cargo test          29s",
-                "  •● \u{e795} cargo clippy        29s",
+                "  •✓ \u{e795} cargo test          29s",
+                "  •✗ \u{e795} cargo clippy        29s",
                 "  •$ \u{e795} cargo run           29s",
                 "     \u{e795} lune/main",
                 "     \u{e795} lune/main",
@@ -19035,8 +18998,8 @@ mod tests {
                 "",
                 " \u{f07c} s",
                 " ▾ \u{e725} Tab #1",
-                "  •● \u{ec82} fold                 1m",
-                "  •● \u{e795} cargo test          29s",
+                "  •✓ \u{ec82} fold                 1m",
+                "  •✓ \u{e795} cargo test          29s",
                 " ▾ \u{e725} Tab #4",
                 "     \u{e795} w/a",
             ]
@@ -19079,7 +19042,7 @@ mod tests {
                 " \u{f07c} s",
                 " ▾ \u{e725} Tab #1",
                 "   ● \u{ec82} fold                 1m",
-                "  •● \u{e795} cargo test          31s",
+                "  •✓ \u{e795} cargo test          31s",
             ]
         );
         assert!(quiet(&mut sidebar, 3, 6, moment(162_000)));
@@ -19133,7 +19096,7 @@ mod tests {
             nvim(&mut sidebar, moment(165_000)),
             "▌ •  \u{e6ae} nvim src/main.rs"
         );
-        assert!(screen(&mut sidebar, true, 32, 7)[0].ends_with(" ●1  •1"));
+        assert!(screen(&mut sidebar, true, 32, 7)[0].ends_with(" ◈1  •1"));
 
         sit(&mut sidebar, &older(1));
         nvim(&mut sidebar, moment(166_000));
@@ -19205,7 +19168,7 @@ mod tests {
         agent_row(&mut sidebar, moment(160_000), false);
         agent_row(&mut sidebar, moment(165_000), false);
         sit(&mut sidebar, &s(3));
-        let new = "  •● \u{ec82} fold                 1m";
+        let new = "  •✓ \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(166_000), true), new);
 
         sit(&mut sidebar, &s(1));
@@ -19227,17 +19190,18 @@ mod tests {
             let _ = sidebar.ticked(now, true);
             seen_at(sidebar, true, 32, 10, now).0[6].clone()
         };
-        let (new, seen) = (
-            "  •● \u{ec82} fold                 1m",
+        let (finished, seen, unread_idle) = (
+            "  •✓ \u{ec82} fold                 1m",
             "   ● \u{ec82} fold                 1m",
+            "  •● \u{ec82} fold                 1m",
         );
-        assert_eq!(row(&mut sidebar, moment(160_000)), new);
+        assert_eq!(row(&mut sidebar, moment(160_000)), finished);
         sidebar.key(&key('k'), moment(160_000));
         sidebar.key(&key('u'), moment(160_000));
         assert_eq!(row(&mut sidebar, moment(160_000)), seen);
 
         sidebar.key(&key('u'), moment(161_000));
-        assert_eq!(row(&mut sidebar, moment(161_000)), new);
+        assert_eq!(row(&mut sidebar, moment(161_000)), unread_idle);
         sidebar.key(&key('u'), moment(161_000));
         assert_eq!(row(&mut sidebar, moment(161_000)), seen);
         assert!(quiet(&mut sidebar, 3, 5, moment(161_000)));
@@ -19268,7 +19232,7 @@ mod tests {
             [&lines[6], &lines[10]],
             [
                 "▌  ● \u{ec82} fold                 1m",
-                "  •● \u{ec82} fold                 1m"
+                "  •✓ \u{ec82} fold                 1m"
             ]
         );
     }
@@ -19323,7 +19287,7 @@ mod tests {
         ];
         assert_eq!(
             rows(&mut sidebar)[6],
-            "  •● \u{e795} cargo test          29s"
+            "  •✓ \u{e795} cargo test          29s"
         );
         for asked in ['k', 'u', 'k', 'u'] {
             sidebar.key(&key(asked), moment(160_000));
@@ -19457,14 +19421,14 @@ mod tests {
             said,
             [
                 ("a/Tab #1", Some("•"), false, vec!["w/a", "claude"]),
-                ("b/Tab #1", Some("●1"), true, vec!["fix the tray"]),
+                ("b/Tab #1", Some("◈1"), true, vec!["fix the tray"]),
             ]
         );
-        assert_eq!(tray[1].views[0].mark.as_deref(), Some("●"));
+        assert_eq!(tray[1].views[0].mark.as_deref(), Some("◈"));
         assert_eq!(
             tray[0].views[0].mark.as_deref(),
             Some("✓"),
-            "the tray has no colour, so an idle view keeps its shape"
+            "the tray shares Mark::glyph for finished views"
         );
         for (mark, shape) in [
             (Mark::Finished, "✓"),
@@ -19888,7 +19852,7 @@ mod tests {
         tick(&mut sidebar, 161_000);
         sit(&mut sidebar, &s(3));
         let seen = "   ● \u{ec82} fold                 1m";
-        let new = "  •● \u{ec82} fold                 1m";
+        let new = "  •✓ \u{ec82} fold                 1m";
         for (left, back, row) in [(163_000, 172_000, seen), (173_000, 183_000, new)] {
             sidebar.hear(host(Vec::new(), Vec::new()));
             tick(&mut sidebar, left);
@@ -23660,7 +23624,7 @@ mod tests {
         let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(
-            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334✓ #1018+2 › ● "),
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334✓ #1018+2 › ◈ "),
             "{rendered}"
         );
         assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
@@ -26097,7 +26061,7 @@ mod tests {
         assert_eq!(
             screen(&mut sidebar, false, 32, 17),
             [
-                " ☾ lune  2 projects         ●1",
+                " ☾ lune  2 projects         ◈1",
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
                 " ▾ \u{f108} MAC",
                 "",
@@ -26105,11 +26069,11 @@ mod tests {
                 " ▾ \u{e725} Tab #1",
                 "     \u{e795} w/a",
                 "",
-                " ▾ \u{f108} NIXOS                  ●1",
+                " ▾ \u{f108} NIXOS                  ◈1",
                 "",
-                " \u{f07c} main                     ●1",
-                " ▾ \u{e725} Tab #1                 ●1",
-                "▌  ● \u{ec82} fix                  1m",
+                " \u{f07c} main                     ◈1",
+                " ▾ \u{e725} Tab #1                 ◈1",
+                "▌  ◈ \u{ec82} fix                  1m",
                 "",
                 " ▸ \u{f108} ME@VPS · unreachable   1m",
                 "",
@@ -26140,7 +26104,7 @@ mod tests {
             [
                 "     \u{e795} w/a",
                 "",
-                " ▾ \u{f108} NIXOS                  ●1"
+                " ▾ \u{f108} NIXOS                  ◈1"
             ]
         );
         for column in [1, 10] {
@@ -26212,7 +26176,7 @@ mod tests {
             " ▾ \u{e725} Tab #1",
             "     \u{e795} w/a",
             "",
-            " ▸ \u{f108} NIXOS                  ●1",
+            " ▸ \u{f108} NIXOS                  ◈1",
             "",
             " ▸ \u{f108} ME@VPS · unreachable   1m",
             "",
@@ -26240,7 +26204,7 @@ mod tests {
         let lines = screen(&mut sidebar, false, 32, 14);
         assert_eq!(lines[2], " ▸ \u{f108} MAC");
         assert_eq!(lines[3], "");
-        assert_eq!(lines[4], " ▾ \u{f108} NIXOS                  ●1");
+        assert_eq!(lines[4], " ▾ \u{f108} NIXOS                  ◈1");
 
         let vps = Machine::Remote("me@vps".parse().unwrap());
         sidebar.light(Spot::Machine(vps.clone()));
@@ -26279,7 +26243,7 @@ mod tests {
         let lines = screen(&mut sidebar, false, 32, 14);
         assert_eq!(lines[2], " ▾ \u{f108} MAC");
         assert_eq!(lines[7], "");
-        assert_eq!(lines[8], " ▾ \u{f108} NIXOS                  ●1");
+        assert_eq!(lines[8], " ▾ \u{f108} NIXOS                  ◈1");
     }
 
     #[test]
@@ -26681,7 +26645,7 @@ mod tests {
         assert!(sidebar.open().is_none());
 
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[12], "  •● \u{ec82} fix                  1m");
+        assert_eq!(lines[12], "  •✓ \u{ec82} fix                  1m");
         assert_eq!(click(&mut sidebar, 10, 12, area), show_there);
 
         type_in(&mut sidebar, "u");
@@ -27927,11 +27891,11 @@ mod tests {
         assert_eq!(
             lines[HEADER..HEADER + 5],
             [
-                " ▾ \u{f108} NIXOS                  ●1",
+                " ▾ \u{f108} NIXOS                  ◈1",
                 "",
-                " \u{f07c} main                     ●1",
-                " ▾ \u{e725} Tab #1                 ●1",
-                "▌  ● \u{ec82} fix                  1m",
+                " \u{f07c} main                     ◈1",
+                " ▾ \u{e725} Tab #1                 ◈1",
+                "▌  ◈ \u{ec82} fix                  1m",
             ]
         );
         assert_eq!(lines[HEADER + 5], "");
@@ -28001,7 +27965,7 @@ mod tests {
         };
         let row = |sidebar: &mut Sidebar| screen(sidebar, false, 32, 10)[8].clone();
         let seen = "   ● \u{ec82} fix                  1m";
-        let new = "  •● \u{ec82} fix                  1m";
+        let new = "  •✓ \u{ec82} fix                  1m";
         sidebar.hear(reached(true));
         assert_eq!(row(&mut sidebar), new);
         let empty = screen(&mut sidebar, false, 32, 10)[2].clone();
@@ -28050,7 +28014,7 @@ mod tests {
         tick(&mut sidebar, 173_000);
         tick(&mut sidebar, 183_000);
         sidebar.hear(unreached(own_idle_agent()));
-        let new = "  •● \u{ec82} fold                 1m";
+        let new = "  •✓ \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(183_500), true), new);
     }
 
@@ -28212,7 +28176,7 @@ mod tests {
         sidebar.hear(error_host);
         let s = |view| own_view_of("s", 1, view);
         sit(&mut sidebar, &s(3));
-        let unseen = "  •● \u{ec82} fold                 1m";
+        let unseen = "  •✗ \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(160_000), true), unseen);
         let label =
             |sidebar: &mut Sidebar, now| painted(&drawn_at(sidebar, false, 32, 10, now), 7, 6);
@@ -28222,12 +28186,12 @@ mod tests {
         );
 
         sit(&mut sidebar, &s(1));
-        let here = "▌  ● \u{ec82} fold                 1m";
+        let here = "▌  ✗ \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(161_000), true), here);
         agent_row(&mut sidebar, moment(162_000), true);
 
         sit(&mut sidebar, &s(3));
-        let seen = "   ● \u{ec82} fold                 1m";
+        let seen = "   ✗ \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(163_000), true), seen);
         assert!(label(&mut sidebar, moment(163_000)).dim);
     }
@@ -32126,7 +32090,7 @@ mod tests {
                 let name = cell_of(&lines[0], PROJECT);
                 assert_eq!(name, ("f".to_owned(), Some(NAME)));
                 let badge: String = texts(&lines)[0].trim_end().chars().rev().take(2).collect();
-                assert_eq!(badge, "1●", "the waiting badge stays at {width}");
+                assert_eq!(badge, "1◈", "the waiting badge stays at {width}");
             }
         }
     }
@@ -32154,7 +32118,7 @@ mod tests {
 
         let open_row = screen(&mut sidebar, false, 32, 12)[4].clone();
         assert_eq!(
-            open_row, " \u{f07c} s                        ●1",
+            open_row, " \u{f07c} s                        ◈1",
             "an unfolded project keeps only its waiting count"
         );
 
@@ -32162,7 +32126,7 @@ mod tests {
         sidebar.rebuild(test_wall());
         let (lines, _) = seen_at(&mut sidebar, false, 32, 8, moment(160_300));
         assert_eq!(
-            lines[4], " \u{f07b} s                  ●1 •3 ⠸2",
+            lines[4], " \u{f07b} s                  ◈1 •3 ⠸2",
             "a folded project sums waiting, unread and busy across its worktrees"
         );
         let buffer = drawn_at(&mut sidebar, false, 32, 8, moment(160_300));
@@ -32172,7 +32136,7 @@ mod tests {
                 .position(|c| c == glyph)
                 .expect("glyph on folded project row") as u16
         };
-        let (waiting, unread, busy) = (col('●'), col('•'), col('⠸'));
+        let (waiting, unread, busy) = (col('◈'), col('•'), col('⠸'));
         assert_eq!(painted(&buffer, waiting, 4), Painted::bold(WAITING));
         assert_eq!(painted(&buffer, waiting + 1, 4), Painted::bold(WAITING));
         assert_eq!(painted(&buffer, unread, 4), Painted::bold(ACCENT));
@@ -32289,7 +32253,7 @@ mod tests {
                 "folded busy spinner still spins for {why}"
             );
             assert!(
-                texts(&built.lines)[0].trim_end().ends_with(" ●1 •2 ⠸3"),
+                texts(&built.lines)[0].trim_end().ends_with(" ◈1 •2 ⠸3"),
                 "{:?} should keep its folded badges for {why}",
                 texts(&built.lines)[0]
             );
@@ -32352,13 +32316,18 @@ mod tests {
         let since = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(820));
         for (mark, unread, glyph, colour) in [
             (Mark::Busy, false, SpinnerFrame::F3.glyph(), WORKING),
-            (Mark::Waiting, false, STATUS_DOT, WAITING),
-            (Mark::Error, false, STATUS_DOT, moonlight::RED),
-            (Mark::Failed, true, STATUS_DOT, moonlight::RED),
-            (Mark::Finished, true, STATUS_DOT, moonlight::GREEN),
-            (Mark::Idle, true, STATUS_DOT, moonlight::GREEN),
-            (Mark::Idle, false, STATUS_DOT, SECONDARY),
-            (Mark::Passed, true, STATUS_DOT, moonlight::GREEN),
+            (Mark::Waiting, false, indicators::WAITING_GLYPH, WAITING),
+            (Mark::Error, false, indicators::FAILED_GLYPH, moonlight::RED),
+            (Mark::Failed, true, indicators::FAILED_GLYPH, moonlight::RED),
+            (
+                Mark::Finished,
+                true,
+                indicators::DONE_GLYPH,
+                moonlight::GREEN,
+            ),
+            (Mark::Idle, true, indicators::IDLE_GLYPH, moonlight::GREEN),
+            (Mark::Idle, false, indicators::IDLE_GLYPH, SECONDARY),
+            (Mark::Passed, true, indicators::DONE_GLYPH, moonlight::GREEN),
         ] {
             let row = Row::View {
                 machine: Machine::Local,
@@ -32473,17 +32442,25 @@ mod tests {
     fn a_flow_and_a_watched_review_under_a_worktree_show_a_status_then_their_icon() {
         for (status, glyph, colour) in [
             (FlowStatus::Running, SpinnerFrame::F3.glyph(), WORKING),
-            (FlowStatus::WaitingInteractive, STATUS_DOT, WAITING),
-            (FlowStatus::ConfirmMerge, STATUS_DOT, WAITING),
-            (FlowStatus::Merged, STATUS_DOT, moonlight::GREEN),
-            (FlowStatus::PrOpen, STATUS_DOT, moonlight::GREEN),
+            (
+                FlowStatus::WaitingInteractive,
+                indicators::WAITING_GLYPH,
+                WAITING,
+            ),
+            (
+                FlowStatus::ConfirmMerge,
+                indicators::FLOW_CONFIRM_MERGE_GLYPH,
+                WAITING,
+            ),
+            (FlowStatus::Merged, indicators::DONE_GLYPH, moonlight::GREEN),
+            (FlowStatus::PrOpen, indicators::DONE_GLYPH, moonlight::GREEN),
             (
                 FlowStatus::Paused {
                     reason: PauseReason::UserPaused,
                     taken_over: false,
                     notice_dismissed: false,
                 },
-                "⏸",
+                indicators::FLOW_PAUSED_GLYPH,
                 SECONDARY,
             ),
         ] {
@@ -33009,7 +32986,10 @@ mod tests {
             .collect();
         assert!(!pinned.is_empty(), "{rows:#?}");
         for row in pinned {
-            assert!(row.contains(ENDED_DOT) && row.ends_with(ENDED), "{row:?}");
+            assert!(
+                row.contains(indicators::ENDED_GLYPH) && row.ends_with(ENDED),
+                "{row:?}"
+            );
         }
         for on in [&here, &nixos] {
             let place = tab_view_of("lune", 20, 1, 13);
@@ -33220,7 +33200,7 @@ mod tests {
         assert!(
             rows[0].contains(icons::ORCHESTRATOR)
                 && rows[0].contains("Main orchestrator")
-                && rows[0].contains("●")
+                && rows[0].contains(indicators::WAITING_GLYPH)
                 && rows[0].ends_with("2m"),
             "main orchestrator must be first row with status mark, glyph, and 2m last pass:\n{}",
             rows.join("\n")
@@ -33514,7 +33494,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "orch:Main orchestrator:●:2m",
+                "orch:Main orchestrator:◈:2m",
                 "wt:Talk:[claude]",
                 "orch:lune · Orchestrator:⠋:1m",
                 "wt:lune/feat:[nvim]",
@@ -33846,5 +33826,73 @@ mod tests {
                 "{showing:?} renders without entering the Work row loop"
             );
         }
+    }
+
+    #[test]
+    fn sidebar_view_and_flow_rows_remain_distinct_under_colourless() {
+        let render_colourless = |line: &Line<'static>, width: u16| -> String {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            ratatui::widgets::Widget::render(line.clone(), area, &mut buffer);
+            moonlight::Look::Colourless.recolour(&mut buffer);
+            buffer[(3, 0)].symbol().to_owned()
+        };
+
+        let view_cases = [
+            (Mark::Waiting, indicators::WAITING_GLYPH),
+            (Mark::Idle, indicators::IDLE_GLYPH),
+            (Mark::Finished, indicators::DONE_GLYPH),
+            (Mark::Passed, indicators::DONE_GLYPH),
+            (Mark::Error, indicators::FAILED_GLYPH),
+            (Mark::Failed, indicators::FAILED_GLYPH),
+            (Mark::Ended, indicators::ENDED_GLYPH),
+            (Mark::Busy, SpinnerFrame::F3.glyph()),
+        ];
+        for (mark, expected) in view_cases {
+            let row = Row::View {
+                machine: Machine::Local,
+                place: view_place("moonbase", 7, 0, 1),
+                view_id: ViewId::of(1).unwrap(),
+                here: false,
+                unread: false,
+                marked: Some(Marked {
+                    mark: mark.clone(),
+                    since: None,
+                }),
+                icon: Some(icons::harness(lune_domain::agent::Harness::ClaudeCode)),
+                label: SHOWN_NAME.to_owned(),
+                hits: Vec::new(),
+                orchestrator: None,
+            };
+            let lines = drawn_row(&row, 32);
+            assert_eq!(render_colourless(&lines[0], 32), expected, "{mark:?}");
+        }
+
+        let paused = FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: false,
+        };
+        let flow_cases = [
+            (FlowStatus::Queued, indicators::FLOW_QUEUED_GLYPH),
+            (FlowStatus::Running, SpinnerFrame::F3.glyph()),
+            (FlowStatus::WaitingInteractive, indicators::WAITING_GLYPH),
+            (paused, indicators::FLOW_PAUSED_GLYPH),
+            (
+                FlowStatus::ConfirmMerge,
+                indicators::FLOW_CONFIRM_MERGE_GLYPH,
+            ),
+            (FlowStatus::Merged, indicators::DONE_GLYPH),
+        ];
+        let mut flow_glyphs = HashSet::new();
+        for (status, expected) in flow_cases {
+            let row = shown_worktree(None, Some(shown_flow(status)), false);
+            let lines = drawn_row(&row, 32);
+            let flow = lines.last().unwrap();
+            let got = render_colourless(flow, 32);
+            assert_eq!(got, expected, "{status:?}");
+            flow_glyphs.insert(got);
+        }
+        assert_eq!(flow_glyphs.len(), 6);
     }
 }

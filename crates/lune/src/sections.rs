@@ -1319,7 +1319,7 @@ impl Entry for FlowEntry {
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
-        let (glyph, bold) = sidebar::text_flow_glyph(self.status.kind());
+        let (glyph, bold) = crate::indicators::text_flow_glyph(self.status.kind());
         let weight = if bold && self.waits() {
             Modifier::BOLD
         } else {
