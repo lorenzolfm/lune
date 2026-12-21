@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::num::NonZeroU64;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_protocol::telemetry::{ContextWindow, UsedPermille};
 use serde_json::{Map, Value};
 
-use crate::agent::named_pid;
+use crate::agent::{FILE_BYTES_MAX, named_pid};
 use crate::log;
 use crate::process::{self, AgentId};
 use crate::statuses::SOURCE_AGENTS_MAX;
@@ -537,12 +537,114 @@ pub(crate) enum ScanRead<T> {
     Stale,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatusStamp {
+    file: FileStamp,
+    device: u64,
+    ctime: (i64, i64),
+}
+
+impl StatusStamp {
+    fn of(meta: &Metadata) -> Self {
+        Self {
+            file: file_stamp_of(meta),
+            device: meta.dev(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+pub(crate) struct StatusFile {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) modified: SystemTime,
+}
+
+impl StatusFile {
+    fn read(path: &Path) -> io::Result<(StatusStamp, Self)> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        let modified = meta.modified()?;
+        let bytes = read_bounded_file(file, FILE_BYTES_MAX)?;
+        Ok((StatusStamp::of(&meta), Self { bytes, modified }))
+    }
+}
+
 struct CachedProcess<T> {
     started: SystemTime,
-    stamp: Option<FileStamp>,
-    value: Option<T>,
-    torn_since: Option<Instant>,
+    read: CachedRead<T>,
+}
+
+enum CachedRead<T> {
+    Complete {
+        stamp: Option<StatusStamp>,
+        value: Option<T>,
+    },
+    Torn {
+        since: Instant,
+        value: T,
+    },
+}
+
+impl<T: Clone> CachedRead<T> {
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Complete { value, .. } => value.as_ref(),
+            Self::Torn { value, .. } => Some(value),
+        }
+    }
+
+    fn refresh(
+        cached: Option<Self>,
+        path: &Path,
+        troubles: &mut Troubles,
+        parse: impl FnOnce(StatusFile, Option<&T>, &mut Troubles) -> io::Result<ScanRead<T>>,
+    ) -> Option<Self> {
+        if let Some(Self::Complete {
+            stamp: Some(expected),
+            ..
+        }) = &cached
+            && fs::metadata(path).is_ok_and(|meta| StatusStamp::of(&meta) == *expected)
+        {
+            return cached;
+        }
+        let previous = cached.as_ref().and_then(Self::value);
+        let result = StatusFile::read(path).and_then(|(stamp, status)| {
+            parse(status, previous, troubles).map(|outcome| (stamp, outcome))
+        });
+        match result {
+            Ok((stamp, ScanRead::Live(value))) => Some(Self::Complete {
+                stamp: Some(stamp),
+                value: Some(value),
+            }),
+            Ok((stamp, ScanRead::Skip)) => Some(Self::Complete {
+                stamp: Some(stamp),
+                value: None,
+            }),
+            Ok((_, ScanRead::Stale)) => {
+                HookScanner::<T>::reap(path, troubles);
+                None
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => {
+                match cached {
+                    Some(Self::Complete {
+                        value: Some(value), ..
+                    }) => {
+                        return Some(Self::Torn {
+                            since: Instant::now(),
+                            value,
+                        });
+                    }
+                    Some(torn @ Self::Torn { since, .. }) if since.elapsed() < TORN => {
+                        return Some(torn);
+                    }
+                    _ => {}
+                }
+                troubles.say(format!("{}: {error}", path.display()));
+                None
+            }
+        }
+    }
 }
 
 pub(crate) struct HookScanner<T> {
@@ -569,14 +671,10 @@ impl<T: Clone> HookScanner<T> {
 
     pub(crate) fn invalidate(&mut self) {
         for process in self.processes.values_mut() {
-            process.stamp = None;
+            if let CachedRead::Complete { stamp, .. } = &mut process.read {
+                *stamp = None;
+            }
         }
-    }
-
-    fn has_torn(&self) -> bool {
-        self.processes
-            .values()
-            .any(|process| process.torn_since.is_some())
     }
 
     fn reap(path: &Path, troubles: &mut Troubles) {
@@ -587,9 +685,15 @@ impl<T: Clone> HookScanner<T> {
         }
     }
 
-    pub(crate) fn scan<F>(&mut self, troubles: &mut Troubles, mut read_entry: F) -> (Vec<T>, bool)
+    pub(crate) fn scan<F>(&mut self, troubles: &mut Troubles, mut parse_entry: F) -> (Vec<T>, bool)
     where
-        F: FnMut(&Path, &AgentId, SystemTime, Option<&T>, &mut Troubles) -> io::Result<ScanRead<T>>,
+        F: FnMut(
+            StatusFile,
+            &AgentId,
+            SystemTime,
+            Option<&T>,
+            &mut Troubles,
+        ) -> io::Result<ScanRead<T>>,
     {
         let mut retry = false;
         let mut paths = match watch::listed(&self.dir) {
@@ -628,7 +732,11 @@ impl<T: Clone> HookScanner<T> {
                 continue;
             };
             let id = AgentId::new(pid, start);
-            let cached = self.processes.remove(&id);
+            let Entry::Vacant(slot) = processes.entry(id) else {
+                continue;
+            };
+            let id = slot.key();
+            let cached = self.processes.remove(id);
             let Some(started) = cached
                 .as_ref()
                 .map(|it| it.started)
@@ -636,71 +744,24 @@ impl<T: Clone> HookScanner<T> {
             else {
                 continue;
             };
-            let current_stamp = match fs::metadata(&path) {
-                Ok(meta) => Some(file_stamp_of(&meta)),
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(_) => None,
-            };
-            if current_stamp.is_some()
-                && cached
-                    .as_ref()
-                    .is_some_and(|was| was.torn_since.is_none() && was.stamp == current_stamp)
-            {
-                let was = cached.expect("cached process matched stamp");
-                if let Some(entry) = &was.value {
-                    entries.push(entry.clone());
-                }
-                processes.insert(id, was);
+            let Some(read) = CachedRead::refresh(
+                cached.map(|process| process.read),
+                &path,
+                troubles,
+                |status, previous, troubles| parse_entry(status, id, started, previous, troubles),
+            ) else {
                 continue;
+            };
+            if let Some(value) = read.value() {
+                entries.push(value.clone());
             }
-            let previous = cached.as_ref().and_then(|it| it.value.as_ref());
-            match read_entry(&path, &id, started, previous, troubles) {
-                Ok(ScanRead::Live(entry)) => {
-                    processes.insert(
-                        id,
-                        CachedProcess {
-                            started,
-                            stamp: current_stamp,
-                            value: Some(entry.clone()),
-                            torn_since: None,
-                        },
-                    );
-                    entries.push(entry);
-                }
-                Ok(ScanRead::Skip) => {
-                    processes.insert(
-                        id,
-                        CachedProcess {
-                            started,
-                            stamp: current_stamp,
-                            value: None,
-                            torn_since: None,
-                        },
-                    );
-                }
-                Ok(ScanRead::Stale) => Self::reap(&path, troubles),
-                Err(error) => {
-                    if error.kind() == ErrorKind::NotFound {
-                        continue;
-                    }
-                    if let Some(mut was) = cached
-                        && let Some(entry) = &was.value
-                    {
-                        let since = *was.torn_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() < TORN {
-                            entries.push(entry.clone());
-                            processes.insert(id, was);
-                            continue;
-                        }
-                    }
-                    troubles.say(format!("{}: {error}", path.display()));
-                }
-            }
+            retry |= matches!(read, CachedRead::Torn { .. });
+            slot.insert(CachedProcess { started, read });
         }
-        assert!(entries.len() <= paths_count);
+        assert!(processes.len() <= paths_count);
         assert!(entries.len() <= processes.len());
         self.processes = processes;
-        (entries, retry || self.has_torn())
+        (entries, retry)
     }
 }
 
@@ -870,13 +931,13 @@ mod tests {
         let live_file = dir.join(format!("{pid}.json"));
         fs::write(&live_file, "ok").unwrap();
 
-        let reader = |path: &Path,
+        let reader = |status: StatusFile,
                       _id: &AgentId,
                       _started: SystemTime,
                       _prev: Option<&String>,
                       _troubles: &mut Troubles|
          -> io::Result<ScanRead<String>> {
-            let text = fs::read_to_string(path)?;
+            let text = String::from_utf8(status.bytes).unwrap();
             if text == "ok" {
                 Ok(ScanRead::Live(text))
             } else {
@@ -896,6 +957,59 @@ mod tests {
         troubles.done();
         assert!(retry);
         assert_eq!(during_torn, first);
+
+        scanner.invalidate();
+        let cached = scanner.processes.values_mut().next().unwrap();
+        let CachedRead::Torn { since, .. } = &mut cached.read else {
+            panic!("invalidation must preserve the torn read deadline");
+        };
+        *since -= TORN;
+        let (expired, retry) = scanner.scan(&mut troubles, reader);
+        assert!(!retry);
+        assert_eq!(expired, Vec::<String>::new());
+        assert!(scanner.processes.is_empty());
+    }
+
+    #[test]
+    fn hook_scanner_rereads_when_only_ctime_changes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("hook");
+        let mut scanner = HookScanner::new(dir.clone());
+        let mut troubles = Troubles::default();
+        let path = dir.join(format!("{}.json", std::process::id()));
+        fs::write(&path, "old").unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let parse = |status: StatusFile,
+                     _: &AgentId,
+                     _: SystemTime,
+                     _: Option<&String>,
+                     _: &mut Troubles| {
+            Ok(ScanRead::Live(String::from_utf8(status.bytes).unwrap()))
+        };
+        assert_eq!(
+            scanner.scan(&mut troubles, parse),
+            (vec!["old".to_owned()], false)
+        );
+
+        let cached = scanner.processes.values_mut().next().unwrap();
+        let CachedRead::Complete {
+            stamp: Some(stamp), ..
+        } = &mut cached.read
+        else {
+            panic!("expected a cached status");
+        };
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"new").unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        drop(file);
+        let after = StatusStamp::of(&fs::metadata(&path).unwrap());
+        assert_eq!(stamp.device, after.device);
+        stamp.ctime = (after.ctime.0 - 1, after.ctime.1);
+        assert_eq!(file_stamp(&path), Some(file_stamp_of(&before)));
+        assert_eq!(
+            scanner.scan(&mut troubles, parse),
+            (vec!["new".to_owned()], false)
+        );
     }
 
     #[test]
@@ -915,10 +1029,10 @@ mod tests {
                         troubles: &mut Troubles,
                         reads: &mut usize,
                         seen_previous: &mut Vec<Option<String>>| {
-            let result = scanner.scan(troubles, |path, _id, _started, prev, _troubles| {
+            let result = scanner.scan(troubles, |status, _id, _started, prev, _troubles| {
                 *reads += 1;
                 seen_previous.push(prev.cloned());
-                match fs::read_to_string(path)?.as_str() {
+                match String::from_utf8(status.bytes).unwrap().as_str() {
                     "skip" => Ok(ScanRead::Skip),
                     "torn" => Err(io::Error::new(ErrorKind::InvalidData, "torn")),
                     text => Ok(ScanRead::Live(text.to_owned())),

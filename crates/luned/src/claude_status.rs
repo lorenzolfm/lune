@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,11 +13,10 @@ use lune_protocol::telemetry::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::agent::FILE_BYTES_MAX;
 use crate::hook::{
     self, ChainSource, ExternalCommand, FileLock, FileStamp, HookAction, HookScanner, ScanRead,
-    atomic_write_if, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs,
-    read_bounded_file, read_settings, render_script, shell_quote, write_script,
+    atomic_write_if, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs, read_settings,
+    render_script, shell_quote, write_script,
 };
 use crate::process::AgentId;
 use crate::talk::queue::ClaudeUsageCache;
@@ -236,21 +235,25 @@ impl StatusFiles {
     pub fn scan(&mut self) -> (Vec<ClaudeTelemetry>, bool) {
         let install_retry = self.ensure_installed();
         let efforts = &self.efforts;
-        let (mut entries, scan_retry) =
-            self.scanner
-                .scan(&mut self.troubles, |path, id, started, _, _| {
-                    match read(path, id.start().as_str(), started, efforts)? {
-                        ReadOutcome::Live(Some((session_id, telemetry))) => {
-                            Ok(ScanRead::Live(ClaudeTelemetry {
-                                agent: id.clone(),
-                                session_id,
-                                telemetry,
-                            }))
-                        }
-                        ReadOutcome::Live(None) => Ok(ScanRead::Skip),
-                        ReadOutcome::Stale => Ok(ScanRead::Stale),
-                    }
-                });
+        let (mut entries, scan_retry) = self.scanner.scan(
+            &mut self.troubles,
+            |status, id, started, _, _| match parse_status(
+                status,
+                id.start().as_str(),
+                started,
+                efforts,
+            )? {
+                ReadOutcome::Live(Some((session_id, telemetry))) => {
+                    Ok(ScanRead::Live(ClaudeTelemetry {
+                        agent: id.clone(),
+                        session_id,
+                        telemetry,
+                    }))
+                }
+                ReadOutcome::Live(None) => Ok(ScanRead::Skip),
+                ReadOutcome::Stale => Ok(ScanRead::Stale),
+            },
+        );
         share_windows(entries.iter_mut().map(|entry| &mut entry.telemetry));
         let live = entries.iter().filter_map(|entry| entry.telemetry.usage());
         if let Some(Err(why)) = self.usage.as_mut().map(|usage| usage.keep(live)) {
@@ -267,16 +270,14 @@ enum ReadOutcome {
     Live(Option<(Option<Said>, AgentTelemetry)>),
 }
 
-fn read(
-    path: &Path,
+fn parse_status(
+    status: hook::StatusFile,
     start: &str,
     started: SystemTime,
     efforts: &EffortSettings,
 ) -> io::Result<ReadOutcome> {
     assert_ne!(start, "");
-    let file = File::open(path)?;
-    let modified = file.metadata()?.modified()?;
-    let bytes = read_bounded_file(file, FILE_BYTES_MAX)?;
+    let hook::StatusFile { bytes, modified } = status;
     let envelope: Envelope = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
     let valid = match &envelope.proc_start {
