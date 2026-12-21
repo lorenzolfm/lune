@@ -124,6 +124,20 @@ final class Luned {
         gatherNow()
     }
 
+    func refresh(via host: String) {
+        precondition(!host.isEmpty)
+        guard watching, let index = reaches.firstIndex(where: { $0.host == host }) else { return }
+        switch reaches[index].reached {
+        case .unreached:
+            restart(at: index)
+            gatherNow()
+        case .reaching:
+            break
+        case .reached:
+            reissue(at: index)
+        }
+    }
+
     private func restart(at index: Int) {
         precondition(watching)
         let old = reaches[index]
@@ -133,6 +147,25 @@ final class Luned {
         assert(next.host == old.host)
         assert(next.telling === old.telling)
         reaches[index] = next
+        refreshGate.complete(old.id)
+        start(next)
+    }
+
+    private func reissue(at index: Int) {
+        precondition(watching)
+        precondition(reaches.indices.contains(index))
+        let old = reaches[index]
+        guard case .watching(let core, let heard) = old.wire else {
+            assertionFailure("a reached host must hold a watching wire")
+            return
+        }
+        made += 1
+        let next = Reach(id: made, host: old.host, wire: .watching(core: core, heard: heard))
+        assert(next.id > old.id)
+        assert(next.host == old.host)
+        assert(next.reached.isReached)
+        reaches[index] = next
+        refreshGate.complete(old.id)
         start(next)
     }
 
