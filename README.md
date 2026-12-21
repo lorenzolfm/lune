@@ -82,6 +82,11 @@ and on the others you watch, and what the agent in each terminal is doing.
   An unattended flow that implements a prompt on a branch without a pull
   request opens it as a draft, so CI waits for the review, and marks it ready
   for review once land starts. A draft the flow did not open still pauses land.
+  Pass `--hold ["<why>"]` on `lune start --ship` or `lune flow start` to stop
+  before land as `held` (no agent, timers, or landing turn) until `lune flow
+  advance` (or `Space s n`), or `--land-after <PR URL | #N | worktree dir>` to
+  release automatically once that PR merges or flow lands and pause if it closes
+  unmerged or aborts.
   After a merge, luned removes the linked worktree, its local branch and its
   sidebar row, clearing ignored build caches such as `target/` with
   `CACHEDIR.TAG`, `node_modules`, `.direnv` and Nix `result` links. It keeps
@@ -175,6 +180,14 @@ tar -xzf lune-<version>-<target>.tar.gz
 ```
 
 On macOS without `sha256sum`, use `shasum -a 256` in its place.
+
+To verify the build provenance attestation of a downloaded archive or
+`SHA256SUMS` with the GitHub CLI:
+
+```sh
+gh attestation verify lune-<version>-<target>.tar.gz --repo lorenzolfm/lune
+gh attestation verify SHA256SUMS --repo lorenzolfm/lune
+```
 
 ### Nix
 

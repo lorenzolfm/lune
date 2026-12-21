@@ -121,6 +121,8 @@ impl Mode {
         harness: Option<StartHarness>,
         skills: Option<&str>,
         effort: Option<Effort>,
+        hold: Option<&str>,
+        land_after: Option<&str>,
     ) -> Result<Mode, String> {
         let harness = match harness {
             Some(named) => FlowHarness::of(named.into_harness())?,
@@ -133,12 +135,14 @@ impl Mode {
             Some(raw) => flow::parse_cli_ship_skills(raw)?,
             None => lune_domain::flows::ShipReviewSkills::Default,
         };
+        let land_hold = flow::parse_cli_land_hold(hold, land_after)?;
         Ok(Mode::Ship(ShipOptions {
             flow,
             mode,
             harness,
             skills,
             effort,
+            land_hold,
         }))
     }
 }
@@ -150,6 +154,7 @@ pub struct ShipOptions {
     harness: FlowHarness,
     skills: lune_domain::flows::ShipReviewSkills,
     effort: Option<Effort>,
+    land_hold: Option<flow::CliLandHold>,
 }
 
 mod typed_link {
@@ -833,6 +838,7 @@ fn start_ship_flow(
         prompt,
         &options.skills,
         options.effort,
+        options.land_hold.as_ref(),
     ) {
         Ok(Some(_)) => Left::Done,
         Ok(None) => no_flow(
@@ -1110,7 +1116,9 @@ mod tests {
                 FlowMode::Unattended,
                 Some(StartHarness::Agy),
                 None,
-                None
+                None,
+                None,
+                None,
             ),
             Ok(Mode::Ship(ShipOptions {
                 flow: None,
@@ -1118,6 +1126,7 @@ mod tests {
                 harness: FlowHarness::Antigravity,
                 effort: None,
                 skills: lune_domain::flows::ShipReviewSkills::Default,
+                land_hold: None,
             }))
         );
         assert_eq!(
@@ -1126,7 +1135,9 @@ mod tests {
                 FlowMode::Unattended,
                 Some(StartHarness::Codex),
                 None,
-                None
+                None,
+                None,
+                None,
             ),
             Ok(Mode::Ship(ShipOptions {
                 flow: None,
@@ -1134,6 +1145,7 @@ mod tests {
                 harness: FlowHarness::Codex,
                 effort: None,
                 skills: lune_domain::flows::ShipReviewSkills::Default,
+                land_hold: None,
             }))
         );
 
@@ -1246,6 +1258,8 @@ mod tests {
             None,
             FlowMode::Unattended,
             Some(StartHarness::Pi),
+            None,
+            None,
             None,
             None,
         )
@@ -1373,7 +1387,16 @@ mod tests {
             AfterStart::TakeFocus
         );
         for mode in [FlowMode::Unattended, FlowMode::Interactive] {
-            let ship = Mode::ship(None, mode, Some(StartHarness::Claude), None, None).unwrap();
+            let ship = Mode::ship(
+                None,
+                mode,
+                Some(StartHarness::Claude),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             assert_eq!(AfterStart::of(&ship), AfterStart::Stay, "{mode:?}");
         }
     }

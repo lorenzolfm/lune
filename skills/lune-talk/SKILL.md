@@ -109,8 +109,9 @@ On the user's word:
 
 - "Open that one", "show me X": `lune start <worktree folder>` takes their
   lune to that worktree.
-- "Resume / retry / skip / take over / abort X": `lune flow <control> --dir
-  <worktree>`. Abort only when they say so; it keeps the worktree.
+- "Advance / resume / retry / skip / take over / abort X": `lune flow <control>
+  --dir <worktree>` (`advance` releases a `held` or merge-confirming flow into
+  land). Abort only when they say so; it keeps the worktree.
 - For "ship #1154 and #1155 tonight", use
   `lune talk queue add --repo /absolute/path/to/main 1154 1155`. Use the
   main worktree of the requested GitHub repository. Ask which repository

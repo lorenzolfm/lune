@@ -28,14 +28,14 @@ struct HarnessPicker: View {
 }
 
 struct ChatView: View {
-    let machines: [String]
+    let machines: [MachineReach]
     @Binding var chats: ChatHistory
     @State private var brief: AskPlace?
 
     var body: some View {
         Group {
             if let thread = chats.current {
-                ChatTranscript(thread: thread, pick: pick)
+                ChatTranscript(thread: thread, machines: machines, pick: pick)
                     .id(thread.id)
                     .toolbar { controls(thread) }
             } else {
@@ -44,16 +44,21 @@ struct ChatView: View {
         }
         .navigationTitle("Chat")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: machines, initial: true) { _, names in
-            if let thread = chats.current, names.contains(thread.machine) { return }
-            if let first = names.first {
-                pick(first, chats.current?.harness ?? .claudeCode)
+        .onChange(of: machines, initial: true) { _, _ in
+            if let thread = chats.current, machines.contains(where: { $0.name == thread.machine }) {
+                return
+            }
+            if let preferred = MachineReachability.defaultHost(in: machines) {
+                pick(preferred, chats.current?.harness ?? .claudeCode)
             }
         }
         .alert("Recent chats are full", isPresented: $chats.full) {
-            if let thread = chats.current, !thread.busy, let first = machines.first {
+            if let thread = chats.current, !thread.busy,
+                let fallback = MachineReachability.defaultHost(in: machines)
+            {
                 Button("Discard current chat", role: .destructive) {
-                    let machine = machines.contains(thread.machine) ? thread.machine : first
+                    let machine =
+                        machines.contains { $0.name == thread.machine } ? thread.machine : fallback
                     chats.discard(thread, on: machine)
                 }
             }
@@ -81,36 +86,7 @@ struct ChatView: View {
             history(current)
         }
         ToolbarItem(placement: .principal) {
-            Menu {
-                HarnessPicker(
-                    selection: Binding(
-                        get: { current.harness },
-                        set: { pick(current.machine, $0) }
-                    ))
-                Picker(
-                    "Machine",
-                    selection: Binding(
-                        get: { current.machine },
-                        set: { pick($0, current.harness) }
-                    )
-                ) {
-                    ForEach(machines, id: \.self) { name in Text(name).tag(name) }
-                }
-            } label: {
-                VStack(spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(current.harness.title).font(.headline)
-                        Image(systemName: "chevron.down").font(.caption2).accessibilityHidden(true)
-                    }
-                    Text(current.machine).font(.caption).foregroundStyle(Palette.mute)
-                }
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(Palette.text)
-                .touchTarget()
-            }
-            .accessibilityLabel("Choose agent and machine")
-            .accessibilityValue("\(current.harness.title), \(current.machine)")
+            ChatHostMenu(current: current, machines: machines, pick: pick)
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button("New chat", systemImage: "square.and.pencil") {
@@ -135,7 +111,7 @@ struct ChatView: View {
                                 (chat.turns.first?.words ?? chat.outbox.typed).prefix(72)))
                         Text("\(chat.harness.title) · \(chat.machine)")
                     }
-                    .disabled(!machines.contains(chat.machine))
+                    .disabled(!machines.contains { $0.name == chat.machine })
                 }
             }
         } label: {
@@ -149,8 +125,28 @@ struct ChatView: View {
     }
 }
 
+struct ScrollFollow: Equatable {
+    private let turnID: AskTurn.ID?
+    private let stepCount: Int
+    private let stopped: TurnStop?
+    private let waiting: Bool
+
+    init(lastTurn: AskTurn?, waiting: Bool) {
+        turnID = lastTurn?.id
+        stepCount = lastTurn?.steps.count ?? 0
+        stopped = lastTurn?.stopped
+        self.waiting = waiting
+    }
+
+    func shouldScroll(from previous: Self, awayFromEnd: Bool) -> Bool {
+        if turnID != previous.turnID { return true }
+        return !awayFromEnd && self != previous
+    }
+}
+
 private struct ChatTranscript: View {
     let thread: ChatThread
+    let machines: [MachineReach]
     let pick: (String, Harness) -> Void
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var phase
@@ -188,8 +184,14 @@ private struct ChatTranscript: View {
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: thread.turns.last?.id) { _, _ in
-                reader.scrollTo("end", anchor: .bottom)
+            .simultaneousGesture(
+                TapGesture().onEnded { _ in typing = false },
+                including: typing ? .all : .subviews
+            )
+            .onChange(of: ScrollFollow(lastTurn: thread.turns.last, waiting: waiting)) { old, new in
+                if new.shouldScroll(from: old, awayFromEnd: awayFromEnd) {
+                    reader.scrollTo("end", anchor: .bottom)
+                }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height - geometry.visibleRect.maxY > 100
@@ -215,7 +217,20 @@ private struct ChatTranscript: View {
                 }
             }
         }
+        .refreshable { await luned.refresh() }
         .background(Palette.ink.ignoresSafeArea())
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let away = activeMachine?.away {
+                OfflineHostBanner(
+                    away: away,
+                    switchAction: switchAction
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+                .background(Palette.ink)
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: thread.outbox, dictation: dictation,
@@ -248,6 +263,18 @@ private struct ChatTranscript: View {
                 dictation.stop()
             }
         }
+    }
+
+    private var activeMachine: MachineReach? {
+        machines.first { $0.name == thread.machine }
+    }
+
+    private var switchAction: HostSwitchAction? {
+        guard
+            let target = MachineReachability.alternateOnlineHost(
+                in: machines, excluding: thread.machine)
+        else { return nil }
+        return HostSwitchAction(target: target) { pick(target, thread.harness) }
     }
 
     private var waiting: Bool { thread.busy && !thread.outbox.locked }
@@ -320,6 +347,10 @@ private struct ChatTranscript: View {
         }
         .defaultScrollAnchor(.center, for: .alignment)
         .scrollDismissesKeyboard(.interactively)
+        .simultaneousGesture(
+            TapGesture().onEnded { _ in typing = false },
+            including: typing ? .all : .subviews
+        )
     }
 }
 
