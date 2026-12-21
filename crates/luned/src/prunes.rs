@@ -2398,6 +2398,7 @@ mod tests {
             watched_reviews: Arc::new(Vec::new()),
             needs: Arc::new(Vec::new()),
             restart_notice: None,
+            automations: Arc::new(Vec::new()),
         }
     }
 

@@ -319,6 +319,7 @@ fn mock_fixture() -> Board {
         ],
         reviews: Vec::new(),
         asks: Vec::new(),
+        automations: Vec::new(),
     };
 
     let mac_work = MachineWork {
@@ -423,6 +424,7 @@ fn mock_fixture() -> Board {
         ],
         reviews: Vec::new(),
         asks: Vec::new(),
+        automations: Vec::new(),
     };
 
     let homelab_work = MachineWork {
@@ -436,6 +438,7 @@ fn mock_fixture() -> Board {
         pulls: Vec::new(),
         reviews: Vec::new(),
         asks: Vec::new(),
+        automations: Vec::new(),
     };
 
     let nixos_samples: Vec<Use> = (0..30)
@@ -501,6 +504,7 @@ fn board_single(agents: Vec<AgentLine>, flows: Vec<FlowLine>, pulls: Vec<PullLin
             pulls,
             reviews: Vec::new(),
             asks: Vec::new(),
+            automations: Vec::new(),
         }],
         github_budget: None,
     };
@@ -2356,4 +2360,82 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
     let projected = crate::projected::Projected::adapted(&host).unwrap();
     let work = Work::of(&host, &projected, "here");
     assert_eq!(work.machines[0].asks[1].jump, Jump::Machine(Machine::Local));
+}
+
+#[test]
+fn automations_render_next_run_and_recent_outcomes_in_wide_and_narrow_layouts() {
+    let now = wall();
+    let host = luned::api::Host {
+        automations: vec![
+            luned::api::AutomationSummary {
+                id: "daily-triage".to_owned(),
+                name: "daily-triage".to_owned(),
+                project: "lune".to_owned(),
+                schedule_label: "daily 09:00".to_owned(),
+                timezone: "UTC".to_owned(),
+                paused: false,
+                next_run_at: Some((now + Duration::from_mins(90)).into()),
+                last_run_status: luned::api::AutomationRunStatus::Succeeded as i32,
+                last_run_at: Some((now - Duration::from_hours(1)).into()),
+                recent_statuses: vec![
+                    luned::api::AutomationRunStatus::Succeeded as i32,
+                    luned::api::AutomationRunStatus::SkippedPrecheck as i32,
+                    luned::api::AutomationRunStatus::Failed as i32,
+                ],
+            },
+            luned::api::AutomationSummary {
+                id: "nightly-audit".to_owned(),
+                name: "nightly-audit".to_owned(),
+                project: "docs".to_owned(),
+                schedule_label: "0 2 * * *".to_owned(),
+                timezone: "America/New_York".to_owned(),
+                paused: true,
+                next_run_at: None,
+                last_run_status: luned::api::AutomationRunStatus::Quiet as i32,
+                last_run_at: Some((now - Duration::from_hours(2)).into()),
+                recent_statuses: vec![luned::api::AutomationRunStatus::Quiet as i32],
+            },
+        ],
+        ..luned::api::Host::default()
+    };
+    let projected = crate::projected::Projected::adapted(&host).expect("projected");
+    let work = Work::of(&host, &projected, "here");
+    assert_eq!(work.machines[0].automations.len(), 2);
+
+    let board = Board::new(work, &hardware::Poll::default(), now);
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+
+    let wide = screen(&mut pane, 120, 40).join("\n");
+    assert!(
+        wide.contains("Automations"),
+        "missing Automations header:\n{wide}"
+    );
+    assert!(
+        wide.contains("daily-triage"),
+        "missing daily-triage:\n{wide}"
+    );
+    assert!(wide.contains("next in"), "missing next run timing:\n{wide}");
+    assert!(wide.contains("ok"), "missing ok badge:\n{wide}");
+    assert!(
+        wide.contains("nightly-audit"),
+        "missing nightly-audit:\n{wide}"
+    );
+    assert!(wide.contains("paused"), "missing paused badge:\n{wide}");
+
+    let narrow = screen(&mut pane, 70, 40).join("\n");
+    assert!(
+        narrow.contains("daily-triage"),
+        "missing daily-triage in narrow:\n{narrow}"
+    );
+    assert!(
+        narrow.contains("nightly-audit"),
+        "missing nightly-audit in narrow:\n{narrow}"
+    );
+
+    let tight = screen(&mut pane, 70, 14).join("\n");
+    assert!(
+        tight.contains("Flows"),
+        "missing Flows header in tight layout:\n{tight}"
+    );
 }

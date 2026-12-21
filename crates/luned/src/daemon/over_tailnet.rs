@@ -436,6 +436,55 @@ impl Daemon for OverTailnet {
         Err(unserved("DumpTerminal").into())
     }
 
+    async fn create_automation(
+        &self,
+        _: Request<api::CreateAutomationRequest>,
+    ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+        Err(unserved("CreateAutomation").into())
+    }
+
+    async fn list_automations(
+        &self,
+        _: Request<api::ListAutomationsRequest>,
+    ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+        Err(unserved("ListAutomations").into())
+    }
+
+    async fn show_automation(
+        &self,
+        _: Request<api::ShowAutomationRequest>,
+    ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+        Err(unserved("ShowAutomation").into())
+    }
+
+    async fn update_automation(
+        &self,
+        _: Request<api::UpdateAutomationRequest>,
+    ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+        Err(unserved("UpdateAutomation").into())
+    }
+
+    async fn remove_automation(
+        &self,
+        _: Request<api::RemoveAutomationRequest>,
+    ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+        Err(unserved("RemoveAutomation").into())
+    }
+
+    async fn run_automation_now(
+        &self,
+        _: Request<api::RunAutomationNowRequest>,
+    ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+        Err(unserved("RunAutomationNow").into())
+    }
+
+    async fn list_automation_runs(
+        &self,
+        _: Request<api::ListAutomationRunsRequest>,
+    ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+        Err(unserved("ListAutomationRuns").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -1061,6 +1110,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
@@ -1874,6 +1924,48 @@ mod tests {
             ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn create_automation(
+                &self,
+                _: Request<api::CreateAutomationRequest>,
+            ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_automations(
+                &self,
+                _: Request<api::ListAutomationsRequest>,
+            ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn show_automation(
+                &self,
+                _: Request<api::ShowAutomationRequest>,
+            ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_automation(
+                &self,
+                _: Request<api::UpdateAutomationRequest>,
+            ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn remove_automation(
+                &self,
+                _: Request<api::RemoveAutomationRequest>,
+            ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn run_automation_now(
+                &self,
+                _: Request<api::RunAutomationNowRequest>,
+            ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_automation_runs(
+                &self,
+                _: Request<api::ListAutomationRunsRequest>,
+            ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn list_work(
                 &self,
                 _: Request<ListWorkRequest>,
@@ -2241,6 +2333,7 @@ mod tests {
                     flows,
                     review_watch,
                     orchestrators,
+                    automations: mpsc::sync_channel(1).0,
                     talk: crate::talk::TalkHandle::disconnected(),
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
@@ -2419,6 +2512,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),
@@ -2698,6 +2792,7 @@ mod tests {
                     flows,
                     review_watch,
                     orchestrators,
+                    automations: mpsc::sync_channel(1).0,
                     talk: crate::talk::TalkHandle::disconnected(),
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
@@ -3060,6 +3155,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),
@@ -3306,6 +3402,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),

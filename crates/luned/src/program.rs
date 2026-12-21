@@ -302,6 +302,20 @@ pub fn run_alone_up_to(command: &mut Command, limit: Duration, most: u64) -> io:
     Ok(ran)
 }
 
+pub fn run_alone_prefix(command: &mut Command, limit: Duration, most: u64) -> io::Result<Ran> {
+    assert!(most > 0, "prefix byte cap must be positive");
+    let kills = Kills::Group;
+    let keeps = Keeps::Prefix { most };
+    let (ran, _) = running_always(command, limit, kills, Stdio::null(), keeps)?;
+    Ok(ran)
+}
+
+pub fn run_alone_reading(command: &mut Command, limit: Duration, stdin: Stdio) -> io::Result<Ran> {
+    let kills = Kills::Group;
+    let (ran, _) = running_always(command, limit, kills, stdin, FIRST)?;
+    Ok(ran)
+}
+
 pub fn run_while(
     command: &mut Command,
     limit: Duration,

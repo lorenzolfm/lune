@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 use std::time::SystemTime;
 
 use lune_domain::agent::{FlowHarness, Harness};
+use luned::api::AutomationRunStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -14,8 +15,8 @@ use crate::{icons, moonlight, sidebar};
 
 use super::Section;
 use super::model::{
-    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedTarget, NeedsItem,
-    NeedsKind, PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
+    ActiveAgentState, AgentItem, AutomationItem, BoardView, FlowItem, Jump, MachineItem,
+    NeedTarget, NeedsItem, NeedsKind, PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, meter, mute, pace_of, quota_meter, rule, spark_3m, spend_bar, step_tracker,
@@ -367,7 +368,14 @@ fn wide_boxes(view: &BoardView<'_>, area: Rect) -> [Rect; 6] {
 
     let needs_want = view.needs.len().max(1).saturating_add(2);
     let machines_want = view.machines.len().max(1).saturating_add(2);
-    let flows_want = view.flows.len().max(1).saturating_add(2);
+    let automations_rows = if view.automations.is_empty() {
+        0
+    } else {
+        view.automations.len().saturating_add(1)
+    };
+    let flows_want = (view.flows.len() + automations_rows)
+        .max(1)
+        .saturating_add(2);
     let pulls_want = view.pulls.len().max(1).saturating_add(2);
 
     let machines_h = machines_want.min((body_h / 3).max(3)).max(3);
@@ -491,7 +499,13 @@ fn narrow_caps(view: &BoardView<'_>, body_height: usize, usage_compact_len: usiz
     caps[Section::NeedsYou.index()] = needs_cap;
     budget = budget.saturating_sub(needs_cap);
 
-    let flows_raw = view.flows.len().max(1);
+    let automations_rows = if view.automations.is_empty() {
+        0
+    } else {
+        view.automations.len().saturating_add(1)
+    };
+    let flows_count = view.flows.len() + automations_rows;
+    let flows_raw = flows_count.max(1);
     let agents_raw = view.agents.len().max(1);
     let pulls_raw = view.pulls.len().max(1);
     let usage_want = usage_compact_len.max(1);
@@ -531,7 +545,7 @@ fn narrow_caps(view: &BoardView<'_>, body_height: usize, usage_compact_len: usiz
         got
     };
 
-    caps[Section::Flows.index()] = take(flows_raw, view.flows.len() > 1, &mut budget);
+    caps[Section::Flows.index()] = take(flows_raw, flows_count > 1, &mut budget);
     caps[Section::Agents.index()] = take(agents_want, view.agents.len() > 1, &mut budget);
 
     let pulls_cap =
@@ -1061,7 +1075,7 @@ fn draw_content_row(
 fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, String) {
     match section {
         Section::NeedsYou => ("Needs you", view.needs.len().to_string()),
-        Section::Flows => ("Flows", flows_heading_count(&view.flows)),
+        Section::Flows => ("Flows", flows_heading_count(&view.flows, &view.automations)),
         Section::Agents => ("Agents", agents_heading_count(&view.agents)),
         Section::PullRequests => ("Pull requests", view.pulls.len().to_string()),
         Section::Usage => ("Usage", String::new()),
@@ -1069,8 +1083,8 @@ fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, Strin
     }
 }
 
-fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
-    if flows.is_empty() {
+fn flows_heading_count(flows: &[FlowItem<'_>], automations: &[AutomationItem<'_>]) -> String {
+    if flows.is_empty() && automations.is_empty() {
         return "0".to_owned();
     }
     let mut running = 0usize;
@@ -1111,6 +1125,9 @@ fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
     }
     if done > 0 {
         parts.push(format!("{done} done"));
+    }
+    if !automations.is_empty() {
+        parts.push(format!("{} scheduled", automations.len()));
     }
     parts.join(" · ")
 }
@@ -1389,166 +1406,283 @@ fn switch_cell(next: Option<FlowHarness>) -> String {
 }
 
 fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
-    if view.flows.is_empty() {
+    if view.flows.is_empty() && view.automations.is_empty() {
         return vec![RenderedRow::decorative(vec![Seg::new("no flows", mute())])];
     }
-    let (shown, hidden) = split_cap(view.flows.len(), cap);
-    let slice = &view.flows[..shown];
-    let inner = width.saturating_sub(2);
-
-    let name_w = slice
-        .iter()
-        .map(|item| item.flow.name.width())
-        .max()
-        .unwrap_or(0);
-    let place_w = slice
-        .iter()
-        .map(|item| item.flow.place.named().width())
-        .max()
-        .unwrap_or(0);
-    let tracker_w = slice
-        .iter()
-        .map(|item| {
-            usize::try_from(item.flow.step.total()).expect("flow stage count fits in usize")
-        })
-        .max()
-        .unwrap_or(0);
-    let step_stage: Vec<String> = slice
-        .iter()
-        .map(|item| format!("{} {}", item.flow.step, item.flow.stage))
-        .collect();
-    let stage_w = step_stage.iter().map(|s| s.width()).max().unwrap_or(0);
-    let ages: Vec<String> = slice
-        .iter()
-        .map(|item| {
-            item.flow
-                .since
-                .map_or_else(String::new, |since| format_age(since, view.wall))
-        })
-        .collect();
-    let age_w = ages.iter().map(|s| s.width()).max().unwrap_or(0);
-    let machine_w = if view.many_machines {
-        slice
-            .iter()
-            .map(|item| item.machine.width())
-            .max()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let switch_w = slice
-        .iter()
-        .map(|item| switch_cell(item.flow.harness_next).width())
-        .max()
-        .unwrap_or(0);
-
-    let need_with_machine = name_w
-        + 2
-        + place_w
-        + 2
-        + tracker_w
-        + 2
-        + stage_w
-        + if age_w > 0 { 2 + age_w } else { 0 }
-        + if machine_w > 0 { 2 + machine_w } else { 0 }
-        + switch_w;
-    let show_machine = view.many_machines && need_with_machine <= inner;
-
-    let mut out = Vec::with_capacity(shown + usize::from(hidden > 0));
-    for ((item, stage), age) in slice.iter().zip(step_stage).zip(ages) {
-        let mut segs = vec![
-            Seg::new(
-                pad_right(&item.flow.name, name_w),
-                text().add_modifier(Modifier::BOLD),
-            ),
-            Seg::new(
-                format!("  {}", pad_right(&item.flow.place.named(), place_w)),
-                text(),
-            ),
-            Seg::new("  ", mute()),
-        ];
-        segs.extend(step_tracker(item.flow.step, item.flow.status));
-        let tracker_pad = tracker_w.saturating_sub(
-            usize::try_from(item.flow.step.total()).expect("flow stage count fits in usize"),
-        );
-        if tracker_pad > 0 {
-            segs.push(Seg::new(" ".repeat(tracker_pad), mute()));
-        }
-        segs.push(Seg::new(
-            format!("  {}", pad_right(&stage, stage_w)),
-            text(),
-        ));
-        if age_w > 0 {
-            segs.push(Seg::new(format!("  {}", pad_left(&age, age_w)), mute()));
-        }
-        if show_machine {
-            segs.push(Seg::new(format!("  {}", item.machine), mute()));
-        }
-        segs.push(Seg::new(switch_cell(item.flow.harness_next), mute()));
-        let inline = match item.status {
-            QuietFlowStatus::Queued => Some((
-                "queued",
-                Style::new().fg(moonlight::YELLOW),
-                item.flow
-                    .detail
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
-                    .map(str::to_owned),
-            )),
-            QuietFlowStatus::Held => Some((
-                "held",
-                mute(),
-                item.flow
-                    .detail
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
-                    .map(str::to_owned),
-            )),
-            QuietFlowStatus::Waiting => Some((
-                "waiting",
-                mute(),
-                crate::local_time::flow_reset_detail(
-                    item.flow.status,
-                    item.flow.limit_resets_at,
-                    item.flow.detail.as_deref(),
-                    view.wall,
-                )
-                .map(|text| match text.strip_prefix("waiting for ") {
-                    Some(rest) => rest.to_owned(),
-                    None => text,
-                }),
-            )),
-            QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done => None,
+    if cap == Some(0) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !view.flows.is_empty() {
+        let flows_cap = if view.automations.is_empty() {
+            cap
+        } else {
+            cap.map(|limit| {
+                if limit >= 3 {
+                    limit.saturating_sub(2)
+                } else {
+                    limit
+                }
+            })
         };
-        if let Some((label, style, detail)) = inline {
-            const DETAIL_SEP_CELLS: usize = 3;
-            let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
-            let avail = inner.saturating_sub(used).saturating_sub(2);
-            if avail >= label.len() {
-                segs.push(Seg::new(format!("  {label}"), style));
-                let rest = avail - label.len();
-                if let Some(detail) = detail.as_deref()
-                    && rest > DETAIL_SEP_CELLS
-                {
-                    let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);
-                    let clipped = clipped.trim_end();
-                    if !clipped.is_empty() {
-                        segs.push(Seg::new(format!(" · {clipped}"), mute()));
+        let (shown, hidden) = split_cap(view.flows.len(), flows_cap);
+        let slice = &view.flows[..shown];
+        let inner = width.saturating_sub(2);
+
+        let name_w = slice
+            .iter()
+            .map(|item| item.flow.name.width())
+            .max()
+            .unwrap_or(0);
+        let place_w = slice
+            .iter()
+            .map(|item| item.flow.place.named().width())
+            .max()
+            .unwrap_or(0);
+        let tracker_w = slice
+            .iter()
+            .map(|item| {
+                usize::try_from(item.flow.step.total()).expect("flow stage count fits in usize")
+            })
+            .max()
+            .unwrap_or(0);
+        let step_stage: Vec<String> = slice
+            .iter()
+            .map(|item| format!("{} {}", item.flow.step, item.flow.stage))
+            .collect();
+        let stage_w = step_stage.iter().map(|s| s.width()).max().unwrap_or(0);
+        let ages: Vec<String> = slice
+            .iter()
+            .map(|item| {
+                item.flow
+                    .since
+                    .map_or_else(String::new, |since| format_age(since, view.wall))
+            })
+            .collect();
+        let age_w = ages.iter().map(|s| s.width()).max().unwrap_or(0);
+        let machine_w = if view.many_machines {
+            slice
+                .iter()
+                .map(|item| item.machine.width())
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let switch_w = slice
+            .iter()
+            .map(|item| switch_cell(item.flow.harness_next).width())
+            .max()
+            .unwrap_or(0);
+
+        let need_with_machine = name_w
+            + 2
+            + place_w
+            + 2
+            + tracker_w
+            + 2
+            + stage_w
+            + if age_w > 0 { 2 + age_w } else { 0 }
+            + if machine_w > 0 { 2 + machine_w } else { 0 }
+            + switch_w;
+        let show_machine = view.many_machines && need_with_machine <= inner;
+
+        for ((item, stage), age) in slice.iter().zip(step_stage).zip(ages) {
+            let mut segs = vec![
+                Seg::new(
+                    pad_right(&item.flow.name, name_w),
+                    text().add_modifier(Modifier::BOLD),
+                ),
+                Seg::new(
+                    format!("  {}", pad_right(&item.flow.place.named(), place_w)),
+                    text(),
+                ),
+                Seg::new("  ", mute()),
+            ];
+            segs.extend(step_tracker(item.flow.step, item.flow.status));
+            let tracker_pad = tracker_w.saturating_sub(
+                usize::try_from(item.flow.step.total()).expect("flow stage count fits in usize"),
+            );
+            if tracker_pad > 0 {
+                segs.push(Seg::new(" ".repeat(tracker_pad), mute()));
+            }
+            segs.push(Seg::new(
+                format!("  {}", pad_right(&stage, stage_w)),
+                text(),
+            ));
+            if age_w > 0 {
+                segs.push(Seg::new(format!("  {}", pad_left(&age, age_w)), mute()));
+            }
+            if show_machine {
+                segs.push(Seg::new(format!("  {}", item.machine), mute()));
+            }
+            segs.push(Seg::new(switch_cell(item.flow.harness_next), mute()));
+            let inline = match item.status {
+                QuietFlowStatus::Queued => Some((
+                    "queued",
+                    Style::new().fg(moonlight::YELLOW),
+                    item.flow
+                        .detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_owned),
+                )),
+                QuietFlowStatus::Held => Some((
+                    "held",
+                    mute(),
+                    item.flow
+                        .detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_owned),
+                )),
+                QuietFlowStatus::Waiting => Some((
+                    "waiting",
+                    mute(),
+                    crate::local_time::flow_reset_detail(
+                        item.flow.status,
+                        item.flow.limit_resets_at,
+                        item.flow.detail.as_deref(),
+                        view.wall,
+                    )
+                    .map(|text| match text.strip_prefix("waiting for ") {
+                        Some(rest) => rest.to_owned(),
+                        None => text,
+                    }),
+                )),
+                QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done => None,
+            };
+            if let Some((label, style, detail)) = inline {
+                const DETAIL_SEP_CELLS: usize = 3;
+                let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
+                let avail = inner.saturating_sub(used).saturating_sub(2);
+                if avail >= label.len() {
+                    segs.push(Seg::new(format!("  {label}"), style));
+                    let rest = avail - label.len();
+                    if let Some(detail) = detail.as_deref()
+                        && rest > DETAIL_SEP_CELLS
+                    {
+                        let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);
+                        let clipped = clipped.trim_end();
+                        if !clipped.is_empty() {
+                            segs.push(Seg::new(format!(" · {clipped}"), mute()));
+                        }
                     }
                 }
             }
+            let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));
+            row.harness = item.flow.harness;
+            out.push(row);
         }
-        let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));
-        row.harness = item.flow.harness;
-        out.push(row);
+        if hidden > 0 {
+            out.push(fold_row(Section::Flows, format!("+ {hidden} more")));
+        }
     }
-    if hidden > 0 {
-        out.push(fold_row(Section::Flows, format!("+ {hidden} more")));
+    if !view.automations.is_empty() {
+        let remaining = cap.map(|limit| limit.saturating_sub(out.len()));
+        if remaining == Some(1) {
+            out.push(fold_row(
+                Section::Flows,
+                format!("+ {} automations", view.automations.len()),
+            ));
+        } else if remaining.is_none_or(|rem| rem >= 2) {
+            out.push(RenderedRow::decorative(vec![Seg::new(
+                "Automations",
+                mute().add_modifier(Modifier::BOLD),
+            )]));
+            let auto_cap = remaining.map(|rem| rem - 1);
+            let (shown, hidden) = split_cap(view.automations.len(), auto_cap);
+            let slice = &view.automations[..shown];
+            let name_w = slice
+                .iter()
+                .map(|item| item.automation.name.width())
+                .max()
+                .unwrap_or(0);
+            for item in slice {
+                let job = item.automation;
+                let mut segs = vec![Seg::new(
+                    pad_right(&job.name, name_w),
+                    text().add_modifier(Modifier::BOLD),
+                )];
+                if job.paused {
+                    segs.push(Seg::new("  paused", mute()));
+                } else if let Some(next_run) = job.next_run_at {
+                    segs.push(Seg::new(
+                        format!("  next {}", format_next_run(next_run, view.wall)),
+                        text(),
+                    ));
+                } else {
+                    segs.push(Seg::new(format!("  {}", job.schedule_label), mute()));
+                }
+                let outcomes = if job.recent_statuses.is_empty() {
+                    vec![job.last_run_status]
+                } else {
+                    job.recent_statuses.clone()
+                };
+                let visible_outcomes: Vec<AutomationRunStatus> = outcomes
+                    .into_iter()
+                    .filter(|&status| status != AutomationRunStatus::Unspecified)
+                    .take(4)
+                    .collect();
+                if visible_outcomes.is_empty() {
+                    segs.push(Seg::new("  never", mute()));
+                } else {
+                    segs.push(Seg::new("  ", mute()));
+                    for (idx, status) in visible_outcomes.iter().enumerate() {
+                        if idx > 0 {
+                            segs.push(Seg::new(" ", mute()));
+                        }
+                        let (label, style) = automation_status_badge(*status);
+                        segs.push(Seg::new(label, style));
+                    }
+                }
+                if view.many_machines {
+                    segs.push(Seg::new(format!("  {}", item.machine), mute()));
+                }
+                out.push(RenderedRow::passive(segs));
+            }
+            if hidden > 0 {
+                out.push(fold_row(Section::Flows, format!("+ {hidden} more")));
+            }
+        }
+    }
+    if let Some(limit) = cap {
+        assert!(out.len() <= limit);
     }
     out
+}
+
+fn format_next_run(next_run: SystemTime, wall: SystemTime) -> String {
+    match next_run.duration_since(wall) {
+        Ok(until) => {
+            let secs = until.as_secs();
+            if secs < 60 {
+                format!("in {secs}s")
+            } else if secs < 3600 {
+                format!("in {}m", secs / 60)
+            } else if secs < 86_400 {
+                format!("in {}h{}m", secs / 3600, (secs % 3600) / 60)
+            } else {
+                format!("in {}d", secs / 86_400)
+            }
+        }
+        Err(_) => "due".to_owned(),
+    }
+}
+
+fn automation_status_badge(status: AutomationRunStatus) -> (&'static str, Style) {
+    match status {
+        AutomationRunStatus::Running => ("run", Style::new().fg(moonlight::CYAN)),
+        AutomationRunStatus::Succeeded => ("ok", Style::new().fg(moonlight::GREEN)),
+        AutomationRunStatus::Failed => ("fail", Style::new().fg(moonlight::RED)),
+        AutomationRunStatus::SkippedPrecheck => ("skip", Style::new().fg(moonlight::YELLOW)),
+        AutomationRunStatus::SkippedMissed => ("missed", Style::new().fg(moonlight::YELLOW)),
+        AutomationRunStatus::Quiet => ("quiet", mute()),
+        AutomationRunStatus::Unspecified => ("never", mute()),
+    }
 }
 
 fn build_agent_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {

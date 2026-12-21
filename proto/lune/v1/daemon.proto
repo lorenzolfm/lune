@@ -94,6 +94,13 @@ service Daemon {
   rpc UpdateReviewFindings(UpdateReviewFindingsRequest) returns (UpdateReviewFindingsResponse);
   rpc RecordReviewFindingIssue(RecordReviewFindingIssueRequest) returns (RecordReviewFindingIssueResponse);
   rpc ListSavedReviews(ListSavedReviewsRequest) returns (ListSavedReviewsResponse);
+  rpc CreateAutomation(CreateAutomationRequest) returns (CreateAutomationResponse);
+  rpc ListAutomations(ListAutomationsRequest) returns (ListAutomationsResponse);
+  rpc ShowAutomation(ShowAutomationRequest) returns (ShowAutomationResponse);
+  rpc UpdateAutomation(UpdateAutomationRequest) returns (UpdateAutomationResponse);
+  rpc RemoveAutomation(RemoveAutomationRequest) returns (RemoveAutomationResponse);
+  rpc RunAutomationNow(RunAutomationNowRequest) returns (RunAutomationNowResponse);
+  rpc ListAutomationRuns(ListAutomationRunsRequest) returns (ListAutomationRunsResponse);
 }
 
 message On {
@@ -436,6 +443,7 @@ message Host {
   optional GitHubBudget github_budget = 15;
   repeated Need needs = 16;
   optional RestartNotice restart_notice = 17;
+  repeated AutomationSummary automations = 18;
 }
 
 message RestartNotice {
@@ -489,6 +497,7 @@ message Remote {
     repeated WatchedReview watched_reviews = 10;
     repeated Need needs = 11;
     optional RestartNotice restart_notice = 12;
+    repeated AutomationSummary automations = 13;
   }
 
   message Unreached {
@@ -2832,4 +2841,182 @@ message SavedReviewEntry {
 
 message ListSavedReviewsResponse {
   repeated SavedReviewEntry reviews = 1;
+}
+
+enum AutomationPreset {
+  AUTOMATION_PRESET_UNSPECIFIED = 0;
+  AUTOMATION_PRESET_HOURLY = 1;
+  AUTOMATION_PRESET_DAILY = 2;
+  AUTOMATION_PRESET_WEEKDAYS = 3;
+  AUTOMATION_PRESET_WEEKLY = 4;
+}
+
+enum AutomationSessionMode {
+  AUTOMATION_SESSION_MODE_UNSPECIFIED = 0;
+  AUTOMATION_SESSION_MODE_FRESH = 1;
+  AUTOMATION_SESSION_MODE_REUSE = 2;
+}
+
+enum AutomationRunStatus {
+  AUTOMATION_RUN_STATUS_UNSPECIFIED = 0;
+  AUTOMATION_RUN_STATUS_RUNNING = 1;
+  AUTOMATION_RUN_STATUS_SUCCEEDED = 2;
+  AUTOMATION_RUN_STATUS_FAILED = 3;
+  AUTOMATION_RUN_STATUS_SKIPPED_PRECHECK = 4;
+  AUTOMATION_RUN_STATUS_SKIPPED_MISSED = 5;
+  AUTOMATION_RUN_STATUS_QUIET = 6;
+}
+
+message AutomationSchedule {
+  oneof kind {
+    AutomationPreset preset = 1;
+    string cron = 2;
+    google.protobuf.Timestamp once = 3;
+  }
+  optional string at_time = 4;
+}
+
+message AutomationJob {
+  string id = 1;
+  string name = 2;
+  string project = 3;
+  string prompt = 4;
+  AutomationSchedule schedule = 5;
+  string timezone = 6;
+  optional string precheck = 7;
+  uint32 precheck_timeout_secs = 8;
+  AutomationSessionMode session_mode = 9;
+  uint32 missed_run_grace_minutes = 10;
+  bool paused = 11;
+  bool quiet = 12;
+  optional Harness harness = 13;
+  LaunchOptions launch_options = 14;
+  repeated string extra_agent_args = 15;
+  google.protobuf.Timestamp created_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+  optional google.protobuf.Timestamp next_run_at = 18;
+  optional google.protobuf.Timestamp last_run_at = 19;
+  AutomationRunStatus last_run_status = 20;
+  optional string session_id = 21;
+}
+
+message AutomationRun {
+  string id = 1;
+  string job_id = 2;
+  string job_name = 3;
+  string trigger = 4;
+  AutomationRunStatus status = 5;
+  google.protobuf.Timestamp started_at = 6;
+  optional google.protobuf.Timestamp finished_at = 7;
+  optional string summary = 8;
+  optional string error = 9;
+  optional int32 precheck_exit_code = 10;
+}
+
+message AutomationSummary {
+  string id = 1;
+  string name = 2;
+  string project = 3;
+  string schedule_label = 4;
+  string timezone = 5;
+  bool paused = 6;
+  optional google.protobuf.Timestamp next_run_at = 7;
+  optional google.protobuf.Timestamp last_run_at = 8;
+  AutomationRunStatus last_run_status = 9;
+  repeated AutomationRunStatus recent_statuses = 10;
+}
+
+message CreateAutomationRequest {
+  On on = 1;
+  string name = 2;
+  string project = 3;
+  string prompt = 4;
+  AutomationSchedule schedule = 5;
+  string timezone = 6;
+  optional string precheck = 7;
+  optional uint32 precheck_timeout_secs = 8;
+  AutomationSessionMode session_mode = 9;
+  optional uint32 missed_run_grace_minutes = 10;
+  bool paused = 11;
+  bool quiet = 12;
+  optional Harness harness = 13;
+  LaunchOptions launch_options = 14;
+  repeated string extra_agent_args = 15;
+}
+
+message CreateAutomationResponse {
+  AutomationJob job = 1;
+}
+
+message ListAutomationsRequest {
+  On on = 1;
+}
+
+message ListAutomationsResponse {
+  repeated AutomationJob jobs = 1;
+}
+
+message ShowAutomationRequest {
+  On on = 1;
+  string target = 2;
+}
+
+message ShowAutomationResponse {
+  AutomationJob job = 1;
+  repeated AutomationRun recent_runs = 2;
+}
+
+message UpdateAutomationRequest {
+  On on = 1;
+  string target = 2;
+  optional string name = 3;
+  optional string project = 4;
+  optional string prompt = 5;
+  AutomationSchedule schedule = 6;
+  optional string timezone = 7;
+  optional string precheck = 8;
+  bool clear_precheck = 9;
+  optional uint32 precheck_timeout_secs = 10;
+  optional AutomationSessionMode session_mode = 11;
+  optional uint32 missed_run_grace_minutes = 12;
+  optional bool paused = 13;
+  optional bool quiet = 14;
+  optional Harness harness = 15;
+  bool clear_harness = 16;
+  LaunchOptions launch_options = 17;
+  repeated string extra_agent_args = 18;
+  bool replace_extra_agent_args = 19;
+}
+
+message UpdateAutomationResponse {
+  AutomationJob job = 1;
+}
+
+message RemoveAutomationRequest {
+  On on = 1;
+  string target = 2;
+}
+
+message RemoveAutomationResponse {
+  AutomationJob job = 1;
+}
+
+message RunAutomationNowRequest {
+  On on = 1;
+  string target = 2;
+}
+
+message RunAutomationNowResponse {
+  AutomationJob job = 1;
+  AutomationRun run = 2;
+}
+
+message ListAutomationRunsRequest {
+  On on = 1;
+  optional string target = 2;
+  uint32 limit = 3;
+}
+
+message ListAutomationRunsResponse {
+  repeated AutomationRun runs = 1;
 }
