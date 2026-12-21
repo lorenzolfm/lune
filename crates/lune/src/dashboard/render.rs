@@ -1409,9 +1409,23 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
     if view.flows.is_empty() && view.automations.is_empty() {
         return vec![RenderedRow::decorative(vec![Seg::new("no flows", mute())])];
     }
+    if cap == Some(0) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if !view.flows.is_empty() {
-        let (shown, hidden) = split_cap(view.flows.len(), cap);
+        let flows_cap = if view.automations.is_empty() {
+            cap
+        } else {
+            cap.map(|limit| {
+                if limit >= 3 {
+                    limit.saturating_sub(2)
+                } else {
+                    limit
+                }
+            })
+        };
+        let (shown, hidden) = split_cap(view.flows.len(), flows_cap);
         let slice = &view.flows[..shown];
         let inner = width.saturating_sub(2);
 
@@ -1568,64 +1582,75 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         }
     }
     if !view.automations.is_empty() {
-        out.push(RenderedRow::decorative(vec![Seg::new(
-            "Automations",
-            mute().add_modifier(Modifier::BOLD),
-        )]));
-        let remaining_cap = cap.map(|c| c.saturating_sub(out.len()).max(1));
-        let (shown, hidden) = split_cap(view.automations.len(), remaining_cap);
-        let slice = &view.automations[..shown];
-        let name_w = slice
-            .iter()
-            .map(|item| item.automation.name.width())
-            .max()
-            .unwrap_or(0);
-        for item in slice {
-            let job = item.automation;
-            let mut segs = vec![Seg::new(
-                pad_right(&job.name, name_w),
-                text().add_modifier(Modifier::BOLD),
-            )];
-            if job.paused {
-                segs.push(Seg::new("  paused", mute()));
-            } else if let Some(next_run) = job.next_run_at {
-                segs.push(Seg::new(
-                    format!("  next {}", format_next_run(next_run, view.wall)),
-                    text(),
-                ));
-            } else {
-                segs.push(Seg::new(format!("  {}", job.schedule_label), mute()));
-            }
-            let outcomes = if job.recent_statuses.is_empty() {
-                vec![job.last_run_status]
-            } else {
-                job.recent_statuses.clone()
-            };
-            let visible_outcomes: Vec<AutomationRunStatus> = outcomes
-                .into_iter()
-                .filter(|&status| status != AutomationRunStatus::Unspecified)
-                .take(4)
-                .collect();
-            if visible_outcomes.is_empty() {
-                segs.push(Seg::new("  never", mute()));
-            } else {
-                segs.push(Seg::new("  ", mute()));
-                for (idx, status) in visible_outcomes.iter().enumerate() {
-                    if idx > 0 {
-                        segs.push(Seg::new(" ", mute()));
-                    }
-                    let (label, style) = automation_status_badge(*status);
-                    segs.push(Seg::new(label, style));
+        let remaining = cap.map(|limit| limit.saturating_sub(out.len()));
+        if remaining == Some(1) {
+            out.push(fold_row(
+                Section::Flows,
+                format!("+ {} automations", view.automations.len()),
+            ));
+        } else if remaining.is_none_or(|rem| rem >= 2) {
+            out.push(RenderedRow::decorative(vec![Seg::new(
+                "Automations",
+                mute().add_modifier(Modifier::BOLD),
+            )]));
+            let auto_cap = remaining.map(|rem| rem - 1);
+            let (shown, hidden) = split_cap(view.automations.len(), auto_cap);
+            let slice = &view.automations[..shown];
+            let name_w = slice
+                .iter()
+                .map(|item| item.automation.name.width())
+                .max()
+                .unwrap_or(0);
+            for item in slice {
+                let job = item.automation;
+                let mut segs = vec![Seg::new(
+                    pad_right(&job.name, name_w),
+                    text().add_modifier(Modifier::BOLD),
+                )];
+                if job.paused {
+                    segs.push(Seg::new("  paused", mute()));
+                } else if let Some(next_run) = job.next_run_at {
+                    segs.push(Seg::new(
+                        format!("  next {}", format_next_run(next_run, view.wall)),
+                        text(),
+                    ));
+                } else {
+                    segs.push(Seg::new(format!("  {}", job.schedule_label), mute()));
                 }
+                let outcomes = if job.recent_statuses.is_empty() {
+                    vec![job.last_run_status]
+                } else {
+                    job.recent_statuses.clone()
+                };
+                let visible_outcomes: Vec<AutomationRunStatus> = outcomes
+                    .into_iter()
+                    .filter(|&status| status != AutomationRunStatus::Unspecified)
+                    .take(4)
+                    .collect();
+                if visible_outcomes.is_empty() {
+                    segs.push(Seg::new("  never", mute()));
+                } else {
+                    segs.push(Seg::new("  ", mute()));
+                    for (idx, status) in visible_outcomes.iter().enumerate() {
+                        if idx > 0 {
+                            segs.push(Seg::new(" ", mute()));
+                        }
+                        let (label, style) = automation_status_badge(*status);
+                        segs.push(Seg::new(label, style));
+                    }
+                }
+                if view.many_machines {
+                    segs.push(Seg::new(format!("  {}", item.machine), mute()));
+                }
+                out.push(RenderedRow::passive(segs));
             }
-            if view.many_machines {
-                segs.push(Seg::new(format!("  {}", item.machine), mute()));
+            if hidden > 0 {
+                out.push(fold_row(Section::Flows, format!("+ {hidden} more")));
             }
-            out.push(RenderedRow::passive(segs));
         }
-        if hidden > 0 {
-            out.push(fold_row(Section::Flows, format!("+ {hidden} more")));
-        }
+    }
+    if let Some(limit) = cap {
+        assert!(out.len() <= limit);
     }
     out
 }

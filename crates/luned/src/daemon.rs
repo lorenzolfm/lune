@@ -2486,11 +2486,9 @@ impl Daemon for Host {
             .map_err(InvalidRequest::new)?;
         let parsed_launch = LaunchOptions::of_api(req.launch_options.clone())
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
-        if let Some(harness) = parsed_harness {
-            parsed_launch
-                .validate(harness)
-                .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
-        }
+        parsed_launch
+            .validate(parsed_harness.unwrap_or(Harness::ClaudeCode))
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
         if let Some(mut daemon) = self.bridged_unsent(req.on.clone()).await? {
             let mut forwarded = req;
             forwarded.on = None;
@@ -2522,7 +2520,7 @@ impl Daemon for Host {
                     }
                 })
                 .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(|why| InvalidRequest::new(why).into())
+                reply.map_err(automation_daemon_error)
             },
         )
         .await??;
@@ -2546,7 +2544,7 @@ impl Daemon for Host {
                     crate::automations::Command::List { answer }
                 })
                 .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(|why| PreconditionFailed::new(why).into())
+                reply.map_err(automation_daemon_error)
             },
         )
         .await??;
@@ -2570,7 +2568,7 @@ impl Daemon for Host {
                     crate::automations::Command::Show { target, answer }
                 })
                 .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(|why| PreconditionFailed::new(why).into())
+                reply.map_err(automation_daemon_error)
             },
         )
         .await??;
@@ -2604,6 +2602,36 @@ impl Daemon for Host {
             .map(|opts| LaunchOptions::of_api(Some(opts.clone())))
             .transpose()
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        let precheck_patch = match (req.clear_precheck, req.precheck.as_ref()) {
+            (true, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("precheck and clear_precheck cannot both be set").into(),
+                );
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(cmd)) => crate::automations::FieldPatch::Set(cmd.clone()),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let harness_patch = match (req.clear_harness, parsed_harness) {
+            (true, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("harness and clear_harness cannot both be set").into(),
+                );
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(harness)) => crate::automations::FieldPatch::Set(harness),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let extra_agent_args_patch = if req.replace_extra_agent_args {
+            Some(req.extra_agent_args.clone())
+        } else if !req.extra_agent_args.is_empty() {
+            return Err(InvalidRequest::new(
+                "extra_agent_args requires replace_extra_agent_args to be true",
+            )
+            .into());
+        } else {
+            None
+        };
         if let Some(mut daemon) = self.bridged_unsent(req.on.clone()).await? {
             let mut forwarded = req;
             forwarded.on = None;
@@ -2616,18 +2644,15 @@ impl Daemon for Host {
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
-            precheck: req.precheck,
-            clear_precheck: req.clear_precheck,
+            precheck: precheck_patch,
             precheck_timeout_secs: req.precheck_timeout_secs,
             session_mode: parsed_session_mode,
             missed_run_grace_minutes: req.missed_run_grace_minutes,
             paused: req.paused,
             quiet: req.quiet,
-            harness: parsed_harness,
-            clear_harness: req.clear_harness,
+            harness: harness_patch,
             launch_options: parsed_launch,
-            extra_agent_args: req.extra_agent_args,
-            replace_extra_agent_args: req.replace_extra_agent_args,
+            extra_agent_args: extra_agent_args_patch,
         };
         let automations = self.automations.clone();
         let response = blocking(
@@ -2639,7 +2664,7 @@ impl Daemon for Host {
                     }
                 })
                 .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(|why| PreconditionFailed::new(why).into())
+                reply.map_err(automation_daemon_error)
             },
         )
         .await??;
@@ -2663,7 +2688,7 @@ impl Daemon for Host {
                     crate::automations::Command::Remove { target, answer }
                 })
                 .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(|why| PreconditionFailed::new(why).into())
+                reply.map_err(automation_daemon_error)
             },
         )
         .await??;
@@ -2687,7 +2712,7 @@ impl Daemon for Host {
                     crate::automations::Command::RunNow { target, answer }
                 })
                 .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(|why| PreconditionFailed::new(why).into())
+                reply.map_err(automation_daemon_error)
             },
         )
         .await??;
@@ -2719,7 +2744,7 @@ impl Daemon for Host {
                     }
                 })
                 .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(|why| PreconditionFailed::new(why).into())
+                reply.map_err(automation_daemon_error)
             },
         )
         .await??;
@@ -5177,6 +5202,15 @@ fn overnight_queue_to_api(
         orders,
         admission: Some(admission),
         notices: snapshot.notices,
+    }
+}
+
+fn automation_daemon_error(error: crate::automations::AutomationError) -> DaemonError {
+    match error {
+        crate::automations::AutomationError::Invalid(why) => InvalidRequest::new(why).into(),
+        crate::automations::AutomationError::Precondition(why) => {
+            PreconditionFailed::new(why).into()
+        }
     }
 }
 

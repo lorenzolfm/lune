@@ -4,7 +4,7 @@ pub mod store;
 
 use std::collections::HashSet;
 use std::io;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -19,13 +19,15 @@ use crate::tasks;
 use crate::tz;
 use crate::watch::Troubles;
 
-use runner::{DEFAULT_PRECHECK_TIMEOUT_SECS, PRECHECK_TIMEOUT_SECS_MAX, RunOutcome};
+use runner::RunOutcome;
 use schedule::{
     DEFAULT_MISSED_RUN_GRACE_MINUTES, DueDecision, MISSED_RUN_GRACE_MINUTES_MAX, Schedule,
 };
 use store::{
-    AutomationStore, JOBS_MAX, RUNS_PER_JOB_MAX, RunStatus, SessionMode, StoredHarness, StoredJob,
-    StoredLaunchOptions, StoredRun, time_to_millis,
+    AutomationStore, DEFAULT_PRECHECK_TIMEOUT_SECS, JOBS_MAX, NAME_BYTES_MAX, PRECHECK_BYTES_MAX,
+    PRECHECK_TIMEOUT_SECS_MAX, PROJECT_BYTES_MAX, PROMPT_BYTES_MAX, RUNS_PER_JOB_MAX, RunStatus,
+    RunTrigger, SessionMode, StoredHarness, StoredJob, StoredRun, time_to_millis,
+    validate_extra_agent_args,
 };
 
 const CHANNEL_CAP: usize = 128;
@@ -34,14 +36,23 @@ const TICK: Duration = Duration::from_secs(1);
 const SHOW_RECENT_RUNS_MAX: usize = 20;
 const SUMMARY_RECENT_STATUSES_MAX: usize = 5;
 const DEFAULT_LIST_RUNS_LIMIT: usize = 50;
-const NAME_BYTES_MAX: usize = 128;
-const PROMPT_BYTES_MAX: usize = 32 * 1024;
-const PRECHECK_BYTES_MAX: usize = 4 * 1024;
-const EXTRA_ARGS_MAX: usize = 32;
 
 const _: () = assert!(CHANNEL_CAP > 0);
 const _: () = assert!(DRAIN_MAX > 0);
 const _: () = assert!(!TICK.is_zero());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldPatch<T> {
+    Keep,
+    Set(T),
+    Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutomationError {
+    Invalid(String),
+    Precondition(String),
+}
 
 #[derive(Clone, Debug)]
 pub struct CreateSpec {
@@ -69,51 +80,51 @@ pub struct UpdateSpec {
     pub prompt: Option<String>,
     pub schedule: Option<Schedule>,
     pub timezone: Option<String>,
-    pub precheck: Option<String>,
-    pub clear_precheck: bool,
+    pub precheck: FieldPatch<String>,
     pub precheck_timeout_secs: Option<u32>,
     pub session_mode: Option<SessionMode>,
     pub missed_run_grace_minutes: Option<u32>,
     pub paused: Option<bool>,
     pub quiet: Option<bool>,
-    pub harness: Option<Harness>,
-    pub clear_harness: bool,
+    pub harness: FieldPatch<Harness>,
     pub launch_options: Option<LaunchOptions>,
-    pub extra_agent_args: Vec<String>,
-    pub replace_extra_agent_args: bool,
+    pub extra_agent_args: Option<Vec<String>>,
 }
 
 pub enum Command {
     Create {
         spec: Box<CreateSpec>,
-        answer: oneshot::Sender<Result<api::CreateAutomationResponse, String>>,
+        answer: oneshot::Sender<Result<api::CreateAutomationResponse, AutomationError>>,
     },
     List {
-        answer: oneshot::Sender<Result<api::ListAutomationsResponse, String>>,
+        answer: oneshot::Sender<Result<api::ListAutomationsResponse, AutomationError>>,
     },
     Show {
         target: String,
-        answer: oneshot::Sender<Result<api::ShowAutomationResponse, String>>,
+        answer: oneshot::Sender<Result<api::ShowAutomationResponse, AutomationError>>,
     },
     Update {
         spec: Box<UpdateSpec>,
-        answer: oneshot::Sender<Result<api::UpdateAutomationResponse, String>>,
+        answer: oneshot::Sender<Result<api::UpdateAutomationResponse, AutomationError>>,
     },
     Remove {
         target: String,
-        answer: oneshot::Sender<Result<api::RemoveAutomationResponse, String>>,
+        answer: oneshot::Sender<Result<api::RemoveAutomationResponse, AutomationError>>,
     },
     RunNow {
         target: String,
-        answer: oneshot::Sender<Result<api::RunAutomationNowResponse, String>>,
+        answer: oneshot::Sender<Result<api::RunAutomationNowResponse, AutomationError>>,
     },
     ListRuns {
         target: Option<String>,
         limit: u32,
-        answer: oneshot::Sender<Result<api::ListAutomationRunsResponse, String>>,
+        answer: oneshot::Sender<Result<api::ListAutomationRunsResponse, AutomationError>>,
     },
     RunFinished {
         outcome: Box<RunOutcome>,
+    },
+    RunAborted {
+        job_id: String,
     },
 }
 
@@ -145,12 +156,32 @@ pub fn start(
     Ok(tx)
 }
 
+struct InFlightGuard {
+    reply: SyncSender<Command>,
+    job_id: Option<String>,
+}
+
+impl InFlightGuard {
+    fn disarm(&mut self) {
+        self.job_id = None;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(job_id) = self.job_id.take() {
+            let _ = self.reply.send(Command::RunAborted { job_id });
+        }
+    }
+}
+
 struct Actor {
     core: SyncSender<core::Command>,
     self_tx: SyncSender<Command>,
     store: AutomationStore,
     in_flight: HashSet<String>,
     next_seq: u64,
+    summaries_dirty: bool,
     troubles: Troubles,
 }
 
@@ -167,6 +198,7 @@ impl Actor {
             store,
             in_flight: HashSet::new(),
             next_seq,
+            summaries_dirty: true,
             troubles: Troubles::default(),
         }
     }
@@ -227,6 +259,11 @@ impl Actor {
             Command::RunFinished { outcome } => {
                 self.finish_run(*outcome);
             }
+            Command::RunAborted { job_id } => {
+                if self.in_flight.remove(&job_id) {
+                    self.push_summaries();
+                }
+            }
         }
     }
 
@@ -234,57 +271,64 @@ impl Actor {
         &mut self,
         spec: CreateSpec,
         now: SystemTime,
-    ) -> Result<api::CreateAutomationResponse, String> {
+    ) -> Result<api::CreateAutomationResponse, AutomationError> {
         if self.store.jobs().len() >= JOBS_MAX {
-            return Err(format!("automation limit of {JOBS_MAX} reached"));
+            return Err(AutomationError::Precondition(format!(
+                "automation limit of {JOBS_MAX} reached"
+            )));
         }
-        let name = validate_name(&spec.name)?;
+        let name = validate_name(&spec.name).map_err(AutomationError::Invalid)?;
         if self
             .store
             .jobs()
             .values()
             .any(|job| job.name.eq_ignore_ascii_case(&name))
         {
-            return Err(format!("an automation named `{name}` already exists"));
+            return Err(AutomationError::Precondition(format!(
+                "an automation named `{name}` already exists"
+            )));
         }
-        let project = validate_non_empty("project", &spec.project, 1024)?;
-        let prompt = validate_non_empty("prompt", &spec.prompt, PROMPT_BYTES_MAX)?;
-        spec.schedule.validate()?;
-        let timezone = normalize_timezone(&spec.timezone)?;
-        let precheck = validate_optional_precheck(spec.precheck)?;
+        let project = validate_non_empty("project", &spec.project, PROJECT_BYTES_MAX)
+            .map_err(AutomationError::Invalid)?;
+        let prompt = validate_non_empty("prompt", &spec.prompt, PROMPT_BYTES_MAX)
+            .map_err(AutomationError::Invalid)?;
+        let timezone = normalize_timezone(&spec.timezone).map_err(AutomationError::Invalid)?;
+        let precheck =
+            validate_optional_precheck(spec.precheck).map_err(AutomationError::Invalid)?;
         let precheck_timeout_secs = spec
             .precheck_timeout_secs
             .unwrap_or(DEFAULT_PRECHECK_TIMEOUT_SECS);
         if precheck_timeout_secs == 0 || precheck_timeout_secs > PRECHECK_TIMEOUT_SECS_MAX {
-            return Err(format!(
+            return Err(AutomationError::Invalid(format!(
                 "precheck_timeout_secs must be between 1 and {PRECHECK_TIMEOUT_SECS_MAX}"
-            ));
+            )));
         }
         let grace = spec
             .missed_run_grace_minutes
             .unwrap_or(DEFAULT_MISSED_RUN_GRACE_MINUTES);
         if grace > MISSED_RUN_GRACE_MINUTES_MAX {
-            return Err(format!(
+            return Err(AutomationError::Invalid(format!(
                 "missed_run_grace_minutes must be at most {MISSED_RUN_GRACE_MINUTES_MAX}"
-            ));
+            )));
         }
-        if spec.extra_agent_args.len() > EXTRA_ARGS_MAX {
-            return Err(format!(
-                "extra_agent_args may have at most {EXTRA_ARGS_MAX} entries"
-            ));
-        }
-        if let Some(harness) = spec.harness {
-            spec.launch_options
-                .validate(harness)
-                .map_err(|why| format!("launch_options: {why}"))?;
-        }
+        validate_extra_agent_args(&spec.extra_agent_args).map_err(AutomationError::Invalid)?;
+        let effective_harness = spec.harness.unwrap_or(Harness::ClaudeCode);
+        spec.launch_options
+            .validate(effective_harness)
+            .map_err(|why| AutomationError::Invalid(format!("launch_options: {why}")))?;
 
         let now_millis = time_to_millis(now);
-        let id = self.next_id("auto", now_millis);
+        let id = self.next_job_id(now_millis);
         let next_run_at = if spec.paused {
             None
         } else {
-            spec.schedule.next_run_after(&timezone, now)
+            let next = spec.schedule.next_run_after(&timezone, now);
+            if next.is_none() {
+                return Err(AutomationError::Invalid(
+                    "schedule has no future run time".to_owned(),
+                ));
+            }
+            next
         };
         let job = StoredJob {
             id: id.clone(),
@@ -300,7 +344,7 @@ impl Actor {
             paused: spec.paused,
             quiet: spec.quiet,
             harness: spec.harness.map(StoredHarness::from),
-            launch_options: StoredLaunchOptions::of_domain(&spec.launch_options),
+            launch_options: spec.launch_options,
             extra_agent_args: spec.extra_agent_args,
             created_at_millis: now_millis,
             updated_at_millis: now_millis,
@@ -309,8 +353,14 @@ impl Actor {
             last_run_status: RunStatus::Unspecified,
             session_id: None,
         };
-        self.store.jobs_mut().insert(id, job.clone());
-        self.persist_jobs();
+        assert_eq!(job.validate_invariants(), Ok(()));
+        self.store.jobs_mut().insert(id.clone(), job.clone());
+        if let Err(why) = self.store.save_jobs() {
+            self.store.jobs_mut().remove(&id);
+            return Err(AutomationError::Precondition(format!(
+                "automations store not saved: {why}"
+            )));
+        }
         self.push_summaries();
         note_event(
             Kind::AutomationCreated,
@@ -324,19 +374,21 @@ impl Actor {
     }
 
     fn list(&self) -> api::ListAutomationsResponse {
-        let mut jobs: Vec<api::AutomationJob> =
-            self.store.jobs().values().map(StoredJob::to_api).collect();
+        let mut jobs: Vec<api::AutomationJob> = self
+            .store
+            .jobs()
+            .values()
+            .map(|job| job.to_api_with_running(self.in_flight.contains(&job.id)))
+            .collect();
         jobs.sort_by(|a, b| a.name.cmp(&b.name));
         api::ListAutomationsResponse { jobs }
     }
 
-    fn show(&self, target: &str) -> Result<api::ShowAutomationResponse, String> {
+    fn show(&self, target: &str) -> Result<api::ShowAutomationResponse, AutomationError> {
         let id = self.resolve_job_id(target)?;
-        let job = self
-            .store
-            .jobs()
-            .get(&id)
-            .ok_or_else(|| format!("automation `{target}` not found"))?;
+        let job = self.store.jobs().get(&id).ok_or_else(|| {
+            AutomationError::Precondition(format!("automation `{target}` not found"))
+        })?;
         let recent_runs = self
             .store
             .runs_for(&id)
@@ -348,7 +400,7 @@ impl Actor {
             })
             .unwrap_or_default();
         Ok(api::ShowAutomationResponse {
-            job: Some(job.to_api()),
+            job: Some(job.to_api_with_running(self.in_flight.contains(&id))),
             recent_runs,
         })
     }
@@ -357,53 +409,59 @@ impl Actor {
         &mut self,
         spec: UpdateSpec,
         now: SystemTime,
-    ) -> Result<api::UpdateAutomationResponse, String> {
+    ) -> Result<api::UpdateAutomationResponse, AutomationError> {
         let id = self.resolve_job_id(&spec.target)?;
-        let mut job = self
-            .store
-            .jobs()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| format!("automation `{}` not found", spec.target))?;
+        let previous = self.store.jobs().get(&id).cloned().ok_or_else(|| {
+            AutomationError::Precondition(format!("automation `{}` not found", spec.target))
+        })?;
+        let mut job = previous.clone();
 
         if let Some(raw_name) = spec.name {
-            let name = validate_name(&raw_name)?;
+            let name = validate_name(&raw_name).map_err(AutomationError::Invalid)?;
             if self
                 .store
                 .jobs()
                 .values()
                 .any(|other| other.id != id && other.name.eq_ignore_ascii_case(&name))
             {
-                return Err(format!("an automation named `{name}` already exists"));
+                return Err(AutomationError::Precondition(format!(
+                    "an automation named `{name}` already exists"
+                )));
             }
             job.name = name;
         }
         if let Some(raw_project) = spec.project {
-            job.project = validate_non_empty("project", &raw_project, 1024)?;
+            job.project = validate_non_empty("project", &raw_project, PROJECT_BYTES_MAX)
+                .map_err(AutomationError::Invalid)?;
         }
         if let Some(raw_prompt) = spec.prompt {
-            job.prompt = validate_non_empty("prompt", &raw_prompt, PROMPT_BYTES_MAX)?;
+            job.prompt = validate_non_empty("prompt", &raw_prompt, PROMPT_BYTES_MAX)
+                .map_err(AutomationError::Invalid)?;
         }
         let mut reschedule = false;
+        let mut schedule_changed = false;
         if let Some(schedule) = spec.schedule {
-            schedule.validate()?;
             job.schedule = schedule;
             reschedule = true;
+            schedule_changed = true;
         }
         if let Some(raw_tz) = spec.timezone {
-            job.timezone = normalize_timezone(&raw_tz)?;
+            job.timezone = normalize_timezone(&raw_tz).map_err(AutomationError::Invalid)?;
             reschedule = true;
         }
-        if spec.clear_precheck {
-            job.precheck = None;
-        } else if let Some(precheck) = spec.precheck {
-            job.precheck = validate_optional_precheck(Some(precheck))?;
+        match spec.precheck {
+            FieldPatch::Keep => {}
+            FieldPatch::Clear => job.precheck = None,
+            FieldPatch::Set(raw) => {
+                job.precheck =
+                    validate_optional_precheck(Some(raw)).map_err(AutomationError::Invalid)?;
+            }
         }
         if let Some(timeout) = spec.precheck_timeout_secs {
             if timeout == 0 || timeout > PRECHECK_TIMEOUT_SECS_MAX {
-                return Err(format!(
+                return Err(AutomationError::Invalid(format!(
                     "precheck_timeout_secs must be between 1 and {PRECHECK_TIMEOUT_SECS_MAX}"
-                ));
+                )));
             }
             job.precheck_timeout_secs = timeout;
         }
@@ -415,9 +473,9 @@ impl Actor {
         }
         if let Some(grace) = spec.missed_run_grace_minutes {
             if grace > MISSED_RUN_GRACE_MINUTES_MAX {
-                return Err(format!(
+                return Err(AutomationError::Invalid(format!(
                     "missed_run_grace_minutes must be at most {MISSED_RUN_GRACE_MINUTES_MAX}"
-                ));
+                )));
             }
             job.missed_run_grace_minutes = grace;
         }
@@ -430,40 +488,58 @@ impl Actor {
         if let Some(quiet) = spec.quiet {
             job.quiet = quiet;
         }
-        if spec.clear_harness {
-            job.harness = None;
-        } else if let Some(harness) = spec.harness {
-            job.harness = Some(StoredHarness::from(harness));
+        let previous_harness = job.effective_harness();
+        match spec.harness {
+            FieldPatch::Keep => {}
+            FieldPatch::Clear => job.harness = None,
+            FieldPatch::Set(harness) => job.harness = Some(StoredHarness::from(harness)),
+        }
+        if job.effective_harness() != previous_harness {
+            job.session_id = None;
         }
         if let Some(launch) = spec.launch_options {
-            if let Some(harness) = job.harness() {
-                launch
-                    .validate(harness)
-                    .map_err(|why| format!("launch_options: {why}"))?;
+            if launch.model.is_some() {
+                job.launch_options.model = launch.model;
             }
-            job.launch_options = StoredLaunchOptions::of_domain(&launch);
+            if launch.effort.is_some() {
+                job.launch_options.effort = launch.effort;
+            }
+            if launch.permission_mode.is_some() {
+                job.launch_options.permission_mode = launch.permission_mode;
+            }
         }
-        if spec.replace_extra_agent_args {
-            if spec.extra_agent_args.len() > EXTRA_ARGS_MAX {
-                return Err(format!(
-                    "extra_agent_args may have at most {EXTRA_ARGS_MAX} entries"
-                ));
-            }
-            job.extra_agent_args = spec.extra_agent_args;
+        job.launch_options
+            .validate(job.effective_harness())
+            .map_err(|why| AutomationError::Invalid(format!("launch_options: {why}")))?;
+        if let Some(args) = spec.extra_agent_args {
+            validate_extra_agent_args(&args).map_err(AutomationError::Invalid)?;
+            job.extra_agent_args = args;
         }
 
         if reschedule {
             job.next_run_at_millis = if job.paused {
                 None
             } else {
-                job.schedule
-                    .next_run_after(&job.timezone, now)
-                    .map(time_to_millis)
+                let next = job.schedule.next_run_after(&job.timezone, now);
+                if next.is_none()
+                    && (schedule_changed || !matches!(job.schedule, Schedule::Once { .. }))
+                {
+                    return Err(AutomationError::Invalid(
+                        "schedule has no future run time".to_owned(),
+                    ));
+                }
+                next.map(time_to_millis)
             };
         }
-        job.updated_at_millis = time_to_millis(now);
-        self.store.jobs_mut().insert(id, job.clone());
-        self.persist_jobs();
+        job.updated_at_millis = time_to_millis(now).max(job.updated_at_millis);
+        assert_eq!(job.validate_invariants(), Ok(()));
+        self.store.jobs_mut().insert(id.clone(), job.clone());
+        if let Err(why) = self.store.save_jobs() {
+            self.store.jobs_mut().insert(id, previous);
+            return Err(AutomationError::Precondition(format!(
+                "automations store not saved: {why}"
+            )));
+        }
         self.push_summaries();
         note_event(
             Kind::AutomationUpdated,
@@ -472,20 +548,23 @@ impl Actor {
             if job.paused { "paused" } else { "updated" },
         );
         Ok(api::UpdateAutomationResponse {
-            job: Some(job.to_api()),
+            job: Some(job.to_api_with_running(self.in_flight.contains(&job.id))),
         })
     }
 
-    fn remove(&mut self, target: &str) -> Result<api::RemoveAutomationResponse, String> {
+    fn remove(&mut self, target: &str) -> Result<api::RemoveAutomationResponse, AutomationError> {
         let id = self.resolve_job_id(target)?;
-        let job = self
-            .store
-            .jobs_mut()
-            .remove(&id)
-            .ok_or_else(|| format!("automation `{target}` not found"))?;
+        let job = self.store.jobs_mut().remove(&id).ok_or_else(|| {
+            AutomationError::Precondition(format!("automation `{target}` not found"))
+        })?;
+        if let Err(why) = self.store.save_jobs() {
+            self.store.jobs_mut().insert(id, job);
+            return Err(AutomationError::Precondition(format!(
+                "automations store not saved: {why}"
+            )));
+        }
         self.in_flight.remove(&id);
         self.store.remove_runs(&id);
-        self.persist_jobs();
         self.persist_runs();
         self.push_summaries();
         note_event(Kind::AutomationRemoved, &job.project, &job.name, "removed");
@@ -499,23 +578,22 @@ impl Actor {
         target: &str,
         now: SystemTime,
         spawn_async: bool,
-    ) -> Result<api::RunAutomationNowResponse, String> {
+    ) -> Result<api::RunAutomationNowResponse, AutomationError> {
         let id = self.resolve_job_id(target)?;
         if self.in_flight.contains(&id) {
-            return Err(format!("automation `{target}` is already running"));
+            return Err(AutomationError::Precondition(format!(
+                "automation `{target}` is already running"
+            )));
         }
-        let job = self
-            .store
-            .jobs()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| format!("automation `{target}` not found"))?;
-        let run_id = self.next_id("run", time_to_millis(now));
+        let job = self.store.jobs().get(&id).cloned().ok_or_else(|| {
+            AutomationError::Precondition(format!("automation `{target}` not found"))
+        })?;
+        let run_id = self.next_run_id(time_to_millis(now));
         let running = StoredRun {
             id: run_id.clone(),
             job_id: job.id.clone(),
             job_name: job.name.clone(),
-            trigger: "manual".to_owned(),
+            trigger: RunTrigger::Manual,
             status: RunStatus::Running,
             started_at_millis: time_to_millis(now),
             finished_at_millis: None,
@@ -525,15 +603,16 @@ impl Actor {
         };
         if spawn_async {
             self.in_flight.insert(job.id.clone());
+            self.push_summaries();
             note_event(
                 Kind::AutomationRunStarted,
                 &job.project,
                 &job.name,
-                "manual",
+                RunTrigger::Manual.as_str(),
             );
-            self.spawn_execution(job.clone(), "manual".to_owned(), run_id, now);
+            self.spawn_execution(job.clone(), RunTrigger::Manual, run_id, now);
             Ok(api::RunAutomationNowResponse {
-                job: Some(job.to_api()),
+                job: Some(job.to_api_with_running(true)),
                 run: Some(running.to_api()),
             })
         } else {
@@ -541,9 +620,9 @@ impl Actor {
                 Kind::AutomationRunStarted,
                 &job.project,
                 &job.name,
-                "manual",
+                RunTrigger::Manual.as_str(),
             );
-            let outcome = runner::execute_job(&job, "manual", run_id, now);
+            let outcome = runner::execute_job(&job, RunTrigger::Manual, run_id, now);
             let run_api = outcome.run.to_api();
             self.finish_run(outcome);
             let updated = self
@@ -562,7 +641,7 @@ impl Actor {
         &self,
         target: Option<&str>,
         limit: u32,
-    ) -> Result<api::ListAutomationRunsResponse, String> {
+    ) -> Result<api::ListAutomationRunsResponse, AutomationError> {
         let cap = if limit == 0 {
             DEFAULT_LIST_RUNS_LIMIT
         } else {
@@ -570,7 +649,7 @@ impl Actor {
                 .unwrap_or(RUNS_PER_JOB_MAX)
                 .min(RUNS_PER_JOB_MAX)
         };
-        let mut runs: Vec<StoredRun> = if let Some(target) = target {
+        let runs: Vec<StoredRun> = if let Some(target) = target {
             let id = self.resolve_job_id(target)?;
             self.store
                 .runs_for(&id)
@@ -587,17 +666,21 @@ impl Actor {
             all.truncate(cap);
             all
         };
-        runs.sort_by_key(|run| std::cmp::Reverse(run.started_at_millis));
         Ok(api::ListAutomationRunsResponse {
             runs: runs.iter().map(StoredRun::to_api).collect(),
         })
     }
 
     fn tick_at(&mut self, now: SystemTime, spawn_async: bool) {
+        if self.summaries_dirty {
+            self.push_summaries();
+        }
         let ids: Vec<String> = self.store.jobs().keys().cloned().collect();
+        assert!(ids.len() <= JOBS_MAX);
         let mut jobs_dirty = false;
         let mut runs_dirty = false;
         let mut to_spawn: Vec<(StoredJob, String)> = Vec::new();
+        let now_millis = time_to_millis(now);
 
         for id in ids {
             if self.in_flight.contains(&id) {
@@ -619,10 +702,10 @@ impl Actor {
             match decision {
                 DueDecision::NotDue => {}
                 DueDecision::RunNow { next_run, .. } => {
-                    let run_id = self.next_id("run", time_to_millis(now));
+                    let run_id = self.next_run_id(now_millis);
                     if let Some(stored) = self.store.jobs_mut().get_mut(&id) {
                         stored.next_run_at_millis = next_run.map(time_to_millis);
-                        stored.updated_at_millis = time_to_millis(now);
+                        stored.updated_at_millis = now_millis.max(stored.updated_at_millis);
                     }
                     jobs_dirty = true;
                     to_spawn.push((job, run_id));
@@ -631,15 +714,17 @@ impl Actor {
                     scheduled_for,
                     next_run,
                 } => {
-                    let run_id = self.next_id("run", time_to_millis(now));
+                    let run_id = self.next_run_id(now_millis);
+                    let started_millis = time_to_millis(scheduled_for);
+                    let finished_millis = now_millis.max(started_millis);
                     let missed_run = StoredRun {
                         id: run_id,
                         job_id: job.id.clone(),
                         job_name: job.name.clone(),
-                        trigger: "scheduled".to_owned(),
+                        trigger: RunTrigger::Scheduled,
                         status: RunStatus::SkippedMissed,
-                        started_at_millis: time_to_millis(scheduled_for),
-                        finished_at_millis: Some(time_to_millis(now)),
+                        started_at_millis: started_millis,
+                        finished_at_millis: Some(finished_millis),
                         summary: None,
                         error: Some(format!(
                             "missed scheduled slot outside {}m grace window",
@@ -649,9 +734,9 @@ impl Actor {
                     };
                     if let Some(stored) = self.store.jobs_mut().get_mut(&id) {
                         stored.next_run_at_millis = next_run.map(time_to_millis);
-                        stored.last_run_at_millis = Some(time_to_millis(now));
+                        stored.last_run_at_millis = Some(finished_millis);
                         stored.last_run_status = RunStatus::SkippedMissed;
-                        stored.updated_at_millis = time_to_millis(now);
+                        stored.updated_at_millis = finished_millis.max(stored.updated_at_millis);
                     }
                     self.store.push_run(missed_run);
                     jobs_dirty = true;
@@ -672,24 +757,25 @@ impl Actor {
         if runs_dirty {
             self.persist_runs();
         }
-        if jobs_dirty || runs_dirty {
-            self.push_summaries();
-        }
 
+        let spawned_any = !to_spawn.is_empty();
         for (job, run_id) in to_spawn {
             note_event(
                 Kind::AutomationRunStarted,
                 &job.project,
                 &job.name,
-                "scheduled",
+                RunTrigger::Scheduled.as_str(),
             );
             if spawn_async {
                 self.in_flight.insert(job.id.clone());
-                self.spawn_execution(job, "scheduled".to_owned(), run_id, now);
+                self.spawn_execution(job, RunTrigger::Scheduled, run_id, now);
             } else {
-                let outcome = runner::execute_job(&job, "scheduled", run_id, now);
+                let outcome = runner::execute_job(&job, RunTrigger::Scheduled, run_id, now);
                 self.finish_run(outcome);
             }
+        }
+        if jobs_dirty || runs_dirty || (spawned_any && spawn_async) {
+            self.push_summaries();
         }
         self.troubles.done();
     }
@@ -697,13 +783,19 @@ impl Actor {
     fn spawn_execution(
         &self,
         job: StoredJob,
-        trigger: String,
+        trigger: RunTrigger,
         run_id: String,
         started_at: SystemTime,
     ) {
         let reply = self.self_tx.clone();
+        let job_id = job.id.clone();
         tasks::shared().spawn_blocking(move || {
-            let outcome = runner::execute_job(&job, &trigger, run_id, started_at);
+            let mut guard = InFlightGuard {
+                reply: reply.clone(),
+                job_id: Some(job_id),
+            };
+            let outcome = runner::execute_job(&job, trigger, run_id, started_at);
+            guard.disarm();
             let _ = reply.send(Command::RunFinished {
                 outcome: Box::new(outcome),
             });
@@ -713,35 +805,42 @@ impl Actor {
     fn finish_run(&mut self, outcome: RunOutcome) {
         let job_id = outcome.run.job_id.clone();
         self.in_flight.remove(&job_id);
+        assert!(!self.in_flight.contains(&job_id));
         let status = outcome.run.status;
         let finished_millis = outcome
             .run
             .finished_at_millis
             .unwrap_or(outcome.run.started_at_millis);
-        if let Some(job) = self.store.jobs_mut().get_mut(&job_id) {
-            job.last_run_at_millis = Some(finished_millis);
-            job.last_run_status = status;
-            if let Some(session_id) = outcome.session_id {
-                job.session_id = Some(session_id);
-            }
-            job.updated_at_millis = finished_millis;
-            note_event(
-                Kind::AutomationRunFinished,
-                &job.project,
-                &job.name,
-                status.as_str(),
-            );
+        let Some(job) = self.store.jobs_mut().get_mut(&job_id) else {
+            return;
+        };
+        job.last_run_at_millis = Some(finished_millis);
+        job.last_run_status = status;
+        if job.session_mode == SessionMode::Reuse
+            && job.effective_harness() == outcome.harness
+            && let Some(session_id) = outcome.session_id
+        {
+            job.session_id = Some(session_id);
         }
+        job.updated_at_millis = finished_millis.max(job.updated_at_millis);
+        note_event(
+            Kind::AutomationRunFinished,
+            &job.project,
+            &job.name,
+            status.as_str(),
+        );
         self.store.push_run(outcome.run);
         self.persist_jobs();
         self.persist_runs();
         self.push_summaries();
     }
 
-    fn resolve_job_id(&self, target: &str) -> Result<String, String> {
+    fn resolve_job_id(&self, target: &str) -> Result<String, AutomationError> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
-            return Err("automation target is blank".to_owned());
+            return Err(AutomationError::Invalid(
+                "automation target is blank".to_owned(),
+            ));
         }
         if self.store.jobs().contains_key(trimmed) {
             return Ok(trimmed.to_owned());
@@ -751,13 +850,27 @@ impl Actor {
             .values()
             .find(|job| job.name.eq_ignore_ascii_case(trimmed))
             .map(|job| job.id.clone())
-            .ok_or_else(|| format!("automation `{trimmed}` not found"))
+            .ok_or_else(|| {
+                AutomationError::Precondition(format!("automation `{trimmed}` not found"))
+            })
     }
 
-    fn next_id(&mut self, prefix: &str, now_millis: u64) -> String {
+    fn next_job_id(&mut self, now_millis: u64) -> String {
+        for _ in 0..=JOBS_MAX {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            let candidate = format!("auto-{now_millis:x}-{seq}");
+            if !self.store.jobs().contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("job count is strictly less than JOBS_MAX before creating a job");
+    }
+
+    fn next_run_id(&mut self, now_millis: u64) -> String {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        format!("{prefix}-{now_millis:x}-{seq}")
+        format!("run-{now_millis:x}-{seq}")
     }
 
     fn persist_jobs(&mut self) {
@@ -774,22 +887,30 @@ impl Actor {
         }
     }
 
-    fn push_summaries(&self) {
+    fn push_summaries(&mut self) {
         let mut summaries: Vec<api::AutomationSummary> = self
             .store
             .jobs()
             .values()
             .map(|job| {
-                let recent_statuses = self
-                    .store
-                    .runs_for(&job.id)
-                    .map(|runs| {
+                let running = self.in_flight.contains(&job.id);
+                let mut recent_statuses = Vec::with_capacity(SUMMARY_RECENT_STATUSES_MAX);
+                if running {
+                    recent_statuses.push(i32::from(RunStatus::Running.to_api()));
+                }
+                if let Some(runs) = self.store.runs_for(&job.id) {
+                    let take = SUMMARY_RECENT_STATUSES_MAX.saturating_sub(recent_statuses.len());
+                    recent_statuses.extend(
                         runs.iter()
-                            .take(SUMMARY_RECENT_STATUSES_MAX)
-                            .map(|run| i32::from(run.status.to_api()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                            .take(take)
+                            .map(|run| i32::from(run.status.to_api())),
+                    );
+                }
+                let last_run_status = if running {
+                    RunStatus::Running
+                } else {
+                    job.last_run_status
+                };
                 api::AutomationSummary {
                     id: job.id.clone(),
                     name: job.name.clone(),
@@ -799,13 +920,20 @@ impl Actor {
                     paused: job.paused,
                     next_run_at: job.next_run_at().map(prost_types::Timestamp::from),
                     last_run_at: job.last_run_at().map(prost_types::Timestamp::from),
-                    last_run_status: job.last_run_status.to_api().into(),
+                    last_run_status: last_run_status.to_api().into(),
                     recent_statuses,
                 }
             })
             .collect();
         summaries.sort_by(|a, b| a.name.cmp(&b.name));
-        let _ = self.core.try_send(core::Command::Automations(summaries));
+        match self.core.try_send(core::Command::Automations(summaries)) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {
+                self.summaries_dirty = false;
+            }
+            Err(TrySendError::Full(_)) => {
+                self.summaries_dirty = true;
+            }
+        }
     }
 }
 
@@ -863,8 +991,10 @@ fn note_event(kind: Kind, project: &str, name: &str, detail: &str) {
 
 #[cfg(test)]
 mod tests {
+    use lune_domain::agent::{Effort, ModelName, PermissionMode};
+
     use super::*;
-    use crate::automations::schedule::Preset;
+    use crate::automations::schedule::{CronExpr, PositiveUnixSecs, Preset};
     use crate::tz::{LocalDate, TimeOfDay};
 
     fn utc_time(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> SystemTime {
@@ -882,6 +1012,26 @@ mod tests {
         (actor, core_rx)
     }
 
+    fn empty_update(target: &str) -> UpdateSpec {
+        UpdateSpec {
+            target: target.to_owned(),
+            name: None,
+            project: None,
+            prompt: None,
+            schedule: None,
+            timezone: None,
+            precheck: FieldPatch::Keep,
+            precheck_timeout_secs: None,
+            session_mode: None,
+            missed_run_grace_minutes: None,
+            paused: None,
+            quiet: None,
+            harness: FieldPatch::Keep,
+            launch_options: None,
+            extra_agent_args: None,
+        }
+    }
+
     #[test]
     fn crud_lifecycle_and_failing_precheck_run_now() {
         let (mut actor, _core_rx) = test_actor();
@@ -894,7 +1044,7 @@ mod tests {
                     prompt: "triage open prs".to_owned(),
                     schedule: Schedule::Preset {
                         preset: Preset::Weekdays,
-                        at_time: Some("09:00".to_owned()),
+                        at_time: Some(TimeOfDay::new(9, 0).unwrap()),
                     },
                     timezone: "UTC".to_owned(),
                     precheck: Some("exit 2".to_owned()),
@@ -931,30 +1081,10 @@ mod tests {
             i32::from(api::AutomationRunStatus::SkippedPrecheck)
         );
 
+        let mut pause_spec = empty_update("pr-triage");
+        pause_spec.paused = Some(true);
         let paused = actor
-            .update(
-                UpdateSpec {
-                    target: "pr-triage".to_owned(),
-                    name: None,
-                    project: None,
-                    prompt: None,
-                    schedule: None,
-                    timezone: None,
-                    precheck: None,
-                    clear_precheck: false,
-                    precheck_timeout_secs: None,
-                    session_mode: None,
-                    missed_run_grace_minutes: None,
-                    paused: Some(true),
-                    quiet: None,
-                    harness: None,
-                    clear_harness: false,
-                    launch_options: None,
-                    extra_agent_args: Vec::new(),
-                    replace_extra_agent_args: false,
-                },
-                utc_time(2026, 3, 6, 8, 10, 0),
-            )
+            .update(pause_spec, utc_time(2026, 3, 6, 8, 10, 0))
             .unwrap();
         assert!(paused.job.unwrap().paused);
 
@@ -975,7 +1105,7 @@ mod tests {
                     prompt: "summarize".to_owned(),
                     schedule: Schedule::Preset {
                         preset: Preset::Daily,
-                        at_time: Some("09:00".to_owned()),
+                        at_time: Some(TimeOfDay::new(9, 0).unwrap()),
                     },
                     timezone: "UTC".to_owned(),
                     precheck: Some("exit 1".to_owned()),
@@ -1003,5 +1133,224 @@ mod tests {
         let shown = actor.show("daily-brief").unwrap().job.unwrap();
         let next = SystemTime::try_from(shown.next_run_at.unwrap()).unwrap();
         assert_eq!(next, utc_time(2026, 3, 11, 9, 0, 0));
+    }
+
+    #[test]
+    fn update_merges_launch_options_and_validates_effort_against_harness() {
+        let (mut actor, _core_rx) = test_actor();
+        let dir = tempfile::tempdir().unwrap();
+        let now = utc_time(2026, 3, 10, 8, 0, 0);
+
+        let codex_only_effort = "ultra".parse::<Effort>().unwrap();
+        let invalid = actor.create(
+            CreateSpec {
+                name: "bad-default".to_owned(),
+                project: dir.path().display().to_string(),
+                prompt: "check".to_owned(),
+                schedule: Schedule::Preset {
+                    preset: Preset::Daily,
+                    at_time: Some(TimeOfDay::new(9, 0).unwrap()),
+                },
+                timezone: "UTC".to_owned(),
+                precheck: None,
+                precheck_timeout_secs: None,
+                session_mode: SessionMode::Fresh,
+                missed_run_grace_minutes: None,
+                paused: false,
+                quiet: false,
+                harness: None,
+                launch_options: LaunchOptions {
+                    model: None,
+                    effort: Some(codex_only_effort),
+                    permission_mode: None,
+                },
+                extra_agent_args: Vec::new(),
+            },
+            now,
+        );
+        assert!(matches!(invalid, Err(AutomationError::Invalid(_))));
+
+        let _ = actor
+            .create(
+                CreateSpec {
+                    name: "codex-job".to_owned(),
+                    project: dir.path().display().to_string(),
+                    prompt: "check".to_owned(),
+                    schedule: Schedule::Preset {
+                        preset: Preset::Daily,
+                        at_time: Some(TimeOfDay::new(9, 0).unwrap()),
+                    },
+                    timezone: "UTC".to_owned(),
+                    precheck: None,
+                    precheck_timeout_secs: None,
+                    session_mode: SessionMode::Reuse,
+                    missed_run_grace_minutes: None,
+                    paused: false,
+                    quiet: false,
+                    harness: Some(Harness::Codex),
+                    launch_options: LaunchOptions {
+                        model: Some("gpt-5.4".parse::<ModelName>().unwrap()),
+                        effort: Some(codex_only_effort),
+                        permission_mode: None,
+                    },
+                    extra_agent_args: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+
+        let mut edit_perm = empty_update("codex-job");
+        edit_perm.launch_options = Some(LaunchOptions {
+            model: None,
+            effort: None,
+            permission_mode: Some(PermissionMode::Auto),
+        });
+        let updated = actor.update(edit_perm, now).unwrap().job.unwrap();
+        let launch = LaunchOptions::of_api(updated.launch_options).unwrap();
+        assert_eq!(
+            launch.model.as_ref().map(ModelName::as_str),
+            Some("gpt-5.4")
+        );
+        assert_eq!(launch.effort, Some(codex_only_effort));
+        assert_eq!(launch.permission_mode, Some(PermissionMode::Auto));
+
+        let mut switch_to_claude = empty_update("codex-job");
+        switch_to_claude.harness = FieldPatch::Set(Harness::ClaudeCode);
+        assert!(matches!(
+            actor.update(switch_to_claude, now),
+            Err(AutomationError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn finish_run_ignores_deleted_job_and_respects_fresh_session_mode() {
+        let (mut actor, _core_rx) = test_actor();
+        let dir = tempfile::tempdir().unwrap();
+        let now = utc_time(2026, 3, 10, 8, 0, 0);
+        let created = actor
+            .create(
+                CreateSpec {
+                    name: "ephemeral".to_owned(),
+                    project: dir.path().display().to_string(),
+                    prompt: "check".to_owned(),
+                    schedule: Schedule::Preset {
+                        preset: Preset::Daily,
+                        at_time: Some(TimeOfDay::new(9, 0).unwrap()),
+                    },
+                    timezone: "UTC".to_owned(),
+                    precheck: None,
+                    precheck_timeout_secs: None,
+                    session_mode: SessionMode::Reuse,
+                    missed_run_grace_minutes: None,
+                    paused: false,
+                    quiet: false,
+                    harness: Some(Harness::ClaudeCode),
+                    launch_options: LaunchOptions::default(),
+                    extra_agent_args: Vec::new(),
+                },
+                now,
+            )
+            .unwrap()
+            .job
+            .unwrap();
+
+        let mut to_fresh = empty_update("ephemeral");
+        to_fresh.session_mode = Some(SessionMode::Fresh);
+        let _ = actor.update(to_fresh, now).unwrap();
+
+        let outcome = RunOutcome {
+            run: StoredRun {
+                id: "run-in-flight".to_owned(),
+                job_id: created.id.clone(),
+                job_name: created.name.clone(),
+                trigger: RunTrigger::Manual,
+                status: RunStatus::Succeeded,
+                started_at_millis: time_to_millis(now),
+                finished_at_millis: Some(time_to_millis(now) + 1000),
+                summary: Some("ok".to_owned()),
+                error: None,
+                precheck_exit_code: None,
+            },
+            harness: Harness::ClaudeCode,
+            session_id: Some("stale-session".to_owned()),
+        };
+        actor.finish_run(outcome);
+        assert_eq!(
+            actor.store.jobs().get(&created.id).unwrap().session_id,
+            None
+        );
+
+        let _ = actor.remove("ephemeral").unwrap();
+        let orphan_outcome = RunOutcome {
+            run: StoredRun {
+                id: "run-orphan".to_owned(),
+                job_id: created.id.clone(),
+                job_name: created.name,
+                trigger: RunTrigger::Manual,
+                status: RunStatus::Succeeded,
+                started_at_millis: time_to_millis(now),
+                finished_at_millis: Some(time_to_millis(now) + 2000),
+                summary: Some("ok".to_owned()),
+                error: None,
+                precheck_exit_code: None,
+            },
+            harness: Harness::ClaudeCode,
+            session_id: None,
+        };
+        actor.finish_run(orphan_outcome);
+        assert!(actor.store.runs_for(&created.id).is_none());
+    }
+
+    #[test]
+    fn create_rejects_past_once_and_impossible_cron() {
+        let (mut actor, _core_rx) = test_actor();
+        let dir = tempfile::tempdir().unwrap();
+        let now = utc_time(2026, 3, 10, 8, 0, 0);
+
+        let past_once = actor.create(
+            CreateSpec {
+                name: "past".to_owned(),
+                project: dir.path().display().to_string(),
+                prompt: "check".to_owned(),
+                schedule: Schedule::Once {
+                    at_unix_secs: PositiveUnixSecs::new(1_000_000).unwrap(),
+                },
+                timezone: "UTC".to_owned(),
+                precheck: None,
+                precheck_timeout_secs: None,
+                session_mode: SessionMode::Fresh,
+                missed_run_grace_minutes: None,
+                paused: false,
+                quiet: false,
+                harness: None,
+                launch_options: LaunchOptions::default(),
+                extra_agent_args: Vec::new(),
+            },
+            now,
+        );
+        assert!(matches!(past_once, Err(AutomationError::Invalid(_))));
+
+        let feb31 = actor.create(
+            CreateSpec {
+                name: "feb31".to_owned(),
+                project: dir.path().display().to_string(),
+                prompt: "check".to_owned(),
+                schedule: Schedule::Cron {
+                    expression: CronExpr::parse("0 9 31 2 *").unwrap(),
+                },
+                timezone: "UTC".to_owned(),
+                precheck: None,
+                precheck_timeout_secs: None,
+                session_mode: SessionMode::Fresh,
+                missed_run_grace_minutes: None,
+                paused: false,
+                quiet: false,
+                harness: None,
+                launch_options: LaunchOptions::default(),
+                extra_agent_args: Vec::new(),
+            },
+            now,
+        );
+        assert!(matches!(feb31, Err(AutomationError::Invalid(_))));
     }
 }

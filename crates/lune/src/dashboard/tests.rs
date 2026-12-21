@@ -2432,4 +2432,10 @@ fn automations_render_next_run_and_recent_outcomes_in_wide_and_narrow_layouts() 
         narrow.contains("nightly-audit"),
         "missing nightly-audit in narrow:\n{narrow}"
     );
+
+    let tight = screen(&mut pane, 70, 14).join("\n");
+    assert!(
+        tight.contains("Flows"),
+        "missing Flows header in tight layout:\n{tight}"
+    );
 }

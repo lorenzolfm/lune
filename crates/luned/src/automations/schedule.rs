@@ -1,18 +1,53 @@
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::api;
 use crate::tz::{self, LocalDate, LocalDateTime, TimeOfDay};
 
 pub const DEFAULT_MISSED_RUN_GRACE_MINUTES: u32 = 15;
 pub const MISSED_RUN_GRACE_MINUTES_MAX: u32 = 24 * 60;
+pub const CRON_EXPR_BYTES_MAX: usize = 256;
+const CRON_FIELD_PARTS_MAX: usize = 64;
 const SEARCH_DAYS_MAX: usize = 366 * 4;
 const SECONDS_PER_MINUTE: i64 = 60;
 
 const _: () = assert!(DEFAULT_MISSED_RUN_GRACE_MINUTES <= MISSED_RUN_GRACE_MINUTES_MAX);
+const _: () = assert!(CRON_EXPR_BYTES_MAX > 0);
+const _: () = assert!(CRON_FIELD_PARTS_MAX > 0);
 const _: () = assert!(SEARCH_DAYS_MAX > 366);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PositiveUnixSecs(i64);
+
+impl PositiveUnixSecs {
+    pub fn new(secs: i64) -> Result<PositiveUnixSecs, String> {
+        if secs <= 0 {
+            return Err("one-shot timestamp must be after 1970-01-01T00:00:00Z".to_owned());
+        }
+        Ok(PositiveUnixSecs(secs))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl Serialize for PositiveUnixSecs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        assert!(self.0 > 0);
+        serializer.serialize_i64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PositiveUnixSecs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = i64::deserialize(deserializer)?;
+        PositiveUnixSecs::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,28 +112,36 @@ pub struct CronField {
 
 impl CronField {
     fn parse(raw: &str, min: u8, max: u8, allow_seven_as_zero: bool) -> Result<CronField, String> {
+        assert!(min <= max);
+        assert!(max < 64);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("cron field is empty".to_owned());
         }
         let wildcard = trimmed == "*";
         let mut mask = 0u64;
+        let mut parts_count = 0usize;
         for part in trimmed.split(',') {
+            parts_count += 1;
+            if parts_count > CRON_FIELD_PARTS_MAX {
+                return Err(format!(
+                    "cron field `{trimmed}` exceeds {CRON_FIELD_PARTS_MAX} elements"
+                ));
+            }
             let part = part.trim();
             if part.is_empty() {
                 return Err(format!("empty list element in cron field `{trimmed}`"));
             }
-            let (base, step) = match part.split_once('/') {
+            let (base, step, has_step) = match part.split_once('/') {
                 Some((left, right)) => {
-                    let step: u8 = right
-                        .parse()
-                        .map_err(|_| format!("invalid cron step `{right}`"))?;
+                    let step = parse_ascii_u8(right)
+                        .map_err(|()| format!("invalid cron step `{right}`"))?;
                     if step == 0 {
                         return Err("cron step must be at least 1".to_owned());
                     }
-                    (left, step)
+                    (left, step, true)
                 }
-                None => (part, 1u8),
+                None => (part, 1u8, false),
             };
             let (start, end) = if base == "*" {
                 (min, max)
@@ -111,19 +154,23 @@ impl CronField {
                 (lo, hi)
             } else {
                 let single = parse_cron_value(base, min, max, allow_seven_as_zero)?;
-                if part.contains('/') {
+                if has_step {
                     (single, max)
                 } else {
                     (single, single)
                 }
             };
             let mut value = start;
+            let mut steps_taken = 0u8;
             while value <= end {
+                steps_taken = steps_taken.saturating_add(1);
+                assert!(steps_taken <= 64);
                 let normalized = if allow_seven_as_zero && value == 7 {
                     0
                 } else {
                     value
                 };
+                assert!(normalized < 64);
                 mask |= 1u64 << normalized;
                 match value.checked_add(step) {
                     Some(next) => value = next,
@@ -134,6 +181,7 @@ impl CronField {
         if mask == 0 {
             return Err(format!("cron field `{trimmed}` matches no values"));
         }
+        assert_ne!(mask, 0);
         Ok(CronField { mask, wildcard })
     }
 
@@ -151,10 +199,24 @@ impl CronField {
     }
 }
 
+fn parse_ascii_u8(raw: &str) -> Result<u8, ()> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    raw.parse::<u8>().map_err(|_| ())
+}
+
+fn parse_ascii_u16(raw: &str) -> Result<u16, ()> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    raw.parse::<u16>().map_err(|_| ())
+}
+
 fn parse_cron_value(raw: &str, min: u8, max: u8, allow_seven_as_zero: bool) -> Result<u8, String> {
-    let parsed: u8 = raw
-        .parse()
-        .map_err(|_| format!("invalid cron number `{raw}`"))?;
+    assert!(min <= max);
+    assert!(max < 64);
+    let parsed = parse_ascii_u8(raw).map_err(|()| format!("invalid cron number `{raw}`"))?;
     let effective_max = if allow_seven_as_zero { 7 } else { max };
     if parsed < min || parsed > effective_max {
         return Err(format!(
@@ -176,7 +238,13 @@ pub struct CronExpr {
 
 impl CronExpr {
     pub fn parse(raw: &str) -> Result<CronExpr, String> {
-        let fields: Vec<&str> = raw.split_whitespace().collect();
+        let trimmed = raw.trim();
+        if trimmed.len() > CRON_EXPR_BYTES_MAX {
+            return Err(format!(
+                "cron expression exceeds {CRON_EXPR_BYTES_MAX} bytes"
+            ));
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
         if fields.len() != 5 {
             return Err(format!(
                 "cron expression must have 5 fields (minute hour dom month dow), got {}",
@@ -188,8 +256,10 @@ impl CronExpr {
         let dom = CronField::parse(fields[2], 1, 31, false)?;
         let month = CronField::parse(fields[3], 1, 12, false)?;
         let dow = CronField::parse(fields[4], 0, 6, true)?;
+        let canonical = fields.join(" ");
+        assert!(canonical.len() <= CRON_EXPR_BYTES_MAX);
         Ok(CronExpr {
-            raw: fields.join(" "),
+            raw: canonical,
             minute,
             hour,
             dom,
@@ -223,6 +293,7 @@ impl CronExpr {
             .div_euclid(SECONDS_PER_MINUTE)
             .checked_add(1)?
             .checked_mul(SECONDS_PER_MINUTE)?;
+        assert!(start_unix > after_unix_secs);
         let start_local = tz::local_at_in_zone(zone, start_unix)?;
         let mut date = start_local.date;
 
@@ -252,6 +323,7 @@ impl CronExpr {
                         if let Some(candidate) = tz::local_to_unix_secs_in_zone(zone, date, time)
                             && candidate > after_unix_secs
                         {
+                            assert!(candidate > after_unix_secs);
                             return Some(candidate);
                         }
                     }
@@ -263,19 +335,74 @@ impl CronExpr {
     }
 }
 
+impl Serialize for CronExpr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for CronExpr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        CronExpr::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+mod option_time_of_day {
+    use super::{Schedule, format_time_of_day};
+    use crate::tz::TimeOfDay;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde with attribute passes field by reference"
+    )]
+    pub fn serialize<S: Serializer>(
+        value: &Option<TimeOfDay>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(time) => serializer.serialize_some(&format_time_of_day(*time)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<TimeOfDay>, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        match raw {
+            Some(text) => Schedule::parse_at_time(&text)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
+}
+
+#[must_use]
+pub fn format_time_of_day(time: TimeOfDay) -> String {
+    format!("{:02}:{:02}", time.hour(), time.minute())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Schedule {
     Preset {
         preset: Preset,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at_time: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_time_of_day"
+        )]
+        at_time: Option<TimeOfDay>,
     },
     Cron {
-        expression: String,
+        expression: CronExpr,
     },
     Once {
-        at_unix_secs: i64,
+        at_unix_secs: PositiveUnixSecs,
     },
 }
 
@@ -288,66 +415,47 @@ impl Schedule {
         if hour_raw.len() != 2 || minute_raw.len() != 2 {
             return Err(format!("time `{trimmed}` must be HH:MM"));
         }
-        let hour: u8 = hour_raw
-            .parse()
-            .map_err(|_| format!("invalid hour in `{trimmed}`"))?;
-        let minute: u8 = minute_raw
-            .parse()
-            .map_err(|_| format!("invalid minute in `{trimmed}`"))?;
+        let hour = parse_ascii_u8(hour_raw).map_err(|()| format!("invalid hour in `{trimmed}`"))?;
+        let minute =
+            parse_ascii_u8(minute_raw).map_err(|()| format!("invalid minute in `{trimmed}`"))?;
         TimeOfDay::new(hour, minute).ok_or_else(|| format!("time `{trimmed}` is out of range"))
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        match self {
-            Schedule::Preset { at_time, .. } => {
-                if let Some(raw) = at_time {
-                    let _ = Self::parse_at_time(raw)?;
-                }
-                Ok(())
-            }
-            Schedule::Cron { expression } => {
-                let _ = CronExpr::parse(expression)?;
-                Ok(())
-            }
-            Schedule::Once { at_unix_secs } => {
-                if *at_unix_secs <= 0 {
-                    return Err("one-shot timestamp must be after 1970-01-01T00:00:00Z".to_owned());
-                }
-                Ok(())
-            }
-        }
     }
 
     pub fn of_api(schedule: Option<api::AutomationSchedule>) -> Result<Schedule, String> {
         let Some(schedule) = schedule else {
             return Err("schedule is required".to_owned());
         };
-        let at_time = schedule
+        let at_time_raw = schedule
             .at_time
             .map(|raw| raw.trim().to_owned())
             .filter(|raw| !raw.is_empty());
-        let parsed = match schedule.kind {
-            Some(api::automation_schedule::Kind::Preset(raw)) => Schedule::Preset {
-                preset: Preset::of_api(raw)?,
-                at_time,
-            },
+        match schedule.kind {
+            Some(api::automation_schedule::Kind::Preset(raw)) => {
+                let preset = Preset::of_api(raw)?;
+                let at_time = at_time_raw
+                    .as_deref()
+                    .map(Self::parse_at_time)
+                    .transpose()?;
+                Ok(Schedule::Preset { preset, at_time })
+            }
             Some(api::automation_schedule::Kind::Cron(raw)) => {
-                let expr = CronExpr::parse(&raw)?;
-                Schedule::Cron {
-                    expression: expr.as_str().to_owned(),
+                if at_time_raw.is_some() {
+                    return Err("at_time is only valid for preset schedules".to_owned());
                 }
+                let expression = CronExpr::parse(&raw)?;
+                Ok(Schedule::Cron { expression })
             }
             Some(api::automation_schedule::Kind::Once(ts)) => {
+                if at_time_raw.is_some() {
+                    return Err("at_time is only valid for preset schedules".to_owned());
+                }
                 let at = SystemTime::try_from(ts)
                     .map_err(|_| "invalid one-shot timestamp".to_owned())?;
-                Schedule::Once {
-                    at_unix_secs: tz::system_time_to_unix_secs(at),
-                }
+                let at_unix_secs = PositiveUnixSecs::new(tz::system_time_to_unix_secs(at))?;
+                Ok(Schedule::Once { at_unix_secs })
             }
-            None => return Err("schedule must specify preset, cron, or once".to_owned()),
-        };
-        parsed.validate()?;
-        Ok(parsed)
+            None => Err("schedule must specify preset, cron, or once".to_owned()),
+        }
     }
 
     #[must_use]
@@ -357,15 +465,17 @@ impl Schedule {
                 kind: Some(api::automation_schedule::Kind::Preset(
                     preset.to_api().into(),
                 )),
-                at_time: at_time.clone(),
+                at_time: at_time.map(format_time_of_day),
             },
             Schedule::Cron { expression } => api::AutomationSchedule {
-                kind: Some(api::automation_schedule::Kind::Cron(expression.clone())),
+                kind: Some(api::automation_schedule::Kind::Cron(
+                    expression.as_str().to_owned(),
+                )),
                 at_time: None,
             },
             Schedule::Once { at_unix_secs } => api::AutomationSchedule {
                 kind: Some(api::automation_schedule::Kind::Once(
-                    prost_types::Timestamp::from(tz::unix_secs_to_system_time(*at_unix_secs)),
+                    prost_types::Timestamp::from(tz::unix_secs_to_system_time(at_unix_secs.get())),
                 )),
                 at_time: None,
             },
@@ -376,12 +486,12 @@ impl Schedule {
     pub fn label(&self) -> String {
         match self {
             Schedule::Preset { preset, at_time } => match at_time {
-                Some(at) => format!("{}@{at}", preset.as_str()),
+                Some(at) => format!("{}@{}", preset.as_str(), format_time_of_day(*at)),
                 None => preset.as_str().to_owned(),
             },
-            Schedule::Cron { expression } => expression.clone(),
+            Schedule::Cron { expression } => expression.as_str().to_owned(),
             Schedule::Once { at_unix_secs } => {
-                let local = LocalDateTime::from_unix_with_offset(*at_unix_secs, 0);
+                let local = LocalDateTime::from_unix_with_offset(at_unix_secs.get(), 0);
                 format!(
                     "once {:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
                     local.date.year(),
@@ -400,20 +510,18 @@ impl Schedule {
         let after_secs = tz::system_time_to_unix_secs(after);
         let next_secs = match self {
             Schedule::Preset { preset, at_time } => {
-                let parsed_at = at_time.as_deref().and_then(|s| Self::parse_at_time(s).ok());
-                preset.to_cron(parsed_at).next_after(zone, after_secs)?
+                preset.to_cron(*at_time).next_after(zone, after_secs)?
             }
-            Schedule::Cron { expression } => CronExpr::parse(expression)
-                .ok()?
-                .next_after(zone, after_secs)?,
+            Schedule::Cron { expression } => expression.next_after(zone, after_secs)?,
             Schedule::Once { at_unix_secs } => {
-                if *at_unix_secs > after_secs {
-                    *at_unix_secs
+                if at_unix_secs.get() > after_secs {
+                    at_unix_secs.get()
                 } else {
                     return None;
                 }
             }
         };
+        assert!(next_secs > after_secs);
         Some(tz::unix_secs_to_system_time(next_secs))
     }
 }
@@ -445,6 +553,7 @@ pub fn evaluate_due(
     grace_minutes: u32,
     now: SystemTime,
 ) -> DueDecision {
+    assert!(grace_minutes <= MISSED_RUN_GRACE_MINUTES_MAX);
     let Some(scheduled_for) = next_run_at else {
         return DueDecision::NotDue;
     };
@@ -468,6 +577,9 @@ pub fn evaluate_due(
 
 pub fn parse_rfc3339_timestamp(raw: &str) -> Result<SystemTime, String> {
     let trimmed = raw.trim();
+    if !trimmed.is_ascii() {
+        return Err(format!("invalid RFC 3339 timestamp `{trimmed}`"));
+    }
     if let Some(ts) = lune_protocol::telemetry::parse_rfc3339_utc(trimmed) {
         return Ok(ts);
     }
@@ -475,30 +587,29 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Result<SystemTime, String> {
     if bytes.len() < 20 {
         return Err(format!("invalid RFC 3339 timestamp `{trimmed}`"));
     }
-    let date_sep = bytes.get(10).copied();
-    if !matches!(date_sep, Some(b'T' | b't' | b' ')) {
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return Err(format!("invalid RFC 3339 timestamp `{trimmed}`"));
     }
-    let year: i32 = trimmed[0..4]
-        .parse()
-        .map_err(|_| format!("invalid year in `{trimmed}`"))?;
-    let month: u8 = trimmed[5..7]
-        .parse()
-        .map_err(|_| format!("invalid month in `{trimmed}`"))?;
-    let day: u8 = trimmed[8..10]
-        .parse()
-        .map_err(|_| format!("invalid day in `{trimmed}`"))?;
+    let year_u16 =
+        parse_ascii_u16(&trimmed[0..4]).map_err(|()| format!("invalid year in `{trimmed}`"))?;
+    let year = i32::from(year_u16);
+    let month =
+        parse_ascii_u8(&trimmed[5..7]).map_err(|()| format!("invalid month in `{trimmed}`"))?;
+    let day =
+        parse_ascii_u8(&trimmed[8..10]).map_err(|()| format!("invalid day in `{trimmed}`"))?;
     let date =
         LocalDate::new(year, month, day).ok_or_else(|| format!("invalid date in `{trimmed}`"))?;
-    let hour: u8 = trimmed[11..13]
-        .parse()
-        .map_err(|_| format!("invalid hour in `{trimmed}`"))?;
-    let minute: u8 = trimmed[14..16]
-        .parse()
-        .map_err(|_| format!("invalid minute in `{trimmed}`"))?;
-    let second: u8 = trimmed[17..19]
-        .parse()
-        .map_err(|_| format!("invalid second in `{trimmed}`"))?;
+    let hour =
+        parse_ascii_u8(&trimmed[11..13]).map_err(|()| format!("invalid hour in `{trimmed}`"))?;
+    let minute =
+        parse_ascii_u8(&trimmed[14..16]).map_err(|()| format!("invalid minute in `{trimmed}`"))?;
+    let second =
+        parse_ascii_u8(&trimmed[17..19]).map_err(|()| format!("invalid second in `{trimmed}`"))?;
     let time =
         TimeOfDay::new(hour, minute).ok_or_else(|| format!("invalid time in `{trimmed}`"))?;
     if second >= 60 {
@@ -521,16 +632,14 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Result<SystemTime, String> {
         if &rest[3..4] != ":" {
             return Err(format!("invalid timezone offset in `{trimmed}`"));
         }
-        let off_h: i64 = rest[1..3]
-            .parse()
-            .map_err(|_| format!("invalid offset hour in `{trimmed}`"))?;
-        let off_m: i64 = rest[4..6]
-            .parse()
-            .map_err(|_| format!("invalid offset minute in `{trimmed}`"))?;
+        let off_h = parse_ascii_u8(&rest[1..3])
+            .map_err(|()| format!("invalid offset hour in `{trimmed}`"))?;
+        let off_m = parse_ascii_u8(&rest[4..6])
+            .map_err(|()| format!("invalid offset minute in `{trimmed}`"))?;
         if off_h > 23 || off_m > 59 {
             return Err(format!("offset out of range in `{trimmed}`"));
         }
-        sign * (off_h * 3600 + off_m * 60)
+        sign * (i64::from(off_h) * 3600 + i64::from(off_m) * 60)
     } else {
         return Err(format!("missing or invalid timezone offset in `{trimmed}`"));
     };
@@ -540,7 +649,14 @@ pub fn parse_rfc3339_timestamp(raw: &str) -> Result<SystemTime, String> {
         .and_then(|d| d.checked_add(time.seconds_since_midnight()))
         .and_then(|d| d.checked_add(i64::from(second)))
         .ok_or_else(|| format!("timestamp overflow in `{trimmed}`"))?;
-    let unix_secs = local_secs.saturating_sub(offset_secs);
+    let unix_secs = local_secs
+        .checked_sub(offset_secs)
+        .ok_or_else(|| format!("timestamp overflow in `{trimmed}`"))?;
+    if unix_secs <= 0 {
+        return Err(format!(
+            "timestamp `{trimmed}` must be after 1970-01-01T00:00:00Z"
+        ));
+    }
     Ok(tz::unix_secs_to_system_time(unix_secs))
 }
 
@@ -575,13 +691,16 @@ mod tests {
         assert!(CronExpr::parse("60 9 * * *").is_err());
         assert!(CronExpr::parse("*/0 9 * * *").is_err());
         assert!(CronExpr::parse("0 17-9 * * *").is_err());
+        assert!(CronExpr::parse("+0 9 * * *").is_err());
+        let oversized = format!("{} * * * *", "0,".repeat(CRON_FIELD_PARTS_MAX + 5));
+        assert!(CronExpr::parse(&oversized).is_err());
     }
 
     #[test]
     fn evaluates_presets_and_weekdays_accurately() {
         let weekdays = Schedule::Preset {
             preset: Preset::Weekdays,
-            at_time: Some("09:00".to_owned()),
+            at_time: Some(TimeOfDay::new(9, 0).unwrap()),
         };
         let friday_after = utc_time(2026, 3, 6, 9, 5, 0);
         let next = weekdays.next_run_after("UTC", friday_after).unwrap();
@@ -589,7 +708,7 @@ mod tests {
 
         let hourly = Schedule::Preset {
             preset: Preset::Hourly,
-            at_time: Some("00:30".to_owned()),
+            at_time: Some(TimeOfDay::new(0, 30).unwrap()),
         };
         let next_hourly = hourly
             .next_run_after("UTC", utc_time(2026, 3, 6, 10, 10, 0))
@@ -601,7 +720,7 @@ mod tests {
     fn handles_dst_spring_forward_and_fall_back_with_shared_tz() {
         let ny = "EST5EDT,M3.2.0,M11.1.0";
         let spring_gap = Schedule::Cron {
-            expression: "30 2 * * *".to_owned(),
+            expression: CronExpr::parse("30 2 * * *").unwrap(),
         };
         let before_spring = utc_time(2026, 3, 8, 6, 0, 0);
         let next = spring_gap.next_run_after(ny, before_spring).unwrap();
@@ -609,7 +728,7 @@ mod tests {
 
         let morning = Schedule::Preset {
             preset: Preset::Daily,
-            at_time: Some("09:00".to_owned()),
+            at_time: Some(TimeOfDay::new(9, 0).unwrap()),
         };
         let before_spring_morning = utc_time(2026, 3, 8, 6, 0, 0);
         let spring_9am = morning.next_run_after(ny, before_spring_morning).unwrap();
@@ -624,7 +743,7 @@ mod tests {
     fn evaluates_missed_run_grace_window() {
         let daily = Schedule::Preset {
             preset: Preset::Daily,
-            at_time: Some("09:00".to_owned()),
+            at_time: Some(TimeOfDay::new(9, 0).unwrap()),
         };
         let due = utc_time(2026, 3, 10, 9, 0, 0);
 
@@ -669,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_rfc3339_timestamps_with_utc_and_offsets() {
+    fn parses_rfc3339_timestamps_with_utc_and_offsets_and_rejects_malformed() {
         assert_eq!(
             parse_rfc3339_timestamp("2026-06-01T12:30:00Z").unwrap(),
             utc_time(2026, 6, 1, 12, 30, 0)
@@ -679,5 +798,28 @@ mod tests {
             utc_time(2026, 6, 1, 12, 30, 0)
         );
         assert!(parse_rfc3339_timestamp("not-a-timestamp").is_err());
+        assert!(parse_rfc3339_timestamp("2026X06Y01T12Z30W00Z").is_err());
+        assert!(parse_rfc3339_timestamp("2026-é-01T12:00:00Z").is_err());
+        assert!(parse_rfc3339_timestamp("🎉🎉🎉🎉🎉T12:00:00Z").is_err());
+        assert!(parse_rfc3339_timestamp("+026-06-01T12:30:00Z").is_err());
+        assert!(parse_rfc3339_timestamp("1969-12-31T23:59:59Z").is_err());
+        assert!(Schedule::parse_at_time("+9:00").is_err());
+    }
+
+    #[test]
+    fn rejects_at_time_on_non_preset_schedules() {
+        let bad_cron = api::AutomationSchedule {
+            kind: Some(api::automation_schedule::Kind::Cron("0 9 * * *".to_owned())),
+            at_time: Some("09:00".to_owned()),
+        };
+        assert!(Schedule::of_api(Some(bad_cron)).is_err());
+
+        let bad_once = api::AutomationSchedule {
+            kind: Some(api::automation_schedule::Kind::Once(
+                prost_types::Timestamp::from(utc_time(2026, 7, 1, 10, 0, 0)),
+            )),
+            at_time: Some("09:00".to_owned()),
+        };
+        assert!(Schedule::of_api(Some(bad_once)).is_err());
     }
 }

@@ -283,7 +283,10 @@ pub fn offset_secs_for_zone(zone: &str, unix_secs: i64) -> Option<i64> {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
         return Some(local_offset_secs(unix_secs));
     }
-    offset_from_tz_env(trimmed, unix_secs)
+    if !is_safe_zone_name(trimmed) {
+        return None;
+    }
+    offset_from_zone_name(trimmed, unix_secs)
 }
 
 #[must_use]
@@ -293,6 +296,9 @@ pub fn local_at_in_zone(zone: &str, unix_secs: i64) -> Option<LocalDateTime> {
 }
 
 pub fn validate_zone(zone: &str) -> Result<(), String> {
+    if zone.chars().any(char::is_control) {
+        return Err(format!("invalid timezone `{zone}`"));
+    }
     let trimmed = zone.trim();
     if trimmed.is_empty() {
         return Err("timezone is blank".to_owned());
@@ -300,12 +306,22 @@ pub fn validate_zone(zone: &str) -> Result<(), String> {
     if trimmed.len() > POSIX_TZ_BYTES_MAX {
         return Err(format!("timezone exceeds {POSIX_TZ_BYTES_MAX} bytes"));
     }
-    if trimmed.contains('\0') || trimmed.contains("..") {
+    if !is_safe_zone_name(trimmed) {
         return Err(format!("invalid timezone `{trimmed}`"));
     }
     offset_secs_for_zone(trimmed, 0)
         .map(|_| ())
         .ok_or_else(|| format!("unknown timezone `{trimmed}`"))
+}
+
+fn is_safe_zone_name(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.len() <= POSIX_TZ_BYTES_MAX
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with(':')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.chars().any(char::is_control)
 }
 
 #[must_use]
@@ -328,7 +344,34 @@ pub fn local_to_unix_secs_in_zone(zone: &str, date: LocalDate, time: TimeOfDay) 
             best = Some(best.map_or(candidate, |prev| prev.min(candidate)));
         }
     }
+    if let Some(chosen) = best {
+        let verified_offset = offset_secs_for_zone(zone, chosen).expect("zone offset exists");
+        let verified = LocalDateTime::from_unix_with_offset(chosen, verified_offset);
+        assert_eq!(verified.date, date);
+        assert_eq!(verified.time, time);
+    }
     best
+}
+
+fn offset_from_zone_name(tz: &str, unix_secs: i64) -> Option<i64> {
+    assert!(is_safe_zone_name(tz));
+    if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
+        return Some(0);
+    }
+    if let Some(offset) = parse_posix_tz_offset(tz, unix_secs) {
+        return Some(offset);
+    }
+    let candidates = [
+        env::var_os("TZDIR").map(|dir| PathBuf::from(dir).join(tz)),
+        Some(PathBuf::from("/usr/share/zoneinfo").join(tz)),
+        Some(PathBuf::from("/etc/zoneinfo").join(tz)),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(offset) = offset_from_tzif_file(&candidate, unix_secs) {
+            return Some(offset);
+        }
+    }
+    None
 }
 
 fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
@@ -1201,5 +1244,32 @@ mod tests {
             offset_from_tzif_file_with_cache(&cache, &path, ts),
             (Some(-4 * 3600), true)
         );
+    }
+
+    #[test]
+    fn validate_zone_rejects_arbitrary_paths_and_accepts_named_zones() {
+        assert!(validate_zone("local").is_ok());
+        assert!(validate_zone("UTC").is_ok());
+        assert!(validate_zone("GMT").is_ok());
+        assert!(validate_zone("EST5EDT,M3.2.0,M11.1.0").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "/etc/localtime",
+            ":/etc/localtime",
+            ":UTC",
+            "../etc/localtime",
+            "America\\New_York",
+            "UTC\n",
+            "UTC\0",
+        ] {
+            assert!(validate_zone(bad).is_err(), "accepted bad zone {bad:?}");
+            if !bad.trim().is_empty() && !bad.chars().any(char::is_control) {
+                assert_eq!(offset_secs_for_zone(bad, 0), None);
+            }
+        }
+        assert_eq!(offset_secs_for_zone("UT\nC", 0), None);
+        assert_eq!(offset_secs_for_zone("UTC\0", 0), None);
     }
 }

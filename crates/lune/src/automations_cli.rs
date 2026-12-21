@@ -5,13 +5,15 @@ use std::time::{Duration, SystemTime};
 use clap::{Subcommand, ValueEnum};
 use lune_domain::agent::{Effort, LaunchOptions, ModelName};
 use luned::api::{
-    self, AutomationJob, AutomationRun, AutomationRunStatus, AutomationSchedule,
-    AutomationSessionMode, CreateAutomationRequest, ListAutomationRunsRequest,
-    ListAutomationsRequest, On, RemoveAutomationRequest, RunAutomationNowRequest,
-    ShowAutomationRequest, UpdateAutomationRequest,
+    AutomationJob, AutomationRun, AutomationRunStatus, AutomationSchedule, AutomationSessionMode,
+    CreateAutomationRequest, ListAutomationRunsRequest, ListAutomationsRequest, On,
+    RemoveAutomationRequest, RunAutomationNowRequest, ShowAutomationRequest,
+    UpdateAutomationRequest,
 };
-use luned::automations::schedule::{Preset, Schedule, parse_rfc3339_timestamp};
-use luned::{Answer, Destination, log};
+use luned::automations::schedule::{
+    CronExpr, PositiveUnixSecs, Preset, Schedule, parse_rfc3339_timestamp,
+};
+use luned::{Answer, Destination, log, tz};
 
 use crate::daemon;
 use crate::start::{StartHarness, StartPermissionMode};
@@ -341,24 +343,26 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             extra_agent_args,
             on,
         } => {
-            let schedule = match build_schedule(preset, cron, once, at) {
-                Ok(Some(schedule)) => schedule,
-                Ok(None) => {
-                    eprintln!(
-                        "lune: automations create: specify one of --preset, --cron, or --once"
-                    );
-                    return ExitCode::FAILURE;
-                }
-                Err(why) => {
-                    eprintln!("lune: automations create: {why}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let schedule =
+                match build_schedule(preset, cron.as_deref(), once.as_deref(), at.as_deref()) {
+                    Ok(Some(schedule)) => schedule,
+                    Ok(None) => {
+                        eprintln!(
+                            "lune: automations create: specify one of --preset, --cron, or --once"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(why) => {
+                        eprintln!("lune: automations create: {why}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let launch = LaunchOptions {
                 effort,
                 model,
                 permission_mode: permission_mode.map(StartPermissionMode::into_mode),
             };
+            let project = resolve_local_project(&project, on.as_ref(), folder);
             let request = CreateAutomationRequest {
                 on: on_of(on),
                 name,
@@ -480,13 +484,14 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             clear_extra_agent_args,
             on,
         } => {
-            let schedule = match build_schedule(preset, cron, once, at) {
-                Ok(schedule) => schedule,
-                Err(why) => {
-                    eprintln!("lune: automations edit: {why}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let schedule =
+                match build_schedule(preset, cron.as_deref(), once.as_deref(), at.as_deref()) {
+                    Ok(schedule) => schedule,
+                    Err(why) => {
+                        eprintln!("lune: automations edit: {why}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let session_mode = if reuse_session {
                 Some(AutomationSessionMode::Reuse.into())
             } else if fresh_session {
@@ -506,6 +511,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 None
             };
             let replace_extra_agent_args = clear_extra_agent_args || !extra_agent_args.is_empty();
+            let project = project.map(|raw| resolve_local_project(&raw, on.as_ref(), folder));
             let request = UpdateAutomationRequest {
                 on: on_of(on),
                 target,
@@ -668,33 +674,48 @@ fn on_of(destination: Option<Destination>) -> Option<On> {
     })
 }
 
+fn resolve_local_project(raw: &str, on: Option<&Destination>, folder: &Path) -> String {
+    if on.is_some() {
+        return raw.to_owned();
+    }
+    let trimmed = raw.trim();
+    let looks_relative = trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../");
+    if !looks_relative {
+        return raw.to_owned();
+    }
+    let joined = folder.join(trimmed);
+    let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+    resolved.display().to_string()
+}
+
 pub fn build_schedule(
     preset: Option<CliPreset>,
-    cron: Option<String>,
-    once: Option<String>,
-    at: Option<String>,
+    cron: Option<&str>,
+    once: Option<&str>,
+    at: Option<&str>,
 ) -> Result<Option<AutomationSchedule>, String> {
     if let Some(preset) = preset {
+        let at_time = at.map(Schedule::parse_at_time).transpose()?;
         let schedule = Schedule::Preset {
             preset: preset.into_preset(),
-            at_time: at,
+            at_time,
         };
-        schedule.validate()?;
         return Ok(Some(schedule.to_api()));
     }
     if let Some(expression) = cron {
-        let schedule = Schedule::Cron { expression };
-        schedule.validate()?;
+        let schedule = Schedule::Cron {
+            expression: CronExpr::parse(expression)?,
+        };
         return Ok(Some(schedule.to_api()));
     }
     if let Some(raw) = once {
-        let at = parse_rfc3339_timestamp(&raw)?;
-        return Ok(Some(AutomationSchedule {
-            kind: Some(api::automation_schedule::Kind::Once(
-                prost_types::Timestamp::from(at),
-            )),
-            at_time: None,
-        }));
+        let at = parse_rfc3339_timestamp(raw)?;
+        let at_unix_secs = PositiveUnixSecs::new(tz::system_time_to_unix_secs(at))?;
+        let schedule = Schedule::Once { at_unix_secs };
+        return Ok(Some(schedule.to_api()));
     }
     if at.is_some() {
         return Err("--at requires --preset".to_owned());
@@ -799,20 +820,16 @@ pub fn run_status_label(raw: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luned::api;
 
     #[test]
     fn builds_preset_cron_and_once_schedules() {
-        let preset = build_schedule(
-            Some(CliPreset::Weekdays),
-            None,
-            None,
-            Some("09:00".to_owned()),
-        )
-        .unwrap()
-        .unwrap();
+        let preset = build_schedule(Some(CliPreset::Weekdays), None, None, Some("09:00"))
+            .unwrap()
+            .unwrap();
         assert_eq!(preset.at_time.as_deref(), Some("09:00"));
 
-        let cron = build_schedule(None, Some("*/15 * * * *".to_owned()), None, None)
+        let cron = build_schedule(None, Some("*/15 * * * *"), None, None)
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -820,7 +837,7 @@ mod tests {
             Some(api::automation_schedule::Kind::Cron(_))
         ));
 
-        let once = build_schedule(None, None, Some("2026-07-01T10:00:00Z".to_owned()), None)
+        let once = build_schedule(None, None, Some("2026-07-01T10:00:00Z"), None)
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -828,6 +845,6 @@ mod tests {
             Some(api::automation_schedule::Kind::Once(_))
         ));
 
-        assert!(build_schedule(None, None, None, Some("09:00".to_owned())).is_err());
+        assert!(build_schedule(None, None, None, Some("09:00")).is_err());
     }
 }

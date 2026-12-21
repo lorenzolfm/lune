@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lune_domain::agent::{Effort, Harness, LaunchOptions, ModelName, PermissionMode};
+use lune_domain::agent::{Harness, LaunchOptions};
 use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::api;
 use crate::state;
+use crate::tz;
 
-use super::schedule::Schedule;
+use super::schedule::{MISSED_RUN_GRACE_MINUTES_MAX, Schedule};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,8 +56,17 @@ pub const SUMMARY_BYTES_MAX: usize = 4 * 1024;
 pub const ERROR_BYTES_MAX: usize = 1024;
 pub const JOBS_BYTES_MAX: usize = 512 * 1024;
 pub const RUNS_BYTES_MAX: usize = 4 * 1024 * 1024;
+pub const NAME_BYTES_MAX: usize = 128;
+pub const PROJECT_BYTES_MAX: usize = 1024;
+pub const PROMPT_BYTES_MAX: usize = 32 * 1024;
+pub const PRECHECK_BYTES_MAX: usize = 4 * 1024;
+pub const EXTRA_ARGS_MAX: usize = 32;
+pub const EXTRA_ARG_BYTES_MAX: usize = 512;
+pub const DEFAULT_PRECHECK_TIMEOUT_SECS: u32 = 30;
+pub const PRECHECK_TIMEOUT_SECS_MAX: u32 = 300;
 
 const STORE_VERSION: u32 = 1;
+const RUN_EVICTIONS_MAX: usize = JOBS_MAX * RUNS_PER_JOB_MAX;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +74,10 @@ const _: () = assert!(JOBS_MAX > 0);
 const _: () = assert!(RUNS_PER_JOB_MAX > 0);
 const _: () = assert!(JOBS_BYTES_MAX > 0);
 const _: () = assert!(RUNS_BYTES_MAX > 0);
+const _: () = assert!(DEFAULT_PRECHECK_TIMEOUT_SECS > 0);
+const _: () = assert!(DEFAULT_PRECHECK_TIMEOUT_SECS <= PRECHECK_TIMEOUT_SECS_MAX);
+const _: () = assert!(EXTRA_ARGS_MAX > 0);
+const _: () = assert!(EXTRA_ARG_BYTES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +103,23 @@ impl SessionMode {
         match self {
             SessionMode::Fresh => api::AutomationSessionMode::Fresh,
             SessionMode::Reuse => api::AutomationSessionMode::Reuse,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTrigger {
+    Scheduled,
+    Manual,
+}
+
+impl RunTrigger {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RunTrigger::Scheduled => "scheduled",
+            RunTrigger::Manual => "manual",
         }
     }
 }
@@ -134,46 +165,6 @@ impl RunStatus {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoredLaunchOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<String>,
-}
-
-impl StoredLaunchOptions {
-    #[must_use]
-    pub fn of_domain(options: &LaunchOptions) -> StoredLaunchOptions {
-        StoredLaunchOptions {
-            effort: options.effort.map(|e| e.as_str().to_owned()),
-            model: options.model.as_ref().map(|m| m.as_str().to_owned()),
-            permission_mode: options.permission_mode.map(|p| p.as_str().to_owned()),
-        }
-    }
-
-    #[must_use]
-    pub fn to_domain(&self) -> LaunchOptions {
-        LaunchOptions {
-            effort: self
-                .effort
-                .as_deref()
-                .and_then(|s| s.parse::<Effort>().ok()),
-            model: self
-                .model
-                .as_deref()
-                .and_then(|s| s.parse::<ModelName>().ok()),
-            permission_mode: self
-                .permission_mode
-                .as_deref()
-                .and_then(|s| s.parse::<PermissionMode>().ok()),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredJob {
@@ -196,7 +187,7 @@ pub struct StoredJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<StoredHarness>,
     #[serde(default)]
-    pub launch_options: StoredLaunchOptions,
+    pub launch_options: LaunchOptions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_agent_args: Vec<String>,
     pub created_at_millis: u64,
@@ -218,6 +209,11 @@ impl StoredJob {
     }
 
     #[must_use]
+    pub fn effective_harness(&self) -> Harness {
+        self.harness().unwrap_or(Harness::ClaudeCode)
+    }
+
+    #[must_use]
     pub fn next_run_at(&self) -> Option<SystemTime> {
         self.next_run_at_millis.map(millis_to_time)
     }
@@ -227,9 +223,91 @@ impl StoredJob {
         self.last_run_at_millis.map(millis_to_time)
     }
 
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() || self.id.trim() != self.id {
+            return Err("automation id is invalid".to_owned());
+        }
+        if self.name.trim().is_empty()
+            || self.name.trim() != self.name
+            || self.name.len() > NAME_BYTES_MAX
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(format!("automation `{}` has invalid name", self.id));
+        }
+        if self.project.trim().is_empty() || self.project.len() > PROJECT_BYTES_MAX {
+            return Err(format!("automation `{}` has invalid project", self.id));
+        }
+        if self.prompt.trim().is_empty() || self.prompt.len() > PROMPT_BYTES_MAX {
+            return Err(format!("automation `{}` has invalid prompt", self.id));
+        }
+        tz::validate_zone(&self.timezone)?;
+        if let Some(precheck) = &self.precheck
+            && (precheck.trim().is_empty() || precheck.len() > PRECHECK_BYTES_MAX)
+        {
+            return Err(format!("automation `{}` has invalid precheck", self.id));
+        }
+        if self.precheck_timeout_secs == 0 || self.precheck_timeout_secs > PRECHECK_TIMEOUT_SECS_MAX
+        {
+            return Err(format!(
+                "automation `{}` has invalid precheck_timeout_secs",
+                self.id
+            ));
+        }
+        if self.missed_run_grace_minutes > MISSED_RUN_GRACE_MINUTES_MAX {
+            return Err(format!(
+                "automation `{}` has invalid missed_run_grace_minutes",
+                self.id
+            ));
+        }
+        validate_extra_agent_args(&self.extra_agent_args)?;
+        self.launch_options
+            .validate(self.effective_harness())
+            .map_err(|why| format!("automation `{}` launch_options: {why}", self.id))?;
+        if self.paused && self.next_run_at_millis.is_some() {
+            return Err(format!(
+                "paused automation `{}` must not have next_run_at_millis",
+                self.id
+            ));
+        }
+        if self.session_mode == SessionMode::Fresh && self.session_id.is_some() {
+            return Err(format!(
+                "fresh-session automation `{}` must not carry session_id",
+                self.id
+            ));
+        }
+        if self.updated_at_millis < self.created_at_millis {
+            return Err(format!(
+                "automation `{}` updated_at precedes created_at",
+                self.id
+            ));
+        }
+        if self.last_run_status == RunStatus::Running {
+            return Err(format!(
+                "stored automation `{}` must not persist running status",
+                self.id
+            ));
+        }
+        if self.last_run_at_millis.is_some() != (self.last_run_status != RunStatus::Unspecified) {
+            return Err(format!(
+                "automation `{}` last_run_at and last_run_status disagree",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn to_api(&self) -> api::AutomationJob {
-        let launch = self.launch_options.to_domain();
+        self.to_api_with_running(false)
+    }
+
+    #[must_use]
+    pub fn to_api_with_running(&self, in_flight: bool) -> api::AutomationJob {
+        let status = if in_flight {
+            RunStatus::Running
+        } else {
+            self.last_run_status
+        };
         api::AutomationJob {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -244,7 +322,7 @@ impl StoredJob {
             paused: self.paused,
             quiet: self.quiet,
             harness: self.harness().map(|h| h.to_api().into()),
-            launch_options: launch.to_api(),
+            launch_options: self.launch_options.to_api(),
             extra_agent_args: self.extra_agent_args.clone(),
             created_at: Some(prost_types::Timestamp::from(millis_to_time(
                 self.created_at_millis,
@@ -254,10 +332,32 @@ impl StoredJob {
             ))),
             next_run_at: self.next_run_at().map(prost_types::Timestamp::from),
             last_run_at: self.last_run_at().map(prost_types::Timestamp::from),
-            last_run_status: self.last_run_status.to_api().into(),
+            last_run_status: status.to_api().into(),
             session_id: self.session_id.clone(),
         }
     }
+}
+
+pub fn validate_extra_agent_args(args: &[String]) -> Result<(), String> {
+    if args.len() > EXTRA_ARGS_MAX {
+        return Err(format!(
+            "extra_agent_args may have at most {EXTRA_ARGS_MAX} entries"
+        ));
+    }
+    for arg in args {
+        if arg.is_empty() {
+            return Err("extra_agent_args entries must not be empty".to_owned());
+        }
+        if arg.len() > EXTRA_ARG_BYTES_MAX {
+            return Err(format!(
+                "extra_agent_args entry exceeds {EXTRA_ARG_BYTES_MAX} bytes"
+            ));
+        }
+        if arg.contains('\0') {
+            return Err("extra_agent_args entries must not contain NUL bytes".to_owned());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,7 +366,7 @@ pub struct StoredRun {
     pub id: String,
     pub job_id: String,
     pub job_name: String,
-    pub trigger: String,
+    pub trigger: RunTrigger,
     pub status: RunStatus,
     pub started_at_millis: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,13 +380,55 @@ pub struct StoredRun {
 }
 
 impl StoredRun {
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.id.trim().is_empty()
+            || self.job_id.trim().is_empty()
+            || self.job_name.trim().is_empty()
+        {
+            return Err("stored run has blank identifier".to_owned());
+        }
+        if self.status == RunStatus::Unspecified || self.status == RunStatus::Running {
+            return Err(format!(
+                "stored run `{}` has non-terminal status `{}`",
+                self.id,
+                self.status.as_str()
+            ));
+        }
+        let Some(finished_at_millis) = self.finished_at_millis else {
+            return Err(format!("stored run `{}` is missing finished_at", self.id));
+        };
+        if finished_at_millis < self.started_at_millis {
+            return Err(format!(
+                "stored run `{}` finished_at precedes started_at",
+                self.id
+            ));
+        }
+        if self.precheck_exit_code.is_some() && self.status != RunStatus::SkippedPrecheck {
+            return Err(format!(
+                "stored run `{}` carries precheck_exit_code without skipped_precheck status",
+                self.id
+            ));
+        }
+        if let Some(summary) = &self.summary
+            && summary.len() > SUMMARY_BYTES_MAX
+        {
+            return Err(format!("stored run `{}` summary exceeds cap", self.id));
+        }
+        if let Some(error) = &self.error
+            && error.len() > ERROR_BYTES_MAX
+        {
+            return Err(format!("stored run `{}` error exceeds cap", self.id));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn to_api(&self) -> api::AutomationRun {
         api::AutomationRun {
             id: self.id.clone(),
             job_id: self.job_id.clone(),
             job_name: self.job_name.clone(),
-            trigger: self.trigger.clone(),
+            trigger: self.trigger.as_str().to_owned(),
             status: self.status.to_api().into(),
             started_at: Some(prost_types::Timestamp::from(millis_to_time(
                 self.started_at_millis,
@@ -383,13 +525,16 @@ impl AutomationStore {
                 BTreeMap::new()
             }
         };
-        let runs = match load_runs(&runs_path) {
+        let mut runs = match load_runs(&runs_path) {
             Ok(runs) => runs,
             Err(why) => {
                 warnings.push(why);
                 BTreeMap::new()
             }
         };
+        runs.retain(|job_id, queue| jobs.contains_key(job_id) && !queue.is_empty());
+        assert!(jobs.len() <= JOBS_MAX);
+        assert!(runs.len() <= JOBS_MAX);
         let warning = if warnings.is_empty() {
             None
         } else {
@@ -438,11 +583,15 @@ impl AutomationStore {
     }
 
     pub fn push_run(&mut self, run: StoredRun) {
+        assert_eq!(run.validate_invariants(), Ok(()));
+        assert!(self.jobs.contains_key(&run.job_id));
         let queue = self.runs.entry(run.job_id.clone()).or_default();
         queue.push_front(run);
         while queue.len() > RUNS_PER_JOB_MAX {
             let _ = queue.pop_back();
         }
+        assert!(queue.len() <= RUNS_PER_JOB_MAX);
+        assert!(self.runs.len() <= JOBS_MAX);
     }
 
     pub fn remove_runs(&mut self, job_id: &str) {
@@ -451,6 +600,10 @@ impl AutomationStore {
 
     pub fn save_jobs(&self) -> Result<(), String> {
         assert!(self.jobs.len() <= JOBS_MAX);
+        for (key, job) in &self.jobs {
+            assert_eq!(key, &job.id);
+            assert_eq!(job.validate_invariants(), Ok(()));
+        }
         let StoreBacking::Disk { jobs_path, .. } = &self.backing else {
             return Ok(());
         };
@@ -466,22 +619,67 @@ impl AutomationStore {
         write_atomic(jobs_path, &bytes)
     }
 
-    pub fn save_runs(&self) -> Result<(), String> {
+    pub fn save_runs(&mut self) -> Result<(), String> {
+        assert!(self.runs.len() <= JOBS_MAX);
+        for (key, queue) in &self.runs {
+            assert!(queue.len() <= RUNS_PER_JOB_MAX);
+            for run in queue {
+                assert_eq!(key, &run.job_id);
+                assert_eq!(run.validate_invariants(), Ok(()));
+            }
+        }
         let StoreBacking::Disk { runs_path, .. } = &self.backing else {
             return Ok(());
         };
+        let runs_path = runs_path.clone();
+        let mut bytes = self.serialize_runs()?;
+        if bytes.len() > RUNS_BYTES_MAX {
+            for _ in 0..RUN_EVICTIONS_MAX {
+                if !self.evict_oldest_run() {
+                    break;
+                }
+                bytes = self.serialize_runs()?;
+                if bytes.len() <= RUNS_BYTES_MAX {
+                    break;
+                }
+            }
+        }
+        if bytes.len() > RUNS_BYTES_MAX {
+            return Err(format!(
+                "automations run history exceeds {RUNS_BYTES_MAX} bytes"
+            ));
+        }
+        write_atomic(&runs_path, &bytes)
+    }
+
+    fn serialize_runs(&self) -> Result<Vec<u8>, String> {
         let file = RunsDiskFile {
             version: STORE_VERSION,
             runs: self.runs.clone(),
         };
         let mut bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
         bytes.push(b'\n');
-        if bytes.len() > RUNS_BYTES_MAX {
-            return Err(format!(
-                "automations run history exceeds {RUNS_BYTES_MAX} bytes"
-            ));
+        Ok(bytes)
+    }
+
+    fn evict_oldest_run(&mut self) -> bool {
+        let oldest_key = self
+            .runs
+            .iter()
+            .filter_map(|(key, queue)| queue.back().map(|run| (run.started_at_millis, key.clone())))
+            .min_by(|(a_ts, a_key), (b_ts, b_key)| a_ts.cmp(b_ts).then_with(|| a_key.cmp(b_key)))
+            .map(|(_, key)| key);
+        let Some(key) = oldest_key else {
+            return false;
+        };
+        if let Some(queue) = self.runs.get_mut(&key) {
+            let _ = queue.pop_back();
+            if queue.is_empty() {
+                self.runs.remove(&key);
+            }
+            return true;
         }
-        write_atomic(runs_path, &bytes)
+        false
     }
 }
 
@@ -507,7 +705,9 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     let end = (0..=max_bytes)
         .rfind(|&idx| text.is_char_boundary(idx))
         .unwrap_or(0);
-    text[..end].to_owned()
+    let out = text[..end].to_owned();
+    assert!(out.len() <= max_bytes);
+    out
 }
 
 fn load_jobs(path: &Path) -> Result<BTreeMap<String, StoredJob>, String> {
@@ -529,6 +729,25 @@ fn load_jobs(path: &Path) -> Result<BTreeMap<String, StoredJob>, String> {
             path.display()
         ));
     }
+    let mut seen_names = HashSet::with_capacity(parsed.jobs.len());
+    for (key, job) in &parsed.jobs {
+        if key != &job.id {
+            return Err(format!(
+                "automations store {} key `{key}` disagrees with job id `{}`",
+                path.display(),
+                job.id
+            ));
+        }
+        job.validate_invariants()?;
+        let lower = job.name.to_ascii_lowercase();
+        if !seen_names.insert(lower) {
+            return Err(format!(
+                "automations store {} contains duplicate name `{}`",
+                path.display(),
+                job.name
+            ));
+        }
+    }
     Ok(parsed.jobs)
 }
 
@@ -545,15 +764,32 @@ fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, Strin
             path.display()
         ));
     }
-    for queue in parsed.runs.values_mut() {
+    if parsed.runs.len() > JOBS_MAX {
+        return Err(format!(
+            "automation runs store {} exceeds {JOBS_MAX} job buckets",
+            path.display()
+        ));
+    }
+    for (key, queue) in &mut parsed.runs {
         while queue.len() > RUNS_PER_JOB_MAX {
             let _ = queue.pop_back();
+        }
+        for run in queue.iter() {
+            if key != &run.job_id {
+                return Err(format!(
+                    "automation runs store {} key `{key}` disagrees with run job_id `{}`",
+                    path.display(),
+                    run.job_id
+                ));
+            }
+            run.validate_invariants()?;
         }
     }
     Ok(parsed.runs)
 }
 
 fn read_private_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    assert!(limit > 0);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => fd,
@@ -581,6 +817,7 @@ fn read_private_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Strin
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    assert_ne!(bytes, b"");
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -608,6 +845,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&temp);
         return Err(format!("could not replace {}: {error}", path.display()));
     }
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -617,6 +857,7 @@ mod tests {
 
     use super::*;
     use crate::automations::schedule::Preset;
+    use crate::tz::TimeOfDay;
 
     fn sample_job(id: &str, name: &str) -> StoredJob {
         StoredJob {
@@ -626,7 +867,7 @@ mod tests {
             prompt: "check prs".to_owned(),
             schedule: Schedule::Preset {
                 preset: Preset::Weekdays,
-                at_time: Some("09:00".to_owned()),
+                at_time: Some(TimeOfDay::new(9, 0).unwrap()),
             },
             timezone: "UTC".to_owned(),
             precheck: Some("git status --short".to_owned()),
@@ -636,7 +877,7 @@ mod tests {
             paused: false,
             quiet: false,
             harness: Some(StoredHarness::from(Harness::ClaudeCode)),
-            launch_options: StoredLaunchOptions::default(),
+            launch_options: LaunchOptions::default(),
             extra_agent_args: vec!["--verbose".to_owned()],
             created_at_millis: 1_700_000_000_000,
             updated_at_millis: 1_700_000_000_000,
@@ -664,7 +905,7 @@ mod tests {
                 id: format!("run-{idx}"),
                 job_id: job.id.clone(),
                 job_name: job.name.clone(),
-                trigger: "scheduled".to_owned(),
+                trigger: RunTrigger::Scheduled,
                 status: RunStatus::SkippedPrecheck,
                 started_at_millis: 1_700_000_000_000 + u64::try_from(idx).unwrap() * 1000,
                 finished_at_millis: Some(1_700_000_000_500 + u64::try_from(idx).unwrap() * 1000),
@@ -689,5 +930,27 @@ mod tests {
             reloaded_runs.front().unwrap().id,
             format!("run-{}", RUNS_PER_JOB_MAX + 24)
         );
+    }
+
+    #[test]
+    fn load_rejects_corrupt_invariants_in_persisted_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_path = dir.path().join(JOBS_FILE_NAME);
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+
+        let mut bad = sample_job("auto-1", "broken");
+        bad.paused = true;
+        bad.next_run_at_millis = Some(1_700_003_600_000);
+        let payload = serde_json::json!({
+            "version": 1,
+            "jobs": {
+                "auto-1": bad,
+            }
+        });
+        fs::write(&jobs_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let (reloaded, warning) = AutomationStore::open_at(jobs_path, runs_path);
+        assert!(reloaded.jobs().is_empty());
+        assert!(warning.is_some());
     }
 }
