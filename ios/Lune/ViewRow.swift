@@ -92,7 +92,7 @@ struct ViewRow: View {
             VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                 AdaptiveRowHeader {
                     AdaptiveStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.inline) {
-                        if mark?.isNews == true { NewDot() }
+                        if mark?.isNews == true { StatusPill.new }
                         Text(view.title)
                             .font(Palette.Typography.rowTitle)
                             .fontWeight(waits ? .bold : .regular)

@@ -264,7 +264,7 @@ struct AgentRow: View {
                         .accessibilityHidden(agent.mark.words == agent.status.words)
                     Text(agent.status.words).adaptiveLineLimit(2)
                 }
-                if agent.mark.isNews { NewDot() }
+                if agent.mark.isNews { StatusPill.new }
             }
             .font(Palette.Typography.rowSubtitle)
             .foregroundStyle(Palette.status(waits: agent.waits))

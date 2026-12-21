@@ -10,16 +10,9 @@ struct StatusDot: View {
     }
 }
 
-struct NewDot: View {
-    static let label = "New"
-    static let hue: MoonlightHue = .accent
-
-    var body: some View {
-        StatusPill(Self.label, hue: Self.hue)
-    }
-}
-
 struct StatusPill: View {
+    static let new = StatusPill("New", hue: .accent)
+
     let text: String
     let hue: MoonlightHue
 
@@ -75,55 +68,41 @@ struct FlowBadge: View {
     }
 }
 
-struct BadgeMark: View {
-    enum Presentation: Equatable {
-        case waiting(text: String, accessibilityLabel: String)
-        case new
-        case pill(text: String, hue: MoonlightHue)
+struct WaitingBadge: View {
+    let count: UInt32
 
-        var text: String {
-            switch self {
-            case .waiting(let text, _): text
-            case .new: NewDot.label
-            case .pill(let text, _): text
-            }
-        }
+    var text: String { "●\(count)" }
+    var accessibilityLabel: String { "\(count) waiting" }
 
-        var accessibilityLabel: String {
-            switch self {
-            case .waiting(_, let label): label
-            case .new: NewDot.label
-            case .pill(let text, _): text
-            }
-        }
+    var body: some View {
+        Text(text)
+            .monospacedDigit()
+            .fontWeight(.bold)
+            .foregroundStyle(Palette.accent)
+            .textCase(nil)
+            .accessibilityLabel(accessibilityLabel)
     }
+}
 
-    let badge: Badge
+enum BadgeMark: View {
+    case waiting(WaitingBadge)
+    case pill(StatusPill)
 
-    static func presentation(for badge: Badge) -> Presentation {
+    init(badge: Badge) {
         switch badge {
         case .waiting(let count):
-            .waiting(text: "●\(count)", accessibilityLabel: "\(count) waiting")
+            self = .waiting(WaitingBadge(count: count))
         case .new:
-            .new
+            self = .pill(.new)
         case .busy:
-            .pill(text: "Busy", hue: .yellow)
+            self = .pill(StatusPill("Busy", hue: .yellow))
         }
     }
 
     var body: some View {
-        switch Self.presentation(for: badge) {
-        case .waiting(let text, let accessibilityLabel):
-            Text(text)
-                .monospacedDigit()
-                .fontWeight(.bold)
-                .foregroundStyle(Palette.accent)
-                .textCase(nil)
-                .accessibilityLabel(accessibilityLabel)
-        case .new:
-            NewDot()
-        case .pill(let text, let hue):
-            StatusPill(text, hue: hue)
+        switch self {
+        case .waiting(let badge): badge
+        case .pill(let pill): pill
         }
     }
 }
