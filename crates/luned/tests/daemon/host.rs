@@ -672,26 +672,6 @@ finish_pr_view "$?"
         }
     }
 
-    pub fn refuse_lists(&self, why: &str) {
-        fs::write(self.pulls.join("lists-fail"), format!("{why}\n")).unwrap();
-    }
-
-    pub fn listed(&self) -> Vec<String> {
-        match fs::read_to_string(self.pulls.join("listed")) {
-            Ok(listed) => listed.lines().map(str::to_owned).collect(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => panic!("what gh listed does not read: {error}"),
-        }
-    }
-
-    pub fn refuse_issues(&self, why: &str) {
-        fs::write(self.pulls.join("create-fails"), format!("{why}\n")).unwrap();
-    }
-
-    pub fn say_on_create(&self, said: &str) {
-        fs::write(self.pulls.join("create-says"), said).unwrap();
-    }
-
     pub fn created(&self) -> Option<Vec<String>> {
         match fs::read_to_string(self.pulls.join("created")) {
             Ok(created) => Some(created.lines().map(str::to_owned).collect()),

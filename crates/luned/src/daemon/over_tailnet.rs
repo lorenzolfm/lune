@@ -256,13 +256,8 @@ impl Daemon for OverTailnet {
 
     async fn file_issue(
         &self,
-        mut request: Request<FileIssueRequest>,
+        request: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
-        let req = request.get_mut();
-        req.dir = self
-            .served_dir("FileIssue", req.on.as_ref(), &req.dir)
-            .await?
-            .into();
         Daemon::file_issue(&*self.0, request).await
     }
 
@@ -1485,6 +1480,28 @@ mod tests {
                     watched.message()
                 );
             }
+            for request in [
+                api::FileIssueRequest::default(),
+                api::FileIssueRequest {
+                    on: Some(api::On {
+                        destination: "far".to_owned(),
+                    }),
+                    dir: "/unregistered".to_owned(),
+                    words: "bug".to_owned(),
+                    repository: "owner/repo".to_owned(),
+                    harness: None,
+                },
+            ] {
+                #[expect(deprecated, reason = "tests the retired FileIssue RPC")]
+                let filed = device.file_issue(request).await.unwrap_err();
+                assert_eq!(filed.code(), Code::Unimplemented);
+                assert!(
+                    filed.message().contains("DraftIssue")
+                        && filed.message().contains("CreateIssue"),
+                    "unexpected message: {}",
+                    filed.message()
+                );
+            }
             let watched_changes = device
                 .watch_changes(api::WatchChangesRequest {
                     after: None,
@@ -2695,18 +2712,6 @@ mod tests {
                     .code(),
                 Code::PermissionDenied
             );
-            assert_eq!(
-                device
-                    .file_issue(api::FileIssueRequest {
-                        on: None,
-                        dir: unreg_repo.clone(),
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap_err()
-                    .code(),
-                Code::PermissionDenied
-            );
 
             let local_repos = local_client
                 .issue_repositories(api::IssueRepositoriesRequest {
@@ -2797,19 +2802,6 @@ mod tests {
                     Code::PermissionDenied,
                     "rebase for {denied_dir}"
                 );
-                assert_eq!(
-                    device
-                        .file_issue(api::FileIssueRequest {
-                            on: None,
-                            dir: denied_dir.clone(),
-                            ..Default::default()
-                        })
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    Code::PermissionDenied,
-                    "file_issue for {denied_dir}"
-                );
             }
 
             let repos = device
@@ -2852,16 +2844,6 @@ mod tests {
                 .await;
             assert!(rebase.is_ok(), "rebase should pass guard: {rebase:?}");
 
-            let file_issue = device
-                .file_issue(api::FileIssueRequest {
-                    on: None,
-                    dir: reg_repo.clone(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(file_issue.code(), Code::InvalidArgument);
-
             core.send(Command::Projects {
                 projects: Err("projects unavailable".to_owned()),
                 revision: Revision::default(),
@@ -2890,8 +2872,7 @@ mod tests {
         use std::time::Duration;
 
         use crate::api::{
-            FileIssueRequest, IssueRepositoriesRequest, On, PruneRequest, PrunesRequest,
-            RebaseRequest,
+            IssueRepositoriesRequest, On, PruneRequest, PrunesRequest, RebaseRequest,
         };
         use crate::client::{Older, Within};
         use crate::core::{self, Command, Wakes};
@@ -3080,20 +3061,6 @@ mod tests {
                         .code(),
                     Code::PermissionDenied
                 );
-                assert_eq!(
-                    device
-                        .file_issue(FileIssueRequest {
-                            on: on_far(),
-                            dir: denied_dir.to_owned(),
-                            words: "bug".to_owned(),
-                            repository: "owner/repo".to_owned(),
-                            harness: None,
-                        })
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    Code::PermissionDenied
-                );
             }
             assert_eq!(
                 device
@@ -3141,18 +3108,8 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                device
-                    .file_issue(FileIssueRequest {
-                        on: on_far(),
-                        dir: allowed_dir.to_owned(),
-                        words: "bug".to_owned(),
-                        repository: "owner/repo".to_owned(),
-                        harness: None,
-                    })
-                    .await
-                    .unwrap();
             }
-            assert_eq!(calls.load(Ordering::SeqCst), 10);
+            assert_eq!(calls.load(Ordering::SeqCst), 8);
 
             device
                 .ask(api::AskRequest {
@@ -3163,7 +3120,7 @@ mod tests {
                 })
                 .await
                 .expect("a chat runs no tools, so it crosses the bridge");
-            assert_eq!(calls.load(Ordering::SeqCst), 11);
+            assert_eq!(calls.load(Ordering::SeqCst), 9);
 
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {

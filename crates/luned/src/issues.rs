@@ -15,7 +15,7 @@ use tempfile::NamedTempFile;
 use tonic::Code;
 
 use crate::api::{
-    CreateIssueRequest, DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse,
+    CreateIssueRequest, DraftIssueRequest, DraftIssueResponse, FileIssueResponse,
     IssueRepositoriesResponse, IssueRepository, On,
 };
 use crate::headless::{self, Harness, NonEmpty};
@@ -594,21 +594,6 @@ impl Filing {
         &self.words
     }
 
-    pub fn of(request: FileIssueRequest) -> Result<(Option<On>, Filing), String> {
-        let FileIssueRequest {
-            on,
-            dir,
-            words,
-            repository,
-            harness,
-        } = request;
-        let harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
-        let dir = Dir::parse(&dir).map_err(|why| format!("dir: {why}"))?;
-        let repository =
-            OnGitHub::parse(&repository).map_err(|why| format!("repository: {why}"))?;
-        Ok((on, Filing::new(dir, repository, &words)?.run_in(harness)))
-    }
-
     pub fn of_draft(request: DraftIssueRequest) -> Result<(Option<On>, Filing), String> {
         let DraftIssueRequest {
             on,
@@ -622,17 +607,6 @@ impl Filing {
         let repository =
             OnGitHub::parse(&repository).map_err(|why| format!("repository: {why}"))?;
         Ok((on, Filing::new(dir, repository, &words)?.run_in(harness)))
-    }
-
-    #[must_use]
-    pub fn asked(&self, on: Option<On>) -> FileIssueRequest {
-        FileIssueRequest {
-            on,
-            dir: self.dir.to_string(),
-            words: self.words.clone(),
-            repository: self.on.to_string(),
-            harness: Some(self.harness.to_api().into()),
-        }
     }
 
     #[must_use]
@@ -671,16 +645,6 @@ impl Filing {
         };
         let told = told(&self.words, &listed, &issues);
         self.write_while(&told, &labels, wanted)
-    }
-
-    pub(crate) fn draft(&self) -> Result<DraftIssue, String> {
-        self.draft_while(&Wanted::always())
-            .expect("Wanted::always() never cancels issue drafting")
-    }
-
-    pub(crate) fn file(&self) -> Result<Filed, Unfiled> {
-        let written = self.draft().map_err(Unfiled::Refused)?;
-        create_in(&self.dir, &self.on, &written)
     }
 
     fn listed_while(&self, args: &[&str], wanted: &Wanted) -> Option<Result<String, String>> {
@@ -1419,7 +1383,10 @@ mod tests {
                 .any(|(key, value)| key == "LUNE_MUX_TERMINAL" && value.is_none())
         };
         let pi = filing().run_in(Harness::Pi);
-        assert_eq!(Filing::of(pi.asked(None)), Ok((None, pi.clone())));
+        assert_eq!(
+            Filing::of_draft(pi.asked_draft(None)),
+            Ok((None, pi.clone()))
+        );
         let command = Filing::pi(Path::new("/tmp/lune-bare"));
         assert_eq!(command.get_program(), "pi");
         assert_eq!(command.get_current_dir(), Some(Path::new("/tmp/lune-bare")));
@@ -1442,7 +1409,7 @@ mod tests {
         );
 
         let agy = filing().run_in(Harness::Antigravity);
-        assert_eq!(Filing::of(agy.asked(None)), Ok((None, agy)));
+        assert_eq!(Filing::of_draft(agy.asked_draft(None)), Ok((None, agy)));
         let command = Filing::agy(&labels, Path::new("/tmp/lune-bare"));
         assert_eq!(command.get_program(), "agy");
         assert_eq!(command.get_current_dir(), Some(Path::new("/tmp/lune-bare")));
@@ -1466,16 +1433,23 @@ mod tests {
         let huge = headless::agy_message(&format!("{told}\n\n{}", "x".repeat(128 * 1024)));
         let parsed: Value = serde_json::from_str(huge.trim_end()).unwrap();
         assert_eq!(parsed["event"], "user");
-        let unknown = FileIssueRequest {
+        let unknown = DraftIssueRequest {
             harness: Some(99),
-            ..filing().asked(None)
+            ..filing().asked_draft(None)
         };
-        assert!(Filing::of(unknown).unwrap_err().starts_with("harness: "));
-        let unsaid = FileIssueRequest {
+        assert!(
+            Filing::of_draft(unknown)
+                .unwrap_err()
+                .starts_with("harness: ")
+        );
+        let unsaid = DraftIssueRequest {
             harness: None,
-            ..filing().asked(None)
+            ..filing().asked_draft(None)
         };
-        assert_eq!(Filing::of(unsaid).unwrap().1.runs_in(), Harness::ClaudeCode);
+        assert_eq!(
+            Filing::of_draft(unsaid).unwrap().1.runs_in(),
+            Harness::ClaudeCode
+        );
     }
 
     #[test]
@@ -1619,28 +1593,28 @@ mod tests {
         let dir = || Dir::parse("/w").unwrap();
         let blank = Filing::new(dir(), on("o/n"), " \n ");
         assert_eq!(blank, Err("words: nothing said".to_owned()));
-        let asked = filing().asked(None);
+        let asked = filing().asked_draft(None);
         assert_eq!(asked.repository, "o/lune");
-        assert_eq!(Filing::of(asked.clone()), Ok((None, filing())));
-        let relative = FileIssueRequest {
+        assert_eq!(Filing::of_draft(asked.clone()), Ok((None, filing())));
+        let relative = DraftIssueRequest {
             dir: "w".to_owned(),
             ..asked.clone()
         };
         assert_eq!(
-            Filing::of(relative),
+            Filing::of_draft(relative),
             Err("dir: \"w\" is no absolute path".to_owned())
         );
-        let nowhere = FileIssueRequest {
+        let nowhere = DraftIssueRequest {
             repository: String::new(),
             ..asked.clone()
         };
         let why = "repository: \"\" is no repository's owner/name".to_owned();
-        assert_eq!(Filing::of(nowhere), Err(why));
-        let blank = FileIssueRequest {
+        assert_eq!(Filing::of_draft(nowhere), Err(why));
+        let blank = DraftIssueRequest {
             words: " ".to_owned(),
             ..asked
         };
-        assert!(Filing::of(blank).is_err());
+        assert!(Filing::of_draft(blank).is_err());
     }
 
     #[test]
