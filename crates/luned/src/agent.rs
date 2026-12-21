@@ -365,4 +365,69 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
+
+    #[test]
+    fn to_api_leaves_deprecated_status_fields_unset_and_round_trips_every_variant() {
+        use lune_domain::agent::{Declared, Rung};
+        use lune_protocol::agent_status::{AgentStatus, BlockedReason};
+        use lune_protocol::program_status::Message;
+
+        let reads = Declared::of(Harness::ClaudeCode, Rung::Osc7501);
+        let msg = |text| Some(Message::parse("message", text).unwrap());
+        let word = |text: &str| Said::new(text.to_owned()).unwrap();
+        let cases = [
+            (ActiveStatus::Working, AgentStatus::Working),
+            (ActiveStatus::Idle, AgentStatus::Idle),
+            (ActiveStatus::Stopped, AgentStatus::Stopped),
+            (
+                ActiveStatus::Done {
+                    message: msg("done"),
+                },
+                AgentStatus::Done {
+                    message: msg("done"),
+                },
+            ),
+            (
+                ActiveStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: msg("approve"),
+                },
+                AgentStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: msg("approve"),
+                },
+            ),
+            (
+                ActiveStatus::Error {
+                    message: msg("boom"),
+                },
+                AgentStatus::Error {
+                    message: msg("boom"),
+                },
+            ),
+            (ActiveStatus::Shell, AgentStatus::Shell),
+            (
+                ActiveStatus::Other(word("compacting")),
+                AgentStatus::Other(word("compacting")),
+            ),
+        ];
+        for (active, expected) in cases {
+            let agent = Agent {
+                pid: AgentPid::new(42).unwrap(),
+                harness: Harness::ClaudeCode,
+                session_id: None,
+                cwd: Cwd::parse("/w/lune").unwrap(),
+                status: crate::statuses::tests::decided(reads, active, None),
+                started_at: None,
+                name: None,
+                entrypoint: None,
+                terminal: None,
+                transcript: None,
+            };
+            let wire = agent.to_api(None, None);
+            assert_eq!(wire.status, None);
+            assert_eq!(wire.waiting_for, None);
+            assert_eq!(AgentStatus::of_api(&wire), expected);
+        }
+    }
 }

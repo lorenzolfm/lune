@@ -82,25 +82,27 @@ impl Agy {
 }
 
 fn matches_status(agent: &Agent, status: Status) -> bool {
-    agent.status.is_none()
-        && agent.waiting_for.is_none()
-        && matches!(
-            (&agent.reported_status, status),
-            (Some(ReportedStatus::Working(())), Status::Busy)
-                | (Some(ReportedStatus::Idle(())), Status::Idle)
-                | (Some(ReportedStatus::Stopped(())), Status::Stopped)
-                | (Some(ReportedStatus::Done(_)), Status::Done)
-                | (Some(ReportedStatus::Blocked(_)), Status::Waiting)
-                | (Some(ReportedStatus::Error(_)), Status::Error)
-                | (Some(ReportedStatus::Shell(())), Status::Shell)
-        )
+    assert_ne!(status, Status::Unspecified);
+    matches!(
+        (&agent.reported_status, status),
+        (Some(ReportedStatus::Working(())), Status::Busy)
+            | (Some(ReportedStatus::Idle(())), Status::Idle)
+            | (Some(ReportedStatus::Stopped(())), Status::Stopped)
+            | (Some(ReportedStatus::Done(_)), Status::Done)
+            | (Some(ReportedStatus::Blocked(_)), Status::Waiting)
+            | (Some(ReportedStatus::Error(_)), Status::Error)
+            | (Some(ReportedStatus::Shell(())), Status::Shell)
+    )
 }
 
 fn as_status(host: &Host, pid: u32, status: Status) -> Agent {
-    eventually(&format!("the agy agent is {status:?}"), || {
+    let agent = eventually(&format!("the agy agent is {status:?}"), || {
         let mut agents = host.agents().into_iter();
         agents.find(|agent| agent.pid == pid && matches_status(agent, status))
-    })
+    });
+    assert_eq!(agent.status, None);
+    assert_eq!(agent.waiting_for, None);
+    agent
 }
 
 #[test]

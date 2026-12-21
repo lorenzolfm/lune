@@ -13,7 +13,7 @@ use lune_domain::projects::{
     Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, WorktreeId, WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
-use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head};
 use lune_protocol::github::{GitHubPullPage, Issue, PullRequest};
 use lune_protocol::machine::MachineId;
@@ -284,10 +284,19 @@ pub enum Located {
     Looking,
 }
 
-fn orchestrator_standing<'a>(
-    located: &Located,
-    agents: &'a [api::Agent],
-) -> (Standing, Option<&'a api::Agent>) {
+fn orchestrator_agent(key: TerminalKey, agents: &[api::Agent]) -> Option<&api::Agent> {
+    let api_key = api::TerminalKey::from(key);
+    agents
+        .iter()
+        .filter(|agent| agent.terminal.as_ref() == Some(&api_key))
+        .min_by_key(|agent| {
+            let custom = Harness::said(agent.harness).is_err();
+            let started = agent.started_at.map(|at| (at.seconds, at.nanos));
+            (custom, started.is_none(), started, agent.pid)
+        })
+}
+
+fn orchestrator_standing(located: &Located, agents: &[api::Agent]) -> Standing {
     let (key, at_prompt) = match located {
         Located::Shown(Shown::Listed {
             key,
@@ -302,34 +311,25 @@ fn orchestrator_standing<'a>(
             program: Program::Ended,
             ..
         })
-        | Located::Lost { restores: false } => return (Standing::Ended, None),
+        | Located::Lost { restores: false } => return Standing::Ended,
         Located::Sleeping(asleep) => {
             let harness = asleep.harness;
-            return (Standing::Asleep { harness }, None);
+            return Standing::Asleep { harness };
         }
-        Located::Looking | Located::Lost { restores: true } => return (Standing::Looking, None),
+        Located::Looking | Located::Lost { restores: true } => return Standing::Looking,
     };
-    let api_key = api::TerminalKey::from(key);
-    let agent = agents
-        .iter()
-        .filter(|agent| agent.terminal.as_ref() == Some(&api_key))
-        .min_by_key(|agent| {
-            let custom = Harness::said(agent.harness).is_err();
-            let started = agent.started_at.map(|at| (at.seconds, at.nanos));
-            (custom, started.is_none(), started, agent.pid)
-        });
+    let agent = orchestrator_agent(key, agents);
     if agent.is_none() && at_prompt {
-        return (Standing::Ended, None);
+        return Standing::Ended;
     }
     let running = agent.map(|agent| RunningAgent {
         harness: Harness::said(agent.harness).ok(),
         status: AgentStatus::of_api(agent),
     });
-    let agent_standing = Standing::Running {
+    Standing::Running {
         key,
         agent: running,
-    };
-    (agent_standing, agent)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2038,8 +2038,7 @@ impl Known {
         for (project, worktree_id, terminal, role) in orchestrators {
             let view_id = terminal.id().view();
             let located = self.terminals.get(&view_id).unwrap_or(&Located::Looking);
-            let (standing, agent) = orchestrator_standing(located, agents);
-            let api_status = agent.and_then(orchestrator_api_status);
+            let standing = orchestrator_standing(located, agents);
             views.push(crate::orchestrators::OrchestratorFact {
                 project_id: project.id(),
                 project_name: project.name().as_str().to_owned(),
@@ -2048,7 +2047,6 @@ impl Known {
                 view_id,
                 role,
                 standing,
-                api_status,
             });
         }
         crate::orchestrators::OrchestratorFacts { kept: true, views }
@@ -3222,26 +3220,6 @@ fn still_runs(pid: u32) -> bool {
     }
 }
 
-fn orchestrator_api_status(agent: &api::Agent) -> Option<api::Status> {
-    match AgentStatus::of_api(agent) {
-        AgentStatus::Working => Some(api::Status::Busy),
-        AgentStatus::Idle => Some(api::Status::Idle),
-        AgentStatus::Stopped => Some(api::Status::Stopped),
-        AgentStatus::Done { .. } => Some(api::Status::Done),
-        AgentStatus::Blocked { .. } => Some(api::Status::Waiting),
-        AgentStatus::Error { .. } => Some(api::Status::Error),
-        AgentStatus::Shell => Some(api::Status::Shell),
-        AgentStatus::Other(_) | AgentStatus::Unreported => None,
-    }
-}
-
-fn agent_waits(agent: &api::Agent) -> bool {
-    matches!(
-        lune_protocol::agent_status::AgentStatus::of_api(agent),
-        lune_protocol::agent_status::AgentStatus::Blocked { .. }
-    )
-}
-
 fn agent_named(agent: &api::Agent) -> String {
     let named = agent
         .name
@@ -3254,9 +3232,9 @@ fn agent_named(agent: &api::Agent) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AgentChange {
-    Waits,
+    Waits(BlockedReason),
     StopsWaiting,
     Ends,
 }
@@ -3264,18 +3242,13 @@ enum AgentChange {
 fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
     let named = agent_named(agent);
     let (kind, said, detail) = match change {
-        AgentChange::Waits => {
-            let waits = match AgentStatus::of_api(agent) {
-                AgentStatus::Blocked { reason, .. } => reason,
-                _ => lune_protocol::agent_status::BlockedReason::Unspecified,
-            };
+        AgentChange::Waits(waits) => {
             let detail = match waits {
-                lune_protocol::agent_status::BlockedReason::Permission => "a permission prompt",
-                lune_protocol::agent_status::BlockedReason::Question => "an answer",
-                lune_protocol::agent_status::BlockedReason::Auth => "a sign-in",
-                lune_protocol::agent_status::BlockedReason::Dialog => "a dialog",
-                lune_protocol::agent_status::BlockedReason::Other(_)
-                | lune_protocol::agent_status::BlockedReason::Unspecified => "you",
+                BlockedReason::Permission => "a permission prompt",
+                BlockedReason::Question => "an answer",
+                BlockedReason::Auth => "a sign-in",
+                BlockedReason::Dialog => "a dialog",
+                BlockedReason::Other(_) | BlockedReason::Unspecified => "you",
             };
             (
                 Kind::AgentWaiting,
@@ -3309,13 +3282,16 @@ fn agent_changes(
     let mut changes = Vec::new();
     for agent in was {
         match now_by_pid.get(&agent.pid) {
-            Some(after) if !agent_waits(agent) && agent_waits(after) => {
-                changes.push(agent_change(after, AgentChange::Waits));
-            }
-            Some(after) if agent_waits(agent) && !agent_waits(after) => {
-                changes.push(agent_change(after, AgentChange::StopsWaiting));
-            }
-            Some(_) => {}
+            Some(after) => match (AgentStatus::of_api(agent), AgentStatus::of_api(after)) {
+                (AgentStatus::Blocked { .. }, AgentStatus::Blocked { .. }) => {}
+                (_, AgentStatus::Blocked { reason, .. }) => {
+                    changes.push(agent_change(after, AgentChange::Waits(reason)));
+                }
+                (AgentStatus::Blocked { .. }, _) => {
+                    changes.push(agent_change(after, AgentChange::StopsWaiting));
+                }
+                _ => {}
+            },
             None if runs(agent.pid) => {}
             None => changes.push(agent_change(agent, AgentChange::Ends)),
         }
@@ -3375,8 +3351,8 @@ mod tests {
         });
         let at_prompt = runs(Some(Doing::Ready));
         let stands = |located: &Located, agents: &[api::Agent]| {
-            let (standing, agent) = orchestrator_standing(located, agents);
-            assert!(agent.is_none() || standing.harness() == Some(Harness::ClaudeCode));
+            let standing = orchestrator_standing(located, agents);
+            assert!(standing.status().is_none() || standing.harness() == Some(Harness::ClaudeCode));
             standing
         };
         let none = Standing::Running {
@@ -3425,9 +3401,12 @@ mod tests {
         let mut reversed = by_pid.clone();
         reversed.reverse();
         for agents in [&by_pid, &reversed] {
-            let (standing, agent) = orchestrator_standing(&located, agents);
+            let standing = orchestrator_standing(&located, agents);
             assert_eq!(standing.harness(), Some(Harness::ClaudeCode));
-            assert_eq!(agent.map(|agent| agent.pid), Some(90_000));
+            assert_eq!(
+                orchestrator_agent(key(1), agents).map(|agent| agent.pid),
+                Some(90_000)
+            );
         }
     }
 
@@ -3664,6 +3643,8 @@ osc_7501_app = "opencode"
             .expect("custom agent is listed");
         assert_eq!(custom.harness, Some(api::Harness::Custom.into()));
         assert_eq!(custom.custom_harness.as_deref(), Some("opencode"));
+        assert_eq!(custom.status, None);
+        assert_eq!(custom.waiting_for, None);
         assert_eq!(
             custom.reported_status,
             Some(api::agent::ReportedStatus::Idle(()))
@@ -3699,6 +3680,8 @@ osc_7501_app = "opencode"
             .find(|agent| agent.custom_harness_name() == Some("opencode"))
             .expect("custom agent stays listed while running child command");
         assert_eq!(working.pid, pid.get());
+        assert_eq!(working.status, None);
+        assert_eq!(working.waiting_for, None);
         assert_eq!(
             working.reported_status,
             Some(api::agent::ReportedStatus::Working(()))
@@ -5922,15 +5905,13 @@ osc_7501_app = "opencode"
         known.projects = Ok(projects_with_orchestrator);
         known.update_projects_and_views();
         let expected_agents = known.agents();
-        let (expected_standing, expected_agent) = orchestrator_standing(&located, &expected_agents);
-        let expected_api_status = expected_agent.and_then(orchestrator_api_status);
-        assert_eq!(expected_api_status, Some(api::Status::Busy));
+        let expected_standing = orchestrator_standing(&located, &expected_agents);
+        assert_eq!(expected_standing.status(), Some(&AgentStatus::Working));
 
         let active = known.orchestrator_facts();
         assert!(active.kept);
         assert_eq!(active.views.len(), 1);
         assert_eq!(active.views[0].standing, expected_standing);
-        assert_eq!(active.views[0].api_status, expected_api_status);
 
         known.found.agents.clear();
         assert_eq!(known.agents(), Vec::new());
@@ -5938,7 +5919,6 @@ osc_7501_app = "opencode"
         assert!(from_cache.kept);
         assert_eq!(from_cache.views.len(), 1);
         assert_eq!(from_cache.views[0].standing, expected_standing);
-        assert_eq!(from_cache.views[0].api_status, expected_api_status);
     }
 
     #[test]
