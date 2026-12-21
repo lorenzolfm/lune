@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
-use lune_domain::reviews::FindingId;
+use lune_domain::reviews::{FindingId, IssueLink};
 use lune_protocol::github::GitHubOwner;
 use lune_protocol::said::Said;
 use luned::headless::{self, Harness};
@@ -27,6 +27,7 @@ use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
 use crate::reach::{self, Luned};
+use crate::review_findings::ReviewSource;
 use crate::sidebar::{self, ACCENT, ERROR, LIT};
 
 const TITLE: &str = "File issue";
@@ -35,9 +36,105 @@ const FOLLOWUP_TITLE: &str = "File follow-up issue";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FollowUpTarget {
-    pub review_dir: PathBuf,
+    pub source: ReviewSource,
     pub head_sha: GitOid,
     pub finding_id: FindingId,
+}
+
+#[derive(Debug)]
+pub struct FiledFollowUp {
+    pub filed: Filed,
+    pub recorded: Result<(), String>,
+}
+
+#[derive(Debug)]
+pub enum FilingOutcome {
+    Issue(Result<Filed, Unfiled>),
+    FollowUp {
+        target: FollowUpTarget,
+        filed: Result<FiledFollowUp, Unfiled>,
+    },
+}
+
+impl FilingOutcome {
+    pub fn filed_result(&self) -> Result<Filed, Unfiled> {
+        match self {
+            FilingOutcome::Issue(filed) => filed.clone(),
+            FilingOutcome::FollowUp { filed, .. } => filed
+                .as_ref()
+                .map(|done| done.filed.clone())
+                .map_err(Clone::clone),
+        }
+    }
+}
+
+pub fn record_followup_filed(
+    target: &FollowUpTarget,
+    filed: &Filed,
+    luned: Option<&Path>,
+) -> Result<(), String> {
+    let link = IssueLink::on_github(filed.repository().clone(), filed.number());
+    match &target.source {
+        ReviewSource::Local(dir) => luned::flows::review_store::record_finding_issue(
+            dir,
+            &target.head_sha,
+            &target.finding_id,
+            link,
+        )
+        .map(|_| ()),
+        ReviewSource::Remote { on, pr } => {
+            let folder = luned.ok_or_else(|| format!("could not reach {on}"))?;
+            let machine = Machine::Remote(on.clone());
+            let mut client = Luned::at_remote_review(folder, &machine, reach::ANSWER)
+                .map_err(|error| error.format_notice(on.as_str()))?;
+            client
+                .record_review_finding_issue(pr, &target.head_sha, &target.finding_id, &link)
+                .map(|_| ())
+                .map_err(|error| error.format_notice(on.as_str()))
+        }
+    }
+}
+
+fn verify_followup_fileable(target: &FollowUpTarget, luned: &Path) -> Result<(), String> {
+    match &target.source {
+        ReviewSource::Local(dir) => {
+            match luned::flows::review_store::load_review_dir(dir, &target.head_sha) {
+                luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } => report
+                    .check_finding_fileable(&target.finding_id)
+                    .map(|_| ())
+                    .map_err(|blocked| blocked.message(&target.finding_id)),
+                luned::flows::review_store::LoadReviewOutcome::Absent => {
+                    Err("review findings no longer exist for this review".to_owned())
+                }
+                luned::flows::review_store::LoadReviewOutcome::Failed(why) => {
+                    Err(format!("could not read review findings: {why}"))
+                }
+            }
+        }
+        ReviewSource::Remote { on, pr } => {
+            let machine = Machine::Remote(on.clone());
+            let mut client = Luned::at_remote_review(luned, &machine, reach::ANSWER)
+                .map_err(|error| error.format_notice(on.as_str()))?;
+            let target_read =
+                luned::review_findings::ReadReviewTarget::Exact(target.head_sha.clone());
+            match client
+                .read_review_findings(pr, &target_read)
+                .map_err(|error| error.format_notice(on.as_str()))?
+            {
+                luned::review_findings::ReadReviewOutcome::Loaded(loaded) => loaded
+                    .report
+                    .check_finding_fileable(&target.finding_id)
+                    .map(|_| ())
+                    .map_err(|blocked| blocked.message(&target.finding_id)),
+                luned::review_findings::ReadReviewOutcome::Absent => {
+                    Err("review findings no longer exist for this review".to_owned())
+                }
+                luned::review_findings::ReadReviewOutcome::Failed(why) => {
+                    Err(format!("could not read review findings: {why}"))
+                }
+            }
+        }
+    }
 }
 
 const LISTING: &str = "Finding the remotes on GitHub…";
@@ -208,13 +305,19 @@ impl Prepared {
     #[must_use]
     pub fn into_refused(self, why: String) -> Event {
         let to = self.creation.on().clone();
+        let outcome = match self.followup {
+            Some(target) => FilingOutcome::FollowUp {
+                target,
+                filed: Err(Unfiled::Refused(why)),
+            },
+            None => FilingOutcome::Issue(Err(Unfiled::Refused(why))),
+        };
         Event::Filed {
             number: self.number,
             repository: self.repository,
             to,
             words: self.words,
-            followup: self.followup,
-            filed: Err(Unfiled::Refused(why)),
+            outcome,
         }
     }
 }
@@ -302,25 +405,56 @@ pub fn start(
     let on = repository.on.clone();
     let luned = luned.to_owned();
     let sent_to = creation.on().clone();
+    let followup_for_cancel = followup.clone();
     Ok(slot.run_due(
         events,
-        move |filed: Result<Result<Filed, Unfiled>, String>| {
-            let filed = filed.unwrap_or_else(|why| Err(Unfiled::InDoubt(why)));
+        move |outcome: Result<FilingOutcome, String>| {
+            let outcome = outcome.unwrap_or_else(|why| match followup_for_cancel {
+                Some(target) => FilingOutcome::FollowUp {
+                    target,
+                    filed: Err(Unfiled::InDoubt(why)),
+                },
+                None => FilingOutcome::Issue(Err(Unfiled::InDoubt(why))),
+            });
             Event::Filed {
                 number,
                 repository,
                 to: sent_to,
                 words,
-                followup,
-                filed,
+                outcome,
             }
         },
         move |due| {
+            let Some(target) = followup else {
+                let filed = match Luned::at(&luned, &on, reach::ANSWER) {
+                    Ok(mut luned) => luned.create_issue(&creation),
+                    Err(why) => Err(Unfiled::Refused(why)),
+                };
+                due.pay(Ok(FilingOutcome::Issue(filed)));
+                return;
+            };
+            if let Err(why) = verify_followup_fileable(&target, &luned) {
+                due.pay(Ok(FilingOutcome::FollowUp {
+                    target,
+                    filed: Err(Unfiled::Refused(why)),
+                }));
+                return;
+            }
             let filed = match Luned::at(&luned, &on, reach::ANSWER) {
                 Ok(mut luned) => luned.create_issue(&creation),
                 Err(why) => Err(Unfiled::Refused(why)),
             };
-            due.pay(Ok(filed));
+            let result = match filed {
+                Ok(filed) => {
+                    let recorded = record_followup_filed(&target, &filed, Some(&luned));
+                    Ok(FiledFollowUp { filed, recorded })
+                }
+                Err(unfiled) => Err(unfiled),
+            };
+            due.pay(Ok(FilingOutcome::FollowUp {
+                target,
+                filed: result,
+            }));
         },
     ))
 }
@@ -1994,9 +2128,9 @@ mod tests {
         )
         .unwrap();
         let target = FollowUpTarget {
-            review_dir: PathBuf::from(
+            source: ReviewSource::Local(std::path::PathBuf::from(
                 "/tmp/reviews/cashubtc/lune/42/1111111111111111111111111111111111111111",
-            ),
+            )),
             head_sha: GitOid::parse(&"1".repeat(40)).unwrap(),
             finding_id: FindingId::parse("f2").unwrap(),
         };

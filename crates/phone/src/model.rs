@@ -1341,8 +1341,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name)?;
     let step = lune_domain::flows::StepAt::of(said.step_number, said.step_total)?;
     let stage_label = lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label)?;
-    let _stage_skills =
-        lune_domain::flows::ReviewSkills::of_api(said.stage_skill.as_deref(), &said.stage_skills)?;
+    let _stage_skills = lune_domain::flows::ReviewSkills::of_api(&said.stage_skills)?;
     if said.badge.trim().is_empty() || said.badge.len() > lune_domain::flows::BADGE_BYTES_MAX {
         return Err("flow has an invalid badge".to_owned());
     }
@@ -1878,7 +1877,6 @@ mod tests {
                 api::FlowControl::Abort.into(),
             ],
             past_steps: Vec::new(),
-            stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
             stage_skills: vec!["make-illegal-states-unrepresentable".to_owned()],
             status: Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
                 reason: api::FlowPauseReason::DirtyTree.into(),
@@ -3114,7 +3112,6 @@ mod tests {
             resume_session: None,
             controls: vec![api::FlowControl::Advance.into()],
             past_steps: Vec::new(),
-            stage_skill: None,
             stage_skills: Vec::new(),
             status,
             effort: None,

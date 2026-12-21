@@ -215,7 +215,10 @@ impl std::fmt::Display for Label {
 pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::two('j', 'k'), "Next row, row before"),
     (SidebarChord::Go.label(), "First row"),
-    (SidebarChord::Close.label(), "Close the view or worktree"),
+    (
+        SidebarChord::Close.label(),
+        "Close the view, worktree or project",
+    ),
     (
         SidebarChord::Yank.label(),
         "Yank the row's PR or issue link",
@@ -2192,6 +2195,14 @@ impl Close {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneLayout {
+    #[default]
+    Single,
+    Split,
+    Zoomed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
@@ -2200,6 +2211,7 @@ pub struct Context {
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
     hands_free: bool,
+    pane_layout: PaneLayout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2483,6 +2495,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2495,6 +2508,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2515,6 +2529,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2537,6 +2552,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2561,6 +2577,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
@@ -2585,12 +2602,19 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            pane_layout: PaneLayout::Single,
         }
     }
 
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
         self.hands_free = hands_free;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pane_layout(mut self, pane_layout: PaneLayout) -> Context {
+        self.pane_layout = pane_layout;
         self
     }
 
@@ -3126,8 +3150,11 @@ impl Context {
             Action::Swap => Offer::Shortcut(Shortcut::Swap),
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
-            Action::ZoomPane
-            | Action::SwapLeft
+            Action::ZoomPane => match self.pane_layout {
+                PaneLayout::Single => return None,
+                PaneLayout::Split | PaneLayout::Zoomed => Offer::Shortcut(action.shortcut()?),
+            },
+            Action::SwapLeft
             | Action::SwapDown
             | Action::SwapUp
             | Action::SwapRight
@@ -3138,7 +3165,10 @@ impl Context {
             | Action::ShrinkLeft
             | Action::ShrinkDown
             | Action::ShrinkUp
-            | Action::ShrinkRight => Offer::Shortcut(action.shortcut()?),
+            | Action::ShrinkRight => match self.pane_layout {
+                PaneLayout::Split => Offer::Shortcut(action.shortcut()?),
+                PaneLayout::Single | PaneLayout::Zoomed => return None,
+            },
             Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
@@ -8174,6 +8204,7 @@ mod tests {
         ));
         let contexts = [
             own_view(),
+            own_view().with_pane_layout(PaneLayout::Split),
             view_row(),
             agent_view,
             sleeping_view,
@@ -11933,7 +11964,10 @@ mod tests {
                 },
             ),
         ] {
-            let (menu, _) = stays(opened(own_view(), Some('l')));
+            let (menu, _) = stays(opened(
+                own_view().with_pane_layout(PaneLayout::Split),
+                Some('l'),
+            ));
             assert_eq!(
                 closed(menu.key(&char(key))),
                 Done::Shortcut(shortcut),
@@ -12161,6 +12195,10 @@ mod tests {
         let enabled = rendered(SingleKeyShortcuts::Enabled);
         assert!(enabled.contains("i / a / Enter"), "{enabled}");
         assert!(enabled.contains("Flash jump"), "{enabled}");
+        assert!(
+            enabled.contains("Close the view, worktree or project"),
+            "{enabled}"
+        );
 
         let disabled = rendered(SingleKeyShortcuts::Disabled);
         assert!(!disabled.contains("i / a / Enter"), "{disabled}");
@@ -12414,5 +12452,53 @@ mod tests {
             filter_clear_hint(SingleKeyShortcuts::Disabled),
             "Space p f clears"
         );
+    }
+
+    #[test]
+    fn layout_menu_gates_pane_actions_on_multi_pane_and_zoom_state() {
+        let pane_mutators = [
+            Action::SwapLeft,
+            Action::SwapDown,
+            Action::SwapUp,
+            Action::SwapRight,
+            Action::GrowLeft,
+            Action::GrowDown,
+            Action::GrowUp,
+            Action::GrowRight,
+            Action::ShrinkLeft,
+            Action::ShrinkDown,
+            Action::ShrinkUp,
+            Action::ShrinkRight,
+        ];
+
+        let single = own_view().with_pane_layout(PaneLayout::Single);
+        assert!(single.offer(Action::ZoomPane).is_none());
+        for action in pane_mutators {
+            assert!(
+                single.offer(action).is_none(),
+                "single-pane tab hides {action:?}"
+            );
+        }
+
+        let split = own_view().with_pane_layout(PaneLayout::Split);
+        assert!(split.offer(Action::ZoomPane).is_some());
+        for action in pane_mutators {
+            assert!(
+                split.offer(action).is_some(),
+                "multi-pane unzoomed tab offers {action:?}"
+            );
+        }
+
+        let zoomed = own_view().with_pane_layout(PaneLayout::Zoomed);
+        assert!(
+            zoomed.offer(Action::ZoomPane).is_some(),
+            "zoomed tab still offers unzoom"
+        );
+        for action in pane_mutators {
+            assert!(
+                zoomed.offer(action).is_none(),
+                "zoomed tab hides {action:?}"
+            );
+        }
     }
 }

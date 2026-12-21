@@ -38,6 +38,10 @@ pub const ROWS: u16 = 1;
 
 const MOON: &str = "☾";
 const AWAY: &str = "☾ AWAY";
+const ZOOM_LABEL: &str = "ZOOM";
+const ZOOM_HINT_LABEL: &str = "ZOOM (Ctrl+w z)";
+const OTHER_SIZE_LABEL: &str = "OTHER SIZE";
+const OTHER_SIZE_HINT_LABEL: &str = "OTHER SIZE (type to take)";
 const PILL_LEFT: &str = "\u{e0b6}";
 const PILL_RIGHT: &str = "\u{e0b4}";
 const NEW_DOT: &str = "•";
@@ -62,6 +66,14 @@ const _: () = assert!(WARN_PERMILLE < HIGH_PERMILLE);
 const _: () = assert!(HIGH_PERMILLE <= 1000);
 const _: () = assert!(MIN_RULE_GAP >= 3);
 const _: () = assert!(VIEW_LABEL_SOFT_MIN >= 4);
+const _: () = assert!(ZOOM_LABEL.len() < ZOOM_HINT_LABEL.len());
+const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_HINT_LABEL.len());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForeignSize {
+    CanTake,
+    InTerminal,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CollapsedTallies {
@@ -317,6 +329,8 @@ impl NoticeInfo {
 pub struct Snapshot {
     pub focus: BarFocus,
     pub away: bool,
+    pub zoomed: bool,
+    pub foreign_size: Option<ForeignSize>,
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
     pub hardware: Option<Use>,
@@ -364,6 +378,14 @@ impl FitTier {
     ];
 
     const fn show_lock_hint(self) -> bool {
+        (self as u8) <= (Self::NoContext as u8)
+    }
+
+    const fn show_zoom_hint(self) -> bool {
+        (self as u8) <= (Self::NoContext as u8)
+    }
+
+    const fn show_size_hint(self) -> bool {
         (self as u8) <= (Self::NoContext as u8)
     }
 
@@ -476,6 +498,8 @@ const _: () = {
         assert!(tier as u8 == expected);
         expected += 1;
         assert!(tier.show_lock_hint());
+        assert!(tier.show_zoom_hint());
+        assert!(tier.show_size_hint());
         assert!(tier.show_view());
         assert!(tier.show_pr());
         assert!(tier.show_issue());
@@ -506,9 +530,13 @@ const _: () = {
         index += 1;
     }
     assert!(FitTier::NoContext.show_lock_hint());
+    assert!(FitTier::NoContext.show_zoom_hint());
+    assert!(FitTier::NoContext.show_size_hint());
     assert!(FitTier::NoContext.show_talk_word());
     assert!(!FitTier::NoContext.show_context());
     assert!(!FitTier::Minimal.show_lock_hint());
+    assert!(!FitTier::Minimal.show_zoom_hint());
+    assert!(!FitTier::Minimal.show_size_hint());
     assert!(!FitTier::Minimal.show_talk_word());
     assert!(!FitTier::Minimal.show_issue());
     assert!(!FitTier::Minimal.show_view());
@@ -632,14 +660,21 @@ pub fn draw(
 
     let built = fit(snapshot, inner, spinner_frame, wall);
     if built.needed_width() > inner {
-        let minimal = match snapshot.away {
-            false => MOON,
-            true if width >= AWAY.width() => AWAY,
-            true if width >= "AWAY".width() => "AWAY",
-            true => "!",
+        let (minimal, style) = match (snapshot.away, snapshot.zoomed, snapshot.foreign_size) {
+            (true, ..) if width >= AWAY.width() => (AWAY, luneta_style(snapshot)),
+            (true, ..) if width >= "AWAY".width() => ("AWAY", luneta_style(snapshot)),
+            (true, ..) => ("!", luneta_style(snapshot)),
+            (false, true, _) if width >= ZOOM_LABEL.width() => (ZOOM_LABEL, zoom_style()),
+            (false, false, Some(_)) if width >= OTHER_SIZE_LABEL.width() => {
+                (OTHER_SIZE_LABEL, foreign_size_style())
+            }
+            (false, ..) => (MOON, luneta_style(snapshot)),
         };
+        assert!(
+            minimal.width() <= width,
+            "minimal status bar fallback fits within area width"
+        );
         let pad = pad.min(width - minimal.width());
-        let style = luneta_style(snapshot);
         buffer.set_stringn(
             area.x + u16::try_from(pad).unwrap_or(0),
             area.y,
@@ -866,6 +901,43 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
     }
 }
 
+fn zoom_style() -> Style {
+    Style::new()
+        .fg(moonlight::INK)
+        .bg(moonlight::YELLOW)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn zoom_pill(hint: bool) -> [Span<'static>; 3] {
+    let cap = Style::new().fg(moonlight::YELLOW);
+    let label = if hint { ZOOM_HINT_LABEL } else { ZOOM_LABEL };
+    [
+        Span::styled(PILL_LEFT, cap),
+        Span::styled(label, zoom_style()),
+        Span::styled(PILL_RIGHT, cap),
+    ]
+}
+
+fn foreign_size_style() -> Style {
+    Style::new()
+        .fg(moonlight::INK)
+        .bg(moonlight::CYAN)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn foreign_size_pill(foreign: ForeignSize, hint: bool) -> [Span<'static>; 3] {
+    let cap = Style::new().fg(moonlight::CYAN);
+    let label = match (foreign, hint) {
+        (ForeignSize::CanTake, true) => OTHER_SIZE_HINT_LABEL,
+        (ForeignSize::CanTake, false) | (ForeignSize::InTerminal, _) => OTHER_SIZE_LABEL,
+    };
+    [
+        Span::styled(PILL_LEFT, cap),
+        Span::styled(label, foreign_size_style()),
+        Span::styled(PILL_RIGHT, cap),
+    ]
+}
+
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
     let mode = snapshot.focus.mode();
     let label = if snapshot.away { AWAY } else { MOON };
@@ -877,6 +949,14 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
             format!(" ({key})"),
             Style::new().fg(moonlight::MUTE),
         ));
+    }
+    if snapshot.zoomed {
+        spans.push(Span::raw(" "));
+        spans.extend(zoom_pill(policy.tier().show_zoom_hint()));
+    }
+    if let Some(foreign) = snapshot.foreign_size {
+        spans.push(Span::raw(" "));
+        spans.extend(foreign_size_pill(foreign, policy.tier().show_size_hint()));
     }
     if !policy.tier().show_tallies() || !snapshot.focus.sidebar_collapsed() {
         return spans;
@@ -1609,6 +1689,8 @@ mod tests {
                 collapsed: false,
             },
             away: false,
+            zoomed: false,
+            foreign_size: None,
             tallies: CollapsedTallies::default(),
             machine: None,
             hardware: None,
@@ -1956,6 +2038,8 @@ mod tests {
                 collapsed: true,
             },
             away: false,
+            zoomed: false,
+            foreign_size: None,
             tallies: CollapsedTallies {
                 waiting: 2,
                 unread: 1,
@@ -3005,5 +3089,139 @@ mod tests {
                 assert!(row.contains("+3 more"), "width={width} keeps count: {row}");
             }
         }
+    }
+
+    #[test]
+    fn zoomed_status_bar_shows_hint_and_shortens_on_narrow_widths() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let unzoomed = Snapshot::default();
+        let unzoomed_area = Rect::new(0, 0, 80, 1);
+        let mut unzoomed_buf = Buffer::empty(unzoomed_area);
+        draw(
+            &mut unzoomed_buf,
+            unzoomed_area,
+            &unzoomed,
+            SpinnerFrame::REST,
+            wall,
+        );
+        assert!(!row_text(&unzoomed_buf, unzoomed_area).contains("ZOOM"));
+
+        let zoomed = Snapshot {
+            zoomed: true,
+            ..Snapshot::default()
+        };
+
+        let wide_area = Rect::new(0, 0, 80, 1);
+        let mut wide_buf = Buffer::empty(wide_area);
+        draw(&mut wide_buf, wide_area, &zoomed, SpinnerFrame::REST, wall);
+        let wide_row = row_text(&wide_buf, wide_area);
+        assert!(
+            wide_row.contains(&format!("{PILL_LEFT}ZOOM (Ctrl+w z){PILL_RIGHT}")),
+            "{wide_row}"
+        );
+        moonlight::assert_buffer_contrast(&wide_buf, "statusbar zoomed wide");
+
+        let compact_area = Rect::new(0, 0, 22, 1);
+        let mut compact_buf = Buffer::empty(compact_area);
+        draw(
+            &mut compact_buf,
+            compact_area,
+            &zoomed,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let compact_row = row_text(&compact_buf, compact_area);
+        assert!(
+            compact_row.contains(&format!("{PILL_LEFT}ZOOM{PILL_RIGHT}")),
+            "{compact_row}"
+        );
+        assert!(!compact_row.contains("Ctrl+w z"), "{compact_row}");
+        moonlight::assert_buffer_contrast(&compact_buf, "statusbar zoomed compact");
+
+        let narrow_area = Rect::new(0, 0, 9, 1);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        draw(
+            &mut narrow_buf,
+            narrow_area,
+            &zoomed,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let narrow_row = row_text(&narrow_buf, narrow_area);
+        assert!(narrow_row.contains("ZOOM"), "{narrow_row}");
+        moonlight::assert_buffer_contrast(&narrow_buf, "statusbar zoomed narrow");
+    }
+
+    #[test]
+    fn foreign_size_status_bar_shows_typing_hint_and_shortens_on_narrow_widths() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let owned = Snapshot::default();
+        let wide_area = Rect::new(0, 0, 80, 1);
+        let mut owned_buf = Buffer::empty(wide_area);
+        draw(&mut owned_buf, wide_area, &owned, SpinnerFrame::REST, wall);
+        assert!(!row_text(&owned_buf, wide_area).contains(OTHER_SIZE_LABEL));
+
+        let foreign = Snapshot {
+            foreign_size: Some(ForeignSize::CanTake),
+            ..Snapshot::default()
+        };
+        let mut wide_buf = Buffer::empty(wide_area);
+        draw(&mut wide_buf, wide_area, &foreign, SpinnerFrame::REST, wall);
+        let wide_row = row_text(&wide_buf, wide_area);
+        assert!(
+            wide_row.contains(&format!("{PILL_LEFT}{OTHER_SIZE_HINT_LABEL}{PILL_RIGHT}")),
+            "{wide_row}"
+        );
+        moonlight::assert_buffer_contrast(&wide_buf, "statusbar foreign size wide");
+
+        let compact_area = Rect::new(0, 0, 26, 1);
+        let mut compact_buf = Buffer::empty(compact_area);
+        draw(
+            &mut compact_buf,
+            compact_area,
+            &foreign,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let compact_row = row_text(&compact_buf, compact_area);
+        assert!(
+            compact_row.contains(&format!("{PILL_LEFT}{OTHER_SIZE_LABEL}{PILL_RIGHT}")),
+            "{compact_row}"
+        );
+        assert!(!compact_row.contains("type to take"), "{compact_row}");
+        moonlight::assert_buffer_contrast(&compact_buf, "statusbar foreign size compact");
+
+        let narrow_area = Rect::new(0, 0, 12, 1);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        draw(
+            &mut narrow_buf,
+            narrow_area,
+            &foreign,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let narrow_row = row_text(&narrow_buf, narrow_area);
+        assert!(narrow_row.contains(OTHER_SIZE_LABEL), "{narrow_row}");
+        moonlight::assert_buffer_contrast(&narrow_buf, "statusbar foreign size narrow");
+
+        let in_terminal = Snapshot {
+            foreign_size: Some(ForeignSize::InTerminal),
+            ..Snapshot::default()
+        };
+        let mut inner_buf = Buffer::empty(wide_area);
+        draw(
+            &mut inner_buf,
+            wide_area,
+            &in_terminal,
+            SpinnerFrame::REST,
+            wall,
+        );
+        let inner_row = row_text(&inner_buf, wide_area);
+        assert!(
+            inner_row.contains(&format!("{PILL_LEFT}{OTHER_SIZE_LABEL}{PILL_RIGHT}")),
+            "{inner_row}"
+        );
+        assert!(!inner_row.contains("type to take"), "{inner_row}");
+        moonlight::assert_buffer_contrast(&inner_buf, "statusbar foreign size inner");
     }
 }

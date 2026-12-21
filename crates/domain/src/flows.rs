@@ -752,13 +752,9 @@ impl ReviewSkills {
         self.iter().map(|skill| skill.as_str().to_owned()).collect()
     }
 
-    pub fn of_api(
-        stage_skill: Option<&str>,
-        stage_skills: &[String],
-    ) -> Result<Option<ReviewSkills>, String> {
-        let legacy = stage_skill.map(SkillName::parse).transpose()?;
+    pub fn of_api(stage_skills: &[String]) -> Result<Option<ReviewSkills>, String> {
         if stage_skills.is_empty() {
-            return Ok(legacy.map(ReviewSkills::single));
+            return Ok(None);
         }
         if stage_skills.len() > STAGE_SKILLS_MAX {
             return Err(format!(
@@ -771,11 +767,6 @@ impl ReviewSkills {
             parsed.push(SkillName::parse(raw)?);
         }
         let skills = ReviewSkills::from_list(parsed)?;
-        if let Some(legacy_skill) = legacy
-            && skills.single_skill() != Some(&legacy_skill)
-        {
-            return Err("flow stage_skill disagrees with stage_skills".to_owned());
-        }
         Ok(Some(skills))
     }
 }
