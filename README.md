@@ -181,6 +181,14 @@ tar -xzf lune-<version>-<target>.tar.gz
 
 On macOS without `sha256sum`, use `shasum -a 256` in its place.
 
+To verify the build provenance attestation of a downloaded archive or
+`SHA256SUMS` with the GitHub CLI:
+
+```sh
+gh attestation verify lune-<version>-<target>.tar.gz --repo lorenzolfm/lune
+gh attestation verify SHA256SUMS --repo lorenzolfm/lune
+```
+
 ### Nix
 
 lune also builds with Nix, on `x86_64-linux`, `aarch64-linux` and
