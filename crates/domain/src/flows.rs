@@ -3912,6 +3912,12 @@ enum TurnAccess {
     Taken,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LandPushKind {
+    Standard,
+    Rebase,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "UnknownStreakOnDisk")]
 pub struct UnknownStreak {
@@ -8828,13 +8834,13 @@ impl FlowRun {
                 result,
                 now_secs: pushed_at,
             } => {
-                self.on_push_finished(result, pushed_at, &mut effects);
+                self.on_land_push_finished(LandPushKind::Standard, result, pushed_at, &mut effects);
             }
             FlowEvent::LeasePushFinished {
                 result,
                 now_secs: pushed_at,
             } => {
-                self.on_lease_push_finished(result, pushed_at, &mut effects);
+                self.on_land_push_finished(LandPushKind::Rebase, result, pushed_at, &mut effects);
             }
             FlowEvent::RemoteHeadReconciled {
                 outcome,
@@ -10173,23 +10179,39 @@ impl FlowRun {
         });
     }
 
-    fn on_push_finished(
+    fn on_land_push_finished(
         &mut self,
+        kind: LandPushKind,
         result: Result<LandingCheckout, String>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
-        let FlowPhase::Landing(LandState::Pushing { turn }) = &self.phase else {
-            return;
+        let (turn, clears_draft, rebase_head) = match (kind, &self.phase) {
+            (LandPushKind::Standard, FlowPhase::Landing(LandState::Pushing { turn })) => {
+                (turn.clone().into_wait(), true, None)
+            }
+            (
+                LandPushKind::Rebase,
+                FlowPhase::Landing(LandState::PushingRebase {
+                    expected_head,
+                    turn,
+                }),
+            ) => (
+                WaitTurn::Held(turn.clone()),
+                false,
+                Some(expected_head.clone()),
+            ),
+            _ => return,
         };
-        let turn = turn.clone();
         match result {
             Ok(checkout) => {
                 let head = checkout.head.clone();
                 self.local_checkout = Some(checkout);
                 self.batch_pushed_head = None;
-                self.opened_draft = None;
-                self.wait_for_pr(head, now_secs, turn.into_wait(), effects);
+                if clears_draft {
+                    self.opened_draft = None;
+                }
+                self.wait_for_pr(head, now_secs, turn, effects);
             }
             Err(why) => {
                 let (reason, detail) = if is_network_failure(&why) {
@@ -10200,44 +10222,13 @@ impl FlowRun {
                 } else {
                     (PauseReason::PushFailed, why)
                 };
-                let paused = PauseState::bare_restart(reason, detail);
-                self.pause(paused, effects, true);
-            }
-        }
-    }
-
-    fn on_lease_push_finished(
-        &mut self,
-        result: Result<LandingCheckout, String>,
-        now_secs: u64,
-        effects: &mut Vec<FlowEffect>,
-    ) {
-        let FlowPhase::Landing(LandState::PushingRebase {
-            expected_head,
-            turn,
-        }) = &self.phase
-        else {
-            return;
-        };
-        let (expected_head, turn) = (expected_head.clone(), turn.clone());
-        match result {
-            Ok(checkout) => {
-                let head = checkout.head.clone();
-                self.local_checkout = Some(checkout);
-                self.batch_pushed_head = None;
-                self.wait_for_pr(head, now_secs, WaitTurn::Held(turn), effects);
-            }
-            Err(why) => {
-                let (reason, detail) = if is_network_failure(&why) {
-                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
-                        return;
-                    };
-                    (PauseReason::NetworkFailed, exhausted)
-                } else {
-                    (PauseReason::PushFailed, why)
+                let paused = match rebase_head {
+                    Some(expected_head) => {
+                        let resumes = StoppedResumes::PushRebase { expected_head };
+                        PauseState::stopped(reason, detail, resumes)
+                    }
+                    None => PauseState::bare_restart(reason, detail),
                 };
-                let resumes = StoppedResumes::PushRebase { expected_head };
-                let paused = PauseState::stopped(reason, detail, resumes);
                 self.pause(paused, effects, true);
             }
         }
