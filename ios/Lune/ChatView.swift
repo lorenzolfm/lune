@@ -125,6 +125,25 @@ struct ChatView: View {
     }
 }
 
+struct ScrollFollow: Equatable {
+    private let turnID: AskTurn.ID?
+    private let stepCount: Int
+    private let stopped: TurnStop?
+    private let waiting: Bool
+
+    init(lastTurn: AskTurn?, waiting: Bool) {
+        turnID = lastTurn?.id
+        stepCount = lastTurn?.steps.count ?? 0
+        stopped = lastTurn?.stopped
+        self.waiting = waiting
+    }
+
+    func shouldScroll(from previous: Self, awayFromEnd: Bool) -> Bool {
+        if turnID != previous.turnID { return true }
+        return !awayFromEnd && self != previous
+    }
+}
+
 private struct ChatTranscript: View {
     let thread: ChatThread
     let machines: [MachineReach]
@@ -165,8 +184,14 @@ private struct ChatTranscript: View {
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: thread.turns.last?.id) { _, _ in
-                reader.scrollTo("end", anchor: .bottom)
+            .simultaneousGesture(
+                TapGesture().onEnded { _ in typing = false },
+                including: typing ? .all : .subviews
+            )
+            .onChange(of: ScrollFollow(lastTurn: thread.turns.last, waiting: waiting)) { old, new in
+                if new.shouldScroll(from: old, awayFromEnd: awayFromEnd) {
+                    reader.scrollTo("end", anchor: .bottom)
+                }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height - geometry.visibleRect.maxY > 100
@@ -322,6 +347,10 @@ private struct ChatTranscript: View {
         }
         .defaultScrollAnchor(.center, for: .alignment)
         .scrollDismissesKeyboard(.interactively)
+        .simultaneousGesture(
+            TapGesture().onEnded { _ in typing = false },
+            including: typing ? .all : .subviews
+        )
     }
 }
 
