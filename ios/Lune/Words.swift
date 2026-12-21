@@ -19,6 +19,92 @@ struct AgentScreenRequest: Equatable {
     }
 }
 
+enum AgentScreenReading: Equatable {
+    case idle
+    case load(AgentScreenRequest, route: At)
+
+    var shouldLoad: Bool {
+        if case .load = self { true } else { false }
+    }
+}
+
+enum AgentAvailability: Equatable {
+    case exited
+    case offline(AgentScreenRequest)
+    case reached(AgentScreenRequest, route: At)
+
+    init(agent: Agent?, machine: Machine?) {
+        guard let agent else {
+            self = .exited
+            return
+        }
+        let request = AgentScreenRequest(agent)
+        guard let machine else {
+            self = .offline(request)
+            return
+        }
+        precondition(
+            agent.machine == machine.name,
+            "agent and machine must belong to the same host")
+        if machine.reached.isReached {
+            assert(!machine.at.via.isEmpty, "reached route host must not be empty")
+            self = .reached(request, route: machine.at)
+        } else {
+            self = .offline(request)
+        }
+    }
+
+    var agentID: AgentID? {
+        switch self {
+        case .exited: nil
+        case .offline(let request), .reached(let request, _): request.identity
+        }
+    }
+
+    var hasAgent: Bool {
+        agentID != nil
+    }
+
+    var isReached: Bool {
+        if case .reached = self { true } else { false }
+    }
+
+    var canInteract: Bool {
+        isReached
+    }
+
+    var showsWaitingContent: Bool {
+        hasAgent
+    }
+
+    var staleFooter: String? {
+        switch self {
+        case .offline:
+            "Agent status and screen may be out of date until this machine reconnects."
+        case .exited, .reached:
+            nil
+        }
+    }
+
+    func screenReading(active: Bool) -> AgentScreenReading {
+        guard active, case .reached(let request, let route) = self else {
+            return .idle
+        }
+        return .load(request, route: route)
+    }
+
+    func clearsScreenState(after previous: AgentAvailability) -> Bool {
+        switch (previous.agentID, agentID) {
+        case (nil, _):
+            false
+        case (.some, nil):
+            true
+        case (let before?, let now?):
+            before != now
+        }
+    }
+}
+
 extension Agent {
     var identity: AgentID { AgentID(machine: machine, pid: pid, startedAt: startedAt) }
 
