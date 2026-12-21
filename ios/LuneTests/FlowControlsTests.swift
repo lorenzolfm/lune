@@ -30,41 +30,77 @@ struct FlowControlsTests {
 
     @Test func activeNonDoneFlowsAllowHarnessSwitchingWithoutPausedControls() {
         let activeStates: [FlowState] = [
-            .queued, .running, .landing, .waitingForGithub, .waitingForAgentQuota,
-            .waitingInteractive, .confirmMerge,
+            .queued, .running, .landing, .waitingInteractive, .held(noticeDismissed: false),
+            .confirmMerge,
         ]
         for state in activeStates {
-            let active = flow(state: state, controls: [.pause, .abort])
+            let active = flow(state: state, controls: [.retryStep, .pause, .abort])
+            #expect(active.harnessSwitchMode == .active)
             #expect(active.canSwitchHarness)
             #expect(active.hasMenuActions)
             #expect(active.switchHarnessControl == .resume)
+            #expect(active.acceptsHarnessSwitch(control: .resume, harness: .codex))
+            #expect(!active.acceptsHarnessSwitch(control: .retryStep, harness: .codex))
+            #expect(
+                active.busySpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Switching harness on feat…", .low))
+            #expect(
+                active.completedSpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Switched harness on feat to Codex"))
         }
 
         let doneStates: [FlowState] = [.merged, .readyToMerge, .reviewed]
         for state in doneStates {
             let done = flow(state: state, controls: [])
+            #expect(done.harnessSwitchMode == nil)
             #expect(!done.canSwitchHarness)
+            #expect(done.switchHarnessControl == nil)
             #expect(!done.hasMenuActions)
+            #expect(!done.acceptsHarnessSwitch(control: .resume, harness: .codex))
         }
     }
 
-    @Test func pausedFlowsUnifyHarnessSwitchingUnderOneControl() {
-        let both = flow(
-            state: .paused(noticeDismissed: false),
-            controls: [.resume, .retryStep, .abort])
-        #expect(both.canSwitchHarness)
-        #expect(both.switchHarnessControl == .resume)
+    @Test func pausedAndWaitLimitFlowsRequirePausedControlToSwitchHarness() {
+        let pausedStates: [FlowState] = [
+            .paused(noticeDismissed: false),
+            .waitingForGithub,
+            .waitingForAgentQuota,
+        ]
+        for state in pausedStates {
+            let both = flow(state: state, controls: [.resume, .retryStep, .abort])
+            #expect(both.harnessSwitchMode == .paused(.resume))
+            #expect(both.canSwitchHarness)
+            #expect(both.switchHarnessControl == .resume)
+            #expect(both.acceptsHarnessSwitch(control: .resume, harness: .codex))
+            #expect(both.acceptsHarnessSwitch(control: .retryStep, harness: .codex))
+            #expect(
+                both.busySpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Resuming feat…", .low))
+            #expect(
+                both.completedSpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Resumed feat with Codex"))
 
-        let retryOnly = flow(
-            state: .paused(noticeDismissed: false),
-            controls: [.retryStep, .abort])
-        #expect(retryOnly.canSwitchHarness)
-        #expect(retryOnly.switchHarnessControl == .retryStep)
+            let retryOnly = flow(state: state, controls: [.retryStep, .abort])
+            #expect(retryOnly.harnessSwitchMode == .paused(.retryStep))
+            #expect(retryOnly.canSwitchHarness)
+            #expect(retryOnly.switchHarnessControl == .retryStep)
+            #expect(!retryOnly.acceptsHarnessSwitch(control: .resume, harness: .codex))
+            #expect(retryOnly.acceptsHarnessSwitch(control: .retryStep, harness: .codex))
 
-        let takenOver = flow(
-            state: .paused(noticeDismissed: false),
-            controls: [.advance, .abort])
-        #expect(!takenOver.canSwitchHarness)
+            let takenOver = flow(state: state, controls: [.advance, .abort])
+            #expect(takenOver.harnessSwitchMode == nil)
+            #expect(!takenOver.canSwitchHarness)
+            #expect(takenOver.switchHarnessControl == nil)
+            #expect(!takenOver.acceptsHarnessSwitch(control: .resume, harness: .codex))
+        }
+    }
+
+    @Test func overnightFlowsRejectDisallowedHarnesses() {
+        let overnight = flow(state: .running, harness: .claudeCode, overnight: true)
+        #expect(overnight.acceptsHarnessSwitch(control: .resume, harness: .claudeCode))
+        #expect(overnight.acceptsHarnessSwitch(control: .resume, harness: .antigravity))
+        #expect(!overnight.acceptsHarnessSwitch(control: .resume, harness: .codex))
+        #expect(!overnight.acceptsHarnessSwitch(control: .resume, harness: .pi))
     }
 
     @Test func harnessOptionsAnnotateCurrentPendingAndOvernightRestrictions() {

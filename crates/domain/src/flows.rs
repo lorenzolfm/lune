@@ -7426,9 +7426,7 @@ impl FlowRun {
                 || [Some(self.harness), self.harness_next]
                     .into_iter()
                     .flatten()
-                    .any(|harness| {
-                        !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
-                    })
+                    .any(|harness| !harness.allowed_for_overnight())
                 || prompt.as_str() != format!("Tackle {}", order.issue.url())
             {
                 return Err("invalid overnight ship flow for this issue".to_owned());
@@ -8133,6 +8131,18 @@ impl FlowRun {
             self.harness_next.is_none() || !matches!(self.phase, FlowPhase::Done(_)),
             "a finished flow holds no pending switch"
         );
+        if self.overnight.is_some() {
+            assert!(
+                self.harness.allowed_for_overnight(),
+                "an overnight flow runs on an overnight-allowed harness"
+            );
+            if let Some(next) = self.harness_next {
+                assert!(
+                    next.allowed_for_overnight(),
+                    "an overnight flow switches only to an overnight-allowed harness"
+                );
+            }
+        }
         assert!(
             self.opened_draft.is_none() || self.opens_draft(),
             "only a flow that opens a draft pull request marks one ready"
@@ -13083,7 +13093,7 @@ impl FlowRegistry {
         if !issue.is_on_github() {
             return Err("overnight orders require a github.com issue".to_owned());
         }
-        if !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity) {
+        if !harness.allowed_for_overnight() {
             return Err("overnight shipping requires a metered harness".to_owned());
         }
         if self.flows.values().any(|run| {

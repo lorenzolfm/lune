@@ -19,31 +19,74 @@ struct HarnessOption: Equatable {
     let isEnabled: Bool
 }
 
+enum HarnessSwitchMode: Equatable {
+    case active
+    case paused(FlowControl)
+
+    var control: FlowControl {
+        switch self {
+        case .active: .resume
+        case .paused(let control): control
+        }
+    }
+}
+
 extension Flow {
-    var isPaused: Bool {
-        if case .paused = state { true } else { false }
+    var harnessSwitchMode: HarnessSwitchMode? {
+        switch state {
+        case .merged, .readyToMerge, .reviewed:
+            nil
+        case .paused, .waitingForGithub, .waitingForAgentQuota:
+            if controls.contains(.resume) {
+                .paused(.resume)
+            } else if controls.contains(.retryStep) {
+                .paused(.retryStep)
+            } else {
+                nil
+            }
+        case .queued, .running, .landing, .waitingInteractive, .held, .confirmMerge:
+            .active
+        }
     }
 
     var canSwitchHarness: Bool {
-        !canStartNew && (!isPaused || controls.contains(where: \.supportsHarnessSwitch))
+        harnessSwitchMode != nil
     }
 
     var hasMenuActions: Bool {
         !controls.isEmpty || canSwitchHarness
     }
 
-    var switchHarnessControl: FlowControl {
-        if controls.contains(.resume) {
-            .resume
-        } else if controls.contains(.retryStep) {
-            .retryStep
-        } else {
-            .resume
-        }
+    var switchHarnessControl: FlowControl? {
+        harnessSwitchMode?.control
     }
 
     func allowsHarness(_ candidate: Harness) -> Bool {
-        !overnight || candidate.allowedForOvernight
+        !overnight || candidate.allowedForOvernight()
+    }
+
+    func acceptsHarnessSwitch(control: FlowControl, harness: Harness) -> Bool {
+        guard let mode = harnessSwitchMode, allowsHarness(harness) else { return false }
+        switch mode {
+        case .active:
+            return control == .resume
+        case .paused:
+            return control.supportsHarnessSwitch && controls.contains(control)
+        }
+    }
+
+    func busySpoken(control: FlowControl, harness: Harness?, worktree: String) -> Spoken {
+        if harness != nil, harnessSwitchMode == .active {
+            return Spoken("Switching harness on \(worktree)…", .low)
+        }
+        return control.busySpoken(worktree: worktree)
+    }
+
+    func completedSpoken(control: FlowControl, harness: Harness?, worktree: String) -> Spoken {
+        if let harness, harnessSwitchMode == .active {
+            return Spoken("Switched harness on \(worktree) to \(harness.title)")
+        }
+        return control.completedSpoken(worktree: worktree, harness: harness)
     }
 
     var harnessOptions: [HarnessOption] {
@@ -118,11 +161,7 @@ struct FlowControlTarget: Equatable {
         }
         let offered: Bool
         if let harness {
-            offered =
-                control.supportsHarnessSwitch
-                && current.flow.canSwitchHarness
-                && current.flow.allowsHarness(harness)
-                && (!current.flow.isPaused || current.flow.controls.contains(control))
+            offered = current.flow.acceptsHarnessSwitch(control: control, harness: harness)
         } else {
             offered = current.flow.controls.contains(control)
         }
@@ -187,10 +226,9 @@ final class FlowControlCoordinator {
         feedback: FlowControlFeedback
     ) {
         if let harness {
-            precondition(control.supportsHarnessSwitch)
-            precondition(target.flow.canSwitchHarness)
-            precondition(target.flow.allowsHarness(harness))
-            precondition(!target.flow.isPaused || target.flow.controls.contains(control))
+            precondition(
+                target.flow.acceptsHarnessSwitch(control: control, harness: harness),
+                "harness switch must match the flow's switch mode and overnight eligibility")
         } else {
             precondition(target.flow.controls.contains(control))
         }
@@ -199,7 +237,8 @@ final class FlowControlCoordinator {
             feedback.onSensory(.warning)
         }
         let pending = feedback.announcements.post(
-            control.busySpoken(worktree: target.worktreeName),
+            target.flow.busySpoken(
+                control: control, harness: harness, worktree: target.worktreeName),
             settles: AnnouncementBus.busySettle)
         Task {
             defer {
@@ -219,7 +258,8 @@ final class FlowControlCoordinator {
                     on: target.seat.machine, worktree: target.seat.worktree, control: control,
                     harness: harness)
                 feedback.announcements.post(
-                    control.completedSpoken(worktree: target.worktreeName, harness: harness))
+                    target.flow.completedSpoken(
+                        control: control, harness: harness, worktree: target.worktreeName))
                 feedback.onSensory(.success)
             } catch {
                 feedback.announcements.cancel(pending)
@@ -280,11 +320,11 @@ struct FlowControlButtons: View {
             }
             .disabled(disabled)
         }
-        if flow.canSwitchHarness {
+        if let switchControl = flow.switchHarnessControl {
             Menu("Switch harness", systemImage: "arrow.triangle.2.circlepath") {
                 ForEach(flow.harnessOptions, id: \.harness) { option in
                     Button {
-                        perform(flow.switchHarnessControl, option.harness)
+                        perform(switchControl, option.harness)
                     } label: {
                         Label(option.title, image: "harness-\(option.harness.program)")
                     }

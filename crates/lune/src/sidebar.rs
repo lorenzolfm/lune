@@ -7553,12 +7553,12 @@ impl SidebarState {
 
     #[must_use]
     pub fn flow_harness(&self, on: &Machine, worktree: WorktreeId) -> Option<agents::Harness> {
-        self.flows
-            .entries()
+        shelf(&self.shelves, on)
             .iter()
-            .filter_map(sections::FlowItem::flow)
-            .find(|entry| entry.on == *on && entry.at.worktree == worktree)
-            .and_then(|entry| entry.harness)
+            .flat_map(Known::worktrees)
+            .find(|known| known.place.worktree == worktree)
+            .and_then(|known| known.flow.as_deref())
+            .and_then(|flow| flow.harness)
     }
 
     fn show_section(&mut self, showing: Showing, wall: SystemTime) {

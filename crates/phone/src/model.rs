@@ -456,6 +456,14 @@ pub enum Harness {
     Codex,
 }
 
+#[uniffi::export]
+impl Harness {
+    #[must_use]
+    pub fn allowed_for_overnight(&self) -> bool {
+        lune_domain::agent::FlowHarness::from(*self).allowed_for_overnight()
+    }
+}
+
 impl From<Harness> for api::Harness {
     fn from(harness: Harness) -> Self {
         match harness {
@@ -4185,6 +4193,35 @@ mod tests {
     }
 
     #[test]
+    fn flow_of_maps_overnight() {
+        let mut summary = api::FlowSummary {
+            worktree: 5,
+            harness: api::Harness::ClaudeCode.into(),
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            overnight: true,
+            ..api::FlowSummary::default()
+        };
+        assert!(flow_of(5, &summary).unwrap().overnight);
+
+        summary.overnight = false;
+        assert!(!flow_of(5, &summary).unwrap().overnight);
+
+        for harness in lune_domain::agent::FlowHarness::ALL {
+            let phone = Harness::from(harness.harness());
+            assert_eq!(
+                phone.allowed_for_overnight(),
+                harness.allowed_for_overnight()
+            );
+        }
+    }
+
+    #[test]
     fn agent_placement_prefers_main_orchestrator_then_project_orchestrator_then_first_view() {
         let terminal_with = |id: u64, key_id: u32, role: Option<api::TerminalRole>| api::Terminal {
             id,
@@ -4635,26 +4672,5 @@ mod tests {
         let placements = Placements::empty("nixos");
         let far = TerminalKey::of("devbox", &key(7)).unwrap();
         let _ = placements.get(&far);
-    }
-
-    #[test]
-    fn flow_of_maps_overnight() {
-        let mut summary = api::FlowSummary {
-            worktree: 5,
-            harness: api::Harness::ClaudeCode.into(),
-            flow_name: "ship".to_owned(),
-            mode: api::FlowMode::Unattended.into(),
-            step_number: 1,
-            step_total: 3,
-            stage_label: "implement".to_owned(),
-            badge: "1/3 implement".to_owned(),
-            status: Some(api::flow_summary::Status::Running(())),
-            overnight: true,
-            ..api::FlowSummary::default()
-        };
-        assert!(flow_of(5, &summary).unwrap().overnight);
-
-        summary.overnight = false;
-        assert!(!flow_of(5, &summary).unwrap().overnight);
     }
 }

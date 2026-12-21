@@ -225,10 +225,6 @@ extension Harness {
         case .codex: "codex"
         }
     }
-
-    var allowedForOvernight: Bool {
-        self == .claudeCode || self == .antigravity
-    }
 }
 
 extension Found {

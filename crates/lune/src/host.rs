@@ -5731,6 +5731,11 @@ impl Runner {
                         }
                     }
                 }
+                Ok(None) if harness.is_some() => {
+                    let note = Said::new("flow: harness switch returned no flow".to_owned())
+                        .expect("a harness switch failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
                 Ok(_) => {}
                 Err(why) => {
                     let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
@@ -16197,23 +16202,29 @@ fn harness_switch_notice(
 ) -> Result<String, String> {
     let row = rows::FlowRow::of_api(summary)?;
     row.took_switch(to)?;
-    if row.harness_next == Some(to) {
-        return Ok(match row.harness {
+    assert!(
+        row.harness == Some(to.harness()) || row.harness_next == Some(to),
+        "took_switch guarantees the summary reflects the requested harness"
+    );
+    let notice = if row.harness_next == Some(to) {
+        match row.harness {
             Some(now) => format!(
                 "ship: switches from {} to {} at its next step",
                 now.program(),
                 to.program()
             ),
             None => format!("ship: switches to {} at its next step", to.program()),
-        });
-    }
-    if before == Some(to.harness()) {
-        return Ok(format!("ship: stays on {}", to.program()));
-    }
-    Ok(match before {
-        Some(from) => format!("ship: switched from {} to {}", from.program(), to.program()),
-        None => format!("ship: switched to {}", to.program()),
-    })
+        }
+    } else if before == Some(to.harness()) {
+        format!("ship: stays on {}", to.program())
+    } else {
+        match before {
+            Some(from) => format!("ship: switched from {} to {}", from.program(), to.program()),
+            None => format!("ship: switched to {}", to.program()),
+        }
+    };
+    assert!(!notice.is_empty(), "a harness switch notice is non-empty");
+    Ok(notice)
 }
 
 fn flow_transition(
@@ -21003,6 +21014,22 @@ mod tests {
                 &summary(luned::api::Harness::ClaudeCode, None),
             ),
             Ok("ship: stays on claude".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                None,
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched to codex".to_owned())
+        );
+        assert!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            )
+            .is_err()
         );
     }
 

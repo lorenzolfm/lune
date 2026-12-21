@@ -2937,15 +2937,15 @@ impl Context {
             }
             Action::FlowResumeWithHarness | Action::FlowRetryStepWithHarness => {
                 let (worktree, flow) = self.worktree_flow()?;
-                let control = action
-                    .flow_control_with_harness()
-                    .expect("matched flow control harness actions above");
-                let flow = flow.filter(|flow| flow.has_control(control))?;
-                Offer::FlowControlHarness(
-                    worktree,
-                    FlowHarnessAction::Control(control),
-                    FlowHarnessState::of(flow),
-                )
+                let harness_action = match action {
+                    Action::FlowResumeWithHarness => FlowHarnessAction::Resume,
+                    Action::FlowRetryStepWithHarness => FlowHarnessAction::RetryStep,
+                    _ => unreachable!("matched flow control harness actions above"),
+                };
+                let flow = flow.filter(|flow| {
+                    flow.is_paused() && flow.has_control(harness_action.control())
+                })?;
+                Offer::FlowControlHarness(worktree, harness_action, FlowHarnessState::of(flow))
             }
             Action::FlowSwitchHarness => {
                 let (worktree, flow) = self.worktree_flow()?;
@@ -4311,21 +4311,23 @@ enum InteractiveStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FlowHarnessAction {
     Switch,
-    Control(FlowControl),
+    Resume,
+    RetryStep,
 }
 
 impl FlowHarnessAction {
     const fn control(self) -> FlowControl {
         match self {
-            FlowHarnessAction::Switch => FlowControl::Resume,
-            FlowHarnessAction::Control(control) => control,
+            FlowHarnessAction::Switch | FlowHarnessAction::Resume => FlowControl::Resume,
+            FlowHarnessAction::RetryStep => FlowControl::RetryStep,
         }
     }
 
-    fn title(self) -> String {
+    const fn title(self) -> &'static str {
         match self {
-            FlowHarnessAction::Switch => "Switch harness".to_owned(),
-            FlowHarnessAction::Control(control) => format!("{} with harness", control.label()),
+            FlowHarnessAction::Switch => "Switch harness",
+            FlowHarnessAction::Resume => "Resume with harness",
+            FlowHarnessAction::RetryStep => "Retry step with harness",
         }
     }
 }
@@ -5414,7 +5416,7 @@ impl InteractiveMenu {
                     }
                 }
                 (
-                    action.title(),
+                    action.title().to_owned(),
                     right,
                     body,
                     keyed(width, &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]),
@@ -7246,27 +7248,38 @@ const fn flow_harness_note(state: FlowHarnessState, harness: FlowHarness) -> &'s
     }
 }
 
-fn keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
+fn keys_line_styled(
+    keys: &str,
+    column: usize,
+    does: &str,
+    inner: usize,
+    key_style: Style,
+    name_style: Style,
+) -> Line<'static> {
     let room = inner.saturating_sub(column + GAP);
     let pad = column.saturating_sub(keys.width()) + GAP;
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(keys.to_owned(), Style::new().fg(ACCENT)),
+        Span::styled(keys.to_owned(), key_style),
         Span::raw(" ".repeat(pad)),
-        Span::styled(sidebar::cut(does, room), Style::new().fg(NAME)),
+        Span::styled(sidebar::cut(does, room), name_style),
     ])
 }
 
+fn keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
+    keys_line_styled(
+        keys,
+        column,
+        does,
+        inner,
+        Style::new().fg(ACCENT),
+        Style::new().fg(NAME),
+    )
+}
+
 fn muted_keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
-    let room = inner.saturating_sub(column + GAP);
-    let pad = column.saturating_sub(keys.width()) + GAP;
     let muted = Style::new().fg(moonlight::MUTE);
-    Line::from(vec![
-        Span::raw(" "),
-        Span::styled(keys.to_owned(), muted),
-        Span::raw(" ".repeat(pad)),
-        Span::styled(sidebar::cut(does, room), muted),
-    ])
+    keys_line_styled(keys, column, does, inner, muted, muted)
 }
 
 fn all_keys_line(inner: usize) -> Line<'static> {
@@ -11321,6 +11334,79 @@ mod tests {
 
         let finished = make_target(lune_domain::flows::FlowStatus::Merged, false, None, false);
         assert!(finished.offer(Action::FlowSwitchHarness).is_none());
+
+        let make_with_controls = |status: lune_domain::flows::FlowStatus,
+                                  controls: Vec<FlowControl>| {
+            let flow = FlowRow {
+                harness: Some(lune_domain::agent::Harness::ClaudeCode),
+                harness_next: None,
+                flow_name: label("default"),
+                mode: FlowMode::Unattended,
+                step: StepAt::of(1, 4).unwrap(),
+                stage_label: label("implement"),
+                stage_skills: None,
+                badge: "1/4 implement".to_owned(),
+                status,
+                detail: None,
+                limit_resets_at: None,
+                active_view: None,
+                resume_session: None,
+                controls,
+                step_limits: None,
+                landing: false,
+                overnight: false,
+                since: None,
+            };
+            let mut wt_row = worktree_row_data();
+            wt_row.flow = Some(Box::new(flow));
+            Context::of_worktree(
+                Machine::Local,
+                directory("/w/lune"),
+                wt_row,
+                Origin::Sidebar,
+            )
+        };
+
+        for (status, controls) in [
+            (
+                lune_domain::flows::FlowStatus::WaitingInteractive,
+                vec![FlowControl::RetryStep, FlowControl::Abort],
+            ),
+            (
+                lune_domain::flows::FlowStatus::ConfirmMerge,
+                vec![FlowControl::Resume, FlowControl::Abort],
+            ),
+            (
+                lune_domain::flows::FlowStatus::Running,
+                vec![
+                    FlowControl::RetryStep,
+                    FlowControl::Pause,
+                    FlowControl::Abort,
+                ],
+            ),
+        ] {
+            let active = make_with_controls(status, controls);
+            assert!(active.offer(Action::FlowSwitchHarness).is_some());
+            assert!(active.offer(Action::FlowResumeWithHarness).is_none());
+            assert!(active.offer(Action::FlowRetryStepWithHarness).is_none());
+        }
+
+        let quota_wait = make_with_controls(
+            lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::AgentQuotaLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            vec![
+                FlowControl::Resume,
+                FlowControl::RetryStep,
+                FlowControl::Pause,
+                FlowControl::Abort,
+            ],
+        );
+        assert!(quota_wait.offer(Action::FlowSwitchHarness).is_none());
+        assert!(quota_wait.offer(Action::FlowResumeWithHarness).is_some());
+        assert!(quota_wait.offer(Action::FlowRetryStepWithHarness).is_some());
     }
 
     #[test]

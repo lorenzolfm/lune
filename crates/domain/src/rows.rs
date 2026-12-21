@@ -197,8 +197,13 @@ impl FlowRow {
     }
 
     #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self.status, FlowStatus::Paused { .. })
+    }
+
+    #[must_use]
     pub fn can_switch_active_harness(&self) -> bool {
-        !self.is_finished() && !matches!(self.status, FlowStatus::Paused { .. })
+        !self.is_finished() && !self.is_paused()
     }
 
     #[must_use]
@@ -2135,14 +2140,23 @@ mod tests {
 
         summary.status = Some(api::flow_summary::Status::Merged(()));
         let finished = FlowRow::of_api(&summary).unwrap();
+        assert!(!finished.is_paused());
         assert!(!finished.can_switch_active_harness());
 
-        summary.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
-            reason: api::FlowPauseReason::UserPaused.into(),
-            taken_over: false,
-            notice_dismissed: false,
-        }));
-        let paused = FlowRow::of_api(&summary).unwrap();
-        assert!(!paused.can_switch_active_harness());
+        for reason in [
+            api::FlowPauseReason::UserPaused,
+            api::FlowPauseReason::AgentQuotaLimited,
+            api::FlowPauseReason::GithubRateLimited,
+        ] {
+            summary.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: reason.into(),
+                taken_over: false,
+                notice_dismissed: false,
+                limit_resets_at_secs: None,
+            }));
+            let paused = FlowRow::of_api(&summary).unwrap();
+            assert!(paused.is_paused());
+            assert!(!paused.can_switch_active_harness());
+        }
     }
 }

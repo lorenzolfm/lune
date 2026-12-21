@@ -1500,15 +1500,6 @@ impl Action {
     }
 
     #[must_use]
-    pub const fn flow_control_with_harness(self) -> Option<FlowControl> {
-        match self {
-            Action::FlowResumeWithHarness => Some(FlowControl::Resume),
-            Action::FlowRetryStepWithHarness => Some(FlowControl::RetryStep),
-            _ => None,
-        }
-    }
-
-    #[must_use]
     pub const fn sub_key(self) -> Option<char> {
         match self.placement() {
             Placement::Sub { key, .. } => Some(key),
