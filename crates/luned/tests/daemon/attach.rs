@@ -1790,6 +1790,10 @@ fn typing_in_another_lune_takes_the_worktree_size_and_delivers_the_keys_in_order
         let sized = terminal_size()?;
         (Some(sized) == drawn_inside(&wide.screen())).then_some(sized)
     });
+    wide.send(SHORT_PROMPTED);
+    eventually("the shell prompts too short to wrap across resizes", || {
+        wide.shows(SHORT_PROMPT).then_some(())
+    });
 
     let mut narrow = Window::open_sized(&owned.host, &dir, &[], 84, 24);
     eventually_showing(
