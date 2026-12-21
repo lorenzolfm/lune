@@ -210,6 +210,87 @@ impl<const N: usize> PartialEq<[Said; N]> for Talk {
     }
 }
 
+#[derive(Debug, Default)]
+struct Typed {
+    text: String,
+    version: u64,
+}
+
+impl Typed {
+    fn new(initial: Option<&str>) -> Self {
+        Self {
+            text: initial.unwrap_or("").to_owned(),
+            version: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    const fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn bump(&mut self) {
+        self.version = self
+            .version
+            .checked_add(1)
+            .expect("typed versions do not wrap");
+    }
+
+    fn push(&mut self, ch: char) {
+        self.text.push(ch);
+        self.bump();
+    }
+
+    fn pop(&mut self) {
+        if self.text.pop().is_some() {
+            self.bump();
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.text.is_empty() {
+            self.text.clear();
+            self.bump();
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.text.push_str(text);
+            self.bump();
+        }
+    }
+
+    fn push_dictated(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.text.is_empty() && !self.text.ends_with(' ') {
+            self.text.push(' ');
+        }
+        self.text.push_str(text);
+        self.bump();
+    }
+
+    fn take(&mut self) -> String {
+        let taken = std::mem::take(&mut self.text);
+        if !taken.is_empty() {
+            self.bump();
+        }
+        taken
+    }
+
+    fn restore(&mut self, text: String) {
+        if self.text != text {
+            self.text = text;
+            self.bump();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BodyVersion {
     talk: u64,
@@ -296,11 +377,11 @@ impl Snapshot {
 #[derive(Debug)]
 struct ShownBody {
     page: Page,
-    version: BodyVersion,
+    key: BodyCacheKey,
 }
 
 impl ShownBody {
-    fn new(page: Page, version: BodyVersion) -> Self {
+    fn new(page: Page, key: BodyCacheKey) -> Self {
         assert!(
             page.area().x() >= 1,
             "a shown ask body leaves room for its one-cell margin"
@@ -310,15 +391,19 @@ impl ShownBody {
             usize::from(page.area().height().get()),
             "each shown row has a page line"
         );
-        Self { page, version }
+        Self { page, key }
     }
 
     const fn text(&self) -> NonEmptyRect {
         self.page.area()
     }
 
+    const fn key(&self) -> BodyCacheKey {
+        self.key
+    }
+
     const fn version(&self) -> BodyVersion {
-        self.version
+        self.key.body_version()
     }
 
     fn hit(&self) -> Rect {
@@ -340,17 +425,19 @@ enum DrawnAsk {
         footer_spots: Spots<KeyEvent>,
     },
     Shown {
-        body: ShownBody,
+        body: Box<ShownBody>,
         selecting: Selecting,
         footer_spots: Spots<KeyEvent>,
     },
 }
 
+#[derive(Clone, Debug)]
 struct RowCut {
     column: usize,
     took: String,
 }
 
+#[derive(Clone, Debug)]
 struct BodyRow {
     line: Line<'static>,
     join: Option<Join>,
@@ -363,10 +450,6 @@ struct Body {
 }
 
 impl Body {
-    fn lines(&self) -> impl Iterator<Item = &Line<'static>> {
-        self.rows.iter().map(|row| &row.line)
-    }
-
     fn truncate(&mut self, rows_max: usize) -> bool {
         if self.rows.len() > rows_max {
             let kept = rows_max.saturating_sub(1);
@@ -397,26 +480,149 @@ impl Body {
         );
         self.rows.iter().any(|row| row.spinner)
     }
+}
 
-    fn into_page(self, text: NonEmptyRect) -> Page {
-        assert_eq!(
-            self.rows.len(),
-            usize::from(text.height().get()),
-            "each body row has a line"
-        );
-        let mut lines = Vec::with_capacity(self.rows.len());
-        let mut joins = BTreeMap::new();
-        let mut cuts = Spots::default();
-        for (line_index, row) in self.rows.into_iter().enumerate() {
-            lines.push(unpad(row.line));
-            if let Some(join) = row.join {
-                joins.insert(line_index, Continuation { join, indent: 0 });
-            }
-            if let Some(cut) = row.cut {
-                cuts.add(line_index, cut.column..cut.column + 1, cut.took);
-            }
+fn page_from_rows(rows: &[BodyRow], text: NonEmptyRect) -> Page {
+    assert_eq!(
+        rows.len(),
+        usize::from(text.height().get()),
+        "each body row has a line"
+    );
+    let mut lines = Vec::with_capacity(rows.len());
+    let mut joins = BTreeMap::new();
+    let mut cuts = Spots::default();
+    for (line_index, row) in rows.iter().enumerate() {
+        lines.push(unpad(row.line.clone()));
+        if let Some(join) = row.join {
+            joins.insert(line_index, Continuation { join, indent: 0 });
         }
-        Page::new(text, lines, joins, cuts)
+        if let Some(cut) = &row.cut {
+            cuts.add(line_index, cut.column..cut.column + 1, cut.took.clone());
+        }
+    }
+    Page::new(text, lines, joins, cuts)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TalkCacheKey {
+    talk_version: u64,
+    inner: usize,
+    rows_max: usize,
+}
+
+#[derive(Debug)]
+struct TalkCache {
+    key: TalkCacheKey,
+    rows: Vec<BodyRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyTailKey {
+    Prompt {
+        typed_version: u64,
+        cursor: bool,
+    },
+    Turning {
+        harness: Harness,
+        frame: SpinnerFrame,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BodyCacheKey {
+    talk_version: u64,
+    tail: BodyTailKey,
+    inner: usize,
+    rows_max: usize,
+}
+
+impl BodyCacheKey {
+    const fn body_version(self) -> BodyVersion {
+        BodyVersion {
+            talk: self.talk_version,
+            turning: matches!(self.tail, BodyTailKey::Turning { .. }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BodyCache {
+    key: BodyCacheKey,
+    rows: Vec<BodyRow>,
+    kept_spinner: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LayoutStats {
+    talk_wraps: usize,
+    body_rebuilds: usize,
+    page_rebuilds: usize,
+}
+
+#[derive(Debug, Default)]
+struct LayoutCache {
+    talk: Option<TalkCache>,
+    body: Option<BodyCache>,
+    #[cfg(test)]
+    stats: LayoutStats,
+}
+
+impl LayoutCache {
+    fn prepare_body(
+        &mut self,
+        talk: &Talk,
+        typed: &Typed,
+        turn: Option<&ActiveTurn>,
+        inner: usize,
+        rows_max: usize,
+        cursor: bool,
+        wall: SystemTime,
+    ) -> &BodyCache {
+        let tail = match turn {
+            Some(turn) => BodyTailKey::Turning {
+                harness: turn.harness,
+                frame: sidebar::frame(wall),
+            },
+            None => BodyTailKey::Prompt {
+                typed_version: typed.version(),
+                cursor,
+            },
+        };
+        let key = BodyCacheKey {
+            talk_version: talk.version(),
+            tail,
+            inner,
+            rows_max,
+        };
+        if self.body.as_ref().is_some_and(|cached| cached.key != key) {
+            self.body = None;
+        }
+        let cached = self.body.get_or_insert_with(|| {
+            let mut body = build_body(
+                &mut self.talk,
+                #[cfg(test)]
+                &mut self.stats,
+                talk,
+                typed,
+                key,
+            );
+            let kept_spinner = body.truncate(rows_max);
+            #[cfg(test)]
+            {
+                self.stats.body_rebuilds += 1;
+            }
+            BodyCache {
+                key,
+                rows: body.rows,
+                kept_spinner,
+            }
+        });
+        assert!(
+            cached.rows.len() <= rows_max,
+            "cached ask body fits its row budget"
+        );
+        cached
     }
 }
 
@@ -536,7 +742,8 @@ pub struct Ask {
     mode: AskMode,
     turn: Option<ActiveTurn>,
     talk: Talk,
-    typed: String,
+    typed: Typed,
+    layout: Option<Box<LayoutCache>>,
     drawn: DrawnAsk,
 }
 
@@ -562,7 +769,8 @@ impl Ask {
             },
             turn: None,
             talk: Talk::default(),
-            typed: String::new(),
+            typed: Typed::default(),
+            layout: None,
             drawn: DrawnAsk::Unshown,
         }
     }
@@ -591,7 +799,8 @@ impl Ask {
             },
             turn: None,
             talk: Talk::default(),
-            typed: String::new(),
+            typed: Typed::default(),
+            layout: None,
             drawn: DrawnAsk::Unshown,
         }
     }
@@ -653,7 +862,8 @@ impl Ask {
             mode: AskMode::Review(ReviewSession::Unstarted { context }),
             turn: None,
             talk: Talk::default(),
-            typed: initial.unwrap_or("").to_owned(),
+            typed: Typed::new(initial),
+            layout: None,
             drawn: DrawnAsk::Unshown,
         }
     }
@@ -706,7 +916,7 @@ impl Ask {
         let bare = key.modifiers().difference(KeyModifiers::SHIFT).is_empty();
         let control = key.modifiers() == KeyModifiers::CONTROL;
         match key.code() {
-            KeyCode::Enter if bare && key.is_press() && !self.typed.trim().is_empty() => {
+            KeyCode::Enter if bare && key.is_press() && !self.typed.as_str().trim().is_empty() => {
                 self.clear_selection();
                 Edited::Send
             }
@@ -781,11 +991,7 @@ impl Ask {
         if self.turning() {
             return;
         }
-        let text = plain(text);
-        if !self.typed.is_empty() && !self.typed.ends_with(' ') && !text.is_empty() {
-            self.typed.push(' ');
-        }
-        self.typed.push_str(&text);
+        self.typed.push_dictated(&plain(text));
     }
 
     pub fn prepare_turn(
@@ -797,7 +1003,7 @@ impl Ask {
         if self.turning() {
             return None;
         }
-        let words = std::mem::take(&mut self.typed).trim().to_owned();
+        let words = self.typed.take().trim().to_owned();
         if words.is_empty() {
             return None;
         }
@@ -819,7 +1025,7 @@ impl Ask {
                     None => match CommandHarness::from_picked(picked) {
                         Ok(harness) => harness,
                         Err(why) => {
-                            self.typed = words;
+                            self.typed.restore(words);
                             self.talk.push(Said::Wrong(format!("ask: {why}")));
                             return None;
                         }
@@ -976,13 +1182,6 @@ impl Ask {
             }
         }
         self.number = number;
-    }
-
-    const fn body_version(&self) -> BodyVersion {
-        BodyVersion {
-            talk: self.talk.version(),
-            turning: self.turn.is_some(),
-        }
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> Mouse {
@@ -1154,14 +1353,6 @@ impl Ask {
         let (keys_line, spots) = menu::keyed(inner, &keys);
         footer.push(keys_line);
         let body_rows_max = room.saturating_sub(footer.len());
-        let mut body = self.body(inner, body_rows_max, true, sidebar::frame(wall));
-        let kept_spinner = body.truncate(body_rows_max) && inner > 0;
-        if room >= footer.len() {
-            assert!(
-                body.rows.len() + footer.len() <= room,
-                "ask overlay body and footer fit in room"
-            );
-        }
         let right = match &self.works {
             Works::Here(cwd) => sidebar::short_cwd(&cwd.to_string_lossy()),
             Works::There { on, cwd: Some(cwd) } => {
@@ -1169,10 +1360,37 @@ impl Ask {
             }
             Works::There { on, cwd: None } => format!("~ on {on}"),
         };
-        let box_area = box_room.draw(buffer, TITLE, &right, body.lines().chain(&footer));
+        let layout = self.layout.get_or_insert_default();
+        let body = layout.prepare_body(
+            &self.talk,
+            &self.typed,
+            self.turn.as_ref(),
+            inner,
+            body_rows_max,
+            true,
+            wall,
+        );
+        let kept_spinner = body.kept_spinner && inner > 0;
+        if room >= footer.len() {
+            assert!(
+                body.rows.len() + footer.len() <= room,
+                "ask overlay body and footer fit in room"
+            );
+        }
+        let box_area = box_room.draw(
+            buffer,
+            TITLE,
+            &right,
+            body.rows.iter().map(|row| &row.line).chain(&footer),
+        );
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
-        self.finish_draw(buffer, box_area, body, footer.len(), spots);
+        if finish_draw(&mut self.drawn, buffer, box_area, body, footer.len(), spots) {
+            #[cfg(test)]
+            {
+                layout.stats.page_rebuilds += 1;
+            }
+        }
         if kept_spinner {
             cadence.spin();
         }
@@ -1204,89 +1422,132 @@ impl Ask {
             return (0, cadence);
         };
         let body_rows_max = usize::from(most.saturating_sub(3));
-        let mut body = self.body(inner, body_rows_max, cursor, sidebar::frame(wall));
-        let kept_spinner = body.truncate(body_rows_max);
+        let layout = self.layout.get_or_insert_default();
+        let body = layout.prepare_body(
+            &self.talk,
+            &self.typed,
+            self.turn.as_ref(),
+            inner,
+            body_rows_max,
+            cursor,
+            wall,
+        );
+        let kept_spinner = body.kept_spinner;
         let (keys_line, spots) = menu::keyed(inner, hints);
         let footer = [keys_line];
         let total_lines = body.rows.len() + footer.len();
         let rows = u16::try_from(total_lines + 2).map_or(most, |rows| rows.min(most));
         assert!(rows <= area.height, "the prompt's box fits in the home");
         let asked = Rect::new(area.x, area.bottom() - rows, area.width, rows);
-        let lines: Vec<&Line<'_>> = body.lines().chain(&footer).collect();
+        let lines: Vec<&Line<'_>> = body
+            .rows
+            .iter()
+            .map(|row| &row.line)
+            .chain(&footer)
+            .collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
-        self.finish_draw(buffer, asked, body, footer.len(), spots);
+        if finish_draw(&mut self.drawn, buffer, asked, body, footer.len(), spots) {
+            #[cfg(test)]
+            {
+                layout.stats.page_rebuilds += 1;
+            }
+        }
         if kept_spinner {
             cadence.spin();
         }
         (rows, cadence)
     }
 
-    fn finish_draw(
-        &mut self,
-        buffer: &mut Buffer,
-        box_area: Rect,
-        body: Body,
-        footer_rows: usize,
-        spots: Spots<KeyEvent>,
-    ) {
-        let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
-        let inner = box_area.width.saturating_sub(2);
-        let footer_spots =
-            if body.rows.len() + footer_rows <= usize::from(box_area.height.saturating_sub(2)) {
-                let footer_y = box_area.bottom() - 2;
-                spots.placed(Rect::new(box_area.x + 1, footer_y, inner, 1))
-            } else {
-                Spots::default()
-            };
-        let Some(text) = NonEmptyRect::of(Rect::new(
-            box_area.x + 2,
-            box_area.y + 1,
-            inner.saturating_sub(1),
-            body_rows,
-        )) else {
-            self.drawn = DrawnAsk::FooterOnly { footer_spots };
-            return;
-        };
-        assert!(
-            body_rows <= box_area.height.saturating_sub(2),
-            "body rows fit inside the box borders"
-        );
-        let shown = ShownBody::new(body.into_page(text), self.body_version());
-        let selecting = match std::mem::take(&mut self.drawn) {
-            DrawnAsk::Unshown | DrawnAsk::FooterOnly { .. } => Selecting::Still,
-            DrawnAsk::Shown { selecting, .. } => match selecting {
-                Selecting::Still => Selecting::Still,
-                Selecting::Pressed { ref snapshot, .. }
-                | Selecting::Sweeping { ref snapshot, .. }
-                | Selecting::Swept { ref snapshot, .. }
-                    if !snapshot.keeps(&shown) =>
-                {
-                    Selecting::Still
-                }
-                kept @ (Selecting::Pressed { .. }
-                | Selecting::Sweeping { .. }
-                | Selecting::Swept { .. }) => kept,
-            },
-        };
-        if let Selecting::Sweeping { sweep, .. } | Selecting::Swept { sweep, .. } = &selecting {
-            sweep.draw(buffer, shown.text());
-        }
-        self.drawn = DrawnAsk::Shown {
-            body: shown,
-            selecting,
-            footer_spots,
-        };
+    #[cfg(test)]
+    fn layout_stats(&self) -> LayoutStats {
+        self.layout.as_deref().map_or_default(|layout| layout.stats)
     }
+}
 
-    fn body(&self, inner: usize, rows_max: usize, cursor: bool, frame: SpinnerFrame) -> Body {
-        if rows_max == 0 {
-            return Body { rows: Vec::new() };
+fn finish_draw(
+    drawn: &mut DrawnAsk,
+    buffer: &mut Buffer,
+    box_area: Rect,
+    body: &BodyCache,
+    footer_rows: usize,
+    spots: Spots<KeyEvent>,
+) -> bool {
+    let body_rows_len = body.rows.len();
+    let body_rows = u16::try_from(body_rows_len).expect("body lines fit in box height");
+    let inner = box_area.width.saturating_sub(2);
+    let footer_spots =
+        if body_rows_len + footer_rows <= usize::from(box_area.height.saturating_sub(2)) {
+            let footer_y = box_area.bottom() - 2;
+            spots.placed(Rect::new(box_area.x + 1, footer_y, inner, 1))
+        } else {
+            Spots::default()
+        };
+    let Some(text) = NonEmptyRect::of(Rect::new(
+        box_area.x + 2,
+        box_area.y + 1,
+        inner.saturating_sub(1),
+        body_rows,
+    )) else {
+        *drawn = DrawnAsk::FooterOnly { footer_spots };
+        return false;
+    };
+    assert!(
+        body_rows <= box_area.height.saturating_sub(2),
+        "body rows fit inside the box borders"
+    );
+    let (prior_body, prior_selecting) = match std::mem::take(drawn) {
+        DrawnAsk::Shown {
+            body, selecting, ..
+        } => (Some(body), selecting),
+        DrawnAsk::Unshown | DrawnAsk::FooterOnly { .. } => (None, Selecting::Still),
+    };
+    let (shown, rebuilt) = match prior_body {
+        Some(prior) if prior.key() == body.key && prior.text() == text => (prior, false),
+        _ => (
+            Box::new(ShownBody::new(page_from_rows(&body.rows, text), body.key)),
+            true,
+        ),
+    };
+    let selecting = match prior_selecting {
+        Selecting::Still => Selecting::Still,
+        Selecting::Pressed { ref snapshot, .. }
+        | Selecting::Sweeping { ref snapshot, .. }
+        | Selecting::Swept { ref snapshot, .. }
+            if !snapshot.keeps(&shown) =>
+        {
+            Selecting::Still
         }
-        let dim = Style::new().add_modifier(Modifier::DIM);
-        let yours = Style::new().fg(ACCENT);
-        let tail = if let Some(turn) = &self.turn {
-            let asked = headless::writer(turn.harness, asks::MODEL);
-            menu::waiting(&format!("Asking {asked}…"), inner, dim, frame)
+        kept @ (Selecting::Pressed { .. }
+        | Selecting::Sweeping { .. }
+        | Selecting::Swept { .. }) => kept,
+    };
+    if let Selecting::Sweeping { sweep, .. } | Selecting::Swept { sweep, .. } = &selecting {
+        sweep.draw(buffer, shown.text());
+    }
+    *drawn = DrawnAsk::Shown {
+        body: shown,
+        selecting,
+        footer_spots,
+    };
+    rebuilt
+}
+
+fn build_body(
+    talk_cache: &mut Option<TalkCache>,
+    #[cfg(test)] stats: &mut LayoutStats,
+    talk: &Talk,
+    typed: &Typed,
+    key: BodyCacheKey,
+) -> Body {
+    if key.rows_max == 0 {
+        return Body { rows: Vec::new() };
+    }
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let yours = Style::new().fg(ACCENT);
+    let tail = match key.tail {
+        BodyTailKey::Turning { harness, frame } => {
+            let asked = headless::writer(harness, asks::MODEL);
+            menu::waiting(&format!("Asking {asked}…"), key.inner, dim, frame)
                 .into_iter()
                 .enumerate()
                 .map(|(index, line)| BodyRow {
@@ -1296,12 +1557,59 @@ impl Ask {
                     spinner: index == 0,
                 })
                 .collect()
-        } else {
-            prompt_rows(&self.typed, !self.talk.is_empty(), cursor, inner, yours)
-        };
-        let mut total_rows = tail.len();
-        let mut chunks = vec![tail];
-        for (at, said) in self.talk.iter().enumerate().rev() {
+        }
+        BodyTailKey::Prompt { cursor, .. } => {
+            prompt_rows(typed.as_str(), !talk.is_empty(), cursor, key.inner, yours)
+        }
+    };
+    let talk_rows = cached_talk_rows(
+        talk_cache,
+        #[cfg(test)]
+        stats,
+        talk,
+        key.inner,
+        key.rows_max,
+        dim,
+        yours,
+    );
+    let expected_len = talk_rows.len() + tail.len();
+    let mut rows = Vec::with_capacity(expected_len);
+    rows.extend(talk_rows.iter().cloned());
+    rows.extend(tail);
+    assert_eq!(
+        rows.len(),
+        expected_len,
+        "built ask body combines talk and tail rows"
+    );
+    Body { rows }
+}
+
+fn cached_talk_rows<'a>(
+    cache: &'a mut Option<TalkCache>,
+    #[cfg(test)] stats: &mut LayoutStats,
+    talk: &Talk,
+    inner: usize,
+    rows_max: usize,
+    dim: Style,
+    yours: Style,
+) -> &'a [BodyRow] {
+    assert!(
+        rows_max > 0,
+        "talk cache is only populated for a non-zero row budget"
+    );
+    let key = TalkCacheKey {
+        talk_version: talk.version(),
+        inner,
+        rows_max,
+    };
+    let kept_max = rows_max.saturating_add(1);
+    if cache.as_ref().is_some_and(|cached| cached.key != key) {
+        *cache = None;
+    }
+    let cached = cache.get_or_insert_with(|| {
+        let mut total_rows = 0usize;
+        let mut chunks = Vec::new();
+        for (at, said) in talk.iter().enumerate().rev() {
             if total_rows > rows_max {
                 break;
             }
@@ -1313,9 +1621,26 @@ impl Ask {
         for chunk in chunks.into_iter().rev() {
             rows.extend(chunk);
         }
-        assert_eq!(rows.len(), total_rows, "assembled rows match chunk total");
-        Body { rows }
-    }
+        assert_eq!(
+            rows.len(),
+            total_rows,
+            "assembled talk rows match chunk total"
+        );
+        if rows.len() > kept_max {
+            let drained = rows.len() - kept_max;
+            rows.drain(..drained);
+        }
+        #[cfg(test)]
+        {
+            stats.talk_wraps += 1;
+        }
+        TalkCache { key, rows }
+    });
+    assert!(
+        cached.rows.len() <= kept_max,
+        "cached talk rows stay bounded by box height"
+    );
+    &cached.rows
 }
 
 fn prompt_rows(
@@ -1698,12 +2023,12 @@ mod tests {
     fn what_you_dictate_goes_on_the_line_after_what_you_typed() {
         let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         ask.dictated("Open a tab.");
-        assert_eq!(ask.typed, "Open a tab.");
+        assert_eq!(ask.typed.as_str(), "Open a tab.");
         ask.dictated("Then\nrun the tests.");
-        assert_eq!(ask.typed, "Open a tab. Then run the tests.");
+        assert_eq!(ask.typed.as_str(), "Open a tab. Then run the tests.");
         let _ = ask.in_a_turn(Harness::ClaudeCode, Some(1));
         ask.dictated("Close it.");
-        assert_eq!(ask.typed, "Open a tab. Then run the tests.");
+        assert_eq!(ask.typed.as_str(), "Open a tab. Then run the tests.");
     }
 
     #[test]
@@ -1713,7 +2038,7 @@ mod tests {
         typed(&mut ask, "close bipa x");
         assert_eq!(ask.key(&key(KeyCode::Backspace)), Keyed::Nothing);
         ask.paste("and\n elo\x1b[31m");
-        assert_eq!(ask.typed, "close bipa and elo [31m");
+        assert_eq!(ask.typed.as_str(), "close bipa and elo [31m");
         let line_back = key_event(
             KeyCode::Char('u'),
             KeyModifiers::CONTROL,
@@ -1734,7 +2059,7 @@ mod tests {
         );
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Send);
 
-        ask.talk.push(Said::You(std::mem::take(&mut ask.typed)));
+        ask.talk.push(Said::You(ask.typed.take()));
         let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
         let session = SessionId::parse("7c22").unwrap();
         ask.heard(
@@ -1763,7 +2088,7 @@ mod tests {
         assert_eq!(ask.key(&key(KeyCode::Char('y'))), Keyed::Nothing);
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
         ask.paste("y");
-        assert_eq!(ask.typed, "");
+        assert_eq!(ask.typed.as_str(), "");
         let mut asked = [
             "╭─ Ask ────────────────────────────── lune/main ─╮",
             "│ › close bipa and elo                           │",
@@ -1801,7 +2126,7 @@ mod tests {
             ]
         );
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Send);
-        ask.talk.push(Said::You(std::mem::take(&mut ask.typed)));
+        ask.talk.push(Said::You(ask.typed.take()));
         let turn = ask.in_a_turn(Harness::ClaudeCode, Some(2));
         ask.heard(
             turn,
@@ -2702,13 +3027,17 @@ mod tests {
                     .is_none(),
                 "prepare_turn refuses unsupported harness instead of spawning claude"
             );
-            assert_eq!(ask.typed, "status?", "typed input is preserved on refusal");
+            assert_eq!(
+                ask.typed.as_str(),
+                "status?",
+                "typed input is preserved on refusal"
+            );
             assert_eq!(
                 ask.key(&key(KeyCode::Tab)),
                 Keyed::SwitchAgent,
                 "Tab requests switching agent in unpinned general ask"
             );
-            assert_eq!(ask.typed, "status?", "Tab preserves typed input");
+            assert_eq!(ask.typed.as_str(), "status?", "Tab preserves typed input");
             assert!(
                 ask.prepare_turn(&mut turns, Marked::default(), Harness::Pi)
                     .is_some(),
@@ -2922,6 +3251,299 @@ mod tests {
         assert_eq!(
             ask.mouse(mouse(MouseEventKind::Up(left), copy_x, copy_y)),
             Mouse::Ignored
+        );
+    }
+
+    #[test]
+    fn cached_layout_reuses_talk_body_and_page_across_idle_spinner_edits_denials_and_resizes() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        ask.talk.push(Said::You("check the status".to_owned()));
+        ask.talk.push(Said::Ran {
+            id: "toolu_1".to_owned(),
+            command: "cargo test -p lune".to_owned(),
+            denied: false,
+        });
+        ask.talk.push(Said::Agent(
+            "All checks passed across the workspace with no warnings.".to_owned(),
+        ));
+        typed(&mut ask, "next");
+
+        let area = Rect::new(0, 0, 72, 16);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut first = Buffer::empty(area);
+        ask.draw(&mut first, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 1,
+                page_rebuilds: 1,
+            }
+        );
+
+        for frame in 1..=10u64 {
+            let wall = t0 + std::time::Duration::from_millis(frame * 100);
+            let mut next = Buffer::empty(area);
+            ask.draw(&mut next, area, Harness::ClaudeCode, wall);
+            assert_eq!(next, first);
+        }
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 1,
+                page_rebuilds: 1,
+            },
+            "repeated idle frames reuse talk, body, and ShownBody"
+        );
+
+        ask.key(&key(KeyCode::Char('!')));
+        let mut buffer = Buffer::empty(area);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 2,
+                page_rebuilds: 2,
+            },
+            "typing rebuilds body and page without rewrapping talk"
+        );
+
+        ask.paste(" more");
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.dictated("words");
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        ask.key(&key(KeyCode::Backspace));
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 1,
+                body_rebuilds: 5,
+                page_rebuilds: 5,
+            }
+        );
+
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 6,
+                page_rebuilds: 6,
+            }
+        );
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 6,
+                page_rebuilds: 6,
+            },
+            "repeated draw within the same spinner frame reuses body and page"
+        );
+        for frame in 1..=5u64 {
+            let wall = t0 + std::time::Duration::from_millis(frame * 100);
+            ask.draw(&mut buffer, area, Harness::ClaudeCode, wall);
+        }
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 11,
+                page_rebuilds: 11,
+            },
+            "10 Hz spinner ticks never rewrap talk"
+        );
+
+        let t5 = t0 + std::time::Duration::from_millis(500);
+        let id = SessionId::parse("7c221111-2222-4333-8444-555555555555").unwrap();
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id,
+                runner: Harness::Pi,
+            }),
+        );
+        let mut harness_buf = Buffer::empty(area);
+        ask.draw(&mut harness_buf, area, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 2,
+                body_rebuilds: 12,
+                page_rebuilds: 12,
+            },
+            "mid-turn harness update invalidates body without rewrapping talk"
+        );
+        let rendered: String = harness_buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("Asking pi…"), "{rendered}");
+
+        ask.heard(turn, Heard::Step(Step::Denied("toolu_1".to_owned())));
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 3,
+                body_rebuilds: 13,
+                page_rebuilds: 13,
+            },
+            "Said::Ran denial invalidates talk, body, and page"
+        );
+
+        let shifted = Rect::new(4, 2, 72, 16);
+        let mut shifted_buf = Buffer::empty(shifted);
+        let before_rect = drawn_body(&ask).text().rect();
+        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 3,
+                body_rebuilds: 13,
+                page_rebuilds: 14,
+            },
+            "shifting box position rebuilds ShownBody without rewrapping or rebuilding body"
+        );
+        let after_rect = drawn_body(&ask).text().rect();
+        assert_eq!(
+            (after_rect.x, after_rect.y),
+            (before_rect.x + 4, before_rect.y + 2)
+        );
+
+        ask.unshown();
+        ask.draw(&mut shifted_buf, shifted, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 3,
+                body_rebuilds: 13,
+                page_rebuilds: 15,
+            },
+            "redrawing after unshown rebuilds ShownBody without rewrapping"
+        );
+
+        let resized = Rect::new(0, 0, 56, 12);
+        let mut resized_buf = Buffer::empty(resized);
+        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 4,
+                body_rebuilds: 14,
+                page_rebuilds: 16,
+            },
+            "resizing terminal rewraps talk and rebuilds body and page"
+        );
+        ask.draw(&mut resized_buf, resized, Harness::ClaudeCode, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: 4,
+                body_rebuilds: 14,
+                page_rebuilds: 16,
+            }
+        );
+
+        ask.heard(turn, Heard::Ended(Ok(())));
+        let docked_area = Rect::new(0, 0, 64, 14);
+        let mut docked_buf = Buffer::empty(docked_area);
+        let hints = [(Hint::Enter, "Send")];
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, true, t5);
+        let after_docked = ask.layout_stats();
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, true, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            after_docked,
+            "repeated draw_docked frames reuse cached body and page"
+        );
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, false, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            LayoutStats {
+                talk_wraps: after_docked.talk_wraps,
+                body_rebuilds: after_docked.body_rebuilds + 1,
+                page_rebuilds: after_docked.page_rebuilds + 1,
+            },
+            "toggling docked cursor rebuilds body and page without rewrapping talk"
+        );
+
+        let _ = ask.in_a_turn(Harness::ClaudeCode, Some(2));
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, true, t5);
+        let turning_docked = ask.layout_stats();
+        ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, false, t5);
+        assert_eq!(
+            ask.layout_stats(),
+            turning_docked,
+            "toggling docked cursor mid-turn reuses body and page"
+        );
+    }
+
+    #[test]
+    fn talk_cache_bounds_long_messages_and_matches_truncated_output() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let long_reply = (1..=120)
+            .map(|n| format!("line {n}: cached talk rows stay bounded by box height"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ask.talk.push(Said::Agent(long_reply));
+        typed(&mut ask, "next");
+
+        let area = Rect::new(0, 0, 64, 12);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut buffer = Buffer::empty(area);
+        ask.draw(&mut buffer, area, Harness::ClaudeCode, t0);
+
+        let talk_cache = ask
+            .layout
+            .as_deref()
+            .and_then(|layout| layout.talk.as_ref())
+            .expect("talk cache was populated");
+        assert!(
+            talk_cache.rows.len() <= talk_cache.key.rows_max + 1,
+            "talk cache stores at most rows_max + 1 trailing rows, got {} for rows_max={}",
+            talk_cache.rows.len(),
+            talk_cache.key.rows_max
+        );
+        let lines = shown(&mut ask, 64, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("…")),
+            "long reply shows top ellipsis: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("line 120:")),
+            "long reply preserves trailing lines: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("› next_")),
+            "prompt remains visible below truncated talk: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn prepare_turn_refusal_updates_cached_prompt_when_input_is_trimmed() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        typed(&mut ask, "  status?  ");
+        let area = Rect::new(0, 0, 72, 12);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut before = Buffer::empty(area);
+        ask.draw(&mut before, area, Harness::Codex, t0);
+
+        let mut turns = None;
+        assert!(
+            ask.prepare_turn(&mut turns, Marked::default(), Harness::Codex)
+                .is_none()
+        );
+        let lines = shown(&mut ask, 72, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("› status?_")),
+            "trimmed prompt renders after refusal: {lines:#?}"
         );
     }
 }
