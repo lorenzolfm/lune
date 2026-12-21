@@ -307,15 +307,15 @@ impl VisualReadWorker {
         let id = request.id;
         if let Ok(mut slot) = self.latest.lock() {
             *slot = Some(request);
+            let _ = self.signal.send(id);
         }
-        let _ = self.signal.send(id);
     }
 
     fn cancel(&self, generation: u64) {
         if let Ok(mut slot) = self.latest.lock() {
             *slot = None;
+            let _ = self.signal.send(generation);
         }
-        let _ = self.signal.send(generation);
     }
 }
 
@@ -9700,6 +9700,45 @@ diff --git a/src/lib.rs b/src/lib.rs
             p50.is_under(Duration::from_millis(1)),
             "p50 dispatch latency {p50:?} exceeded 1 ms"
         );
+    }
+
+    #[test]
+    fn visual_read_worker_submit_never_loses_first_request_before_signal() {
+        use luned::mux::own::frames::Scrollback;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_socket = dir.path().join("missing.sock");
+        let frame = whole(
+            1,
+            &["row 00100       ", "row 00101       ", "row 00102       "],
+            None,
+        )
+        .with_scrollback(Scrollback::new(100, 0).unwrap());
+        let mut screens = BTreeMap::new();
+        Screen::apply(&mut screens, frame).unwrap();
+        let screen = screens.get(&key(1)).unwrap();
+        let viewport = Viewport::of_screen(screen);
+        let cursor = VisualCursor::enter(viewport, None);
+        for iter in 0..256u32 {
+            let (events, inbox) = crate::host::events();
+            let worker = VisualReadWorker::spawn(1, events.to_loop());
+            for _ in 0..(iter % 64) {
+                std::hint::spin_loop();
+            }
+            let id = next_visual_read_id();
+            worker.submit(VisualReadRequest {
+                id,
+                terminal: key(1),
+                socket: missing_socket.clone(),
+                cursor: cursor.clone(),
+                screen: ScreenSnapshot::from_screen(screen),
+                fallback_to_screen: false,
+                cache_generation: 0,
+                op: VisualReadOp::Motion(Motion::HalfPageUp),
+            });
+            let done = wait_visual_read_event(&inbox, "worker delivers submitted request");
+            assert_eq!(done.request_id, id);
+        }
     }
 
     #[test]
