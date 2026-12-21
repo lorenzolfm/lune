@@ -130,12 +130,9 @@ struct FlowsView: View {
 
     private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
         FlowControlFeedback(
+            announcements: announcements,
             onSensory: { sensory.fire($0) },
-            onAnnounce: { announcements.announce($0) },
-            onFailure: {
-                announcements.cancelPending()
-                failed = ActionFailure(failureTitle, detail: $0)
-            }
+            onFailure: { failed = ActionFailure(failureTitle, detail: $0) }
         )
     }
 
@@ -155,33 +152,40 @@ struct FlowsView: View {
         let changes = overnightChanges[machine]
         guard let queue = try? await luned.overnightQueue(on: machine) else { return }
         guard !Task.isCancelled, overnightChanges[machine] == changes else { return }
-        let previous = overnightQueues[machine].map {
-            OvernightQueueEntry(machine: machine, queue: $0)
-        }
+        let previous = overnightQueues[machine]
         overnightQueues[machine] = queue
-        guard isVisible else { return }
-        let current = OvernightQueueEntry(machine: machine, queue: queue)
-        for spoken in current.spoken(since: previous) {
-            announcements.post(spoken)
-        }
+        announceOvernightChanges(on: machine, from: previous, to: queue)
     }
 
     private func changeOvernightQueue(
         on machine: String, _ change: OvernightChange, busy: Spoken, completed: Spoken
     ) async {
         sensory.fire(.impact(weight: .light))
-        announcements.post(busy, settles: AnnouncementBus.busySettle)
+        let pending = announcements.post(busy, settles: AnnouncementBus.busySettle)
         do {
             let queue = try await luned.changeOvernightQueue(on: machine, change)
+            let previous = overnightQueues[machine]
             overnightChanges[machine, default: 0] += 1
             overnightQueues[machine] = queue
             announcements.post(completed)
+            announceOvernightChanges(on: machine, from: previous, to: queue)
             sensory.fire(.success)
         } catch {
-            announcements.cancelPending()
+            announcements.cancel(pending)
             failed = ActionFailure("Couldn’t update overnight queue", detail: reason(error))
             sensory.fire(.error)
             await loadOvernightQueue(on: machine)
+        }
+    }
+
+    private func announceOvernightChanges(
+        on machine: String, from previous: OvernightQueue?, to current: OvernightQueue
+    ) {
+        guard isVisible else { return }
+        let before = previous.map { OvernightQueueEntry(machine: machine, queue: $0) }
+        let after = OvernightQueueEntry(machine: machine, queue: current)
+        for spoken in after.spoken(since: before) {
+            announcements.post(spoken)
         }
     }
 

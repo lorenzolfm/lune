@@ -72,14 +72,15 @@ struct ViewRow: View {
         let title = view.title
         sensory.fire(.warning)
         closing = true
-        announcements.post(Spoken.closingView(title), settles: AnnouncementBus.busySettle)
+        let pending = announcements.post(
+            Spoken.closingView(title), settles: AnnouncementBus.busySettle)
         Task {
             do {
                 try await luned.close(terminal)
                 announcements.post(Spoken.closedView(title))
                 sensory.fire(.success)
             } catch {
-                announcements.cancelPending()
+                announcements.cancel(pending)
                 failed = ActionFailure("Couldn’t close \(title)", detail: reason(error))
                 sensory.fire(.error)
             }

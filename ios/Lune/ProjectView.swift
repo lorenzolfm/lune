@@ -130,7 +130,8 @@ struct ProjectView: View {
         }
         let name = worktree.name
         sensory.fire(.warning)
-        announcements.post(Spoken.closingWorktree(name), settles: AnnouncementBus.busySettle)
+        let pending = announcements.post(
+            Spoken.closingWorktree(name), settles: AnnouncementBus.busySettle)
         Task {
             defer {
                 let removed = closings.remove(worktree.id)
@@ -143,7 +144,7 @@ struct ProjectView: View {
                 announcements.post(Spoken.closedWorktree(name))
                 sensory.fire(.success)
             } catch {
-                announcements.cancelPending()
+                announcements.cancel(pending)
                 fail("Couldn’t close worktree", detail: reason(error))
             }
         }
@@ -165,7 +166,6 @@ struct ProjectView: View {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: worktree.id, interactive: interactive)
                     if case .queued = flow.state {
-                        announcements.cancelPending()
                         queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
                         return nil
                     }
@@ -183,12 +183,9 @@ struct ProjectView: View {
 
     private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
         FlowControlFeedback(
+            announcements: announcements,
             onSensory: { sensory.fire($0) },
-            onAnnounce: { announcements.announce($0) },
-            onFailure: {
-                announcements.cancelPending()
-                failed = ActionFailure(failureTitle, detail: $0)
-            }
+            onFailure: { failed = ActionFailure(failureTitle, detail: $0) }
         )
     }
 

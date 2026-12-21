@@ -61,7 +61,10 @@ struct AnnouncementsTests {
                 == Spoken("5 of 100 lines back"))
         #expect(live.spoken(since: scrolled) == Spoken("Returned to live view"))
     }
+}
 
+@MainActor
+struct AnnouncementBusTests {
     @Test func busAdvancesSequenceSoIdenticalCompletionsAreNotDropped() {
         var posted: [Spoken] = []
         let bus = AnnouncementBus(deliver: { posted.append($0) })
@@ -109,7 +112,7 @@ struct AnnouncementsTests {
         #expect(posted == [Spoken.markingNeedDone, Spoken.closedView("shell")])
     }
 
-    @Test func busAnnounceSettlesLowPriorityAndSpeaksDefaultImmediately() async {
+    @Test func busScopedCancelDoesNotCancelNewerPendingAnnouncement() async {
         var posted: [Spoken] = []
         let sleeps = PendingSleeps()
         let bus = AnnouncementBus(
@@ -117,14 +120,24 @@ struct AnnouncementsTests {
             sleep: { try await sleeps.wait(for: $0) }
         )
 
-        bus.announce(FlowControl.pause.busySpoken(worktree: "feat"))
+        let immediate = bus.post(Spoken.markedNeedDone)
+        let first = bus.post(Spoken.closingView("shell"), settles: AnnouncementBus.busySettle)
         await Task.yield()
-        #expect(sleeps.durations == [AnnouncementBus.busySettle])
-        #expect(posted.isEmpty)
+        let second = bus.post(Spoken.closingWorktree("feat"), settles: AnnouncementBus.busySettle)
+        await Task.yield()
+        #expect(second != first)
 
-        bus.announce(FlowControl.pause.completedSpoken(worktree: "feat"))
+        bus.cancel(immediate)
+        bus.cancel(first)
+        sleeps.resumeAll()
         await Task.yield()
-        #expect(posted == [Spoken("Paused feat")])
+        #expect(posted == [Spoken.markedNeedDone, Spoken.closingWorktree("feat")])
+
+        let third = bus.post(Spoken.markingNeedDone, settles: AnnouncementBus.busySettle)
+        await Task.yield()
+        bus.cancel(third)
+        await Task.yield()
+        #expect(posted == [Spoken.markedNeedDone, Spoken.closingWorktree("feat")])
     }
 
     @Test func flowControlsSpeakBusyAndCompletedWords() {
@@ -256,41 +269,77 @@ struct AnnouncementsTests {
                 Spoken("Overnight queue on macbook notice: new notice"),
             ])
     }
+
+    @Test func overnightQueueNormalizesBlankStoppedReasonsAndNotices() {
+        let previous = OvernightQueueEntry(
+            machine: "nixos",
+            queue: OvernightQueue(
+                orders: [], admission: .stopped(why: "low disk"),
+                notices: ["new notice"]))
+        let blankDetails = OvernightQueueEntry(
+            machine: "nixos",
+            queue: OvernightQueue(
+                orders: [], admission: .stopped(why: "   "),
+                notices: ["", "  \n ", " new notice "]))
+        #expect(
+            blankDetails.spoken(since: previous) == [
+                Spoken("Overnight queue on nixos stopped", .high)
+            ])
+        let stillBlank = OvernightQueueEntry(
+            machine: "nixos",
+            queue: OvernightQueue(
+                orders: [], admission: .stopped(why: ""),
+                notices: ["new notice"]))
+        #expect(stillBlank.spoken(since: blankDetails).isEmpty)
+    }
 }
 
 @MainActor
 private final class PendingSleeps {
-    private var continuations: [CheckedContinuation<Void, Error>] = []
+    private struct Entry {
+        let id: UInt64
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var entries: [Entry] = []
+    private var nextID: UInt64 = 0
     private(set) var durations: [Duration] = []
 
     func wait(for duration: Duration) async throws {
         durations.append(duration)
         try Task.checkCancellation()
+        nextID &+= 1
+        let id = nextID
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
                 } else {
-                    continuations.append(continuation)
+                    entries.append(Entry(id: id, continuation: continuation))
                 }
             }
         } onCancel: {
             Task { @MainActor in
-                self.cancelAll()
+                self.cancel(id: id)
             }
         }
     }
 
     func resumeNext() {
-        guard !continuations.isEmpty else { return }
-        continuations.removeFirst().resume()
+        guard !entries.isEmpty else { return }
+        entries.removeFirst().continuation.resume()
     }
 
-    private func cancelAll() {
-        let pending = continuations
-        continuations.removeAll()
-        for continuation in pending {
-            continuation.resume(throwing: CancellationError())
+    func resumeAll() {
+        let pending = entries
+        entries.removeAll()
+        for entry in pending {
+            entry.continuation.resume()
         }
+    }
+
+    private func cancel(id: UInt64) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries.remove(at: index).continuation.resume(throwing: CancellationError())
     }
 }

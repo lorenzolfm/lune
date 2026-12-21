@@ -89,6 +89,15 @@ struct AnnouncementCue: Equatable {
     }
 }
 
+struct PendingAnnouncement: Equatable {
+    fileprivate let token: UInt64?
+}
+
+private struct ScheduledAnnouncement {
+    let token: UInt64
+    let task: Task<Void, Never>
+}
+
 @Observable
 final class AnnouncementBus {
     static let busySettle = Duration.milliseconds(300)
@@ -96,8 +105,8 @@ final class AnnouncementBus {
     private(set) var cue = AnnouncementCue()
     private let deliver: (Spoken) -> Void
     private let sleep: (Duration) async throws -> Void
-    private var pending: Task<Void, Never>?
-    private var pendingToken: UInt64 = 0
+    @ObservationIgnored private var scheduled: ScheduledAnnouncement?
+    @ObservationIgnored private var nextToken: UInt64 = 0
 
     init(
         deliver: @escaping (Spoken) -> Void = { $0.post() },
@@ -107,35 +116,39 @@ final class AnnouncementBus {
         self.sleep = sleep
     }
 
-    func post(_ spoken: Spoken, settles: Duration = .zero) {
+    @discardableResult
+    func post(_ spoken: Spoken, settles: Duration = .zero) -> PendingAnnouncement {
+        precondition(settles >= .zero, "announcement settle delay must not be negative")
         cancelPending()
         guard settles > .zero else {
             emit(spoken)
-            return
+            return PendingAnnouncement(token: nil)
         }
-        pendingToken &+= 1
-        let token = pendingToken
+        nextToken &+= 1
+        let token = nextToken
         let wait = sleep
-        pending = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await wait(settles)
             } catch {
                 return
             }
-            guard !Task.isCancelled, let self, self.pendingToken == token else { return }
-            self.pending = nil
+            guard !Task.isCancelled, let self, self.scheduled?.token == token else { return }
+            self.scheduled = nil
             self.emit(spoken)
         }
+        scheduled = ScheduledAnnouncement(token: token, task: task)
+        return PendingAnnouncement(token: token)
     }
 
-    func announce(_ spoken: Spoken) {
-        post(spoken, settles: spoken.priority == .low ? Self.busySettle : .zero)
+    func cancel(_ pending: PendingAnnouncement) {
+        guard let token = pending.token, scheduled?.token == token else { return }
+        cancelPending()
     }
 
     func cancelPending() {
-        pendingToken &+= 1
-        pending?.cancel()
-        pending = nil
+        scheduled?.task.cancel()
+        scheduled = nil
     }
 
     private func emit(_ spoken: Spoken) {
@@ -160,26 +173,33 @@ extension FlowControl {
     }
 
     func completedSpoken(worktree: String, harness: Harness? = nil) -> Spoken {
+        assertValidHarness(harness)
         switch self {
         case .advance:
-            Spoken("Advanced \(worktree)")
+            return Spoken("Advanced \(worktree)")
         case .autoRest:
-            Spoken("Automating the rest of \(worktree)")
+            return Spoken("Automating the rest of \(worktree)")
         case .pause:
-            Spoken("Paused \(worktree)")
+            return Spoken("Paused \(worktree)")
         case .resume:
-            Self.withHarness("Resumed \(worktree)", harness)
+            return Self.withHarness("Resumed \(worktree)", harness)
         case .retryStep:
-            Self.withHarness("Retried step on \(worktree)", harness)
+            return Self.withHarness("Retried step on \(worktree)", harness)
         case .skipStep:
-            Spoken("Skipped step on \(worktree)")
+            return Spoken("Skipped step on \(worktree)")
         case .takeOver:
-            Spoken("Took over \(worktree)")
+            return Spoken("Took over \(worktree)")
         case .dismissNotice:
-            Spoken("Dismissed notice on \(worktree)")
+            return Spoken("Dismissed notice on \(worktree)")
         case .abort:
-            Spoken("Aborted flow on \(worktree)")
+            return Spoken("Aborted flow on \(worktree)")
         }
+    }
+
+    private func assertValidHarness(_ harness: Harness?) {
+        precondition(
+            harness == nil || supportsHarnessSwitch,
+            "only resume and retryStep accept a harness override")
     }
 
     private static func withHarness(_ base: String, _ harness: Harness?) -> Spoken {
@@ -192,17 +212,31 @@ extension OvernightQueueEntry {
     func spoken(since before: OvernightQueueEntry?) -> [Spoken] {
         let heard = before?.machine == machine ? before : nil
         var result: [Spoken] = []
-        if let stopped, stopped != heard?.stopped {
-            result.append(Spoken("Overnight queue on \(machine) stopped: \(stopped)", .high))
+        if let stopped = Self.normalized(stopped), stopped != Self.normalized(heard?.stopped) {
+            let text =
+                stopped.isEmpty
+                ? "Overnight queue on \(machine) stopped"
+                : "Overnight queue on \(machine) stopped: \(stopped)"
+            result.append(Spoken(text, .high))
         }
-        let seenNotices = Set(heard?.queue.notices ?? [])
+        let seenNotices = Set((heard?.queue.notices ?? []).compactMap(Self.nonEmptyNotice))
         var announcedNotices: Set<String> = []
-        for notice in queue.notices where !seenNotices.contains(notice) {
+        for notice in queue.notices.compactMap(Self.nonEmptyNotice)
+        where !seenNotices.contains(notice) {
             if announcedNotices.insert(notice).inserted {
                 result.append(Spoken("Overnight queue on \(machine) notice: \(notice)"))
             }
         }
         return result
+    }
+
+    private static func normalized(_ text: String?) -> String? {
+        text?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func nonEmptyNotice(_ notice: String) -> String? {
+        let trimmed = notice.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 

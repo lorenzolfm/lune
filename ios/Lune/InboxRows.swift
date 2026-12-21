@@ -158,7 +158,8 @@ struct NeedRow: View {
     private func resolve() {
         guard resolution == .open else { return }
         resolution = .marking
-        announcements.post(Spoken.markingNeedDone, settles: AnnouncementBus.busySettle)
+        let pending = announcements.post(
+            Spoken.markingNeedDone, settles: AnnouncementBus.busySettle)
         Task {
             do {
                 try await luned.needDone(need)
@@ -166,7 +167,7 @@ struct NeedRow: View {
                 announcements.post(Spoken.markedNeedDone)
                 sensory.fire(.success)
             } catch {
-                announcements.cancelPending()
+                announcements.cancel(pending)
                 failed = ActionFailure("Couldn’t mark done", detail: reason(error))
                 sensory.fire(.error)
                 resolution = .open

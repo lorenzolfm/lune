@@ -60,8 +60,8 @@ struct FlowControlTarget: Equatable {
 }
 
 struct FlowControlFeedback {
+    let announcements: AnnouncementBus
     let onSensory: (SensoryFeedback) -> Void
-    let onAnnounce: (Spoken) -> Void
     let onFailure: (String) -> Void
 }
 
@@ -81,6 +81,9 @@ final class FlowControlCoordinator {
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
+        precondition(
+            harness == nil || control.supportsHarnessSwitch,
+            "only resume and retryStep accept a harness override")
         guard !busy.contains(target.seat) else { return }
         feedback.onSensory(.impact(weight: .light))
         if control == .abort {
@@ -115,7 +118,9 @@ final class FlowControlCoordinator {
         if control.isDestructive {
             feedback.onSensory(.warning)
         }
-        feedback.onAnnounce(control.busySpoken(worktree: target.worktreeName))
+        let pending = feedback.announcements.post(
+            control.busySpoken(worktree: target.worktreeName),
+            settles: AnnouncementBus.busySettle)
         Task {
             defer {
                 let removed = busy.remove(target.seat)
@@ -124,6 +129,7 @@ final class FlowControlCoordinator {
                     "the worktree must stay busy until the flow request finishes")
             }
             guard target.matchesCurrent(in: luned, offering: control) else {
+                feedback.announcements.cancel(pending)
                 feedback.onFailure("The flow changed. Check its current state and try again.")
                 feedback.onSensory(.error)
                 return
@@ -132,10 +138,11 @@ final class FlowControlCoordinator {
                 try await luned.controlFlow(
                     on: target.seat.machine, worktree: target.seat.worktree, control: control,
                     harness: harness)
-                feedback.onAnnounce(
+                feedback.announcements.post(
                     control.completedSpoken(worktree: target.worktreeName, harness: harness))
                 feedback.onSensory(.success)
             } catch {
+                feedback.announcements.cancel(pending)
                 feedback.onFailure(reason(error))
                 feedback.onSensory(.error)
             }
@@ -151,7 +158,8 @@ final class FlowControlCoordinator {
     ) {
         guard busy.insert(seat).inserted else { return }
         feedback.onSensory(sensory)
-        feedback.onAnnounce(busyAnnouncement)
+        let pending = feedback.announcements.post(
+            busyAnnouncement, settles: AnnouncementBus.busySettle)
         Task {
             defer {
                 let removed = busy.remove(seat)
@@ -161,10 +169,13 @@ final class FlowControlCoordinator {
             }
             do {
                 if let completion = try await operation() {
-                    feedback.onAnnounce(completion)
+                    feedback.announcements.post(completion)
+                } else {
+                    feedback.announcements.cancel(pending)
                 }
                 feedback.onSensory(.success)
             } catch {
+                feedback.announcements.cancel(pending)
                 feedback.onFailure(reason(error))
                 feedback.onSensory(.error)
             }
