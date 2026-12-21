@@ -215,7 +215,10 @@ impl std::fmt::Display for Label {
 pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::two('j', 'k'), "Next row, row before"),
     (SidebarChord::Go.label(), "First row"),
-    (SidebarChord::Close.label(), "Close the view or worktree"),
+    (
+        SidebarChord::Close.label(),
+        "Close the view, worktree or project",
+    ),
     (
         SidebarChord::Yank.label(),
         "Yank the row's PR or issue link",
@@ -12149,6 +12152,10 @@ mod tests {
         let enabled = rendered(SingleKeyShortcuts::Enabled);
         assert!(enabled.contains("i / a / Enter"), "{enabled}");
         assert!(enabled.contains("Flash jump"), "{enabled}");
+        assert!(
+            enabled.contains("Close the view, worktree or project"),
+            "{enabled}"
+        );
 
         let disabled = rendered(SingleKeyShortcuts::Disabled);
         assert!(!disabled.contains("i / a / Enter"), "{disabled}");

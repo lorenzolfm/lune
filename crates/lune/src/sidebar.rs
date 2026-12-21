@@ -136,6 +136,10 @@ const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(
     Label::char(SidebarChord::Close.follow().get()),
     "This worktree",
 )];
+const CLOSE_PROJECT_KEYS: [(Label, &str); 1] = [(
+    Label::char(SidebarChord::Close.follow().get()),
+    "This project",
+)];
 const YANK: &str = "Yank";
 const YANK_KEYS: [(Label, &str); 1] = [(
     Label::char(SidebarChord::Yank.follow().get()),
@@ -4329,6 +4333,7 @@ enum ChordWait {
 enum Closes {
     View(CloseTarget),
     Worktree(WorktreeId),
+    Project,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4340,6 +4345,7 @@ struct Closable {
 impl Closable {
     fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
         let closes = match focus {
+            Focus::Project(_) => Closes::Project,
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
             _ => Closes::View(focus.close_target()?),
         };
@@ -4354,6 +4360,7 @@ impl Closable {
         let scope = match self.closes {
             Closes::View(target) => Scope::from(target),
             Closes::Worktree(worktree) => Scope::Worktree(worktree),
+            Closes::Project => Scope::Project,
         };
         scope.action()
     }
@@ -4384,6 +4391,7 @@ impl Lead {
             Lead::Close(closable) => match closable.closes {
                 Closes::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
+                Closes::Project => (CLOSE, &CLOSE_PROJECT_KEYS),
             },
             Lead::Yank => (YANK, &YANK_KEYS),
         }
@@ -16596,14 +16604,165 @@ mod tests {
         let project = Place::Session(Listed::new_project("lune", 7));
         sidebar.light(Spot::Local(project.clone()));
         assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
-        assert_eq!(
-            sidebar.holding(),
-            Holding::Nothing,
-            "a project's row waits for no d"
+        assert_eq!(sidebar.holding(), Holding::Chord);
+        assert!(sidebar.ticked(pressed + PAUSE, true));
+        assert!(
+            matches!(sidebar.bottom(), Bottom::Keys(CLOSE, keys) if *keys == CLOSE_PROJECT_KEYS),
+            "on a project's row it names the project"
         );
-        assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
+        assert_eq!(
+            sidebar.key(&KeyEvent::from(KeyCode::Esc), pressed),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
         assert_eq!(lit_place(&sidebar), Some(project));
         assert!(sidebar.open().is_none());
+
+        let mut with_machines = fresh();
+        with_machines.hear(machines());
+        with_machines.focus(Keys::Sidebar, test_wall());
+        with_machines.light(Spot::Machine(Machine::Local));
+        assert_eq!(with_machines.key(&char('d'), pressed), Asked::Nothing);
+        assert_eq!(
+            with_machines.holding(),
+            Holding::Nothing,
+            "a machine's row waits for no d"
+        );
+        assert_eq!(with_machines.key(&char('d'), pressed), Asked::Nothing);
+        assert!(with_machines.open().is_none());
+    }
+
+    #[test]
+    fn d_d_on_a_project_asks_and_only_y_confirms() {
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let esc = KeyEvent::from(KeyCode::Esc);
+
+        let mut sidebar = fresh();
+        let views = vec![
+            view(1, 0, "/w/lune/fix", "claude"),
+            view(2, 1, "/w/lune/main", "claude"),
+            view(3, 1, "/w/lune/main", "fish"),
+        ];
+        let agents = vec![
+            agent("lune", 1, Status::Busy, Some("build")),
+            agent("lune", 2, Status::Idle, Some("review")),
+        ];
+        let mut local = host(vec![session("lune", 10, views)], agents);
+        kept_of(&mut local)
+            .projects
+            .push(a_project(8, "empty", Vec::new()));
+        sidebar.hear(local);
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        let lune = Place::Session(listed("lune", 10));
+        sidebar.light(Spot::Local(lune));
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        for (key, said) in [(held, "a held d"), (char('d'), "a third d")] {
+            assert_eq!(sidebar.key(&key, moment(160_000)), Asked::Nothing, "{said}");
+            let lines = screen(&mut sidebar, true, 120, 16);
+            let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+            assert!(
+                lines.contains(&"Close project lune? 2 agents, 1 busy"),
+                "{said} leaves the question asked: {lines:#?}"
+            );
+        }
+        assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Nothing);
+        assert!(sidebar.open().is_none(), "Esc cancels the question");
+
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let close_lune = project_closed(
+            "lune",
+            10,
+            &[tab_of(10, 0).get(), tab_of(10, 1).get()],
+            &[
+                view_id_in(10, 1).get(),
+                view_id_in(10, 2).get(),
+                view_id_in(10, 3).get(),
+            ],
+        );
+        assert_eq!(
+            sidebar.key(&char('y'), moment(160_000)),
+            close_here(close_lune, 1)
+        );
+        assert!(sidebar.open().is_none());
+
+        let empty = Place::Session(Listed::new_project("empty", 8));
+        sidebar.light(Spot::Local(empty));
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let lines = screen(&mut sidebar, true, 120, 16);
+        let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+        assert!(
+            lines.contains(&"Close project empty? no agent"),
+            "an empty project still asks first: {lines:#?}"
+        );
+        assert_eq!(
+            sidebar.key(&char('y'), moment(160_000)),
+            close_here(project_closed("empty", 8, &[], &[]), 2)
+        );
+        assert!(sidebar.open().is_none());
+
+        let mut remote_sidebar = fresh();
+        let mut remote_host = machines();
+        let remote_views = vec![view(1, 0, "/w/b", "claude"), view(2, 0, "/w/b", "fish")];
+        let remote_agents = vec![agent("main", 1, Status::Waiting, Some("fix"))];
+        remote_host.remotes[0] = remote(
+            "nixos",
+            up(vec![session("main", 20, remote_views)], remote_agents),
+        );
+        remote_sidebar.hear(remote_host);
+        remote_sidebar.focus(Keys::Sidebar, test_wall());
+        remote_sidebar.light(Spot::Remote(nixos(), Place::Session(listed("main", 20))));
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        for (key, said) in [(held, "a held d"), (char('d'), "a third d")] {
+            assert_eq!(
+                remote_sidebar.key(&key, moment(160_000)),
+                Asked::Nothing,
+                "{said}"
+            );
+            let lines = screen(&mut remote_sidebar, true, 120, 16);
+            let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+            assert!(
+                lines.contains(&"Close project main? 1 agent, 1 waiting"),
+                "{said} leaves the remote question asked: {lines:#?}"
+            );
+        }
+        assert_eq!(remote_sidebar.key(&esc, moment(160_000)), Asked::Nothing);
+        assert!(remote_sidebar.open().is_none());
+
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        assert_eq!(
+            remote_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        let close_remote = project_closed(
+            "main",
+            20,
+            &[tab_of(20, 0).get()],
+            &[view_id_in(20, 1).get(), view_id_in(20, 2).get()],
+        );
+        assert_eq!(
+            remote_sidebar.key(&char('y'), moment(160_000)),
+            Asked::Close {
+                on: Machine::Remote(nixos()),
+                act: close_remote,
+                ticket: 1,
+            }
+        );
+        assert!(remote_sidebar.open().is_none());
     }
 
     #[test]
