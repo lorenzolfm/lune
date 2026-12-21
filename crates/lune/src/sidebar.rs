@@ -6640,6 +6640,7 @@ impl SidebarState {
             focus,
             away,
             zoomed: false,
+            foreign_size: None,
             tallies,
             machine,
             hardware,

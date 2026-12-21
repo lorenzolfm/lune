@@ -485,6 +485,19 @@ In Normal, `Ctrl w` also works on the focused pane:
 `Layout` (`Space l`) also zooms and swaps panes, and grows or shrinks the
 focused one on the side you pick.
 
+Each worktree's layout takes its size from one lune at a time — the one you
+last typed or pasted into (or the first lune that shows a worktree nobody has
+sized yet). Opening a worktree from another window or another computer never
+resizes its terminals: a lune that does not own the size shows the layout at
+the owner's size (cropped around the focused cursor if smaller, or leaving
+extra space empty if larger) and notes this in the status and tab bars until
+you type or paste into a terminal to take it. When the owner resizes its
+window, the layout follows; when it leaves, the size stays until another lune
+takes it, or until a lune opens on the computer that last owned it while no
+owner is showing the worktree. A phone hold on a single terminal still goes
+before the layout's size and gives back the layout's current size when
+released.
+
 The status bar shows the newest notice and counts other active notices.
 Info fades after 3 seconds, warnings after 10 and errors after 15, unless
 [Timing and motion](#timing-and-motion) says otherwise. Press `x`
