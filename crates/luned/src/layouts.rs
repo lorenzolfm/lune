@@ -870,6 +870,7 @@ pub fn start(
         agent_restart_wave,
         continue_workers: Arc::new(AtomicUsize::new(0)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+        ship_logs_wanted: BTreeSet::new(),
         trust,
         mcp_runtime: McpRuntime::System,
         mcp_artifacts: BTreeMap::new(),
@@ -921,6 +922,7 @@ struct Layouts {
     agent_restart_wave: Option<AgentRestartWave>,
     continue_workers: Arc<AtomicUsize>,
     closed_views: VecDeque<ClosedView>,
+    ship_logs_wanted: BTreeSet<WorktreeId>,
     trust: crate::trust::TrustStore,
     mcp_runtime: McpRuntime,
     mcp_artifacts: BTreeMap<TerminalViewId, std::path::PathBuf>,
@@ -1756,6 +1758,7 @@ fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
         layouts.rehome_spotted();
         if swept.elapsed() >= sweep {
             layouts.sweep_runs_and_sleep();
+            layouts.reconcile_ship_logs();
             layouts.rehome_due();
             layouts.flushed();
             swept = Instant::now();
@@ -1969,13 +1972,9 @@ impl Layouts {
                 self.replace(replaces, opened, answer);
             }
             Command::ShowShipLogs(worktrees) => {
-                for worktree in worktrees {
-                    if let Err(why) = self.ship_log(worktree) {
-                        self.troubles.say(format!(
-                            "worktree {worktree} does not show its ship's log: {why}"
-                        ));
-                    }
-                }
+                assert!(worktrees.len() <= lune_domain::flows::FLOWS_MAX);
+                self.ship_logs_wanted = worktrees.into_iter().collect();
+                self.reconcile_ship_logs();
             }
             Command::CanRemoveMergedWorktree {
                 worktree,
@@ -4009,6 +4008,17 @@ impl Layouts {
         self.restore_attempts.settled(log.view());
         self.make_log(log);
         Ok(log.view())
+    }
+
+    fn reconcile_ship_logs(&mut self) {
+        let worktrees: Vec<WorktreeId> = self.ship_logs_wanted.iter().copied().collect();
+        for worktree in worktrees {
+            if let Err(why) = self.ship_log(worktree) {
+                self.troubles.say(format!(
+                    "worktree {worktree} does not show its ship's log: {why}"
+                ));
+            }
+        }
     }
 
     fn ship_log(&mut self, worktree: WorktreeId) -> Result<TerminalViewId, String> {
@@ -10950,6 +10960,7 @@ mod tests {
             agent_restart_wave: None,
             continue_workers: Arc::new(AtomicUsize::new(0)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+            ship_logs_wanted: BTreeSet::new(),
             trust: crate::trust::TrustStore::disabled(),
             mcp_runtime: McpRuntime::Disabled,
             mcp_artifacts: BTreeMap::new(),
@@ -11207,6 +11218,56 @@ mod tests {
         let layout = layouts.layout(worktree).unwrap();
         assert_eq!(layout.len(), 2);
         assert_ne!(layout.ship_log().unwrap().id(), log);
+    }
+
+    #[test]
+    fn closing_a_ship_log_restores_on_layouts_sweep_without_repeated_show_ship_logs() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        layouts.looked = true;
+        let root = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(scratch.path().join("topic")).unwrap();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(root, listed, Some(branch));
+        let worktree = prepare_ship(&mut layouts, spot);
+        let log = lone_log(&layouts, worktree);
+        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        assert_eq!(layouts.ship_logs_wanted, BTreeSet::from([worktree]));
+        log_made(&mut layouts, log, mux_key(1));
+        log_runs(&mut layouts, mux_key(1), "_step");
+        let (beside, _opened) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
+        log_made(&mut layouts, beside, mux_key(2));
+
+        let Ok(Closes::Later(closing)) = layouts.close(log.view()) else {
+            panic!("a log that runs closes once lune-mux closes it");
+        };
+        layouts.awaits_closed(closing.call, closing.then, Asker::Flow);
+        let (&call, _) = layouts.awaiting.closing.first_key_value().unwrap();
+        layouts.heard_answer(Answer::Closed(call, Ok(true)));
+        assert!(layouts.layout(worktree).unwrap().ship_log().is_none());
+
+        layouts.reconcile_ship_logs();
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 2);
+        let replacement = layout.ship_log().unwrap().id();
+        assert_ne!(replacement, log);
+
+        layouts.heard(Command::ShowShipLogs(Vec::new()));
+        assert!(layouts.ship_logs_wanted.is_empty());
+        log_made(&mut layouts, replacement, mux_key(3));
+        log_runs(&mut layouts, mux_key(3), "_step");
+        let Ok(Closes::Later(closing)) = layouts.close(replacement.view()) else {
+            panic!("a running replacement log closes once lune-mux closes it");
+        };
+        layouts.awaits_closed(closing.call, closing.then, Asker::Flow);
+        let (&call, _) = layouts.awaiting.closing.first_key_value().unwrap();
+        layouts.heard_answer(Answer::Closed(call, Ok(true)));
+        assert!(layouts.layout(worktree).unwrap().ship_log().is_none());
+        layouts.reconcile_ship_logs();
+        assert!(layouts.layout(worktree).unwrap().ship_log().is_none());
     }
 
     #[test]

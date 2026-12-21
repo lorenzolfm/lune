@@ -785,6 +785,7 @@ impl Actor {
             ship_steps: BTreeMap::new(),
             ships_noted: BTreeMap::new(),
             ship_log_unkept: BTreeSet::new(),
+            shown_ship_logs: BTreeSet::new(),
             unclaimed_exits: BTreeMap::new(),
             pr_poll_in_flight: BTreeMap::new(),
             trust_check_in_flight: BTreeMap::new(),
@@ -799,6 +800,10 @@ impl Actor {
             stages_said: BTreeMap::new(),
             held_alerts: Vec::new(),
             workers_active: Arc::new(AtomicUsize::new(0)),
+            state_revision: 0,
+            synced_revision: None,
+            ship_notes_revision: None,
+            ship_logs_revision: None,
             dirty: false,
             load_warning: None,
             persist_blocked: false,
@@ -808,6 +813,8 @@ impl Actor {
             restart_resume_pace: RESTART_RESUME_PACE,
             #[cfg(test)]
             mux_probe_override: None,
+            #[cfg(test)]
+            summaries_built_count: std::cell::Cell::new(0),
         }
     }
 }
@@ -972,6 +979,7 @@ struct Actor {
     ship_steps: BTreeMap<WorktreeId, ship_steps::ShipStep>,
     ships_noted: BTreeMap<WorktreeId, bool>,
     ship_log_unkept: BTreeSet<WorktreeId>,
+    shown_ship_logs: BTreeSet<WorktreeId>,
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
     pr_poll_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     trust_check_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
@@ -986,6 +994,10 @@ struct Actor {
     stages_said: BTreeMap<WorktreeId, String>,
     held_alerts: Vec<AlertSaid>,
     workers_active: Arc<AtomicUsize>,
+    state_revision: u64,
+    synced_revision: Option<u64>,
+    ship_notes_revision: Option<u64>,
+    ship_logs_revision: Option<u64>,
     dirty: bool,
     load_warning: Option<String>,
     persist_blocked: bool,
@@ -995,6 +1007,8 @@ struct Actor {
     restart_resume_pace: Duration,
     #[cfg(test)]
     mux_probe_override: Option<Result<(), String>>,
+    #[cfg(test)]
+    summaries_built_count: std::cell::Cell<usize>,
 }
 
 enum MuxProbe {
@@ -1395,10 +1409,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
         actor.flush_dirty();
         actor.sync_review_watch();
         actor.sync_watched_pulls();
-        let summaries = actor.summaries();
-        actor.say_stages(&summaries);
-        actor.note_ships();
-        actor.tell_core(&summaries);
+        actor.sync_after_step();
     }
 }
 
@@ -1567,7 +1578,48 @@ impl Actor {
         self.trust_check_in_flight.remove(&worktree);
         self.selector_check_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
+        self.bump_state_revision();
         minted
+    }
+
+    pub(super) fn bump_state_revision(&mut self) {
+        self.state_revision = self
+            .state_revision
+            .checked_add(1)
+            .expect("a u64 of state revisions is never used up");
+    }
+
+    fn registry_mut(&mut self) -> &mut FlowRegistry {
+        self.bump_state_revision();
+        &mut self.registry
+    }
+
+    fn has_active_retry_wait(&self) -> bool {
+        let has_github_wait = self.github_waits.iter().any(|(worktree, pending)| {
+            self.registry.get(*worktree).is_some()
+                && self.generation(*worktree) == Some(pending.generation)
+        });
+        has_github_wait
+            || self
+                .registry
+                .iter()
+                .any(|(_, run)| run.network_wait().is_some())
+    }
+
+    fn sync_after_step(&mut self) {
+        let revision = self.state_revision;
+        let revision_changed = self.synced_revision != Some(revision);
+        if revision_changed || self.has_active_retry_wait() {
+            let summaries = self.summaries();
+            self.say_stages(&summaries);
+            self.tell_core(&summaries);
+            self.synced_revision = Some(revision);
+        }
+        if self.ship_notes_revision != Some(revision) {
+            self.note_ships();
+            self.ship_notes_revision = Some(revision);
+            self.show_ship_logs();
+        }
     }
 
     fn bump_for_cross_worktree_effects(
@@ -1601,6 +1653,9 @@ impl Actor {
     }
 
     fn summaries_at(&self, now_secs: u64) -> BTreeMap<WorktreeId, FlowSummary> {
+        #[cfg(test)]
+        self.summaries_built_count
+            .set(self.summaries_built_count.get() + 1);
         let summaries = self.registry.summaries();
         assert!(summaries.len() <= FLOWS_MAX);
         summaries
@@ -1821,8 +1876,11 @@ impl Actor {
         self.last_pr_poll.remove(&worktree);
         self.pr_poll_in_flight.remove(&worktree);
         self.selector_check_in_flight.remove(&worktree);
-        self.network_retry_in_flight.remove(&worktree);
-        self.github_waits.remove(&worktree);
+        let cleared_retry = self.network_retry_in_flight.remove(&worktree).is_some();
+        let cleared_github = self.github_waits.remove(&worktree).is_some();
+        if cleared_retry || cleared_github {
+            self.bump_state_revision();
+        }
         self.last_push_generation.remove(&worktree);
     }
 
@@ -1852,7 +1910,9 @@ impl Actor {
         let slots = stamped.loaded.slots.or_keep(previous_slots);
         self.config_stamp = stamped.stamp;
         self.config = stamped.loaded;
-        self.registry.set_slots(slots);
+        if slots != previous_slots {
+            self.registry_mut().set_slots(slots);
+        }
     }
 
     fn reload_config_if_changed(&mut self) {
@@ -1886,6 +1946,9 @@ impl Actor {
         let admitted =
             self.registry.queued() != queued || self.registry.waiting_for_slot() != waiting_slot;
         self.say_admitted(&queued);
+        if admitted || !effects.is_empty() {
+            self.bump_state_revision();
+        }
         if admitted {
             self.dirty = true;
         }
@@ -1909,6 +1972,7 @@ impl Actor {
         if let Some(projects) = self.worktrees.projects() {
             self.registry.place(projects);
         }
+        self.bump_state_revision();
         if seen == Seen::Gone {
             assert!(
                 self.registry
@@ -2027,7 +2091,7 @@ impl Actor {
             spec.policy.step_timeout.secs(),
         );
         let queued = self.registry.queued();
-        let effects = self.registry.start_at_with_hold(
+        let effects = self.registry_mut().start_at_with_hold(
             worktree,
             spec,
             mode,
@@ -2105,6 +2169,7 @@ impl Actor {
         let effects = self
             .registry
             .start_review(worktree, policy, harness, review, skills)?;
+        self.bump_state_revision();
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
@@ -2164,7 +2229,7 @@ impl Actor {
         );
         let queued = self.registry.queued();
         let effects = self
-            .registry
+            .registry_mut()
             .start_review_fix(worktree, policy, harness, fix)?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
@@ -2190,6 +2255,7 @@ impl Actor {
             .map_err(|why| format!("cannot save overnight flow: {why}"))?;
         self.registry = next;
         self.dirty = false;
+        self.bump_state_revision();
         Ok(())
     }
 
@@ -2268,7 +2334,10 @@ impl Actor {
         update: StepLimitsUpdate,
     ) -> Result<api::FlowSummary, String> {
         let limits = match self.registry.set_step_limits(worktree, update) {
-            Ok(limits) => limits,
+            Ok(limits) => {
+                self.bump_state_revision();
+                limits
+            }
             Err(why) => {
                 self.say(worktree, &format!("step limits refused: {why}"));
                 return Err(why);
@@ -2312,7 +2381,10 @@ impl Actor {
             return Err(why);
         }
         let reported = match self.registry.report_step(worktree, reason.clone()) {
-            Ok(reported) => reported,
+            Ok(reported) => {
+                self.bump_state_revision();
+                reported
+            }
             Err(why) => {
                 self.say(worktree, &format!("report refused: {why}"));
                 return Err(why);
@@ -2321,7 +2393,7 @@ impl Actor {
         if reported.effect == ReportStepEffect::Recorded {
             let was_dirty = self.dirty;
             if let Err(why) = self.persist_transactional(was_dirty) {
-                self.registry.revert_report_step(worktree);
+                self.registry_mut().revert_report_step(worktree);
                 self.say(worktree, &format!("report not saved: {why}"));
                 return Err(why);
             }
@@ -2333,7 +2405,7 @@ impl Actor {
                 .report_file
                 .clone();
             if let Err(why) = store::write_step_report(&report_file, reason) {
-                self.registry.revert_report_step(worktree);
+                self.registry_mut().revert_report_step(worktree);
                 if let Err(revert_why) = self.store.save(&self.registry) {
                     self.dirty = true;
                     self.persist_failure = Some(revert_why);
@@ -2386,6 +2458,7 @@ impl Actor {
         let switched = self
             .registry
             .switch_harness(worktree, to, then, unix_now_secs())?;
+        self.bump_state_revision();
         self.dirty = true;
         let after = self.registry.get(worktree);
         let moved = after.is_none_or(|run| *run.phase() != before);
@@ -2465,7 +2538,10 @@ impl Actor {
         let was_dirty = self.dirty;
         let noted = control_kind(control).map(|kind| self.noted(worktree, kind));
         let effects = match self.registry.control(worktree, control, unix_now_secs()) {
-            Ok(effects) => effects,
+            Ok(effects) => {
+                self.bump_state_revision();
+                effects
+            }
             Err(why) => return ControlOutcome::refused(why),
         };
         if !touches_execution {
@@ -2478,7 +2554,7 @@ impl Actor {
         if control == FlowControl::DismissNotice
             && let Err(why) = self.persist_transactional(was_dirty)
         {
-            self.registry.revert_dismiss_notice(worktree);
+            self.registry_mut().revert_dismiss_notice(worktree);
             return ControlOutcome::refused(why);
         }
         let after = self.registry.get(worktree);
@@ -2501,7 +2577,9 @@ impl Actor {
                 .into_iter()
                 .next()
                 .expect("a manual network retry emits one effect");
-            self.github_waits.remove(&worktree);
+            if self.github_waits.remove(&worktree).is_some() {
+                self.bump_state_revision();
+            }
             self.dispatch_tracked_network_retry(worktree, effect, worker_tx);
         } else {
             self.dispatch_with_take_over_auth(effects, agy_auth, worker_tx);
@@ -2987,6 +3065,7 @@ impl Actor {
                 self.network_retry_in_flight
                     .retain(|id, _| worktrees.holds(*id));
                 self.github_waits.retain(|id, _| worktrees.holds(*id));
+                self.bump_state_revision();
                 if self.registry.len() != before || !retain_effects.is_empty() {
                     self.dirty = true;
                 }
@@ -3049,7 +3128,7 @@ impl Actor {
                             .map(SessionId::as_str)
                             != Some(session_id.as_str())
                     {
-                        let effects = self.registry.handle(
+                        let effects = self.registry_mut().handle(
                             worktree,
                             FlowEvent::SessionCaptured {
                                 view,
@@ -3094,6 +3173,7 @@ impl Actor {
                     .step_openings
                     .remove(&worktree)
                     .expect("an opening step was tracked");
+                self.bump_state_revision();
                 assert_eq!(&opening.stop, stop, "a worktree opens one step at a time");
                 opening.told_to_stop
             }
@@ -3143,6 +3223,7 @@ impl Actor {
         if clears_network_retry && self.network_retry_in_flight.get(&worktree) == Some(&generation)
         {
             self.network_retry_in_flight.remove(&worktree);
+            self.bump_state_revision();
         }
         if Some(generation) != self.generation(worktree) {
             self.abandoned(worktree, generation, report, told_to_stop);
@@ -3170,6 +3251,7 @@ impl Actor {
                     effect,
                 },
             );
+            self.bump_state_revision();
             self.dirty = true;
             return;
         }
@@ -3215,10 +3297,13 @@ impl Actor {
                 })
             ) {
                 self.github_waits.remove(&worktree);
+                self.bump_state_revision();
             }
             return;
         }
-        self.github_waits.remove(&worktree);
+        if self.github_waits.remove(&worktree).is_some() {
+            self.bump_state_revision();
+        }
         let mut report = report;
         if let WorkerReport::OpenStep {
             agent: StepAgent::Unattended { stop, order },
@@ -3288,7 +3373,7 @@ impl Actor {
             .get(worktree)
             .and_then(FlowRun::network_wait)
             .map(lune_domain::flows::NetworkWait::attempts);
-        let effects = self.registry.handle(worktree, event, now_secs);
+        let effects = self.registry_mut().handle(worktree, event, now_secs);
         self.dirty = true;
         if let Some(wait) = self.registry.get(worktree).and_then(FlowRun::network_wait)
             && Some(wait.attempts()) != prev_network_attempts
@@ -3335,6 +3420,7 @@ impl Actor {
                     .registry
                     .record_abandoned_batch_push(worktree, stack_head.clone())
             {
+                self.bump_state_revision();
                 self.last_push_generation.insert(worktree, generation);
                 self.dirty = true;
             }
@@ -3379,6 +3465,7 @@ impl Actor {
         }
         match self.registry.late_view_opened(worktree, view, &view_name) {
             LateView::HeldByPause => {
+                self.bump_state_revision();
                 self.dirty = true;
                 if let StepAgent::Unattended { stop, .. } = &agent
                     && self
@@ -3430,7 +3517,7 @@ impl Actor {
         } else {
             self.read_failure_file_for(worktree)
         };
-        let effects = self.registry.handle(
+        let effects = self.registry_mut().handle(
             worktree,
             FlowEvent::TerminalExited {
                 view,
@@ -3455,14 +3542,16 @@ impl Actor {
     ) {
         let generation = self.current_generation(worktree);
         self.network_retry_in_flight.insert(worktree, generation);
+        self.bump_state_revision();
         let more = self.dispatch_one(effect, &mut None, worker_tx);
-        if !more.is_empty()
+        if (!more.is_empty()
             || !self
                 .registry
                 .get(worktree)
-                .is_some_and(FlowRun::is_waiting_for_network)
+                .is_some_and(FlowRun::is_waiting_for_network))
+            && self.network_retry_in_flight.remove(&worktree).is_some()
         {
-            self.network_retry_in_flight.remove(&worktree);
+            self.bump_state_revision();
         }
         assert!(self.network_retry_in_flight.len() <= FLOWS_MAX);
         self.dispatch(more, worker_tx);
@@ -3488,7 +3577,10 @@ impl Actor {
 
     fn sweep_at(&mut self, now: Instant, now_secs: u64, worker_tx: &SyncSender<WorkerDone>) {
         self.reload_config_if_changed();
-        self.dirty |= self.cleaning.collect(&mut self.registry, &self.worktrees);
+        if self.cleaning.collect(&mut self.registry, &self.worktrees) {
+            self.dirty = true;
+            self.bump_state_revision();
+        }
         if self
             .registry
             .iter()
@@ -3506,11 +3598,12 @@ impl Actor {
             .filter_map(|(&worktree, pending)| (pending.retry_at <= now).then_some(worktree))
             .collect();
         for worktree in due_retries {
-            if let Some(pending) = self.github_waits.remove(&worktree)
-                && self.generation(worktree) == Some(pending.generation)
-            {
-                self.dirty = true;
-                self.retry_github_wait(worktree, pending.effect, worker_tx);
+            if let Some(pending) = self.github_waits.remove(&worktree) {
+                self.bump_state_revision();
+                if self.generation(worktree) == Some(pending.generation) {
+                    self.dirty = true;
+                    self.retry_github_wait(worktree, pending.effect, worker_tx);
+                }
             }
         }
         self.dispatch_due_network_retries(now_secs, worker_tx);
@@ -3767,7 +3860,7 @@ impl Actor {
             return;
         }
         self.delivered_sessions.insert(worktree, session_id.clone());
-        let effects = self.registry.handle(
+        let effects = self.registry_mut().handle(
             worktree,
             FlowEvent::SessionCaptured {
                 view,
@@ -3878,7 +3971,7 @@ impl Actor {
                     Err(why) => {
                         self.close_step_view(replaces);
                         self.dirty = true;
-                        return self.registry.handle(
+                        return self.registry_mut().handle(
                             worktree,
                             FlowEvent::ViewOpenFailed { why },
                             unix_now_secs(),
@@ -3950,7 +4043,7 @@ impl Actor {
                         Err(why) => {
                             self.close_step_view(replaces);
                             self.dirty = true;
-                            return self.registry.handle(
+                            return self.registry_mut().handle(
                                 worktree,
                                 FlowEvent::ViewOpenFailed { why },
                                 unix_now_secs(),
@@ -3983,7 +4076,7 @@ impl Actor {
                             Err(why) => {
                                 self.close_step_view(replaces);
                                 self.dirty = true;
-                                return self.registry.handle(
+                                return self.registry_mut().handle(
                                     worktree,
                                     FlowEvent::ViewOpenFailed { why },
                                     unix_now_secs(),
@@ -4002,7 +4095,7 @@ impl Actor {
                                 Err(why) => {
                                     self.close_step_view(replaces);
                                     self.dirty = true;
-                                    return self.registry.handle(
+                                    return self.registry_mut().handle(
                                         worktree,
                                         FlowEvent::ViewOpenFailed { why },
                                         unix_now_secs(),
@@ -4067,7 +4160,7 @@ impl Actor {
             }
             FlowEffect::OpenTakeOver { worktree, opens } => {
                 if self.control_failure.is_some() {
-                    return self.registry.handle(
+                    return self.registry_mut().handle(
                         worktree,
                         FlowEvent::TakeOverFailed { why: None },
                         unix_now_secs(),
@@ -4076,7 +4169,7 @@ impl Actor {
                 match opens {
                     TakeOverOpens::PausedView(view) => {
                         match self.take_over_paused_view(worktree, view) {
-                            Ok(()) => self.registry.handle(
+                            Ok(()) => self.registry_mut().handle(
                                 worktree,
                                 FlowEvent::TakeOverOpened(TakeOverConfirmed::PausedView(view)),
                                 unix_now_secs(),
@@ -4118,7 +4211,7 @@ impl Actor {
                         Err(why) => {
                             self.control_failure =
                                 Some(format!("the takeover could not be made: {why}"));
-                            self.registry.handle(
+                            self.registry_mut().handle(
                                 worktree,
                                 FlowEvent::TakeOverFailed { why: None },
                                 unix_now_secs(),
@@ -4782,6 +4875,9 @@ impl Actor {
             recovery.mux = MuxProbe::waiting();
         }
         let outcome = self.registry.on_mux_replaced(lost_views);
+        if !outcome.effects.is_empty() || !outcome.interrupted.is_empty() {
+            self.bump_state_revision();
+        }
         if !outcome.effects.is_empty() {
             if self.worktrees.is_known() {
                 self.log_alerts(outcome.effects);
@@ -5497,7 +5593,7 @@ impl Actor {
             Err(why) => {
                 self.close_step_view(opening.replaces);
                 self.dirty = true;
-                return self.registry.handle(
+                return self.registry_mut().handle(
                     worktree,
                     FlowEvent::ViewOpenFailed { why },
                     unix_now_secs(),
@@ -5649,7 +5745,7 @@ impl Actor {
                 auth,
             };
             return match self.take_over_terminal(worktree, prepared) {
-                Ok(()) => self.registry.handle(
+                Ok(()) => self.registry_mut().handle(
                     worktree,
                     FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
                     unix_now_secs(),
@@ -5658,7 +5754,7 @@ impl Actor {
                     self.control_failure = Some(format!(
                         "the flow paused, but the takeover did not open: {why}"
                     ));
-                    self.registry.handle(
+                    self.registry_mut().handle(
                         worktree,
                         FlowEvent::TakeOverFailed { why: None },
                         unix_now_secs(),
@@ -5670,7 +5766,7 @@ impl Actor {
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: worker limit {WORKERS_MAX} reached"
             ));
-            return self.registry.handle(
+            return self.registry_mut().handle(
                 worktree,
                 FlowEvent::TakeOverFailed { why: None },
                 unix_now_secs(),
@@ -5717,7 +5813,7 @@ impl Actor {
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: {error}"
             ));
-            return self.registry.handle(
+            return self.registry_mut().handle(
                 worktree,
                 FlowEvent::TakeOverFailed { why: None },
                 unix_now_secs(),
@@ -5931,7 +6027,7 @@ impl Actor {
     ) -> Vec<FlowEffect> {
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
             self.dirty = true;
-            return self.registry.handle(
+            return self.registry_mut().handle(
                 worktree,
                 FlowEvent::WorkerFailed {
                     why: format!("flow worker limit of {WORKERS_MAX} reached"),
@@ -5961,7 +6057,7 @@ impl Actor {
             });
         if let Err(error) = spawned {
             self.dirty = true;
-            return self.registry.handle(
+            return self.registry_mut().handle(
                 worktree,
                 FlowEvent::WorkerFailed {
                     why: format!("could not spawn flow worker: {error}"),
@@ -5977,6 +6073,7 @@ impl Actor {
             let earlier = self.step_openings.insert(worktree, opening);
             assert!(earlier.is_none(), "a worktree opens one step at a time");
             assert!(self.step_openings.len() <= WORKERS_MAX);
+            self.bump_state_revision();
         }
         Vec::new()
     }
@@ -11671,6 +11768,313 @@ mod tests {
             None
         );
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn idle_sweeps_skip_summary_rebuilds_and_show_ship_logs_when_unchanged() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = FlowStore::at(folder.path());
+        let ship_spec = FlowSpec::default_spec();
+        let mut config = LoadedFlows::default();
+        config
+            .specs
+            .insert(ship_spec.name.clone(), Ok(ship_spec.clone()));
+        let (core, core_rx) = mpsc::sync_channel(64);
+        let (layouts, layouts_rx) = mpsc::sync_channel(64);
+        let (wake_github, _) = mpsc::sync_channel(1);
+        let mut actor = Actor::new(
+            FlowRegistry::default(),
+            store,
+            StampedConfig {
+                loaded: config,
+                stamp: None,
+            },
+            core,
+            layouts,
+            wake_github,
+        );
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(WORKER_QUEUE_MAX);
+        let dir = folder.path().to_string_lossy().into_owned();
+        actor.handle_command(
+            Command::WorktreesKnown {
+                dirs: BTreeMap::from([(
+                    wt(1),
+                    Home {
+                        dir: Dir::parse(&dir).unwrap(),
+                        project: project(1),
+                    },
+                )]),
+                revision: Revision::default(),
+            },
+            &worker_tx,
+        );
+        actor
+            .registry_mut()
+            .start_at(
+                wt(1),
+                ship_spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1_000,
+            )
+            .unwrap();
+        actor.sync_after_step();
+
+        while core_rx.try_recv().is_ok() {}
+        while layouts_rx.try_recv().is_ok() {}
+        actor.summaries_built_count.set(0);
+
+        for _ in 0..10 {
+            actor.show_ship_logs();
+            actor.sync_after_step();
+        }
+
+        assert_eq!(actor.summaries_built_count.get(), 0);
+        assert!(core_rx.try_recv().is_err());
+        assert!(layouts_rx.try_recv().is_err());
+
+        actor.keep_ship_logs();
+        assert!(matches!(
+            layouts_rx.try_recv(),
+            Ok(layouts::Command::ShowShipLogs(ships)) if ships == vec![wt(1)]
+        ));
+    }
+
+    #[test]
+    fn active_github_and_network_waits_still_refresh_countdowns_until_cleared() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = FlowStore::at(folder.path());
+        let ship_spec = FlowSpec::default_spec();
+        let mut config = LoadedFlows::default();
+        config
+            .specs
+            .insert(ship_spec.name.clone(), Ok(ship_spec.clone()));
+        let (core, core_rx) = mpsc::sync_channel(64);
+        let (layouts, _layouts_rx) = mpsc::sync_channel(64);
+        let (wake_github, _) = mpsc::sync_channel(1);
+        let mut actor = Actor::new(
+            FlowRegistry::default(),
+            store,
+            StampedConfig {
+                loaded: config,
+                stamp: None,
+            },
+            core,
+            layouts,
+            wake_github,
+        );
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(WORKER_QUEUE_MAX);
+        let dir = folder.path().to_string_lossy().into_owned();
+        actor.handle_command(
+            Command::WorktreesKnown {
+                dirs: BTreeMap::from([(
+                    wt(1),
+                    Home {
+                        dir: Dir::parse(&dir).unwrap(),
+                        project: project(1),
+                    },
+                )]),
+                revision: Revision::default(),
+            },
+            &worker_tx,
+        );
+        actor
+            .registry_mut()
+            .start_at(
+                wt(1),
+                ship_spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1_000,
+            )
+            .unwrap();
+        let generation = actor.bump_generation(wt(1));
+        actor.github_waits.insert(
+            wt(1),
+            PendingGitHubRetry {
+                generation,
+                retry_at: Instant::now() + Duration::from_secs(30),
+                retry_at_secs: unix_now_secs() + 30,
+                why: "rate limited".to_owned(),
+                effect: RetryableGitHub::PollPr,
+            },
+        );
+        actor.bump_state_revision();
+        actor.sync_after_step();
+        let first_snapshot = core_rx.try_recv().unwrap();
+        assert!(
+            matches!(first_snapshot, core::Command::Flows(ref map) if map.contains_key(&wt(1)))
+        );
+
+        actor.summaries_built_count.set(0);
+        actor.sync_after_step();
+        assert_eq!(actor.summaries_built_count.get(), 1);
+
+        actor.github_waits.remove(&wt(1));
+        actor.bump_state_revision();
+        actor.sync_after_step();
+        actor.summaries_built_count.set(0);
+        actor.sync_after_step();
+        assert_eq!(actor.summaries_built_count.get(), 0);
+
+        let mut h = harnessed(FlowSpec::default_spec());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(FLOW_NAME_DEFAULT),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix it".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
+                },
+                &ShipReviewSkills::Default,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        h.step_ended(step_view, TerminalExit::Code(0));
+        let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
+        drop(initial);
+        let generation = h.actor.current_generation(wt(1));
+        let now_secs = unix_now_secs();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Err(
+                    lune_domain::flows::StageGateFailure::Failed(
+                        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+                            .to_owned(),
+                    ),
+                ))),
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+        assert!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::network_wait)
+                .is_some()
+        );
+        h.actor.sync_after_step();
+        h.actor.summaries_built_count.set(0);
+        h.actor.sync_after_step();
+        assert_eq!(h.actor.summaries_built_count.get(), 1);
+    }
+
+    #[test]
+    fn benchmark_idle_sweeps_200_flows_50_ships() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = FlowStore::at(folder.path());
+        let ship_spec = FlowSpec::default_spec();
+        let mut custom_spec = FlowSpec::default_spec();
+        custom_spec.name = "custom".to_owned();
+        let mut config = LoadedFlows::default();
+        config
+            .specs
+            .insert(ship_spec.name.clone(), Ok(ship_spec.clone()));
+        config
+            .specs
+            .insert(custom_spec.name.clone(), Ok(custom_spec.clone()));
+        let (core, core_rx) = mpsc::sync_channel(1024);
+        let (layouts, layouts_rx) = mpsc::sync_channel(1024);
+        let (wake_github, _) = mpsc::sync_channel(1);
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::UNLIMITED);
+        let mut actor = Actor::new(
+            registry,
+            store,
+            StampedConfig {
+                loaded: config,
+                stamp: None,
+            },
+            core,
+            layouts,
+            wake_github,
+        );
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(WORKER_QUEUE_MAX);
+        let dir = folder.path().to_string_lossy().into_owned();
+        let mut dirs = BTreeMap::new();
+        for id in 1..=200u64 {
+            dirs.insert(
+                wt(id),
+                Home {
+                    dir: Dir::parse(&dir).unwrap(),
+                    project: project(1),
+                },
+            );
+        }
+        actor.handle_command(
+            Command::WorktreesKnown {
+                dirs,
+                revision: Revision::default(),
+            },
+            &worker_tx,
+        );
+        for id in 1..=200u64 {
+            let spec = if id <= 50 { &ship_spec } else { &custom_spec };
+            let _ = actor
+                .registry_mut()
+                .start_at(
+                    wt(id),
+                    spec.clone(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    1_000,
+                )
+                .unwrap();
+        }
+        for id in 1..=50u64 {
+            for note_idx in 0..ship_log::NOTES_MAX {
+                let line = lune_domain::flows::LogLine::of(
+                    lune_domain::flows::LogTone::Waiting,
+                    &format!("ship {id} history note {note_idx:02} with steady payload"),
+                );
+                actor.ship_logs.note(wt(id), &line).unwrap();
+            }
+        }
+        actor.sync_after_step();
+        actor.show_ship_logs();
+        while core_rx.try_recv().is_ok() {}
+        while layouts_rx.try_recv().is_ok() {}
+        actor.summaries_built_count.set(0);
+
+        let started = Instant::now();
+        for _ in 0..100 {
+            actor.show_ship_logs();
+            actor.admit_queued(&worker_tx);
+            actor.wake_next_in_line(&worker_tx);
+            actor.flush_dirty();
+            actor.sync_review_watch();
+            actor.sync_watched_pulls();
+            actor.sync_after_step();
+        }
+        let elapsed = started.elapsed();
+        let mut show_ship_logs_count = 0usize;
+        while let Ok(command) = layouts_rx.try_recv() {
+            if matches!(command, layouts::Command::ShowShipLogs(_)) {
+                show_ship_logs_count += 1;
+            }
+        }
+        let summary_rebuilds = actor.summaries_built_count.get();
+        assert_eq!(show_ship_logs_count, 0);
+        assert_eq!(summary_rebuilds, 0);
+        eprintln!(
+            "AFTER_BENCH elapsed_ms={:.3} show_ship_logs={} summary_rebuilds={}",
+            elapsed.as_secs_f64() * 1000.0,
+            show_ship_logs_count,
+            summary_rebuilds,
+        );
     }
 
     #[test]
