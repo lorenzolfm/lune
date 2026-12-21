@@ -1,8 +1,10 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lune_domain::projects::{ProjectId, WorktreeId};
 use luned::Destination;
@@ -10,7 +12,7 @@ use notify::RecommendedWatcher;
 
 use crate::host::{Event, ToLoop};
 use crate::machines::Machine;
-use crate::state;
+use crate::state::{self, Changes};
 
 const LOCAL: &str = "-";
 
@@ -81,12 +83,42 @@ pub enum FoldSet {
     SharingLost,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoldChange {
+    Sessions { name: String, present: bool },
+    Machines { name: String, present: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    Delta {
+        observed: u64,
+        changes: Vec<FoldChange>,
+    },
+    Snapshot {
+        observed: u64,
+        sessions: Option<BTreeSet<String>>,
+        machines: Option<BTreeSet<String>>,
+    },
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Update::Delta {
+            observed: 0,
+            changes: Vec::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Folds {
     sessions: BTreeSet<String>,
     machines: BTreeSet<String>,
     heard: HashMap<Machine, BTreeSet<(Kept, String)>>,
     sharing: Sharing,
+    write_gen: Arc<AtomicU64>,
+    local_writes: BTreeMap<(Kept, String), u64>,
 }
 
 #[derive(Default)]
@@ -175,6 +207,7 @@ impl Folds {
 
     fn set_file(&mut self, kept: Kept, name: String, folded: bool) -> FoldSet {
         let mut lost = false;
+        let mut wrote = false;
         if let Sharing::Folders { sessions, machines } = &self.sharing {
             let dir = match kept {
                 Kept::Sessions => sessions,
@@ -189,10 +222,18 @@ impl Folds {
                     _ => Err(error),
                 })
             };
-            if let Err(error) = written {
-                self.sharing = Sharing::Lost(format!("{}: {error}", path.display()));
-                lost = true;
+            match written {
+                Ok(()) => wrote = true,
+                Err(error) => {
+                    self.sharing = Sharing::Lost(format!("{}: {error}", path.display()));
+                    self.local_writes.clear();
+                    lost = true;
+                }
             }
+        }
+        if wrote {
+            let generation = self.write_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            self.local_writes.insert((kept, name.clone()), generation);
         }
         let names = match kept {
             Kept::Sessions => &mut self.sessions,
@@ -219,35 +260,193 @@ impl Folds {
         }
     }
 
+    pub fn apply(&mut self, update: Update) -> bool {
+        let Sharing::Folders { .. } = &self.sharing else {
+            return false;
+        };
+        match update {
+            Update::Delta { observed, changes } => {
+                self.local_writes
+                    .retain(|_, written_at| *written_at > observed);
+                let mut changed = false;
+                for change in changes {
+                    let (kept, name, present) = match change {
+                        FoldChange::Sessions { name, present } => (Kept::Sessions, name, present),
+                        FoldChange::Machines { name, present } => (Kept::Machines, name, present),
+                    };
+                    if self.local_writes.contains_key(&(kept, name.clone())) {
+                        continue;
+                    }
+                    let names = match kept {
+                        Kept::Sessions => &mut self.sessions,
+                        Kept::Machines => &mut self.machines,
+                    };
+                    changed |= if present {
+                        names.insert(name)
+                    } else {
+                        names.remove(&name)
+                    };
+                }
+                changed
+            }
+            Update::Snapshot {
+                observed,
+                sessions,
+                machines,
+            } => {
+                self.local_writes
+                    .retain(|_, written_at| *written_at > observed);
+                let mut changed = false;
+                for (kept, current, read) in [
+                    (Kept::Sessions, &mut self.sessions, sessions),
+                    (Kept::Machines, &mut self.machines, machines),
+                ] {
+                    let Some(mut read) = read else {
+                        continue;
+                    };
+                    for (local_kept, name) in self.local_writes.keys() {
+                        if *local_kept != kept {
+                            continue;
+                        }
+                        if current.contains(name) {
+                            read.insert(name.clone());
+                        } else {
+                            read.remove(name);
+                        }
+                    }
+                    if read != *current {
+                        *current = read;
+                        changed = true;
+                    }
+                }
+                changed
+            }
+        }
+    }
+
     pub fn reload(&mut self) -> bool {
+        let observed = self.write_gen.load(Ordering::Acquire);
         let Sharing::Folders { sessions, machines } = &self.sharing else {
             return false;
         };
-        let read = |dir: &Path| -> Option<BTreeSet<String>> {
-            let entries = fs::read_dir(dir).ok()?;
-            Some(
-                entries
-                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                    .collect(),
-            )
+        let update = Update::Snapshot {
+            observed,
+            sessions: scan_dir(sessions),
+            machines: scan_dir(machines),
         };
-        let read = [
-            (&mut self.sessions, read(sessions)),
-            (&mut self.machines, read(machines)),
-        ];
-        let mut changed = false;
-        for (names, read) in read {
-            if let Some(read) = read.filter(|read| read != names) {
-                *names = read;
-                changed = true;
-            }
-        }
-        changed
+        self.apply(update)
+    }
+
+    fn targets(&self) -> Option<Targets> {
+        let Sharing::Folders { sessions, machines } = &self.sharing else {
+            return None;
+        };
+        Some(Targets {
+            sessions: DirTarget::new(sessions.clone()),
+            machines: DirTarget::new(machines.clone()),
+            write_gen: Arc::clone(&self.write_gen),
+        })
     }
 }
 
-pub fn watch(dirs: &[&Path], events: ToLoop) -> notify::Result<RecommendedWatcher> {
-    state::watch(dirs, events, || Event::Folds)
+fn scan_dir(dir: &Path) -> Option<BTreeSet<String>> {
+    let entries = fs::read_dir(dir).ok()?;
+    Some(
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect(),
+    )
+}
+
+struct DirTarget {
+    dir: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl DirTarget {
+    fn new(dir: PathBuf) -> Self {
+        let canonical = fs::canonicalize(&dir).ok();
+        Self { dir, canonical }
+    }
+
+    fn matches_dir(&self, path: &Path) -> bool {
+        path == self.dir || self.canonical.as_deref() == Some(path)
+    }
+
+    fn owns(&self, path: &Path) -> bool {
+        path.parent().is_some_and(|parent| self.matches_dir(parent))
+    }
+}
+
+struct Targets {
+    sessions: DirTarget,
+    machines: DirTarget,
+    write_gen: Arc<AtomicU64>,
+}
+
+impl Targets {
+    fn load(&self, changes: &Changes) -> Option<Update> {
+        let observed = self.write_gen.load(Ordering::Acquire);
+        match changes {
+            Changes::Rescan => Some(Update::Snapshot {
+                observed,
+                sessions: scan_dir(&self.sessions.dir),
+                machines: scan_dir(&self.machines.dir),
+            }),
+            Changes::Paths(paths) => {
+                let mut rescan = false;
+                let mut deltas = Vec::new();
+                for path in paths {
+                    if self.sessions.matches_dir(path) || self.machines.matches_dir(path) {
+                        rescan = true;
+                        break;
+                    }
+                    let Some(name) = path
+                        .file_name()
+                        .and_then(|name| name.to_os_string().into_string().ok())
+                    else {
+                        continue;
+                    };
+                    if self.sessions.owns(path) {
+                        deltas.push(FoldChange::Sessions {
+                            name,
+                            present: path.exists(),
+                        });
+                    } else if self.machines.owns(path) {
+                        deltas.push(FoldChange::Machines {
+                            name,
+                            present: path.exists(),
+                        });
+                    }
+                }
+                if rescan {
+                    Some(Update::Snapshot {
+                        observed,
+                        sessions: scan_dir(&self.sessions.dir),
+                        machines: scan_dir(&self.machines.dir),
+                    })
+                } else if deltas.is_empty() {
+                    None
+                } else {
+                    Some(Update::Delta {
+                        observed,
+                        changes: deltas,
+                    })
+                }
+            }
+        }
+    }
+}
+
+pub fn watch(folds: &Folds, events: ToLoop) -> notify::Result<RecommendedWatcher> {
+    let dirs = folds.dirs();
+    let targets = folds.targets();
+    state::watch(&dirs, events, move |changes| {
+        targets
+            .as_ref()
+            .and_then(|targets| targets.load(&changes))
+            .map(Event::Folds)
+    })
 }
 
 #[cfg(test)]
@@ -392,7 +591,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let mut here = within(scratch.path());
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here.dirs(), events.to_loop()).unwrap();
+        let _watcher = watch(&here, events.to_loop()).unwrap();
         let settles = || goes_quiet("the watch goes quiet", || heard.try_recv().ok());
         settles();
         here.reload();
@@ -401,18 +600,21 @@ mod tests {
         });
 
         within(scratch.path()).set(project(1), true);
-        assert!(matches!(
-            eventually("a fold made elsewhere", || heard.try_recv().ok()),
-            Event::Folds
-        ));
-        assert!(here.reload() && here.contains(project(1)));
+        let Event::Folds(update) = eventually("a fold made elsewhere", || heard.try_recv().ok())
+        else {
+            panic!("expected Event::Folds");
+        };
+        assert!(here.apply(update) && here.contains(project(1)));
         settles();
         let vps = Machine::Remote("vps".parse().unwrap());
         within(scratch.path()).set(Fold::Worktree(&vps, WorktreeId::of(2).unwrap()), true);
-        let far = eventually("a fold made on another machine", || heard.try_recv().ok());
-        assert!(matches!(far, Event::Folds));
+        let Event::Folds(far) =
+            eventually("a fold made on another machine", || heard.try_recv().ok())
+        else {
+            panic!("expected Event::Folds");
+        };
         let two = WorktreeId::of(2).unwrap();
-        assert!(here.reload() && here.contains(Fold::Worktree(&vps, two)));
+        assert!(here.apply(far) && here.contains(Fold::Worktree(&vps, two)));
     }
 
     #[test]
@@ -420,21 +622,123 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let here = within(scratch.path());
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here.dirs(), events.to_loop()).unwrap();
+        let _watcher = watch(&here, events.to_loop()).unwrap();
         goes_quiet("the watch goes quiet", || heard.try_recv().ok());
         for _ in 0..crate::host::EVENTS_MAX {
-            events.to_loop().send(Event::News).unwrap();
+            events
+                .to_loop()
+                .send(Event::News(crate::news::Update::default()))
+                .unwrap();
         }
 
         within(scratch.path()).set(project(1), true);
         for _ in 0..crate::host::EVENTS_MAX {
-            assert!(matches!(heard.try_recv(), Ok(Event::News)));
+            assert!(matches!(heard.try_recv(), Ok(Event::News(_))));
         }
         assert!(matches!(
             eventually("a fold made while the queue was full", || heard
                 .try_recv()
                 .ok()),
-            Event::Folds
+            Event::Folds(_)
         ));
+    }
+
+    #[test]
+    fn incremental_fold_deltas_and_rescan_match_reload() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut incremental = within(scratch.path());
+        let mut full = within(scratch.path());
+        let mut peer = within(scratch.path());
+        let targets = incremental.targets().unwrap();
+
+        peer.set(project(1), true);
+        let path = scratch
+            .path()
+            .join("folded")
+            .join("project-0000000000000001");
+        let delta = targets.load(&Changes::Paths(vec![path.clone()])).unwrap();
+        assert!(incremental.apply(delta.clone()));
+        assert!(!incremental.apply(delta));
+        assert!(full.reload());
+        assert_eq!(incremental.contains(project(1)), full.contains(project(1)));
+
+        peer.set(project(1), false);
+        let removed = targets.load(&Changes::Paths(vec![path])).unwrap();
+        assert!(incremental.apply(removed));
+        assert!(full.reload());
+        assert!(!incremental.contains(project(1)));
+
+        let vps = Machine::Remote("vps".parse().unwrap());
+        peer.set(Fold::Machine(&vps), true);
+        let snapshot = targets.load(&Changes::Rescan).unwrap();
+        assert!(incremental.apply(snapshot));
+        assert!(full.reload());
+        assert!(incremental.contains(Fold::Machine(&vps)));
+    }
+
+    #[test]
+    fn stale_background_fold_read_never_clobbers_newer_local_write() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut local = within(scratch.path());
+        let targets = local.targets().unwrap();
+        local.set(project(1), true);
+
+        let path = scratch
+            .path()
+            .join("folded")
+            .join("project-0000000000000001");
+        let stale_delta = targets.load(&Changes::Paths(vec![path.clone()])).unwrap();
+        let stale_snapshot = targets.load(&Changes::Rescan).unwrap();
+
+        let read_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let write_done = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bg = {
+            let targets = local.targets().unwrap();
+            let path = path.clone();
+            let read_started = Arc::clone(&read_started);
+            let write_done = Arc::clone(&write_done);
+            std::thread::spawn(move || {
+                let update = targets.load(&Changes::Paths(vec![path])).unwrap();
+                read_started.wait();
+                write_done.wait();
+                update
+            })
+        };
+
+        read_started.wait();
+        assert_eq!(local.set(project(1), false), FoldSet::Changed);
+        write_done.wait();
+
+        let raced = bg.join().unwrap();
+        assert!(!local.apply(raced));
+        assert!(!local.contains(project(1)));
+
+        assert!(!local.apply(stale_delta));
+        assert!(!local.contains(project(1)));
+
+        assert!(!local.apply(stale_snapshot));
+        assert!(!local.contains(project(1)));
+
+        within(scratch.path()).set(project(1), true);
+        let fresh = targets.load(&Changes::Paths(vec![path])).unwrap();
+        assert!(local.apply(fresh));
+        assert!(local.contains(project(1)));
+    }
+
+    #[test]
+    fn fold_apply_performs_zero_disk_io_on_the_ui_thread() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut folds = within(scratch.path());
+        let update = Update::Delta {
+            observed: folds.write_gen.load(Ordering::Acquire),
+            changes: vec![FoldChange::Sessions {
+                name: "project-0000000000000001".to_owned(),
+                present: true,
+            }],
+        };
+        fs::remove_dir_all(scratch.path().join("folded")).unwrap();
+        fs::remove_dir_all(scratch.path().join("folded-machines")).unwrap();
+        assert!(folds.apply(update));
+        assert!(folds.contains(project(1)));
     }
 }

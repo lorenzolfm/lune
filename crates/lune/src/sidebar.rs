@@ -4990,13 +4990,13 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn refold(&mut self, wall: SystemTime) -> bool {
-        self.edit_if(|state| state.refold(wall))
+    pub fn refold(&mut self, update: crate::folds::Update, wall: SystemTime) -> bool {
+        self.edit_if(|state| state.refold(update, wall))
     }
 
     #[must_use]
-    pub fn reread(&mut self, wall: SystemTime) -> bool {
-        self.edit_if(|state| state.reread(wall))
+    pub fn reread(&mut self, update: crate::news::Update, wall: SystemTime) -> bool {
+        self.edit_if(|state| state.reread(update, wall))
     }
 
     pub fn heard(&mut self, host: Host, wall: SystemTime) {
@@ -5678,16 +5678,16 @@ impl SidebarState {
         false
     }
 
-    fn refold(&mut self, wall: SystemTime) -> bool {
-        if self.folds.reload() {
+    fn refold(&mut self, update: crate::folds::Update, wall: SystemTime) -> bool {
+        if self.folds.apply(update) {
             self.rebuild(wall);
             return true;
         }
         false
     }
 
-    fn reread(&mut self, wall: SystemTime) -> bool {
-        if self.news.reload() {
+    fn reread(&mut self, update: crate::news::Update, wall: SystemTime) -> bool {
+        if self.news.apply(update) {
             self.rebuild(wall);
             return true;
         }

@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_protocol::said::Said;
@@ -8,10 +11,10 @@ use luned::folder;
 use notify::RecommendedWatcher;
 
 use crate::host::{Event, ToLoop};
-use crate::ledger::{self, Key, Ledger, Marks, Session};
+use crate::ledger::{self, Key, Ledger, Mark, Marks, Session};
 use crate::live::{Lists, Missing};
 use crate::machines::Machine;
-use crate::state;
+use crate::state::{self, Changes};
 
 const DWELL: Duration = Duration::from_secs(1);
 
@@ -51,7 +54,7 @@ struct Shared {
 }
 
 enum Ledgers {
-    Shared(Shared),
+    Shared(Box<Shared>),
     Unshared { local: Local, why: Option<Unshared> },
 }
 
@@ -169,6 +172,19 @@ impl Ledgers {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Update {
+    pub seen: Option<ledger::Update<Key>>,
+    pub stayed: Option<ledger::Update<Session>>,
+    pub unread: Option<ledger::Update<Key>>,
+}
+
+impl Update {
+    fn is_empty(&self) -> bool {
+        self.seen.is_none() && self.stayed.is_none() && self.unread.is_none()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dwell {
     pub rows: bool,
@@ -193,11 +209,11 @@ pub struct News {
 impl News {
     pub fn within(runtime: &Path) -> Self {
         let ledgers = match folder::make(runtime) {
-            Ok(folder) => Ledgers::Shared(Shared {
+            Ok(folder) => Ledgers::Shared(Box::new(Shared {
                 seen: Ledger::within(folder.path().join("seen")),
                 stayed: Ledger::within(folder.path().join("stayed")),
                 unread: Ledger::within(folder.path().join("unread")),
-            }),
+            })),
             Err(refusal) => Ledgers::Unshared {
                 local: Local::default(),
                 why: Some(Unshared::Folder(refusal)),
@@ -239,6 +255,21 @@ impl News {
         }
     }
 
+    pub fn apply(&mut self, update: Update) -> bool {
+        let Ledgers::Shared(shared) = &mut self.ledgers else {
+            return false;
+        };
+        if let Some(stayed) = update.stayed {
+            shared.stayed.apply(stayed);
+        }
+        let seen = update.seen.is_some_and(|seen| shared.seen.apply(seen));
+        let unread = update
+            .unread
+            .is_some_and(|unread| shared.unread.apply(unread));
+        unread || seen
+    }
+
+    #[cfg(test)]
     pub fn reload(&mut self) -> bool {
         let Ledgers::Shared(shared) = &mut self.ledgers else {
             return false;
@@ -385,10 +416,111 @@ impl News {
             Ledgers::Unshared { .. } => Vec::new(),
         }
     }
+    fn targets(&self) -> Option<Targets> {
+        let Ledgers::Shared(shared) = &self.ledgers else {
+            return None;
+        };
+        Some(Targets {
+            seen: Target::of(&shared.seen),
+            stayed: Target::of(&shared.stayed),
+            unread: Target::of(&shared.unread),
+        })
+    }
+}
+
+struct Target {
+    dir: PathBuf,
+    canonical: Option<PathBuf>,
+    write_gen: Arc<AtomicU64>,
+}
+
+impl Target {
+    fn of<M: Mark>(ledger: &Ledger<M>) -> Option<Self> {
+        let dir = ledger.dir()?.to_owned();
+        let canonical = fs::canonicalize(&dir).ok();
+        Some(Self {
+            dir,
+            canonical,
+            write_gen: ledger.write_gen(),
+        })
+    }
+
+    fn matches_dir(&self, path: &Path) -> bool {
+        path == self.dir || self.canonical.as_deref() == Some(path)
+    }
+
+    fn owns(&self, path: &Path) -> bool {
+        path.parent().is_some_and(|parent| self.matches_dir(parent))
+    }
+
+    fn scan<M: Mark>(&self, observed: u64) -> Option<ledger::Update<M>> {
+        let (moments, leftovers) = ledger::scan(&self.dir)?;
+        Some(ledger::Update::Snapshot {
+            observed,
+            moments,
+            leftovers,
+        })
+    }
+
+    fn load<M: Mark>(&self, changes: &Changes) -> Option<ledger::Update<M>> {
+        let observed = self.write_gen.load(Ordering::Acquire);
+        match changes {
+            Changes::Rescan => self.scan(observed),
+            Changes::Paths(paths) => {
+                let mut rescan = false;
+                let mut deltas = Vec::new();
+                for path in paths {
+                    if self.matches_dir(path) {
+                        rescan = true;
+                        break;
+                    }
+                    if self.owns(path)
+                        && let Some(change) = ledger::read_path::<M>(path)
+                    {
+                        deltas.push(change);
+                    }
+                }
+                if rescan {
+                    self.scan(observed)
+                } else if deltas.is_empty() {
+                    None
+                } else {
+                    Some(ledger::Update::Delta {
+                        observed,
+                        changes: deltas,
+                    })
+                }
+            }
+        }
+    }
+}
+
+struct Targets {
+    seen: Option<Target>,
+    stayed: Option<Target>,
+    unread: Option<Target>,
+}
+
+impl Targets {
+    fn load(&self, changes: &Changes) -> Option<Update> {
+        let update = Update {
+            seen: self.seen.as_ref().and_then(|target| target.load(changes)),
+            stayed: self.stayed.as_ref().and_then(|target| target.load(changes)),
+            unread: self.unread.as_ref().and_then(|target| target.load(changes)),
+        };
+        (!update.is_empty()).then_some(update)
+    }
 }
 
 pub fn watch(news: &News, events: ToLoop) -> notify::Result<RecommendedWatcher> {
-    state::watch(&news.dirs(), events, || Event::News)
+    let dirs = news.dirs();
+    let targets = news.targets();
+    state::watch(&dirs, events, move |changes| {
+        targets
+            .as_ref()
+            .and_then(|targets| targets.load(&changes))
+            .map(Event::News)
+    })
 }
 
 #[cfg(test)]
@@ -760,5 +892,92 @@ mod tests {
             "leaving local for remote on the same key attributes the completed dwell to local"
         );
         assert!(!news.is_new(view(1), Some(at(100))));
+    }
+
+    #[test]
+    fn single_file_update_reads_only_changed_file_and_apply_does_zero_ui_disk_io() {
+        let scratch = tempfile::tempdir().unwrap();
+        let runtime = scratch.path().join("lune");
+        let mut peer = News::within(&runtime);
+        for index in 1..=100 {
+            let key = view(index);
+            peer.mark_unread(key, at(100 + index));
+            peer.read(key, Some(at(50 + index)), at(100 + index));
+            peer.mark_unread(key, at(200 + index));
+            let _ = peer
+                .ledgers
+                .stayed_set(session(index), Some(at(300 + index)));
+        }
+
+        let mut here = News::within(&runtime);
+        let targets = here.targets().unwrap();
+
+        let target_key = view(101);
+        let unnotified_key = view(102);
+        peer.mark_unread(target_key, at(500));
+        peer.mark_unread(unnotified_key, at(501));
+
+        let changed_path = runtime.join("unread").join(target_key.name());
+        let update = targets.load(&Changes::Paths(vec![changed_path])).unwrap();
+        assert!(update.seen.is_none());
+        assert!(update.stayed.is_none());
+        match &update.unread {
+            Some(ledger::Update::Delta { changes, .. }) => assert_eq!(changes.len(), 1),
+            other => panic!("expected single-file unread delta, got {other:?}"),
+        }
+
+        fs::remove_dir_all(&runtime).unwrap();
+        assert!(here.apply(update));
+        assert!(here.is_unread(target_key));
+        assert!(
+            !here.is_unread(unnotified_key),
+            "only the notified file is read and applied without scanning the directory"
+        );
+    }
+
+    #[test]
+    fn rescan_fallback_and_stayed_updates_match_reload_semantics() {
+        let scratch = tempfile::tempdir().unwrap();
+        let runtime = scratch.path().join("lune");
+        let mut here = News::within(&runtime);
+        let mut peer = News::within(&runtime);
+        let targets = here.targets().unwrap();
+
+        let _ = peer.ledgers.stayed_set(session(10), Some(at(250)));
+        let stayed_path = runtime.join("stayed").join(session(10).name());
+        let stayed_update = targets.load(&Changes::Paths(vec![stayed_path])).unwrap();
+        assert!(
+            !here.apply(stayed_update),
+            "stayed-only updates do not trigger a sidebar row rebuild"
+        );
+        assert_eq!(here.last_seen(session(10)), Some(at(250)));
+
+        peer.mark_unread(view(1), at(300));
+        peer.read(view(2), finished(view(2)), at(301));
+        let rescan = targets.load(&Changes::Rescan).unwrap();
+        assert!(here.apply(rescan));
+        assert!(here.is_unread(view(1)));
+        assert!(!here.is_new(view(2), finished(view(2))));
+        assert!(!here.reload());
+    }
+
+    #[test]
+    fn news_made_elsewhere_is_heard_and_applied_incrementally() {
+        use lune_waits::{eventually, goes_quiet};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let runtime = scratch.path().join("lune");
+        let mut here = News::within(&runtime);
+        let (events, heard) = crate::host::events();
+        let _watcher = watch(&here, events.to_loop()).unwrap();
+        goes_quiet("the news watch goes quiet", || heard.try_recv().ok());
+
+        let mut peer = News::within(&runtime);
+        peer.mark_unread(view(1), at(400));
+        eventually("news marked elsewhere", || match heard.try_recv().ok()? {
+            Event::News(update) => here.apply(update).then_some(()),
+            _ => None,
+        });
+        assert!(here.is_unread(view(1)));
     }
 }

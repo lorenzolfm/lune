@@ -471,8 +471,8 @@ pub enum Event {
         from: u64,
         control: Control,
     },
-    Folds,
-    News,
+    Folds(folds::Update),
+    News(news::Update),
     Agent,
     Work {
         number: HomeId,
@@ -5843,9 +5843,8 @@ impl App {
         } = arriving;
         let (width, width_unread) = Width::kept(state_folder);
         let folds = Folds::shared(state_folder);
-        let folds_dirs = folds.dirs();
-        let folds_watched = (!folds_dirs.is_empty())
-            .then(|| folds::watch(&folds_dirs, events.to_loop()))
+        let folds_watched = (!folds.dirs().is_empty())
+            .then(|| folds::watch(&folds, events.to_loop()))
             .transpose();
         let news_watched = news::watch(&news, events.to_loop());
         let (agent, agent_unread) = Kept::shared(state_folder);
@@ -7152,7 +7151,9 @@ impl App {
             Event::Copy(clip) => self.clip(clip),
             Event::Image(went) => self.image_went(went, now.system),
             Event::ImageSlow(on) => self.sidebar.image_going(Some(on)),
-            Event::Folds => self.sidebar.refold(now.system) && self.sidebar_changed(),
+            Event::Folds(update) => {
+                self.sidebar.refold(update, now.system) && self.sidebar_changed()
+            }
             Event::Alerted(read) => {
                 if self.alerts.read(&read) {
                     self.desktop.post(read.alert);
@@ -7817,7 +7818,9 @@ impl App {
                 );
                 self.control_reader(voiced, control, Some(from))
             }
-            Event::News => self.sidebar.reread(now.system) && self.sidebar_changed(),
+            Event::News(update) => {
+                self.sidebar.reread(update, now.system) && self.sidebar_changed()
+            }
             Event::Agent => self.sidebar.reagent(),
         };
         if relists {
@@ -17713,8 +17716,10 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            events.0.try_send(Incoming::Event(Event::Folds)),
-            Err(TrySendError::Full(Incoming::Event(Event::Folds)))
+            events
+                .0
+                .try_send(Incoming::Event(Event::Folds(folds::Update::default()))),
+            Err(TrySendError::Full(Incoming::Event(Event::Folds(_))))
         ));
     }
 
@@ -17793,8 +17798,10 @@ mod tests {
             }
         }
         assert!(matches!(
-            events.0.try_send(Incoming::Event(Event::Folds)),
-            Err(TrySendError::Full(Incoming::Event(Event::Folds)))
+            events
+                .0
+                .try_send(Incoming::Event(Event::Folds(folds::Update::default()))),
+            Err(TrySendError::Full(Incoming::Event(Event::Folds(_))))
         ));
         sent
     }
@@ -17845,7 +17852,7 @@ mod tests {
         let (events, _heard) = events();
         let worker = events.to_loop();
         let _looping = Looping::begun();
-        let _ = worker.send(Event::Folds);
+        let _ = worker.send(Event::Folds(folds::Update::default()));
     }
 
     #[test]
@@ -27735,12 +27742,19 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
-        let folded_project = state
-            .path()
-            .join("folded")
-            .join(format!("project-{:016x}", project.get()));
+        let folded_name = format!("project-{:016x}", project.get());
+        let folded_project = state.path().join("folded").join(&folded_name);
         std::fs::write(&folded_project, b"").unwrap();
-        app.handle_at(Event::Folds, now);
+        app.handle_at(
+            Event::Folds(folds::Update::Delta {
+                observed: u64::MAX,
+                changes: vec![folds::FoldChange::Sessions {
+                    name: folded_name,
+                    present: true,
+                }],
+            }),
+            now,
+        );
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(

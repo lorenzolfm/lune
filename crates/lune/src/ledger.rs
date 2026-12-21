@@ -3,6 +3,8 @@ use std::fmt::{self, Debug};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use lune_domain::projects::{ProjectId, ViewId};
@@ -205,9 +207,89 @@ impl<M: Mark> Marks<M> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change<M> {
+    Moment(M, SystemTime),
+    Invalid(M),
+    Removed(M),
+    Leftover { mark: M, present: bool },
+}
+
+impl<M: Copy> Change<M> {
+    fn mark(&self) -> M {
+        match *self {
+            Change::Moment(mark, _)
+            | Change::Invalid(mark)
+            | Change::Removed(mark)
+            | Change::Leftover { mark, .. } => mark,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update<M> {
+    Delta {
+        observed: u64,
+        changes: Vec<Change<M>>,
+    },
+    Snapshot {
+        observed: u64,
+        moments: BTreeMap<M, SystemTime>,
+        leftovers: BTreeSet<M>,
+    },
+}
+
+pub fn read_path<M: Mark>(path: &Path) -> Option<Change<M>> {
+    let name = path.file_name()?.to_str()?;
+    if let Some(mark) = M::read(name) {
+        return match fs::read_to_string(path) {
+            Ok(contents) => match contents.trim_end().parse() {
+                Ok(nanos) => Some(Change::Moment(mark, moment(nanos))),
+                Err(_) => Some(Change::Invalid(mark)),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(Change::Removed(mark)),
+            Err(_) => Some(Change::Invalid(mark)),
+        };
+    }
+    let mark = of_file::<M>(name)?;
+    Some(Change::Leftover {
+        mark,
+        present: path.exists(),
+    })
+}
+
+pub fn scan<M: Mark>(dir: &Path) -> Option<(BTreeMap<M, SystemTime>, BTreeSet<M>)> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut moments = BTreeMap::new();
+    let mut leftovers = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let kept = M::read(name).and_then(|mark| {
+            let nanos = fs::read_to_string(entry.path())
+                .ok()?
+                .trim_end()
+                .parse()
+                .ok()?;
+            Some((mark, moment(nanos)))
+        });
+        match kept {
+            Some((mark, moment)) => {
+                moments.insert(mark, moment);
+            }
+            None => leftovers.extend(of_file::<M>(name)),
+        }
+    }
+    Some((moments, leftovers))
+}
+
 pub struct Ledger<M> {
     marks: Marks<M>,
     backing: Backing<M>,
+    write_gen: Arc<AtomicU64>,
+    local_writes: BTreeMap<M, u64>,
 }
 
 impl<M: Mark> Ledger<M> {
@@ -226,6 +308,8 @@ impl<M: Mark> Ledger<M> {
         let mut ledger = Ledger {
             marks: Marks::default(),
             backing,
+            write_gen: Arc::new(AtomicU64::new(0)),
+            local_writes: BTreeMap::new(),
         };
         ledger.reload();
         ledger
@@ -236,6 +320,10 @@ impl<M: Mark> Ledger<M> {
             Backing::Through { dir, .. } => Some(dir),
             Backing::Lost(_) => None,
         }
+    }
+
+    pub fn write_gen(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.write_gen)
     }
 
     pub fn lost(&self) -> Option<&Lost> {
@@ -261,71 +349,146 @@ impl<M: Mark> Ledger<M> {
         self.marks.kept_revision()
     }
 
+    fn record_local_write(&mut self, mark: M) {
+        let generation = self.write_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.local_writes.insert(mark, generation);
+    }
+
     pub fn set(&mut self, mark: M, moment: Option<SystemTime>) -> bool {
         let mut lost = false;
+        let mut wrote = false;
         if let Backing::Through {
             dir,
             unfinished,
             leftovers,
         } = &self.backing
-            && let Err(why) = write(dir, unfinished, mark, moment)
         {
-            let had_leftovers = !leftovers.is_empty();
-            self.backing = Backing::Lost(why);
-            if had_leftovers {
-                self.marks.kept_changed();
+            match write(dir, unfinished, mark, moment) {
+                Ok(()) => wrote = true,
+                Err(why) => {
+                    let had_leftovers = !leftovers.is_empty();
+                    self.backing = Backing::Lost(why);
+                    self.local_writes.clear();
+                    if had_leftovers {
+                        self.marks.kept_changed();
+                    }
+                    lost = true;
+                }
             }
-            lost = true;
         }
         self.marks.set(mark, moment);
+        if wrote {
+            self.record_local_write(mark);
+        }
         lost
     }
 
-    pub fn reload(&mut self) -> bool {
-        let Backing::Through { dir, leftovers, .. } = &mut self.backing else {
+    pub fn apply(&mut self, update: Update<M>) -> bool {
+        let Backing::Through { leftovers, .. } = &mut self.backing else {
             return false;
         };
-        let Ok(entries) = fs::read_dir(&*dir) else {
-            return false;
-        };
-        let mut moments = BTreeMap::new();
-        let mut next_leftovers = BTreeSet::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let kept = M::read(name).and_then(|mark| {
-                let nanos = fs::read_to_string(entry.path())
-                    .ok()?
-                    .trim_end()
-                    .parse()
-                    .ok()?;
-                Some((mark, moment(nanos)))
-            });
-            match kept {
-                Some((mark, moment)) => {
-                    moments.insert(mark, moment);
+        match update {
+            Update::Delta { observed, changes } => {
+                self.local_writes
+                    .retain(|_, written_at| *written_at > observed);
+                let mut changed = false;
+                for change in changes {
+                    let mark = change.mark();
+                    if self.local_writes.contains_key(&mark) {
+                        continue;
+                    }
+                    let was_kept =
+                        self.marks.moments.contains_key(&mark) || leftovers.contains(&mark);
+                    match change {
+                        Change::Moment(mark, at) => {
+                            if self.marks.moments.insert(mark, at) != Some(at) {
+                                changed = true;
+                            }
+                            leftovers.remove(&mark);
+                        }
+                        Change::Invalid(mark) => {
+                            if self.marks.moments.remove(&mark).is_some() {
+                                changed = true;
+                            }
+                            leftovers.insert(mark);
+                        }
+                        Change::Removed(mark) => {
+                            if self.marks.moments.remove(&mark).is_some() {
+                                changed = true;
+                            }
+                            leftovers.remove(&mark);
+                        }
+                        Change::Leftover { mark, present } => {
+                            if present {
+                                leftovers.insert(mark);
+                            } else {
+                                leftovers.remove(&mark);
+                            }
+                        }
+                    }
+                    let is_kept =
+                        self.marks.moments.contains_key(&mark) || leftovers.contains(&mark);
+                    if was_kept != is_kept {
+                        self.marks.kept_changed();
+                    }
                 }
-                None => next_leftovers.extend(of_file::<M>(name)),
+                changed
+            }
+            Update::Snapshot {
+                observed,
+                mut moments,
+                leftovers: mut next_leftovers,
+            } => {
+                self.local_writes
+                    .retain(|_, written_at| *written_at > observed);
+                for &mark in self.local_writes.keys() {
+                    match self.marks.moments.get(&mark).copied() {
+                        Some(at) => {
+                            moments.insert(mark, at);
+                        }
+                        None => {
+                            moments.remove(&mark);
+                        }
+                    }
+                    if leftovers.contains(&mark) {
+                        next_leftovers.insert(mark);
+                    } else {
+                        next_leftovers.remove(&mark);
+                    }
+                }
+                let kept_same = self
+                    .marks
+                    .moments
+                    .keys()
+                    .chain(leftovers.iter())
+                    .copied()
+                    .eq(moments.keys().chain(&next_leftovers).copied());
+                if !kept_same {
+                    self.marks.kept_changed();
+                }
+                *leftovers = next_leftovers;
+                if moments == self.marks.moments {
+                    return false;
+                }
+                self.marks.moments = moments;
+                true
             }
         }
-        let kept_same = self
-            .marks
-            .moments
-            .keys()
-            .chain(leftovers.iter())
-            .copied()
-            .eq(moments.keys().chain(&next_leftovers).copied());
-        if !kept_same {
-            self.marks.kept_changed();
-        }
-        *leftovers = next_leftovers;
-        if moments == self.marks.moments {
+    }
+
+    pub fn reload(&mut self) -> bool {
+        let observed = self.write_gen.load(Ordering::Acquire);
+        let Backing::Through { dir, .. } = &self.backing else {
             return false;
-        }
-        self.marks.moments = moments;
-        true
+        };
+        let Some((moments, leftovers)) = scan(dir) else {
+            return false;
+        };
+        self.apply(Update::Snapshot {
+            observed,
+            moments,
+            leftovers,
+        })
     }
 
     pub fn forget(&mut self, gone: &BTreeSet<M>) -> bool {
@@ -363,6 +526,10 @@ impl<M: Mark> Ledger<M> {
             if of_file::<M>(name).is_some_and(|mark| gone.contains(&mark)) {
                 let _ = fs::remove_file(entry.path());
             }
+        }
+        let generation = self.write_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        for &mark in gone {
+            self.local_writes.insert(mark, generation);
         }
         lost
     }
@@ -665,5 +832,190 @@ mod tests {
             ledger.kept_revision() > revision,
             "dropping leftovers when a ledger is lost advances kept_revision"
         );
+    }
+
+    #[test]
+    fn incremental_path_updates_match_full_reload_for_upserts_deletions_leftovers_and_invalid_files()
+     {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("seen");
+        let mut incremental = Ledger::within(dir.clone());
+        let mut full = Ledger::within(dir.clone());
+        let mut writer = Ledger::within(dir.clone());
+
+        let one = key(10, 1);
+        let two = key(10, 2);
+        let three = key(10, 3);
+        let one_path = dir.join(one.name());
+        let two_path = dir.join(two.name());
+        let three_half = dir.join(format!("{}.{}", three.name(), state::unfinished()));
+
+        writer.set(one, Some(at(10)));
+        let change = read_path::<Key>(&one_path).unwrap();
+        assert!(incremental.apply(Update::Delta {
+            observed: incremental.write_gen().load(Ordering::Acquire),
+            changes: vec![change.clone()],
+        }));
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_gen().load(Ordering::Acquire),
+            changes: vec![change],
+        }));
+        assert!(full.reload());
+        assert_eq!(incremental.get(one), full.get(one));
+
+        fs::write(&two_path, "not-a-timestamp\n").unwrap();
+        let rev_before = incremental.kept_revision();
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_gen().load(Ordering::Acquire),
+            changes: vec![read_path::<Key>(&two_path).unwrap()],
+        }));
+        assert!(incremental.kept_revision() > rev_before);
+        full.reload();
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+
+        fs::write(&three_half, "5\n").unwrap();
+        let rev_before = incremental.kept_revision();
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_gen().load(Ordering::Acquire),
+            changes: vec![read_path::<Key>(&three_half).unwrap()],
+        }));
+        assert!(incremental.kept_revision() > rev_before);
+        full.reload();
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+
+        fs::remove_file(&three_half).unwrap();
+        let rev_before = incremental.kept_revision();
+        assert!(!incremental.apply(Update::Delta {
+            observed: incremental.write_gen().load(Ordering::Acquire),
+            changes: vec![read_path::<Key>(&three_half).unwrap()],
+        }));
+        assert!(incremental.kept_revision() > rev_before);
+        full.reload();
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+
+        writer.set(one, None);
+        assert!(incremental.apply(Update::Delta {
+            observed: incremental.write_gen().load(Ordering::Acquire),
+            changes: vec![read_path::<Key>(&one_path).unwrap()],
+        }));
+        assert!(full.reload());
+        assert_eq!(incremental.get(one), None);
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+
+        writer.set(one, Some(at(42)));
+        let (moments, leftovers) = scan::<Key>(&dir).unwrap();
+        assert!(incremental.apply(Update::Snapshot {
+            observed: incremental.write_gen().load(Ordering::Acquire),
+            moments,
+            leftovers,
+        }));
+        assert!(full.reload());
+        assert_eq!(incremental.get(one), full.get(one));
+        assert_eq!(
+            incremental.kept().collect::<BTreeSet<_>>(),
+            full.kept().collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn stale_background_read_never_clobbers_newer_local_write() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("seen");
+        let mut local = Ledger::within(dir.clone());
+        let mark = key(10, 1);
+        let other = key(10, 2);
+        local.set(mark, Some(at(10)));
+
+        let gen_before_write = local.write_gen().load(Ordering::Acquire);
+        let mark_path = dir.join(mark.name());
+        let stale_change = read_path::<Key>(&mark_path).unwrap();
+        let (stale_moments, stale_leftovers) = scan::<Key>(&dir).unwrap();
+
+        let write_gen = local.write_gen();
+        let read_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let write_done = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bg = {
+            let dir = dir.clone();
+            let read_started = Arc::clone(&read_started);
+            let write_done = Arc::clone(&write_done);
+            std::thread::spawn(move || {
+                let observed = write_gen.load(Ordering::Acquire);
+                let change = read_path::<Key>(&dir.join(mark.name())).unwrap();
+                read_started.wait();
+                write_done.wait();
+                Update::Delta {
+                    observed,
+                    changes: vec![change],
+                }
+            })
+        };
+
+        read_started.wait();
+        local.set(mark, Some(at(25)));
+        write_done.wait();
+
+        let raced = bg.join().unwrap();
+        assert!(!local.apply(raced));
+        assert_eq!(local.get(mark), Some(at(25)));
+
+        assert!(!local.apply(Update::Delta {
+            observed: gen_before_write,
+            changes: vec![stale_change],
+        }));
+        assert_eq!(local.get(mark), Some(at(25)));
+
+        assert!(!local.apply(Update::Snapshot {
+            observed: gen_before_write,
+            moments: stale_moments,
+            leftovers: stale_leftovers,
+        }));
+        assert_eq!(local.get(mark), Some(at(25)));
+
+        let mut peer = Ledger::within(dir.clone());
+        peer.set(other, Some(at(30)));
+        let fresh_gen = local.write_gen().load(Ordering::Acquire);
+        let fresh = read_path::<Key>(&dir.join(other.name())).unwrap();
+        assert!(local.apply(Update::Delta {
+            observed: fresh_gen,
+            changes: vec![fresh],
+        }));
+        assert_eq!(local.get(mark), Some(at(25)));
+        assert_eq!(local.get(other), Some(at(30)));
+
+        peer.set(mark, Some(at(99)));
+        let settled_gen = local.write_gen().load(Ordering::Acquire);
+        let settled = read_path::<Key>(&mark_path).unwrap();
+        assert!(local.apply(Update::Delta {
+            observed: settled_gen,
+            changes: vec![settled],
+        }));
+        assert_eq!(local.get(mark), Some(at(99)));
+    }
+
+    #[test]
+    fn apply_performs_zero_disk_io_on_the_ui_thread() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("seen");
+        let mut ledger = Ledger::within(dir.clone());
+        let mark = key(10, 1);
+        let update = Update::Delta {
+            observed: ledger.write_gen().load(Ordering::Acquire),
+            changes: vec![Change::Moment(mark, at(77))],
+        };
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(ledger.apply(update));
+        assert_eq!(ledger.get(mark), Some(at(77)));
     }
 }
