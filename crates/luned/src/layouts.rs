@@ -8079,7 +8079,7 @@ impl Layouts {
         } = self;
         let making =
             |terminal: TerminalViewId| awaiting.makes(terminal) || awaiting.sleeps(terminal);
-        let Some(projects) = store.projects() else {
+        let Some((projects, terminal_worktrees)) = store.kept_terminals() else {
             let why = store.unkept().unwrap_or("no projects are kept").to_owned();
             for client in std::mem::take(clients).into_values() {
                 let _ = client.out.try_send(Err(ShowEnded::Unkept(why.clone())));
@@ -8097,7 +8097,7 @@ impl Layouts {
             .filter_map(|client| client.runs_in)
             .collect();
         for (&terminal, known) in known.iter_mut() {
-            if projects.holding_terminal(terminal.view()).is_none() {
+            if !terminal_worktrees.contains_key(&terminal) {
                 let sizing = std::mem::replace(&mut known.sizing, TerminalSizing::Desktop);
                 if let TerminalSizing::Phone(hold) = sizing {
                     hold.closed();
@@ -8254,8 +8254,7 @@ impl Layouts {
         );
         let unshown: BTreeSet<WorktreeId> = awaiting
             .unshown()
-            .filter_map(|terminal| projects.holding_terminal(terminal.view()))
-            .map(|(held_in, _)| held_in.id())
+            .filter_map(|terminal| terminal_worktrees.get(&terminal).copied())
             .collect();
         let mut slow = Vec::new();
         for (id, client) in clients.iter_mut() {
@@ -8482,6 +8481,97 @@ fn runs_changed(
     })
 }
 
+enum TerminalState<'a> {
+    Listed(TerminalKey, &'a server::Terminal),
+    Unlisted(TerminalKey),
+    Sleeping(&'a Asleep),
+    Lost { restores: bool },
+    Looking,
+}
+
+impl<'a> TerminalState<'a> {
+    fn of(
+        id: TerminalViewId,
+        known: &BTreeMap<TerminalViewId, Known>,
+        listed: &'a BTreeMap<TerminalKey, server::Terminal>,
+        sleep_store: &'a SleepStore,
+        awaiting: &'a Awaiting,
+        restore_round: &BTreeSet<TerminalViewId>,
+        restore_attempts: &Attempts,
+        looked: bool,
+    ) -> Self {
+        let settling = awaiting.makes(id) || awaiting.sleeps(id) || restore_round.contains(&id);
+        match known.get(&id) {
+            Some(known) => {
+                assert!(
+                    !sleep_store.contains(id.view()),
+                    "terminal {id} must not be both known and sleeping"
+                );
+                match listed.get_key_value(&known.key) {
+                    Some((&key, listed)) => TerminalState::Listed(key, listed),
+                    None => TerminalState::Unlisted(known.key),
+                }
+            }
+            None => match sleep_store
+                .get(id.view())
+                .or_else(|| awaiting.going_to_sleep(id))
+            {
+                Some(asleep) => TerminalState::Sleeping(asleep),
+                None if looked && !settling => TerminalState::Lost {
+                    restores: restore_attempts.wanted(id.view()),
+                },
+                None => TerminalState::Looking,
+            },
+        }
+    }
+
+    fn matches(&self, previous: &Located) -> bool {
+        match (self, previous) {
+            (TerminalState::Listed(key, listed), Located::Shown(shown)) => {
+                shown.matches_listed(*key, listed)
+            }
+            (TerminalState::Unlisted(key), Located::Shown(shown)) => match shown {
+                Shown::Unlisted(prev_key) => prev_key == key,
+                Shown::Listed { .. } => false,
+            },
+            (TerminalState::Sleeping(asleep), Located::Sleeping(was)) => was == *asleep,
+            (
+                TerminalState::Lost { restores },
+                Located::Lost {
+                    restores: prev_restores,
+                },
+            ) => prev_restores == restores,
+            (TerminalState::Looking, Located::Looking) => true,
+            (
+                TerminalState::Listed(_, _) | TerminalState::Unlisted(_),
+                Located::Sleeping(_) | Located::Lost { .. } | Located::Looking,
+            )
+            | (
+                TerminalState::Sleeping(_),
+                Located::Shown(_) | Located::Lost { .. } | Located::Looking,
+            )
+            | (
+                TerminalState::Lost { .. },
+                Located::Shown(_) | Located::Sleeping(_) | Located::Looking,
+            )
+            | (
+                TerminalState::Looking,
+                Located::Shown(_) | Located::Sleeping(_) | Located::Lost { .. },
+            ) => false,
+        }
+    }
+
+    fn into_located(self) -> Located {
+        match self {
+            TerminalState::Listed(key, listed) => Located::Shown(Shown::listed(key, listed)),
+            TerminalState::Unlisted(key) => Located::Shown(Shown::unlisted(key)),
+            TerminalState::Sleeping(asleep) => Located::Sleeping(asleep.clone()),
+            TerminalState::Lost { restores } => Located::Lost { restores },
+            TerminalState::Looking => Located::Looking,
+        }
+    }
+}
+
 fn tell_core_terminals(
     core: &SyncSender<Core>,
     told: &mut Option<BTreeMap<ViewId, Located>>,
@@ -8495,39 +8585,52 @@ fn tell_core_terminals(
     restore_attempts: &Attempts,
     looked: bool,
 ) {
-    let settling = |terminal: TerminalViewId| {
-        awaiting.makes(terminal) || awaiting.sleeps(terminal) || restore_round.contains(&terminal)
+    let state_of = |id: TerminalViewId| {
+        TerminalState::of(
+            id,
+            known,
+            listed,
+            sleep_store,
+            awaiting,
+            restore_round,
+            restore_attempts,
+            looked,
+        )
     };
-    let located = |(_, terminal): (WorktreeRef<'_>, &Terminal)| {
-        let id = terminal.id();
-        let located = match known.get(&id) {
-            Some(known) => {
-                assert!(
-                    !sleep_store.contains(id.view()),
-                    "terminal {id} must not be both known and sleeping"
-                );
-                Located::Shown(match listed.get_key_value(&known.key) {
-                    Some((&key, listed)) => Shown::listed(key, listed),
-                    None => Shown::unlisted(known.key),
-                })
+    if let Some(previous) = told.as_ref() {
+        assert!(previous.len() <= VIEWS_MAX);
+        let mut count = 0usize;
+        let mut same = true;
+        for (_, terminal) in projects.terminals() {
+            count += 1;
+            assert!(count <= VIEWS_MAX);
+            let id = terminal.id();
+            let Some(prev) = previous.get(&id.view()) else {
+                same = false;
+                break;
+            };
+            if !state_of(id).matches(prev) {
+                same = false;
+                break;
             }
-            None => match sleep_store
-                .get(id.view())
-                .or_else(|| awaiting.going_to_sleep(id))
-            {
-                Some(asleep) => Located::Sleeping(asleep.clone()),
-                None if looked && !settling(id) => Located::Lost {
-                    restores: restore_attempts.wanted(id.view()),
-                },
-                None => Located::Looking,
-            },
-        };
-        (id.view(), located)
-    };
-    let now: BTreeMap<ViewId, Located> = projects.terminals().map(located).collect();
-    if told.as_ref() == Some(&now) {
-        return;
+        }
+        if same && count == previous.len() {
+            return;
+        }
     }
+    let now: BTreeMap<ViewId, Located> = projects
+        .terminals()
+        .map(|(_, terminal)| {
+            let id = terminal.id();
+            (id.view(), state_of(id).into_located())
+        })
+        .collect();
+    assert!(now.len() <= VIEWS_MAX);
+    assert_ne!(
+        told.as_ref(),
+        Some(&now),
+        "in-place terminal diff must agree with rebuilt snapshot"
+    );
     if core.send(Core::Terminals(now.clone())).is_err() {
         troubles.say("the core hears the layouts' terminals no more".to_owned());
         return;
@@ -12859,5 +12962,442 @@ mod tests {
         assert_eq!(reused_main.project, project_id);
         assert_eq!(reused_main.project_name, "hub");
         assert_eq!(reused_main.role, Role::MainOrchestrator);
+    }
+
+    #[test]
+    fn terminal_index_refreshes_across_store_revision_changes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (core, _commands) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        assert!(layouts.store.kept_terminals().is_none());
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+
+        let dir = Dir::parse("/w/lune").unwrap();
+        let main = Subfolder::parse("main").unwrap();
+        let subfolders = Listed::of(BTreeSet::from([main.clone()])).unwrap();
+        let Some(Made::Project(project)) = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_clone(dir.clone(), subfolders.clone(), None),
+                name: None,
+            })
+            .unwrap()
+        else {
+            panic!("project made");
+        };
+        let Some(Made::Worktree(worktree)) = layouts
+            .store
+            .change(Change::AddWorktree {
+                project,
+                spot: Spot::in_clone(dir, subfolders, Some(main)),
+                name: None,
+                opens: Opens::Shell,
+            })
+            .unwrap()
+        else {
+            panic!("worktree made");
+        };
+        let t1 = layouts
+            .store
+            .projects()
+            .unwrap()
+            .terminals()
+            .next()
+            .unwrap()
+            .1
+            .id();
+        let (hold_tx, mut hold_rx) = answers::channel(HOLD_ANSWERS_MAX);
+        layouts.known.insert(
+            t1,
+            Known {
+                key: mux_key(1),
+                heard: Heard::Seen,
+                settled: Some(UNSHOWN_SIZE),
+                remade: None,
+                sizing: TerminalSizing::Phone(SizeHold {
+                    id: HoldId(NonZeroU64::new(1).unwrap()),
+                    size: UNSHOWN_SIZE,
+                    previous: None,
+                    out: hold_tx,
+                }),
+            },
+        );
+
+        let rev1 = layouts.store.revision();
+        layouts.settle();
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.len(), 1);
+        assert!(matches!(
+            layouts.known[&t1].sizing,
+            TerminalSizing::Phone(_)
+        ));
+
+        layouts.settle();
+        assert_eq!(layouts.store.revision(), rev1);
+        assert_eq!(layouts.store.kept_terminals().unwrap().1.len(), 1);
+
+        let mut next_id = 100u64;
+        let t2 = layouts
+            .store
+            .projects()
+            .unwrap()
+            .fresh_terminal(&mut || {
+                next_id += 1;
+                Ok(Id::of(next_id).unwrap())
+            })
+            .unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(
+                    t2,
+                    Dir::parse("/w/lune/main").unwrap(),
+                    Opens::Shell.runs(),
+                )),
+                placed: Placed::Tab,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let rev2 = layouts.store.revision();
+        assert_ne!(rev2, rev1);
+        layouts.settle();
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
+        assert_eq!(indexed.len(), 2);
+
+        layouts
+            .store
+            .relaid(lune_domain::projects::Relaid::Focus { view: t2.view() })
+            .unwrap();
+        assert_eq!(layouts.store.revision(), rev2);
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
+
+        layouts
+            .store
+            .change(Change::Unopen { terminal: t1 })
+            .unwrap();
+        let rev3 = layouts.store.revision();
+        assert_ne!(rev3, rev2);
+        layouts.settle();
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert!(!indexed.contains_key(&t1));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
+        assert!(matches!(layouts.known[&t1].sizing, TerminalSizing::Desktop));
+        assert!(matches!(
+            hold_rx.try_recv(),
+            Ok(Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Closed(())),
+            }))
+        ));
+    }
+
+    #[test]
+    fn tell_core_terminals_diffs_in_place_and_skips_unchanged_wakeups() {
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let dir = Dir::parse("/w/lune").unwrap();
+        let main = Subfolder::parse("main").unwrap();
+        let subfolders = Listed::of(BTreeSet::from([main.clone()])).unwrap();
+        let (projects, made) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_clone(dir.clone(), subfolders.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("project made");
+        };
+        let (projects, made) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(dir, subfolders, Some(main)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Worktree(worktree)) = made else {
+            panic!("worktree made");
+        };
+        let folder = Dir::parse("/w/lune/main").unwrap();
+        let mut projects = projects;
+        for _ in 0..4 {
+            let term = projects.fresh_terminal(&mut fresh).unwrap();
+            (projects, _) = projects
+                .changed(
+                    Change::Open {
+                        worktree,
+                        view: View::Terminal(Terminal::new(
+                            term,
+                            folder.clone(),
+                            Opens::Shell.runs(),
+                        )),
+                        placed: Placed::Tab,
+                        size: UNSHOWN_SIZE,
+                    },
+                    None,
+                    &mut fresh,
+                )
+                .unwrap();
+        }
+        let ids: Vec<TerminalViewId> = projects.terminals().map(|(_, t)| t.id()).collect();
+        assert_eq!(ids.len(), 5);
+        let [t_listed, t_unlisted, t_sleeping, t_lost, t_looking] =
+            [ids[0], ids[1], ids[2], ids[3], ids[4]];
+
+        let k_listed = mux_key(1);
+        let k_unlisted = mux_key(2);
+        let known = BTreeMap::from([
+            (
+                t_listed,
+                Known {
+                    key: k_listed,
+                    heard: Heard::Seen,
+                    settled: None,
+                    remade: None,
+                    sizing: TerminalSizing::Desktop,
+                },
+            ),
+            (
+                t_unlisted,
+                Known {
+                    key: k_unlisted,
+                    heard: Heard::Seen,
+                    settled: None,
+                    remade: None,
+                    sizing: TerminalSizing::Desktop,
+                },
+            ),
+        ]);
+        let make_listed = |title: &str, argv: &[&str], ended: bool| {
+            let is = if ended {
+                Is::Ended {
+                    exit: lune_domain::flows::TerminalExit::Code(0),
+                    statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+                }
+            } else {
+                Is::Running {
+                    root: AgentPid::new(10).unwrap(),
+                    front: Some(Foreground {
+                        pid: AgentPid::new(20).unwrap(),
+                        argv: own(argv),
+                    }),
+                    doing: None,
+                    resumes: None,
+                    statuses: ProgramStatuses::default(),
+                    viewers: 0,
+                    last_input_at: None,
+                }
+            };
+            BTreeMap::from([(
+                k_listed,
+                server::Terminal {
+                    tag: tag(t_listed.view()),
+                    size: Some(UNSHOWN_SIZE),
+                    cwd: Cwd::parse("/w/lune/main").ok(),
+                    title: title.to_owned(),
+                    is,
+                },
+            )])
+        };
+        let mut sleep_store = SleepStore::in_memory();
+        sleep_store
+            .insert(
+                t_sleeping.view(),
+                Asleep {
+                    harness: Harness::ClaudeCode,
+                    topic: Some(Said::new("working".to_owned()).unwrap()),
+                    since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+                },
+            )
+            .unwrap();
+        let restore_round = BTreeSet::from([t_looking]);
+        let mut attempts = Attempts::default();
+        let (core, commands) = mpsc::sync_channel(8);
+        let mut told = None;
+        let mut troubles = Troubles::default();
+
+        let listed = make_listed("⠋ Fixing bugs", &["claude", "--resume", "abc"], false);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &listed,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(ref map)) if map.len() == 5));
+
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &listed,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let spinner_only = make_listed("✳ Fixing bugs", &["claude", "--resume", "abc"], false);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &spinner_only,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let changed_argv = make_listed("✳ Fixing bugs", &["claude", "--resume", "xyz"], false);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &changed_argv,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(_))));
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &changed_argv,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let ended = make_listed("✳ Fixing bugs", &[], true);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(_))));
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        for _ in 0..RESTORE_ATTEMPTS_MAX {
+            let _ = attempts.failed(t_lost.view(), "lune-mux is away");
+        }
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Core::Terminals(ref map))
+                if map.get(&t_lost.view()) == Some(&Located::Lost { restores: false })
+        ));
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let (smaller_projects, _) = projects
+            .changed(
+                Change::Unopen {
+                    terminal: t_looking,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &smaller_projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(ref map)) if map.len() == 4));
     }
 }
