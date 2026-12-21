@@ -296,10 +296,16 @@ extension LunePerformanceTests {
             #expect(luned.worktree(99, on: "mac") == nil)
             #expect(luned.worktree(10, on: "missing") == nil)
 
+            #expect(
+                luned.machineReaches == [
+                    MachineReach(name: "mac", via: "mac", reached: .reached),
+                    MachineReach(name: "linux", via: "linux", reached: .reached),
+                ])
+
             luned.remove("mac")
             #expect(luned.model == nil)
             #expect(luned.hasModel == false)
-            #expect(luned.machineNames.isEmpty)
+            #expect(luned.machineReaches.isEmpty)
             #expect(luned.agent(at: fixture.dupKeyA) == nil)
             #expect(luned.worktree(10, on: "mac") == nil)
         }
