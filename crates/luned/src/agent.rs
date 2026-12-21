@@ -270,13 +270,7 @@ impl Agent {
 
     #[must_use]
     pub fn to_api(&self, topic: Option<Said>, telemetry: Option<AgentTelemetry>) -> api::Agent {
-        let (status, waiting_for, reported_status) =
-            match self.status.status().map(ActiveStatus::to_api) {
-                Some((legacy, waiting_for, reported)) => {
-                    (Some(legacy), waiting_for, Some(reported))
-                }
-                None => (None, None, None),
-            };
+        let reported_status = self.status.status().map(ActiveStatus::to_api);
         let status_since = self.status.since().map(Into::into);
         let status_rung = self.status.rung().map(|rung| rung.to_api().into());
         let subagents = self
@@ -290,12 +284,12 @@ impl Agent {
             harness: Some(self.harness.to_api().into()),
             session_id: self.session_id.clone().map(String::from),
             cwd: self.cwd.clone().into(),
-            status,
+            status: None,
             status_since,
             started_at: self.started_at.map(Into::into),
             name: self.name.as_ref().map(Name::to_api),
             entrypoint: self.entrypoint.clone().map(String::from),
-            waiting_for,
+            waiting_for: None,
             terminal: self.terminal.map(Into::into),
             topic: topic.map(String::from),
             reported_status,
@@ -369,6 +363,71 @@ mod tests {
         assert_eq!(parse("/w/lune/").unwrap().as_str(), "/w/lune");
         for bad in ["//", "/w/lune//", "", "relative", "/w/\0bad", "/w/a\tb"] {
             assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn to_api_leaves_deprecated_status_fields_unset_and_round_trips_every_variant() {
+        use lune_domain::agent::{Declared, Rung};
+        use lune_protocol::agent_status::{AgentStatus, BlockedReason};
+        use lune_protocol::program_status::Message;
+
+        let reads = Declared::of(Harness::ClaudeCode, Rung::Osc7501);
+        let msg = |text| Some(Message::parse("message", text).unwrap());
+        let word = |text: &str| Said::new(text.to_owned()).unwrap();
+        let cases = [
+            (ActiveStatus::Working, AgentStatus::Working),
+            (ActiveStatus::Idle, AgentStatus::Idle),
+            (ActiveStatus::Stopped, AgentStatus::Stopped),
+            (
+                ActiveStatus::Done {
+                    message: msg("done"),
+                },
+                AgentStatus::Done {
+                    message: msg("done"),
+                },
+            ),
+            (
+                ActiveStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: msg("approve"),
+                },
+                AgentStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: msg("approve"),
+                },
+            ),
+            (
+                ActiveStatus::Error {
+                    message: msg("boom"),
+                },
+                AgentStatus::Error {
+                    message: msg("boom"),
+                },
+            ),
+            (ActiveStatus::Shell, AgentStatus::Shell),
+            (
+                ActiveStatus::Other(word("compacting")),
+                AgentStatus::Other(word("compacting")),
+            ),
+        ];
+        for (active, expected) in cases {
+            let agent = Agent {
+                pid: AgentPid::new(42).unwrap(),
+                harness: Harness::ClaudeCode,
+                session_id: None,
+                cwd: Cwd::parse("/w/lune").unwrap(),
+                status: crate::statuses::tests::decided(reads, active, None),
+                started_at: None,
+                name: None,
+                entrypoint: None,
+                terminal: None,
+                transcript: None,
+            };
+            let wire = agent.to_api(None, None);
+            assert_eq!(wire.status, None);
+            assert_eq!(wire.waiting_for, None);
+            assert_eq!(AgentStatus::of_api(&wire), expected);
         }
     }
 }

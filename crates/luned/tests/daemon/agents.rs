@@ -13,9 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lune_domain::mux::TerminalKey;
 use lune_waits::{Began, Gap, Span, eventually};
-use luned::api::agent::{Status as Reported, WaitingFor as Waits};
+use luned::api::agent::ReportedStatus;
+use luned::api::blocked_status::Reason;
 use luned::api::{
-    self, Agent, Harness, ListAgentsResponse, NameSource, Status, UnreadFile, WaitingFor,
+    self, Agent, BlockedStatus, DoneStatus, ErrorStatus, Harness, ListAgentsResponse, NameSource,
+    Status, UnreadFile, WaitingFor,
 };
 use luned::mux::OwnMade;
 use luned::{SETTLE, SWEEP, TORN};
@@ -227,8 +229,20 @@ pub fn terminal(id: u32) -> api::TerminalKey {
     .into()
 }
 
-fn known(status: Status) -> Reported {
-    Reported::KnownStatus(status.into())
+fn known(status: Status) -> ReportedStatus {
+    match status {
+        Status::Busy => ReportedStatus::Working(()),
+        Status::Idle => ReportedStatus::Idle(()),
+        Status::Stopped => ReportedStatus::Stopped(()),
+        Status::Done => ReportedStatus::Done(DoneStatus { message: None }),
+        Status::Waiting => ReportedStatus::Blocked(BlockedStatus {
+            reason: None,
+            message: None,
+        }),
+        Status::Error => ReportedStatus::Error(ErrorStatus { message: None }),
+        Status::Shell => ReportedStatus::Shell(()),
+        Status::Unspecified => panic!("unexpected unspecified status"),
+    }
 }
 
 #[test]
@@ -263,7 +277,9 @@ fn the_daemon_lists_the_agents_whose_files_name_a_live_process() {
     let seen: Vec<_> = listed
         .iter()
         .map(|agent| {
-            let status = agent.status.clone();
+            assert_eq!(agent.status, None);
+            assert_eq!(agent.waiting_for, None);
+            let status = agent.reported_status.clone();
             (
                 agent.session_id.as_deref(),
                 agent.pid,
@@ -340,43 +356,33 @@ fn the_daemon_says_what_claude_code_says_and_no_more() {
     let seen: Vec<_> = listed
         .iter()
         .map(|agent| {
+            assert_eq!(agent.status, None);
+            assert_eq!(agent.waiting_for, None);
             let name = agent.name.as_ref();
             let source = name.and_then(|name| name.source.is_some().then(|| name.source()));
             let (id, dated) = (agent.session_id.as_deref(), agent.status_since.is_some());
             let entrypoint = agent.entrypoint.as_deref();
-            (
-                id,
-                agent.status.clone(),
-                dated,
-                source,
-                entrypoint,
-                agent.waiting_for.clone(),
-            )
+            (id, agent.reported_status.clone(), dated, source, entrypoint)
         })
         .collect();
-    let other = |word: &str| Some(Reported::OtherStatus(word.to_owned()));
-    let (shell, waiting) = (Some(known(Status::Shell)), Some(known(Status::Waiting)));
-    let sandbox = Some(Waits::OtherWaitingFor("Sandbox Request".to_owned()));
+    let other = |word: &str| Some(ReportedStatus::OtherReportedStatus(word.to_owned()));
+    let shell = Some(known(Status::Shell));
+    let waiting = Some(ReportedStatus::Blocked(BlockedStatus {
+        reason: Some(Reason::Other("Sandbox Request".to_owned())),
+        message: None,
+    }));
     let newer = (Some(NameSource::Other), Some("claude-vscode"));
     assert_eq!(
         seen,
         [
-            (
-                Some("newer"),
-                other("Compacting"),
-                true,
-                newer.0,
-                newer.1,
-                None
-            ),
-            (Some("older"), None, false, None, None, None),
+            (Some("newer"), other("Compacting"), true, newer.0, newer.1),
+            (Some("older"), None, false, None, None),
             (
                 Some("sdk"),
                 None,
                 false,
                 Some(NameSource::Derived),
                 Some("sdk-cli"),
-                None
             ),
             (
                 Some("shell"),
@@ -384,7 +390,6 @@ fn the_daemon_says_what_claude_code_says_and_no_more() {
                 true,
                 Some(NameSource::User),
                 Some("claude-desktop"),
-                None
             ),
             (
                 Some("waits"),
@@ -392,7 +397,6 @@ fn the_daemon_says_what_claude_code_says_and_no_more() {
                 true,
                 Some(NameSource::Derived),
                 Some("cli"),
-                sandbox
             ),
         ]
     );
@@ -406,7 +410,8 @@ fn a_session_file_with_a_stray_tail_reads_its_leading_object() {
     let _daemon = start(host.vars()).unwrap();
     let busy = Some(known(Status::Busy));
     eventually("rewritten is busy", || {
-        host.agent("rewritten").filter(|it| it.status == busy)
+        host.agent("rewritten")
+            .filter(|it| it.reported_status == busy)
     });
 
     let leading = file_for("rewritten", &agent, "idle").to_string();
@@ -414,7 +419,8 @@ fn a_session_file_with_a_stray_tail_reads_its_leading_object() {
     fs::write(host.file_of(agent.pid()), with_tail).unwrap();
     let idle = Some(known(Status::Idle));
     eventually("rewritten is idle", || {
-        host.agent("rewritten").filter(|it| it.status == idle)
+        host.agent("rewritten")
+            .filter(|it| it.reported_status == idle)
     });
     assert_eq!(host.list().unread, 0);
 }
@@ -431,9 +437,11 @@ fn the_daemon_follows_the_files_as_they_change() {
     let mut waiting = file("one", one.pid(), &one_start, "waiting");
     waiting["waitingFor"] = json!("Permission Prompt");
     host.write(one.pid(), &waiting);
-    let waits = Some(known(Status::Waiting));
-    let asks = Some(Waits::KnownWaitingFor(WaitingFor::PermissionPrompt.into()));
-    let asking = |agent: &Agent| agent.status == waits && agent.waiting_for == asks;
+    let waits = Some(ReportedStatus::Blocked(BlockedStatus {
+        reason: Some(Reason::Known(WaitingFor::PermissionPrompt.into())),
+        message: None,
+    }));
+    let asking = |agent: &Agent| agent.reported_status == waits;
     eventually("one waits", || host.agent("one").filter(asking));
 
     let whole = file("one", one.pid(), &one_start, "idle").to_string();
@@ -444,14 +452,15 @@ fn the_daemon_follows_the_files_as_they_change() {
     host.write(two.pid(), &file("two", two.pid(), &two_start, "busy"));
     let works = Some(known(Status::Busy));
     eventually("two works", || {
-        host.agent("two").filter(|agent| agent.status == works)
+        host.agent("two")
+            .filter(|agent| agent.reported_status == works)
     });
     let listed = host.list();
     let one_does = listed
         .agents
         .into_iter()
         .find(|agent| agent.session_id.as_deref() == Some("one"))
-        .map(|agent| agent.status);
+        .map(|agent| agent.reported_status);
     if torn.lasted().is_under(TORN) {
         assert_eq!((one_does, listed.unread), (Some(waits), 0));
     } else {
@@ -658,7 +667,8 @@ fn a_folder_that_never_settles_is_read_anyway() {
         host.write(one.pid(), &file_for("one", &one, "idle"));
         let idle = Some(known(Status::Idle));
         eventually("one is idle", || {
-            host.agent("one").filter(|agent| agent.status == idle)
+            host.agent("one")
+                .filter(|agent| agent.reported_status == idle)
         });
         drop(stopping);
     });

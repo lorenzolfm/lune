@@ -16966,7 +16966,7 @@ mod tests {
     }
 
     fn busy_host(views: u32, topic: &str) -> Host {
-        use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=views)
             .map(|id| api::Terminal {
@@ -17004,7 +17004,7 @@ mod tests {
             pid: views,
             harness: Some(Harness::ClaudeCode.into()),
             cwd: "/w/lune".to_owned(),
-            status: Some(Reported::KnownStatus(Status::Busy.into())),
+            reported_status: Some(ReportedStatus::Working(())),
             status_since: None,
             terminal: Some(api::TerminalKey { id: views, made_at }),
             topic: Some(topic.to_owned()),
@@ -19872,7 +19872,7 @@ mod tests {
 
     #[test]
     fn a_worktree_view_s_titles_follow_its_agy_agent_from_auto_title_to_live_topics() {
-        use luned::api::{self, Harness, NameSource, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, NameSource, agent::ReportedStatus, projects};
 
         let (mut terminal, written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
@@ -19924,7 +19924,7 @@ mod tests {
                 pid: 42,
                 harness: Some(Harness::Antigravity.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(Status::Idle.into())),
+                reported_status: Some(ReportedStatus::Idle(())),
                 terminal: Some(api::TerminalKey { id: 1, made_at }),
                 name: Some(api::Name {
                     text: "Initial agy title".to_owned(),
@@ -26972,7 +26972,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 30,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: talk.to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            reported_status: Some(api::agent::ReportedStatus::Idle(())),
             terminal: Some(api::TerminalKey { id: 30, made_at }),
             topic: Some("the morning brief".to_owned()),
             telemetry: Some(api::AgentTelemetry {
@@ -28210,7 +28210,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 7,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: "/w/lune-issue-7".to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Waiting.into())),
+            reported_status: Some(api::agent::ReportedStatus::Blocked(
+                api::BlockedStatus::default(),
+            )),
             terminal: Some(api::TerminalKey { id: 3, made_at }),
             topic: Some("asks first".to_owned()),
             ..api::Agent::default()
@@ -34067,7 +34069,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         status: luned::api::Status,
         duplicate_topics: bool,
     ) -> Host {
-        use luned::api::{self, Harness, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, Status, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
             .map(|id| api::Terminal {
@@ -34101,12 +34103,22 @@ diff --git a/src/lib.rs b/src/lib.rs
             projects: vec![project],
             version: None,
         };
+        let reported_status = match status {
+            Status::Busy => Some(ReportedStatus::Working(())),
+            Status::Idle => Some(ReportedStatus::Idle(())),
+            Status::Stopped => Some(ReportedStatus::Stopped(())),
+            Status::Done => Some(ReportedStatus::Done(api::DoneStatus::default())),
+            Status::Waiting => Some(ReportedStatus::Blocked(api::BlockedStatus::default())),
+            Status::Error => Some(ReportedStatus::Error(api::ErrorStatus::default())),
+            Status::Shell => Some(ReportedStatus::Shell(())),
+            Status::Unspecified => None,
+        };
         let agents = (1..=agent_count)
             .map(|id| api::Agent {
                 pid: id,
                 harness: Some(Harness::ClaudeCode.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(status.into())),
+                reported_status: reported_status.clone(),
                 status_since: None,
                 terminal: Some(api::TerminalKey { id, made_at }),
                 topic: Some(if duplicate_topics {

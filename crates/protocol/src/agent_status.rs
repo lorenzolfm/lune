@@ -25,22 +25,6 @@ impl BlockedReason {
     }
 
     #[must_use]
-    pub fn to_api_waiting_for(&self) -> Option<v1::agent::WaitingFor> {
-        let known =
-            |waits: v1::WaitingFor| Some(v1::agent::WaitingFor::KnownWaitingFor(waits.into()));
-        match self {
-            BlockedReason::Permission => known(v1::WaitingFor::PermissionPrompt),
-            BlockedReason::Question => known(v1::WaitingFor::InputNeeded),
-            BlockedReason::Auth => known(v1::WaitingFor::Auth),
-            BlockedReason::Dialog => known(v1::WaitingFor::DialogOpen),
-            BlockedReason::Other(word) => {
-                Some(v1::agent::WaitingFor::OtherWaitingFor(word.clone().into()))
-            }
-            BlockedReason::Unspecified => None,
-        }
-    }
-
-    #[must_use]
     pub fn to_api_reason(&self) -> Option<v1::blocked_status::Reason> {
         let known = |waits: v1::WaitingFor| Some(v1::blocked_status::Reason::Known(waits.into()));
         match self {
@@ -66,7 +50,11 @@ impl BlockedReason {
     }
 
     #[must_use]
-    pub fn of_api_waiting_for(waits: Option<&v1::agent::WaitingFor>) -> Self {
+    #[expect(
+        deprecated,
+        reason = "legacy waiting_for fallback for older PROTOCOL = 1 daemons"
+    )]
+    fn of_api_waiting_for(waits: Option<&v1::agent::WaitingFor>) -> Self {
         match waits {
             Some(v1::agent::WaitingFor::KnownWaitingFor(known)) => of_known_waiting_for(*known),
             Some(v1::agent::WaitingFor::OtherWaitingFor(word)) => trimmed_said(Some(word.as_str()))
@@ -108,6 +96,32 @@ pub enum AgentStatus {
 
 impl AgentStatus {
     #[must_use]
+    pub fn to_api(&self) -> Option<v1::agent::ReportedStatus> {
+        Some(match self {
+            AgentStatus::Working => v1::agent::ReportedStatus::Working(()),
+            AgentStatus::Idle => v1::agent::ReportedStatus::Idle(()),
+            AgentStatus::Stopped => v1::agent::ReportedStatus::Stopped(()),
+            AgentStatus::Done { message } => v1::agent::ReportedStatus::Done(v1::DoneStatus {
+                message: message.clone().map(String::from),
+            }),
+            AgentStatus::Blocked { reason, message } => {
+                v1::agent::ReportedStatus::Blocked(v1::BlockedStatus {
+                    reason: reason.to_api_reason(),
+                    message: message.clone().map(String::from),
+                })
+            }
+            AgentStatus::Error { message } => v1::agent::ReportedStatus::Error(v1::ErrorStatus {
+                message: message.clone().map(String::from),
+            }),
+            AgentStatus::Shell => v1::agent::ReportedStatus::Shell(()),
+            AgentStatus::Other(word) => {
+                v1::agent::ReportedStatus::OtherReportedStatus(word.clone().into())
+            }
+            AgentStatus::Unreported => return None,
+        })
+    }
+
+    #[must_use]
     pub fn of_api(agent: &v1::Agent) -> Self {
         if let Some(reported) = &agent.reported_status {
             return match reported {
@@ -131,6 +145,14 @@ impl AgentStatus {
                 }
             };
         }
+        Self::of_legacy_api(agent)
+    }
+
+    #[expect(
+        deprecated,
+        reason = "legacy status fallback for older PROTOCOL = 1 daemons"
+    )]
+    fn of_legacy_api(agent: &v1::Agent) -> Self {
         match &agent.status {
             Some(v1::agent::Status::KnownStatus(known)) => match v1::Status::try_from(*known) {
                 Ok(v1::Status::Busy) => AgentStatus::Working,
@@ -233,6 +255,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        deprecated,
+        reason = "tests legacy status fallback for older PROTOCOL = 1 daemons"
+    )]
     fn legacy_status_falls_back_cleanly_without_reported_status() {
         let legacy_idle = v1::Agent {
             status: Some(v1::agent::Status::KnownStatus(v1::Status::Idle.into())),
@@ -241,11 +267,150 @@ mod tests {
         assert_eq!(AgentStatus::of_api(&legacy_idle), AgentStatus::Idle);
         assert!(legacy_idle.is_finished_turn());
 
+        let legacy_osc_idle = v1::Agent {
+            status: Some(v1::agent::Status::KnownStatus(v1::Status::Idle.into())),
+            status_rung: Some(v1::StatusRung::Osc7501.into()),
+            ..v1::Agent::default()
+        };
+        assert_eq!(AgentStatus::of_api(&legacy_osc_idle), AgentStatus::Stopped);
+        assert!(!legacy_osc_idle.is_finished_turn());
+
         let legacy_stopped = v1::Agent {
             status: Some(v1::agent::Status::KnownStatus(v1::Status::Stopped.into())),
             ..v1::Agent::default()
         };
         assert_eq!(AgentStatus::of_api(&legacy_stopped), AgentStatus::Stopped);
         assert!(!legacy_stopped.is_finished_turn());
+
+        let legacy_waiting = |waiting_for| v1::Agent {
+            status: Some(v1::agent::Status::KnownStatus(v1::Status::Waiting.into())),
+            waiting_for,
+            ..v1::Agent::default()
+        };
+        assert_eq!(
+            AgentStatus::of_api(&legacy_waiting(Some(
+                v1::agent::WaitingFor::KnownWaitingFor(v1::WaitingFor::PermissionPrompt.into()),
+            ))),
+            AgentStatus::Blocked {
+                reason: BlockedReason::Permission,
+                message: None,
+            }
+        );
+        assert_eq!(
+            AgentStatus::of_api(&legacy_waiting(Some(
+                v1::agent::WaitingFor::OtherWaitingFor("  sandbox  ".to_owned()),
+            ))),
+            AgentStatus::Blocked {
+                reason: BlockedReason::Other(Said::new("sandbox".to_owned()).unwrap()),
+                message: None,
+            }
+        );
+        assert_eq!(
+            AgentStatus::of_api(&legacy_waiting(Some(
+                v1::agent::WaitingFor::OtherWaitingFor("   ".to_owned()),
+            ))),
+            AgentStatus::Blocked {
+                reason: BlockedReason::Unspecified,
+                message: None,
+            }
+        );
+        assert_eq!(
+            AgentStatus::of_api(&legacy_waiting(Some(
+                v1::agent::WaitingFor::KnownWaitingFor(99),
+            ))),
+            AgentStatus::Blocked {
+                reason: BlockedReason::Unspecified,
+                message: None,
+            }
+        );
+
+        let legacy_other = v1::Agent {
+            status: Some(v1::agent::Status::OtherStatus("  compacting  ".to_owned())),
+            ..v1::Agent::default()
+        };
+        assert_eq!(
+            AgentStatus::of_api(&legacy_other),
+            AgentStatus::Other(Said::new("compacting".to_owned()).unwrap())
+        );
+    }
+
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "verifies reported_status takes precedence over legacy wire fields"
+    )]
+    fn reported_status_takes_precedence_over_disagreeing_legacy_fields() {
+        let agent = v1::Agent {
+            status: Some(v1::agent::Status::KnownStatus(v1::Status::Busy.into())),
+            waiting_for: Some(v1::agent::WaitingFor::KnownWaitingFor(
+                v1::WaitingFor::PermissionPrompt.into(),
+            )),
+            reported_status: Some(v1::agent::ReportedStatus::Blocked(v1::BlockedStatus {
+                reason: None,
+                message: Some("choose".to_owned()),
+            })),
+            ..v1::Agent::default()
+        };
+        assert_eq!(
+            AgentStatus::of_api(&agent),
+            AgentStatus::Blocked {
+                reason: BlockedReason::Unspecified,
+                message: Message::parse("message", "choose").ok(),
+            }
+        );
+    }
+
+    #[test]
+    fn agent_status_round_trips_through_reported_status() {
+        let msg = |text| Some(Message::parse("message", text).unwrap());
+        let word = |text: &str| Said::new(text.to_owned()).unwrap();
+        let cases = [
+            AgentStatus::Working,
+            AgentStatus::Idle,
+            AgentStatus::Stopped,
+            AgentStatus::Done { message: None },
+            AgentStatus::Done {
+                message: msg("finished"),
+            },
+            AgentStatus::Blocked {
+                reason: BlockedReason::Permission,
+                message: msg("approve"),
+            },
+            AgentStatus::Blocked {
+                reason: BlockedReason::Question,
+                message: None,
+            },
+            AgentStatus::Blocked {
+                reason: BlockedReason::Auth,
+                message: None,
+            },
+            AgentStatus::Blocked {
+                reason: BlockedReason::Dialog,
+                message: None,
+            },
+            AgentStatus::Blocked {
+                reason: BlockedReason::Other(word("sandbox")),
+                message: None,
+            },
+            AgentStatus::Blocked {
+                reason: BlockedReason::Unspecified,
+                message: None,
+            },
+            AgentStatus::Error {
+                message: msg("failed"),
+            },
+            AgentStatus::Shell,
+            AgentStatus::Other(word("compacting")),
+            AgentStatus::Unreported,
+        ];
+        for status in cases {
+            let wire = v1::Agent {
+                reported_status: status.to_api(),
+                ..v1::Agent::default()
+            };
+            assert_eq!(wire.status, None);
+            assert_eq!(wire.waiting_for, None);
+            assert_eq!(AgentStatus::of_api(&wire), status);
+        }
     }
 }

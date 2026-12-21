@@ -11,6 +11,7 @@ use std::time::Duration;
 use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::projects::{Dir, ProjectId, Role, VIEWS_MAX, ViewId, WorktreeId};
 use lune_domain::rows::OrchestratorState;
+use lune_protocol::agent_status::AgentStatus;
 use tokio::sync::oneshot;
 
 use crate::agent_defaults;
@@ -89,7 +90,6 @@ pub struct OrchestratorFact {
     pub view_id: ViewId,
     pub role: Role,
     pub standing: Standing,
-    pub api_status: Option<api::Status>,
 }
 
 #[derive(Clone, Debug)]
@@ -360,7 +360,11 @@ impl Actor {
                     pacing: status.pacing,
                     last_pass: status.last_pass.map(prost_types::Timestamp::from),
                     harness: harness.map(|harness| harness.to_api().into()),
-                    agent_status: fact.api_status.map(Into::into),
+                    agent_status: fact
+                        .standing
+                        .status()
+                        .and_then(orchestrator_api_status)
+                        .map(Into::into),
                     state: state.to_api().into(),
                 }
             })
@@ -479,6 +483,19 @@ const fn state_of(standing: &Standing) -> OrchestratorState {
     }
 }
 
+const fn orchestrator_api_status(status: &AgentStatus) -> Option<api::Status> {
+    match status {
+        AgentStatus::Working => Some(api::Status::Busy),
+        AgentStatus::Idle => Some(api::Status::Idle),
+        AgentStatus::Stopped => Some(api::Status::Stopped),
+        AgentStatus::Done { .. } => Some(api::Status::Done),
+        AgentStatus::Blocked { .. } => Some(api::Status::Waiting),
+        AgentStatus::Error { .. } => Some(api::Status::Error),
+        AgentStatus::Shell => Some(api::Status::Shell),
+        AgentStatus::Other(_) | AgentStatus::Unreported => None,
+    }
+}
+
 fn note_end(end: &End) {
     let project = match end.role {
         Role::MainOrchestrator => needs::MAIN,
@@ -515,5 +532,55 @@ fn find_target<'a>(views: &'a [OrchestratorFact], target: &Target) -> Option<&'a
                 .iter()
                 .find(|fact| fact.role == Role::ProjectOrchestrator && fact.project_dir == dir)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lune_protocol::agent_status::BlockedReason;
+    use lune_protocol::said::Said;
+
+    use super::*;
+
+    #[test]
+    fn orchestrator_api_status_maps_every_agent_status_variant() {
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Working),
+            Some(api::Status::Busy)
+        );
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Idle),
+            Some(api::Status::Idle)
+        );
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Stopped),
+            Some(api::Status::Stopped)
+        );
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Done { message: None }),
+            Some(api::Status::Done)
+        );
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Blocked {
+                reason: BlockedReason::Permission,
+                message: None,
+            }),
+            Some(api::Status::Waiting)
+        );
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Error { message: None }),
+            Some(api::Status::Error)
+        );
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Shell),
+            Some(api::Status::Shell)
+        );
+        assert_eq!(
+            orchestrator_api_status(&AgentStatus::Other(
+                Said::new("compacting".to_owned()).unwrap(),
+            )),
+            None
+        );
+        assert_eq!(orchestrator_api_status(&AgentStatus::Unreported), None);
     }
 }
