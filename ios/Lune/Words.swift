@@ -19,6 +19,48 @@ struct AgentScreenRequest: Equatable {
     }
 }
 
+struct AgentScreenReading: Equatable {
+    let request: AgentScreenRequest?
+    let route: At?
+    let active: Bool
+
+    var shouldLoad: Bool {
+        active && request != nil && route != nil
+    }
+}
+
+struct AgentAvailability: Equatable {
+    let hasAgent: Bool
+    let isReached: Bool
+
+    init(agent: Agent?, machine: Machine?) {
+        hasAgent = agent != nil
+        isReached = machine?.reached.isReached ?? false
+    }
+
+    var canInteract: Bool {
+        hasAgent && isReached
+    }
+
+    var showsWaitingContent: Bool {
+        hasAgent
+    }
+
+    var staleFooter: String? {
+        hasAgent
+            ? "Agent status and screen may be out of date until this machine reconnects."
+            : nil
+    }
+
+    func canRefreshLoad(hasRoute: Bool) -> Bool {
+        hasAgent && hasRoute
+    }
+
+    func shouldClearScreenState(after previous: AgentAvailability) -> Bool {
+        previous.hasAgent && !hasAgent
+    }
+}
+
 extension Agent {
     var identity: AgentID { AgentID(machine: machine, pid: pid, startedAt: startedAt) }
 
