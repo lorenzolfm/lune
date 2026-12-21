@@ -900,11 +900,7 @@ mod model {
         }
     }
 
-    fn child_bytes(child: &api::ChildProgramStatus) -> usize {
-        child.encoded_len().saturating_add(16)
-    }
-
-    fn ended_child_bytes(child: &api::EndedChildProgramStatus) -> usize {
+    fn child_bytes(child: &impl prost::Message) -> usize {
         child.encoded_len().saturating_add(16)
     }
 
@@ -920,7 +916,7 @@ mod model {
 
     fn ended_children_bytes_of(statuses: Option<&api::EndedProgramStatuses>) -> usize {
         statuses.map_or(0, |statuses| {
-            statuses.children.iter().map(ended_child_bytes).sum()
+            statuses.children.iter().map(child_bytes).sum()
         })
     }
 
@@ -1635,7 +1631,7 @@ mod model {
                 Some(api::terminal::Program::Ended(exit)) => exit
                     .statuses
                     .as_ref()
-                    .map(|statuses| statuses.children.iter().map(ended_child_bytes).collect()),
+                    .map(|statuses| statuses.children.iter().map(child_bytes).collect()),
                 None => None,
             })
             .collect();

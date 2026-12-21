@@ -360,15 +360,6 @@ impl TerminalPhase {
     }
 }
 
-impl From<TerminalPhase> for ProgramPhase {
-    fn from(phase: TerminalPhase) -> Self {
-        match phase {
-            TerminalPhase::Done { message } => ProgramPhase::Done { message },
-            TerminalPhase::Error { message } => ProgramPhase::Error { message },
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramStatus {
     pub phase: ProgramPhase,
@@ -561,17 +552,6 @@ pub struct EndedProgramStatus {
 }
 
 impl EndedProgramStatus {
-    #[must_use]
-    pub fn from_status(status: ProgramStatus) -> Option<Self> {
-        let phase = status.phase.into_terminal()?;
-        Some(Self {
-            phase,
-            app: status.app,
-            title: status.title,
-            at: status.at,
-        })
-    }
-
     #[must_use]
     pub fn to_ended_mux(&self) -> mux::EndedProgramStatus {
         mux::EndedProgramStatus {
