@@ -313,7 +313,7 @@ private struct FlowRow: View {
                     }
                 }
             }
-            if flow.state != .paused(noticeDismissed: true), let detail = flow.displayDetail {
+            if !flow.state.isNoticeDismissed, let detail = flow.displayDetail {
                 Text(detail)
                     .font(Palette.Typography.rowSubtitle)
                     .foregroundStyle(Palette.mute)
