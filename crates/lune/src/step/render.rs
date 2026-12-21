@@ -9,7 +9,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const REDUCED_MOTION_POLL: Duration = Duration::from_secs(1);
+const ACCESSIBILITY_REFRESH: Duration = Duration::from_secs(5);
 
 struct KeptOutput {
     file: fs::File,
@@ -77,6 +80,7 @@ pub(super) struct Renderer<W: Write> {
     live_widths: Vec<usize>,
     header_offset: Option<(usize, usize)>,
     last_draw: Option<Instant>,
+    last_accessibility_check: Instant,
     log_requested: bool,
     streamed_delta: bool,
     assistant_spoke_since_tool: bool,
@@ -95,6 +99,7 @@ impl<W: Write> Renderer<W> {
             live_widths: Vec::new(),
             header_offset: None,
             last_draw: None,
+            last_accessibility_check: Instant::now(),
             log_requested: false,
             streamed_delta: false,
             assistant_spoke_since_tool: false,
@@ -104,6 +109,7 @@ impl<W: Write> Renderer<W> {
 
     pub(super) fn terminal(&mut self) {
         self.view.terminal_here();
+        self.last_accessibility_check = Instant::now();
     }
 
     pub(super) fn check_size(&mut self) {
@@ -316,6 +322,7 @@ impl<W: Write> Renderer<W> {
         if self.live_widths.is_empty() {
             return;
         }
+        self.last_draw = None;
         let physical = self
             .live_widths
             .drain(..)
@@ -330,11 +337,32 @@ impl<W: Write> Renderer<W> {
     }
 
     pub(super) fn tick(&mut self) {
-        if self.view.columns.is_none() || self.last_draw.is_some_and(|t| t.elapsed() < STOP_POLL) {
+        if self.view.columns.is_none() {
+            return;
+        }
+        self.refresh_accessibility();
+        let poll = if self.view.reduced_motion() && !self.live_widths.is_empty() {
+            REDUCED_MOTION_POLL
+        } else {
+            STOP_POLL
+        };
+        if self.last_draw.is_some_and(|t| t.elapsed() < poll) {
             return;
         }
         let (width, height) = terminal_size();
         self.draw_live(width, height);
+    }
+
+    fn refresh_accessibility(&mut self) {
+        if self.last_accessibility_check.elapsed() < ACCESSIBILITY_REFRESH {
+            return;
+        }
+        self.last_accessibility_check = Instant::now();
+        let reduced = luned::accessibility::load().config().reduced_motion;
+        if reduced != self.view.reduced_motion() {
+            self.view.set_reduced_motion(reduced);
+            self.last_draw = None;
+        }
     }
 
     fn draw_live(&mut self, width: u16, height: u16) {
@@ -482,6 +510,7 @@ impl<W: Write> Renderer<W> {
         if let Some(lost) = self.view.start(call) {
             self.print_row(lost);
         }
+        self.last_draw = None;
     }
 
     pub(super) fn end_tool(&mut self, call: &ToolCall, outcome: &ToolOutcome) {
@@ -501,6 +530,7 @@ impl<W: Write> Renderer<W> {
         for row in self.view.end(call, outcome) {
             self.print_row(row);
         }
+        self.last_draw = None;
     }
 
     pub(super) fn note(&mut self, note: &str) {
@@ -723,5 +753,55 @@ mod tests {
             !text_path.exists(),
             "truncated text_out must be discarded so it is not promoted as a complete report"
         );
+    }
+
+    #[test]
+    fn reduced_motion_throttles_live_redraws_while_drawing_new_tools_and_second_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(&dir.path().join("step.log"));
+        renderer.view.columns = Some(80);
+        renderer.view.set_reduced_motion(true);
+        renderer.start_tool(&ToolCall::new(Some("1"), "bash", Some("cargo check")));
+
+        renderer.tick();
+        let first = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
+        assert!(first.contains("⠋ cargo check"), "{first}");
+        assert_eq!(renderer.live_widths.len(), 2);
+
+        renderer.last_draw = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(300))
+                .unwrap(),
+        );
+        renderer.tick();
+        assert!(
+            renderer.out.is_empty(),
+            "reduced motion suppresses 250 ms redraw churn"
+        );
+
+        renderer.start_tool(&ToolCall::new(Some("2"), "bash", Some("cargo test")));
+        renderer.tick();
+        let added = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
+        assert!(added.contains("⠋ cargo test"), "{added}");
+
+        renderer.last_draw = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1_100))
+                .unwrap(),
+        );
+        renderer.tick();
+        let second_tick = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
+        assert!(second_tick.contains("Working"), "{second_tick}");
+
+        renderer.view.set_reduced_motion(false);
+        renderer.last_draw = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(300))
+                .unwrap(),
+        );
+        renderer.tick();
+        let motion_tick = String::from_utf8(std::mem::take(&mut renderer.out)).unwrap();
+        assert!(motion_tick.contains("Working"), "{motion_tick}");
     }
 }
