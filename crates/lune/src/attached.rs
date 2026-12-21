@@ -673,39 +673,121 @@ pub(crate) fn border(
     if outer.is_empty() {
         return;
     }
+    let outer_layout = Rect::new(
+        outer.x.saturating_sub(views.x),
+        outer.y.saturating_sub(views.y),
+        outer.width,
+        outer.height,
+    );
+    border_cropped(buffer, views, outer_layout, (0, 0), title, style, named);
+}
+
+pub(crate) fn border_cropped(
+    buffer: &mut Buffer,
+    views: Rect,
+    outer: Rect,
+    (offset_x, offset_y): (u16, u16),
+    title: &str,
+    style: Style,
+    named: Style,
+) {
+    if outer.is_empty() || views.is_empty() {
+        return;
+    }
     let set = border::ROUNDED;
     let (left, top) = (outer.left(), outer.top());
     let (right, bottom) = (outer.right() - 1, outer.bottom() - 1);
-    let mut put = |x: u16, y: u16, symbol: &str| {
-        if views.contains(Position::new(x, y))
-            && let Some(cell) = buffer.cell_mut((x, y))
+    let vis_right = offset_x.saturating_add(views.width);
+    let vis_bottom = offset_y.saturating_add(views.height);
+    let mut put = |lx: u16, ly: u16, symbol: &str| {
+        if lx >= offset_x
+            && lx < vis_right
+            && ly >= offset_y
+            && ly < vis_bottom
+            && let Some(cell) =
+                buffer.cell_mut((views.x + (lx - offset_x), views.y + (ly - offset_y)))
         {
             cell.reset();
             cell.set_symbol(symbol).set_style(style);
         }
     };
-    for x in left..=right {
-        put(x, top, set.horizontal_top);
-        put(x, bottom, set.horizontal_bottom);
+    let x_start = left.max(offset_x);
+    let x_end = right.saturating_add(1).min(vis_right);
+    if top >= offset_y && top < vis_bottom {
+        for lx in x_start..x_end {
+            put(lx, top, set.horizontal_top);
+        }
     }
-    for y in top..=bottom {
-        put(left, y, set.vertical_left);
-        put(right, y, set.vertical_right);
+    if bottom >= offset_y && bottom < vis_bottom {
+        for lx in x_start..x_end {
+            put(lx, bottom, set.horizontal_bottom);
+        }
+    }
+    let y_start = top.max(offset_y);
+    let y_end = bottom.saturating_add(1).min(vis_bottom);
+    if left >= offset_x && left < vis_right {
+        for ly in y_start..y_end {
+            put(left, ly, set.vertical_left);
+        }
+    }
+    if right >= offset_x && right < vis_right {
+        for ly in y_start..y_end {
+            put(right, ly, set.vertical_right);
+        }
     }
     put(left, top, set.top_left);
     put(right, top, set.top_right);
     put(left, bottom, set.bottom_left);
     put(right, bottom, set.bottom_right);
     let title = printable(title);
-    let (start, end) = (left + 1, right.min(views.right()));
-    if !title.is_empty() && start < end && views.contains(Position::new(start, top)) {
+    if title.is_empty() || top < offset_y || top >= vis_bottom {
+        return;
+    }
+    let title_start = left.saturating_add(1);
+    let title_end = right.min(vis_right);
+    if title_start >= title_end {
+        return;
+    }
+    let label = format!(" {title} ");
+    let y = views.y + (top - offset_y);
+    if title_start >= offset_x {
         buffer.set_stringn(
-            start,
-            top,
-            format!(" {title} "),
-            usize::from(end - start),
+            views.x + (title_start - offset_x),
+            y,
+            label,
+            usize::from(title_end - title_start),
             named,
         );
+        return;
+    }
+    let skip = usize::from(offset_x - title_start);
+    let room = usize::from(title_end - offset_x);
+    let mut col = 0usize;
+    let mut shown = String::new();
+    let mut drawn = 0usize;
+    for grapheme in label.graphemes(true) {
+        let width = grapheme.width();
+        let next = col + width;
+        if next <= skip {
+            col = next;
+            continue;
+        }
+        if col < skip {
+            if drawn < room {
+                shown.push(' ');
+                drawn += 1;
+            }
+        } else {
+            if drawn + width > room {
+                break;
+            }
+            shown.push_str(grapheme);
+            drawn += width;
+        }
+        col = next;
+    }
+    if !shown.is_empty() {
+        buffer.set_stringn(views.x, y, shown, room, named);
     }
 }
 
@@ -719,10 +801,22 @@ pub(crate) enum ScreenHighlight {
     Visual(crate::visual::Selection),
 }
 
+#[cfg(test)]
 pub(crate) fn draw_screen(
     buffer: &mut Buffer,
     area: Rect,
     screen: &Screen,
+    highlight: ScreenHighlight,
+) -> Option<Position> {
+    draw_screen_cropped(buffer, area, screen, 0, 0, highlight)
+}
+
+pub(crate) fn draw_screen_cropped(
+    buffer: &mut Buffer,
+    area: Rect,
+    screen: &Screen,
+    skip_columns: u16,
+    skip_rows: u16,
     highlight: ScreenHighlight,
 ) -> Option<Position> {
     let visual = match highlight {
@@ -731,7 +825,7 @@ pub(crate) fn draw_screen(
         }
         ScreenHighlight::None | ScreenHighlight::Pointer { .. } => None,
     };
-    draw_rows(buffer, area, &screen.lines, |at| {
+    draw_rows_cropped(buffer, area, &screen.lines, skip_columns, skip_rows, |at| {
         let mut lit = Modifier::empty();
         match highlight {
             ScreenHighlight::None => {}
@@ -757,14 +851,26 @@ pub(crate) fn draw_screen(
         lit
     });
     let cursor = screen.cursor?;
-    (cursor.row < area.height && cursor.column < area.width)
-        .then(|| Position::new(area.x + cursor.column, area.y + cursor.row))
+    let row = cursor.row.checked_sub(skip_rows)?;
+    let column = cursor.column.checked_sub(skip_columns)?;
+    (row < area.height && column < area.width).then(|| Position::new(area.x + column, area.y + row))
 }
 
 pub(crate) fn draw_rows(
     buffer: &mut Buffer,
     area: Rect,
     rows: &[Row],
+    lit: impl Fn(At) -> Modifier,
+) {
+    draw_rows_cropped(buffer, area, rows, 0, 0, lit);
+}
+
+pub(crate) fn draw_rows_cropped(
+    buffer: &mut Buffer,
+    area: Rect,
+    rows: &[Row],
+    skip_columns: u16,
+    skip_rows: u16,
     lit: impl Fn(At) -> Modifier,
 ) {
     if area.is_empty() {
@@ -775,15 +881,44 @@ pub(crate) fn draw_rows(
         area,
         "rows are drawn inside the buffer"
     );
-    for (row, line) in (0..area.height).zip(rows) {
-        let mut column = 0;
+    let end_column = skip_columns.saturating_add(area.width);
+    let Some(visible_rows) = rows.get(usize::from(skip_rows)..) else {
+        return;
+    };
+    for (view_row, line) in (0..area.height).zip(visible_rows) {
+        let row = skip_rows + view_row;
+        let mut column: u16 = 0;
         for glyph in line.glyphs() {
-            if column >= area.width {
+            if column >= end_column {
                 break;
             }
-            let at = At { row, column };
-            paint(buffer, area, at, glyph, lit(at));
-            column += glyph.shows.columns();
+            let width = glyph.shows.columns();
+            let next_column = column + width;
+            if next_column <= skip_columns {
+                column = next_column;
+                continue;
+            }
+            if column < skip_columns {
+                let at = At {
+                    row,
+                    column: skip_columns,
+                };
+                let style = glyph.style.add_modifier(lit(at));
+                if style != PLAIN
+                    && let Some(cell) = buffer.cell_mut((area.x, area.y + view_row))
+                {
+                    cell.set_style(style);
+                    cell.set_symbol(" ");
+                }
+            } else {
+                let at = At { row, column };
+                let view_at = At {
+                    row: view_row,
+                    column: column - skip_columns,
+                };
+                paint(buffer, area, view_at, glyph, lit(at));
+            }
+            column = next_column;
         }
     }
 }
@@ -1933,5 +2068,59 @@ mod tests {
         );
         assert_eq!(said(KeyCode::F(13), KeyModifiers::NONE), None);
         assert_eq!(said(KeyCode::Char('\u{7}'), KeyModifiers::NONE), None);
+    }
+
+    #[test]
+    fn cropped_screen_draws_shifted_cells_handles_split_wide_glyph_and_places_cursor() {
+        let row0 = line(vec![
+            narrow("a"),
+            glyph(Shows::Wide(grapheme("日"))),
+            narrow("x"),
+            narrow("y"),
+            narrow("z"),
+        ]);
+        let row1 = line("012345".chars().map(|c| narrow(&c.to_string())).collect());
+        let screen = Screen {
+            size: Size {
+                columns: side(6),
+                rows: side(2),
+            },
+            lines: vec![row0, row1],
+            cursor: Some(Cursor {
+                row: 1,
+                column: 4,
+                shape: frames::CursorShape::Block,
+                blinking: false,
+            }),
+            tracks_mouse: false,
+            scrollback: Scrollback::ZERO,
+        };
+
+        let area = Rect::new(1, 1, 3, 2);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 5, 4));
+        let drawn_cursor = draw_screen_cropped(
+            &mut buffer,
+            area,
+            &screen,
+            2,
+            0,
+            ScreenHighlight::Pointer {
+                selection: Some(Selection {
+                    from: At { row: 1, column: 3 },
+                    to: At { row: 1, column: 4 },
+                }),
+                pointed: None,
+            },
+        );
+        assert_eq!(drawn_cursor, Some(Position::new(3, 2)));
+        assert_eq!(buffer[(1, 1)].symbol(), " ");
+        assert_eq!(buffer[(2, 1)].symbol(), "x");
+        assert_eq!(buffer[(3, 1)].symbol(), "y");
+        assert_eq!(buffer[(1, 2)].symbol(), "2");
+        assert_eq!(buffer[(2, 2)].symbol(), "3");
+        assert_eq!(buffer[(3, 2)].symbol(), "4");
+        assert!(!buffer[(1, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(2, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(3, 2)].modifier.contains(Modifier::REVERSED));
     }
 }

@@ -1771,3 +1771,107 @@ fn file_issue_picks_project_warns_on_org_and_reviews_before_filing() {
         })
     });
 }
+
+#[test]
+fn typing_in_another_lune_takes_the_worktree_size_and_delivers_the_keys_in_order() {
+    let owned = Owned::new();
+    let dir = work_in(&owned, "work");
+    let mut wide = Window::open_sized(&owned.host, &dir, &[], 120, 40);
+    eventually("wide lune shows work", || shown(&owned, &dir.path));
+    let terminal_size = || {
+        owned
+            .listing()
+            .terminals
+            .first()?
+            .size
+            .map(|it| (it.columns, it.rows))
+    };
+    let wide_size = eventually("the shell takes the wide window's size", || {
+        let sized = terminal_size()?;
+        (Some(sized) == drawn_inside(&wide.screen())).then_some(sized)
+    });
+
+    let mut narrow = Window::open_sized(&owned.host, &dir, &[], 84, 24);
+    eventually_showing(
+        "narrow lune indicates it does not own the size and says typing takes it",
+        || {
+            let screen = narrow.screen();
+            let joined = screen.join("\n");
+            let has_indicator = screen
+                .iter()
+                .any(|line| line.contains("OTHER SIZE") && line.contains("type to take"));
+            if has_indicator { Ok(()) } else { Err(joined) }
+        },
+    );
+    let quiet = const { Span::of(QUIET) };
+    lune_waits::through(quiet, "opening narrow lune resizes nothing", || {
+        (terminal_size() != Some(wide_size)).then(terminal_size)
+    });
+
+    narrow.send("printf 'TAKEN-%s\\n' 123\r");
+    let narrow_size = eventually("typing in narrow lune resizes the shell to narrow", || {
+        let sized = terminal_size()?;
+        (sized.0 < wide_size.0 && sized.1 < wide_size.1).then_some(sized)
+    });
+    eventually_showing(
+        "the keys that took the size reach the shell once and in order",
+        || {
+            let screen = narrow.screen();
+            let count = screen
+                .iter()
+                .filter(|line| line.contains("TAKEN-123"))
+                .count();
+            if count == 1 && !screen.iter().any(|line| line.contains("OTHER SIZE")) {
+                Ok(())
+            } else {
+                Err(screen.join("\n"))
+            }
+        },
+    );
+    eventually_showing("wide lune now indicates it does not own the size", || {
+        let screen = wide.screen();
+        if screen.iter().any(|line| line.contains("OTHER SIZE")) {
+            Ok(())
+        } else {
+            Err(screen.join("\n"))
+        }
+    });
+
+    wide.send("printf 'BACK-%s\\n' 456\r");
+    eventually("typing in wide lune takes the size back", || {
+        (terminal_size() == Some(wide_size)).then_some(())
+    });
+    eventually_showing(
+        "the keys that took the size back reach the shell once",
+        || {
+            let screen = wide.screen();
+            let count = screen
+                .iter()
+                .filter(|line| line.contains("BACK-456"))
+                .count();
+            if count == 1 && !screen.iter().any(|line| line.contains("OTHER SIZE")) {
+                Ok(())
+            } else {
+                Err(screen.join("\n"))
+            }
+        },
+    );
+
+    drop((wide, narrow));
+    let reopened = Window::open_sized(&owned.host, &dir, &[], 100, 30);
+    eventually(
+        "reopening on the same computer fits the new window size at once",
+        || {
+            let sized = terminal_size()?;
+            (sized != wide_size
+                && sized != narrow_size
+                && Some(sized) == drawn_inside(&reopened.screen()))
+            .then_some(())
+        },
+    );
+    assert!(
+        !reopened.shows("OTHER SIZE"),
+        "{}",
+        reopened.screen().join("\n")
+    );
+}

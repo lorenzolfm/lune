@@ -35,9 +35,9 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::attached::{
     Applied, Clean, Pointer, Screen, ScreenHighlight, Selection, Spot, TAB_BAR_ROWS, TAB_PAD,
-    TabSpan, below_bar, border, draw_screen, draw_tab_spans, key_said, link, mouse_said, on_views,
-    screen_rect, selects, span_under, spot_in, tab_columns_max, tab_spans, tab_spans_capped, text,
-    within,
+    TabSpan, below_bar, border_cropped, draw_screen_cropped, draw_tab_spans, key_said, link,
+    mouse_said, on_views, screen_rect, selects, span_under, spot_in, tab_columns_max, tab_spans,
+    tab_spans_capped, text, within,
 };
 use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
@@ -56,6 +56,7 @@ use crate::review_findings::{
     ReviewMutation, ReviewMutationOrigin, ReviewSource,
 };
 use crate::sidebar::colour_of;
+use crate::statusbar::ForeignSize;
 use crate::visual::{
     self, BorderBounds, BorderStatus, CACHED_PAGES_MAX, FlashOutcome, Motion, MoveOutcome,
     PageFetch, PagedRows, RowError, RowSource, SEARCH_QUERY_BYTES_MAX, ScreenPos, ScreenRows,
@@ -118,9 +119,14 @@ const ZOOM_BADGE_HINT: &str = " ZOOM (Ctrl+w z) ";
 
 const ZOOM_BADGE_HINT_COLUMNS: u16 = 17;
 
+const OTHER_SIZE_BAR_HINT: &str = " other size · type to take ";
+
+const OTHER_SIZE_BAR_SHORT: &str = " other size ";
+
 const _: () = assert!(ZOOM_BADGE.len() == ZOOM_BADGE_COLUMNS as usize);
 const _: () = assert!(ZOOM_BADGE_HINT.len() == ZOOM_BADGE_HINT_COLUMNS as usize);
 const _: () = assert!(ZOOM_BADGE_COLUMNS < ZOOM_BADGE_HINT_COLUMNS);
+const _: () = assert!(OTHER_SIZE_BAR_SHORT.len() < OTHER_SIZE_BAR_HINT.len());
 
 const UNSENT_MAX: usize = 256;
 
@@ -264,7 +270,127 @@ struct PendingScroll {
 struct OverlayBounds {
     screen: Rect,
     views: Rect,
-    outer: Rect,
+    border_outer: Option<Rect>,
+    skip_columns: u16,
+    skip_rows: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewportCrop {
+    views: Rect,
+    offset_x: u16,
+    offset_y: u16,
+}
+
+impl ViewportCrop {
+    fn point(self, lx: u16, ly: u16) -> Option<Position> {
+        let dx = lx.checked_sub(self.offset_x)?;
+        let dy = ly.checked_sub(self.offset_y)?;
+        (dx < self.views.width && dy < self.views.height)
+            .then(|| Position::new(self.views.x + dx, self.views.y + dy))
+    }
+
+    fn clip_rect(self, layout_rect: Rect) -> Option<(Rect, u16, u16)> {
+        if layout_rect.is_empty() || self.views.is_empty() {
+            return None;
+        }
+        let vis_left = self.offset_x;
+        let vis_top = self.offset_y;
+        let vis_right = self.offset_x.saturating_add(self.views.width);
+        let vis_bottom = self.offset_y.saturating_add(self.views.height);
+        let left = layout_rect.left().max(vis_left);
+        let top = layout_rect.top().max(vis_top);
+        let right = layout_rect.right().min(vis_right);
+        let bottom = layout_rect.bottom().min(vis_bottom);
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let skip_cols = left - layout_rect.left();
+        let skip_rows = top - layout_rect.top();
+        let rect = Rect::new(
+            self.views.x + (left - vis_left),
+            self.views.y + (top - vis_top),
+            right - left,
+            bottom - top,
+        );
+        assert_eq!(self.views.intersection(rect), rect);
+        Some((rect, skip_cols, skip_rows))
+    }
+
+    fn to_layout(self, spot: Position) -> Position {
+        Position::new(
+            spot.x.saturating_add(self.offset_x),
+            spot.y.saturating_add(self.offset_y),
+        )
+    }
+
+    fn bottom_border_outer(self, outer_layout: Rect) -> Option<Rect> {
+        let (shown, _, _) = self.clip_rect(outer_layout)?;
+        let bottom = outer_layout.bottom().checked_sub(1)?;
+        let vis_bottom = self.offset_y.saturating_add(self.views.height);
+        if bottom < self.offset_y || bottom >= vis_bottom {
+            return None;
+        }
+        let left_visible = outer_layout.left() >= self.offset_x;
+        let right_visible = outer_layout.right() <= self.offset_x.saturating_add(self.views.width);
+        let x = if left_visible {
+            shown.x
+        } else {
+            shown.x.saturating_sub(1)
+        };
+        let right = if right_visible {
+            shown.right()
+        } else {
+            shown.right().saturating_add(1)
+        };
+        Some(Rect::new(x, shown.y, right.saturating_sub(x), shown.height))
+    }
+}
+
+fn axis_offset(layout: u16, viewport: u16, view_start: u16, cursor: Option<u16>) -> u16 {
+    if viewport == 0 || layout <= viewport {
+        return 0;
+    }
+    let max_offset = layout - viewport;
+    let mut offset = view_start.min(max_offset);
+    if let Some(at) = cursor {
+        if at < offset {
+            offset = at;
+        } else if at >= offset.saturating_add(viewport) {
+            offset = at.saturating_sub(viewport - 1);
+        }
+    }
+    offset.min(max_offset)
+}
+
+fn placed_rect(rect: Placed) -> Rect {
+    Rect::new(rect.column, rect.row, rect.columns, rect.rows)
+}
+
+fn takes_size_event(event: &typed::Event) -> bool {
+    match event {
+        typed::Event::Paste(_) => true,
+        typed::Event::Key(key) => key.press != api::Press::Up as i32 && !is_modifier_only_key(key),
+        typed::Event::Focus(_) | typed::Event::Mouse(_) | typed::Event::Scroll(_) => false,
+    }
+}
+
+fn is_modifier_only_key(key: &api::Key) -> bool {
+    use api::Named;
+    let Some(api::key::Key::Named(named)) = key.key else {
+        return false;
+    };
+    matches!(
+        Named::try_from(named),
+        Ok(Named::ShiftLeft
+            | Named::ShiftRight
+            | Named::CtrlLeft
+            | Named::CtrlRight
+            | Named::AltLeft
+            | Named::AltRight
+            | Named::SuperLeft
+            | Named::SuperRight)
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,14 +567,22 @@ impl VisualSession {
             !(pending_go && self.is_typing()),
             "pending g cannot coexist with visual search or flash"
         );
-        visual::draw_cursor_cell(
+        visual::draw_cursor_cell_cropped(
             buffer,
             bounds.screen,
             self.cursor.screen_pos(),
+            bounds.skip_columns,
+            bounds.skip_rows,
             self.is_selecting(),
         );
         if let VisualInput::Flashing(flash) = &self.input {
-            visual::draw_text_flash(buffer, bounds.screen, flash);
+            visual::draw_text_flash_cropped(
+                buffer,
+                bounds.screen,
+                flash,
+                bounds.skip_columns,
+                bounds.skip_rows,
+            );
         }
         let prompt: Option<Cow<'static, str>> = match &self.input {
             VisualInput::Idle => pending_go.then_some(Cow::Borrowed(" g… ")),
@@ -469,12 +603,14 @@ impl VisualSession {
         let viewport = self.cursor.viewport();
         let scroll = (viewport.scrolled_back() > 0)
             .then(|| format!(" [{}/{}] ", viewport.scrolled_back(), viewport.scrollback()));
-        if prompt.is_some() || scroll.is_some() {
+        if (prompt.is_some() || scroll.is_some())
+            && let Some(outer) = bounds.border_outer
+        {
             visual::draw_border_status(
                 buffer,
                 BorderBounds {
                     views: bounds.views,
-                    outer: bounds.outer,
+                    outer,
                 },
                 BorderStatus {
                     left_prompt: prompt.as_deref(),
@@ -490,6 +626,8 @@ struct Layout {
     runs_in: Option<TerminalKey>,
     laid: Option<Laid>,
     awaiting: Option<WaitingFor>,
+    viewport: Option<(u16, u16)>,
+    take_size_asked: bool,
     screens: BTreeMap<TerminalKey, Screen>,
     reviews: BTreeMap<ViewId, ReviewPane>,
     findings: BTreeMap<ViewId, FindingsPane>,
@@ -723,6 +861,8 @@ impl Layout {
             runs_in,
             laid: None,
             awaiting: None,
+            viewport: None,
+            take_size_asked: false,
             screens: BTreeMap::new(),
             reviews: BTreeMap::new(),
             findings: BTreeMap::new(),
@@ -742,6 +882,95 @@ impl Layout {
 
     fn laid(&self) -> Option<&Laid> {
         self.laid.as_ref()
+    }
+
+    fn runs_in_layout(&self) -> bool {
+        self.runs_in
+            .is_some_and(|key| self.laid().is_some_and(|laid| laid.keys().contains(&key)))
+    }
+
+    fn foreign_size(&self) -> Option<ForeignSize> {
+        let laid = self.laid()?;
+        if laid.owns_size() != Some(false) {
+            return None;
+        }
+        Some(if self.runs_in_layout() {
+            ForeignSize::InTerminal
+        } else {
+            ForeignSize::CanTake
+        })
+    }
+
+    fn needs_take_size(&self) -> bool {
+        self.foreign_size() == Some(ForeignSize::CanTake) && !self.take_size_asked
+    }
+
+    fn crop(&self, views: Rect) -> ViewportCrop {
+        let Some(laid) = self.laid() else {
+            return ViewportCrop {
+                views,
+                offset_x: 0,
+                offset_y: 0,
+            };
+        };
+        let (layout_cols, layout_rows) = laid.size().get();
+        let (view_start_x, view_start_y, cursor_x, cursor_y) = match laid.focused_at() {
+            Some((view, placed)) => {
+                let cursor = match &view.found {
+                    Found::Key { key, .. } if Some(*key) != self.runs_in => {
+                        let screen_pos = self
+                            .active_visual()
+                            .filter(|visual| visual.terminal == *key)
+                            .map(|visual| {
+                                let at = visual.cursor.screen_pos();
+                                (at.column, at.row)
+                            })
+                            .or_else(|| {
+                                self.screens
+                                    .get(key)
+                                    .and_then(Screen::cursor)
+                                    .map(|cursor| (cursor.column, cursor.row))
+                            });
+                        screen_pos.map(|(col, row)| {
+                            let inner = screen_rect(placed_rect(placed));
+                            (
+                                inner.x + col.min(inner.width.saturating_sub(1)),
+                                inner.y + row.min(inner.height.saturating_sub(1)),
+                            )
+                        })
+                    }
+                    _ => None,
+                };
+                (
+                    placed.column,
+                    placed.row,
+                    cursor.map(|(x, _)| x),
+                    cursor.map(|(_, y)| y),
+                )
+            }
+            None => (0, 0, None, None),
+        };
+        ViewportCrop {
+            views,
+            offset_x: axis_offset(layout_cols, views.width, view_start_x, cursor_x),
+            offset_y: axis_offset(layout_rows, views.height, view_start_y, cursor_y),
+        }
+    }
+
+    fn viewport_crop(&self, fallback_width: Option<u16>) -> ViewportCrop {
+        if let Some((width, height)) = self.viewport {
+            self.crop(Rect::new(0, 0, width, height))
+        } else {
+            let views = self.laid().map_or(Rect::default(), |laid| {
+                let (cols, rows) = laid.size().get();
+                Rect::new(0, 0, fallback_width.unwrap_or(cols), rows)
+            });
+            ViewportCrop {
+                views,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        }
     }
 
     fn focused(&self) -> Option<ViewId> {
@@ -1055,6 +1284,7 @@ impl Layout {
 
     fn stream_lost(&mut self, now: Instant) {
         self.go_prefix = GoPrefix::Idle;
+        self.take_size_asked = false;
         if self.awaiting.take().is_some() {
             let why = copy_format(CatalogEntry::Service(ServiceState::ConnectionLost)).render();
             self.drop_awaiting(&why, now);
@@ -1103,6 +1333,7 @@ impl Layout {
         self.worktree = worktree;
         self.laid = None;
         self.awaiting = None;
+        self.take_size_asked = false;
         self.screens.clear();
         self.reviews.clear();
         self.pointer = Pointer::Free;
@@ -1147,6 +1378,7 @@ impl Layout {
         if laid.worktree() != self.worktree {
             return LaidOut::Ignored;
         }
+        self.take_size_asked = false;
         let focused_changed = self.focused() != laid.focused().map(|view| view.id);
         if focused_changed
             || laid
@@ -1399,24 +1631,31 @@ impl Layout {
         let Some(laid) = self.laid() else {
             return (views, DrawnTiles::empty());
         };
+        let crop = self.crop(views);
         let focused = self.focused();
         let tiles: Vec<DrawnTile> = match laid.shows() {
             Some(Shows::Tiled) => laid
                 .in_tab()
-                .map(|view| DrawnTile {
-                    view: view.id,
-                    title: self.view_title(view),
-                    outer: view_rect(views, view.rect),
-                    focused: Some(view.id) == focused,
+                .filter_map(|view| {
+                    let (outer, _, _) = crop.clip_rect(placed_rect(view.rect))?;
+                    Some(DrawnTile {
+                        view: view.id,
+                        title: self.view_title(view),
+                        outer,
+                        focused: Some(view.id) == focused,
+                    })
                 })
                 .collect(),
             Some(Shows::Full) => laid
                 .focused_at()
-                .map(|(view, placed)| DrawnTile {
-                    view: view.id,
-                    title: self.view_title(view),
-                    outer: view_rect(views, placed),
-                    focused: true,
+                .and_then(|(view, placed)| {
+                    let (outer, _, _) = crop.clip_rect(placed_rect(placed))?;
+                    Some(DrawnTile {
+                        view: view.id,
+                        title: self.view_title(view),
+                        outer,
+                        focused: true,
+                    })
                 })
                 .into_iter()
                 .collect(),
@@ -1427,7 +1666,7 @@ impl Layout {
 
     fn focused_screen(&self) -> Option<(Rect, TerminalKey, &Screen)> {
         let (_, placed) = self.laid()?.focused_at()?;
-        let inner = screen_rect(view_rect(Rect::default(), placed));
+        let inner = screen_rect(placed_rect(placed));
         if inner.is_empty() {
             return None;
         }
@@ -1597,11 +1836,11 @@ impl Layout {
         }
     }
 
-    fn tab_under(&self, at: Position) -> Option<ViewId> {
+    fn tab_under(&self, layout_at: Position) -> Option<ViewId> {
         let (holder, placed) = self.bar_holder()?;
-        let outer = view_rect(Rect::default(), placed);
-        if at.y == outer.y {
-            let column = at.x.checked_sub(outer.x)?.checked_sub(1)?;
+        let outer = placed_rect(placed);
+        if layout_at.y == outer.y {
+            let column = layout_at.x.checked_sub(outer.x)?.checked_sub(1)?;
             span_under(&self.view_tabs(holder.id, outer), column)
         } else {
             None
@@ -1624,20 +1863,21 @@ impl Layout {
                 Some(_) | None => Moused::Nothing,
             };
         };
+        let crop = self.viewport_crop(Some(width));
+        let layout_spot = crop.to_layout(spot);
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && self.zoomed()
             && let Some((_, placed)) = self.laid().and_then(Laid::focused_at)
         {
-            let outer = view_rect(Rect::default(), placed);
-            let views = Rect::new(0, 0, width, outer.bottom());
-            if zoom_badge(views, outer).is_some_and(|(badge, _)| badge.contains(spot)) {
+            let outer_layout = placed_rect(placed);
+            if zoom_badge_cropped(crop, outer_layout).is_some_and(|(badge, _)| badge.contains(spot))
+            {
                 return Moused::Unzoom;
             }
         }
-        let under = self.tab_under(spot).or_else(|| {
+        let under = self.tab_under(layout_spot).or_else(|| {
             let drawn = self.drawn().into_iter();
-            let mut under =
-                drawn.filter(|(_, placed)| view_rect(Rect::default(), *placed).contains(spot));
+            let mut under = drawn.filter(|(_, placed)| placed_rect(*placed).contains(layout_spot));
             under.next().map(|(view, _)| view.id)
         });
         if down
@@ -1649,9 +1889,10 @@ impl Layout {
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
             && self.phone_held_size(view).is_some()
         {
-            let inner = screen_rect(view_rect(Rect::default(), placed));
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && phone_take_back_area(inner).is_some_and(|button| button.contains(spot))
+            let inner_layout = screen_rect(placed_rect(placed));
+            if let Some((seen, _, _)) = crop.clip_rect(inner_layout)
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && phone_take_back_area(seen).is_some_and(|button| button.contains(spot))
             {
                 return Moused::TakeBack(view.id);
             }
@@ -1660,9 +1901,11 @@ impl Layout {
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
             && matches!(view.found, Found::Review | Found::Dashboard)
         {
-            let inner = screen_rect(view_rect(Rect::default(), placed));
-            if inner.contains(spot) {
-                let local = Position::new(spot.x - inner.x, spot.y - inner.y);
+            let inner_layout = screen_rect(placed_rect(placed));
+            if let Some((seen, _, _)) = crop.clip_rect(inner_layout)
+                && seen.contains(spot)
+            {
+                let local = Position::new(spot.x - seen.x, spot.y - seen.y);
                 let id = view.id;
                 let review = view.found == Found::Review;
                 if review {
@@ -1680,13 +1923,16 @@ impl Layout {
 
     fn sent(&mut self, mouse: MouseEvent, at: Position) -> Moused {
         let sending = self.pointer == Pointer::Sending;
-        let Some((inner, key, _)) = self.focused_screen() else {
+        let crop = self.viewport_crop(None);
+        let Some((inner_layout, key, _)) = self.focused_screen() else {
             if sending {
                 self.pointer = Pointer::Free;
             }
             return Moused::Nothing;
         };
-        let inside = inner.contains(at);
+        let inside = crop
+            .clip_rect(inner_layout)
+            .is_some_and(|(seen, _, _)| seen.contains(at));
         let sends = match mouse.kind {
             MouseEventKind::Down(_) => {
                 self.pointer = if inside {
@@ -1709,26 +1955,33 @@ impl Layout {
             | MouseEventKind::ScrollLeft
             | MouseEventKind::ScrollRight => inside,
         };
+        let layout_at = crop.to_layout(at);
         let said = sends
-            .then(|| mouse_said(mouse, spot_in(inner, at)))
+            .then(|| mouse_said(mouse, spot_in(inner_layout, layout_at)))
             .flatten();
         said.map_or(Moused::Nothing, |said| Moused::Sent(key, said))
     }
 
     fn selects(&self, mouse: MouseEvent, at: Spot) -> bool {
-        let Some((inner, _, screen)) = self.focused_screen() else {
+        let crop = self.viewport_crop(None);
+        let Some((inner_layout, _, screen)) = self.focused_screen() else {
             return false;
         };
-        let inside = on_views(at).is_some_and(|at| inner.contains(at));
+        let inside = on_views(at).is_some_and(|spot| {
+            crop.clip_rect(inner_layout)
+                .is_some_and(|(seen, _, _)| seen.contains(spot))
+        });
         inside && selects(screen.tracks_mouse(), mouse)
     }
 
     fn select_from(&mut self, at: Spot) {
         self.pointer = Pointer::Free;
-        let (Some((inner, _, screen)), Some(at)) = (self.focused_screen(), on_views(at)) else {
+        let crop = self.viewport_crop(None);
+        let (Some((inner_layout, _, screen)), Some(spot)) = (self.focused_screen(), on_views(at))
+        else {
             return;
         };
-        let at = spot_in(inner, at);
+        let at = spot_in(inner_layout, crop.to_layout(spot));
         let held = within(at, screen.size());
         self.pointer = if held == at {
             Pointer::Pressed(at)
@@ -1741,10 +1994,14 @@ impl Layout {
     }
 
     fn select_to(&mut self, at: Spot) {
-        let Some((inner, _, screen)) = self.focused_screen() else {
+        let crop = self.viewport_crop(None);
+        let Some((inner_layout, _, screen)) = self.focused_screen() else {
             return;
         };
-        let at = within(spot_in(inner, below_bar(at)), screen.size());
+        let at = within(
+            spot_in(inner_layout, crop.to_layout(below_bar(at))),
+            screen.size(),
+        );
         self.pointer = match self.pointer {
             Pointer::Pressed(from) if from != at => Pointer::Selecting(Selection { from, to: at }),
             Pointer::Selecting(selection) => Pointer::Selecting(Selection {
@@ -1774,12 +2031,16 @@ impl Layout {
     }
 
     fn pointed(&self, at: Spot) -> Option<Selection> {
-        let (inner, _, screen) = self.focused_screen()?;
-        let at = on_views(at).filter(|at| inner.contains(*at))?;
+        let crop = self.viewport_crop(None);
+        let (inner_layout, _, screen) = self.focused_screen()?;
+        let spot = on_views(at).filter(|spot| {
+            crop.clip_rect(inner_layout)
+                .is_some_and(|(seen, _, _)| seen.contains(*spot))
+        })?;
         if screen.tracks_mouse() {
             return None;
         }
-        let at = spot_in(inner, at);
+        let at = spot_in(inner_layout, crop.to_layout(spot));
         if within(at, screen.size()) != at {
             return None;
         }
@@ -1805,10 +2066,15 @@ impl Layout {
             height: area.height - bar.height,
             ..area
         };
+        self.viewport = Some((views.width, views.height));
         let spans = tab_spans(self.named_tabs(), bar.width);
         let worktree_tabs = self.worktree_tabs.as_ref();
         let colour = worktree_tabs.map_or(moonlight::GREEN, |it| colour_of(it.project));
         draw_tab_spans(buffer, bar, &spans, self.worktree, colour);
+        if let Some(foreign) = self.foreign_size() {
+            draw_foreign_size_bar(buffer, bar, &spans, foreign);
+        }
+        let crop = self.crop(views);
         let active_agent = worktree_tabs.and_then(|tabs| tabs.active_agent);
         let agent_tab = active_agent.and_then(|(view, harness)| {
             let tab = self
@@ -1842,7 +2108,7 @@ impl Layout {
         let mut review_slot = 0u32;
         for (view_id, view_found, placed) in drawn_views {
             let mine = Some(view_id) == focused;
-            let outer = view_rect(views, placed);
+            let outer_layout = placed_rect(placed);
             let edge = if mine {
                 moonlight::MUTE
             } else {
@@ -1855,7 +2121,7 @@ impl Layout {
             } else {
                 Style::new().fg(moonlight::MUTE)
             };
-            let tabs = self.view_tabs(view_id, outer);
+            let tabs = self.view_tabs(view_id, outer_layout);
             let titled = match &view_found {
                 Found::Dashboard => dashboard::TAB.to_owned(),
                 Found::Review => self
@@ -1882,35 +2148,42 @@ impl Layout {
                 _ => self.titles.get(&view_id).cloned().unwrap_or_default(),
             };
             let title = if tabs.is_empty() { titled.as_str() } else { "" };
-            border(buffer, views, outer, title, Style::new().fg(edge), named);
+            border_cropped(
+                buffer,
+                views,
+                outer_layout,
+                (crop.offset_x, crop.offset_y),
+                title,
+                Style::new().fg(edge),
+                named,
+            );
             if tabs.is_empty()
                 && let Some((active, harness)) = active_agent
                 && active == view_id
-                && outer.width > 2
+                && outer_layout.width > 2
+                && let Some(start) = crop.point(outer_layout.x + 1, outer_layout.y)
             {
-                let start = Position::new(outer.x + 1, outer.y);
-                if views.contains(start) {
-                    buffer[start]
-                        .set_symbol(icons::harness(harness))
-                        .set_fg(moonlight::TEXT);
-                }
+                buffer[start]
+                    .set_symbol(icons::harness(harness))
+                    .set_fg(moonlight::TEXT);
             }
             draw_view_tabs(
                 buffer,
-                views,
-                outer,
+                crop,
+                outer_layout,
                 &tabs,
                 agent_tab,
                 focused.unwrap_or(view_id),
                 colour,
             );
             if zoomed && mine {
-                draw_zoom_badge(buffer, views, outer);
+                draw_zoom_badge(buffer, crop, outer_layout);
             }
-            let seen = screen_rect(outer).intersection(views);
-            if seen.is_empty() {
+            let Some((seen, skip_columns, skip_rows)) = crop.clip_rect(screen_rect(outer_layout))
+            else {
                 continue;
-            }
+            };
+            let border_outer = crop.bottom_border_outer(outer_layout);
             let said = match &view_found {
                 Found::Key { key, .. } if Some(*key) == self.runs_in => Cow::Borrowed(HERE),
                 Found::Key { key, phone_size } => {
@@ -1932,7 +2205,14 @@ impl Layout {
                         } else {
                             ScreenHighlight::None
                         };
-                        let drawn = draw_screen(buffer, seen, screen, highlight);
+                        let drawn = draw_screen_cropped(
+                            buffer,
+                            seen,
+                            screen,
+                            skip_columns,
+                            skip_rows,
+                            highlight,
+                        );
                         if mine_live {
                             cursor = drawn;
                         }
@@ -1942,7 +2222,9 @@ impl Layout {
                                 OverlayBounds {
                                     screen: seen,
                                     views,
-                                    outer,
+                                    border_outer,
+                                    skip_columns,
+                                    skip_rows,
                                 },
                                 self.go_prefix == GoPrefix::Pending,
                             );
@@ -1952,7 +2234,11 @@ impl Layout {
                     if let Some(phone_size) = *phone_size {
                         draw_phone_overlay(buffer, seen, phone_size, mine);
                     }
-                    if mine && self.go_prefix == GoPrefix::Pending && !overlay_drawn {
+                    if mine
+                        && self.go_prefix == GoPrefix::Pending
+                        && !overlay_drawn
+                        && let Some(outer) = border_outer
+                    {
                         draw_pending_go_border(buffer, views, outer);
                     }
                     continue;
@@ -2011,7 +2297,10 @@ impl Layout {
             };
             let style = Style::new().fg(moonlight::MUTE);
             buffer.set_stringn(seen.x, seen.y, &said, usize::from(seen.width), style);
-            if mine && self.go_prefix == GoPrefix::Pending {
+            if mine
+                && self.go_prefix == GoPrefix::Pending
+                && let Some(outer) = border_outer
+            {
                 draw_pending_go_border(buffer, views, outer);
             }
         }
@@ -2110,6 +2399,44 @@ fn draw_pending_go_border(buffer: &mut Buffer, views: Rect, outer: Rect) {
     );
 }
 
+fn draw_foreign_size_bar(
+    buffer: &mut Buffer,
+    bar: Rect,
+    spans: &[TabSpan<WorktreeId>],
+    foreign: ForeignSize,
+) {
+    if bar.is_empty() {
+        return;
+    }
+    let tabs_end = spans
+        .last()
+        .map_or(0, |span| span.column.saturating_add(span.columns));
+    let free = bar.width.saturating_sub(tabs_end);
+    let room = usize::from(if tabs_end > 0 {
+        free.saturating_sub(1)
+    } else {
+        free
+    });
+    let label = match foreign {
+        ForeignSize::CanTake if room >= OTHER_SIZE_BAR_HINT.width() => OTHER_SIZE_BAR_HINT,
+        ForeignSize::CanTake | ForeignSize::InTerminal if room >= OTHER_SIZE_BAR_SHORT.width() => {
+            OTHER_SIZE_BAR_SHORT
+        }
+        ForeignSize::CanTake | ForeignSize::InTerminal => return,
+    };
+    let width = u16::try_from(label.width()).expect("bar badge width fits in u16");
+    let x = bar.right() - width;
+    assert!(
+        x >= bar.x + tabs_end,
+        "size badge never covers worktree tabs"
+    );
+    let style = Style::new()
+        .fg(moonlight::INK)
+        .bg(moonlight::CYAN)
+        .add_modifier(Modifier::BOLD);
+    buffer.set_string(x, bar.y, label, style);
+}
+
 fn zoom_badge_text(outer: Rect) -> Option<(&'static str, u16)> {
     let inner = outer.width.saturating_sub(2);
     if inner > ZOOM_BADGE_HINT_COLUMNS + 1 {
@@ -2121,29 +2448,36 @@ fn zoom_badge_text(outer: Rect) -> Option<(&'static str, u16)> {
     }
 }
 
-fn zoom_badge(views: Rect, outer: Rect) -> Option<(Rect, &'static str)> {
-    let shown = outer.intersection(views);
-    if shown.is_empty() || shown.y != outer.y {
+fn zoom_badge_cropped(crop: ViewportCrop, outer_layout: Rect) -> Option<(Rect, &'static str)> {
+    let (shown, _, skip_rows) = crop.clip_rect(outer_layout)?;
+    if skip_rows > 0 {
         return None;
     }
     let (text, columns) = zoom_badge_text(shown)?;
-    let end = views.right().min(outer.right() - 1);
-    let start = end - columns;
-    let badge = Rect::new(start, outer.y, columns, 1);
-    assert!(start > shown.x, "a zoom badge leaves its border's corner");
+    let right_visible = outer_layout.right() <= crop.offset_x.saturating_add(crop.views.width);
+    let end = if right_visible {
+        shown.right() - 1
+    } else {
+        shown.right()
+    };
+    let start = end.checked_sub(columns)?;
+    if start <= shown.x {
+        return None;
+    }
+    let badge = Rect::new(start, shown.y, columns, 1);
     assert!(
-        badge.right() <= views.right(),
+        badge.right() <= crop.views.right(),
         "a zoom badge stays within the visible viewport"
     );
     Some((badge, text))
 }
 
-fn draw_zoom_badge(buffer: &mut Buffer, views: Rect, outer: Rect) {
+fn draw_zoom_badge(buffer: &mut Buffer, crop: ViewportCrop, outer_layout: Rect) {
     assert!(
-        buffer.area.union(views) == buffer.area,
+        buffer.area.union(crop.views) == buffer.area,
         "a zoom badge is drawn inside the buffer"
     );
-    let Some((badge, text)) = zoom_badge(views, outer) else {
+    let Some((badge, text)) = zoom_badge_cropped(crop, outer_layout) else {
         return;
     };
     let style = Style::new()
@@ -2155,23 +2489,23 @@ fn draw_zoom_badge(buffer: &mut Buffer, views: Rect, outer: Rect) {
 
 fn draw_view_tabs(
     buffer: &mut Buffer,
-    views: Rect,
-    outer: Rect,
+    crop: ViewportCrop,
+    outer_layout: Rect,
     tabs: &[TabSpan<ViewId>],
     agent_tab: Option<(ViewId, Harness)>,
     focused: ViewId,
     colour: Color,
 ) {
-    let start = outer
+    let start = outer_layout
         .x
         .checked_add(1)
         .expect("a view's border is a terminal column");
     for span in tabs {
-        let x = start + span.column;
-        if !views.contains(Position::new(x, outer.y)) {
+        let lx = start + span.column;
+        let Some(pos) = crop.point(lx, outer_layout.y) else {
             continue;
-        }
-        let lit = Rect::new(x, outer.y, span.columns, 1).intersection(views);
+        };
+        let lit = Rect::new(pos.x, pos.y, span.columns, 1).intersection(crop.views);
         let (name, columns) = (span.name(), usize::from(span.columns));
         let rest = |lead: &str| " ".repeat(columns.saturating_sub(lead.width() + name.width()));
         let said = if span.id == focused {
@@ -2201,11 +2535,11 @@ fn draw_view_tabs(
                 "a tab paints the columns it was given"
             );
         }
-        buffer.set_line(x, outer.y, &said, lit.width);
+        buffer.set_line(pos.x, pos.y, &said, lit.width);
         if let Some((id, harness)) = agent_tab
             && id == span.id
         {
-            buffer[(x, outer.y)]
+            buffer[(pos.x, pos.y)]
                 .set_symbol(icons::harness(harness))
                 .set_fg(moonlight::TEXT);
         }
@@ -2414,18 +2748,6 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
     }
 }
 
-fn view_rect(views: Rect, rect: Placed) -> Rect {
-    let column = views
-        .x
-        .checked_add(rect.column)
-        .expect("a view's column is a terminal column");
-    let row = views
-        .y
-        .checked_add(rect.row)
-        .expect("a view's row is a terminal row");
-    Rect::new(column, row, rect.columns, rect.rows)
-}
-
 struct Watcher {
     number: u64,
     viewer: Viewer,
@@ -2518,6 +2840,8 @@ impl Viewed {
         events: &Events,
     ) -> (Viewed, Result<(), String>) {
         let runs_in = where_on(&machine, runs_in_here).runs_in();
+        let mut layout = Layout::new(worktree, runs_in);
+        layout.viewport = Some(size.get());
         let mut viewed = Viewed {
             number,
             folder,
@@ -2528,7 +2852,7 @@ impl Viewed {
             size,
             greeting,
             runs_in_here,
-            layout: Layout::new(worktree, runs_in),
+            layout,
             watcher: None,
             watchers: 0,
             unwatched_why: None,
@@ -3430,6 +3754,11 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn foreign_size(&self) -> Option<ForeignSize> {
+        self.layout.foreign_size()
+    }
+
+    #[must_use]
     pub fn can_zoom(&self) -> bool {
         self.layout
             .laid()
@@ -3630,6 +3959,7 @@ impl Viewed {
             return;
         }
         self.size = size;
+        self.layout.viewport = Some(size.get());
         self.ask(LayoutAsked::Size(size));
     }
 
@@ -3647,10 +3977,21 @@ impl Viewed {
     }
 
     fn send_unsent(&mut self) {
-        let watcher = self.watcher.as_ref();
-        let Some((watcher, key, events)) = self.layout.take_unsent(watcher, Instant::now()) else {
+        let Some(((), key, events)) = self
+            .layout
+            .take_unsent(self.watcher.is_some().then_some(()), Instant::now())
+        else {
             return;
         };
+        let takes_size = events.iter().any(takes_size_event);
+        if takes_size && self.layout.needs_take_size() {
+            self.layout.take_size_asked = true;
+            self.ask(LayoutAsked::TakeSize);
+        }
+        let watcher = self
+            .watcher
+            .as_ref()
+            .expect("watcher present when take_unsent succeeded");
         assert!(
             watcher.showing.contains(&key),
             "a watcher shows each terminal laid out"
@@ -4538,6 +4879,7 @@ mod tests {
                 Said::Tiled(focused)
             }),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap()
@@ -4670,10 +5012,10 @@ mod tests {
                     None
                 )
                 .0,
-            None
+            Some(Position::new(3, 2))
         );
-        assert_eq!(row(&small, 1, 0, 14), "╭ p1 ────╮╭ p2");
-        assert_eq!(row(&small, 2, 0, 14), "│abcdefgh││qrs");
+        assert_eq!(row(&small, 1, 0, 14), "│abcdefgh││qrs");
+        assert_eq!(row(&small, 2, 0, 14), "│ijklmnop││yz0");
     }
 
     #[test]
@@ -4762,6 +5104,7 @@ mod tests {
                 views: vec![tab(11, Some(1)), tab(12, Some(2)), tab(13, None)],
                 shown: Some(Said::Tiled(focused)),
                 version: None,
+                owns_size: None,
                 tabs: tab_each(&[11, 12, 13]),
             })
             .unwrap()
@@ -4843,6 +5186,7 @@ mod tests {
                 }],
                 shown: Some(Said::Tiled(11)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap(),
@@ -4903,6 +5247,7 @@ mod tests {
             ],
             shown: Some(Said::Tiled(12)),
             version: None,
+            owns_size: None,
             tabs: vec![
                 luned::api::LaidTab {
                     views: vec![11, 12],
@@ -4978,6 +5323,7 @@ mod tests {
             views: vec![tab(11, Some(1)), tab(12, Some(2)), tab(13, None)],
             shown: Some(Said::Tiled(13)),
             version: None,
+            owns_size: None,
             tabs: tab_each(&[11, 12, 13]),
         });
         layout.laid_out(tabs.unwrap());
@@ -5274,6 +5620,7 @@ mod tests {
             views,
             shown,
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         };
         Heard::Laid {
@@ -5641,6 +5988,7 @@ mod tests {
             views: vec![review_view],
             shown: Some(show_response::laid::Shown::Tiled(12)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -6176,6 +6524,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 views: Vec::new(),
                 shown: None,
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             };
             Heard::Laid {
@@ -6196,6 +6545,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 views,
                 shown: Some(Said::Tiled(v)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             };
             Heard::Laid {
@@ -6302,6 +6652,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             ],
             shown: Some(Said::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: tab_each(&[11, 12]),
         };
         let fresh = Heard::Laid {
@@ -6537,6 +6888,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![phone_view, sibling],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -6653,6 +7005,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![hosted_view],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -6718,6 +7071,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![sleeping_view],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -6757,6 +7111,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             ],
             shown: Some(Said::Tiled(12)),
             version: None,
+            owns_size: None,
             tabs: tab_each(&[11, 12]),
         })
         .unwrap();
@@ -7322,6 +7677,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 shown: Some(Said::Tiled(focused)),
                 version: None,
+                owns_size: None,
                 tabs: tab_each(&[11, 12]),
             };
             Heard::Laid {
@@ -7513,6 +7869,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(Said::Tiled(13)),
                 version: None,
+                owns_size: None,
                 tabs: tab_each(&[13]),
             })
             .unwrap(),
@@ -7542,6 +7899,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: views.clone(),
             shown: Some(Said::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: vec![luned::api::LaidTab {
                 views: vec![11, 12],
                 focus: 11,
@@ -7567,6 +7925,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views,
             shown: Some(Said::Full(11)),
             version: None,
+            owns_size: None,
             tabs: vec![luned::api::LaidTab {
                 views: vec![11, 12],
                 focus: 11,
@@ -7613,6 +7972,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 views: vec![view(11, (0, 0, 24, 6), Some(1))],
                 shown: Some(Said::Tiled(11)),
                 version: None,
+                owns_size: None,
                 tabs: vec![luned::api::LaidTab {
                     views: vec![11],
                     focus: 11,
@@ -7638,6 +7998,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 shown: Some(Said::Tiled(11)),
                 version: None,
+                owns_size: None,
                 tabs: vec![luned::api::LaidTab {
                     views: vec![11, 12],
                     focus: 11,
@@ -7669,6 +8030,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 shown: Some(show_response::laid::Shown::Tiled(focused)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -7711,6 +8073,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views,
             shown: Some(Said::Full(11)),
             version: None,
+            owns_size: None,
             tabs: vec![
                 luned::api::LaidTab {
                     views: vec![11, 12],
@@ -7768,6 +8131,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 shown: Some(Said::Full(11)),
                 version: None,
+                owns_size: None,
                 tabs: vec![luned::api::LaidTab {
                     views: vec![11, 12],
                     focus: 11,
@@ -7857,6 +8221,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 views: vec![view(11, (0, 0, 24, 6), Some(1))],
                 shown: Some(Said::Tiled(11)),
                 version: None,
+                owns_size: None,
                 tabs: vec![luned::api::LaidTab {
                     views: vec![11],
                     focus: 11,
@@ -7888,6 +8253,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 shown: Some(Said::Tiled(11)),
                 version: None,
+                owns_size: None,
                 tabs: vec![luned::api::LaidTab {
                     views: vec![11, 12],
                     focus: 11,
@@ -7925,6 +8291,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 shown: Some(Said::Full(11)),
                 version: None,
+                owns_size: None,
                 tabs: vec![luned::api::LaidTab {
                     views: vec![11, 12],
                     focus: 11,
@@ -7955,6 +8322,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 ],
                 shown: Some(Said::Tiled(11)),
                 version: None,
+                owns_size: None,
                 tabs: vec![luned::api::LaidTab {
                     views: vec![11, 12],
                     focus: 11,
@@ -7970,5 +8338,249 @@ diff --git a/src/lib.rs b/src/lib.rs
             Some("no pane to the left or right to resize")
         );
         assert_eq!(viewed.stretch_pane(Towards::Down, Growth::Grow), None);
+    }
+
+    #[test]
+    fn cropped_layout_keeps_cursor_in_sight_and_maps_clicks_selection_and_links() {
+        let mut layout = Layout::new(worktree(1), None);
+        let said = show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 40,
+                rows: 12,
+            }),
+            views: vec![view(11, (0, 0, 40, 12), Some(1))],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+            owns_size: Some(false),
+            tabs: Vec::new(),
+        };
+        layout.laid_out(Laid::heard(said).unwrap());
+        let rows: Vec<String> = (0..10)
+            .map(|row| {
+                if row == 8 {
+                    format!("{:<38}", "01234567890123456789https://example.io")
+                } else {
+                    format!("{:<38}", format!("row{row:02}-0123456789abcdefghijklmnop"))
+                }
+            })
+            .collect();
+        let row_refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let cursor_at = Cursor {
+            row: 8,
+            column: 32,
+            shape: CursorShape::Block,
+            blinking: false,
+        };
+        let frame = whole(1, &row_refs, Some(cursor_at));
+        layout.framed(frame).unwrap();
+
+        let area = Rect::new(0, 0, 22, 6);
+        let mut buffer = Buffer::empty(area);
+        let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
+        let cursor = cursor.expect("cropped layout keeps focused cursor in sight");
+        assert!(Rect::new(0, 1, 22, 5).contains(cursor), "{cursor:?}");
+
+        let bar = row(&buffer, 0, 0, 22);
+        assert!(bar.contains("other size"), "{bar}");
+        moonlight::assert_buffer_contrast(&buffer, "cropped foreign layout");
+
+        let crop = layout.viewport_crop(None);
+        assert!(crop.offset_x > 0 && crop.offset_y > 0, "{crop:?}");
+        let expected_cursor = Position::new(
+            (1 + 32) - crop.offset_x,
+            TAB_BAR_ROWS + ((1 + 8) - crop.offset_y),
+        );
+        assert_eq!(cursor, expected_cursor);
+
+        let url_col = 20u16;
+        let url_row = 8u16;
+        let url_spot = Spot {
+            column: (1 + url_col) - crop.offset_x,
+            row: TAB_BAR_ROWS + ((1 + url_row) - crop.offset_y),
+        };
+        let pointed = layout
+            .pointed(url_spot)
+            .expect("link resolves at cropped cell");
+        assert_eq!(pointed.from.row, url_row);
+        assert_eq!(pointed.from.column, url_col);
+
+        layout.select_from(url_spot);
+        let copied = layout.selected().expect("clicking cropped link copies it");
+        assert_eq!(&*copied, "https://example.io");
+
+        let drag_start = Spot {
+            column: (1 + 20) - crop.offset_x,
+            row: TAB_BAR_ROWS + ((1 + 8) - crop.offset_y),
+        };
+        let drag_end = Spot {
+            column: (1 + 24) - crop.offset_x,
+            row: TAB_BAR_ROWS + ((1 + 8) - crop.offset_y),
+        };
+        assert!(layout.selects(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            drag_start,
+        ));
+        layout.select_from(drag_start);
+        layout.select_to(drag_end);
+        let excerpt = layout.selected().expect("drag selection copies exact text");
+        assert_eq!(&*excerpt, "https");
+
+        let lines_data = lines(&row_refs);
+        let tracking_frame = Frame::new(
+            key(1),
+            frames::Size {
+                columns: side(38),
+                rows: side(10),
+            },
+            Rows::Whole(lines_data),
+            Some(cursor_at),
+            true,
+        )
+        .unwrap();
+        layout.framed(tracking_frame).unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            layout.moused(click, url_spot, area.width),
+            Moused::Sent(
+                key(1),
+                api::Mouse {
+                    modifiers: Some(api::Modifiers::default()),
+                    column: u32::from(url_col),
+                    row: u32::from(url_row),
+                    does: Some(api::mouse::Does::Press(api::Button::Left.into())),
+                },
+            )
+        );
+    }
+
+    #[test]
+    fn larger_window_leaves_extra_space_empty_and_ignores_clicks_and_links_there() {
+        let mut layout = Layout::new(worktree(1), None);
+        let said = show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 20,
+                rows: 4,
+            }),
+            views: vec![view(11, (0, 0, 20, 4), Some(1))],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+            owns_size: Some(false),
+            tabs: Vec::new(),
+        };
+        layout.laid_out(Laid::heard(said).unwrap());
+        let frame = whole(
+            1,
+            &["https://example.io", "second line here  "],
+            Some(Cursor {
+                row: 0,
+                column: 3,
+                shape: CursorShape::Block,
+                blinking: false,
+            }),
+        );
+        layout.framed(frame).unwrap();
+
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buffer = Buffer::empty(area);
+        let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
+        assert_eq!(cursor, Some(Position::new(4, 2)));
+        assert_eq!(row(&buffer, 2, 20, 40), " ".repeat(20));
+        assert_eq!(row(&buffer, 6, 0, 40), " ".repeat(40));
+        assert!(row(&buffer, 0, 0, 40).contains("other size · type to take"));
+
+        let empty_right = Spot { column: 25, row: 2 };
+        let empty_below = Spot { column: 5, row: 7 };
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        for spot in [empty_right, empty_below] {
+            assert!(!layout.selects(click, spot));
+            assert_eq!(layout.pointed(spot), None);
+            assert_eq!(layout.moused(click, spot, area.width), Moused::Nothing);
+        }
+
+        let inside = Spot { column: 2, row: 2 };
+        assert!(layout.selects(click, inside));
+        assert!(layout.pointed(inside).is_some());
+    }
+
+    #[test]
+    fn only_typing_or_pasting_takes_size_and_legacy_or_inner_clients_never_ask() {
+        let mut layout = Layout::new(worktree(1), None);
+        let make_laid = |owns_size| {
+            Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 20,
+                    rows: 4,
+                }),
+                views: vec![view(11, (0, 0, 20, 4), Some(1))],
+                shown: Some(show_response::laid::Shown::Tiled(11)),
+                version: None,
+                owns_size,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        layout.laid_out(make_laid(None));
+        assert_eq!(layout.foreign_size(), None);
+        assert!(!layout.needs_take_size());
+
+        layout.laid_out(make_laid(Some(true)));
+        assert_eq!(layout.foreign_size(), None);
+        assert!(!layout.needs_take_size());
+
+        layout.laid_out(make_laid(Some(false)));
+        assert_eq!(layout.foreign_size(), Some(ForeignSize::CanTake));
+        assert!(layout.needs_take_size());
+
+        let mut inner = Layout::new(worktree(1), Some(key(1)));
+        inner.laid_out(make_laid(Some(false)));
+        assert_eq!(inner.foreign_size(), Some(ForeignSize::InTerminal));
+        assert!(!inner.needs_take_size());
+
+        let press_a = key_said(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap();
+        let release_a = key_said(&KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ))
+        .unwrap();
+        let modifier_only = key_said(&KeyEvent::new(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+        ))
+        .unwrap();
+        assert!(takes_size_event(&typed::Event::Key(press_a)));
+        assert!(takes_size_event(&typed::Event::Paste(api::Paste {
+            text: "hi".to_owned(),
+        })));
+        assert!(!takes_size_event(&typed::Event::Key(release_a)));
+        assert!(!takes_size_event(&typed::Event::Key(modifier_only)));
+        assert!(!takes_size_event(&typed::Event::Focus(api::Focus {
+            focused: true,
+        })));
+        assert!(!takes_size_event(&typed::Event::Scroll(api::Scroll {
+            back: 3,
+        })));
+        assert!(!takes_size_event(&typed::Event::Mouse(
+            api::Mouse::default()
+        )));
     }
 }

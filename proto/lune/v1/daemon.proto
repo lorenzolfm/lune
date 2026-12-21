@@ -1419,6 +1419,7 @@ message ShowRequest {
     google.protobuf.Empty findings = 18;
     google.protobuf.Empty dashboard = 19;
     OpenIn open_in = 20;
+    google.protobuf.Empty take_size = 21;
   }
   fixed64 asked = 16;
   reserved 13 to 15;
@@ -1430,6 +1431,7 @@ message ShowRequest {
     TerminalKey runs_in = 3;
     bool again = 4;
     On on = 5;
+    optional fixed64 machine = 6;
   }
 
   message Size {
@@ -1564,6 +1566,7 @@ message ShowResponse {
     }
     Version version = 7;
     repeated LaidTab tabs = 8;
+    optional bool owns_size = 9;
     reserved 6;
     reserved "tabbed";
   }

@@ -8336,6 +8336,7 @@ impl App {
             wall,
         );
         snapshot.zoomed = self.viewed().is_some_and(Viewed::zoomed);
+        snapshot.foreign_size = self.viewed().and_then(Viewed::foreign_size);
         snapshot.update = self.updates.mark();
         snapshot.talk = self.hands_free.talk.mark();
         if let Machine::Remote(destination) = target.machine() {
@@ -19942,6 +19943,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -22163,6 +22165,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -24450,6 +24453,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 ],
                 shown: Some(show_response::laid::Shown::Tiled(98)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -24512,6 +24516,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             views,
             shown: Some(show_response::laid::Shown::Tiled(focused)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap()
@@ -25360,6 +25365,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -27639,6 +27645,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(9)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap()
@@ -27946,6 +27953,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ],
             shown: Some(show_response::laid::Shown::Tiled(10)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -28040,6 +28048,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -28273,6 +28282,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();
@@ -30438,6 +30448,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -30835,6 +30846,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31101,6 +31113,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31339,6 +31352,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31515,6 +31529,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31784,6 +31799,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -31972,6 +31988,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -32293,6 +32310,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -32571,6 +32589,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -32710,6 +32729,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(view_id)),
                 version: None,
+                owns_size: None,
                 tabs: Vec::new(),
             })
             .unwrap()
@@ -33270,6 +33290,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![view_of(1, 0, 1), view_of(2, 40, 2)],
             shown: Some(luned::api::show_response::laid::Shown::Full(1)),
             version: None,
+            owns_size: None,
             tabs: vec![luned::api::LaidTab {
                 views: vec![1, 2],
                 focus: 1,
@@ -33568,6 +33589,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             }],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            owns_size: None,
             tabs: Vec::new(),
         })
         .unwrap();

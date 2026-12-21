@@ -1392,6 +1392,87 @@ fn the_phone_holds_a_terminal_s_size_over_a_bridge_and_restores_it_when_unshown(
 }
 
 #[test]
+fn phone_hold_goes_before_owner_and_restores_to_the_size_the_layout_has_then() {
+    use luned::api::show_request;
+    let owned = Owned::new();
+    let worktree = crate::layouts::worktree_in_home(&owned);
+    let mut first = crate::layouts::Shown::new(&owned, worktree, 100, 30);
+    let view_id = first.open_running(&["sleep", "600"]);
+    let initial = first.until("desktop knows terminal key", |laid| {
+        view_mux_id(laid, view_id).is_some()
+    });
+    let mux_id = view_mux_id(&initial, view_id).unwrap();
+    eventually("terminal settles to first owner", || {
+        (mux_size(&owned, mux_id) == Some((98, 28))).then_some(())
+    });
+
+    let mut second = crate::layouts::Shown::new(&owned, worktree, 70, 22);
+    second.until("second sees first owner size", |laid| {
+        laid.size
+            == Some(show_request::Size {
+                columns: 100,
+                rows: 30,
+            })
+    });
+
+    let phone = Phone::of(&owned.host);
+    let model = phone.sees("phone sees live terminal", |model| {
+        worktree_of(model, worktree).is_some_and(|it| {
+            it.views
+                .iter()
+                .any(|v| v.id == view_id && matches!(v.found, Found::Key { .. }))
+        })
+    });
+    let key = match &worktree_of(&model, worktree)
+        .unwrap()
+        .views
+        .iter()
+        .find(|v| v.id == view_id)
+        .unwrap()
+        .found
+    {
+        Found::Key { key } => key.clone(),
+        other => panic!("expected live terminal key, got {other:?}"),
+    };
+
+    let patience = Patience::begun();
+    let phone_size = TerminalSize::of(40, 18).unwrap();
+    let hold = phone.core.hold_size(None, &key, &phone_size);
+    assert_eq!(
+        phone.block_on(patience.awaited("phone hold starts", hold.started())),
+        HoldStart::Held
+    );
+    eventually("phone hold overrides desktop owner size", || {
+        (mux_size(&owned, mux_id) == Some((40, 18))).then_some(())
+    });
+
+    second.ask(show_request::Event::TakeSize(()));
+    second.until(
+        "second takes layout ownership while phone holds terminal",
+        |laid| {
+            laid.size
+                == Some(show_request::Size {
+                    columns: 70,
+                    rows: 22,
+                })
+                && laid.owns_size == Some(true)
+        },
+    );
+    assert_eq!(
+        mux_size(&owned, mux_id),
+        Some((40, 18)),
+        "phone hold stays ahead of the new owner"
+    );
+
+    drop((first, second));
+    hold.release();
+    eventually(
+        "releasing phone hold restores to the layout's current owner size even after owner left",
+        || (mux_size(&owned, mux_id) == Some((68, 20))).then_some(()),
+    );
+}
+
+#[test]
 fn phone_chat_keeps_each_agent_and_its_session_across_the_bridge() {
     let here = Host::new();
     let far = Host::new();

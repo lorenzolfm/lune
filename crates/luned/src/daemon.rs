@@ -2494,6 +2494,7 @@ impl Daemon for Host {
             runs_in,
             again,
             on,
+            machine,
         } = hello;
         if on.is_some() && runs_in.is_some() {
             return Err(InvalidRequest::new(RUNS_IN_ON).into());
@@ -2505,6 +2506,7 @@ impl Daemon for Host {
                 runs_in: None,
                 again,
                 on: None,
+                machine: Some(machine.unwrap_or_else(|| MachineId::told(self.machine))),
             };
             let first = ShowRequest {
                 event: Some(Event::Hello(hello)),
@@ -2518,6 +2520,10 @@ impl Daemon for Host {
             };
             return Ok(Response::new(self.counted(held)));
         }
+        let client_machine = match machine {
+            None => self.machine,
+            Some(id) => MachineId::of(id),
+        };
         let asked_number = crate::AskNumber::of(asked);
         let worktree = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
@@ -2535,6 +2541,7 @@ impl Daemon for Host {
                 worktree,
                 size,
                 runs_in,
+                machine: client_machine,
                 again,
                 asked_number,
                 out,

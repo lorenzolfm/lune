@@ -220,6 +220,7 @@ pub struct Laid {
     size: Size,
     shown: Option<Showing>,
     version: Option<api::Version>,
+    owns_size: Option<bool>,
 }
 
 impl Laid {
@@ -236,6 +237,11 @@ impl Laid {
     #[must_use]
     pub fn version(&self) -> Option<api::Version> {
         self.version
+    }
+
+    #[must_use]
+    pub fn owns_size(&self) -> Option<bool> {
+        self.owns_size
     }
 
     #[must_use]
@@ -352,6 +358,7 @@ impl Laid {
             ));
         }
         let version = laid.version;
+        let owns_size = laid.owns_size;
         let said_tabs = laid.tabs;
         let mut before = laid
             .views
@@ -365,6 +372,7 @@ impl Laid {
                     size,
                     shown: None,
                     version,
+                    owns_size,
                 });
             }
             None => return Err("a layout of terminals focuses none".to_owned()),
@@ -415,6 +423,7 @@ impl Laid {
                 tab,
             }),
             version,
+            owns_size,
         })
     }
 }
@@ -602,6 +611,7 @@ pub enum LayoutAsked {
     Fullscreen,
     Arrange(Arranged),
     TakeBack(ViewId),
+    TakeSize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,6 +680,7 @@ impl Outgoing {
                     LayoutAsked::Fullscreen => Event::Fullscreen(()),
                     LayoutAsked::Arrange(arranged) => Event::Arrange(arranged.to_api().into()),
                     LayoutAsked::TakeBack(view) => Event::TakeBack(view.get()),
+                    LayoutAsked::TakeSize => Event::TakeSize(()),
                 };
                 (None, event)
             }
@@ -843,6 +854,7 @@ pub fn show<Told: FnMut(Heard) + Send + 'static>(
         runs_in,
         again,
         on,
+        machine: None,
     };
     drop(tasks::shared().spawn(async move {
         let mut told_aside = |heard| tokio::task::block_in_place(|| told(heard));
@@ -1011,6 +1023,7 @@ mod tests {
             shown,
             version: None,
             tabs: Vec::new(),
+            owns_size: None,
         }
     }
 
@@ -1314,6 +1327,25 @@ mod tests {
         let word = Outgoing::Layout(LayoutAsked::TakeBack(ViewId::of(7).unwrap())).said();
         assert_eq!(word.event, Some(show_request::Event::TakeBack(7)));
         assert_eq!(word.asked, 0);
+
+        let take_size = Outgoing::Layout(LayoutAsked::TakeSize).said();
+        assert_eq!(take_size.event, Some(show_request::Event::TakeSize(())));
+        assert_eq!(take_size.asked, 0);
+
+        let unowned = Laid::heard(show_response::Laid {
+            owns_size: Some(false),
+            ..laid(Vec::new(), None)
+        })
+        .unwrap();
+        assert_eq!(unowned.owns_size(), Some(false));
+        let owned = Laid::heard(show_response::Laid {
+            owns_size: Some(true),
+            ..laid(halves(), Some(tiled(1)))
+        })
+        .unwrap();
+        assert_eq!(owned.owns_size(), Some(true));
+        let legacy = Laid::heard(laid(halves(), Some(tiled(1)))).unwrap();
+        assert_eq!(legacy.owns_size(), None);
     }
 
     #[test]
