@@ -38,6 +38,8 @@ pub const ROWS: u16 = 1;
 
 const MOON: &str = "☾";
 const AWAY: &str = "☾ AWAY";
+const ZOOM_LABEL: &str = "ZOOM";
+const ZOOM_HINT_LABEL: &str = "ZOOM (Ctrl+w z)";
 const PILL_LEFT: &str = "\u{e0b6}";
 const PILL_RIGHT: &str = "\u{e0b4}";
 const NEW_DOT: &str = "•";
@@ -62,6 +64,7 @@ const _: () = assert!(WARN_PERMILLE < HIGH_PERMILLE);
 const _: () = assert!(HIGH_PERMILLE <= 1000);
 const _: () = assert!(MIN_RULE_GAP >= 3);
 const _: () = assert!(VIEW_LABEL_SOFT_MIN >= 4);
+const _: () = assert!(ZOOM_LABEL.len() < ZOOM_HINT_LABEL.len());
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CollapsedTallies {
@@ -481,6 +484,7 @@ const _: () = {
         assert!(tier as u8 == expected);
         expected += 1;
         assert!(tier.show_lock_hint());
+        assert!(tier.show_zoom_hint());
         assert!(tier.show_view());
         assert!(tier.show_pr());
         assert!(tier.show_issue());
@@ -511,9 +515,11 @@ const _: () = {
         index += 1;
     }
     assert!(FitTier::NoContext.show_lock_hint());
+    assert!(FitTier::NoContext.show_zoom_hint());
     assert!(FitTier::NoContext.show_talk_word());
     assert!(!FitTier::NoContext.show_context());
     assert!(!FitTier::Minimal.show_lock_hint());
+    assert!(!FitTier::Minimal.show_zoom_hint());
     assert!(!FitTier::Minimal.show_talk_word());
     assert!(!FitTier::Minimal.show_issue());
     assert!(!FitTier::Minimal.show_view());
@@ -641,15 +647,13 @@ pub fn draw(
             (true, _) if width >= AWAY.width() => (AWAY, luneta_style(snapshot)),
             (true, _) if width >= "AWAY".width() => ("AWAY", luneta_style(snapshot)),
             (true, _) => ("!", luneta_style(snapshot)),
-            (false, true) if width >= "ZOOM".width() => (
-                "ZOOM",
-                Style::new()
-                    .fg(moonlight::INK)
-                    .bg(moonlight::YELLOW)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            (false, true) if width >= ZOOM_LABEL.width() => (ZOOM_LABEL, zoom_style()),
             (false, _) => (MOON, luneta_style(snapshot)),
         };
+        assert!(
+            minimal.width() <= width,
+            "minimal status bar fallback fits within area width"
+        );
         let pad = pad.min(width - minimal.width());
         buffer.set_stringn(
             area.x + u16::try_from(pad).unwrap_or(0),
@@ -877,17 +881,19 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
     }
 }
 
-fn zoom_pill(hint: bool) -> [Span<'static>; 3] {
-    let colour = moonlight::YELLOW;
-    let cap = Style::new().fg(colour);
-    let inside = Style::new()
+fn zoom_style() -> Style {
+    Style::new()
         .fg(moonlight::INK)
-        .bg(colour)
-        .add_modifier(Modifier::BOLD);
-    let label = if hint { "ZOOM (Ctrl+w z)" } else { "ZOOM" };
+        .bg(moonlight::YELLOW)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn zoom_pill(hint: bool) -> [Span<'static>; 3] {
+    let cap = Style::new().fg(moonlight::YELLOW);
+    let label = if hint { ZOOM_HINT_LABEL } else { ZOOM_LABEL };
     [
         Span::styled(PILL_LEFT, cap),
-        Span::styled(label, inside),
+        Span::styled(label, zoom_style()),
         Span::styled(PILL_RIGHT, cap),
     ]
 }

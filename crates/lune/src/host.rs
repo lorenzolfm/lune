@@ -9524,11 +9524,16 @@ impl App {
         now: SystemTime,
         change: impl FnOnce(&mut Viewed) -> Option<&'static str>,
     ) {
-        if self.pane.is_sidebar() {
-            self.enter_normal(now);
-        }
-        if let Some(Some(notice)) = self.pane.with_viewed_mut(change) {
-            self.sidebar.notify(Level::Info, notice.to_owned());
+        match self.pane.with_viewed_mut(change) {
+            Some(None) => {
+                if self.pane.is_sidebar() {
+                    self.enter_normal(now);
+                }
+            }
+            Some(Some(notice)) => {
+                self.sidebar.notify(Level::Info, notice.to_owned());
+            }
+            None => {}
         }
     }
 
@@ -9593,12 +9598,12 @@ impl App {
                 None => menu::Context::of_machine(Machine::Local, Origin::Views),
             },
         };
-        let (multi_pane, zoomed) = self.viewed().map_or((false, false), |viewed| {
-            (viewed.can_zoom(), viewed.zoomed())
-        });
+        let pane_layout = self
+            .viewed()
+            .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
         context
             .with_hands_free(self.hands_free.talk.on())
-            .with_pane_layout(multi_pane, zoomed)
+            .with_pane_layout(pane_layout)
     }
 
     fn palette(&self) -> Palette {
@@ -32122,6 +32127,25 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(!app.status_bar_snapshot(now.system).zoomed);
         assert!(!app.context().fits(crate::actions::Action::ZoomPane));
 
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            "rejected pane notice keeps sidebar focus"
+        );
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Info);
+        assert_eq!(newest.text(), "cannot zoom a single pane");
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
         press_key(
             &mut app,
@@ -32215,6 +32239,21 @@ diff --git a/src/lib.rs b/src/lib.rs
         let newest = app.sidebar.notices().toasts().next().unwrap();
         assert_eq!(newest.level(), Level::Info);
         assert_eq!(newest.text(), "unzoom first to swap panes");
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Normal),
+            "accepted pane action from sidebar enters Normal on the session"
+        );
     }
 
     #[test]
