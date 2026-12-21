@@ -55,33 +55,35 @@ use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
     ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
     CloseForwardRequest, CloseForwardResponse, ControlFlowRequest, CreateIssueRequest,
-    DraftIssueRequest, DraftIssueResponse, DumpTerminalRequest, DumpTerminalResponse,
-    FileIssueRequest, FileIssueResponse, FlowStateResponse, FocusViewRequest, FramesRequest,
-    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
-    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
-    InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest,
-    JournalResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
-    KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
-    ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListForwardsRequest,
-    ListForwardsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
-    ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
-    ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSessionsRequest, ListSessionsResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
-    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
-    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
-    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
-    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SearchSessionsRequest, SearchSessionsResponse,
-    SendInputRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse,
-    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
-    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
-    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    CreatePullRequestRequest, CreatePullRequestResponse, DraftIssueRequest, DraftIssueResponse,
+    DraftSourceControlRequest, DraftSourceControlResponse, DumpTerminalRequest,
+    DumpTerminalResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FocusViewRequest,
+    FramesRequest, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
+    GitStageRequest, GitStageResponse, GitStatusRequest, GitStatusResponse, HardwareRequest,
+    HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse, InspectPullAckRequest,
+    InspectPullAckResponse, InspectReviewPostRequest, InspectReviewPostResponse,
+    IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest, JournalResponse,
+    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
+    ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
+    ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
+    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse,
+    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
+    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
+    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
+    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
+    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
+    SearchSessionsResponse, SendInputRequest, SetFlowLimitsRequest, SetFlowLimitsResponse,
+    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -102,6 +104,7 @@ use crate::prunes::{self, Lunes, Occupied};
 use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
 use crate::sayings::ToSay;
+use crate::source_control::{self, DraftKind, Uncreated};
 use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
@@ -1628,6 +1631,205 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let answer = late(move || Ok::<_, Unfiled>(creation.create()?.answer()));
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    async fn git_status(
+        &self,
+        request: Request<GitStatusRequest>,
+    ) -> Result<Response<GitStatusResponse>, Status> {
+        let GitStatusRequest { on, dir } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .git_status(source_control::status_request(None, &dir))
+                .await;
+        }
+        let status = blocking(move || source_control::status_at(&dir))
+            .await?
+            .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(status.to_api()))
+    }
+
+    async fn git_stage(
+        &self,
+        request: Request<GitStageRequest>,
+    ) -> Result<Response<GitStageResponse>, Status> {
+        let GitStageRequest {
+            on,
+            dir,
+            paths,
+            all,
+            unstage,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .git_stage(source_control::stage_request(
+                    None, &dir, paths, all, unstage,
+                ))
+                .await;
+        }
+        let git_refresher = self.git_refresher.clone();
+        let files = blocking(move || {
+            let files = source_control::stage_at(&dir, &paths, all, unstage)?;
+            let _ = git_refresher.refresh(&dir);
+            Ok::<_, String>(files)
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(GitStageResponse {
+            files: files
+                .iter()
+                .map(source_control::FileStatus::to_api)
+                .collect(),
+        }))
+    }
+
+    type GitCommitStream = Counted<Result<GitCommitResponse, Status>>;
+
+    async fn git_commit(
+        &self,
+        request: Request<GitCommitRequest>,
+    ) -> Result<Response<Self::GitCommitStream>, Status> {
+        let GitCommitRequest {
+            on,
+            dir,
+            message,
+            amend,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .git_commit(source_control::commit_request(None, &dir, message, amend))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let git_refresher = self.git_refresher.clone();
+        let answer = late(move || {
+            let committed = source_control::commit_at(&dir, &message, amend)
+                .map_err(PreconditionFailed::new)?;
+            let _ = git_refresher.refresh(&dir);
+            Ok::<_, PreconditionFailed>(committed.to_api())
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type GitPushStream = Counted<Result<GitPushResponse, Status>>;
+
+    async fn git_push(
+        &self,
+        request: Request<GitPushRequest>,
+    ) -> Result<Response<Self::GitPushStream>, Status> {
+        let GitPushRequest {
+            on,
+            dir,
+            force_with_lease,
+            expected_head,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .git_push(source_control::push_request(
+                    None,
+                    &dir,
+                    force_with_lease,
+                    expected_head,
+                ))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let git_refresher = self.git_refresher.clone();
+        let answer = late(move || {
+            let outcome = source_control::push_at(&dir, force_with_lease, expected_head.as_deref())
+                .map_err(PreconditionFailed::new)?;
+            if matches!(outcome, source_control::PushOutcome::Pushed { .. }) {
+                let _ = git_refresher.refresh(&dir);
+                source_control::invalidate_github_repo(&dir);
+            }
+            Ok::<_, PreconditionFailed>(outcome.to_api())
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type CreatePullRequestStream = Counted<Result<CreatePullRequestResponse, Status>>;
+
+    async fn create_pull_request(
+        &self,
+        request: Request<CreatePullRequestRequest>,
+    ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+        let CreatePullRequestRequest {
+            on,
+            dir,
+            title,
+            body,
+            base,
+            draft,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .create_pull_request(source_control::create_pr_request(
+                    None, &dir, title, body, base, draft,
+                ))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let git_refresher = self.git_refresher.clone();
+        let answer = late(move || {
+            let created = source_control::create_pull_request_at(
+                &dir,
+                &title,
+                &body,
+                base.as_deref(),
+                draft,
+            )?;
+            let _ = git_refresher.refresh(&dir);
+            source_control::invalidate_github_repo(&dir);
+            Ok::<_, Uncreated>(created.to_api())
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type DraftSourceControlStream = Counted<Result<DraftSourceControlResponse, Status>>;
+
+    async fn draft_source_control(
+        &self,
+        request: Request<DraftSourceControlRequest>,
+    ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+        let DraftSourceControlRequest {
+            on,
+            dir,
+            kind,
+            harness,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        let kind = DraftKind::of_api(kind).map_err(InvalidRequest::new)?;
+        let harness =
+            Harness::said(harness).map_err(|why| InvalidRequest::new(format!("harness: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .draft_source_control(source_control::draft_request(
+                    None,
+                    &dir,
+                    kind,
+                    Some(harness),
+                ))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late_cancellable(move |wanted| {
+            let drafted = source_control::draft_while(&dir, kind, harness, wanted)?;
+            Some(
+                drafted
+                    .map(|text| text.to_api())
+                    .map_err(PreconditionFailed::new),
+            )
+        });
         Ok(Response::new(self.counted(answer)))
     }
 

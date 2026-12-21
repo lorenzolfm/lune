@@ -2144,6 +2144,7 @@ impl Chain {
             | Offer::PastReviews
             | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
+            | Offer::SourceControl(..)
             | Offer::Dashboard(_)
             | Offer::Section(_)
             | Offer::ToggleMotion
@@ -2513,6 +2514,13 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceControlIntent {
+    Commit,
+    Push,
+    CreatePull,
+}
+
 enum Offer<'t> {
     SearchSkills(SkillsIn<'t>),
     Skill(OpenPlace<'t>, NameRef<'static>),
@@ -2528,6 +2536,7 @@ enum Offer<'t> {
     PastReviews,
     ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
+    SourceControl(WorktreeId, SourceControlIntent),
     Dashboard(Option<WorktreeId>),
     Section(Showing),
     ToggleMotion,
@@ -3289,6 +3298,18 @@ impl Context {
             Action::Forward => Offer::Forward,
             Action::Update => Offer::Update,
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
+            Action::Commit => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::Commit,
+            ),
+            Action::Push => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::Push,
+            ),
+            Action::CreatePull => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::CreatePull,
+            ),
             Action::OpenPull => {
                 self.worktree_row()?;
                 Offer::OpenPull(self.pull_request())
@@ -4009,6 +4030,11 @@ pub enum Done {
     DiffPanel {
         on: Machine,
         worktree: WorktreeId,
+    },
+    SourceControl {
+        on: Machine,
+        worktree: WorktreeId,
+        intent: SourceControlIntent,
     },
     Dashboard {
         on: Machine,
@@ -5147,6 +5173,11 @@ impl InteractiveMenu {
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
+            }),
+            Offer::SourceControl(worktree, intent) => InteractiveDid::Closed(Done::SourceControl {
+                on: context.machine().clone(),
+                worktree,
+                intent,
             }),
             Offer::Arrange(worktree, view, arranged) => InteractiveDid::Closed(Done::Arrange {
                 on: context.machine().clone(),

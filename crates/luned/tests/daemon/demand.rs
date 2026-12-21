@@ -1596,6 +1596,58 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in rebases no branch"))
     }
 
+    async fn git_status(
+        &self,
+        _: Request<api::GitStatusRequest>,
+    ) -> Result<Response<api::GitStatusResponse>, Status> {
+        Err(Status::unimplemented("a stand-in reads no git status"))
+    }
+
+    async fn git_stage(
+        &self,
+        _: Request<api::GitStageRequest>,
+    ) -> Result<Response<api::GitStageResponse>, Status> {
+        Err(Status::unimplemented("a stand-in stages no files"))
+    }
+
+    type GitCommitStream = tokio_stream::Empty<Result<api::GitCommitResponse, Status>>;
+
+    async fn git_commit(
+        &self,
+        _: Request<api::GitCommitRequest>,
+    ) -> Result<Response<Self::GitCommitStream>, Status> {
+        Err(Status::unimplemented("a stand-in makes no commits"))
+    }
+
+    type GitPushStream = tokio_stream::Empty<Result<api::GitPushResponse, Status>>;
+
+    async fn git_push(
+        &self,
+        _: Request<api::GitPushRequest>,
+    ) -> Result<Response<Self::GitPushStream>, Status> {
+        Err(Status::unimplemented("a stand-in pushes no branch"))
+    }
+
+    type CreatePullRequestStream =
+        tokio_stream::Empty<Result<api::CreatePullRequestResponse, Status>>;
+
+    async fn create_pull_request(
+        &self,
+        _: Request<api::CreatePullRequestRequest>,
+    ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+        Err(Status::unimplemented("a stand-in opens no pull request"))
+    }
+
+    type DraftSourceControlStream =
+        tokio_stream::Empty<Result<api::DraftSourceControlResponse, Status>>;
+
+    async fn draft_source_control(
+        &self,
+        _: Request<api::DraftSourceControlRequest>,
+    ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+        Err(Status::unimplemented("a stand-in drafts nothing"))
+    }
+
     type KeepImageStream = tokio_stream::Empty<Result<KeepImageResponse, Status>>;
 
     async fn keep_image(

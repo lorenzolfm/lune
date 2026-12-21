@@ -101,6 +101,12 @@ service Daemon {
   rpc RemoveAutomation(RemoveAutomationRequest) returns (RemoveAutomationResponse);
   rpc RunAutomationNow(RunAutomationNowRequest) returns (RunAutomationNowResponse);
   rpc ListAutomationRuns(ListAutomationRunsRequest) returns (ListAutomationRunsResponse);
+  rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
+  rpc GitStage(GitStageRequest) returns (GitStageResponse);
+  rpc GitCommit(GitCommitRequest) returns (stream GitCommitResponse);
+  rpc GitPush(GitPushRequest) returns (stream GitPushResponse);
+  rpc CreatePullRequest(CreatePullRequestRequest) returns (stream CreatePullRequestResponse);
+  rpc DraftSourceControl(DraftSourceControlRequest) returns (stream DraftSourceControlResponse);
 }
 
 message On {
@@ -2841,6 +2847,112 @@ message SavedReviewEntry {
 
 message ListSavedReviewsResponse {
   repeated SavedReviewEntry reviews = 1;
+}
+
+message GitFileStatus {
+  string path = 1;
+  bool staged = 2;
+  bool unstaged = 3;
+  bool untracked = 4;
+  string status = 5;
+}
+
+message GitStatusRequest {
+  On on = 1;
+  string dir = 2;
+}
+
+message GitStatusResponse {
+  optional string branch = 1;
+  optional string base_branch = 2;
+  uint32 ahead = 3;
+  uint32 behind = 4;
+  repeated GitFileStatus files = 5;
+  optional string in_progress = 6;
+  bool has_upstream = 7;
+}
+
+message GitStageRequest {
+  On on = 1;
+  string dir = 2;
+  repeated string paths = 3;
+  bool all = 4;
+  bool unstage = 5;
+}
+
+message GitStageResponse {
+  repeated GitFileStatus files = 1;
+}
+
+message GitCommitRequest {
+  On on = 1;
+  string dir = 2;
+  string message = 3;
+  bool amend = 4;
+}
+
+message GitCommitResponse {
+  string oid = 1;
+  string summary = 2;
+}
+
+message GitPushRequest {
+  On on = 1;
+  string dir = 2;
+  bool force_with_lease = 3;
+  optional string expected_head = 4;
+}
+
+message GitPushResponse {
+  oneof outcome {
+    Pushed pushed = 1;
+    NeedsForceWithLease needs_force_with_lease = 2;
+  }
+
+  message Pushed {
+    string branch = 1;
+    string oid = 2;
+    bool forced_with_lease = 3;
+  }
+
+  message NeedsForceWithLease {
+    string branch = 1;
+    string local_head = 2;
+    string reason = 3;
+  }
+}
+
+message CreatePullRequestRequest {
+  On on = 1;
+  string dir = 2;
+  string title = 3;
+  string body = 4;
+  optional string base = 5;
+  bool draft = 6;
+}
+
+message CreatePullRequestResponse {
+  string url = 1;
+  string title = 2;
+  bool draft = 3;
+}
+
+message DraftSourceControlRequest {
+  On on = 1;
+  string dir = 2;
+  DraftKind kind = 3;
+  optional Harness harness = 4;
+
+  enum DraftKind {
+    DRAFT_KIND_UNSPECIFIED = 0;
+    DRAFT_KIND_COMMIT = 1;
+    DRAFT_KIND_PULL_REQUEST = 2;
+  }
+}
+
+message DraftSourceControlResponse {
+  string title = 1;
+  string body = 2;
 }
 
 enum AutomationPreset {

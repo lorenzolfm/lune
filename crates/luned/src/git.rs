@@ -294,6 +294,20 @@ impl Git {
         Named(self.command)
     }
 
+    #[must_use]
+    pub fn paths<I, S>(mut self, paths: I) -> Named
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.command.args(&self.words);
+        let mut paths = paths.into_iter().peekable();
+        if paths.peek().is_some() {
+            self.command.arg("--").args(paths);
+        }
+        Named(self.command)
+    }
+
     pub fn run(self, limit: Duration) -> io::Result<Ran> {
         self.named(std::iter::empty::<&str>()).run(limit)
     }
@@ -318,6 +332,10 @@ impl Named {
 
     pub fn run_reading(mut self, limit: Duration, stdin: Stdio) -> io::Result<Ran> {
         program::run_reading(read_by_luned(&mut self.0), limit, stdin)
+    }
+
+    pub fn run_reading_alone(mut self, limit: Duration, stdin: Stdio) -> io::Result<Ran> {
+        program::run_reading(&mut self.0, limit, stdin)
     }
 }
 
@@ -2218,6 +2236,373 @@ pub fn rebase_in_progress(dir: &Dir) -> Result<bool, String> {
     Ok(false)
 }
 
+const IN_PROGRESS_MARKERS: [(&str, &str); 5] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+];
+
+pub fn in_progress_operation(dir: &Dir) -> Result<Option<&'static str>, String> {
+    let mut args = Vec::with_capacity(IN_PROGRESS_MARKERS.len() * 2);
+    for (marker, _) in IN_PROGRESS_MARKERS {
+        args.push("--git-path");
+        args.push(marker);
+    }
+    let said = says(dir, "rev-parse", &args, &[] as &[&str])?;
+    let paths: Vec<&str> = said.lines().collect();
+    if paths.len() != IN_PROGRESS_MARKERS.len() {
+        return Err(format!(
+            "git rev-parse --git-path in {dir} returned {} paths of {}",
+            paths.len(),
+            IN_PROGRESS_MARKERS.len()
+        ));
+    }
+    for (rel, (_, label)) in paths.into_iter().zip(IN_PROGRESS_MARKERS) {
+        let full = dir.as_path().join(rel);
+        if full
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", full.display()))?
+        {
+            return Ok(Some(label));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeFileStatus {
+    pub path: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeStatusSnapshot {
+    pub branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub files: Vec<WorktreeFileStatus>,
+    pub in_progress: Option<&'static str>,
+    pub has_upstream: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub oid: GitOid,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualPushOutcome {
+    Pushed {
+        branch: ShortBranch,
+        oid: GitOid,
+        forced_with_lease: bool,
+    },
+    NeedsForceWithLease {
+        branch: ShortBranch,
+        local_head: GitOid,
+        reason: String,
+    },
+}
+
+fn parse_porcelain_z(raw: &[u8]) -> Vec<WorktreeFileStatus> {
+    let mut entries = Vec::new();
+    let mut iter = raw.split(|&byte| byte == 0);
+    while let Some(record) = iter.next() {
+        if record.len() < 4 || record[2] != b' ' {
+            continue;
+        }
+        let x = record[0];
+        let y = record[1];
+        let path_bytes = &record[3..];
+        if matches!(x, b'R' | b'C') {
+            let _ = iter.next();
+        }
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        if path.is_empty() {
+            continue;
+        }
+        let untracked = x == b'?' && y == b'?';
+        let staged = !untracked && x != b' ' && x != b'!';
+        let unstaged = !untracked && y != b' ' && y != b'!';
+        let status = format!("{}{}", char::from(x), char::from(y));
+        entries.push(WorktreeFileStatus {
+            path,
+            staged,
+            unstaged,
+            untracked,
+            status,
+        });
+    }
+    entries
+}
+
+pub fn worktree_file_statuses(dir: &Dir) -> Result<Vec<WorktreeFileStatus>, String> {
+    let mut git = Git::at(dir, "status");
+    git.args(["--porcelain=v1", "-z", "-uall", "--no-renames"]);
+    let ran = git
+        .run(LIMIT)
+        .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
+    let stdout = ran
+        .answer()
+        .map_err(|why| format!("git status in {dir}: {why}"))?;
+    Ok(parse_porcelain_z(&stdout))
+}
+
+fn upstream_ahead_behind(dir: &Dir) -> Result<(bool, u32, u32), String> {
+    let mut git = Git::at(dir, "rev-list");
+    git.args(["--left-right", "--count", "HEAD...@{upstream}"]);
+    let ran = git
+        .run(LIMIT)
+        .map_err(|error| format!("git rev-list in {dir} could not be run: {error}"))?;
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => {
+            let text = String::from_utf8_lossy(&stdout);
+            let mut parts = text.split_whitespace();
+            let ahead = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let behind = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            Ok((true, ahead, behind))
+        }
+        Ran::Ended { .. } => Ok((false, 0, 0)),
+        Ran::Stuck => Err(format!("git rev-list in {dir}: it did not answer in time")),
+    }
+}
+
+pub fn default_base_branch_name(dir: &Dir) -> Option<String> {
+    let mut git = Git::at(dir, "symbolic-ref");
+    git.args(["--quiet", "--short", "refs/remotes/origin/HEAD"]);
+    if let Ok(Ran::Ended { status, stdout, .. }) = git.run(LIMIT)
+        && status.success()
+        && let Some(line) = one_line(stdout)
+    {
+        return Some(line.strip_prefix("origin/").unwrap_or(&line).to_owned());
+    }
+    for candidate in ["main", "master"] {
+        if commit_oid(dir, &format!("refs/remotes/origin/{candidate}"))
+            .ok()
+            .flatten()
+            .is_some()
+            || commit_oid(dir, &format!("refs/heads/{candidate}"))
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+pub fn worktree_status_snapshot(dir: &Dir) -> Result<WorktreeStatusSnapshot, String> {
+    let branch_name = branch(dir)?;
+    let base_branch = default_base_branch_name(dir);
+    let (has_upstream, ahead, behind) = upstream_ahead_behind(dir)?;
+    let files = worktree_file_statuses(dir)?;
+    let in_progress = in_progress_operation(dir)?;
+    Ok(WorktreeStatusSnapshot {
+        branch: branch_name.map(|b| b.to_string()),
+        base_branch,
+        ahead,
+        behind,
+        files,
+        in_progress,
+        has_upstream,
+    })
+}
+
+pub fn stage_paths(dir: &Dir, paths: &[String], all: bool, unstage: bool) -> Result<(), String> {
+    if !all && paths.is_empty() {
+        return Err("no paths specified to stage or unstage".to_owned());
+    }
+    for path in paths {
+        if path.is_empty() || path.contains('\0') {
+            return Err("invalid path for staging".to_owned());
+        }
+    }
+    if unstage {
+        let has_head = commit_oid(dir, "HEAD")?.is_some();
+        if has_head {
+            let mut git = Git::at(dir, "reset");
+            git.saying_in_english().args(["-q", "HEAD"]);
+            let ran = if all {
+                git.args(["--"]);
+                git.named(std::iter::empty::<&str>()).run_alone(LIMIT)
+            } else {
+                git.paths(paths.iter().map(String::as_str)).run_alone(LIMIT)
+            }
+            .map_err(|error| format!("git reset in {dir} could not be run: {error}"))?;
+            ran.answer()
+                .map(|_| ())
+                .map_err(|why| format!("git reset in {dir}: {why}"))
+        } else {
+            let mut git = Git::at(dir, "rm");
+            git.saying_in_english().args(["--cached", "-q"]);
+            let ran = if all {
+                git.args(["-r", "--", "."]);
+                git.named(std::iter::empty::<&str>()).run_alone(LIMIT)
+            } else {
+                git.paths(paths.iter().map(String::as_str)).run_alone(LIMIT)
+            }
+            .map_err(|error| format!("git rm --cached in {dir} could not be run: {error}"))?;
+            ran.answer()
+                .map(|_| ())
+                .map_err(|why| format!("git rm --cached in {dir}: {why}"))
+        }
+    } else {
+        let mut git = Git::at(dir, "add");
+        git.saying_in_english();
+        let ran = if all {
+            git.args(["-A"]);
+            git.named(std::iter::empty::<&str>()).run_alone(LIMIT)
+        } else {
+            git.paths(paths.iter().map(String::as_str)).run_alone(LIMIT)
+        }
+        .map_err(|error| format!("git add in {dir} could not be run: {error}"))?;
+        ran.answer()
+            .map(|_| ())
+            .map_err(|why| format!("git add in {dir}: {why}"))
+    }
+}
+
+pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed, String> {
+    if let Some(op) = in_progress_operation(dir)? {
+        return Err(format!(
+            "cannot commit while a git {op} is in progress in {dir}; finish or abort it first"
+        ));
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("commit message must not be empty".to_owned());
+    }
+    if message.contains('\0') {
+        return Err("commit message must not contain NUL bytes".to_owned());
+    }
+    let stdin = program::saying(message)
+        .map_err(|error| format!("git commit message could not be piped: {error}"))?;
+    let mut git = Git::at(dir, "commit");
+    git.saying_in_english().editing_nothing();
+    if amend {
+        git.args(["--amend", "-F", "-"]);
+    } else {
+        git.args(["-F", "-"]);
+    }
+    let ran = git
+        .named(std::iter::empty::<&str>())
+        .run_reading_alone(PUSH_LIMIT, stdin)
+        .map_err(|error| format!("git commit in {dir} could not be run: {error}"))?;
+    match ran {
+        Ran::Ended { status, .. } if status.success() => {}
+        Ran::Ended {
+            status,
+            stdout,
+            stderr,
+        } => {
+            let err_text = String::from_utf8_lossy(&stderr).trim().to_owned();
+            let out_text = String::from_utf8_lossy(&stdout).trim().to_owned();
+            let detail = match (err_text.is_empty(), out_text.is_empty()) {
+                (false, _) => err_text,
+                (true, false) => out_text,
+                (true, true) => format!("exited with {status}"),
+            };
+            return Err(format!("git commit failed: {detail}"));
+        }
+        Ran::Stuck => {
+            return Err(format!("git commit in {dir}: it did not answer in time"));
+        }
+    }
+    let oid = commit_oid(dir, "HEAD")?
+        .ok_or_else(|| format!("git commit succeeded in {dir} but HEAD has no commit"))?;
+    let mut log_cmd = Git::at(dir, "log");
+    log_cmd.args(["-1", "--format=%s"]);
+    let summary = log_cmd
+        .run(LIMIT)
+        .ok()
+        .and_then(|ran| ran.answer().ok())
+        .and_then(one_line)
+        .unwrap_or_else(|| trimmed.lines().next().unwrap_or_default().to_owned());
+    Ok(Committed { oid, summary })
+}
+
+pub fn diff_for_commit_draft(dir: &Dir, max_bytes: u64) -> Result<String, String> {
+    let mut staged = Git::at(dir, "diff");
+    staged.args(["--cached", "--no-color", "--no-ext-diff"]);
+    let (ran, _) = staged
+        .named(std::iter::empty::<&str>())
+        .run_prefix(LIMIT, max_bytes)
+        .map_err(|error| format!("git diff --cached in {dir} could not be run: {error}"))?;
+    let bytes = ran
+        .answer()
+        .map_err(|why| format!("git diff --cached in {dir}: {why}"))?;
+    if !bytes.is_empty() {
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let mut worktree = Git::at(dir, "diff");
+    worktree.args(["--no-color", "--no-ext-diff"]);
+    let (ran, _) = worktree
+        .named(std::iter::empty::<&str>())
+        .run_prefix(LIMIT, max_bytes)
+        .map_err(|error| format!("git diff in {dir} could not be run: {error}"))?;
+    let bytes = ran
+        .answer()
+        .map_err(|why| format!("git diff in {dir}: {why}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn diff_for_pr_draft(dir: &Dir, max_bytes: u64) -> Result<(Option<String>, String), String> {
+    let base = default_base_branch_name(dir);
+    let base_ref = base.as_deref().and_then(|name| {
+        let remote = format!("refs/remotes/origin/{name}");
+        if commit_oid(dir, &remote).ok().flatten().is_some() {
+            Some(remote)
+        } else {
+            let local = format!("refs/heads/{name}");
+            commit_oid(dir, &local).ok().flatten().map(|_| local)
+        }
+    });
+    let Some(base_ref) = base_ref else {
+        let diff = diff_for_commit_draft(dir, max_bytes)?;
+        return Ok((base, diff));
+    };
+    let range = format!("{base_ref}...HEAD");
+    let mut log_cmd = Git::at(dir, "log");
+    log_cmd.args(["--oneline", "--no-decorate", "-n", "30"]);
+    let commits = log_cmd
+        .named([range.as_str()])
+        .run(LIMIT)
+        .ok()
+        .and_then(|ran| ran.answer().ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let mut diff_cmd = Git::at(dir, "diff");
+    diff_cmd.args(["--no-color", "--no-ext-diff"]);
+    let (ran, _) = diff_cmd
+        .named([range.as_str()])
+        .run_prefix(LIMIT, max_bytes)
+        .map_err(|error| format!("git diff {range} in {dir} could not be run: {error}"))?;
+    let diff_bytes = ran
+        .answer()
+        .map_err(|why| format!("git diff {range} in {dir}: {why}"))?;
+    let diff = String::from_utf8_lossy(&diff_bytes);
+    let combined = if commits.trim().is_empty() {
+        diff.into_owned()
+    } else {
+        format!("Commits:\n{commits}\nDiff:\n{diff}")
+    };
+    Ok((base, combined))
+}
+
 pub(crate) fn commit_oid(dir: &Dir, rev: &str) -> Result<Option<GitOid>, String> {
     assert!(!rev.is_empty(), "revision to resolve is non-empty");
     assert!(!rev.contains('\0'), "revision to resolve has no NUL");
@@ -2888,7 +3273,17 @@ pub fn push_if_ahead_replacing(
     replacing_head: Option<&GitOid>,
     check_arrived: bool,
 ) -> Result<GitOid, PushRejection> {
-    if !is_clean(dir).map_err(PushRejection::Other)? {
+    push_if_ahead_core(dir, branch, replacing_head, check_arrived, true)
+}
+
+fn push_if_ahead_core(
+    dir: &Dir,
+    branch: &ShortBranch,
+    replacing_head: Option<&GitOid>,
+    check_arrived: bool,
+    require_clean: bool,
+) -> Result<GitOid, PushRejection> {
+    if require_clean && !is_clean(dir).map_err(PushRejection::Other)? {
         return Err(PushRejection::Other(
             "working tree is not clean; commit or discard changes before pushing".to_owned(),
         ));
@@ -2985,7 +3380,25 @@ pub fn push_force_with_lease_replacing(
     replacing_head: Option<&GitOid>,
     check_arrived: bool,
 ) -> Result<GitOid, PushRejection> {
-    if !is_clean(dir).map_err(PushRejection::Other)? {
+    push_force_with_lease_core(
+        dir,
+        branch,
+        expected_head,
+        replacing_head,
+        check_arrived,
+        true,
+    )
+}
+
+fn push_force_with_lease_core(
+    dir: &Dir,
+    branch: &ShortBranch,
+    expected_head: &GitOid,
+    replacing_head: Option<&GitOid>,
+    check_arrived: bool,
+    require_clean: bool,
+) -> Result<GitOid, PushRejection> {
+    if require_clean && !is_clean(dir).map_err(PushRejection::Other)? {
         return Err(PushRejection::Other(
             "working tree is not clean; commit or discard changes before pushing".to_owned(),
         ));
@@ -3006,6 +3419,80 @@ pub fn push_force_with_lease_replacing(
         check_arrived,
     )?;
     Ok(expected_head.clone())
+}
+
+pub fn push_checked(
+    dir: &Dir,
+    force_with_lease: bool,
+    expected_head: Option<&GitOid>,
+) -> Result<ManualPushOutcome, PushRejection> {
+    if let Some(op) = in_progress_operation(dir).map_err(PushRejection::Other)? {
+        return Err(PushRejection::Other(format!(
+            "cannot push while a git {op} is in progress in {dir}; finish or abort it first"
+        )));
+    }
+    let branch = checked_out_branch(dir)
+        .map_err(PushRejection::Other)?
+        .ok_or_else(|| PushRejection::Other(format!("{dir} has a detached HEAD; cannot push")))?;
+    let head = branch_commit_oid(dir, &branch).map_err(PushRejection::Other)?;
+    if force_with_lease {
+        let expected = expected_head.unwrap_or(&head);
+        let oid = push_force_with_lease_core(dir, &branch, expected, None, false, false)?;
+        return Ok(ManualPushOutcome::Pushed {
+            branch,
+            oid,
+            forced_with_lease: true,
+        });
+    }
+    let remote = push_remote(dir, &branch).map_err(PushRejection::Other)?;
+    let target = PushTarget {
+        remote,
+        branch: branch.clone(),
+    };
+    let tracking = push_tracking(dir, &target).map_err(PushRejection::Other)?;
+    if let TargetTracking::Mapped {
+        remote_head: Some(remote_head),
+        ..
+    } = &tracking.target
+        && head != *remote_head
+        && !is_ancestor(dir, head.as_str(), remote_head.as_str()).map_err(PushRejection::Other)?
+        && !is_ancestor(dir, remote_head.as_str(), head.as_str()).map_err(PushRejection::Other)?
+    {
+        match classify_remote_tip(dir, &target.branch, &head, Some(remote_head))
+            .map_err(PushRejection::Other)?
+        {
+            RemoteTip::SeenOnBranch(_) => {
+                return Ok(ManualPushOutcome::NeedsForceWithLease {
+                    branch,
+                    local_head: head,
+                    reason: format!(
+                        "branch {} diverged from {}/{} after local history rewrite; confirm \
+                         --force-with-lease to push",
+                        target.branch, target.remote, target.branch
+                    ),
+                });
+            }
+            RemoteTip::UnseenByBranch(unseen) => {
+                return Err(PushRejection::Stale {
+                    local_head: head,
+                    why: format!(
+                        "remote tracking ref for {} on {} is at {unseen}, which was never \
+                         integrated into {}; integrate remote changes before pushing",
+                        target.branch, target.remote, target.branch
+                    ),
+                });
+            }
+            RemoteTip::Absent => {
+                unreachable!("Some(remote_head) never classifies as Absent")
+            }
+        }
+    }
+    let oid = push_if_ahead_core(dir, &branch, None, false, false)?;
+    Ok(ManualPushOutcome::Pushed {
+        branch,
+        oid,
+        forced_with_lease: false,
+    })
 }
 
 pub fn push_oid_force_with_lease(

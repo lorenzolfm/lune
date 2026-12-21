@@ -57,6 +57,10 @@ use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
 use luned::sayings::STALE;
+use luned::source_control::{
+    Committed, CreatedPullRequest, DraftKind, DraftedText, FileStatus, PushOutcome, Uncreated,
+    WorktreeStatus,
+};
 use luned::tasks::AbortOnDrop;
 use luned::work;
 use luned::{Destination, Direction, Growth, Towards};
@@ -105,7 +109,7 @@ use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
-use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename};
+use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
 use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
@@ -392,6 +396,41 @@ pub enum Event {
     Rebased {
         menu: MenuId,
         rebased: Result<Rebased, Unrebased>,
+    },
+    SourceControlStatus {
+        on: Machine,
+        worktree: WorktreeId,
+        result: Result<WorktreeStatus, String>,
+    },
+    SourceControlStaged {
+        on: Machine,
+        worktree: WorktreeId,
+        result: Result<Vec<FileStatus>, String>,
+    },
+    SourceControlCommitted {
+        on: Machine,
+        worktree: WorktreeId,
+        result: Result<Committed, String>,
+    },
+    SourceControlPushed {
+        on: Machine,
+        worktree: WorktreeId,
+        result: Result<PushOutcome, String>,
+    },
+    SourceControlPrCreated {
+        on: Machine,
+        worktree: WorktreeId,
+        result: Result<CreatedPullRequest, Uncreated>,
+    },
+    SourceControlDrafted {
+        on: Machine,
+        worktree: WorktreeId,
+        kind: DraftKind,
+        result: Result<DraftedText, String>,
+    },
+    HookFixSent {
+        label: String,
+        result: Result<(), String>,
     },
     Briefed {
         number: BriefId,
@@ -3086,6 +3125,55 @@ enum Effect {
         worktree: WorktreeId,
         revision: NonZeroU64,
     },
+    SourceControlStatus {
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+    },
+    SourceControlStage {
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        paths: Vec<String>,
+        all: bool,
+        unstage: bool,
+    },
+    SourceControlCommit {
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        message: String,
+        amend: bool,
+    },
+    SourceControlPush {
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        force_with_lease: bool,
+        expected_head: Option<String>,
+    },
+    SourceControlCreatePr {
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        title: String,
+        body: String,
+        base: Option<String>,
+        draft: bool,
+    },
+    SourceControlDraft {
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        kind: DraftKind,
+        harness: Option<lune_domain::agent::Harness>,
+    },
+    SendHookFix {
+        on: Machine,
+        key: TerminalKey,
+        label: String,
+        prompt: String,
+    },
     SyncReviewFindings {
         generation: NonZeroU64,
         state_dir: Option<PathBuf>,
@@ -4733,6 +4821,75 @@ impl Runner {
                 worktree,
                 revision,
             } => self.perform_diff_panel(app, on, worktree, revision, now),
+            Effect::SourceControlStatus { on, worktree, dir } => {
+                self.perform_source_control_status(app, on, worktree, dir, now);
+            }
+            Effect::SourceControlStage {
+                on,
+                worktree,
+                dir,
+                paths,
+                all,
+                unstage,
+            } => {
+                self.perform_source_control_stage(app, on, worktree, dir, paths, all, unstage, now);
+            }
+            Effect::SourceControlCommit {
+                on,
+                worktree,
+                dir,
+                message,
+                amend,
+            } => {
+                self.perform_source_control_commit(app, on, worktree, dir, message, amend, now);
+            }
+            Effect::SourceControlPush {
+                on,
+                worktree,
+                dir,
+                force_with_lease,
+                expected_head,
+            } => {
+                self.perform_source_control_push(
+                    app,
+                    on,
+                    worktree,
+                    dir,
+                    force_with_lease,
+                    expected_head,
+                    now,
+                );
+            }
+            Effect::SourceControlCreatePr {
+                on,
+                worktree,
+                dir,
+                title,
+                body,
+                base,
+                draft,
+            } => {
+                self.perform_source_control_create_pr(
+                    app, on, worktree, dir, title, body, base, draft, now,
+                );
+            }
+            Effect::SourceControlDraft {
+                on,
+                worktree,
+                dir,
+                kind,
+                harness,
+            } => {
+                self.perform_source_control_draft(app, on, worktree, dir, kind, harness, now);
+            }
+            Effect::SendHookFix {
+                on,
+                key,
+                label,
+                prompt,
+            } => {
+                self.perform_send_hook_fix(app, on, key, label, prompt, now);
+            }
             Effect::SyncReviewFindings {
                 generation,
                 state_dir,
@@ -5237,6 +5394,387 @@ impl Runner {
                 revision,
                 loaded,
             });
+        });
+    }
+
+    fn perform_source_control_status(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::SourceControlStatus {
+                        on,
+                        worktree,
+                        result: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::SourceControlStatus {
+                        on,
+                        worktree,
+                        result: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let result = caught(DIFF_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?.git_status(&dir)
+            });
+            events.deliver(Event::SourceControlStatus {
+                on,
+                worktree,
+                result,
+            });
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source control stage carries target, paths, flags, and timestamp"
+    )]
+    fn perform_source_control_stage(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        paths: Vec<String>,
+        all: bool,
+        unstage: bool,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::SourceControlStaged {
+                        on,
+                        worktree,
+                        result: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::SourceControlStaged {
+                        on,
+                        worktree,
+                        result: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let result = caught(DIFF_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?.git_stage(&dir, paths, all, unstage)
+            });
+            events.deliver(Event::SourceControlStaged {
+                on,
+                worktree,
+                result,
+            });
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source control commit carries target, message, amend flag, and timestamp"
+    )]
+    fn perform_source_control_commit(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        message: String,
+        amend: bool,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::SourceControlCommitted {
+                        on,
+                        worktree,
+                        result: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::SourceControlCommitted {
+                        on,
+                        worktree,
+                        result: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let result = caught(DIFF_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?.git_commit(&dir, message, amend)
+            });
+            events.deliver(Event::SourceControlCommitted {
+                on,
+                worktree,
+                result,
+            });
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source control push carries target, lease options, and timestamp"
+    )]
+    fn perform_source_control_push(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        force_with_lease: bool,
+        expected_head: Option<String>,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::SourceControlPushed {
+                        on,
+                        worktree,
+                        result: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::SourceControlPushed {
+                        on,
+                        worktree,
+                        result: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let result = caught(DIFF_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?.git_push(
+                    &dir,
+                    force_with_lease,
+                    expected_head,
+                )
+            });
+            events.deliver(Event::SourceControlPushed {
+                on,
+                worktree,
+                result,
+            });
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source control PR creation carries target, PR fields, and timestamp"
+    )]
+    fn perform_source_control_create_pr(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        title: String,
+        body: String,
+        base: Option<String>,
+        draft: bool,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::SourceControlPrCreated {
+                        on,
+                        worktree,
+                        result: Err(Uncreated::Refused(why)),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::SourceControlPrCreated {
+                        on,
+                        worktree,
+                        result: Err(Uncreated::Refused(busy.to_string())),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let result = match Luned::at(&luned, &on, reach::ANSWER) {
+                Ok(mut client) => client.create_pull_request(&dir, title, body, base, draft),
+                Err(why) => Err(Uncreated::Refused(why)),
+            };
+            events.deliver(Event::SourceControlPrCreated {
+                on,
+                worktree,
+                result,
+            });
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source control draft carries target, draft kind, harness, and timestamp"
+    )]
+    fn perform_source_control_draft(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        kind: DraftKind,
+        harness: Option<lune_domain::agent::Harness>,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::SourceControlDrafted {
+                        on,
+                        worktree,
+                        kind,
+                        result: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::SourceControlDrafted {
+                        on,
+                        worktree,
+                        kind,
+                        result: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let wanted = luned::program::Wanted::always();
+            let result = caught(DIFF_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?
+                    .draft_source_control(&dir, kind, harness, &wanted)
+                    .unwrap_or_else(|| Err("draft canceled".to_owned()))
+            });
+            events.deliver(Event::SourceControlDrafted {
+                on,
+                worktree,
+                kind,
+                result,
+            });
+        });
+    }
+
+    fn perform_send_hook_fix(
+        &self,
+        app: &mut App,
+        on: Machine,
+        key: TerminalKey,
+        label: String,
+        prompt: String,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::HookFixSent {
+                        label,
+                        result: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::HookFixSent {
+                        label,
+                        result: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let result = Luned::at(&luned, &on, reach::ANSWER)
+                .and_then(|mut client| client.typed(key, &prompt));
+            events.deliver(Event::HookFixSent { label, result });
         });
     }
 
@@ -6510,6 +7048,64 @@ impl App {
                 worktree,
                 revision,
             } => self.diff_panel_refused(on, worktree, revision, why, now),
+            Effect::SourceControlStatus { on, worktree, .. } => self.apply_at(
+                Event::SourceControlStatus {
+                    on,
+                    worktree,
+                    result: Err(why),
+                },
+                now,
+            ),
+            Effect::SourceControlStage { on, worktree, .. } => self.apply_at(
+                Event::SourceControlStaged {
+                    on,
+                    worktree,
+                    result: Err(why),
+                },
+                now,
+            ),
+            Effect::SourceControlCommit { on, worktree, .. } => self.apply_at(
+                Event::SourceControlCommitted {
+                    on,
+                    worktree,
+                    result: Err(why),
+                },
+                now,
+            ),
+            Effect::SourceControlPush { on, worktree, .. } => self.apply_at(
+                Event::SourceControlPushed {
+                    on,
+                    worktree,
+                    result: Err(why),
+                },
+                now,
+            ),
+            Effect::SourceControlCreatePr { on, worktree, .. } => self.apply_at(
+                Event::SourceControlPrCreated {
+                    on,
+                    worktree,
+                    result: Err(Uncreated::Refused(why)),
+                },
+                now,
+            ),
+            Effect::SourceControlDraft {
+                on, worktree, kind, ..
+            } => self.apply_at(
+                Event::SourceControlDrafted {
+                    on,
+                    worktree,
+                    kind,
+                    result: Err(why),
+                },
+                now,
+            ),
+            Effect::SendHookFix { label, .. } => self.apply_at(
+                Event::HookFixSent {
+                    label,
+                    result: Err(why),
+                },
+                now,
+            ),
             Effect::SyncReviewFindings { generation, .. } => {
                 self.review_sync_busy(generation);
             }
@@ -7298,6 +7894,216 @@ impl App {
                     dirty |= self.fetch_diff_panel();
                 }
                 dirty
+            }
+            Event::SourceControlStatus {
+                on,
+                worktree,
+                result,
+            } => {
+                let mut dirty = false;
+                if let Some(open) = &mut self.diff_panel
+                    && open.source.matches(&on)
+                    && open.worktree == worktree
+                {
+                    match result {
+                        Ok(status) => {
+                            open.panel.source_control_mut().set_status(status);
+                            dirty = true;
+                        }
+                        Err(why) => {
+                            open.panel.source_control_mut().clear_busy();
+                            self.sidebar
+                                .notify(Level::Error, format!("git status: {why}"));
+                            dirty = true;
+                        }
+                    }
+                }
+                dirty
+            }
+            Event::SourceControlStaged {
+                on,
+                worktree,
+                result,
+            } => {
+                let mut dirty = false;
+                if let Some(open) = &mut self.diff_panel
+                    && open.source.matches(&on)
+                    && open.worktree == worktree
+                {
+                    match result {
+                        Ok(files) => {
+                            open.panel.source_control_mut().set_files(files);
+                            dirty = true;
+                            dirty |= self.fetch_diff_panel();
+                        }
+                        Err(why) => {
+                            open.panel.source_control_mut().clear_busy();
+                            self.sidebar
+                                .notify(Level::Error, format!("git stage: {why}"));
+                            dirty = true;
+                        }
+                    }
+                }
+                dirty
+            }
+            Event::SourceControlCommitted {
+                on,
+                worktree,
+                result,
+            } => {
+                let matches = self
+                    .diff_panel
+                    .as_ref()
+                    .is_some_and(|open| open.source.matches(&on) && open.worktree == worktree);
+                match result {
+                    Ok(committed) => {
+                        if matches && let Some(open) = &mut self.diff_panel {
+                            open.panel.source_control_mut().on_commit_succeeded();
+                        }
+                        let short = &committed.oid[..committed.oid.len().min(8)];
+                        self.sidebar.notify(
+                            Level::Info,
+                            format!("committed {short}: {}", committed.summary),
+                        );
+                        if matches {
+                            let _ = self.fetch_diff_panel();
+                            self.fetch_source_control_status(&on, worktree);
+                        }
+                    }
+                    Err(why) => {
+                        if matches && let Some(open) = &mut self.diff_panel {
+                            open.panel.source_control_mut().on_commit_failed(why);
+                        } else {
+                            self.sidebar
+                                .notify(Level::Error, format!("git commit: {why}"));
+                        }
+                    }
+                }
+                true
+            }
+            Event::SourceControlPushed {
+                on,
+                worktree,
+                result,
+            } => {
+                let matches = self
+                    .diff_panel
+                    .as_ref()
+                    .is_some_and(|open| open.source.matches(&on) && open.worktree == worktree);
+                match result {
+                    Ok(PushOutcome::Pushed {
+                        branch,
+                        oid,
+                        forced_with_lease,
+                    }) => {
+                        if matches && let Some(open) = &mut self.diff_panel {
+                            open.panel.source_control_mut().on_push_succeeded();
+                        }
+                        let short = &oid[..oid.len().min(8)];
+                        let suffix = if forced_with_lease {
+                            " (force-with-lease)"
+                        } else {
+                            ""
+                        };
+                        self.sidebar
+                            .notify(Level::Info, format!("pushed {branch} ({short}){suffix}"));
+                        if matches {
+                            let _ = self.fetch_diff_panel();
+                            self.fetch_source_control_status(&on, worktree);
+                        }
+                    }
+                    Ok(PushOutcome::NeedsForceWithLease {
+                        branch,
+                        local_head,
+                        reason,
+                    }) => {
+                        if matches && let Some(open) = &mut self.diff_panel {
+                            open.panel
+                                .source_control_mut()
+                                .prompt_force_with_lease(branch, local_head, reason);
+                        } else {
+                            self.sidebar.notify(
+                                Level::Warn,
+                                format!("{branch} requires --force-with-lease: {reason}"),
+                            );
+                        }
+                    }
+                    Err(why) => {
+                        if matches && let Some(open) = &mut self.diff_panel {
+                            open.panel.source_control_mut().on_push_failed();
+                        }
+                        self.sidebar
+                            .notify(Level::Error, format!("git push: {why}"));
+                    }
+                }
+                true
+            }
+            Event::SourceControlPrCreated {
+                on,
+                worktree,
+                result,
+            } => {
+                let matches = self
+                    .diff_panel
+                    .as_ref()
+                    .is_some_and(|open| open.source.matches(&on) && open.worktree == worktree);
+                match result {
+                    Ok(created) => {
+                        if matches && let Some(open) = &mut self.diff_panel {
+                            open.panel.source_control_mut().on_create_pr_succeeded();
+                        }
+                        self.sidebar.notify(
+                            Level::Info,
+                            format!("created pull request: {}", created.url),
+                        );
+                        if matches {
+                            let _ = self.fetch_diff_panel();
+                            self.fetch_source_control_status(&on, worktree);
+                        }
+                    }
+                    Err(uncreated) => {
+                        let why = uncreated.to_string();
+                        if matches && let Some(open) = &mut self.diff_panel {
+                            open.panel.source_control_mut().on_create_pr_failed(why);
+                        } else {
+                            self.sidebar
+                                .notify(Level::Error, format!("create PR: {why}"));
+                        }
+                    }
+                }
+                true
+            }
+            Event::SourceControlDrafted {
+                on,
+                worktree,
+                kind,
+                result,
+            } => {
+                if let Some(open) = &mut self.diff_panel
+                    && open.source.matches(&on)
+                    && open.worktree == worktree
+                {
+                    match result {
+                        Ok(drafted) => open.panel.source_control_mut().apply_draft(kind, drafted),
+                        Err(why) => open.panel.source_control_mut().on_draft_failed(why),
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Event::HookFixSent { label, result } => {
+                match result {
+                    Ok(()) => {
+                        self.sidebar
+                            .notify(Level::Info, format!("sent hook failure to {label}"));
+                    }
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("send to {label}: {why}"));
+                    }
+                }
+                true
             }
             Event::DiffPanelChanged { worktree } => {
                 if self.diff_panel.as_ref().is_some_and(|panel| {
@@ -9640,6 +10446,7 @@ impl App {
                     DiffPanelAction::SendComments(batch) => {
                         self.send_diff_comments(on, worktree, batch, now.system);
                     }
+                    other => self.handle_source_control_action(on, worktree, other),
                 }
                 true
             }
@@ -11609,6 +12416,13 @@ impl App {
             Asked::DiffPanel { on, worktree } => {
                 self.toggle_diff_panel(on, worktree, wall);
             }
+            Asked::SourceControl {
+                on,
+                worktree,
+                intent,
+            } => {
+                self.open_source_control(on, worktree, intent, wall);
+            }
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
             }
@@ -12629,6 +13443,212 @@ impl App {
             revision,
         });
         false
+    }
+
+    fn worktree_dir(&self, on: &Machine, worktree: WorktreeId) -> Option<Dir> {
+        self.projected
+            .holding(on, worktree)
+            .map(|(_, row)| row.folder.clone())
+    }
+
+    fn fetch_source_control_status(&mut self, on: &Machine, worktree: WorktreeId) {
+        let Some(dir) = self.worktree_dir(on, worktree) else {
+            return;
+        };
+        self.queue_effect(Effect::SourceControlStatus {
+            on: on.clone(),
+            worktree,
+            dir,
+        });
+    }
+
+    fn open_source_control(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        intent: SourceControlIntent,
+        wall: SystemTime,
+    ) {
+        let already_open = self
+            .diff_panel
+            .as_ref()
+            .is_some_and(|panel| panel.source.matches(&on) && panel.worktree == worktree);
+        if !already_open {
+            self.open_diff_panel(on.clone(), worktree, wall);
+        }
+        if let Some(open) = &mut self.diff_panel {
+            open.panel.source_control_mut().open();
+            match intent {
+                SourceControlIntent::Commit => open.panel.source_control_mut().open_commit(false),
+                SourceControlIntent::CreatePull => open.panel.source_control_mut().open_create_pr(),
+                SourceControlIntent::Push => {
+                    open.panel.source_control_mut().set_busy("pushing...");
+                }
+            }
+        }
+        self.fetch_source_control_status(&on, worktree);
+        if matches!(intent, SourceControlIntent::Push) {
+            if let Some(dir) = self.worktree_dir(&on, worktree) {
+                self.queue_effect(Effect::SourceControlPush {
+                    on,
+                    worktree,
+                    dir,
+                    force_with_lease: false,
+                    expected_head: None,
+                });
+            } else if let Some(open) = &mut self.diff_panel {
+                open.panel.source_control_mut().clear_busy();
+            }
+        }
+    }
+
+    fn handle_source_control_action(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        action: DiffPanelAction,
+    ) {
+        let Some(dir) = self.worktree_dir(&on, worktree) else {
+            self.sidebar
+                .notify(Level::Warn, "worktree directory is unavailable".to_owned());
+            return;
+        };
+        match action {
+            DiffPanelAction::RefreshSourceControl => {
+                self.queue_effect(Effect::SourceControlStatus { on, worktree, dir });
+            }
+            DiffPanelAction::ToggleStage { path, unstage } => {
+                if let Some(open) = &mut self.diff_panel {
+                    open.panel.source_control_mut().set_busy(if unstage {
+                        "unstaging..."
+                    } else {
+                        "staging..."
+                    });
+                }
+                self.queue_effect(Effect::SourceControlStage {
+                    on,
+                    worktree,
+                    dir,
+                    paths: vec![path],
+                    all: false,
+                    unstage,
+                });
+            }
+            DiffPanelAction::StageAll { unstage } => {
+                if let Some(open) = &mut self.diff_panel {
+                    open.panel.source_control_mut().set_busy(if unstage {
+                        "unstaging all..."
+                    } else {
+                        "staging all..."
+                    });
+                }
+                self.queue_effect(Effect::SourceControlStage {
+                    on,
+                    worktree,
+                    dir,
+                    paths: Vec::new(),
+                    all: true,
+                    unstage,
+                });
+            }
+            DiffPanelAction::Commit { message, amend } => {
+                if let Some(open) = &mut self.diff_panel {
+                    open.panel.source_control_mut().set_busy(if amend {
+                        "amending..."
+                    } else {
+                        "committing..."
+                    });
+                }
+                self.queue_effect(Effect::SourceControlCommit {
+                    on,
+                    worktree,
+                    dir,
+                    message,
+                    amend,
+                });
+            }
+            DiffPanelAction::Push {
+                force_with_lease,
+                expected_head,
+            } => {
+                if let Some(open) = &mut self.diff_panel {
+                    open.panel
+                        .source_control_mut()
+                        .set_busy(if force_with_lease {
+                            "pushing (--force-with-lease)..."
+                        } else {
+                            "pushing..."
+                        });
+                }
+                self.queue_effect(Effect::SourceControlPush {
+                    on,
+                    worktree,
+                    dir,
+                    force_with_lease,
+                    expected_head,
+                });
+            }
+            DiffPanelAction::CreatePr {
+                title,
+                body,
+                base,
+                draft,
+            } => {
+                if let Some(open) = &mut self.diff_panel {
+                    open.panel
+                        .source_control_mut()
+                        .set_busy("creating pull request...");
+                }
+                self.queue_effect(Effect::SourceControlCreatePr {
+                    on,
+                    worktree,
+                    dir,
+                    title,
+                    body,
+                    base,
+                    draft,
+                });
+            }
+            DiffPanelAction::DraftSourceControl(kind) => {
+                if let Some(open) = &mut self.diff_panel {
+                    open.panel.source_control_mut().set_busy("drafting...");
+                }
+                let harness = Some(self.sidebar.kept_harness());
+                self.queue_effect(Effect::SourceControlDraft {
+                    on,
+                    worktree,
+                    dir,
+                    kind,
+                    harness,
+                });
+            }
+            DiffPanelAction::FixHookWithAgent(error) => {
+                let targets = self.sidebar.worktree_agents(&on, worktree);
+                let Some(target) = targets.into_iter().next() else {
+                    self.sidebar.notify(
+                        Level::Warn,
+                        "no running agent in this worktree — start an agent to fix hook errors"
+                            .to_owned(),
+                    );
+                    return;
+                };
+                let prompt = format!(
+                    "The git commit hook failed with the following error. Please fix the issue without bypassing hooks:\n\n{error}\n"
+                );
+                self.queue_effect(Effect::SendHookFix {
+                    on,
+                    key: target.key,
+                    label: target.label,
+                    prompt,
+                });
+            }
+            DiffPanelAction::None
+            | DiffPanelAction::Close
+            | DiffPanelAction::Reload
+            | DiffPanelAction::SendComments(_)
+            | DiffPanelAction::Info(_)
+            | DiffPanelAction::Notice(_) => {}
+        }
     }
 
     fn review_sync_busy(&mut self, generation: NonZeroU64) {

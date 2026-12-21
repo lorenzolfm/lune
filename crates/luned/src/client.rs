@@ -1401,6 +1401,72 @@ impl Shared {
         .await
     }
 
+    pub async fn git_status(
+        &self,
+        answer: Answer,
+        request: api::GitStatusRequest,
+    ) -> Result<api::GitStatusResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.git_status(request).await
+        })
+        .await
+    }
+
+    pub async fn git_stage(
+        &self,
+        answer: Answer,
+        request: api::GitStageRequest,
+    ) -> Result<api::GitStageResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.git_stage(request).await
+        })
+        .await
+    }
+
+    pub async fn git_commit(
+        &self,
+        answer: Answer,
+        request: api::GitCommitRequest,
+    ) -> Result<Held<Streaming<api::GitCommitResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.git_commit(request).await
+        })
+        .await
+    }
+
+    pub async fn git_push(
+        &self,
+        answer: Answer,
+        request: api::GitPushRequest,
+    ) -> Result<Held<Streaming<api::GitPushResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.git_push(request).await
+        })
+        .await
+    }
+
+    pub async fn create_pull_request(
+        &self,
+        answer: Answer,
+        request: api::CreatePullRequestRequest,
+    ) -> Result<Held<Streaming<api::CreatePullRequestResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.create_pull_request(request).await
+        })
+        .await
+    }
+
+    pub async fn draft_source_control(
+        &self,
+        answer: Answer,
+        request: api::DraftSourceControlRequest,
+    ) -> Result<Held<Streaming<api::DraftSourceControlResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.draft_source_control(request).await
+        })
+        .await
+    }
+
     pub async fn make_worktree(
         &self,
         answer: Answer,
@@ -2569,6 +2635,14 @@ mod tests {
         type PrunesStream = Pin<Box<dyn Stream<Item = Result<PrunesResponse, Status>> + Send>>;
         type ReadDiffStream = Pin<Box<dyn Stream<Item = Result<ReadDiffResponse, Status>> + Send>>;
         type RebaseStream = Pin<Box<dyn Stream<Item = Result<RebaseResponse, Status>> + Send>>;
+        type GitCommitStream =
+            Pin<Box<dyn Stream<Item = Result<api::GitCommitResponse, Status>> + Send>>;
+        type GitPushStream =
+            Pin<Box<dyn Stream<Item = Result<api::GitPushResponse, Status>> + Send>>;
+        type CreatePullRequestStream =
+            Pin<Box<dyn Stream<Item = Result<api::CreatePullRequestResponse, Status>> + Send>>;
+        type DraftSourceControlStream =
+            Pin<Box<dyn Stream<Item = Result<api::DraftSourceControlResponse, Status>> + Send>>;
         type ShowStream = Pin<Box<dyn Stream<Item = Result<ShowResponse, Status>> + Send>>;
         type TunnelStream =
             Pin<Box<dyn Stream<Item = Result<api::TunnelFromServer, Status>> + Send>>;
@@ -2816,6 +2890,48 @@ mod tests {
             &self,
             _: GrpcRequest<RebaseRequest>,
         ) -> Result<GrpcResponse<Self::RebaseStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn git_status(
+            &self,
+            _: GrpcRequest<api::GitStatusRequest>,
+        ) -> Result<GrpcResponse<api::GitStatusResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn git_stage(
+            &self,
+            _: GrpcRequest<api::GitStageRequest>,
+        ) -> Result<GrpcResponse<api::GitStageResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn git_commit(
+            &self,
+            _: GrpcRequest<api::GitCommitRequest>,
+        ) -> Result<GrpcResponse<Self::GitCommitStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn git_push(
+            &self,
+            _: GrpcRequest<api::GitPushRequest>,
+        ) -> Result<GrpcResponse<Self::GitPushStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn create_pull_request(
+            &self,
+            _: GrpcRequest<api::CreatePullRequestRequest>,
+        ) -> Result<GrpcResponse<Self::CreatePullRequestStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn draft_source_control(
+            &self,
+            _: GrpcRequest<api::DraftSourceControlRequest>,
+        ) -> Result<GrpcResponse<Self::DraftSourceControlStream>, Status> {
             Err(unserved())
         }
 
