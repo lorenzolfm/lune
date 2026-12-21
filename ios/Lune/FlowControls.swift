@@ -13,6 +13,68 @@ extension FlowEntry {
     }
 }
 
+struct HarnessOption: Equatable {
+    let harness: Harness
+    let title: String
+    let isEnabled: Bool
+}
+
+extension Flow {
+    var isPaused: Bool {
+        if case .paused = state { true } else { false }
+    }
+
+    var canSwitchHarness: Bool {
+        !canStartNew && (!isPaused || controls.contains(where: \.supportsHarnessSwitch))
+    }
+
+    var hasMenuActions: Bool {
+        !controls.isEmpty || canSwitchHarness
+    }
+
+    var switchHarnessControl: FlowControl {
+        if controls.contains(.resume) {
+            .resume
+        } else if controls.contains(.retryStep) {
+            .retryStep
+        } else {
+            .resume
+        }
+    }
+
+    func allowsHarness(_ candidate: Harness) -> Bool {
+        !overnight || candidate.allowedForOvernight
+    }
+
+    var harnessOptions: [HarnessOption] {
+        Harness.choices.map { candidate in
+            let allowed = allowsHarness(candidate)
+            let suffix = harnessSuffix(for: candidate, allowed: allowed)
+            return HarnessOption(
+                harness: candidate,
+                title: "\(candidate.title)\(suffix)",
+                isEnabled: allowed)
+        }
+    }
+
+    private func harnessSuffix(for candidate: Harness, allowed: Bool) -> String {
+        if !allowed {
+            return " · unavailable overnight"
+        }
+        let isCurrent = harness == candidate
+        if isCurrent && harnessNext != nil {
+            return " · current (clears next)"
+        }
+        if isCurrent {
+            return " · current"
+        }
+        if harnessNext == candidate {
+            return " · next"
+        }
+        return ""
+    }
+}
+
 enum ExpectedTerminal: Equatable {
     case any
     case exact(TerminalKey?)
