@@ -1286,7 +1286,7 @@ impl Entry for FlowEntry {
     }
 
     fn group(&self) -> FlowGroup {
-        match self.status {
+        let group = match self.status {
             FlowStatus::Paused { .. } if self.status.needs_you() => FlowGroup::NeedsYou,
             FlowStatus::Paused { .. } if self.status.waits_for_limit() => FlowGroup::Waiting,
             FlowStatus::Paused { .. } => FlowGroup::Paused,
@@ -1299,7 +1299,9 @@ impl Entry for FlowEntry {
                 FlowGroup::Landing
             }
             FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowGroup::Running,
-        }
+        };
+        assert_eq!(group == FlowGroup::NeedsYou, self.waits());
+        group
     }
 
     fn heading(group: FlowGroup) -> Option<&'static str> {

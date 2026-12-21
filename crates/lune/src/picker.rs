@@ -7501,9 +7501,15 @@ fn best_action_match(
         .min_by_key(|((tier, fit, _), _)| (*tier, Reverse(*fit)));
     match (named, keyword) {
         (Some((by_name, fit, hits)), Some(((by_keyword, ..), _))) if by_name <= by_keyword => {
+            let title_chars = title.chars().count();
+            assert!(hits.iter().all(|&index| index < title_chars));
             Some((by_name, fit, ActionHit::Name { title, hits }))
         }
-        (Some((by_name, fit, hits)), None) => Some((by_name, fit, ActionHit::Name { title, hits })),
+        (Some((by_name, fit, hits)), None) => {
+            let title_chars = title.chars().count();
+            assert!(hits.iter().all(|&index| index < title_chars));
+            Some((by_name, fit, ActionHit::Name { title, hits }))
+        }
         (_, Some(((by_keyword, fit, hits), keyword))) => Some((
             by_keyword,
             fit,
@@ -13814,6 +13820,60 @@ mod tests {
             press(&mut search, KeyCode::Enter);
             typed(&mut search, "hands-free");
             assert_eq!(lit_in_palette(&search), expected);
+        }
+    }
+
+    #[test]
+    fn cancel_auto_resume_dynamic_label_matches_both_pause_and_cancel() {
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
+        let mut wt_row = fix_worktree_row();
+        wt_row.flow = Some(Box::new(lune_domain::rows::FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
+            flow_name: label("default"),
+            mode: lune_domain::flows::FlowMode::Unattended,
+            step: lune_domain::flows::StepAt::of(2, 3).unwrap(),
+            stage_label: label("implement"),
+            stage_skills: None,
+            badge: "agent quota limit".to_owned(),
+            status: lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::AgentQuotaLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            detail: None,
+            limit_resets_at: None,
+            active_view: None,
+            resume_session: None,
+            controls: vec![
+                lune_domain::flows::FlowControl::Pause,
+                lune_domain::flows::FlowControl::Abort,
+            ],
+            step_limits: None,
+            landing: false,
+            since: None,
+        }));
+        let context = Context::of_worktree(
+            Machine::Local,
+            directory("/w/lune"),
+            wt_row,
+            Origin::Sidebar,
+        );
+        assert_eq!(titled(Action::FlowPause, &context), "Cancel auto-resume");
+
+        for term in ["pause", "cancel", "auto-resume"] {
+            let finder = Finder::of(term, Typos::None).expect("non-empty search term");
+            let (_, _, hit) = best_action_match(&finder, Action::FlowPause, &context)
+                .expect("dynamic FlowPause matches both canonical and replacement terms");
+            match hit {
+                ActionHit::Name { title, hits } => {
+                    assert_eq!(title, "Cancel auto-resume");
+                    assert_eq!(hits.is_empty(), term == "pause");
+                }
+                ActionHit::Keyword { title, .. } => {
+                    assert_eq!(title, "Cancel auto-resume");
+                }
+            }
         }
     }
 

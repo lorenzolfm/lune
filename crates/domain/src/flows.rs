@@ -6312,6 +6312,10 @@ impl FlowStatus {
         self,
         limit_resets_at_secs: Option<u64>,
     ) -> api::flow_summary::Status {
+        assert!(
+            limit_resets_at_secs.is_none() || self.waits_for_limit(),
+            "only a limit-waiting pause carries a reset timestamp"
+        );
         match self {
             FlowStatus::Queued => api::flow_summary::Status::Queued(()),
             FlowStatus::Running => api::flow_summary::Status::Running(()),
@@ -8766,9 +8770,13 @@ impl FlowRun {
             "a summary detail fits its bound"
         );
         let limit_resets_at_secs = match &self.phase {
-            FlowPhase::Paused(paused) => paused.limit_resets_at_secs,
+            FlowPhase::Paused(paused) if !paused.is_taken_over() => paused.limit_resets_at_secs,
             _ => None,
         };
+        assert!(
+            limit_resets_at_secs.is_none() || status.waits_for_limit(),
+            "only a limit-waiting summary carries a reset timestamp"
+        );
         FlowSummary {
             worktree: self.worktree,
             flow_name: self.flow_name.clone(),
@@ -18681,6 +18689,10 @@ mod tests {
         let FlowPhase::Paused(paused) = &registry.get(wt(1)).unwrap().phase else {
             panic!("the flow waits");
         };
+        assert_eq!(
+            registry.summary(wt(1)).unwrap().limit_resets_at_secs,
+            Some(1200)
+        );
         let mut kept = serde_json::to_value(paused).unwrap();
         assert_eq!(kept["limit_resets_at_secs"], 1200);
         let read: PauseState = serde_json::from_value(kept.clone()).unwrap();
@@ -18702,6 +18714,18 @@ mod tests {
                 .contains("cannot wait for a limit reset"),
             "{refused}"
         );
+
+        registry
+            .control(wt(1), FlowControl::TakeOver, 1104)
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+            1105,
+        );
+        let taken_summary = registry.summary(wt(1)).unwrap();
+        assert!(taken_summary.status.is_taken_over());
+        assert_eq!(taken_summary.limit_resets_at_secs, None);
     }
 
     #[test]

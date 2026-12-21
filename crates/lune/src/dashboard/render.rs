@@ -1089,6 +1089,10 @@ fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
             QuietFlowStatus::Done => done += 1,
         }
     }
+    assert_eq!(
+        running + waiting + queued + held + paused + done,
+        flows.len()
+    );
     let mut parts = Vec::new();
     if running > 0 {
         parts.push(format!("{running} running"));

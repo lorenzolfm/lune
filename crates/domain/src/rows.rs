@@ -115,16 +115,21 @@ impl FlowRow {
             ),
         };
         let limit_resets_at = match &said.status {
-            Some(api::flow_summary::Status::Paused(paused)) => paused
-                .limit_resets_at_secs
-                .map(|secs| {
-                    SystemTime::UNIX_EPOCH
-                        .checked_add(std::time::Duration::from_secs(secs))
-                        .ok_or_else(|| {
-                            format!("flow limit reset {secs}s is past what a clock reads")
-                        })
-                })
-                .transpose()?,
+            Some(api::flow_summary::Status::Paused(paused)) => match paused.limit_resets_at_secs {
+                Some(secs) => {
+                    if !status.waits_for_limit() {
+                        return Err("only a limit-waiting flow carries a reset time".to_owned());
+                    }
+                    Some(
+                        SystemTime::UNIX_EPOCH
+                            .checked_add(std::time::Duration::from_secs(secs))
+                            .ok_or_else(|| {
+                                format!("flow limit reset {secs}s is past what a clock reads")
+                            })?,
+                    )
+                }
+                None => None,
+            },
             _ => None,
         };
         let row = FlowRow {
@@ -150,6 +155,7 @@ impl FlowRow {
             since,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
+        assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
         Ok(row)
     }
 
@@ -1645,6 +1651,37 @@ mod tests {
                 limit_resets_at_secs: None,
             }));
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
+
+        let mut limit_waiting = valid();
+        limit_waiting.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::AgentQuotaLimited.into(),
+            taken_over: false,
+            notice_dismissed: false,
+            limit_resets_at_secs: Some(1_700_000_000),
+        }));
+        let limit_row = FlowRow::of_api(&limit_waiting).unwrap();
+        assert_eq!(
+            limit_row.limit_resets_at,
+            Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        );
+
+        let mut limit_taken_over = valid();
+        limit_taken_over.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::AgentQuotaLimited.into(),
+            taken_over: true,
+            notice_dismissed: false,
+            limit_resets_at_secs: Some(1_700_000_000),
+        }));
+        assert!(FlowRow::of_api(&limit_taken_over).is_err());
+
+        let mut dirty_with_reset = valid();
+        dirty_with_reset.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: false,
+            limit_resets_at_secs: Some(1_700_000_000),
+        }));
+        assert!(FlowRow::of_api(&dirty_with_reset).is_err());
 
         let mut stopping_take_over = valid();
         stopping_take_over.status = Some(api::flow_summary::Status::StoppingTakeOver(()));

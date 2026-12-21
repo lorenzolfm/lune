@@ -1313,14 +1313,10 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
         FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
         FlowStatus::Held { notice_dismissed } => FlowState::Held { notice_dismissed },
         FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
-        FlowStatus::Paused {
-            notice_dismissed: false,
-            ..
-        } if status.waits_for_github_limit() => FlowState::WaitingForGithub,
-        FlowStatus::Paused {
-            notice_dismissed: false,
-            ..
-        } if status.waits_for_agent_quota() => FlowState::WaitingForAgentQuota,
+        FlowStatus::Paused { .. } if status.waits_for_github_limit() => FlowState::WaitingForGithub,
+        FlowStatus::Paused { .. } if status.waits_for_agent_quota() => {
+            FlowState::WaitingForAgentQuota
+        }
         FlowStatus::Paused {
             notice_dismissed, ..
         } => FlowState::Paused { notice_dismissed },
@@ -1397,13 +1393,15 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     assert!(controls.len() <= lune_domain::flows::FlowControl::ALL.len());
     if controls.contains(&FlowControl::DismissNotice)
         && !matches!(
-            state,
-            FlowState::Paused {
-                notice_dismissed: false
-            } | FlowState::Held {
-                notice_dismissed: false
-            } | FlowState::WaitingForGithub
-                | FlowState::WaitingForAgentQuota
+            &said.status,
+            Some(
+                api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                    notice_dismissed: false,
+                    ..
+                }) | api::flow_summary::Status::Held(api::FlowHeldStatus {
+                    notice_dismissed: false,
+                })
+            )
         )
     {
         return Err(
@@ -1421,16 +1419,34 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
     let limit_resets_at = match &said.status {
-        Some(api::flow_summary::Status::Paused(paused)) => paused
-            .limit_resets_at_secs
-            .map(|secs| {
-                SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_secs(secs))
-                    .ok_or("flow limit reset timestamp is out of range")
-            })
-            .transpose()?,
+        Some(api::flow_summary::Status::Paused(paused)) => match paused.limit_resets_at_secs {
+            Some(secs)
+                if matches!(
+                    state,
+                    FlowState::WaitingForGithub | FlowState::WaitingForAgentQuota
+                ) =>
+            {
+                Some(
+                    SystemTime::UNIX_EPOCH
+                        .checked_add(Duration::from_secs(secs))
+                        .ok_or("flow limit reset timestamp is out of range")?,
+                )
+            }
+            Some(_) if api::FlowPauseReason::try_from(paused.reason).is_err() => None,
+            Some(_) => {
+                return Err("only a limit-waiting flow carries a reset time".to_owned());
+            }
+            None => None,
+        },
         _ => None,
     };
+    assert!(
+        limit_resets_at.is_none()
+            || matches!(
+                state,
+                FlowState::WaitingForGithub | FlowState::WaitingForAgentQuota
+            )
+    );
     Ok(Flow {
         harness: lune_domain::agent::Harness::said(Some(said.harness))
             .ok()
@@ -2409,7 +2425,7 @@ mod tests {
                 reason: api::FlowPauseReason::GithubRateLimited.into(),
                 taken_over,
                 notice_dismissed: false,
-                limit_resets_at_secs: Some(1_700_000_000),
+                limit_resets_at_secs: (!taken_over).then_some(1_700_000_000),
             }));
             summary
                 .controls
@@ -2419,8 +2435,57 @@ mod tests {
             assert_eq!(parsed.state == FlowState::WaitingForGithub, !taken_over);
             assert_eq!(
                 parsed.limit_resets_at,
+                (!taken_over).then_some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            );
+        }
+
+        let mut taken_over_with_reset = paused(5);
+        taken_over_with_reset.status =
+            Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::GithubRateLimited.into(),
+                taken_over: true,
+                notice_dismissed: false,
+                limit_resets_at_secs: Some(1_700_000_000),
+            }));
+        assert!(flow_of(5, &taken_over_with_reset).is_err());
+
+        let mut dirty_with_reset = paused(5);
+        dirty_with_reset.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: false,
+            limit_resets_at_secs: Some(1_700_000_000),
+        }));
+        assert!(flow_of(5, &dirty_with_reset).is_err());
+
+        for (reason, expected) in [
+            (
+                api::FlowPauseReason::GithubRateLimited,
+                FlowState::WaitingForGithub,
+            ),
+            (
+                api::FlowPauseReason::AgentQuotaLimited,
+                FlowState::WaitingForAgentQuota,
+            ),
+        ] {
+            let mut dismissed_wait = paused(5);
+            dismissed_wait.status =
+                Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                    reason: reason.into(),
+                    taken_over: false,
+                    notice_dismissed: true,
+                    limit_resets_at_secs: Some(1_700_000_000),
+                }));
+            let parsed = flow_of(5, &dismissed_wait).unwrap();
+            assert_eq!(parsed.state, expected);
+            assert_eq!(
+                parsed.limit_resets_at,
                 Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             );
+            dismissed_wait
+                .controls
+                .push(api::FlowControl::DismissNotice.into());
+            assert!(flow_of(5, &dismissed_wait).is_err());
         }
     }
 
@@ -3245,7 +3310,7 @@ mod tests {
                 reason: 999,
                 taken_over: false,
                 notice_dismissed: false,
-                limit_resets_at_secs: None,
+                limit_resets_at_secs: Some(1_700_000_000),
             },
         )));
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];
@@ -3257,6 +3322,7 @@ mod tests {
                 notice_dismissed: false
             }
         );
+        assert_eq!(parsed.limit_resets_at, None);
         assert_eq!(parsed.controls, vec![FlowControl::Resume]);
         assert!(!parsed.interactive);
 
