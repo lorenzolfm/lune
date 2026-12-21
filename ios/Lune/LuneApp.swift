@@ -150,7 +150,7 @@ private struct AskSheet: View {
 
     var body: some View {
         NavigationStack {
-            ChatView(machines: luned.machineNames, chats: $chats)
+            ChatView(machines: luned.machineReaches, chats: $chats)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { asking = false }

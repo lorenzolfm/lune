@@ -46,6 +46,29 @@ private enum Resolution {
     case done
 }
 
+enum InboxTerminalDestination: Hashable {
+    case session(TerminalKey)
+    case terminal(TerminalPlace)
+
+    static func forAgent(_ agent: Agent) -> Self? {
+        if let terminal = agent.seatedTerminal {
+            return .session(terminal)
+        }
+        if let terminal = agent.terminal {
+            return .terminal(TerminalPlace(terminal: terminal, title: agent.name))
+        }
+        return nil
+    }
+
+    static func forNeed(_ need: Need, title: String, in index: IndexedModel?) -> Self? {
+        guard let terminal = need.terminal else { return nil }
+        if index?.agent(at: terminal) != nil {
+            return .session(terminal)
+        }
+        return .terminal(TerminalPlace(terminal: terminal, title: title))
+    }
+}
+
 struct NeedRow: View {
     let need: Need
     @Binding var failed: ActionFailure?
@@ -56,10 +79,10 @@ struct NeedRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let terminal = need.terminal {
-                NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
-                    row
-                }
+            if let destination = InboxTerminalDestination.forNeed(
+                need, title: title, in: luned.indexed)
+            {
+                NavigationLink(value: destination) { row }
             } else {
                 row
             }
@@ -182,10 +205,11 @@ struct AgentRow: View {
     let agent: Agent
     let showProject: Bool
     let askPlace: AskPlace?
-    let onOpenTerminal: (TerminalPlace) -> Void
+    let onOpenTerminal: (InboxTerminalDestination) -> Void
     let onAsk: (AskPlace) -> Void
 
     var body: some View {
+        let terminalDestination = InboxTerminalDestination.forAgent(agent)
         Group {
             if let terminal = agent.seatedTerminal {
                 NavigationLink(value: terminal) { row }
@@ -194,9 +218,9 @@ struct AgentRow: View {
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            if let terminal = agent.terminal {
+            if let terminalDestination {
                 Button("Open terminal", systemImage: "terminal") {
-                    onOpenTerminal(TerminalPlace(terminal: terminal, title: agent.name))
+                    onOpenTerminal(terminalDestination)
                 }
                 .tint(Palette.fillAccent)
             }
@@ -208,9 +232,9 @@ struct AgentRow: View {
             }
         }
         .contextMenu {
-            if let terminal = agent.terminal {
+            if let terminalDestination {
                 Button("Open terminal", systemImage: "terminal") {
-                    onOpenTerminal(TerminalPlace(terminal: terminal, title: agent.name))
+                    onOpenTerminal(terminalDestination)
                 }
             }
             if let askPlace {
@@ -238,11 +262,13 @@ struct AgentRow: View {
                         .monospacedDigit()
                 }
             }
-            HStack(spacing: 7) {
-                StatusDot(tint: agent.mark.tint, status: agent.mark.words)
-                    .accessibilityHidden(agent.mark.words == agent.status.words)
-                Text(agent.status.words).adaptiveLineLimit(2)
-                if agent.mark.isNews { NewDot() }
+            AdaptiveStack(spacing: 7) {
+                HStack(spacing: 7) {
+                    StatusDot(tint: agent.mark.tint, status: agent.mark.words)
+                        .accessibilityHidden(agent.mark.words == agent.status.words)
+                    Text(agent.status.words).adaptiveLineLimit(2)
+                }
+                if agent.mark.isNews { StatusPill.new }
             }
             .font(Palette.Typography.rowSubtitle)
             .foregroundStyle(Palette.status(waits: agent.waits))

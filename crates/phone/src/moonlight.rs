@@ -121,11 +121,17 @@ pub fn flow_hue(state: FlowState) -> MoonlightHue {
         FlowState::Queued => FlowBadgeKind::Queued.hue(),
         FlowState::Running | FlowState::Landing => FlowBadgeKind::Running.hue(),
         FlowState::WaitingInteractive => FlowBadgeKind::WaitingInteractive.hue(),
+        FlowState::Held {
+            notice_dismissed: false,
+        } => FlowBadgeKind::Held.hue(),
         FlowState::ConfirmMerge => FlowBadgeKind::ConfirmMerge.hue(),
         FlowState::Paused {
             notice_dismissed: false,
         } => FlowBadgeKind::Paused.hue(),
-        FlowState::Paused {
+        FlowState::Held {
+            notice_dismissed: true,
+        }
+        | FlowState::Paused {
             notice_dismissed: true,
         }
         | FlowState::WaitingForGithub
@@ -227,5 +233,17 @@ mod tests {
         );
         assert_eq!(flow_hue(FlowState::Landing), MoonlightHue::Cyan);
         assert_eq!(flow_hue(FlowState::Reviewed), MoonlightHue::Green);
+        assert_eq!(
+            flow_hue(FlowState::Held {
+                notice_dismissed: false
+            }),
+            MoonlightHue::Green
+        );
+        assert_eq!(
+            flow_hue(FlowState::Held {
+                notice_dismissed: true
+            }),
+            MoonlightHue::Mute
+        );
     }
 }

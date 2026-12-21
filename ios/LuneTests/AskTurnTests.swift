@@ -26,16 +26,57 @@ struct AskTurnTests {
         #expect(turns[index].stopped == nil)
     }
 
-    @Test func onlyAFailedTurnRestarts() {
-        let answered = AskTurn(words: "answered")
-        let cancelled = AskTurn(words: "cancelled", stopped: .cancelled)
-        var turns = [answered, cancelled]
+    @Test func aCancelledTurnRestartsAtTheEndWithNoStepsOrStop() throws {
+        let marked = Marked(issues: [], pulls: [])
+        let cancelled = AskTurn(
+            words: "Cancel #9", tackles: marked, steps: [.said(text: "partial")],
+            stopped: .cancelled)
+        let answered = AskTurn(words: "done")
+        var turns = [cancelled, answered]
 
-        for turn in [answered, cancelled, AskTurn(words: "gone", stopped: .failed("why"))] {
+        let restarted = turns.restart(cancelled)
+        let index = try #require(restarted)
+
+        #expect(index == 1)
+        #expect(turns.map(\.words) == ["done", "Cancel #9"])
+        #expect(turns[index].id != cancelled.id)
+        #expect(turns[index].tackles == marked)
+        #expect(turns[index].steps.isEmpty)
+        #expect(turns[index].stopped == nil)
+    }
+
+    @Test func onlyAStoppedTurnRestarts() {
+        let answered = AskTurn(words: "answered")
+        var turns = [answered]
+
+        for turn in [
+            answered,
+            AskTurn(words: "gone failed", stopped: .failed("why")),
+            AskTurn(words: "gone cancelled", stopped: .cancelled),
+        ] {
             let restarted = turns.restart(turn)
             #expect(restarted == nil, "\(turn.words)")
         }
-        #expect(turns.map(\.id) == [answered.id, cancelled.id])
+        #expect(turns.map(\.id) == [answered.id])
+    }
+
+    @Test func streamChangesRespectScrollbackUntilANewTurn() {
+        var turn = AskTurn(words: "hello")
+        let started = ScrollFollow(lastTurn: turn, waiting: true)
+        turn.steps.append(.said(text: "partial"))
+        let streamed = ScrollFollow(lastTurn: turn, waiting: true)
+        turn.stopped = .cancelled
+        let stopped = ScrollFollow(lastTurn: turn, waiting: true)
+        let idle = ScrollFollow(lastTurn: turn, waiting: false)
+
+        for (before, after) in [(started, streamed), (streamed, stopped), (stopped, idle)] {
+            #expect(after.shouldScroll(from: before, awayFromEnd: false))
+            #expect(!after.shouldScroll(from: before, awayFromEnd: true))
+        }
+
+        let retry = ScrollFollow(lastTurn: AskTurn(words: turn.words), waiting: true)
+        #expect(retry.shouldScroll(from: idle, awayFromEnd: true))
+        #expect(!retry.shouldScroll(from: retry, awayFromEnd: false))
     }
 
     @Test func wordsWhoseSendIsCancelledStayInTheBoxWithNoFailure() async {

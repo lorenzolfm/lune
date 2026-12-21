@@ -76,28 +76,30 @@ private struct DictationNoticeRow: View {
     let dismiss: () -> Void
 
     var body: some View {
-        HStack(alignment: .center, spacing: 8) {
+        AdaptiveRowHeader(alignment: .center) {
             Label(notice.message, systemImage: "mic.slash")
                 .font(.caption)
                 .foregroundStyle(Palette.mute)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            if notice.opensSettings,
-                let settingsURL = URL(string: UIApplication.openSettingsURLString)
-            {
-                Button("Open Settings") {
-                    openURL(settingsURL)
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Palette.accent)
-                .touchTarget()
-            }
-            Button(action: dismiss) {
-                Label("Dismiss notice", systemImage: "xmark")
-                    .labelStyle(.iconOnly)
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
+        } trailing: {
+            AdaptiveStack(alignment: .center, spacing: 8) {
+                if notice.opensSettings,
+                    let settingsURL = URL(string: UIApplication.openSettingsURLString)
+                {
+                    Button("Open Settings") {
+                        openURL(settingsURL)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Palette.accent)
                     .touchTarget()
+                }
+                Button(action: dismiss) {
+                    Label("Dismiss notice", systemImage: "xmark")
+                        .labelStyle(.iconOnly)
+                        .font(.caption)
+                        .foregroundStyle(Palette.mute)
+                        .touchTarget()
+                }
             }
         }
         .buttonStyle(.borderless)

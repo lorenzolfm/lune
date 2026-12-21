@@ -19,63 +19,59 @@ struct ProjectView: View {
     var body: some View {
         let project = luned.project(at: seat)
         let machine = luned.model?.machines.first { $0.name == seat.machine }
-        Group {
+        MoonList {
+            if let machine {
+                OfflineMachinesSection(machines: [machine])
+            }
             if let project {
-                MoonList {
-                    if let machine {
-                        OfflineMachinesSection(machines: [machine])
-                    }
-                    if let why = project.holds.unlisted {
-                        Section {
-                            Label(why, systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(Palette.mute)
-                        }
-                    }
-                    if let orchestrator = project.orchestrator {
-                        Section {
-                            ViewRow(view: orchestrator.view, failed: $failed)
-                        }
-                    }
-                    ForEach(project.holds.worktrees, id: \.id) { worktree in
-                        Section {
-                            ForEach(worktree.views, id: \.id) { view in
-                                ViewRow(view: view, failed: $failed)
-                            }
-                            if worktree.views.isEmpty {
-                                ContentUnavailableView(
-                                    "No views listed",
-                                    systemImage: "rectangle.on.rectangle.slash",
-                                    description: Text(
-                                        "Start an agent or open a terminal in this worktree."))
-                            }
-                        } header: {
-                            WorktreeHeader(
-                                worktree: worktree,
-                                ask: {
-                                    asking = AskPlace(
-                                        machine: seat.machine, target: .folder(worktree.folder),
-                                        title: worktree.name)
-                                },
-                                flowBusy: flowCoordinator.isBusy(
-                                    WorktreeSeat(machine: seat.machine, worktree: worktree.id)),
-                                performFlow: { performFlow($0, in: worktree) },
-                                closes: !closings.contains(worktree.id),
-                                close: { confirmClose(worktree) })
-                        }
+                if let why = project.holds.unlisted {
+                    Section {
+                        ErrorNotice(why, retry: { retryUnlisted(via: machine?.at.via) })
                     }
                 }
-                .refreshable { await luned.refresh() }
+                if let orchestrator = project.orchestrator {
+                    Section {
+                        ViewRow(view: orchestrator.view, failed: $failed)
+                    }
+                }
+                ForEach(project.holds.worktrees, id: \.id) { worktree in
+                    Section {
+                        ForEach(worktree.views, id: \.id) { view in
+                            ViewRow(view: view, failed: $failed)
+                        }
+                        if worktree.views.isEmpty {
+                            ContentUnavailableView(
+                                "No views listed",
+                                systemImage: "rectangle.on.rectangle.slash",
+                                description: Text(
+                                    "Start an agent or open a terminal in this worktree."))
+                        }
+                    } header: {
+                        WorktreeHeader(
+                            worktree: worktree,
+                            ask: {
+                                asking = AskPlace(
+                                    machine: seat.machine, target: .folder(worktree.folder),
+                                    title: worktree.name)
+                            },
+                            busy: worktreeBusy(for: worktree),
+                            performFlow: { performFlow($0, in: worktree) },
+                            close: { confirmClose(worktree) })
+                    }
+                }
             } else {
-                let unavailable = copyText(key: .projectUnavailable)
-                ContentUnavailableView(
-                    unavailable.summary,
-                    systemImage: "folder.badge.questionmark",
-                    description: Text(
-                        "Lune can’t find this project on \(seat.machine). \(unavailable.hint)")
-                )
-                .moonlit()
+                Section {
+                    let unavailable = copyText(key: .projectUnavailable)
+                    ContentUnavailableView(
+                        unavailable.summary,
+                        systemImage: "folder.badge.questionmark",
+                        description: Text(
+                            "Lune can’t find this project on \(seat.machine). \(unavailable.hint)")
+                    )
+                }
             }
         }
+        .refreshable { await luned.refresh() }
         .alert("Flow queued", isPresented: queuedShown, presenting: queuedFlow) { _ in
             Button("OK") {}
         } message: { detail in
@@ -121,18 +117,27 @@ struct ProjectView: View {
     }
 
     private func confirmClose(_ worktree: Worktree) {
-        guard !closings.contains(worktree.id) else { return }
+        guard worktreeBusy(for: worktree) == nil else { return }
         confirmation = DestructiveConfirmation.closeWorktree(worktree.name) {
             close(worktree)
         }
     }
 
     private func close(_ worktree: Worktree) {
-        guard closings.insert(worktree.id).inserted else { return }
+        let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+        guard !flowCoordinator.isBusy(worktreeSeat), closings.insert(worktree.id).inserted else {
+            return
+        }
         let name = worktree.name
         sensory.fire(.warning)
         announcements.post(Spoken.closingWorktree(name), settles: AnnouncementBus.busySettle)
         Task {
+            defer {
+                let removed = closings.remove(worktree.id)
+                assert(
+                    removed != nil,
+                    "the worktree must stay closing until the close request finishes")
+            }
             do {
                 try await luned.close(worktree, on: seat.machine)
                 announcements.post(Spoken.closedWorktree(name))
@@ -141,11 +146,11 @@ struct ProjectView: View {
                 announcements.cancelPending()
                 fail("Couldn’t close worktree", detail: reason(error))
             }
-            closings.remove(worktree.id)
         }
     }
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
+        guard !closings.contains(worktree.id) else { return }
         switch action {
         case .start(let interactive):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
@@ -192,8 +197,46 @@ struct ProjectView: View {
         sensory.fire(.error)
     }
 
+    private func retryUnlisted(via host: String?) {
+        if let host {
+            luned.refresh(via: host)
+        } else {
+            Task { await luned.refresh() }
+        }
+    }
+
+    private func worktreeBusy(for worktree: Worktree) -> WorktreeBusy? {
+        let isClosing = closings.contains(worktree.id)
+        let isFlowBusy = flowCoordinator.isBusy(
+            WorktreeSeat(machine: seat.machine, worktree: worktree.id))
+        assert(!(isClosing && isFlowBusy), "a worktree cannot close and update a flow at once")
+        return Self.worktreeBusy(closing: isClosing, flowBusy: isFlowBusy)
+    }
+
+    static func worktreeBusy(closing: Bool, flowBusy: Bool) -> WorktreeBusy? {
+        if closing {
+            return .closing
+        }
+        if flowBusy {
+            return .updatingFlow
+        }
+        return nil
+    }
+
     private var queuedShown: Binding<Bool> {
         Binding(get: { queuedFlow != nil }, set: { if !$0 { queuedFlow = nil } })
+    }
+}
+
+enum WorktreeBusy: Equatable {
+    case closing
+    case updatingFlow
+
+    var label: String {
+        switch self {
+        case .closing: "Closing…"
+        case .updatingFlow: "Updating…"
+        }
     }
 }
 
@@ -205,9 +248,8 @@ private enum ProjectFlowAction {
 private struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
-    let flowBusy: Bool
+    let busy: WorktreeBusy?
     let performFlow: (ProjectFlowAction) -> Void
-    let closes: Bool
     let close: () -> Void
 
     var body: some View {
@@ -245,8 +287,8 @@ private struct WorktreeHeader: View {
                 }
             }
             Spacer()
-            if flowBusy {
-                InlineBusyLabel("Updating…", announces: false)
+            if let busy {
+                InlineBusyLabel(busy.label, announces: false)
                     .textCase(nil)
             }
             Menu {
@@ -254,7 +296,7 @@ private struct WorktreeHeader: View {
                     Section("Flow") {
                         FlowControlButtons(
                             controls: flow.controls,
-                            disabled: flowBusy
+                            disabled: busy != nil
                         ) { control, harness in
                             performFlow(.control(control, harness: harness, flow: flow))
                         }
@@ -265,16 +307,17 @@ private struct WorktreeHeader: View {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
                             performFlow(.start(interactive: false))
                         }
-                        .disabled(flowBusy)
+                        .disabled(busy != nil)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
                             performFlow(.start(interactive: true))
                         }
-                        .disabled(flowBusy)
+                        .disabled(busy != nil)
                     }
                 }
                 Button("Ask here", systemImage: "bubble.left", action: ask)
+                    .disabled(busy == .closing)
                 Button("Close worktree", systemImage: "xmark", role: .destructive, action: close)
-                    .disabled(!closes)
+                    .disabled(busy != nil)
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .accessibilityLabel("Worktree actions")
