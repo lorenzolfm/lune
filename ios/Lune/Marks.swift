@@ -11,11 +11,11 @@ struct StatusDot: View {
 }
 
 struct NewDot: View {
+    static let label = "New"
+    static let hue: MoonlightHue = .accent
+
     var body: some View {
-        Circle()
-            .fill(Palette.accent)
-            .frame(width: 8, height: 8)
-            .accessibilityLabel("new")
+        StatusPill(Self.label, hue: Self.hue)
     }
 }
 
@@ -76,21 +76,54 @@ struct FlowBadge: View {
 }
 
 struct BadgeMark: View {
+    enum Presentation: Equatable {
+        case waiting(text: String, accessibilityLabel: String)
+        case new
+        case pill(text: String, hue: MoonlightHue)
+
+        var text: String {
+            switch self {
+            case .waiting(let text, _): text
+            case .new: NewDot.label
+            case .pill(let text, _): text
+            }
+        }
+
+        var accessibilityLabel: String {
+            switch self {
+            case .waiting(_, let label): label
+            case .new: NewDot.label
+            case .pill(let text, _): text
+            }
+        }
+    }
+
     let badge: Badge
 
-    var body: some View {
+    static func presentation(for badge: Badge) -> Presentation {
         switch badge {
         case .waiting(let count):
-            Text("●\(count)")
+            .waiting(text: "●\(count)", accessibilityLabel: "\(count) waiting")
+        case .new:
+            .new
+        case .busy:
+            .pill(text: "Busy", hue: .yellow)
+        }
+    }
+
+    var body: some View {
+        switch Self.presentation(for: badge) {
+        case .waiting(let text, let accessibilityLabel):
+            Text(text)
                 .monospacedDigit()
                 .fontWeight(.bold)
                 .foregroundStyle(Palette.accent)
                 .textCase(nil)
-                .accessibilityLabel("\(count) waiting")
+                .accessibilityLabel(accessibilityLabel)
         case .new:
             NewDot()
-        case .busy:
-            StatusDot(tint: Palette.yellow, status: "busy")
+        case .pill(let text, let hue):
+            StatusPill(text, hue: hue)
         }
     }
 }

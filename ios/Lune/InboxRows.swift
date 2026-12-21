@@ -258,10 +258,12 @@ struct AgentRow: View {
                         .monospacedDigit()
                 }
             }
-            HStack(spacing: 7) {
-                StatusDot(tint: agent.mark.tint, status: agent.mark.words)
-                    .accessibilityHidden(agent.mark.words == agent.status.words)
-                Text(agent.status.words).adaptiveLineLimit(2)
+            AdaptiveStack(spacing: 7) {
+                HStack(spacing: 7) {
+                    StatusDot(tint: agent.mark.tint, status: agent.mark.words)
+                        .accessibilityHidden(agent.mark.words == agent.status.words)
+                    Text(agent.status.words).adaptiveLineLimit(2)
+                }
                 if agent.mark.isNews { NewDot() }
             }
             .font(Palette.Typography.rowSubtitle)

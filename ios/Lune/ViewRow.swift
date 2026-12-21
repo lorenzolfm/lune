@@ -91,7 +91,7 @@ struct ViewRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                 AdaptiveRowHeader {
-                    HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.inline) {
+                    AdaptiveStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.inline) {
                         if mark?.isNews == true { NewDot() }
                         Text(view.title)
                             .font(Palette.Typography.rowTitle)
