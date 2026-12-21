@@ -1862,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn trust_harness_recognizes_claude_and_agy_with_centralized_mcp_flags() {
+    fn trust_harness_recognizes_claude_with_centralized_mcp_flags() {
         assert_eq!(
             TrustHarness::from_argv(
                 "claude",
@@ -1872,16 +1872,6 @@ mod tests {
                 ]
             ),
             Some(TrustHarness::ClaudeCode)
-        );
-        assert_eq!(
-            TrustHarness::from_argv(
-                "agy",
-                &[
-                    "--settings".to_owned(),
-                    "/tmp/lune-1000/mcp/agy-1.json".to_owned()
-                ]
-            ),
-            Some(TrustHarness::Antigravity)
         );
     }
 

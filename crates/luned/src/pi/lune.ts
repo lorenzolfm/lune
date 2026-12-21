@@ -39,7 +39,6 @@ const PI_RESUME_FLAGS: Readonly<Record<string, ResumeFlagSpec>> = {
   "--api-key": { action: "keep", values: "one" },
   "--append-system-prompt": { action: "keep", values: "one" },
   "--extension": { action: "keep", values: "one" },
-  "--mcp-config": { action: "keep", values: "one" },
   "--model": { action: "keep", values: "one" },
   "--models": { action: "keep", values: "one" },
   "--prompt-template": { action: "keep", values: "one" },

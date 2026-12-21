@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use clap::{Subcommand, ValueEnum};
 use lune_domain::agent::Harness;
 use luned::mcp::{
-    HarnessSet, ImportSource, McpServerConfig, McpTransport, ResolvedServer,
+    HarnessSet, ImportDisposition, ImportSource, LaunchInjection, McpServerConfig, McpTransport,
+    ProjectName, ResolvedServer, ServerCommand, ServerName, ServerUrl, ToggleMode,
     default_claude_json_path, default_codex_config_path, default_config_path, discover_native,
-    load_from, remove_server, toggle_server, write_server,
+    import_servers, launch_injection, load_from, remove_server, toggle_server, write_server,
 };
 use serde::Serialize;
 
@@ -159,7 +160,7 @@ pub enum Action {
 
 #[derive(Serialize)]
 struct JsonListOutput<'a> {
-    project: Option<&'a str>,
+    project: Option<&'a ProjectName>,
     harness: Option<&'a str>,
     servers: Vec<ResolvedServer>,
 }
@@ -206,19 +207,24 @@ fn execute(
             harness,
             json,
         } => {
+            let project_name = project.as_deref().map(ProjectName::parse).transpose()?;
             let loaded = load_from(config_path);
             for warning in &loaded.warnings {
                 let _ = writeln!(err, "warning: config.toml: {warning}");
             }
             let harness_filter = harness.map(StartHarness::into_harness);
-            let mut servers = loaded.registry.resolve_all(project.as_deref());
+            if let Some(target) = harness_filter
+                && let LaunchInjection::Unsupported { why } = launch_injection(target)
+            {
+                let _ = writeln!(err, "warning: {}: {why}", target.program());
+            }
+            let mut servers = loaded.registry.resolve_all(project_name.as_ref());
             if let Some(target) = harness_filter {
-                let key = target.program();
-                servers.retain(|server| server.harnesses.get(key).copied().unwrap_or(false));
+                servers.retain(|server| server.harnesses.contains(target));
             }
             if *json {
                 let payload = JsonListOutput {
-                    project: project.as_deref(),
+                    project: project_name.as_ref(),
                     harness: harness_filter.map(Harness::program),
                     servers,
                 };
@@ -229,11 +235,7 @@ fn execute(
                 writeln!(out, "no MCP servers configured").map_err(|error| error.to_string())?;
             } else {
                 for server in &servers {
-                    let active_harnesses: Vec<&str> = server
-                        .harnesses
-                        .iter()
-                        .filter_map(|(name, &on)| on.then_some(name.as_str()))
-                        .collect();
+                    let active_harnesses = server.harnesses.to_names();
                     let state = if server.enabled {
                         "enabled"
                     } else {
@@ -268,16 +270,18 @@ fn execute(
             deny,
             disabled,
         } => {
+            let server_name = ServerName::parse(name)?;
             let transport = match (command, url) {
-                (Some(cmd), None) => McpTransport::Stdio {
-                    command: cmd.clone(),
-                    args: arg.clone(),
-                    env: parse_key_values(env, "--env")?,
-                },
-                (None, Some(endpoint)) => McpTransport::Http {
-                    url: endpoint.clone(),
-                    headers: parse_key_values(header, "--header")?,
-                },
+                (Some(cmd), None) => {
+                    let parsed_command = ServerCommand::parse(cmd)?;
+                    let parsed_env = parse_key_values(env, "--env")?;
+                    McpTransport::stdio(parsed_command, arg.clone(), parsed_env)?
+                }
+                (None, Some(endpoint)) => {
+                    let parsed_url = ServerUrl::parse(endpoint)?;
+                    let parsed_headers = parse_key_values(header, "--header")?;
+                    McpTransport::http(parsed_url, parsed_headers)?
+                }
                 (Some(_), Some(_)) => {
                     return Err("pass either --command or --url, not both".to_owned());
                 }
@@ -290,7 +294,11 @@ fn execute(
             } else {
                 let mut set = HarnessSet::new();
                 for &item in allow {
-                    set.insert(item.into_harness());
+                    let target = item.into_harness();
+                    if let LaunchInjection::Unsupported { why } = launch_injection(target) {
+                        let _ = writeln!(err, "warning: {}: {why}", target.program());
+                    }
+                    set.insert(target);
                 }
                 Some(set)
             };
@@ -304,21 +312,26 @@ fn execute(
                 allow: allow_set,
                 deny: deny_set,
             };
-            write_server(config_path, name, &config)?;
-            writeln!(out, "saved MCP server {name} to {}", config_path.display())
-                .map_err(|error| error.to_string())
+            write_server(config_path, &server_name, &config)?;
+            writeln!(
+                out,
+                "saved MCP server {server_name} to {}",
+                config_path.display()
+            )
+            .map_err(|error| error.to_string())
         }
         Action::Remove { name } => {
-            if remove_server(config_path, name)? {
+            let server_name = ServerName::parse(name)?;
+            if remove_server(config_path, &server_name)? {
                 writeln!(
                     out,
-                    "removed MCP server {name} from {}",
+                    "removed MCP server {server_name} from {}",
                     config_path.display()
                 )
                 .map_err(|error| error.to_string())
             } else {
                 Err(format!(
-                    "MCP server {name:?} not found in {}",
+                    "MCP server {server_name:?} not found in {}",
                     config_path.display()
                 ))
             }
@@ -329,20 +342,24 @@ fn execute(
             enable,
             disable,
         } => {
-            let desired = match (*enable, *disable) {
-                (true, false) => Some(true),
-                (false, true) => Some(false),
-                (false, false) => None,
+            let server_name = ServerName::parse(name)?;
+            let project_name = project.as_deref().map(ProjectName::parse).transpose()?;
+            let mode = match (*enable, *disable) {
+                (true, false) => ToggleMode::Enable,
+                (false, true) => ToggleMode::Disable,
+                (false, false) => ToggleMode::Flip,
                 (true, true) => {
-                    unreachable!("clap enforces conflict between --enable and --disable")
+                    return Err("pass either --enable or --disable, not both".to_owned());
                 }
             };
-            let now_enabled = toggle_server(config_path, name, project.as_deref(), desired)?;
+            let now_enabled =
+                toggle_server(config_path, &server_name, project_name.as_ref(), mode)?;
             let state = if now_enabled { "enabled" } else { "disabled" };
-            let scope = project
-                .as_deref()
-                .map_or_else(|| "globally".to_owned(), |p| format!("for project {p}"));
-            writeln!(out, "MCP server {name} is now {state} {scope}")
+            let scope = project_name.as_ref().map_or_else(
+                || "globally".to_owned(),
+                |target| format!("for project {target}"),
+            );
+            writeln!(out, "MCP server {server_name} is now {state} {scope}")
                 .map_err(|error| error.to_string())
         }
         Action::Import {
@@ -355,40 +372,42 @@ fn execute(
                 writeln!(out, "no native MCP servers found").map_err(|error| error.to_string())?;
                 return Ok(());
             }
-            let existing = load_from(config_path).registry.servers;
-            let mut imported = 0usize;
-            let mut skipped = 0usize;
-            for item in &discovered {
-                let exists = existing.contains_key(&item.name);
-                if exists && !*overwrite {
-                    skipped += 1;
-                    writeln!(
-                        out,
-                        "skip\t{}\t({})\talready exists in config.toml",
-                        item.name, item.origin
-                    )
-                    .map_err(|error| error.to_string())?;
-                    continue;
-                }
-                if *dry_run {
-                    writeln!(out, "would import\t{}\t({})", item.name, item.origin)
+            let summary = import_servers(config_path, &discovered, *overwrite, *dry_run)?;
+            assert_eq!(
+                summary.imported_count + summary.skipped_count,
+                summary.records.len()
+            );
+            for record in &summary.records {
+                match record.disposition {
+                    ImportDisposition::SkippedExisting => {
+                        writeln!(
+                            out,
+                            "skip\t{}\t({})\talready exists in config.toml",
+                            record.name, record.origin
+                        )
                         .map_err(|error| error.to_string())?;
-                } else {
-                    write_server(config_path, &item.name, &item.config)?;
-                    writeln!(out, "imported\t{}\t({})", item.name, item.origin)
-                        .map_err(|error| error.to_string())?;
+                    }
+                    ImportDisposition::Imported => {
+                        let verb = if *dry_run { "would import" } else { "imported" };
+                        writeln!(out, "{verb}\t{}\t({})", record.name, record.origin)
+                            .map_err(|error| error.to_string())?;
+                    }
                 }
-                imported += 1;
             }
             if *dry_run {
                 writeln!(
                     out,
-                    "dry run: {imported} would be imported, {skipped} skipped"
+                    "dry run: {} would be imported, {} skipped",
+                    summary.imported_count, summary.skipped_count
                 )
                 .map_err(|error| error.to_string())?;
             } else {
-                writeln!(out, "imported {imported} server(s), skipped {skipped}")
-                    .map_err(|error| error.to_string())?;
+                writeln!(
+                    out,
+                    "imported {} server(s), skipped {}",
+                    summary.imported_count, summary.skipped_count
+                )
+                .map_err(|error| error.to_string())?;
             }
             Ok(())
         }
@@ -406,12 +425,14 @@ fn parse_key_values(entries: &[String], flag: &str) -> Result<BTreeMap<String, S
         }
         map.insert(key.to_owned(), value.to_owned());
     }
+    assert!(map.len() <= entries.len());
     Ok(map)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
 
     use serde_json::Value as JsonValue;
 
@@ -468,6 +489,7 @@ mod tests {
         assert_eq!(listed["servers"][0]["harnesses"]["claude"], true);
         assert_eq!(listed["servers"][0]["harnesses"]["codex"], true);
         assert_eq!(listed["servers"][0]["harnesses"]["pi"], false);
+        assert_eq!(listed["servers"][0]["harnesses"]["agy"], false);
 
         out.clear();
         execute(
@@ -505,8 +527,10 @@ mod tests {
 
         let claude_raw = r#"{"mcpServers":{"linear":{"url":"https://mcp.linear.app/mcp"}}}"#;
         fs::write(&claude_path, claude_raw).unwrap();
+        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o600)).unwrap();
         let codex_raw = "[mcp_servers.pg]\ncommand = \"pg-mcp\"\n";
         fs::write(&codex_path, codex_raw).unwrap();
+        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         out.clear();
         execute(
@@ -538,8 +562,47 @@ mod tests {
         )
         .unwrap();
         let after = load_from(&config_path);
-        assert!(!after.registry.servers.contains_key("github"));
-        assert!(after.registry.servers.contains_key("linear"));
-        assert!(after.registry.servers.contains_key("pg"));
+        assert!(
+            !after
+                .registry
+                .servers
+                .contains_key(&ServerName::parse("github").unwrap())
+        );
+        assert!(
+            after
+                .registry
+                .servers
+                .contains_key(&ServerName::parse("linear").unwrap())
+        );
+        assert!(
+            after
+                .registry
+                .servers
+                .contains_key(&ServerName::parse("pg").unwrap())
+        );
+    }
+
+    #[test]
+    fn list_and_add_warn_on_unsupported_harnesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        execute(
+            &Action::List {
+                project: None,
+                harness: Some(StartHarness::Pi),
+                json: false,
+            },
+            &config_path,
+            None,
+            None,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("pi has no per-launch MCP flag"), "{stderr}");
     }
 }

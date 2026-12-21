@@ -871,11 +871,18 @@ pub fn start(
         continue_workers: Arc::new(AtomicUsize::new(0)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
         trust,
+        mcp_runtime: McpRuntime::System,
         mcp_artifacts: BTreeMap::new(),
     };
     let thread = thread::Builder::new().name("layouts".to_owned());
     thread.spawn(move || run(layouts, &commands, sweep))?;
     Ok(send)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpRuntime {
+    System,
+    Disabled,
 }
 
 struct Layouts {
@@ -915,6 +922,7 @@ struct Layouts {
     continue_workers: Arc<AtomicUsize>,
     closed_views: VecDeque<ClosedView>,
     trust: crate::trust::TrustStore,
+    mcp_runtime: McpRuntime,
     mcp_artifacts: BTreeMap<TerminalViewId, std::path::PathBuf>,
 }
 
@@ -3111,7 +3119,6 @@ impl Layouts {
             return Err(error);
         }
         let Some(call) = self.make(terminal, cwd.clone(), runs, inner) else {
-            self.cleanup_mcp_artifact(terminal);
             self.unopened(terminal);
             return Err(calls::UNCALLED.to_owned());
         };
@@ -3122,9 +3129,24 @@ impl Layouts {
     }
 
     fn inject_mcp(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) -> Result<(), String> {
+        if self.mcp_runtime == McpRuntime::Disabled {
+            return Ok(());
+        }
         let RunsOwned::Command { program, args, .. } = runs else {
             return Ok(());
         };
+        self.inject_mcp_into_args(terminal, program, args)
+    }
+
+    fn inject_mcp_into_args(
+        &mut self,
+        terminal: TerminalViewId,
+        program: &str,
+        args: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if self.mcp_runtime == McpRuntime::Disabled {
+            return Ok(());
+        }
         let Some(harness) = crate::mcp::harness_from_program(program) else {
             return Ok(());
         };
@@ -3139,7 +3161,11 @@ impl Layouts {
             &runtime_dir,
             terminal.view().get(),
         )?;
+        if let Some(warning) = prepared.warning {
+            log::say(&warning);
+        }
         if prepared.args.is_empty() {
+            assert!(prepared.artifact.is_none());
             return Ok(());
         }
         lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
@@ -3149,6 +3175,60 @@ impl Layouts {
             crate::mcp::remove_ephemeral_file(&previous);
         }
         Ok(())
+    }
+
+    fn refresh_mcp_for_resume(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) {
+        if self.mcp_runtime == McpRuntime::Disabled {
+            return;
+        }
+        let runtime_dir = match crate::folder::find() {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.troubles
+                    .say(format!("mcp runtime dir on resume of {terminal}: {error}"));
+                return;
+            }
+        };
+        match runs {
+            RunsOwned::Shell(_) => {}
+            RunsOwned::Command { program, args, .. } => {
+                if let Some(harness) = crate::mcp::harness_from_program(program) {
+                    let _ = crate::mcp::strip_ephemeral_mcp_args(harness, args, &runtime_dir);
+                }
+                if let Err(error) = self.inject_mcp_into_args(terminal, program, args) {
+                    self.troubles
+                        .say(format!("mcp on resume of {terminal}: {error}"));
+                }
+            }
+            RunsOwned::ResumeInShell { argv, .. } => {
+                let program = argv.program().to_owned();
+                let mut args = argv.args().to_vec();
+                let stripped = crate::mcp::harness_from_program(&program).is_some_and(|harness| {
+                    crate::mcp::strip_ephemeral_mcp_args(harness, &mut args, &runtime_dir)
+                });
+                let injected = match self.inject_mcp_into_args(terminal, &program, &mut args) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.troubles
+                            .say(format!("mcp on resume of {terminal}: {error}"));
+                        false
+                    }
+                };
+                if stripped || injected {
+                    let mut words = Vec::with_capacity(1 + args.len());
+                    words.push(program);
+                    words.extend(args);
+                    match ResumeArgv::parse(words) {
+                        Ok(updated) => *argv = updated,
+                        Err(error) => {
+                            self.cleanup_mcp_artifact(terminal);
+                            self.troubles
+                                .say(format!("mcp argv on resume of {terminal}: {error}"));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn project_name_for(&self, terminal: TerminalViewId) -> Option<String> {
@@ -5638,7 +5718,7 @@ impl Layouts {
             }
         };
         let cwd = spawn_folder.clone();
-        let opened = match opened {
+        let mut opened = match opened {
             SavedOpen::Shell => RunsOwned::Shell(self.shell.clone()),
             SavedOpen::Root(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
@@ -5651,6 +5731,7 @@ impl Layouts {
                 argv,
             },
         };
+        self.refresh_mcp_for_resume(terminal, &mut opened);
         let forget_home = changed_folder || spawn_folder != *folder;
         let ran = (*runs != Runs::Shell).then_some(AftercareRan::Shell {
             folder: spawn_folder,
@@ -10870,6 +10951,7 @@ mod tests {
             continue_workers: Arc::new(AtomicUsize::new(0)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
             trust: crate::trust::TrustStore::disabled(),
+            mcp_runtime: McpRuntime::Disabled,
             mcp_artifacts: BTreeMap::new(),
         }
     }

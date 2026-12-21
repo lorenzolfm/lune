@@ -423,6 +423,7 @@ pub fn insert_harness_args(harness: Harness, args: &mut Vec<String>, extra_args:
     if extra_args.is_empty() {
         return;
     }
+    let before_len = args.len();
     let separator = match harness {
         Harness::ClaudeCode | Harness::Pi | Harness::Codex => "--",
         Harness::Antigravity => "-i",
@@ -431,7 +432,9 @@ pub fn insert_harness_args(harness: Harness, args: &mut Vec<String>, extra_args:
         .iter()
         .position(|arg| arg == separator)
         .unwrap_or(args.len());
+    assert!(pos <= args.len());
     args.splice(pos..pos, extra_args.iter().cloned());
+    assert_eq!(args.len(), before_len + extra_args.len());
 }
 
 #[must_use]

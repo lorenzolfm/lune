@@ -1132,7 +1132,6 @@ fn pi_builtin_rule() -> TrustRule {
             "--api-key",
             "--append-system-prompt",
             "--extension",
-            "--mcp-config",
             "--model",
             "--models",
             "--prompt-template",
@@ -1498,7 +1497,7 @@ enabled = false
     }
 
     #[test]
-    fn builtin_rules_preserve_mcp_launch_flags_for_all_harnesses() {
+    fn builtin_rules_preserve_mcp_launch_flags_for_supported_harnesses() {
         let claude = claude_builtin_rule().flags.expect("claude flags");
         assert_eq!(
             claude.get("--mcp-config"),
@@ -1522,21 +1521,7 @@ enabled = false
                 values: FlagValues::One,
             })
         );
-        let agy = agy_builtin_rule().flags.expect("agy flags");
-        assert_eq!(
-            agy.get("--settings"),
-            Some(&FlagRule {
-                action: FlagAction::Keep,
-                values: FlagValues::One,
-            })
-        );
         let pi = pi_builtin_rule().flags.expect("pi flags");
-        assert_eq!(
-            pi.get("--mcp-config"),
-            Some(&FlagRule {
-                action: FlagAction::Keep,
-                values: FlagValues::One,
-            })
-        );
+        assert_eq!(pi.get("--mcp-config"), None);
     }
 }
