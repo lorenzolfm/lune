@@ -25,12 +25,13 @@ use luned::mux::own::server::{RowsReader, Terminals};
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen, Viewer};
 use luned::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
-    Order, Rect as Placed, Show, Shows, Sides, Step, Towards, View, Where,
+    Order, Rect as Placed, Show, Shows, Sides, SizeOwnership, Step, Towards, View, Where,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::attached::{
@@ -307,6 +308,8 @@ impl ViewportCrop {
         }
         let skip_cols = left - layout_rect.left();
         let skip_rows = top - layout_rect.top();
+        assert!(skip_cols < layout_rect.width);
+        assert!(skip_rows < layout_rect.height);
         let rect = Rect::new(
             self.views.x + (left - vis_left),
             self.views.y + (top - vis_top),
@@ -360,7 +363,15 @@ fn axis_offset(layout: u16, viewport: u16, view_start: u16, cursor: Option<u16>)
             offset = at.saturating_sub(viewport - 1);
         }
     }
-    offset.min(max_offset)
+    let offset = offset.min(max_offset);
+    assert!(offset <= max_offset);
+    if let Some(at) = cursor
+        && at < layout
+    {
+        assert!(at >= offset);
+        assert!(at < offset.saturating_add(viewport));
+    }
+    offset
 }
 
 fn placed_rect(rect: Placed) -> Rect {
@@ -370,7 +381,12 @@ fn placed_rect(rect: Placed) -> Rect {
 fn takes_size_event(event: &typed::Event) -> bool {
     match event {
         typed::Event::Paste(_) => true,
-        typed::Event::Key(key) => key.press != api::Press::Up as i32 && !is_modifier_only_key(key),
+        typed::Event::Key(key) => {
+            matches!(
+                api::Press::try_from(key.press),
+                Ok(api::Press::Down | api::Press::Repeat)
+            ) && !is_modifier_only_key(key)
+        }
         typed::Event::Focus(_) | typed::Event::Mouse(_) | typed::Event::Scroll(_) => false,
     }
 }
@@ -891,14 +907,14 @@ impl Layout {
 
     fn foreign_size(&self) -> Option<ForeignSize> {
         let laid = self.laid()?;
-        if laid.owns_size() != Some(false) {
-            return None;
+        match laid.size_ownership() {
+            SizeOwnership::Other => Some(if self.runs_in_layout() {
+                ForeignSize::InTerminal
+            } else {
+                ForeignSize::CanTake
+            }),
+            SizeOwnership::Owned | SizeOwnership::Unknown => None,
         }
-        Some(if self.runs_in_layout() {
-            ForeignSize::InTerminal
-        } else {
-            ForeignSize::CanTake
-        })
     }
 
     fn needs_take_size(&self) -> bool {
@@ -1361,6 +1377,7 @@ impl Layout {
         if follows {
             self.worktree = laid.worktree();
             self.laid = None;
+            self.take_size_asked = false;
             self.reviews.clear();
             self.pointer = Pointer::Free;
             self.visual = None;
@@ -2408,6 +2425,11 @@ fn draw_foreign_size_bar(
     if bar.is_empty() {
         return;
     }
+    assert_eq!(
+        buffer.area.intersection(bar),
+        bar,
+        "foreign size bar paints inside the buffer"
+    );
     let tabs_end = spans
         .last()
         .map_or(0, |span| span.column.saturating_add(span.columns));
@@ -2487,6 +2509,44 @@ fn draw_zoom_badge(buffer: &mut Buffer, crop: ViewportCrop, outer_layout: Rect) 
     buffer.set_string(badge.x, badge.y, text, style);
 }
 
+fn slice_line_left(line: &Line<'_>, skip: usize, room: usize) -> Line<'static> {
+    let mut col = 0usize;
+    let mut drawn = 0usize;
+    let mut out = Vec::new();
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        let mut piece = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let width = grapheme.width();
+            let next = col + width;
+            if next <= skip {
+                col = next;
+                continue;
+            }
+            if col < skip {
+                if drawn < room {
+                    piece.push(' ');
+                    drawn += 1;
+                }
+            } else {
+                if drawn + width > room {
+                    break;
+                }
+                piece.push_str(grapheme);
+                drawn += width;
+            }
+            col = next;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, style));
+        }
+        if drawn >= room {
+            break;
+        }
+    }
+    Line::from(out)
+}
+
 fn draw_view_tabs(
     buffer: &mut Buffer,
     crop: ViewportCrop,
@@ -2496,16 +2556,25 @@ fn draw_view_tabs(
     focused: ViewId,
     colour: Color,
 ) {
+    let Some(dy) = outer_layout.y.checked_sub(crop.offset_y) else {
+        return;
+    };
+    if dy >= crop.views.height {
+        return;
+    }
+    let y = crop.views.y + dy;
+    let vis_right = crop.offset_x.saturating_add(crop.views.width);
     let start = outer_layout
         .x
         .checked_add(1)
         .expect("a view's border is a terminal column");
     for span in tabs {
-        let lx = start + span.column;
-        let Some(pos) = crop.point(lx, outer_layout.y) else {
+        let lx = start.saturating_add(span.column);
+        let lx_end = lx.saturating_add(span.columns).min(vis_right);
+        let visible_start = lx.max(crop.offset_x);
+        if visible_start >= lx_end {
             continue;
-        };
-        let lit = Rect::new(pos.x, pos.y, span.columns, 1).intersection(crop.views);
+        }
         let (name, columns) = (span.name(), usize::from(span.columns));
         let rest = |lead: &str| " ".repeat(columns.saturating_sub(lead.width() + name.width()));
         let said = if span.id == focused {
@@ -2535,13 +2604,21 @@ fn draw_view_tabs(
                 "a tab paints the columns it was given"
             );
         }
-        buffer.set_line(pos.x, pos.y, &said, lit.width);
-        if let Some((id, harness)) = agent_tab
-            && id == span.id
-        {
-            buffer[(pos.x, pos.y)]
-                .set_symbol(icons::harness(harness))
-                .set_fg(moonlight::TEXT);
+        let x = crop.views.x + (visible_start - crop.offset_x);
+        let width = lx_end - visible_start;
+        if lx >= crop.offset_x {
+            buffer.set_line(x, y, &said, width);
+            if let Some((id, harness)) = agent_tab
+                && id == span.id
+            {
+                buffer[(x, y)]
+                    .set_symbol(icons::harness(harness))
+                    .set_fg(moonlight::TEXT);
+            }
+        } else {
+            let clipped =
+                slice_line_left(&said, usize::from(crop.offset_x - lx), usize::from(width));
+            buffer.set_line(x, y, &clipped, width);
         }
     }
 }
@@ -3984,9 +4061,12 @@ impl Viewed {
             return;
         };
         let takes_size = events.iter().any(takes_size_event);
-        if takes_size && self.layout.needs_take_size() {
+        if takes_size
+            && self.layout.needs_take_size()
+            && let Some(show) = self.show.active()
+        {
             self.layout.take_size_asked = true;
-            self.ask(LayoutAsked::TakeSize);
+            show.ask(LayoutAsked::TakeSize);
         }
         let watcher = self
             .watcher
@@ -8582,5 +8662,112 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(!takes_size_event(&typed::Event::Mouse(
             api::Mouse::default()
         )));
+        let unspecified_press = api::Key {
+            press: api::Press::Unspecified.into(),
+            ..key_said(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap()
+        };
+        assert!(!takes_size_event(&typed::Event::Key(unspecified_press)));
+        let unknown_press = api::Key {
+            press: 99,
+            ..key_said(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap()
+        };
+        assert!(!takes_size_event(&typed::Event::Key(unknown_press)));
+    }
+
+    #[test]
+    fn cropped_split_with_titled_left_pane_and_left_clipped_view_tabs_renders_cleanly() {
+        let mut layout = Layout::new(worktree(1), None);
+        let said = show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 60,
+                rows: 8,
+            }),
+            views: vec![
+                view(11, (0, 0, 20, 8), Some(1)),
+                view(12, (20, 0, 40, 8), Some(2)),
+            ],
+            shown: Some(show_response::laid::Shown::Tiled(12)),
+            version: None,
+            owns_size: Some(false),
+            tabs: Vec::new(),
+        };
+        layout.laid_out(Laid::heard(said).unwrap());
+        layout
+            .titles
+            .insert(ViewId::of(11).unwrap(), "left-shell".to_owned());
+        layout
+            .titles
+            .insert(ViewId::of(12).unwrap(), "right-shell".to_owned());
+        let right_rows: Vec<String> = (0..6).map(|r| format!("{:<38}", format!("r{r}"))).collect();
+        let right_refs: Vec<&str> = right_rows.iter().map(String::as_str).collect();
+        layout
+            .framed(whole(
+                2,
+                &right_refs,
+                Some(Cursor {
+                    row: 1,
+                    column: 35,
+                    shape: CursorShape::Block,
+                    blinking: false,
+                }),
+            ))
+            .unwrap();
+
+        let area = Rect::new(0, 0, 24, 6);
+        let mut buffer = Buffer::empty(area);
+        let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
+        assert!(cursor.is_some());
+        let crop = layout.viewport_crop(None);
+        assert!(crop.offset_x > 20, "{crop:?}");
+        assert!(!row(&buffer, 1, 0, 24).contains("left-shell"));
+
+        let mut tabbed = Layout::new(worktree(1), None);
+        let tabbed_said = show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 40,
+                rows: 8,
+            }),
+            views: vec![
+                view(21, (0, 0, 40, 8), Some(1)),
+                view(22, (0, 0, 40, 8), Some(2)),
+            ],
+            shown: Some(show_response::laid::Shown::Tiled(22)),
+            version: None,
+            owns_size: Some(false),
+            tabs: tab_each(&[21, 22]),
+        };
+        tabbed.laid_out(Laid::heard(tabbed_said).unwrap());
+        tabbed
+            .titles
+            .insert(ViewId::of(21).unwrap(), "alpha-tab".to_owned());
+        tabbed
+            .titles
+            .insert(ViewId::of(22).unwrap(), "beta-tab".to_owned());
+        tabbed
+            .framed(whole(
+                2,
+                &right_refs,
+                Some(Cursor {
+                    row: 0,
+                    column: 25,
+                    shape: CursorShape::Block,
+                    blinking: false,
+                }),
+            ))
+            .unwrap();
+        let tab_area = Rect::new(0, 0, 22, 6);
+        let mut tab_buf = Buffer::empty(tab_area);
+        let _ = tabbed.draw(Clean::of_empty(&mut tab_buf, tab_area), None, None);
+        let tab_crop = tabbed.viewport_crop(None);
+        assert_eq!(tab_crop.offset_x, 5, "{tab_crop:?}");
+        let top_border = row(&tab_buf, 1, 0, 22);
+        assert!(top_border.starts_with("pha-tab  "), "{top_border:?}");
+        assert!(top_border.contains("beta-tab"), "{top_border:?}");
+        assert_eq!(
+            tabbed.tab_under(tab_crop.to_layout(Position::new(0, 0))),
+            Some(ViewId::of(21).unwrap())
+        );
     }
 }

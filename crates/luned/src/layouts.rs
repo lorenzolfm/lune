@@ -1844,11 +1844,7 @@ impl Layouts {
                 self.tell(client, event);
             }
             Command::Left(client) => {
-                if let Some(removed) = self.clients.remove(&client)
-                    && let Some((worktree, _)) = removed.showing()
-                {
-                    self.client_left_worktree(client, worktree);
-                }
+                self.remove_client(client);
             }
             Command::HoldSize {
                 terminal,
@@ -2242,7 +2238,7 @@ impl Layouts {
         if told(&held.out, word) {
             held.echoed = heard;
         } else {
-            self.clients.remove(&client);
+            self.remove_client(client);
         }
     }
 
@@ -2680,6 +2676,14 @@ impl Layouts {
         }
     }
 
+    fn remove_client(&mut self, id: ClientId) {
+        if let Some(removed) = self.clients.remove(&id)
+            && let Some((worktree, _)) = removed.showing()
+        {
+            self.client_left_worktree(id, worktree);
+        }
+    }
+
     fn take_size(&mut self, id: ClientId) {
         let Some(client) = self.clients.get(&id) else {
             return;
@@ -2876,7 +2880,7 @@ impl Layouts {
         if told(&held.out, word) {
             held.echoed = heard;
         } else {
-            self.clients.remove(&client);
+            self.remove_client(client);
         }
     }
 
@@ -3702,7 +3706,7 @@ impl Layouts {
             if shown == worktree || told(&it.out, sent) {
                 taken = true;
             } else {
-                self.clients.remove(&client);
+                self.remove_client(client);
             }
         }
         Ok(taken.then_some(worktree))
@@ -8100,19 +8104,32 @@ impl Layouts {
             }
             MoveTo::Made { .. } | MoveTo::MadeGit { .. } => (LayoutRef::EMPTY, None),
         };
-        let followers: Vec<ClientId> = self
+        let from_owner = self
+            .worktree_sizing
+            .get(&from)
+            .and_then(|sizing| sizing.owner);
+        let moved_key = self.known.get(&terminal).map(|known| known.key);
+        let mut followers: Vec<ClientId> = self
             .clients
             .iter()
             .filter(|(_, client)| follows(client))
             .map(|(id, _)| *id)
             .collect();
+        if let Some(owner) = from_owner
+            && let Some(pos) = followers.iter().position(|&id| id == owner)
+        {
+            followers.swap(0, pos);
+        }
         let size = bound
             .and_then(|bound| self.worktree_sizing.get(&bound).map(|sizing| sizing.size))
             .or_else(|| {
                 followers
                     .iter()
                     .filter_map(|id| self.clients.get(id))
-                    .find(|client| !inside(client, target, &self.known))
+                    .find(|client| {
+                        moved_key.is_none_or(|key| client.runs_in != Some(key))
+                            && !inside(client, target, &self.known)
+                    })
                     .map(|client| client.size)
             })
             .unwrap_or(UNSHOWN_SIZE);
@@ -8274,26 +8291,27 @@ impl Layouts {
                 clients.remove(&id);
             }
         }
-        worktree_sizing.retain(|worktree, _| projects.find(*worktree).is_some());
-        for (&worktree, sizing) in worktree_sizing.iter_mut() {
-            let (_, found) = projects
-                .find(worktree)
-                .expect("a kept worktree sizing entry refers to a held worktree");
+        worktree_sizing.retain(|&worktree, sizing| {
+            let Some((_, found)) = projects.find(worktree) else {
+                return false;
+            };
             let Some(owner) = sizing.owner else {
-                continue;
+                return true;
             };
             match clients.get(&owner) {
-                Some(client)
-                    if client.showing_worktree(worktree)
-                        && !inside(client, found.layout(), known) =>
-                {
+                Some(client) if client.showing_worktree(worktree) => {
+                    if inside(client, found.layout(), known) {
+                        return false;
+                    }
                     sizing.size = client.size;
+                    true
                 }
                 _ => {
                     sizing.owner = None;
+                    true
                 }
             }
-        }
+        });
         let worktrees: BTreeSet<WorktreeId> = clients
             .values()
             .filter_map(Client::showing)
@@ -8445,6 +8463,32 @@ impl Layouts {
                 && sizing.owner == Some(id)
             {
                 sizing.owner = None;
+            }
+        }
+        for (&worktree, sizing) in worktree_sizing.iter() {
+            let (_, found) = projects
+                .find(worktree)
+                .expect("every tracked worktree sizing entry refers to a held worktree");
+            if let Some(owner) = sizing.owner {
+                let client = clients
+                    .get(&owner)
+                    .expect("an active worktree size owner is a connected client");
+                assert!(
+                    client.showing_worktree(worktree),
+                    "an active worktree size owner shows that worktree"
+                );
+                assert!(
+                    !inside(client, found.layout(), known),
+                    "an inner client never owns its worktree's size"
+                );
+                assert_eq!(
+                    sizing.size, client.size,
+                    "a worktree's size matches its active owner's size"
+                );
+                assert_eq!(
+                    sizing.last_machine, client.machine,
+                    "a worktree's last machine matches its active owner's machine"
+                );
             }
         }
         assert!(
@@ -13581,5 +13625,237 @@ mod tests {
             true,
         );
         assert!(matches!(commands.try_recv(), Ok(Core::Terminals(ref map)) if map.len() == 4));
+    }
+
+    #[test]
+    fn moved_keeps_owner_over_earlier_spectator_and_excludes_inner_client_of_moved_terminal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+
+        let dir_from = Dir::parse("/w/from").unwrap();
+        let dir_to = Dir::parse("/w/to").unwrap();
+        let Ok(Some(Made::Project(project_from))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_from.clone(), None),
+            name: None,
+        }) else {
+            panic!("first project created");
+        };
+        let Ok(Some(Made::Project(project_to))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_to, None),
+            name: None,
+        }) else {
+            panic!("second project created");
+        };
+        let from = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_from)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let to = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_to)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let terminal = layouts.store.fresh_terminal().unwrap();
+        let view = terminal.view();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(terminal, dir_from, Runs::Shell)),
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let key = TerminalKey {
+            id: 42.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        layouts.known.insert(
+            terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+
+        let spectator_size = Size::of(60, 20).unwrap();
+        let owner_size = Size::of(120, 40).unwrap();
+        let (out1, _rx1) = answers::channel(ANSWERS_MAX);
+        let spectator = layouts
+            .came(Arrival {
+                worktree: from,
+                size: spectator_size,
+                runs_in: None,
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out: out1,
+            })
+            .unwrap();
+        let (out2, _rx2) = answers::channel(ANSWERS_MAX);
+        let owner = layouts
+            .came(Arrival {
+                worktree: from,
+                size: owner_size,
+                runs_in: None,
+                machine: MachineId::of(2),
+                again: false,
+                asked_number: None,
+                out: out2,
+            })
+            .unwrap();
+        layouts.take_size(owner);
+        assert_eq!(layouts.worktree_sizing[&from].owner, Some(owner));
+        assert!(spectator.0 < owner.0);
+
+        layouts.moved(terminal, MoveTo::Worktree(to)).unwrap();
+        layouts.settle();
+        assert_eq!(layouts.worktree_sizing[&to].owner, Some(owner));
+        assert_eq!(layouts.worktree_sizing[&to].size, owner_size);
+        assert_eq!(layouts.worktree_sizing[&from].owner, None);
+
+        let dir_third = Dir::parse("/w/third").unwrap();
+        let Ok(Some(Made::Project(project_third))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_third, None),
+            name: None,
+        }) else {
+            panic!("third project created");
+        };
+        let third = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_third)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        layouts.remove_client(spectator);
+        layouts.remove_client(owner);
+        let inner_size = Size::of(50, 16).unwrap();
+        let (out3, _rx3) = answers::channel(ANSWERS_MAX);
+        let inner = layouts
+            .came(Arrival {
+                worktree: to,
+                size: inner_size,
+                runs_in: Some(key),
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out: out3,
+            })
+            .unwrap();
+        assert_eq!(layouts.clients[&inner].showing(), Some((to, Some(view))));
+
+        layouts.moved(terminal, MoveTo::Worktree(third)).unwrap();
+        layouts.settle();
+        assert!(!layouts.worktree_sizing.contains_key(&third));
+        assert_eq!(layouts.worktree_size(third), UNSHOWN_SIZE);
+    }
+
+    #[test]
+    fn settle_drops_sizing_entry_when_owner_becomes_inner_client() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+
+        let dir_from = Dir::parse("/w/from").unwrap();
+        let dir_to = Dir::parse("/w/to").unwrap();
+        let Ok(Some(Made::Project(project_from))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_from.clone(), None),
+            name: None,
+        }) else {
+            panic!("first project created");
+        };
+        let Ok(Some(Made::Project(project_to))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_to, None),
+            name: None,
+        }) else {
+            panic!("second project created");
+        };
+        let from = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_from)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let to = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_to)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let terminal = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(terminal, dir_from, Runs::Shell)),
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let key = TerminalKey {
+            id: 77.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        layouts.known.insert(
+            terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+
+        let inner_size = Size::of(50, 16).unwrap();
+        let (out, _rx) = answers::channel(ANSWERS_MAX);
+        let client = layouts
+            .came(Arrival {
+                worktree: to,
+                size: inner_size,
+                runs_in: Some(key),
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out,
+            })
+            .unwrap();
+        assert_eq!(layouts.worktree_sizing[&to].owner, Some(client));
+
+        layouts.moved(terminal, MoveTo::Worktree(to)).unwrap();
+        layouts.settle();
+        assert!(!layouts.worktree_sizing.contains_key(&to));
+        assert_eq!(layouts.known[&terminal].settled, None);
     }
 }

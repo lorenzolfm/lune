@@ -214,13 +214,31 @@ struct Showing {
     tab: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeOwnership {
+    Owned,
+    Other,
+    Unknown,
+}
+
+impl SizeOwnership {
+    #[must_use]
+    const fn of_api(owns_size: Option<bool>) -> Self {
+        match owns_size {
+            Some(true) => Self::Owned,
+            Some(false) => Self::Other,
+            None => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Laid {
     worktree: WorktreeId,
     size: Size,
     shown: Option<Showing>,
     version: Option<api::Version>,
-    owns_size: Option<bool>,
+    size_ownership: SizeOwnership,
 }
 
 impl Laid {
@@ -240,8 +258,8 @@ impl Laid {
     }
 
     #[must_use]
-    pub fn owns_size(&self) -> Option<bool> {
-        self.owns_size
+    pub fn size_ownership(&self) -> SizeOwnership {
+        self.size_ownership
     }
 
     #[must_use]
@@ -358,7 +376,7 @@ impl Laid {
             ));
         }
         let version = laid.version;
-        let owns_size = laid.owns_size;
+        let size_ownership = SizeOwnership::of_api(laid.owns_size);
         let said_tabs = laid.tabs;
         let mut before = laid
             .views
@@ -372,7 +390,7 @@ impl Laid {
                     size,
                     shown: None,
                     version,
-                    owns_size,
+                    size_ownership,
                 });
             }
             None => return Err("a layout of terminals focuses none".to_owned()),
@@ -423,7 +441,7 @@ impl Laid {
                 tab,
             }),
             version,
-            owns_size,
+            size_ownership,
         })
     }
 }
@@ -1337,15 +1355,15 @@ mod tests {
             ..laid(Vec::new(), None)
         })
         .unwrap();
-        assert_eq!(unowned.owns_size(), Some(false));
+        assert_eq!(unowned.size_ownership(), SizeOwnership::Other);
         let owned = Laid::heard(show_response::Laid {
             owns_size: Some(true),
             ..laid(halves(), Some(tiled(1)))
         })
         .unwrap();
-        assert_eq!(owned.owns_size(), Some(true));
+        assert_eq!(owned.size_ownership(), SizeOwnership::Owned);
         let legacy = Laid::heard(laid(halves(), Some(tiled(1)))).unwrap();
-        assert_eq!(legacy.owns_size(), None);
+        assert_eq!(legacy.size_ownership(), SizeOwnership::Unknown);
     }
 
     #[test]

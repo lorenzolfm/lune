@@ -670,16 +670,15 @@ pub(crate) fn border(
     style: Style,
     named: Style,
 ) {
-    if outer.is_empty() {
-        return;
-    }
-    let outer_layout = Rect::new(
-        outer.x.saturating_sub(views.x),
-        outer.y.saturating_sub(views.y),
-        outer.width,
-        outer.height,
+    border_cropped(
+        buffer,
+        views,
+        outer,
+        (views.x, views.y),
+        title,
+        style,
+        named,
     );
-    border_cropped(buffer, views, outer_layout, (0, 0), title, style, named);
 }
 
 pub(crate) fn border_cropped(
@@ -694,11 +693,19 @@ pub(crate) fn border_cropped(
     if outer.is_empty() || views.is_empty() {
         return;
     }
+    assert_eq!(
+        buffer.area.intersection(views),
+        views,
+        "cropped border paints inside the buffer"
+    );
     let set = border::ROUNDED;
     let (left, top) = (outer.left(), outer.top());
     let (right, bottom) = (outer.right() - 1, outer.bottom() - 1);
     let vis_right = offset_x.saturating_add(views.width);
     let vis_bottom = offset_y.saturating_add(views.height);
+    if right < offset_x || left >= vis_right || bottom < offset_y || top >= vis_bottom {
+        return;
+    }
     let mut put = |lx: u16, ly: u16, symbol: &str| {
         if lx >= offset_x
             && lx < vis_right
@@ -745,7 +752,8 @@ pub(crate) fn border_cropped(
     }
     let title_start = left.saturating_add(1);
     let title_end = right.min(vis_right);
-    if title_start >= title_end {
+    let visible_start = title_start.max(offset_x);
+    if visible_start >= title_end {
         return;
     }
     let label = format!(" {title} ");
@@ -760,6 +768,7 @@ pub(crate) fn border_cropped(
         );
         return;
     }
+    assert!(title_end > offset_x);
     let skip = usize::from(offset_x - title_start);
     let room = usize::from(title_end - offset_x);
     let mut col = 0usize;
@@ -886,14 +895,16 @@ pub(crate) fn draw_rows_cropped(
         return;
     };
     for (view_row, line) in (0..area.height).zip(visible_rows) {
-        let row = skip_rows + view_row;
+        let Some(row) = skip_rows.checked_add(view_row) else {
+            break;
+        };
         let mut column: u16 = 0;
         for glyph in line.glyphs() {
             if column >= end_column {
                 break;
             }
             let width = glyph.shows.columns();
-            let next_column = column + width;
+            let next_column = column.saturating_add(width);
             if next_column <= skip_columns {
                 column = next_column;
                 continue;
@@ -2122,5 +2133,54 @@ mod tests {
         assert!(!buffer[(1, 2)].modifier.contains(Modifier::REVERSED));
         assert!(buffer[(2, 2)].modifier.contains(Modifier::REVERSED));
         assert!(buffer[(3, 2)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn border_cropped_skips_offscreen_left_pane_and_clips_left_edge_title() {
+        let views = Rect::new(2, 1, 10, 4);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 14, 6));
+        let style = Style::new();
+        border_cropped(
+            &mut buffer,
+            views,
+            Rect::new(0, 0, 8, 4),
+            (12, 0),
+            "completely-off-left",
+            style,
+            style,
+        );
+        for y in views.top()..views.bottom() {
+            for x in views.left()..views.right() {
+                assert_eq!(buffer[(x, y)].symbol(), " ");
+            }
+        }
+
+        border_cropped(
+            &mut buffer,
+            views,
+            Rect::new(0, 0, 8, 4),
+            (7, 0),
+            "only-right-border",
+            style,
+            style,
+        );
+        assert_eq!(buffer[(2, 1)].symbol(), "╮");
+        assert_eq!(buffer[(2, 2)].symbol(), "│");
+        assert_eq!(buffer[(2, 4)].symbol(), "╯");
+
+        let mut partial = Buffer::empty(Rect::new(0, 0, 14, 6));
+        border_cropped(
+            &mut partial,
+            views,
+            Rect::new(0, 0, 12, 4),
+            (4, 0),
+            "日abcdef",
+            style,
+            style,
+        );
+        let top: String = (views.left()..views.right())
+            .map(|x| partial[(x, views.y)].symbol())
+            .collect();
+        assert_eq!(top, "abcdef ╮  ");
     }
 }
