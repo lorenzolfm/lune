@@ -2110,17 +2110,11 @@ mod tests {
         home.listed(Ok(full_work()), now);
         let area = Rect::new(0, 0, 60, 24);
         let mut buffer = Buffer::empty(area);
-        let started = Instant::now();
         for _ in 0..1000 {
             home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         }
-        let elapsed = started.elapsed();
         assert_eq!(home.list_rebuilds, 1);
         assert_eq!(home.rows_formatted, 17);
         assert_eq!(buffer[(1, 0)].symbol(), "l");
-        eprintln!(
-            "redraw_1000_frames_of_full_home_at_60x24: elapsed={elapsed:?} rebuilds={} rows_formatted={}",
-            home.list_rebuilds, home.rows_formatted
-        );
     }
 }
