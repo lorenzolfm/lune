@@ -45,7 +45,7 @@ struct ViewRow: View {
                 Button("Close", systemImage: "xmark") {
                     confirmClose(terminal)
                 }
-                .tint(Palette.red)
+                .tint(Palette.fillRed)
                 .disabled(closing)
             }
         }

@@ -52,6 +52,7 @@ enum Palette {
     static let accent = adapting(\.accent)
     static let fillAccent = adapting(\.fillAccent)
     static let fillBlue = adapting(\.fillBlue)
+    static let fillRed = adapting(\.fillRed)
     static let border = adapting(\.border)
 
     static func hue(_ hue: MoonlightHue) -> Color {
