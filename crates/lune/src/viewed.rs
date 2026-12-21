@@ -1745,7 +1745,7 @@ impl Layout {
         clean: Clean<'_>,
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
-    ) -> (Option<Position>, Vec<RibbonOverlay>) {
+    ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
         let (buffer, area) = clean.into_buffer();
         if area.is_empty() {
             return (None, Vec::new());
@@ -1888,7 +1888,9 @@ impl Layout {
                         };
                         let drawn = draw_screen(buffer, seen, screen, highlight);
                         if mine_live {
-                            cursor = drawn;
+                            cursor = drawn.and_then(|pos| {
+                                crate::cursor::CursorPlacement::terminal(pos, seen)
+                            });
                         }
                         if let Some(visual) = visual {
                             visual.draw_overlay(
@@ -1926,12 +1928,18 @@ impl Layout {
                     );
                     let style = Style::new().fg(moonlight::MUTE);
                     buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
+                    if mine {
+                        cursor = crate::cursor::navigation_on_row(buffer, seen, seen.y);
+                    }
                     continue;
                 }
                 Found::Welcome => {
                     let style = Style::new().fg(if mine { colour } else { moonlight::MUTE });
                     for (line, y) in WELCOME.iter().zip(seen.top()..seen.bottom()) {
                         buffer.set_stringn(seen.x, y, line, usize::from(seen.width), style);
+                    }
+                    if mine {
+                        cursor = crate::cursor::navigation_on_row(buffer, seen, seen.y);
                     }
                     continue;
                 }
@@ -1943,35 +1951,48 @@ impl Layout {
                         review_slot = review_slot.saturating_add(1);
                         KittyTarget { cell_px, image_id }
                     });
-                    if let Some(pane) = self.reviews.get_mut(&view_id)
-                        && let Some(overlay) = pane.draw(buffer, seen, mine, kitty)
-                    {
-                        overlays.push(overlay);
+                    if let Some(pane) = self.reviews.get_mut(&view_id) {
+                        let (overlay, review_cursor) = pane.draw(buffer, seen, mine, kitty);
+                        if let Some(overlay) = overlay {
+                            overlays.push(overlay);
+                        }
+                        if mine {
+                            cursor = review_cursor;
+                        }
                     }
                     continue;
                 }
                 Found::Findings => {
                     if let Some(pane) = self.findings.get_mut(&view_id) {
-                        pane.draw(buffer, seen);
+                        let findings_cursor = pane.draw(buffer, seen);
+                        if mine {
+                            cursor = findings_cursor;
+                        }
                     }
                     continue;
                 }
                 Found::Dashboard => {
                     if let Some(pane) = self.dashboards.get_mut(&view_id) {
-                        pane.draw(buffer, seen, mine);
+                        let dash_cursor = pane.draw(buffer, seen, mine);
+                        if mine {
+                            cursor = dash_cursor;
+                        }
                     }
                     continue;
                 }
             };
             let style = Style::new().fg(moonlight::MUTE);
             buffer.set_stringn(seen.x, seen.y, &said, usize::from(seen.width), style);
+            if mine {
+                cursor = crate::cursor::navigation_on_row(buffer, seen, seen.y);
+            }
             if mine && self.go_prefix == GoPrefix::Pending {
                 draw_pending_go_border(buffer, views, outer);
             }
         }
         if let Some(at) = cursor {
             assert!(
-                views.contains(at),
+                views.contains(at.position),
                 "a drawn cursor lies inside the layout's views"
             );
         }
@@ -3738,7 +3759,7 @@ impl Viewed {
         clean: Clean<'_>,
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
-    ) -> (Option<Position>, Vec<RibbonOverlay>) {
+    ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
         self.layout.draw(clean, hover, kitty_cell_px)
     }
 
@@ -4449,7 +4470,7 @@ mod tests {
         );
         moonlight::assert_buffer_contrast(&buffer, "split views");
         assert_eq!(row(&buffer, 5, 2, 24), " ".repeat(22));
-        assert_eq!(cursor, Some(Position::new(5, 3)));
+        assert_eq!(cursor.map(|c| c.position), Some(Position::new(5, 3)));
         let mut small = Buffer::empty(Rect::new(0, 0, 14, 3));
         assert_eq!(
             layout
@@ -5021,7 +5042,7 @@ mod tests {
         );
         assert_eq!(row(&buffer, 2, 1, 9), format!("{row0_lead}bcdefgh"));
         assert_eq!(row(&buffer, 3, 1, 9), format!("{updated_lead}RSTUVWX"));
-        assert_eq!(cursor_at, Some(Position::new(4, 3)));
+        assert_eq!(cursor_at.map(|c| c.position), Some(Position::new(4, 3)));
     }
 
     #[test]

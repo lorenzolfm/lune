@@ -1121,11 +1121,11 @@ impl Ask {
         over: Rect,
         picked: Harness,
         wall: SystemTime,
-    ) -> Cadence {
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some(box_room) = BoxRoom::of(over) else {
             self.unshown();
-            return cadence;
+            return (cadence, None);
         };
         let (inner, room) = (box_room.inner(), box_room.room());
         let switches = self.switches_agent();
@@ -1172,11 +1172,12 @@ impl Ask {
         let box_area = box_room.draw(buffer, TITLE, &right, body.lines().chain(&footer));
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
+        let cursor = self.cursor_placement(buffer, box_area, &body, true);
         self.finish_draw(buffer, box_area, body, footer.len(), spots);
         if kept_spinner {
             cadence.spin();
         }
-        cadence
+        (cadence, cursor)
     }
 
     pub fn draw_docked(
@@ -1188,7 +1189,7 @@ impl Ask {
         hints: &[(Hint, &str)],
         cursor: bool,
         wall: SystemTime,
-    ) -> (u16, Cadence) {
+    ) -> (u16, Cadence, Option<crate::cursor::CursorPlacement>) {
         assert!(
             most <= area.height,
             "docked ask row budget fits in the home area"
@@ -1201,7 +1202,7 @@ impl Ask {
             .filter(|inner| *inner > 0)
         else {
             self.unshown();
-            return (0, cadence);
+            return (0, cadence, None);
         };
         let body_rows_max = usize::from(most.saturating_sub(3));
         let mut body = self.body(inner, body_rows_max, cursor, sidebar::frame(wall));
@@ -1214,11 +1215,44 @@ impl Ask {
         let asked = Rect::new(area.x, area.bottom() - rows, area.width, rows);
         let lines: Vec<&Line<'_>> = body.lines().chain(&footer).collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
+        let placement = cursor
+            .then(|| self.cursor_placement(buffer, asked, &body, true))
+            .flatten();
         self.finish_draw(buffer, asked, body, footer.len(), spots);
         if kept_spinner {
             cadence.spin();
         }
-        (rows, cadence)
+        (rows, cadence, placement)
+    }
+
+    fn cursor_placement(
+        &self,
+        buffer: &Buffer,
+        box_area: Rect,
+        body: &Body,
+        show_input: bool,
+    ) -> Option<crate::cursor::CursorPlacement> {
+        let content_area = Rect::new(
+            box_area.x + 1,
+            box_area.y + 1,
+            box_area.width.saturating_sub(2),
+            box_area.height.saturating_sub(2),
+        );
+        if show_input
+            && !self.turning()
+            && let Some(last) = body.rows.last()
+        {
+            let row = u16::try_from(body.rows.len() - 1).unwrap_or(u16::MAX);
+            let col = u16::try_from(last.line.width()).unwrap_or(u16::MAX);
+            return crate::cursor::CursorPlacement::text_input(
+                ratatui::layout::Position::new(
+                    content_area.x.saturating_add(col),
+                    content_area.y.saturating_add(row),
+                ),
+                content_area,
+            );
+        }
+        crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
     }
 
     fn finish_draw(
@@ -1321,7 +1355,7 @@ impl Ask {
 fn prompt_rows(
     typed: &str,
     after_talk: bool,
-    cursor: bool,
+    _cursor: bool,
     inner: usize,
     style: Style,
 ) -> Vec<BodyRow> {
@@ -1334,43 +1368,13 @@ fn prompt_rows(
             spinner: false,
         });
     }
-    let prompt = if cursor {
-        format!("› {typed}_")
-    } else {
-        format!("› {typed}")
-    };
+    let prompt = format!("› {typed}");
     for (line, join) in menu::wrap_joined(&prompt, inner, style) {
         rows.push(BodyRow {
             line,
             join,
             cut: None,
             spinner: false,
-        });
-    }
-    if cursor {
-        let last_row = rows
-            .last_mut()
-            .expect("wrapped prompt has at least one line");
-        let last_grapheme = last_row
-            .line
-            .styled_graphemes(Style::new())
-            .last()
-            .expect("wrapped prompt line has at least one grapheme");
-        let without_cursor = last_grapheme
-            .symbol
-            .strip_suffix('_')
-            .expect("wrapped prompt ends with the input cursor");
-        let width = sweep::line_cells(&last_row.line)
-            .checked_sub(1)
-            .expect("wrapped prompt line includes its one-cell margin");
-        let cursor_cells = sweep::cells(last_grapheme.symbol);
-        assert!(
-            width >= cursor_cells,
-            "prompt line width covers its cursor glyph"
-        );
-        last_row.cut = Some(RowCut {
-            column: width - cursor_cells,
-            took: without_cursor.to_owned(),
         });
     }
     rows
@@ -1725,7 +1729,7 @@ mod tests {
             shown(&mut ask, 50, 6),
             [
                 "╭─ Ask ────────────────────────────── lune/main ─╮",
-                "│ › close bipa and elo_                          │",
+                "│ › close bipa and elo                           │",
                 "│                                                │",
                 "│ \u{ec82} claude  <TAB> another agent                  │",
                 "│ <ENTER> Send  <Alt r> Dictate  <ESC> Close     │",
@@ -1797,7 +1801,7 @@ mod tests {
             lines[7..9],
             [
                 "│                                                │",
-                "│ › yes_                                         │",
+                "│ › yes                                          │",
             ]
         );
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Send);
@@ -1816,7 +1820,7 @@ mod tests {
                 "│ › yes                                          │",
                 "│ ask: claude failed: no such session            │",
                 "│                                                │",
-                "│ › _                                            │",
+                "│ ›                                              │",
             ]
         );
         assert!(!ask.turning());
@@ -1874,7 +1878,7 @@ mod tests {
                 "│   $ lune open tab 6                  │",
                 "│ Opened six tabs.                     │",
                 "│                                      │",
-                "│ › _                                  │",
+                "│ ›                                    │",
                 "│                                      │",
                 "│ \u{ec82} claude  <TAB> another agent        │",
                 "│ <ENTER>/<Alt r>/<Alt y>/<ESC>        │",
@@ -2202,17 +2206,17 @@ mod tests {
             ask.draw(&mut buffer, area, Harness::ClaudeCode, drawn.system)
         };
         assert_eq!(
-            paint(50, 4).wait(drawn, drawn),
+            paint(50, 4).0.wait(drawn, drawn),
             None,
             "height 4 leaves zero body lines"
         );
         assert_eq!(
-            paint(50, 5).wait(drawn, drawn),
+            paint(50, 5).0.wait(drawn, drawn),
             None,
             "height 5 drains the spinner to show ellipsis"
         );
         assert_eq!(
-            paint(50, 6).wait(drawn, drawn),
+            paint(50, 6).0.wait(drawn, drawn),
             Some(sidebar::SPIN),
             "height 6 keeps the spinner on screen"
         );

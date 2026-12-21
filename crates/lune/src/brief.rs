@@ -778,10 +778,16 @@ impl Briefing {
         matches!(self.stage, Stage::Asking { .. })
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime, reads: bool) -> Cadence {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+        reads: bool,
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = room(over) else {
-            return cadence;
+            return (cadence, None);
         };
         let dim = Style::new().add_modifier(Modifier::DIM);
         let offers = reads && self.aloud_unasked();
@@ -836,7 +842,7 @@ impl Briefing {
             lines.extend((lines_room > 0).then(|| Line::styled(" …", dim)));
         }
         lines.extend(footer);
-        boxed(
+        let box_area = boxed(
             buffer,
             over,
             &self.title,
@@ -846,7 +852,16 @@ impl Briefing {
         if kept_spinner {
             cadence.spin();
         }
-        cadence
+        let cursor = box_area.and_then(|area| {
+            let content_area = Rect::new(
+                area.x + 1,
+                area.y + 1,
+                area.width.saturating_sub(2),
+                area.height.saturating_sub(2),
+            );
+            crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
+        });
+        (cadence, cursor)
     }
 }
 
@@ -1820,17 +1835,17 @@ Its transcript is unknown: its harness names none for it.
             briefing.draw(&mut buffer, area, drawn.system, false)
         };
         assert_eq!(
-            paint(40, 4).wait(drawn, drawn),
+            paint(40, 4).0.wait(drawn, drawn),
             None,
             "height 4 leaves zero body lines"
         );
         assert_eq!(
-            paint(2, 8).wait(drawn, drawn),
+            paint(2, 8).0.wait(drawn, drawn),
             None,
             "zero inner width draws no spinner"
         );
         assert_eq!(
-            paint(40, 5).wait(drawn, drawn),
+            paint(40, 5).0.wait(drawn, drawn),
             Some(sidebar::SPIN),
             "height 5 draws the waiting spinner"
         );

@@ -462,7 +462,7 @@ impl Home {
         area: Rect,
         focus: Focus,
         wall: SystemTime,
-    ) -> Cadence {
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
@@ -473,13 +473,13 @@ impl Home {
         }
         if area.width < 3 {
             self.unshown();
-            return cadence;
+            return (cadence, None);
         }
         let hints = self.hints(focus);
         let on = &self.on;
         let Named::As { dir, ask, .. } = &mut self.named else {
-            self.draw_lists(buffer, area);
-            return cadence;
+            let cursor = self.draw_lists(buffer, area);
+            return (cadence, cursor);
         };
         let most = (area.height / 2).max(ASK_ROWS_MIN).min(area.height);
         assert!(most <= area.height, "docked ask budget fits in home area");
@@ -488,12 +488,13 @@ impl Home {
             Machine::Remote(on) => format!("{} on {on}", sidebar::short_cwd(dir.as_str())),
         };
         let cursor = focus == Focus::Insert;
-        let (rows, ask_cadence) = ask.draw_docked(buffer, area, most, &right, &hints, cursor, wall);
+        let (rows, ask_cadence, ask_cursor) =
+            ask.draw_docked(buffer, area, most, &right, &hints, cursor, wall);
         assert!(rows <= area.height, "docked ask height fits in home area");
         cadence.merge(ask_cadence);
         let lists = Rect::new(area.x, area.y, area.width, area.height - rows);
-        self.draw_lists(buffer, lists);
-        cadence
+        let list_cursor = self.draw_lists(buffer, lists);
+        (cadence, ask_cursor.or(list_cursor))
     }
 
     fn hints(&self, focus: Focus) -> Vec<(Hint, &'static str)> {
@@ -524,7 +525,11 @@ impl Home {
         hints
     }
 
-    fn draw_lists(&self, buffer: &mut Buffer, area: Rect) {
+    fn draw_lists(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
         let width = usize::from(area.width);
         let dim = Style::new().add_modifier(Modifier::DIM);
         let head = match &self.named {
@@ -556,8 +561,9 @@ impl Home {
             ));
         }
         head.push(Line::default());
+        let head_len = head.len();
         let rows = usize::from(area.height);
-        let below = rows.saturating_sub(head.len());
+        let below = rows.saturating_sub(head_len);
         let top = match at {
             Some(at) if at >= below => at + 1 - below,
             Some(_) | None => 0,
@@ -569,6 +575,11 @@ impl Home {
         for (line, y) in shown.zip(area.top()..area.bottom()) {
             buffer.set_line(area.x, y, &line, area.width);
         }
+        let target_row = at.map_or(0, |at| head_len + at.saturating_sub(top));
+        let target_y = area
+            .y
+            .saturating_add(u16::try_from(target_row).unwrap_or(u16::MAX));
+        crate::cursor::navigation_on_row(buffer, area, target_y)
     }
 
     fn list_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
@@ -977,7 +988,7 @@ mod tests {
             shown(&mut home, 60, 14)[10..],
             [
                 "╭─ Ask ─────────────────────────────────────────── w/lune ─╮",
-                "│ › _                                                      │",
+                "│ ›                                                        │",
                 "│ <↓↑> - Move, <TAB> - Mark, <ENTER> - Send                │",
                 "╰──────────────────────────────────────────────────────────╯",
             ]
@@ -985,7 +996,7 @@ mod tests {
         for typed in "go".chars() {
             press(&mut home, KeyCode::Char(typed));
         }
-        let typed = "│ › go_                                                    │";
+        let typed = "│ › go                                                     │";
         assert_eq!(
             shown(&mut home, 60, 14)[11],
             typed,
@@ -1211,7 +1222,7 @@ mod tests {
         let named = shown(&mut home, 60, 14);
         assert!(
             named.contains(
-                &"│ › _                                                      │".to_owned()
+                &"│ ›                                                        │".to_owned()
             ),
             "{named:?}"
         );
@@ -1288,7 +1299,7 @@ mod tests {
             );
             assert!(home.ask_numbered(ask::AskId::of(1)).is_some());
             assert!(shown(&mut home, 60, 14).contains(
-                &"│ › x_                                                     │".to_owned()
+                &"│ › x                                                      │".to_owned()
             ));
         }
     }

@@ -1451,14 +1451,12 @@ impl QuitConfirm {
         }
     }
 
-    fn draw(&self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = brief::BoxRoom::of(area) else {
-            return;
-        };
+    fn draw(&self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = brief::BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 10 || room < 4 {
-            return;
+            return None;
         }
         let keys = [
             Line::default(),
@@ -1472,7 +1470,14 @@ impl QuitConfirm {
         ];
         let mut lines = warning_lines(self.risk.warning(), inner, room - keys.len());
         lines.extend(keys);
-        let _ = box_room.draw(buffer, "Quit lune?", "", &lines);
+        let box_area = box_room.draw(buffer, "Quit lune?", "", &lines);
+        let content_area = Rect::new(
+            box_area.x + 1,
+            box_area.y + 1,
+            box_area.width.saturating_sub(2),
+            box_area.height.saturating_sub(2),
+        );
+        crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
     }
 }
 
@@ -1553,14 +1558,12 @@ impl CommentTargetPicker {
         }
     }
 
-    fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = brief::BoxRoom::of(area) else {
-            return;
-        };
+    fn draw(&mut self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = brief::BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 10 || room < 5 {
-            return;
+            return None;
         }
         let keys = [
             Line::default(),
@@ -1639,7 +1642,22 @@ impl CommentTargetPicker {
         let count = self.batch.snapshot().len();
         let noun = if count == 1 { "comment" } else { "comments" };
         let right = format!("{count} {noun}");
-        let _ = box_room.draw(buffer, "Send comments to agent", &right, &lines);
+        let box_area = box_room.draw(buffer, "Send comments to agent", &right, &lines);
+        let content_area = Rect::new(
+            box_area.x + 1,
+            box_area.y + 1,
+            box_area.width.saturating_sub(2),
+            box_area.height.saturating_sub(2),
+        );
+        let active_row = if self.targets.is_empty() {
+            0
+        } else {
+            self.cursor.saturating_sub(self.scroll)
+        };
+        let target_y = content_area
+            .y
+            .saturating_add(u16::try_from(active_row).unwrap_or(u16::MAX));
+        crate::cursor::navigation_on_row(buffer, content_area, target_y)
     }
 }
 
@@ -15267,17 +15285,15 @@ impl App {
         terminal.autoresize()?;
         let area = terminal.current_buffer_mut().area;
         self.resize_frame(area, now.system);
-        let (painted, cursor_position, aloud_buttons) = {
+        let (painted, cursor_placement, aloud_buttons) = {
             let mut frame = terminal.get_frame();
             self.paint_at(&mut frame, now)
         };
-        terminal.apply_buffer_with_cursor(cursor_position)?;
+        terminal.apply_buffer_with_cursor(cursor_placement.map(|placement| placement.position))?;
         self.drawn_aloud = aloud_buttons;
         self.settling.drawn(&self.drawn_aloud, now.steady);
         self.paint_graphics(terminal.backend_mut())?;
-        let cursor = self
-            .viewed()
-            .map_or(CursorStyle::User, Viewed::cursor_style);
+        let cursor = self.cursor_style_for(cursor_placement);
         if self.cursor != Some(cursor) {
             execute!(terminal.backend_mut(), cursor_style(cursor))?;
             self.cursor = Some(cursor);
@@ -15354,11 +15370,42 @@ impl App {
         };
     }
 
+    fn cursor_style_for(&self, placement: Option<crate::cursor::CursorPlacement>) -> CursorStyle {
+        let reduced = self.motion.is_reduced();
+        match placement.map(|placement| placement.role) {
+            Some(crate::cursor::CursorRole::Terminal) => {
+                match self
+                    .viewed()
+                    .map_or(CursorStyle::User, Viewed::cursor_style)
+                {
+                    CursorStyle::Shaped { shape, blinking } => CursorStyle::Shaped {
+                        shape,
+                        blinking: blinking && !reduced,
+                    },
+                    CursorStyle::User => CursorStyle::User,
+                }
+            }
+            Some(crate::cursor::CursorRole::TextInput) => CursorStyle::Shaped {
+                shape: viewed::Shape::Bar,
+                blinking: !reduced,
+            },
+            Some(crate::cursor::CursorRole::NavigationRow) => CursorStyle::Shaped {
+                shape: viewed::Shape::Underline,
+                blinking: false,
+            },
+            None => CursorStyle::User,
+        }
+    }
+
     fn paint_at(
         &mut self,
         frame: &mut Frame<'_>,
         now: Moment,
-    ) -> (Painted, Option<Position>, Spots<aloud::Button>) {
+    ) -> (
+        Painted,
+        Option<crate::cursor::CursorPlacement>,
+        Spots<aloud::Button>,
+    ) {
         sidebar::with_reduced_motion(self.motion.is_reduced(), || self.paint_at_inner(frame, now))
     }
 
@@ -15366,7 +15413,11 @@ impl App {
         &mut self,
         frame: &mut Frame<'_>,
         now: Moment,
-    ) -> (Painted, Option<Position>, Spots<aloud::Button>) {
+    ) -> (
+        Painted,
+        Option<crate::cursor::CursorPlacement>,
+        Spots<aloud::Button>,
+    ) {
         let mut cadence = Cadence::default();
         let frame_area = frame.area();
         assert_eq!(
@@ -15381,16 +15432,17 @@ impl App {
             bar, layout.bar,
             "the painted status bar matches its laid-out area"
         );
-        let ((sidebar, beside, sidebar_spinning), right_clean) =
-            top_clean.paint_left(layout.sidebar.width, |buffer, sidebar| {
+        let ((sidebar, beside, sidebar_spinning, sidebar_cursor), right_clean) = top_clean
+            .paint_left(layout.sidebar.width, |buffer, sidebar| {
                 assert_eq!(
                     sidebar, layout.sidebar,
                     "the painted sidebar matches the laid-out area"
                 );
-                let (drawn, sidebar_cadence) = self.sidebar.draw(buffer, sidebar, now.system);
+                let (drawn, sidebar_cadence, sidebar_cursor) =
+                    self.sidebar.draw(buffer, sidebar, now.system);
                 let spinning = sidebar_cadence.spinning();
                 cadence.merge(sidebar_cadence);
-                (sidebar, drawn, spinning)
+                (sidebar, drawn, spinning, sidebar_cursor)
             });
         let right = right_clean.area();
         assert_eq!(
@@ -15415,7 +15467,7 @@ impl App {
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
         let mut views_clean = Some(views_clean);
-        let (cursor, overlays) = self
+        let (right_cursor, overlays) = self
             .pane
             .with_right_mut(|right| {
                 let views_clean = views_clean.take().expect("draw uses views_clean once");
@@ -15424,8 +15476,10 @@ impl App {
                     Right::Home(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
                         let home = self.homes.shown_mut(shown);
-                        cadence.merge(home.draw(buffer, views, home_focus, now.system));
-                        (None, Vec::new())
+                        let (home_cadence, home_cursor) =
+                            home.draw(buffer, views, home_focus, now.system);
+                        cadence.merge(home_cadence);
+                        (home_cursor, Vec::new())
                     }
                     Right::Making(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
@@ -15438,7 +15492,9 @@ impl App {
                                 draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
                             }
                         }
-                        (None, Vec::new())
+                        let making_cursor =
+                            crate::cursor::navigation_on_row(buffer, views, views.y);
+                        (making_cursor, Vec::new())
                     }
                 }
             })
@@ -15448,7 +15504,8 @@ impl App {
                     .expect("draw uses views_clean once")
                     .into_buffer();
                 draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
-                (None, Vec::new())
+                let empty_cursor = crate::cursor::navigation_on_row(buffer, views, views.y);
+                (empty_cursor, Vec::new())
             });
         self.ribbons.set_pending(overlays);
         let buffer = frame.buffer_mut();
@@ -15471,92 +15528,107 @@ impl App {
                 }
             }
         }
-        if let Some(open) = &mut self.diff_panel {
-            open.panel.draw(buffer, diff_area);
-        }
-        let beside = match &mut self.log {
+        let diff_cursor = self
+            .diff_panel
+            .as_mut()
+            .and_then(|open| open.panel.draw(buffer, diff_area));
+        let (beside, log_cursor) = match &mut self.log {
             Some(open) => {
-                cadence.merge(
+                let (log_cadence, log_cursor) =
                     open.window
-                        .draw(buffer, right, self.sidebar.notices(), now.system),
-                );
-                Drawn::Nothing
+                        .draw(buffer, right, self.sidebar.notices(), now.system);
+                cadence.merge(log_cadence);
+                (Drawn::Nothing, log_cursor)
             }
-            None => beside,
+            None => (beside, None),
         };
-        let drawn = match &mut self.over {
+        let (drawn, over_cursor, floating_cursor) = match &mut self.over {
             Some(Over::Brief(briefing)) => {
                 let reads = self.desktop.reads();
-                cadence.merge(briefing.draw(buffer, right, now.system, reads));
-                Drawn::Nothing
+                let (brief_cadence, cursor) = briefing.draw(buffer, right, now.system, reads);
+                cadence.merge(brief_cadence);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Ask(ask)) => {
-                cadence.merge(ask.draw(buffer, right, self.sidebar.kept_harness(), now.system));
-                Drawn::Nothing
+                let (ask_cadence, cursor) =
+                    ask.draw(buffer, right, self.sidebar.kept_harness(), now.system);
+                cadence.merge(ask_cadence);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Issue(issue)) => {
-                cadence.merge(issue.draw(buffer, right, now.system));
-                Drawn::Nothing
+                let (issue_cadence, cursor) = issue.draw(buffer, right, now.system);
+                cadence.merge(issue_cadence);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Ack(ack)) => {
-                cadence.merge(ack.draw(buffer, right, now.system));
-                Drawn::Nothing
+                let (ack_cadence, cursor) = ack.draw(buffer, right, now.system);
+                cadence.merge(ack_cadence);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::ReviewPost(post)) => {
-                cadence.merge(post.draw(buffer, right, now.system));
-                Drawn::Nothing
+                let (post_cadence, cursor) = post.draw(buffer, right, now.system);
+                cadence.merge(post_cadence);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::PastReviews(picker)) => {
-                picker.draw(buffer, right);
-                Drawn::Nothing
+                let cursor = picker.draw(buffer, right);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::CommentTargets(picker)) => {
-                picker.draw(buffer, right);
-                Drawn::Nothing
+                let cursor = picker.draw(buffer, right);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::QuitConfirm(confirm)) => {
-                confirm.draw(buffer, right);
-                Drawn::Nothing
+                let cursor = confirm.draw(buffer, right);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Picker(picker)) => {
-                let (drawn, picker_cadence) = picker.draw(buffer, right, now.system);
+                let (drawn, picker_cadence, cursor) = picker.draw(buffer, right, now.system);
                 cadence.merge(picker_cadence);
-                drawn
+                (drawn, cursor, None)
             }
             Some(Over::Forwards(modal)) => {
-                cadence.merge(modal.draw(buffer, right, now.system));
-                Drawn::Nothing
+                let (modal_cadence, cursor) = modal.draw(buffer, right, now.system);
+                cadence.merge(modal_cadence);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Update(modal)) => {
-                modal.draw(buffer, right);
-                Drawn::Nothing
+                let cursor = modal.draw(buffer, right);
+                (Drawn::Nothing, cursor, None)
             }
             Some(Over::Dictation(dictation, under)) => {
                 match under {
-                    Where::Ask(ask) => cadence.merge(ask.as_mut().draw(
-                        buffer,
-                        right,
-                        self.sidebar.kept_harness(),
-                        now.system,
-                    )),
-                    Where::Issue(issue) => cadence.merge(issue.draw(buffer, right, now.system)),
+                    Where::Ask(ask) => {
+                        let (ask_cadence, _) = ask.as_mut().draw(
+                            buffer,
+                            right,
+                            self.sidebar.kept_harness(),
+                            now.system,
+                        );
+                        cadence.merge(ask_cadence);
+                    }
+                    Where::Issue(issue) => {
+                        let (issue_cadence, _) = issue.draw(buffer, right, now.system);
+                        cadence.merge(issue_cadence);
+                    }
                     Where::Session(_) | Where::HandsFree => {}
                 }
-                cadence.merge(dictation.draw(buffer, right, now));
-                Drawn::Nothing
+                let (dictation_cadence, cursor) = dictation.draw(buffer, right, now);
+                cadence.merge(dictation_cadence);
+                (Drawn::Nothing, cursor, None)
             }
             None => match self.sidebar.floating() {
                 Some(Floating::Menu(menu)) => {
-                    let (drawn, menu_cadence) = menu.draw(buffer, right, now.system);
+                    let (drawn, menu_cadence, cursor) = menu.draw(buffer, right, now.system);
                     cadence.merge(menu_cadence);
-                    drawn
+                    (drawn, None, cursor)
                 }
                 Some(Floating::Waiting(menu)) => {
-                    let (drawn, menu_cadence) = menu.draw(buffer, right, now.system);
+                    let (drawn, menu_cadence, cursor) = menu.draw(buffer, right, now.system);
                     cadence.merge(menu_cadence);
-                    drawn
+                    (drawn, None, cursor)
                 }
-                None => beside,
+                None => (beside, None, None),
             },
         };
         let bar_snapshot = self.status_bar_snapshot(now.system);
@@ -15576,15 +15648,24 @@ impl App {
                 bar_links.raise(buffer, pointer);
             }
         }
-        let cursor_position = matches!(
-            self.mode(),
-            statusbar::Mode::Insert | statusbar::Mode::Locked
-        )
-        .then_some(cursor)
-        .flatten();
+        let cursor_placement = if self.over.is_some() {
+            over_cursor
+        } else if self.sidebar.floating().is_some() {
+            floating_cursor
+        } else if self.log.is_some() {
+            log_cursor
+        } else if self.diff_panel.is_some() {
+            diff_cursor
+        } else {
+            match self.pane.focus_state() {
+                PaneFocus::Sidebar => sidebar_cursor,
+                PaneFocus::Normal | PaneFocus::Insert(_) => right_cursor,
+            }
+        }
+        .and_then(|placement| placement.clamp_to(frame_area));
         self.look().recolour(buffer);
-        if let Some(cursor) = cursor_position {
-            frame.set_cursor_position(cursor);
+        if let Some(placement) = cursor_placement {
+            frame.set_cursor_position(placement.position);
         }
         self.drawn = drawn;
         self.drawn_bar_links = bar_links;
@@ -15594,7 +15675,7 @@ impl App {
             sidebar_view: self.sidebar.view(),
             status_bar: bar_snapshot,
         };
-        (painted, cursor_position, aloud_buttons)
+        (painted, cursor_placement, aloud_buttons)
     }
 }
 
@@ -22330,7 +22411,7 @@ mod tests {
         let Some(Over::Picker(picker)) = &app.over else {
             panic!("projects picker stays open after NO_LUNED refusal");
         };
-        let (_, cadence) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
         assert!(
             !cadence.spinning(),
             "projects picker stops spinning when luned is absent"
@@ -22398,7 +22479,7 @@ mod tests {
         let Some(Over::Picker(picker)) = &app.over else {
             panic!("projects picker stays open after overflow refusal");
         };
-        let (_, cadence) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
         assert!(
             !cadence.spinning(),
             "picker stops spinning when EFFECTS_MAX refuses its ask"
@@ -28305,7 +28386,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "Backspace leaves the confirmation: {back_text}"
         );
         assert!(
-            back_text.contains("close_"),
+            back_text.contains("│ close ") && !back_text.contains("close_"),
             "Backspace returns to the palette list with query kept: {back_text}"
         );
         press_key(
@@ -28446,7 +28527,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert!(matches!(app.over, Some(Over::Picker(_))));
-        assert!(picker_text(&app).contains("rebase_"));
+        assert!(picker_text(&app).contains("│ rebase "));
         app.handle_at(
             Event::Rebased {
                 menu: rebase_menu,
@@ -33467,5 +33548,357 @@ diff --git a/src/lib.rs b/src/lib.rs
                     && notice.text().contains("single_key_shortcuts")),
             "invalid [keys] config surfaces a warning notice"
         );
+    }
+
+    #[test]
+    fn hardware_cursor_tracks_sidebar_diff_panel_review_and_modals() {
+        use crate::cursor::CursorRole;
+        use luned::api::{show_request, show_response};
+
+        let (mut terminal, written) = test_terminal(120, 24);
+        let (mut app, _inbox, state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+
+        let take_output = |written: &Written| -> String {
+            let chunks = std::mem::take(&mut *written.borrow_mut());
+            chunks
+                .into_iter()
+                .flat_map(Vec::into_iter)
+                .map(char::from)
+                .collect()
+        };
+        let paint_cursor = |app: &mut App, terminal: &mut TestTerminal| {
+            let area = terminal.current_buffer_mut().area;
+            app.resize_frame(area, now.system);
+            let mut frame = terminal.get_frame();
+            let (_, cursor, _) = app.paint_at(&mut frame, now);
+            cursor
+        };
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        written.borrow_mut().clear();
+        let sidebar_cursor =
+            paint_cursor(&mut app, &mut terminal).expect("focused sidebar reports hardware cursor");
+        assert_eq!(sidebar_cursor.role, CursorRole::NavigationRow);
+        assert!(Rect::new(0, 0, 120, 24).contains(sidebar_cursor.position));
+        let _ = app.frame_at(&mut terminal, now);
+        let sidebar_out = take_output(&written);
+        assert!(
+            sidebar_out.contains("\x1b[4 q"),
+            "navigation focus sets steady underline cursor style"
+        );
+
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        let diff_cursor = paint_cursor(&mut app, &mut terminal)
+            .expect("focused diff panel reports hardware cursor");
+        assert_eq!(diff_cursor.role, CursorRole::NavigationRow);
+        assert!(Rect::new(0, 0, 120, 24).contains(diff_cursor.position));
+        app.diff_panel = None;
+
+        app.open_picker(List::Projects, now.system);
+        let picker_cursor =
+            paint_cursor(&mut app, &mut terminal).expect("active picker reports hardware cursor");
+        assert_eq!(picker_cursor.role, CursorRole::TextInput);
+        assert!(Rect::new(0, 0, 120, 24).contains(picker_cursor.position));
+        written.borrow_mut().clear();
+        let _ = app.frame_at(&mut terminal, now);
+        let picker_out = take_output(&written);
+        assert!(
+            picker_out.contains("\x1b[5 q"),
+            "text input uses blinking bar cursor when motion is allowed"
+        );
+
+        app.motion = Motion::Reduced;
+        written.borrow_mut().clear();
+        let _ = app.frame_at(&mut terminal, now);
+        let reduced_out = take_output(&written);
+        assert!(
+            reduced_out.contains("\x1b[6 q"),
+            "reduced motion switches text input cursor to steady bar"
+        );
+        app.motion = Motion::Full;
+
+        let mut ask = Ask::new(
+            AskId::of(1),
+            &menu::Context::of_machine(Machine::Local, Origin::Views),
+            Path::new("/w"),
+        );
+        ask.paste("word ".repeat(30).trim());
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Ask(ask)),
+            now.system,
+        );
+        let ask_cursor = paint_cursor(&mut app, &mut terminal)
+            .expect("active ask modal reports hardware cursor");
+        assert_eq!(ask_cursor.role, CursorRole::TextInput);
+        assert!(Rect::new(0, 0, 120, 24).contains(ask_cursor.position));
+        let row_text = |terminal: &mut TestTerminal, y: u16| -> String {
+            let buf = terminal.current_buffer_mut();
+            (0..120).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        let ask_row = row_text(&mut terminal, ask_cursor.position.y);
+        assert!(
+            !ask_row.contains('_'),
+            "wrapped ask input paints no synthetic underscore: {ask_row}"
+        );
+
+        let mut issue = Issue::new(
+            IssueId::of(2),
+            test_issue_repository(),
+            agents::Harness::ClaudeCode,
+            &app.unfiled,
+        );
+        issue.listed(Ok(test_listed_remotes("origin", "lorenzolfm/lune")));
+        issue.paste("issue text ".repeat(18).trim());
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Issue(issue)),
+            now.system,
+        );
+        let issue_cursor = paint_cursor(&mut app, &mut terminal)
+            .expect("active issue modal reports hardware cursor");
+        assert_eq!(issue_cursor.role, CursorRole::TextInput);
+        assert!(Rect::new(0, 0, 120, 24).contains(issue_cursor.position));
+        let issue_row = row_text(&mut terminal, issue_cursor.position.y);
+        assert!(
+            !issue_row.contains('_'),
+            "wrapped issue input paints no synthetic underscore: {issue_row}"
+        );
+
+        let pr_page =
+            lune_protocol::github::PullPage::parse("https://github.com/owner/repo/pull/42")
+                .expect("valid PR url");
+        let (mut ack, _) = ack::Ack::new_with_state_dir(
+            ack::AckId::of(3),
+            Machine::Local,
+            pr_page,
+            Dir::parse("/w/lune").unwrap(),
+            Some(state.path().to_owned()),
+        );
+        let sha = lune_domain::flows::GitOid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .expect("valid sha");
+        assert!(ack.inspected(Ok(luned::ack::CheckedWorktree::Matched(sha)), None));
+        ack.paste("ack note line ".repeat(14).trim());
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Ack(ack)),
+            now.system,
+        );
+        let pr_ack_cursor = paint_cursor(&mut app, &mut terminal)
+            .expect("active ack modal reports hardware cursor");
+        assert_eq!(pr_ack_cursor.role, CursorRole::TextInput);
+        assert!(Rect::new(0, 0, 120, 24).contains(pr_ack_cursor.position));
+        let pr_ack_row = row_text(&mut terminal, pr_ack_cursor.position.y);
+        assert!(
+            !pr_ack_row.contains('_'),
+            "wrapped ack note paints no synthetic underscore: {pr_ack_row}"
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        let review_laid = luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 80,
+                rows: 22,
+            }),
+            views: vec![show_response::View {
+                id: 1,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 80,
+                    rows: 22,
+                }),
+                found: Some(show_response::view::Found::Review(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(1)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: review_laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let diff_patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let diff = lune_protocol::diff::ReadDiff::new(
+            lune_protocol::said::Said::new("main".to_owned()).unwrap(),
+            lune_protocol::said::Said::new("feat".to_owned()).unwrap(),
+            diff_patch.as_bytes().to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        let rev = NonZeroU64::new(1).unwrap();
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: rev,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&diff))),
+            },
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('e'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let review_cursor = paint_cursor(&mut app, &mut terminal)
+            .expect("review pane search reports hardware cursor");
+        assert_eq!(review_cursor.role, CursorRole::TextInput);
+        assert!(Rect::new(0, 0, 120, 24).contains(review_cursor.position));
+        let review_row = row_text(&mut terminal, review_cursor.position.y);
+        assert!(
+            review_row.contains("/ne") && !review_row.contains("/ne_"),
+            "review search paints no synthetic underscore: {review_row}"
+        );
+    }
+
+    #[test]
+    fn hardware_cursor_restores_pty_position_and_style_in_insert_and_locked_modes() {
+        use crate::cursor::CursorRole;
+
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.viewed_mut()
+            .unwrap()
+            .apply_test_frame(visual_test_frame(
+                1,
+                &["prompt> ", "        "],
+                Some((0, 7)),
+                luned::mux::own::frames::Scrollback::ZERO,
+            ))
+            .unwrap();
+        let paint_cursor = |app: &mut App, terminal: &mut TestTerminal| {
+            let area = terminal.current_buffer_mut().area;
+            app.resize_frame(area, now.system);
+            let mut frame = terminal.get_frame();
+            let (_, cursor, _) = app.paint_at(&mut frame, now);
+            cursor
+        };
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        let insert_cursor =
+            paint_cursor(&mut app, &mut terminal).expect("insert mode reports PTY hardware cursor");
+        assert_eq!(insert_cursor.role, CursorRole::Terminal);
+        assert!(Rect::new(0, 0, 120, 24).contains(insert_cursor.position));
+
+        app.open_picker(List::Projects, now.system);
+        assert_eq!(
+            paint_cursor(&mut app, &mut terminal).map(|c| c.role),
+            Some(CursorRole::TextInput)
+        );
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        let restored_insert = paint_cursor(&mut app, &mut terminal)
+            .expect("closing modal restores PTY hardware cursor in insert mode");
+        assert_eq!(restored_insert, insert_cursor);
+
+        press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Locked);
+        let locked_cursor =
+            paint_cursor(&mut app, &mut terminal).expect("locked mode reports PTY hardware cursor");
+        assert_eq!(locked_cursor, insert_cursor);
+    }
+
+    #[test]
+    fn hardware_cursor_clamps_within_small_viewports_without_panicking() {
+        for (cols, rows) in [(12, 6), (6, 4), (2, 2)] {
+            let area = Rect::new(0, 0, cols, rows);
+            let (mut terminal, _written) = test_terminal(cols, rows);
+            let (mut app, _inbox, _state) = test_app(cols, rows);
+            let now = Moment::now();
+            app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+            let paint_cursor = |app: &mut App, terminal: &mut TestTerminal| {
+                app.resize_frame(area, now.system);
+                let mut frame = terminal.get_frame();
+                let (_, cursor, _) = app.paint_at(&mut frame, now);
+                cursor
+            };
+
+            app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+            if let Some(cursor) = paint_cursor(&mut app, &mut terminal) {
+                assert!(
+                    area.contains(cursor.position),
+                    "sidebar cursor {:?} outside {:?}",
+                    cursor.position,
+                    area
+                );
+            }
+
+            app.open_picker(List::Projects, now.system);
+            if let Some(cursor) = paint_cursor(&mut app, &mut terminal) {
+                assert!(
+                    area.contains(cursor.position),
+                    "picker cursor {:?} outside {:?}",
+                    cursor.position,
+                    area
+                );
+            }
+
+            let mut ask = Ask::new(
+                AskId::of(1),
+                &menu::Context::of_machine(Machine::Local, Origin::Views),
+                Path::new("/w"),
+            );
+            ask.paste("overflowing prompt text across narrow viewport");
+            app.give(
+                SplitSide::Sidebar(SidebarSide::Pinned),
+                Some(Over::Ask(ask)),
+                now.system,
+            );
+            if let Some(cursor) = paint_cursor(&mut app, &mut terminal) {
+                assert!(
+                    area.contains(cursor.position),
+                    "ask cursor {:?} outside {:?}",
+                    cursor.position,
+                    area
+                );
+            }
+        }
     }
 }

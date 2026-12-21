@@ -116,7 +116,7 @@ impl LogWindow {
         over: Rect,
         notices: &Notices,
         wall: SystemTime,
-    ) -> Cadence {
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         assert!(fits(over), "the log is open only where it fits");
         let width = over.width.min(WIDTH_MAX);
@@ -130,7 +130,7 @@ impl LogWindow {
         let inner = usize::from(width - BORDERS);
         let room = usize::from(height - CHROME);
         let shown = self.shown(notices);
-        let mut lines = match self.at(&shown) {
+        let (mut lines, active_row) = match self.at(&shown) {
             None => {
                 self.unscroll();
                 let nothing = if self.errors_only {
@@ -138,7 +138,10 @@ impl LogWindow {
                 } else {
                     "no notices in this lune yet"
                 };
-                menu::wrap(nothing, inner, Style::new().fg(moonlight::MUTE))
+                (
+                    menu::wrap(nothing, inner, Style::new().fg(moonlight::MUTE)),
+                    0usize,
+                )
             }
             Some(at) => self.page(&shown, at, inner, room, wall, &mut cadence),
         };
@@ -168,7 +171,17 @@ impl LogWindow {
             count => format!("{count} notices"),
         };
         menu::boxed(buffer, area, &menu::rule(title, &count, inner), &lines);
-        cadence
+        let content_area = Rect::new(
+            area.x + 1,
+            area.y + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+        let target_y = content_area
+            .y
+            .saturating_add(u16::try_from(active_row).unwrap_or(u16::MAX));
+        let cursor = crate::cursor::navigation_on_row(buffer, content_area, target_y);
+        (cadence, cursor)
     }
 
     fn page(
@@ -179,7 +192,7 @@ impl LogWindow {
         room: usize,
         wall: SystemTime,
         cadence: &mut Cadence,
-    ) -> Vec<Line<'static>> {
+    ) -> (Vec<Line<'static>>, usize) {
         assert!(at < shown.len(), "the cursor is on a shown notice");
         assert!(room > 0, "the window has room for a notice");
         let under = entry(shown[at], inner, wall);
@@ -202,7 +215,7 @@ impl LogWindow {
                 .map(|line| line.patch_style(lit))
                 .collect();
             assert_eq!(lines.len(), room, "a tall entry fills the window");
-            return lines;
+            return (lines, 0);
         }
         self.unscroll();
         let top = self
@@ -228,12 +241,16 @@ impl LogWindow {
         );
         self.top = Some(shown[first].mark());
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(room);
+        let mut active_row = 0usize;
         for (index, entry) in (first..=at).zip(above.into_iter().rev()) {
             cadence.age(shown[index].at().system, wall);
             assert!(
                 lines.len() + entry.len() <= room,
                 "an entry above the cursor shows whole"
             );
+            if index == at {
+                active_row = lines.len();
+            }
             for line in entry {
                 lines.push(if index == at {
                     line.patch_style(Style::new().bg(menu::BOX_HIGHLIGHT))
@@ -251,7 +268,7 @@ impl LogWindow {
             lines.extend(below);
         }
         assert!(lines.len() <= room, "the page fits the window's room");
-        lines
+        (lines, active_row)
     }
 
     fn shown<'n>(&self, notices: &'n Notices) -> Vec<&'n Notice> {

@@ -423,13 +423,15 @@ impl CommentDialog {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
         match self {
             Self::Draft(editor) => editor.draw(buffer, area),
             Self::Browse { snapshot, cursor } => {
-                let Some(room) = BoxRoom::of(area) else {
-                    return;
-                };
+                let room = BoxRoom::of(area)?;
                 assert!(*cursor < snapshot.len());
                 let count = room.room().saturating_sub(1).max(1);
                 let start = (*cursor + 1).saturating_sub(count);
@@ -472,12 +474,24 @@ impl CommentDialog {
                     ]
                 };
                 lines.push(menu::keys_line(room.inner(), hints));
-                room.draw(
+                let box_area = room.draw(
                     buffer,
                     "Pending comments",
                     &format!("{}/{}", *cursor + 1, snapshot.len()),
                     &lines,
                 );
+                let content_area = Rect::new(
+                    box_area.x + 1,
+                    box_area.y + 1,
+                    box_area.width.saturating_sub(2),
+                    box_area.height.saturating_sub(2),
+                );
+                let active_row = u16::try_from(cursor.saturating_sub(start)).unwrap_or(u16::MAX);
+                crate::cursor::navigation_on_row(
+                    buffer,
+                    content_area,
+                    content_area.y.saturating_add(active_row),
+                )
             }
         }
     }
@@ -852,14 +866,16 @@ impl DraftEditor {
         assert!(self.text.is_char_boundary(self.cursor));
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = BoxRoom::of(area) else {
-            return;
-        };
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 4 || room < 5 {
-            return;
+            return None;
         }
         let dim = Style::new().fg(moonlight::MUTE);
         let title = match (&self.target, self.purpose) {
@@ -913,7 +929,8 @@ impl DraftEditor {
             header.truncate(keep_header);
         }
         let editor_width = inner.saturating_sub(2).max(1);
-        let (visual_lines, cursor_row) = wrap_editable_lines(&self.text, self.cursor, editor_width);
+        let (visual_lines, cursor_row, cursor_col) =
+            wrap_editable_lines(&self.text, self.cursor, editor_width);
         let editor_room = room
             .saturating_sub(header.len().saturating_add(footer.len()))
             .max(1);
@@ -925,6 +942,7 @@ impl DraftEditor {
         let max_scroll = visual_lines.len().saturating_sub(editor_room);
         self.scroll = self.scroll.min(max_scroll);
 
+        let header_len = header.len();
         let mut lines = header;
         let visible = visual_lines
             .into_iter()
@@ -938,7 +956,22 @@ impl DraftEditor {
             lines.push(Line::raw(" "));
         }
         lines.extend(footer);
-        let _ = box_room.draw(buffer, title, &right, &lines);
+        let box_area = box_room.draw(buffer, title, &right, &lines);
+        let content_area = Rect::new(
+            box_area.x + 1,
+            box_area.y + 1,
+            box_area.width.saturating_sub(2),
+            box_area.height.saturating_sub(2),
+        );
+        let screen_row =
+            u16::try_from(header_len + cursor_row.saturating_sub(self.scroll)).unwrap_or(u16::MAX);
+        crate::cursor::CursorPlacement::text_input(
+            ratatui::layout::Position::new(
+                content_area.x.saturating_add(cursor_col),
+                content_area.y.saturating_add(screen_row),
+            ),
+            content_area,
+        )
     }
 }
 
@@ -948,7 +981,11 @@ fn byte_at_char_col(line: &str, col: usize) -> usize {
         .map_or(line.len(), |(byte, _)| byte)
 }
 
-fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'static>>, usize) {
+fn wrap_editable_lines(
+    text: &str,
+    cursor: usize,
+    width: usize,
+) -> (Vec<Line<'static>>, usize, u16) {
     assert!(text.is_char_boundary(cursor));
     assert!(width > 0);
 
@@ -960,6 +997,7 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
 
     let mut out = Vec::new();
     let mut cursor_row = 0usize;
+    let mut cursor_col = 1u16;
     let mut line_start = 0usize;
 
     for logical in text.split('\n') {
@@ -999,6 +1037,7 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
             if let Some(rel) = cursor_rel {
                 cursor_row = out.len();
                 let before = sanitize_display(&slice[..rel]);
+                cursor_col = u16::try_from(1 + before.width()).unwrap_or(u16::MAX);
                 if !before.is_empty() {
                     spans.push(Span::styled(before, text_style));
                 }
@@ -1031,7 +1070,7 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
 
     assert_ne!(out.len(), 0);
     assert!(cursor_row < out.len());
-    (out, cursor_row)
+    (out, cursor_row, cursor_col)
 }
 
 pub(crate) fn sanitize_display(text: &str) -> String {
@@ -2124,9 +2163,13 @@ impl FindingsPane {
         self.key(&KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
         if area.is_empty() {
-            return;
+            return None;
         }
         let base_style = Style::new().bg(moonlight::INK).fg(moonlight::TEXT);
         for y in area.y..area.bottom() {
@@ -2140,12 +2183,14 @@ impl FindingsPane {
         match &mut self.state {
             FindingsPaneState::Unavailable(reason) => {
                 draw_unavailable_pane(buffer, area, reason);
+                crate::cursor::navigation_on_row(buffer, area, area.y)
             }
             FindingsPaneState::Loaded(view) => {
                 draw_loaded_pane(buffer, area, view);
                 if let Some(editor) = view.editor.as_mut() {
-                    editor.draw(buffer, area);
+                    return editor.draw(buffer, area);
                 }
+                crate::cursor::navigation_on_row(buffer, area, area.y)
             }
         }
     }
@@ -2896,14 +2941,16 @@ impl PastReviewsPicker {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = BoxRoom::of(area) else {
-            return;
-        };
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 10 || room < 5 {
-            return;
+            return None;
         }
         let footer = [
             Line::default(),
@@ -2998,7 +3045,22 @@ impl PastReviewsPicker {
         }
         lines.extend(footer);
         let right = format!("{} saved", self.reviews.len());
-        let _ = box_room.draw(buffer, "Past reviews", &right, &lines);
+        let box_area = box_room.draw(buffer, "Past reviews", &right, &lines);
+        let content_area = Rect::new(
+            box_area.x + 1,
+            box_area.y + 1,
+            box_area.width.saturating_sub(2),
+            box_area.height.saturating_sub(2),
+        );
+        let active_row = if self.loading || self.reviews.is_empty() {
+            0
+        } else {
+            self.cursor.saturating_sub(self.scroll)
+        };
+        let target_y = content_area
+            .y
+            .saturating_add(u16::try_from(active_row).unwrap_or(u16::MAX));
+        crate::cursor::navigation_on_row(buffer, content_area, target_y)
     }
 }
 
@@ -3117,7 +3179,7 @@ mod tests {
         assert!(editor.paste(" hi\x1bthere\r\nnext"));
         assert_eq!(editor.text, "start hithere\nnext");
 
-        let (lines, row) = wrap_editable_lines("a\x1bb", 1, 20);
+        let (lines, row, _) = wrap_editable_lines("a\x1bb", 1, 20);
         assert_eq!(row, 0);
         let rendered: String = lines[0]
             .spans

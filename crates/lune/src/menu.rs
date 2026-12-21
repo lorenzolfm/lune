@@ -5125,7 +5125,12 @@ impl InteractiveMenu {
         matches!(&self.stage, InteractiveStage::Choosing(_))
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let frame = sidebar::frame(wall);
         render_draw(
             self.number,
@@ -5155,6 +5160,7 @@ impl InteractiveMenu {
             .cwd()
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
         let mut spots = Spots::default();
+        let mut text_cursor: Option<(usize, u16)> = None;
         let (title, right, body, (footer, keys)) = match &self.stage {
             InteractiveStage::NewAgent { keys, .. } => {
                 let mut body = Vec::new();
@@ -5240,11 +5246,9 @@ impl InteractiveMenu {
                 )
             }
             InteractiveStage::Typing { keys, prompt } => {
-                let typed = sidebar::tail(&format!("{}_", prompt.typed()), width.saturating_sub(2));
-                let mut body = vec![Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled(typed, Style::new().fg(ACCENT)),
-                ])];
+                let (query_line, col) = sidebar::query(prompt.typed(), width);
+                text_cursor = Some((0, col));
+                let mut body = vec![query_line];
                 let harness_error = prompt.harness_error(keys.agent.harness());
                 let says = match (prompt.says(), harness_error.as_deref()) {
                     (Says::Wrong(wrong), _) => Says::Wrong(wrong),
@@ -5279,7 +5283,8 @@ impl InteractiveMenu {
                 } else {
                     (body_room, false)
                 };
-                let (mut body, found) = search_lines(skills.search(), width, search_rows_max);
+                let (mut body, found, col) = search_lines(skills.search(), width, search_rows_max);
+                text_cursor = col.map(|col| (0, col));
                 spots = found;
                 if show_agent {
                     spots.add(
@@ -5325,6 +5330,7 @@ impl InteractiveMenu {
             spots,
             footer,
             keys,
+            text_cursor,
         }
     }
 }
@@ -5465,7 +5471,12 @@ impl WaitingMenu {
         )
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let frame = sidebar::frame(wall);
         render_draw(self.number, false, buffer, over, |width, body| {
             self.shown(width, body, frame)
@@ -5513,6 +5524,7 @@ impl WaitingMenu {
             spots: Spots::default(),
             footer,
             keys,
+            text_cursor: None,
         }
     }
 }
@@ -5924,6 +5936,7 @@ impl MakingMenu {
                 spots: Spots::default(),
                 footer,
                 keys,
+                text_cursor: None,
             },
         )
     }
@@ -6179,10 +6192,10 @@ fn render_draw(
     buffer: &mut Buffer,
     over: Rect,
     shown: impl Fn(usize, usize) -> Shown,
-) -> (Drawn, Cadence) {
+) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
     let mut cadence = Cadence::default();
-    let Some((area, spots, spins)) = float(buffer, over, widest, shown) else {
-        return (Drawn::Nothing, cadence);
+    let Some((area, spots, spins, cursor)) = float(buffer, over, widest, shown) else {
+        return (Drawn::Nothing, cadence, None);
     };
     if spins {
         cadence.spin();
@@ -6194,6 +6207,7 @@ fn render_draw(
             spots,
         },
         cadence,
+        cursor,
     )
 }
 
@@ -6234,6 +6248,7 @@ fn shown_keys(keys: &Keys, choosing: bool, right: String, width: usize) -> Shown
         spots,
         footer,
         keys: footer_keys,
+        text_cursor: None,
     }
 }
 
@@ -6253,6 +6268,7 @@ struct Shown {
     spots: Spots<Choice>,
     footer: Line<'static>,
     keys: Spots<KeyEvent>,
+    text_cursor: Option<(usize, u16)>,
 }
 
 impl Shown {
@@ -6280,6 +6296,7 @@ impl Shown {
             spots,
             footer,
             keys,
+            text_cursor: _,
         } = self;
         let mut lines = Vec::with_capacity(room);
         if room >= 2 {
@@ -6305,7 +6322,12 @@ fn float(
     over: Rect,
     widest: bool,
     shown: impl Fn(usize, usize) -> Shown,
-) -> Option<(Rect, Spots<Choice>, bool)> {
+) -> Option<(
+    Rect,
+    Spots<Choice>,
+    bool,
+    Option<crate::cursor::CursorPlacement>,
+)> {
     let (fewest, most) = FLOATING;
     let most = most.min(usize::from(over.width.saturating_sub(2)));
     let room = usize::from(over.height.saturating_sub(1));
@@ -6317,14 +6339,34 @@ fn float(
     } else {
         shown(most, room - 2).takes().clamp(fewest.min(most), most)
     };
-    let (lines, spots, spinner) = shown(inner, room - 2).lines(inner, room);
+    let shown_box = shown(inner, room - 2);
+    let text_cursor = shown_box.text_cursor;
+    let (lines, spots, spinner) = shown_box.lines(inner, room);
     let (rule, rest) = lines.split_first()?;
     let width = u16::try_from(inner + 2).unwrap_or(over.width);
     let height = u16::try_from(lines.len() + 1).unwrap_or(over.height);
     let area = Rect::new(over.right() - width, over.bottom() - height, width, height);
     boxed(buffer, area, rule, rest);
     let inside = Rect::new(area.x + 1, area.y, width - 2, height - 1);
-    Some((area, spots.placed(inside), spinner.is_some()))
+    let content_area = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    let cursor = if let Some((row, col)) = text_cursor {
+        let row = u16::try_from(row).unwrap_or(u16::MAX);
+        crate::cursor::CursorPlacement::text_input(
+            ratatui::layout::Position::new(
+                content_area.x.saturating_add(col),
+                content_area.y.saturating_add(row),
+            ),
+            content_area,
+        )
+    } else {
+        crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
+    };
+    Some((area, spots.placed(inside), spinner.is_some(), cursor))
 }
 
 pub fn boxed(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[Line<'_>]) {
@@ -7399,19 +7441,20 @@ fn search_lines(
     search: &Search,
     width: usize,
     rows_max: usize,
-) -> (Vec<Line<'static>>, Spots<Choice>) {
+) -> (Vec<Line<'static>>, Spots<Choice>, Option<u16>) {
     let Some(list_rows_max) = rows_max.checked_sub(1) else {
-        return (Vec::new(), Spots::default());
+        return (Vec::new(), Spots::default(), None);
     };
     let list_rows = search.total().clamp(1, SEARCH_ROWS).min(list_rows_max);
     let (body, spots) = skill_list(search, width, list_rows);
     assert!(body.len() <= list_rows);
     let mut lines = Vec::with_capacity(1 + list_rows);
-    lines.push(sidebar::query(search.term(), width));
+    let (query_line, col) = sidebar::query(search.term(), width);
+    lines.push(query_line);
     lines.extend(body);
     lines.resize(1 + list_rows, Line::default());
     assert_eq!(lines.len(), 1 + list_rows);
-    (lines, spots.map(Choice::Skill).down(1))
+    (lines, spots.map(Choice::Skill).down(1), Some(col))
 }
 
 fn skill_line(
@@ -7917,7 +7960,7 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[..3],
             [
                 "─ New worktree ────────────────",
-                " _",
+                " ",
                 " its branch: one git has is",
             ]
         );
@@ -8986,7 +9029,7 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[..3],
             [
                 "─ Rename ──────────────────────",
-                "  _",
+                "  ",
                 " a project keeps a name: type",
             ]
         );
@@ -9018,7 +9061,7 @@ mod tests {
         let (menu, _) = stays(menu.key(&char('r')));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
-            [" _", " its new name; with none, it"]
+            [" ", " its new name; with none, it"]
         );
         let unshelved = view_context_of(Machine::Local, unshelved_row());
         assert!(!unshelved.fits(Action::RenameTerminal));
@@ -9041,7 +9084,7 @@ mod tests {
                 text(&menu.lines(31, 9, SpinnerFrame::REST).0),
                 [
                     "─ ssh ─────────────────────────",
-                    " me x_",
+                    " me x",
                     " not a destination: \"me x\" is",
                     " more than one word",
                     " <ENTER> - Add, <ESC> - Back",
@@ -9053,7 +9096,7 @@ mod tests {
             let (menu, _) = stays(menu.key(&char('@')));
             let (menu, _) = stays(menu.key(&char('v')));
             let lines = text(&menu.lines(31, 9, SpinnerFrame::REST).0);
-            assert_eq!(lines[1..3], [" me@v_", " what you type ssh to it: a"]);
+            assert_eq!(lines[1..3], [" me@v", " what you type ssh to it: a"]);
             let added = closed(menu.key(&KeyEvent::from(KeyCode::Enter)));
             assert_eq!(added, Done::Ssh("me@v".parse().unwrap()));
         }
@@ -9507,7 +9550,7 @@ mod tests {
         );
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
-            ["─ Skills ────────── lune/main ─", " _", " finding skills…"]
+            ["─ Skills ────────── lune/main ─", " ", " finding skills…"]
         );
         menu.found(CLAUDE, first, Ok(skills(&["code-review", "tigerstyle"])));
         let lit: Vec<_> = menu.lines(31, 6, SpinnerFrame::REST).0[2..4]
@@ -9546,7 +9589,7 @@ mod tests {
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
             [
                 "─ Skills ────────── lune/main ─".to_owned(),
-                " ti_".to_owned(),
+                " ti".to_owned(),
                 " /tigerstyle  tigerstyle it".to_owned(),
             ]
         );
@@ -9590,7 +9633,7 @@ mod tests {
         );
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
-            ["─ Skills ────────── lune/main ─", " t_", " finding skills…",]
+            ["─ Skills ────────── lune/main ─", " t", " finding skills…",]
         );
         menu.found(CLAUDE, first, Ok(skills(&["tigerstyle"])));
         assert_eq!(
@@ -10098,7 +10141,7 @@ mod tests {
 
     fn clicked(menu: &InteractiveMenu, text: &str) -> Option<Choice> {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 20));
-        let (drawn, _) = menu.draw(&mut buffer, Rect::new(10, 0, 50, 20), UNIX_EPOCH);
+        let (drawn, _, _) = menu.draw(&mut buffer, Rect::new(10, 0, 50, 20), UNIX_EPOCH);
         let at = drawn_at(&buffer, text).expect("drawn");
         assert!(
             drawn.boxed().is_some_and(|area| area.contains(at)),

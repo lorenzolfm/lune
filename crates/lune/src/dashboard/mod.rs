@@ -558,16 +558,21 @@ impl DashboardPane {
         action
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, focused: bool) {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        focused: bool,
+    ) -> Option<crate::cursor::CursorPlacement> {
         self.nav.visible_need = None;
         if area.is_empty() {
-            return;
+            return None;
         }
         self.nav.last_area = Some(area);
         let Some(loaded) = &mut self.loaded else {
             let style = plots::mute();
             buffer.set_stringn(area.x, area.y, "reading…", usize::from(area.width), style);
-            return;
+            return crate::cursor::navigation_on_row(buffer, area, area.y);
         };
         let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
         self.nav.visible_need = draw_frame(
@@ -586,6 +591,7 @@ impl DashboardPane {
             plan.sections[idx].rows(),
             self.nav.rows[idx],
         );
+        crate::cursor::navigation_on_row(buffer, area, area.y)
     }
 }
 

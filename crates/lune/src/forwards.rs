@@ -19,6 +19,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use crate::cadence::Cadence;
 use crate::host::{Event, Events};
@@ -700,9 +701,14 @@ impl ForwardsModal {
         rows
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         if !fits(over) {
-            return Cadence::default();
+            return (Cadence::default(), None);
         }
         let width = over.width.saturating_sub(2 * MARGIN).min(WIDTH_MAX);
         let height = over.height.saturating_sub(2 * MARGIN).min(HEIGHT_MAX);
@@ -871,7 +877,13 @@ impl ForwardsModal {
         let footer_width = u16::try_from(footer.width().min(inner_width_usize))
             .expect("footer width <= inner_width <= WIDTH_MAX");
         buffer.set_line(inner_x, footer_y, &footer, footer_width);
-        cadence
+        let input_area = Rect::new(inner_x, input_y, inner_width, 1);
+        let input_col = u16::try_from(2 + self.input.width()).unwrap_or(u16::MAX);
+        let cursor = crate::cursor::CursorPlacement::text_input(
+            ratatui::layout::Position::new(inner_x.saturating_add(input_col), input_y),
+            input_area,
+        );
+        (cadence, cursor)
     }
 }
 

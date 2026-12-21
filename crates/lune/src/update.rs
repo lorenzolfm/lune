@@ -722,19 +722,32 @@ impl Modal {
         lines
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = BoxRoom::of(area) else {
-            return;
-        };
+    pub fn draw(&self, buffer: &mut Buffer, area: Rect) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = BoxRoom::of(area)?;
         if box_room.inner() < 10 || box_room.room() < 3 {
-            return;
+            return None;
         }
         let lines = self.lines(box_room.inner());
         let right = match self.items.len() {
             1 => "1 behind".to_owned(),
             count => format!("{count} behind"),
         };
-        let _ = box_room.draw(buffer, "Update", &right, &lines);
+        let box_area = box_room.draw(buffer, "Update", &right, &lines);
+        let content_area = Rect::new(
+            box_area.x + 1,
+            box_area.y + 1,
+            box_area.width.saturating_sub(2),
+            box_area.height.saturating_sub(2),
+        );
+        let active_row = if self.items.is_empty() {
+            0
+        } else {
+            self.cursor.min(self.items.len() - 1)
+        };
+        let target_y = content_area
+            .y
+            .saturating_add(u16::try_from(active_row).unwrap_or(u16::MAX));
+        crate::cursor::navigation_on_row(buffer, content_area, target_y)
     }
 }
 

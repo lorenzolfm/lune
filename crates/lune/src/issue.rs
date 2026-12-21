@@ -967,10 +967,15 @@ impl Issue {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = brief::room(over) else {
-            return cadence;
+            return (cadence, None);
         };
         let dim = Style::new().add_modifier(Modifier::DIM);
         let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
@@ -978,6 +983,8 @@ impl Issue {
         let content_room = room.saturating_sub(footer_lines);
         let mut lines = Vec::new();
         let mut spinner_visible = false;
+        let mut text_cursor: Option<(usize, u16)> = None;
+        let mut active_row: usize = 0;
         let (title, right) = match &self.stage {
             Stage::FollowUp(modal) => (
                 FOLLOWUP_TITLE,
@@ -1051,7 +1058,11 @@ impl Issue {
                         let header = brief::paragraphs(WHICH, inner, dim);
                         let mut body = Vec::new();
                         let selected_index = remotes.selected_index();
+                        let mut selected_body_row = 0usize;
                         for (number, remote) in remotes.iter().enumerate() {
+                            if number == selected_index {
+                                selected_body_row = body.len();
+                            }
                             let named = format!("{} {}  {}", number + 1, remote.on, remote.name);
                             let named = menu::wrap(&named, inner, Style::new()).into_iter();
                             let lit = |line: Line<'static>| line.patch_style(Style::new().bg(LIT));
@@ -1064,7 +1075,9 @@ impl Issue {
                             }));
                         }
                         append_typed_dim(&mut body);
-                        let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
+                        let (drawn_header, drawn_body, drained) =
+                            fit_tail(header, body, content_room);
+                        active_row = drawn_header.len() + selected_body_row.saturating_sub(drained);
                         lines.extend(drawn_header);
                         lines.extend(drawn_body);
                         vec![
@@ -1087,11 +1100,16 @@ impl Issue {
                             body.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
                         }
                         body.push(Line::default());
-                        let typing = format!("› {typed}_");
-                        body.extend(menu::wrap(&typing, inner, Style::new().fg(ACCENT)));
+                        let typing = format!("› {typed}");
+                        let wrapped = menu::wrap(&typing, inner, Style::new().fg(ACCENT));
+                        let (_, col) = crate::cursor::wrapped_end(&wrapped);
+                        body.extend(wrapped);
                         let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
                         lines.extend(drawn_header);
                         lines.extend(drawn_body);
+                        if !lines.is_empty() {
+                            text_cursor = Some((lines.len() - 1, col));
+                        }
                         let mut keys = vec![(Hint::Enter, "Draft"), (Hint::Alt('r'), "Dictate")];
                         if multiple {
                             keys.push((Hint::Tab, "Remote"));
@@ -1134,11 +1152,36 @@ impl Issue {
         };
         lines.push(Line::default());
         lines.push(menu::keys_line(inner, &keys));
-        brief::boxed(buffer, over, title, &right, &lines);
+        let box_area = brief::boxed(buffer, over, title, &right, &lines);
         if spinner_visible {
             cadence.spin();
         }
-        cadence
+        let cursor = box_area.and_then(|area| {
+            let content_area = Rect::new(
+                area.x + 1,
+                area.y + 1,
+                area.width.saturating_sub(2),
+                area.height.saturating_sub(2),
+            );
+            if let Some((row, col)) = text_cursor {
+                let row = u16::try_from(row).unwrap_or(u16::MAX);
+                crate::cursor::CursorPlacement::text_input(
+                    ratatui::layout::Position::new(
+                        content_area.x.saturating_add(col),
+                        content_area.y.saturating_add(row),
+                    ),
+                    content_area,
+                )
+            } else {
+                let row = u16::try_from(active_row).unwrap_or(u16::MAX);
+                crate::cursor::navigation_on_row(
+                    buffer,
+                    content_area,
+                    content_area.y.saturating_add(row),
+                )
+            }
+        });
+        (cadence, cursor)
     }
 }
 

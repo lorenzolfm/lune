@@ -1397,10 +1397,14 @@ impl DiffPanel {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
         self.last_area = area;
         if area.is_empty() {
-            return;
+            return None;
         }
         let border_style = Style::new().fg(ACCENT);
         for y in area.top()..area.bottom() {
@@ -1408,7 +1412,7 @@ impl DiffPanel {
         }
         let inner = inner_rect(area);
         if inner.is_empty() {
-            return;
+            return None;
         }
         for y in inner.top()..inner.bottom() {
             fill_row(buffer, Rect::new(inner.x, y, inner.width, 1), Style::new());
@@ -1433,6 +1437,7 @@ impl DiffPanel {
             self.ensure_comment_cache(cache_width);
         }
         let comment_cache = self.comment_cache.as_ref();
+        let mut active_cursor: Option<crate::cursor::CursorPlacement> = None;
         let footer_mode = match &mut self.state {
             PanelState::Loading => {
                 draw_loading_header(buffer, header, &self.label);
@@ -1478,6 +1483,13 @@ impl DiffPanel {
                         rows.keep_visible(loaded.diff.patch(), comments, content_body);
                         if !content_body.is_empty() {
                             draw_rows(buffer, content_body, loaded.diff.patch(), rows, comments);
+                            let offset = u16::try_from(rows.cursor().saturating_sub(rows.scroll()))
+                                .unwrap_or(u16::MAX);
+                            active_cursor = crate::cursor::navigation_on_row(
+                                buffer,
+                                content_body,
+                                content_body.y.saturating_add(offset),
+                            );
                         }
                         rows.is_selecting()
                     }
@@ -1495,8 +1507,9 @@ impl DiffPanel {
             draw_footer(buffer, footer, footer_mode);
         }
         if let Some(panel_editor) = &mut self.editor {
-            panel_editor.draw(buffer, inner);
+            return panel_editor.draw(buffer, inner);
         }
+        active_cursor.or_else(|| crate::cursor::navigation_on_row(buffer, inner, header.y))
     }
 
     fn content_body(&self) -> Rect {

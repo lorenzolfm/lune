@@ -18,6 +18,7 @@ mod close;
 mod commands;
 mod comments;
 mod copied;
+mod cursor;
 mod daemon;
 mod dashboard;
 mod desktop;
