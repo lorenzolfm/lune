@@ -540,7 +540,8 @@ pub(crate) enum ScanRead<T> {
 #[derive(Clone)]
 struct CachedProcess<T> {
     started: SystemTime,
-    value: T,
+    stamp: Option<FileStamp>,
+    value: Option<T>,
     torn_since: Option<Instant>,
 }
 
@@ -564,6 +565,12 @@ impl<T: Clone> HookScanner<T> {
 
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        for process in self.processes.values_mut() {
+            process.stamp = None;
+        }
     }
 
     fn has_torn(&self) -> bool {
@@ -629,29 +636,59 @@ impl<T: Clone> HookScanner<T> {
             else {
                 continue;
             };
-            let previous = cached.as_ref().map(|it| &it.value);
+            let current_stamp = match fs::metadata(&path) {
+                Ok(meta) => Some(file_stamp_of(&meta)),
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(_) => None,
+            };
+            if current_stamp.is_some()
+                && cached
+                    .as_ref()
+                    .is_some_and(|was| was.torn_since.is_none() && was.stamp == current_stamp)
+            {
+                let was = cached.expect("cached process matched stamp");
+                if let Some(entry) = &was.value {
+                    entries.push(entry.clone());
+                }
+                processes.insert(id, was);
+                continue;
+            }
+            let previous = cached.as_ref().and_then(|it| it.value.as_ref());
             match read_entry(&path, &id, started, previous, troubles) {
                 Ok(ScanRead::Live(entry)) => {
                     processes.insert(
                         id,
                         CachedProcess {
                             started,
-                            value: entry.clone(),
+                            stamp: current_stamp,
+                            value: Some(entry.clone()),
                             torn_since: None,
                         },
                     );
                     entries.push(entry);
                 }
-                Ok(ScanRead::Skip) => {}
+                Ok(ScanRead::Skip) => {
+                    processes.insert(
+                        id,
+                        CachedProcess {
+                            started,
+                            stamp: current_stamp,
+                            value: None,
+                            torn_since: None,
+                        },
+                    );
+                }
                 Ok(ScanRead::Stale) => Self::reap(&path, troubles),
                 Err(error) => {
                     if error.kind() == ErrorKind::NotFound {
                         continue;
                     }
-                    if let Some(mut was) = cached {
+                    if let Some(mut was) = cached
+                        && let Some(entry) = &was.value
+                    {
                         let since = *was.torn_since.get_or_insert_with(Instant::now);
                         if since.elapsed() < TORN {
-                            entries.push(was.value.clone());
+                            entries.push(entry.clone());
                             processes.insert(id, was);
                             continue;
                         }
@@ -661,7 +698,7 @@ impl<T: Clone> HookScanner<T> {
             }
         }
         assert!(entries.len() <= paths_count);
-        assert_eq!(entries.len(), processes.len());
+        assert!(entries.len() <= processes.len());
         self.processes = processes;
         (entries, retry || self.has_torn())
     }
@@ -859,5 +896,87 @@ mod tests {
         troubles.done();
         assert!(retry);
         assert_eq!(during_torn, first);
+    }
+
+    #[test]
+    fn hook_scanner_skips_unchanged_files_and_rereads_on_update_or_invalidation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("hook");
+        let mut scanner = HookScanner::<String>::new(dir.clone());
+        let mut troubles = Troubles::default();
+
+        let pid = std::process::id();
+        let live_file = dir.join(format!("{pid}.json"));
+        atomic_write(&live_file, b"v1", 0o600).unwrap();
+
+        let mut reads = 0usize;
+        let mut seen_previous = Vec::new();
+        let run_scan = |scanner: &mut HookScanner<String>,
+                        troubles: &mut Troubles,
+                        reads: &mut usize,
+                        seen_previous: &mut Vec<Option<String>>| {
+            let result = scanner.scan(troubles, |path, _id, _started, prev, _troubles| {
+                *reads += 1;
+                seen_previous.push(prev.cloned());
+                match fs::read_to_string(path)?.as_str() {
+                    "skip" => Ok(ScanRead::Skip),
+                    "torn" => Err(io::Error::new(ErrorKind::InvalidData, "torn")),
+                    text => Ok(ScanRead::Live(text.to_owned())),
+                }
+            });
+            troubles.done();
+            result
+        };
+
+        let (first, retry) = run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(first, vec!["v1".to_owned()]);
+        assert_eq!(reads, 1);
+        assert_eq!(seen_previous, vec![None]);
+
+        let (second, retry) = run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(second, first);
+        assert_eq!(reads, 1);
+
+        atomic_write(&live_file, b"v2-updated", 0o600).unwrap();
+        let (third, retry) = run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(third, vec!["v2-updated".to_owned()]);
+        assert_eq!(reads, 2);
+        assert_eq!(seen_previous.last(), Some(&Some("v1".to_owned())));
+
+        let (fourth, retry) = run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(fourth, third);
+        assert_eq!(reads, 2);
+
+        scanner.invalidate();
+        let (after_invalidate, retry) =
+            run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(after_invalidate, vec!["v2-updated".to_owned()]);
+        assert_eq!(reads, 3);
+        assert_eq!(seen_previous.last(), Some(&Some("v2-updated".to_owned())));
+
+        atomic_write(&live_file, b"skip", 0o600).unwrap();
+        let (skipped, retry) =
+            run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(skipped, Vec::<String>::new());
+        assert_eq!(reads, 4);
+
+        let (skipped_again, retry) =
+            run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(skipped_again, Vec::<String>::new());
+        assert_eq!(reads, 4);
+
+        atomic_write(&live_file, b"torn", 0o600).unwrap();
+        let (after_skip_torn, retry) =
+            run_scan(&mut scanner, &mut troubles, &mut reads, &mut seen_previous);
+        assert!(!retry);
+        assert_eq!(after_skip_torn, Vec::<String>::new());
+        assert_eq!(reads, 5);
     }
 }
