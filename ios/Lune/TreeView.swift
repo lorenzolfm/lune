@@ -71,7 +71,7 @@ private struct MachineSection: View {
                     }
                 }
             case .unkept(let why):
-                ErrorNotice(why, retry: { Task { await luned.refresh() } })
+                ErrorNotice(why, retry: { luned.refresh(via: machine.at.via) })
             case .untold:
                 if machine.reached.isReached {
                     ContentUnavailableView(

@@ -25,7 +25,7 @@ struct ProjectView: View {
             if let project {
                 if let why = project.holds.unlisted {
                     Section {
-                        ErrorNotice(why, retry: { Task { await luned.refresh() } })
+                        ErrorNotice(why, retry: { retryUnlisted(via: machine?.at.via) })
                     }
                 }
                 if let orchestrator = project.orchestrator {
@@ -53,10 +53,8 @@ struct ProjectView: View {
                                     machine: seat.machine, target: .folder(worktree.folder),
                                     title: worktree.name)
                             },
-                            flowBusy: flowCoordinator.isBusy(
-                                WorktreeSeat(machine: seat.machine, worktree: worktree.id)),
+                            busy: worktreeBusy(for: worktree),
                             performFlow: { performFlow($0, in: worktree) },
-                            closing: closings.contains(worktree.id),
                             close: { confirmClose(worktree) })
                     }
                 }
@@ -119,27 +117,36 @@ struct ProjectView: View {
     }
 
     private func confirmClose(_ worktree: Worktree) {
-        guard !closings.contains(worktree.id) else { return }
+        guard worktreeBusy(for: worktree) == nil else { return }
         confirmation = DestructiveConfirmation.closeWorktree(worktree.name) {
             close(worktree)
         }
     }
 
     private func close(_ worktree: Worktree) {
-        guard closings.insert(worktree.id).inserted else { return }
+        let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+        guard !flowCoordinator.isBusy(worktreeSeat), closings.insert(worktree.id).inserted else {
+            return
+        }
         sensory.fire(.warning)
         Task {
+            defer {
+                let removed = closings.remove(worktree.id)
+                assert(
+                    removed != nil,
+                    "the worktree must stay closing until the close request finishes")
+            }
             do {
                 try await luned.close(worktree, on: seat.machine)
                 sensory.fire(.success)
             } catch {
                 fail("Couldn’t close worktree", detail: reason(error))
             }
-            closings.remove(worktree.id)
         }
     }
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
+        guard !closings.contains(worktree.id) else { return }
         switch action {
         case .start(let interactive):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
@@ -172,18 +179,46 @@ struct ProjectView: View {
         sensory.fire(.error)
     }
 
-    static func worktreeBusyLabel(closing: Bool, flowBusy: Bool) -> String? {
+    private func retryUnlisted(via host: String?) {
+        if let host {
+            luned.refresh(via: host)
+        } else {
+            Task { await luned.refresh() }
+        }
+    }
+
+    private func worktreeBusy(for worktree: Worktree) -> WorktreeBusy? {
+        let isClosing = closings.contains(worktree.id)
+        let isFlowBusy = flowCoordinator.isBusy(
+            WorktreeSeat(machine: seat.machine, worktree: worktree.id))
+        assert(!(isClosing && isFlowBusy), "a worktree cannot close and update a flow at once")
+        return Self.worktreeBusy(closing: isClosing, flowBusy: isFlowBusy)
+    }
+
+    static func worktreeBusy(closing: Bool, flowBusy: Bool) -> WorktreeBusy? {
         if closing {
-            return "Closing…"
+            return .closing
         }
         if flowBusy {
-            return "Updating…"
+            return .updatingFlow
         }
         return nil
     }
 
     private var queuedShown: Binding<Bool> {
         Binding(get: { queuedFlow != nil }, set: { if !$0 { queuedFlow = nil } })
+    }
+}
+
+enum WorktreeBusy: Equatable {
+    case closing
+    case updatingFlow
+
+    var label: String {
+        switch self {
+        case .closing: "Closing…"
+        case .updatingFlow: "Updating…"
+        }
     }
 }
 
@@ -195,9 +230,8 @@ private enum ProjectFlowAction {
 private struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
-    let flowBusy: Bool
+    let busy: WorktreeBusy?
     let performFlow: (ProjectFlowAction) -> Void
-    let closing: Bool
     let close: () -> Void
 
     var body: some View {
@@ -235,8 +269,8 @@ private struct WorktreeHeader: View {
                 }
             }
             Spacer()
-            if let busy = ProjectView.worktreeBusyLabel(closing: closing, flowBusy: flowBusy) {
-                InlineBusyLabel(busy)
+            if let busy {
+                InlineBusyLabel(busy.label)
                     .textCase(nil)
             }
             Menu {
@@ -244,7 +278,7 @@ private struct WorktreeHeader: View {
                     Section("Flow") {
                         FlowControlButtons(
                             controls: flow.controls,
-                            disabled: flowBusy
+                            disabled: busy != nil
                         ) { control, harness in
                             performFlow(.control(control, harness: harness, flow: flow))
                         }
@@ -255,16 +289,17 @@ private struct WorktreeHeader: View {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
                             performFlow(.start(interactive: false))
                         }
-                        .disabled(flowBusy)
+                        .disabled(busy != nil)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
                             performFlow(.start(interactive: true))
                         }
-                        .disabled(flowBusy)
+                        .disabled(busy != nil)
                     }
                 }
                 Button("Ask here", systemImage: "bubble.left", action: ask)
+                    .disabled(busy == .closing)
                 Button("Close worktree", systemImage: "xmark", role: .destructive, action: close)
-                    .disabled(closing)
+                    .disabled(busy != nil)
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .accessibilityLabel("Worktree actions")

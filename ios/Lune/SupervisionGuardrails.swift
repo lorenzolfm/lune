@@ -1,5 +1,62 @@
 import SwiftUI
 
+struct MachineRemoval: Equatable {
+    enum Targets: Equatable {
+        case single(String)
+        case multiple(first: String, second: String, rest: [String])
+
+        var hosts: [String] {
+            switch self {
+            case .single(let host):
+                [host]
+            case .multiple(let first, let second, let rest):
+                [first, second] + rest
+            }
+        }
+
+        var count: Int {
+            switch self {
+            case .single:
+                1
+            case .multiple(_, _, let rest):
+                2 + rest.count
+            }
+        }
+    }
+
+    let targets: Targets
+    let removesLast: Bool
+
+    init?(removing requested: [String], from watched: [String]) {
+        var remaining = Set(watched)
+        var matched: [String] = []
+        matched.reserveCapacity(min(requested.count, watched.count))
+        for host in requested where remaining.remove(host) != nil {
+            assert(!host.isEmpty)
+            matched.append(host)
+            if remaining.isEmpty {
+                break
+            }
+        }
+        guard let first = matched.first else { return nil }
+        if matched.count == 1 {
+            targets = .single(first)
+        } else {
+            assert(matched.count >= 2)
+            targets = .multiple(
+                first: first,
+                second: matched[1],
+                rest: Array(matched.dropFirst(2))
+            )
+        }
+        removesLast = remaining.isEmpty
+        assert(targets.hosts == matched)
+        assert(targets.count == matched.count)
+        assert(Set(targets.hosts).count == targets.count)
+        assert(removesLast == Set(watched).subtracting(targets.hosts).isEmpty)
+    }
+}
+
 struct DestructiveConfirmation {
     let title: String
     let actionTitle: String
@@ -34,27 +91,33 @@ struct DestructiveConfirmation {
     }
 
     static func removeMachine(
-        _ hosts: [String],
-        removesLast: Bool,
+        _ removal: MachineRemoval,
         action: @escaping () -> Void
     ) -> Self {
-        precondition(!hosts.isEmpty)
         let title: String
         let actionTitle: String
         let stopWatching: String
-        if hosts.count == 1, let host = hosts.first {
+        let pronoun: String
+        switch removal.targets {
+        case .single(let host):
             title = "Remove \(host)?"
             actionTitle = "Remove machine"
             stopWatching = "Lune will stop watching \(host)."
-        } else {
-            title = "Remove \(hosts.count) machines?"
-            actionTitle = "Remove \(hosts.count) machines"
+            pronoun = "it"
+        case .multiple(let first, let second, let rest):
+            let hosts = [first, second] + rest
+            let count = hosts.count
+            title = "Remove \(count) machines?"
+            actionTitle = "Remove \(count) machines"
             stopWatching = "Lune will stop watching \(hosts.joined(separator: ", "))."
+            pronoun = "them"
         }
         let consequence =
-            removesLast
+            removal.removesLast
             ? "Removing the last watched machine resets your tabs and clears chat history."
-            : "You can add \(hosts.count == 1 ? "it" : "them") again later."
+            : "You can add \(pronoun) again later."
+        assert(!title.isEmpty)
+        assert(!actionTitle.isEmpty)
         return Self(
             title: title,
             actionTitle: actionTitle,

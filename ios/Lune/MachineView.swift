@@ -63,8 +63,9 @@ struct MachineView: View {
                         }
                     }
                     .onDelete { offsets in
+                        let reaches = luned.reaches
                         let hosts = offsets.compactMap {
-                            luned.reaches.indices.contains($0) ? luned.reaches[$0].host : nil
+                            reaches.indices.contains($0) ? reaches[$0].host : nil
                         }
                         confirmRemove(hosts)
                     }
@@ -95,7 +96,9 @@ struct MachineView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .onChange(of: typed) { _, _ in
-            refused = nil
+            if refused != nil {
+                refused = nil
+            }
         }
         .refreshable { await luned.refresh() }
         .navigationTitle("Machines")
@@ -108,23 +111,21 @@ struct MachineView: View {
     }
 
     private func confirmRemove(_ hosts: [String]) {
-        guard !hosts.isEmpty else { return }
-        let removesLast = Set(luned.hosts).subtracting(hosts).isEmpty
-        confirmation = DestructiveConfirmation.removeMachine(hosts, removesLast: removesLast) {
-            removeHosts(hosts)
+        guard let removal = MachineRemoval(removing: hosts, from: luned.hosts) else { return }
+        confirmation = DestructiveConfirmation.removeMachine(removal) {
+            removeHosts(removal.targets.hosts)
         }
     }
 
     private func removeHosts(_ hosts: [String]) {
-        var present = Set(luned.hosts)
-        var removedAny = false
-        for host in hosts where present.remove(host) != nil {
+        guard let removal = MachineRemoval(removing: hosts, from: luned.hosts) else { return }
+        let beforeCount = luned.hosts.count
+        for host in removal.targets.hosts {
             luned.remove(host)
-            removedAny = true
         }
-        if removedAny {
-            sensory.fire(.warning)
-        }
+        assert(luned.hosts.count == beforeCount - removal.targets.count)
+        assert(Set(luned.hosts).isDisjoint(with: removal.targets.hosts))
+        sensory.fire(.warning)
     }
 
     private enum MoveDirection: Int {

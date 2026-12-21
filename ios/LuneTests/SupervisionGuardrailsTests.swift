@@ -4,9 +4,39 @@ import Testing
 
 @MainActor
 struct SupervisionGuardrailsTests {
-    @Test func removeMachineSingleHostCopy() {
-        let confirmation = DestructiveConfirmation.removeMachine(
-            ["desktop"], removesLast: false, action: {})
+    @Test func machineRemovalRejectsEmptyAndUnwatchedHosts() {
+        #expect(MachineRemoval(removing: [], from: ["desktop"]) == nil)
+        #expect(MachineRemoval(removing: ["ghost"], from: ["desktop"]) == nil)
+        #expect(MachineRemoval(removing: ["desktop"], from: []) == nil)
+    }
+
+    @Test func machineRemovalDeduplicatesAndFiltersAgainstWatchedHosts() throws {
+        let removal = try #require(
+            MachineRemoval(
+                removing: ["ghost", "desktop", "desktop", "laptop"],
+                from: ["desktop", "laptop", "server"]
+            ))
+
+        #expect(removal.targets == .multiple(first: "desktop", second: "laptop", rest: []))
+        #expect(removal.targets.hosts == ["desktop", "laptop"])
+        #expect(removal.targets.count == 2)
+        #expect(!removal.removesLast)
+    }
+
+    @Test func machineRemovalCollapsesDuplicateSoleHostIntoSingleLastRemoval() throws {
+        let removal = try #require(
+            MachineRemoval(removing: ["desktop", "desktop"], from: ["desktop"]))
+
+        #expect(removal.targets == .single("desktop"))
+        #expect(removal.targets.hosts == ["desktop"])
+        #expect(removal.targets.count == 1)
+        #expect(removal.removesLast)
+    }
+
+    @Test func removeMachineSingleHostCopy() throws {
+        let removal = try #require(
+            MachineRemoval(removing: ["desktop"], from: ["desktop", "laptop"]))
+        let confirmation = DestructiveConfirmation.removeMachine(removal, action: {})
 
         #expect(confirmation.title == "Remove desktop?")
         #expect(confirmation.actionTitle == "Remove machine")
@@ -14,9 +44,10 @@ struct SupervisionGuardrailsTests {
             confirmation.message == "Lune will stop watching desktop. You can add it again later.")
     }
 
-    @Test func removeMachineMultipleHostsCopy() {
-        let confirmation = DestructiveConfirmation.removeMachine(
-            ["desktop", "laptop"], removesLast: false, action: {})
+    @Test func removeMachineMultipleHostsCopy() throws {
+        let removal = try #require(
+            MachineRemoval(removing: ["desktop", "laptop"], from: ["desktop", "laptop", "server"]))
+        let confirmation = DestructiveConfirmation.removeMachine(removal, action: {})
 
         #expect(confirmation.title == "Remove 2 machines?")
         #expect(confirmation.actionTitle == "Remove 2 machines")
@@ -25,9 +56,9 @@ struct SupervisionGuardrailsTests {
                 == "Lune will stop watching desktop, laptop. You can add them again later.")
     }
 
-    @Test func removeMachineLastHostWarnsAboutTabAndChatReset() {
-        let confirmation = DestructiveConfirmation.removeMachine(
-            ["desktop"], removesLast: true, action: {})
+    @Test func removeMachineLastHostWarnsAboutTabAndChatReset() throws {
+        let removal = try #require(MachineRemoval(removing: ["desktop"], from: ["desktop"]))
+        let confirmation = DestructiveConfirmation.removeMachine(removal, action: {})
 
         #expect(confirmation.title == "Remove desktop?")
         #expect(confirmation.actionTitle == "Remove machine")
@@ -37,9 +68,10 @@ struct SupervisionGuardrailsTests {
         )
     }
 
-    @Test func removeMachineMultipleLastHostsWarnsAboutTabAndChatReset() {
-        let confirmation = DestructiveConfirmation.removeMachine(
-            ["desktop", "laptop"], removesLast: true, action: {})
+    @Test func removeMachineMultipleLastHostsWarnsAboutTabAndChatReset() throws {
+        let removal = try #require(
+            MachineRemoval(removing: ["desktop", "laptop"], from: ["desktop", "laptop"]))
+        let confirmation = DestructiveConfirmation.removeMachine(removal, action: {})
 
         #expect(confirmation.title == "Remove 2 machines?")
         #expect(confirmation.actionTitle == "Remove 2 machines")
@@ -49,11 +81,11 @@ struct SupervisionGuardrailsTests {
         )
     }
 
-    @Test func removeMachineConfirmationInvokesAction() {
+    @Test func removeMachineConfirmationInvokesAction() throws {
+        let removal = try #require(
+            MachineRemoval(removing: ["desktop"], from: ["desktop", "laptop"]))
         var removed = false
-        let confirmation = DestructiveConfirmation.removeMachine(
-            ["desktop"], removesLast: false
-        ) {
+        let confirmation = DestructiveConfirmation.removeMachine(removal) {
             removed = true
         }
 
@@ -61,10 +93,12 @@ struct SupervisionGuardrailsTests {
         #expect(removed)
     }
 
-    @Test func worktreeBusyLabelPrioritizesClosingOverFlowBusy() {
-        #expect(ProjectView.worktreeBusyLabel(closing: false, flowBusy: false) == nil)
-        #expect(ProjectView.worktreeBusyLabel(closing: false, flowBusy: true) == "Updating…")
-        #expect(ProjectView.worktreeBusyLabel(closing: true, flowBusy: false) == "Closing…")
-        #expect(ProjectView.worktreeBusyLabel(closing: true, flowBusy: true) == "Closing…")
+    @Test func worktreeBusyPrioritizesClosingOverFlowBusy() {
+        #expect(ProjectView.worktreeBusy(closing: false, flowBusy: false) == nil)
+        #expect(ProjectView.worktreeBusy(closing: false, flowBusy: true) == .updatingFlow)
+        #expect(ProjectView.worktreeBusy(closing: true, flowBusy: false) == .closing)
+        #expect(ProjectView.worktreeBusy(closing: true, flowBusy: true) == .closing)
+        #expect(WorktreeBusy.updatingFlow.label == "Updating…")
+        #expect(WorktreeBusy.closing.label == "Closing…")
     }
 }
