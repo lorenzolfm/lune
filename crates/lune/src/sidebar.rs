@@ -4332,35 +4332,65 @@ enum ChordWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closes {
     View(CloseTarget),
+    Sleeping { worktree: WorktreeId, view: ViewId },
     Worktree(WorktreeId),
-    Project,
+    Project(ProjectId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Closable {
-    spot: Spot,
+    machine: Machine,
     closes: Closes,
 }
 
 impl Closable {
-    fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
-        let closes = match focus {
-            Focus::Project(_) => Closes::Project,
+    fn of(context: &Context) -> Option<Closable> {
+        let closes = match context.focus() {
+            Focus::Project(target) => Closes::Project(target.project.id()),
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
-            _ => Closes::View(focus.close_target()?),
+            Focus::View { view, .. } => Closes::View(CloseTarget::Terminal(view.key)),
+            Focus::Sleeping {
+                worktree,
+                view,
+                rest: Rest::Asleep,
+                ..
+            } => Closes::Sleeping {
+                worktree: worktree.place.worktree,
+                view: *view,
+            },
+            Focus::NonTerminal { view, .. } => Closes::View(CloseTarget::ViewById(*view)),
+            Focus::Machine
+            | Focus::Sleeping {
+                rest: Rest::Waking, ..
+            } => return None,
         };
-        Some(Closable { spot, closes })
-    }
-
-    fn same(&self, other: &Closable) -> bool {
-        self.spot.same(&other.spot) && self.closes == other.closes
+        let closable = Closable {
+            machine: context.machine().clone(),
+            closes,
+        };
+        let expected_target = match closable.closes {
+            Closes::View(target) => Some(target),
+            Closes::Sleeping { view, .. } => Some(CloseTarget::ViewById(view)),
+            Closes::Worktree(_) | Closes::Project(_) => None,
+        };
+        assert_eq!(
+            context.focus().close_target(),
+            expected_target,
+            "closable row agrees with focus close target"
+        );
+        assert!(
+            context.fits(closable.action()),
+            "a closable row fits its close action"
+        );
+        Some(closable)
     }
 
     fn action(&self) -> Action {
         let scope = match self.closes {
             Closes::View(target) => Scope::from(target),
+            Closes::Sleeping { view, .. } => Scope::ViewById(view),
             Closes::Worktree(worktree) => Scope::Worktree(worktree),
-            Closes::Project => Scope::Project,
+            Closes::Project(_) => Scope::Project,
         };
         scope.action()
     }
@@ -4389,9 +4419,9 @@ impl Lead {
             Lead::Go => (GO, &GO_KEYS),
             Lead::Fold => (FOLD, &FOLD_KEYS),
             Lead::Close(closable) => match closable.closes {
-                Closes::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
+                Closes::View(_) | Closes::Sleeping { .. } => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
-                Closes::Project => (CLOSE, &CLOSE_PROJECT_KEYS),
+                Closes::Project(_) => (CLOSE, &CLOSE_PROJECT_KEYS),
             },
             Lead::Yank => (YANK, &YANK_KEYS),
         }
@@ -5705,8 +5735,8 @@ impl SidebarState {
     fn heard(&mut self, host: Host, wall: SystemTime) {
         self.shelve(&host);
         if let Mode::Pending(Pending::Chord(Lead::Close(armed), _)) = self.modes.mode()
-            && let Some(Place::Sleeping(place)) = armed.spot.place()
-            && self.rest_at(&armed.spot.machine(), place) != Some(Rest::Asleep)
+            && let Closes::Sleeping { worktree, view } = armed.closes
+            && self.rest_at(&armed.machine, worktree, view) != Some(Rest::Asleep)
         {
             self.unpend();
         }
@@ -9273,7 +9303,7 @@ impl SidebarState {
                     let Some((lit, context)) = self.lit_closable() else {
                         return Asked::Nothing;
                     };
-                    if armed.same(&lit) {
+                    if armed == lit {
                         let agent = self.agent_for(&context);
                         return self.act_in_menu(&context, lit.action(), agent, Begun::Chord, wall);
                     }
@@ -9918,7 +9948,7 @@ impl SidebarState {
                     return None;
                 };
                 let context = self.row_context();
-                let closable = Closable::of(spot.clone(), context.focus())?;
+                let closable = Closable::of(&context)?;
                 assert_eq!(
                     &spot.machine(),
                     context.machine(),
@@ -9929,9 +9959,8 @@ impl SidebarState {
             Showing::Orchestrators => {
                 let entry = self.orchestrators.lit()?;
                 let place = entry.place()?;
-                let spot = Spot::on(&entry.on, place.clone());
                 let context = self.context_at(&entry.on, place, Origin::Sidebar)?;
-                let closable = Closable::of(spot, context.focus())?;
+                let closable = Closable::of(&context)?;
                 assert_eq!(
                     &entry.on,
                     context.machine(),
@@ -10091,9 +10120,9 @@ impl SidebarState {
         }
     }
 
-    fn rest_at(&self, machine: &Machine, place: &SleepingPlace) -> Option<Rest> {
-        let (_, known) = self.find_worktree(machine, place.worktree.worktree)?;
-        let sleeping = known.sleeping().find(|it| it.id == place.view)?;
+    fn rest_at(&self, machine: &Machine, worktree: WorktreeId, view: ViewId) -> Option<Rest> {
+        let (_, known) = self.find_worktree(machine, worktree)?;
+        let sleeping = known.sleeping().find(|it| it.id == view)?;
         Some(sleeping.rest)
     }
 
@@ -10127,7 +10156,9 @@ impl SidebarState {
                 let worktree = self.worktree_row_of(machine, &place.worktree)?;
                 let rest = match origin {
                     Origin::Views => Rest::Asleep,
-                    Origin::Sidebar => self.rest_at(machine, &place)?,
+                    Origin::Sidebar => {
+                        self.rest_at(machine, place.worktree.worktree, place.view)?
+                    }
                 };
                 let watched = self.watched_pr_of(machine, &worktree);
                 Some(
@@ -16688,9 +16719,24 @@ mod tests {
             close_here(close_lune, 1)
         );
         assert!(sidebar.open().is_none());
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(
+            sidebar.holding(),
+            Holding::Nothing,
+            "a closing project waits for no d"
+        );
 
         let empty = Place::Session(Listed::new_project("empty", 8));
-        sidebar.light(Spot::Local(empty));
+        let only_empty = Host {
+            projects: Some(kept(vec![a_project(8, "empty", Vec::new())])),
+            ..host(Vec::new(), Vec::new())
+        };
+        sidebar.hear(only_empty.clone());
+        assert_eq!(
+            lit_place(&sidebar),
+            Some(empty.clone()),
+            "closing a project lands past its worktrees and views onto the next project"
+        );
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         let lines = screen(&mut sidebar, true, 120, 16);
@@ -16704,6 +16750,31 @@ mod tests {
             close_here(project_closed("empty", 8, &[], &[]), 2)
         );
         assert!(sidebar.open().is_none());
+
+        let mut moved_sidebar = fresh();
+        moved_sidebar.hear(Host {
+            projects: Some(kept(vec![
+                a_project(10, "lune", Vec::new()),
+                a_project(8, "empty", Vec::new()),
+            ])),
+            ..host(Vec::new(), Vec::new())
+        });
+        moved_sidebar.focus(Keys::Sidebar, test_wall());
+        moved_sidebar.light(Spot::Local(Place::Session(Listed::new_project("lune", 10))));
+        assert_eq!(
+            moved_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing
+        );
+        assert_eq!(moved_sidebar.holding(), Holding::Chord);
+        moved_sidebar.hear(only_empty);
+        assert_eq!(lit_place(&moved_sidebar), Some(empty));
+        assert_eq!(
+            moved_sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing,
+            "a d on another project re-arms instead of asking to close it"
+        );
+        assert_eq!(moved_sidebar.holding(), Holding::Chord);
+        assert!(moved_sidebar.open().is_none());
 
         let mut remote_sidebar = fresh();
         let mut remote_host = machines();
