@@ -126,6 +126,7 @@ impl<'a> Shown<'a> {
             runs_in,
             again: false,
             on: None,
+            machine: None,
         };
         Shown::greeted(host, runtime, hello)
     }
@@ -138,8 +139,30 @@ impl<'a> Shown<'a> {
             runs_in: None,
             again: true,
             on: None,
+            machine: None,
         };
         Shown::greeted(&owned.host, &owned.runtime, hello)
+    }
+
+    fn through(
+        host: &'a Host,
+        runtime: &'a tokio::runtime::Runtime,
+        destination: &str,
+        worktree: u64,
+        columns: u32,
+        rows: u32,
+    ) -> Shown<'a> {
+        let hello = Hello {
+            worktree,
+            size: Some(size(columns, rows)),
+            runs_in: None,
+            again: false,
+            on: Some(On {
+                destination: destination.to_owned(),
+            }),
+            machine: None,
+        };
+        Shown::greeted(host, runtime, hello)
     }
 
     fn greeted(host: &'a Host, runtime: &'a tokio::runtime::Runtime, hello: Hello) -> Shown<'a> {
@@ -706,26 +729,193 @@ fn a_worktree_shown_as_panes_tiles_its_views_keeps_that_and_goes_back_to_tabs() 
 }
 
 #[test]
-fn the_smallest_client_sizes_the_terminals_it_shares_with_others() {
+fn the_owner_sizes_a_worktree_and_taking_resizing_leaving_and_reopening_follow_ownership() {
     let owned = Owned::new();
-    let worktree = worktree_in_home(&owned);
-    let mut wide = Shown::new(&owned, worktree, 80, 24);
-    let terminal = wide.open();
-    eventually("the terminal fills the wide client", || {
-        (sized(&owned, terminal) == Some((78, 22))).then_some(())
+    let (_, first_wt, second_wt) = two_in_a_clone(&owned, "sizing");
+    let mut wide = Shown::new(&owned, first_wt, 100, 30);
+    assert_eq!(wide.laid.as_ref().unwrap().owns_size, Some(true));
+    let terminal = wide.open_tab();
+    let views = wide.laid.as_ref().unwrap().views.len();
+    eventually("the terminal fills the first client", || {
+        (sized(&owned, terminal) == Some((98, 28))).then_some(())
     });
-    let mut narrow = Shown::new(&owned, worktree, 60, 20);
-    narrow.until("the narrow client's layout", |laid| laid.views.len() == 1);
-    wide.until("the narrow size", |laid| laid.size == Some(size(60, 20)));
-    eventually("the terminal fits the narrow client", || {
-        (sized(&owned, terminal) == Some((58, 18))).then_some(())
+
+    let mut narrow = Shown::new(&owned, first_wt, 60, 20);
+    let narrow_laid = narrow.until("the narrow client sees the wide layout", |laid| {
+        laid.views.len() == views
     });
+    assert_eq!(narrow_laid.size, Some(size(100, 30)));
+    assert_eq!(narrow_laid.owns_size, Some(false));
+    narrow.ask(Event::Size(size(50, 16)));
+    let quiet = const { Span::of(QUIET) };
+    lune_waits::through(quiet, "an idle smaller client resizes nothing", || {
+        (sized(&owned, terminal) != Some((98, 28))).then(|| sized(&owned, terminal))
+    });
+
+    let mut huge = Shown::new(&owned, first_wt, 140, 44);
+    let huge_laid = huge.until("the larger client sees the owner's size", |laid| {
+        laid.views.len() == views
+    });
+    assert_eq!(huge_laid.size, Some(size(100, 30)));
+    assert_eq!(huge_laid.owns_size, Some(false));
+    drop(huge);
+
+    wide.ask(Event::Size(size(110, 32)));
+    wide.until("owner resize updates layout at once", |laid| {
+        laid.size == Some(size(110, 32)) && laid.owns_size == Some(true)
+    });
+    narrow.until("non-owner sees owner resize", |laid| {
+        laid.size == Some(size(110, 32)) && laid.owns_size == Some(false)
+    });
+    eventually("the terminal follows the owner's resize", || {
+        (sized(&owned, terminal) == Some((108, 30))).then_some(())
+    });
+
+    narrow.ask(Event::TakeSize(()));
+    narrow.until("narrow takes ownership at its current size", |laid| {
+        laid.size == Some(size(50, 16)) && laid.owns_size == Some(true)
+    });
+    wide.until("wide loses ownership", |laid| {
+        laid.size == Some(size(50, 16)) && laid.owns_size == Some(false)
+    });
+    eventually("the terminal fits narrow after take_size", || {
+        (sized(&owned, terminal) == Some((48, 14))).then_some(())
+    });
+
+    narrow.ask(Event::TakeSize(()));
+    lune_waits::through(quiet, "repeated take_size resizes nothing", || {
+        (sized(&owned, terminal) != Some((48, 14))).then(|| sized(&owned, terminal))
+    });
+
+    wide.ask(Event::TakeSize(()));
+    wide.until("wide takes ownership back", |laid| {
+        laid.size == Some(size(110, 32)) && laid.owns_size == Some(true)
+    });
+    narrow.until("narrow loses ownership back to wide", |laid| {
+        laid.size == Some(size(110, 32)) && laid.owns_size == Some(false)
+    });
+    eventually("the terminal fits wide again", || {
+        (sized(&owned, terminal) == Some((108, 30))).then_some(())
+    });
+
+    wide.ask(Event::Go(second_wt));
+    wide.until("wide moved to second worktree", |laid| {
+        laid.worktree == second_wt && laid.owns_size == Some(true)
+    });
+    lune_waits::through(
+        quiet,
+        "owner switching worktree keeps old worktree size while narrow sits idle",
+        || (sized(&owned, terminal) != Some((108, 30))).then(|| sized(&owned, terminal)),
+    );
+
+    wide.ask(Event::Size(size(90, 26)));
+    wide.ask(Event::Go(first_wt));
+    wide.until(
+        "returning on the same computer with no active owner fits at once",
+        |laid| {
+            laid.worktree == first_wt
+                && laid.size == Some(size(90, 26))
+                && laid.owns_size == Some(true)
+        },
+    );
+    eventually("the terminal fits the returning owner's new size", || {
+        (sized(&owned, terminal) == Some((88, 24))).then_some(())
+    });
+
+    drop(wide);
+    lune_waits::through(
+        quiet,
+        "owner disconnecting keeps the size while narrow stays open",
+        || (sized(&owned, terminal) != Some((88, 24))).then(|| sized(&owned, terminal)),
+    );
     drop(narrow);
-    wide.until("the wide size again", |laid| {
-        laid.size == Some(size(80, 24))
+
+    let mut reopened = Shown::new(&owned, first_wt, 120, 36);
+    let reopened_laid = reopened.until("reopening on the same computer fits at once", |laid| {
+        laid.size == Some(size(120, 36)) && laid.owns_size == Some(true)
     });
-    eventually("the terminal fills the wide client again", || {
-        (sized(&owned, terminal) == Some((78, 22))).then_some(())
+    assert_eq!(reopened_laid.views.len(), views);
+    eventually("the terminal fits the reopened window at once", || {
+        (sized(&owned, terminal) == Some((118, 34))).then_some(())
+    });
+}
+
+#[test]
+fn a_lune_on_another_machine_through_the_bridge_sets_size_only_when_taking_it() {
+    let far = Owned::new();
+    let worktree = worktree_in_home(&far);
+    let here = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.host.vars());
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let mut far_local = Shown::new(&far, worktree, 100, 30);
+    assert_eq!(far_local.laid.as_ref().unwrap().owns_size, Some(true));
+    let terminal = far_local.open();
+    eventually("terminal fits far's local lune", || {
+        (sized(&far, terminal) == Some((98, 28))).then_some(())
+    });
+
+    let mut bridged = Shown::through(&here, &far.runtime, "far", worktree, 60, 20);
+    let bridged_laid = bridged.until("bridged lune sees far's size without taking it", |laid| {
+        laid.views.len() == 1
+    });
+    assert_eq!(bridged_laid.size, Some(size(100, 30)));
+    assert_eq!(bridged_laid.owns_size, Some(false));
+    let quiet = const { Span::of(QUIET) };
+    lune_waits::through(quiet, "opening bridged lune resizes nothing", || {
+        (sized(&far, terminal) != Some((98, 28))).then(|| sized(&far, terminal))
+    });
+
+    drop(far_local);
+    let mut bridged_second = Shown::through(&here, &far.runtime, "far", worktree, 66, 22);
+    let second_laid = bridged_second.until(
+        "another machine does not take size on opening after far left",
+        |laid| laid.views.len() == 1,
+    );
+    assert_eq!(second_laid.size, Some(size(100, 30)));
+    assert_eq!(second_laid.owns_size, Some(false));
+    drop(bridged_second);
+
+    bridged.ask(Event::TakeSize(()));
+    bridged.until("bridged lune takes ownership on take_size", |laid| {
+        laid.size == Some(size(60, 20)) && laid.owns_size == Some(true)
+    });
+    eventually("terminal resizes to bridged lune's window", || {
+        (sized(&far, terminal) == Some((58, 18))).then_some(())
+    });
+
+    drop(bridged);
+    let mut far_reopened = Shown::new(&far, worktree, 100, 30);
+    let far_reopened_laid = far_reopened
+        .until("far does not auto-take after here was last owner", |laid| {
+            laid.views.len() == 1
+        });
+    assert_eq!(far_reopened_laid.size, Some(size(60, 20)));
+    assert_eq!(far_reopened_laid.owns_size, Some(false));
+
+    let mut bridged_reopened = Shown::through(&here, &far.runtime, "far", worktree, 72, 26);
+    bridged_reopened.until(
+        "reopening on the computer that last owned it fits at once through the bridge",
+        |laid| laid.size == Some(size(72, 26)) && laid.owns_size == Some(true),
+    );
+    far_reopened.until("far sees bridged reopen size", |laid| {
+        laid.size == Some(size(72, 26)) && laid.owns_size == Some(false)
+    });
+    eventually("terminal fits reopened bridged lune", || {
+        (sized(&far, terminal) == Some((70, 24))).then_some(())
+    });
+
+    far_reopened.ask(Event::TakeSize(()));
+    far_reopened.until("far takes size back", |laid| {
+        laid.size == Some(size(100, 30)) && laid.owns_size == Some(true)
+    });
+    bridged_reopened.until("bridged lune loses ownership", |laid| {
+        laid.size == Some(size(100, 30)) && laid.owns_size == Some(false)
+    });
+    eventually("terminal fits far again", || {
+        (sized(&far, terminal) == Some((98, 28))).then_some(())
     });
 }
 
@@ -738,7 +928,7 @@ fn a_client_that_runs_in_a_terminal_of_the_layout_it_shows_sizes_none_of_it() {
     let runs_in = key(&outer.laid.clone().unwrap().views[0]);
     let mut inner = Shown::running_in(&owned, worktree, (50, 16), runs_in);
     inner.until("the outer client's size", |laid| {
-        laid.size == Some(size(80, 24))
+        laid.size == Some(size(80, 24)) && laid.owns_size == Some(false)
     });
     let other = inner.open();
     outer.until("the outer size with both", |laid| laid.views.len() == 2);
@@ -747,20 +937,20 @@ fn a_client_that_runs_in_a_terminal_of_the_layout_it_shows_sizes_none_of_it() {
         (sized(&owned, terminal) == Some((38, 22)) && sized(&owned, other) == Some((38, 22)))
             .then_some(())
     });
+    inner.ask(Event::TakeSize(()));
     drop(outer);
-    let laid = inner.until("the inner size, alone", |laid| {
-        laid.size == Some(size(50, 16))
-    });
-    let view = laid.views.iter().find(|view| view.id == other).unwrap();
-    let rect = view.rect.unwrap();
-    eventually("the other terminal fits the inner client", || {
-        (sized(&owned, other) == Some((rect.columns - 2, rect.rows - 2))).then_some(())
-    });
-    assert_eq!(
-        sized(&owned, terminal),
-        Some((38, 22)),
-        "the inner client's own keeps its size"
+    inner.ask(Event::TakeSize(()));
+    let quiet = const { Span::of(QUIET) };
+    lune_waits::through(
+        quiet,
+        "an inner client never resizes its layout even when alone or asking to take size",
+        || {
+            (sized(&owned, terminal) != Some((38, 22)) || sized(&owned, other) != Some((38, 22)))
+                .then(|| (sized(&owned, terminal), sized(&owned, other)))
+        },
     );
+    assert_eq!(inner.laid.as_ref().unwrap().size, Some(size(80, 24)));
+    assert_eq!(inner.laid.as_ref().unwrap().owns_size, Some(false));
 }
 
 #[test]
@@ -3470,6 +3660,7 @@ async fn shown_through(
         runs_in: None,
         again: false,
         on,
+        machine: None,
     };
     let (asks, asked) = mpsc::channel(1);
     asks.send(ShowRequest {
@@ -3747,6 +3938,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
         runs_in,
         again: false,
         on,
+        machine: None,
     };
     let words = vec![ShowRequest {
         event: Some(Event::Hello(hello)),
@@ -4331,6 +4523,7 @@ fn show_refuses_non_monotonic_asked_numbers_and_awaited_size_while_stranded() {
             runs_in: None,
             again: false,
             on: None,
+            machine: None,
         };
         asks.send(ShowRequest {
             event: Some(Event::Hello(hello)),

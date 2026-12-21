@@ -28,6 +28,7 @@ use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, Vi
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
 use lune_protocol::env::MuxEnv;
 use lune_protocol::forwards::SafeLabel;
+use lune_protocol::machine::MachineId;
 use lune_protocol::program_resume::{
     ReportedAt, ResumeArgv, ResumeCwdSource, ResumePersistence, ResumeRecord, ShellKind,
     TerminalResumes, escape_for_display,
@@ -156,6 +157,7 @@ pub enum Command {
         worktree: WorktreeId,
         size: Size,
         runs_in: Option<TerminalKey>,
+        machine: Option<MachineId>,
         again: bool,
         asked_number: Option<AskNumber>,
         out: Out,
@@ -527,6 +529,7 @@ pub enum Asked {
     Fullscreen,
     Arrange(Arranged),
     TakeBack(ViewId),
+    TakeSize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -652,6 +655,7 @@ impl Asked {
                 Asked::Arrange(Arranged::said(said).map_err(|it| format!("arrange: {it}"))?)
             }
             Event::TakeBack(view) => Asked::TakeBack(id("take_back", view).map(ViewId::new)?),
+            Event::TakeSize(()) => Asked::TakeSize,
         })
     }
 }
@@ -840,6 +844,7 @@ pub fn start(
         errands,
         homes,
         clients: BTreeMap::new(),
+        worktree_sizing: BTreeMap::new(),
         arrivals: 0,
         hold_arrivals: 0,
         known: BTreeMap::new(),
@@ -882,6 +887,7 @@ struct Layouts {
     errands: Errands,
     homes: Homes,
     clients: BTreeMap<ClientId, Client>,
+    worktree_sizing: BTreeMap<WorktreeId, WorktreeSizing>,
     arrivals: u64,
     hold_arrivals: u64,
     known: BTreeMap<TerminalViewId, Known>,
@@ -1480,9 +1486,34 @@ enum ClientPlace {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorktreeSizing {
+    size: Size,
+    owner: Option<ClientId>,
+    last_machine: Option<MachineId>,
+}
+
+struct Arrival {
+    worktree: WorktreeId,
+    size: Size,
+    runs_in: Option<TerminalKey>,
+    machine: Option<MachineId>,
+    again: bool,
+    asked_number: Option<AskNumber>,
+    out: Out,
+}
+
+#[derive(Clone, Copy)]
+struct LaidFor {
+    size: Size,
+    focus: Option<ViewId>,
+    owns_size: bool,
+}
+
 struct Client {
     size: Size,
     runs_in: Option<TerminalKey>,
+    machine: Option<MachineId>,
     out: Out,
     heard: ClientAsks,
     echoed: Option<AskNumber>,
@@ -1759,12 +1790,21 @@ impl Layouts {
                 worktree,
                 size,
                 runs_in,
+                machine,
                 again,
                 asked_number,
                 out,
                 answer,
             } => {
-                let _ = answer.send(self.came(worktree, size, runs_in, again, asked_number, out));
+                let _ = answer.send(self.came(Arrival {
+                    worktree,
+                    size,
+                    runs_in,
+                    machine,
+                    again,
+                    asked_number,
+                    out,
+                }));
             }
             Command::Asked {
                 client,
@@ -1804,7 +1844,7 @@ impl Layouts {
                 self.tell(client, event);
             }
             Command::Left(client) => {
-                self.clients.remove(&client);
+                self.remove_client(client);
             }
             Command::HoldSize {
                 terminal,
@@ -2198,7 +2238,7 @@ impl Layouts {
         if told(&held.out, word) {
             held.echoed = heard;
         } else {
-            self.clients.remove(&client);
+            self.remove_client(client);
         }
     }
 
@@ -2535,15 +2575,16 @@ impl Layouts {
         Ok(())
     }
 
-    fn came(
-        &mut self,
-        worktree: WorktreeId,
-        size: Size,
-        runs_in: Option<TerminalKey>,
-        again: bool,
-        asked_number: Option<AskNumber>,
-        out: Out,
-    ) -> Result<ClientId, ShowRefused> {
+    fn came(&mut self, arrival_in: Arrival) -> Result<ClientId, ShowRefused> {
+        let Arrival {
+            worktree,
+            size,
+            runs_in,
+            machine,
+            again,
+            asked_number,
+            out,
+        } = arrival_in;
         if self.clients.len() >= CLIENTS_MAX {
             return Err(ShowRefused::TooManyClients);
         }
@@ -2562,6 +2603,7 @@ impl Layouts {
         let client = Client {
             size,
             runs_in,
+            machine,
             out,
             heard: ClientAsks::start(asked_number),
             echoed: None,
@@ -2571,11 +2613,98 @@ impl Layouts {
             self.clients.insert(id, client).is_none(),
             "a client comes once"
         );
+        self.client_entered_worktree(id, worktree);
         if !again {
             self.went(worktree);
         }
         self.wake_visible_in(worktree, focus);
         Ok(id)
+    }
+
+    fn worktree_size(&self, worktree: WorktreeId) -> Size {
+        self.worktree_sizing
+            .get(&worktree)
+            .map_or(UNSHOWN_SIZE, |sizing| sizing.size)
+    }
+
+    fn client_entered_worktree(&mut self, id: ClientId, worktree: WorktreeId) {
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let Some((_, found)) = self.store.projects().and_then(|it| it.find(worktree)) else {
+            return;
+        };
+        if inside(client, found.layout(), &self.known) {
+            return;
+        }
+        let size = client.size;
+        let machine = client.machine;
+        match self.worktree_sizing.get_mut(&worktree) {
+            None => {
+                self.worktree_sizing.insert(
+                    worktree,
+                    WorktreeSizing {
+                        size,
+                        owner: Some(id),
+                        last_machine: machine,
+                    },
+                );
+            }
+            Some(sizing) => {
+                let owner_active = sizing.owner.is_some_and(|owner| {
+                    self.clients.get(&owner).is_some_and(|other| {
+                        other.showing_worktree(worktree)
+                            && !inside(other, found.layout(), &self.known)
+                    })
+                });
+                if !owner_active {
+                    sizing.owner = None;
+                    if machine.is_some() && machine == sizing.last_machine {
+                        sizing.size = size;
+                        sizing.owner = Some(id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn client_left_worktree(&mut self, id: ClientId, worktree: WorktreeId) {
+        if let Some(sizing) = self.worktree_sizing.get_mut(&worktree)
+            && sizing.owner == Some(id)
+        {
+            sizing.owner = None;
+        }
+    }
+
+    fn remove_client(&mut self, id: ClientId) {
+        if let Some(removed) = self.clients.remove(&id)
+            && let Some((worktree, _)) = removed.showing()
+        {
+            self.client_left_worktree(id, worktree);
+        }
+    }
+
+    fn take_size(&mut self, id: ClientId) {
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let Some((worktree, _)) = client.showing() else {
+            return;
+        };
+        let Some((_, found)) = self.store.projects().and_then(|it| it.find(worktree)) else {
+            return;
+        };
+        if inside(client, found.layout(), &self.known) {
+            return;
+        }
+        self.worktree_sizing.insert(
+            worktree,
+            WorktreeSizing {
+                size: client.size,
+                owner: Some(id),
+                last_machine: client.machine,
+            },
+        );
     }
 
     fn active_size_holds(&self) -> usize {
@@ -2717,6 +2846,8 @@ impl Layouts {
                 return;
             }
             Ok(Asked::Size(_)) => "size cannot be awaited while stranded".to_owned(),
+            Ok(Asked::TakeSize) if asked_number.is_none() => return,
+            Ok(Asked::TakeSize) => "take_size cannot be awaited while stranded".to_owned(),
             Ok(Asked::Go(to)) => {
                 let shown = self.store.projects().and_then(|it| it.find(to));
                 let Some((_, shown)) = shown else {
@@ -2728,6 +2859,7 @@ impl Layouts {
                     focus,
                     laid_said: None,
                 };
+                self.client_entered_worktree(client, to);
                 self.went(to);
                 self.wake_visible_in(to, focus);
                 return;
@@ -2748,7 +2880,7 @@ impl Layouts {
         if told(&held.out, word) {
             held.echoed = heard;
         } else {
-            self.clients.remove(&client);
+            self.remove_client(client);
         }
     }
 
@@ -2823,11 +2955,7 @@ impl Layouts {
         let (project, found) = projects
             .find(worktree)
             .expect("a worktree just found is held");
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let size = self.worktree_size(worktree);
         let view = terminal.view();
         let (placed, inner) = placement(found.layout(), None, BesideLaid::Tab, view, size)?;
         let folder = project
@@ -3578,7 +3706,7 @@ impl Layouts {
             if shown == worktree || told(&it.out, sent) {
                 taken = true;
             } else {
-                self.clients.remove(&client);
+                self.remove_client(client);
             }
         }
         Ok(taken.then_some(worktree))
@@ -3674,11 +3802,7 @@ impl Layouts {
         let (project, found) = projects
             .find(worktree)
             .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let size = self.worktree_size(worktree);
         let outgoing = open
             .replaces()
             .filter(|view| found.layout().holds(*view) && !self.is_ship_log(*view));
@@ -3791,11 +3915,7 @@ impl Layouts {
         let folder = project
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let size = self.worktree_size(worktree);
         let (placed, _) = placement(found.layout(), None, BesideLaid::Tab, log.view(), size)?;
         self.changed(Change::Open {
             worktree,
@@ -3874,11 +3994,7 @@ impl Layouts {
         let (project, found) = projects
             .find(worktree)
             .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let size = self.worktree_size(worktree);
         let (focus, beside) = match target_placement {
             TerminalPlacement::Tab => (arrival(found), BesideLaid::Tab),
             TerminalPlacement::Split { beside, towards } => {
@@ -4218,11 +4334,7 @@ impl Layouts {
         let (held_project, found) = projects
             .find(worktree)
             .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let size = self.worktree_size(worktree);
         let view = terminal.view();
         let (placed, inner) = if found.layout().is_empty() {
             (Placed::Alone, size)
@@ -4529,23 +4641,38 @@ impl Layouts {
         let size = self.size_of(client);
         let focused = || focus.ok_or_else(|| "the layout holds no view".to_owned());
         match asked {
-            Asked::Size(size) => self.client(client).size = size,
+            Asked::Size(size) => {
+                self.client(client).size = size;
+                if let Some(sizing) = self.worktree_sizing.get_mut(&worktree)
+                    && sizing.owner == Some(client)
+                {
+                    sizing.size = size;
+                }
+            }
+            Asked::TakeSize => self.take_size(client),
             Asked::Go(to) => {
                 let projects = self.kept()?;
                 let (_, shown) = projects
                     .find(to)
                     .ok_or_else(|| format!("no worktree {to}"))?;
                 let focus = arrival(shown);
+                let changed = to != worktree;
+                if changed {
+                    self.client_left_worktree(client, worktree);
+                }
                 let ClientPlace::Showing {
-                    worktree,
+                    worktree: current,
                     focus: focused,
                     ..
                 } = &mut self.client(client).place
                 else {
                     unreachable!("a showing client goes to another worktree");
                 };
-                *worktree = to;
+                *current = to;
                 *focused = focus;
+                if changed {
+                    self.client_entered_worktree(client, to);
+                }
                 self.went(to);
                 self.wake_visible_in(to, focus);
             }
@@ -4720,15 +4847,9 @@ impl Layouts {
     fn size_of(&self, client: ClientId) -> Size {
         let client = &self.clients[&client];
         let (worktree, _) = client.showing().expect("a showing client has a size");
-        let size = client.size;
-        let Some((_, found)) = self.store.projects().and_then(|it| it.find(worktree)) else {
-            return size;
-        };
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        fit(shown, found.layout(), &self.known).map_or(size, |fit| fit.size)
+        self.worktree_sizing
+            .get(&worktree)
+            .map_or(UNSHOWN_SIZE, |sizing| sizing.size)
     }
 
     fn open(
@@ -4991,12 +5112,7 @@ impl Layouts {
             } else {
                 Placed::Alone
             };
-            let shown_clients = self
-                .clients
-                .values()
-                .filter(|it| it.showing_worktree(worktree));
-            let size = fit(shown_clients, shown.layout(), &self.known)
-                .map_or(UNSHOWN_SIZE, |fit| fit.size);
+            let size = self.worktree_size(worktree);
             (existing, previous_focus, placed, size)
         };
         if let Some(view) = existing {
@@ -5268,11 +5384,7 @@ impl Layouts {
         let kept_folder = held.folder().clone();
         let runs = held.runs().clone();
         let layout = worktree.layout();
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(held_in.id()));
-        let size = fit(shown, layout, &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let size = self.worktree_size(held_in.id());
         let inner = placed(layout, terminal.view(), size);
         let inner = inner.expect("a layout lays out the terminals it holds");
         let (folder, changed_folder) = if is_folder(&kept_folder)? {
@@ -6617,12 +6729,7 @@ impl Layouts {
         );
         match shown.layout().laid() {
             None => {
-                let shown_clients = self
-                    .clients
-                    .values()
-                    .filter(|it| it.showing_worktree(worktree));
-                let size = fit(shown_clients, LayoutRef::EMPTY, &self.known)
-                    .map_or(UNSHOWN_SIZE, |fit| fit.size);
+                let size = self.worktree_size(worktree);
                 PreparedTarget::ExistingEmpty { worktree, size }
             }
             Some(laid) => self.prepared_existing_laid(worktree, laid),
@@ -6630,12 +6737,7 @@ impl Layouts {
     }
 
     fn prepared_existing_laid(&self, worktree: WorktreeId, laid: &Laid) -> PreparedTarget {
-        let shown_clients = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size =
-            fit(shown_clients, laid.as_layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let size = self.worktree_size(worktree);
         PreparedTarget::ExistingLaid {
             worktree,
             size,
@@ -8002,20 +8104,48 @@ impl Layouts {
             }
             MoveTo::Made { .. } | MoveTo::MadeGit { .. } => (LayoutRef::EMPTY, None),
         };
-        let shown = self
+        let from_owner = self
+            .worktree_sizing
+            .get(&from)
+            .and_then(|sizing| sizing.owner);
+        let moved_key = self.known.get(&terminal).map(|known| known.key);
+        let mut followers: Vec<ClientId> = self
             .clients
-            .values()
-            .filter(|it| bound.is_some_and(|bound| it.showing_worktree(bound)) || follows(it));
-        let size = fit(shown, target, &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let followed = self.clients.values().any(follows);
+            .iter()
+            .filter(|(_, client)| follows(client))
+            .map(|(id, _)| *id)
+            .collect();
+        if let Some(owner) = from_owner
+            && let Some(pos) = followers.iter().position(|&id| id == owner)
+        {
+            followers.swap(0, pos);
+        }
+        let size = bound
+            .and_then(|bound| self.worktree_sizing.get(&bound).map(|sizing| sizing.size))
+            .or_else(|| {
+                followers
+                    .iter()
+                    .filter_map(|id| self.clients.get(id))
+                    .find(|client| {
+                        moved_key.is_none_or(|key| client.runs_in != Some(key))
+                            && !inside(client, target, &self.known)
+                    })
+                    .map(|client| client.size)
+            })
+            .unwrap_or(UNSHOWN_SIZE);
+        let followed = !followers.is_empty();
         let to = self
             .store
             .moved(terminal, to, size, followed)
             .map_err(Failed::said)?;
-        for client in self.clients.values_mut().filter(|client| follows(client)) {
-            if let ClientPlace::Showing { worktree, .. } = &mut client.place {
+        for &follower in &followers {
+            if let Some(client) = self.clients.get_mut(&follower)
+                && let ClientPlace::Showing { worktree, .. } = &mut client.place
+            {
                 *worktree = to;
             }
+            self.client_left_worktree(follower, from);
+            self.client_entered_worktree(follower, to);
         }
         if followed {
             self.went(to);
@@ -8069,6 +8199,7 @@ impl Layouts {
         let Layouts {
             store,
             clients,
+            worktree_sizing,
             known,
             looked,
             errands,
@@ -8079,11 +8210,12 @@ impl Layouts {
         } = self;
         let making =
             |terminal: TerminalViewId| awaiting.makes(terminal) || awaiting.sleeps(terminal);
-        let Some(projects) = store.projects() else {
+        let Some((projects, terminal_worktrees)) = store.kept_terminals() else {
             let why = store.unkept().unwrap_or("no projects are kept").to_owned();
             for client in std::mem::take(clients).into_values() {
                 let _ = client.out.try_send(Err(ShowEnded::Unkept(why.clone())));
             }
+            worktree_sizing.clear();
             for known in known.values_mut() {
                 let sizing = std::mem::replace(&mut known.sizing, TerminalSizing::Desktop);
                 if let TerminalSizing::Phone(hold) = sizing {
@@ -8097,7 +8229,7 @@ impl Layouts {
             .filter_map(|client| client.runs_in)
             .collect();
         for (&terminal, known) in known.iter_mut() {
-            if projects.holding_terminal(terminal.view()).is_none() {
+            if !terminal_worktrees.contains_key(&terminal) {
                 let sizing = std::mem::replace(&mut known.sizing, TerminalSizing::Desktop);
                 if let TerminalSizing::Phone(hold) = sizing {
                     hold.closed();
@@ -8159,21 +8291,32 @@ impl Layouts {
                 clients.remove(&id);
             }
         }
+        worktree_sizing.retain(|&worktree, sizing| {
+            let Some((_, found)) = projects.find(worktree) else {
+                return false;
+            };
+            let Some(owner) = sizing.owner else {
+                return true;
+            };
+            match clients.get(&owner) {
+                Some(client) if client.showing_worktree(worktree) => {
+                    if inside(client, found.layout(), known) {
+                        return false;
+                    }
+                    sizing.size = client.size;
+                    true
+                }
+                _ => {
+                    sizing.owner = None;
+                    true
+                }
+            }
+        });
         let worktrees: BTreeSet<WorktreeId> = clients
             .values()
             .filter_map(Client::showing)
             .map(|(worktree, _)| worktree)
             .collect();
-        let mut fits: BTreeMap<WorktreeId, Fit> = BTreeMap::new();
-        for worktree in worktrees {
-            let (_, found) = projects
-                .find(worktree)
-                .expect("a client's worktree is held");
-            let shown = clients.values().filter(|it| it.showing_worktree(worktree));
-            let fitted = fit(shown, found.layout(), known);
-            let fitted = fitted.expect("a worktree shown has a client");
-            fits.insert(worktree, fitted);
-        }
         let mut sizes_asked: usize = 0;
         let mut sized_terminals: BTreeSet<TerminalViewId> = BTreeSet::new();
         for (&terminal, known) in known.iter_mut() {
@@ -8193,10 +8336,12 @@ impl Layouts {
                 troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
             }
         }
-        for (&worktree, &Fit { size, outside }) in &fits {
+        for &worktree in &worktrees {
             let (_, found) = projects
                 .find(worktree)
                 .expect("a client's worktree is held");
+            let sized_by_outside = worktree_sizing.get(&worktree);
+            let size = sized_by_outside.map_or(UNSHOWN_SIZE, |sizing| sizing.size);
             let (_, sized) = found.layout().sized(size);
             for (view, wanted) in sized {
                 let View::Terminal(terminal) = view else {
@@ -8215,7 +8360,7 @@ impl Layouts {
                 sized_terminals.insert(terminal);
                 let runs_in =
                     |it: &Client| it.showing_worktree(worktree) && it.runs_in == Some(known.key);
-                let pinned = !outside && clients.values().any(runs_in);
+                let pinned = sized_by_outside.is_none() && clients.values().any(runs_in);
                 if known.settled == Some(wanted) || pinned {
                     continue;
                 }
@@ -8229,7 +8374,7 @@ impl Layouts {
             }
         }
         for (&terminal, known) in known.iter_mut() {
-            let TerminalSizing::Restoring(wanted) = known.sizing else {
+            let TerminalSizing::Restoring(previous) = known.sizing else {
                 continue;
             };
             if sized_terminals.contains(&terminal) {
@@ -8237,6 +8382,14 @@ impl Layouts {
                 continue;
             }
             sized_terminals.insert(terminal);
+            let wanted = projects
+                .holding_terminal(terminal.view())
+                .and_then(|(held_in, _)| {
+                    let sizing = worktree_sizing.get(&held_in.id())?;
+                    placed(held_in.layout().as_layout(), terminal.view(), sizing.size)
+                })
+                .unwrap_or(previous);
+            known.sizing = TerminalSizing::Restoring(wanted);
             if known.settled == Some(wanted) {
                 continue;
             }
@@ -8254,8 +8407,7 @@ impl Layouts {
         );
         let unshown: BTreeSet<WorktreeId> = awaiting
             .unshown()
-            .filter_map(|terminal| projects.holding_terminal(terminal.view()))
-            .map(|(held_in, _)| held_in.id())
+            .filter_map(|terminal| terminal_worktrees.get(&terminal).copied())
             .collect();
         let mut slow = Vec::new();
         for (id, client) in clients.iter_mut() {
@@ -8273,8 +8425,21 @@ impl Layouts {
             }
             let found = projects.find(*worktree);
             let (_, found) = found.expect("a client's worktree is held");
-            let size = fits[worktree].size;
-            let laid_body = laid(found, size, *focus, known, sleep_store, *looked, making);
+            let sizing = worktree_sizing.get(worktree);
+            let size = sizing.map_or(UNSHOWN_SIZE, |sizing| sizing.size);
+            let owns_size = sizing.is_some_and(|sizing| sizing.owner == Some(*id));
+            let laid_body = laid(
+                found,
+                LaidFor {
+                    size,
+                    focus: *focus,
+                    owns_size,
+                },
+                known,
+                sleep_store,
+                *looked,
+                making,
+            );
             let heard = client.heard.last();
             if laid_said.as_ref() == Some(&laid_body) && client.echoed >= heard {
                 continue;
@@ -8286,15 +8451,50 @@ impl Layouts {
                 heard: AskNumber::wire(heard),
             };
             if !told(&client.out, word) {
-                slow.push(*id);
+                slow.push((*id, *worktree));
                 continue;
             }
             *laid_said = Some(laid_body);
             client.echoed = heard;
         }
-        for id in slow {
+        for (id, worktree) in slow {
             clients.remove(&id);
+            if let Some(sizing) = worktree_sizing.get_mut(&worktree)
+                && sizing.owner == Some(id)
+            {
+                sizing.owner = None;
+            }
         }
+        for (&worktree, sizing) in worktree_sizing.iter() {
+            let (_, found) = projects
+                .find(worktree)
+                .expect("every tracked worktree sizing entry refers to a held worktree");
+            if let Some(owner) = sizing.owner {
+                let client = clients
+                    .get(&owner)
+                    .expect("an active worktree size owner is a connected client");
+                assert!(
+                    client.showing_worktree(worktree),
+                    "an active worktree size owner shows that worktree"
+                );
+                assert!(
+                    !inside(client, found.layout(), known),
+                    "an inner client never owns its worktree's size"
+                );
+                assert_eq!(
+                    sizing.size, client.size,
+                    "a worktree's size matches its active owner's size"
+                );
+                assert_eq!(
+                    sizing.last_machine, client.machine,
+                    "a worktree's last machine matches its active owner's machine"
+                );
+            }
+        }
+        assert!(
+            worktree_sizing.len() <= WORKTREES_MAX,
+            "no more than {WORKTREES_MAX} worktrees track sizing"
+        );
         assert!(
             clients.len() <= CLIENTS_MAX,
             "no more than {CLIENTS_MAX} clients show layouts"
@@ -8482,6 +8682,97 @@ fn runs_changed(
     })
 }
 
+enum TerminalState<'a> {
+    Listed(TerminalKey, &'a server::Terminal),
+    Unlisted(TerminalKey),
+    Sleeping(&'a Asleep),
+    Lost { restores: bool },
+    Looking,
+}
+
+impl<'a> TerminalState<'a> {
+    fn of(
+        id: TerminalViewId,
+        known: &BTreeMap<TerminalViewId, Known>,
+        listed: &'a BTreeMap<TerminalKey, server::Terminal>,
+        sleep_store: &'a SleepStore,
+        awaiting: &'a Awaiting,
+        restore_round: &BTreeSet<TerminalViewId>,
+        restore_attempts: &Attempts,
+        looked: bool,
+    ) -> Self {
+        let settling = awaiting.makes(id) || awaiting.sleeps(id) || restore_round.contains(&id);
+        match known.get(&id) {
+            Some(known) => {
+                assert!(
+                    !sleep_store.contains(id.view()),
+                    "terminal {id} must not be both known and sleeping"
+                );
+                match listed.get_key_value(&known.key) {
+                    Some((&key, listed)) => TerminalState::Listed(key, listed),
+                    None => TerminalState::Unlisted(known.key),
+                }
+            }
+            None => match sleep_store
+                .get(id.view())
+                .or_else(|| awaiting.going_to_sleep(id))
+            {
+                Some(asleep) => TerminalState::Sleeping(asleep),
+                None if looked && !settling => TerminalState::Lost {
+                    restores: restore_attempts.wanted(id.view()),
+                },
+                None => TerminalState::Looking,
+            },
+        }
+    }
+
+    fn matches(&self, previous: &Located) -> bool {
+        match (self, previous) {
+            (TerminalState::Listed(key, listed), Located::Shown(shown)) => {
+                shown.matches_listed(*key, listed)
+            }
+            (TerminalState::Unlisted(key), Located::Shown(shown)) => match shown {
+                Shown::Unlisted(prev_key) => prev_key == key,
+                Shown::Listed { .. } => false,
+            },
+            (TerminalState::Sleeping(asleep), Located::Sleeping(was)) => was == *asleep,
+            (
+                TerminalState::Lost { restores },
+                Located::Lost {
+                    restores: prev_restores,
+                },
+            ) => prev_restores == restores,
+            (TerminalState::Looking, Located::Looking) => true,
+            (
+                TerminalState::Listed(_, _) | TerminalState::Unlisted(_),
+                Located::Sleeping(_) | Located::Lost { .. } | Located::Looking,
+            )
+            | (
+                TerminalState::Sleeping(_),
+                Located::Shown(_) | Located::Lost { .. } | Located::Looking,
+            )
+            | (
+                TerminalState::Lost { .. },
+                Located::Shown(_) | Located::Sleeping(_) | Located::Looking,
+            )
+            | (
+                TerminalState::Looking,
+                Located::Shown(_) | Located::Sleeping(_) | Located::Lost { .. },
+            ) => false,
+        }
+    }
+
+    fn into_located(self) -> Located {
+        match self {
+            TerminalState::Listed(key, listed) => Located::Shown(Shown::listed(key, listed)),
+            TerminalState::Unlisted(key) => Located::Shown(Shown::unlisted(key)),
+            TerminalState::Sleeping(asleep) => Located::Sleeping(asleep.clone()),
+            TerminalState::Lost { restores } => Located::Lost { restores },
+            TerminalState::Looking => Located::Looking,
+        }
+    }
+}
+
 fn tell_core_terminals(
     core: &SyncSender<Core>,
     told: &mut Option<BTreeMap<ViewId, Located>>,
@@ -8495,39 +8786,52 @@ fn tell_core_terminals(
     restore_attempts: &Attempts,
     looked: bool,
 ) {
-    let settling = |terminal: TerminalViewId| {
-        awaiting.makes(terminal) || awaiting.sleeps(terminal) || restore_round.contains(&terminal)
+    let state_of = |id: TerminalViewId| {
+        TerminalState::of(
+            id,
+            known,
+            listed,
+            sleep_store,
+            awaiting,
+            restore_round,
+            restore_attempts,
+            looked,
+        )
     };
-    let located = |(_, terminal): (WorktreeRef<'_>, &Terminal)| {
-        let id = terminal.id();
-        let located = match known.get(&id) {
-            Some(known) => {
-                assert!(
-                    !sleep_store.contains(id.view()),
-                    "terminal {id} must not be both known and sleeping"
-                );
-                Located::Shown(match listed.get_key_value(&known.key) {
-                    Some((&key, listed)) => Shown::listed(key, listed),
-                    None => Shown::unlisted(known.key),
-                })
+    if let Some(previous) = told.as_ref() {
+        assert!(previous.len() <= VIEWS_MAX);
+        let mut count = 0usize;
+        let mut same = true;
+        for (_, terminal) in projects.terminals() {
+            count += 1;
+            assert!(count <= VIEWS_MAX);
+            let id = terminal.id();
+            let Some(prev) = previous.get(&id.view()) else {
+                same = false;
+                break;
+            };
+            if !state_of(id).matches(prev) {
+                same = false;
+                break;
             }
-            None => match sleep_store
-                .get(id.view())
-                .or_else(|| awaiting.going_to_sleep(id))
-            {
-                Some(asleep) => Located::Sleeping(asleep.clone()),
-                None if looked && !settling(id) => Located::Lost {
-                    restores: restore_attempts.wanted(id.view()),
-                },
-                None => Located::Looking,
-            },
-        };
-        (id.view(), located)
-    };
-    let now: BTreeMap<ViewId, Located> = projects.terminals().map(located).collect();
-    if told.as_ref() == Some(&now) {
-        return;
+        }
+        if same && count == previous.len() {
+            return;
+        }
     }
+    let now: BTreeMap<ViewId, Located> = projects
+        .terminals()
+        .map(|(_, terminal)| {
+            let id = terminal.id();
+            (id.view(), state_of(id).into_located())
+        })
+        .collect();
+    assert!(now.len() <= VIEWS_MAX);
+    assert_ne!(
+        told.as_ref(),
+        Some(&now),
+        "in-place terminal diff must agree with rebuilt snapshot"
+    );
     if core.send(Core::Terminals(now.clone())).is_err() {
         troubles.say("the core hears the layouts' terminals no more".to_owned());
         return;
@@ -8542,28 +8846,6 @@ fn untyped(terminals: &[TerminalViewId], why: &str) -> String {
         terminals.join(", ")
     );
     format!("{kept}, maybe not typed: {why}")
-}
-
-#[derive(Clone, Copy)]
-struct Fit {
-    size: Size,
-    outside: bool,
-}
-
-fn fit<'a>(
-    shown: impl Iterator<Item = &'a Client>,
-    layout: LayoutRef<'_>,
-    known: &BTreeMap<TerminalViewId, Known>,
-) -> Option<Fit> {
-    shown.fold(None, |fitted, client| {
-        let outside = !inside(client, layout, known);
-        let size = match fitted {
-            Some(Fit { outside: true, .. }) if !outside => return fitted,
-            Some(fitted) if fitted.outside == outside => fitted.size.least(client.size),
-            Some(_) | None => client.size,
-        };
-        Some(Fit { size, outside })
-    })
 }
 
 fn inside(client: &Client, layout: LayoutRef<'_>, known: &BTreeMap<TerminalViewId, Known>) -> bool {
@@ -9256,13 +9538,17 @@ fn tagged(tag: &[u8]) -> Option<ViewId> {
 
 fn laid(
     worktree: WorktreeRef<'_>,
-    size: Size,
-    focus: Option<ViewId>,
+    client: LaidFor,
     known: &BTreeMap<TerminalViewId, Known>,
     sleep_store: &SleepStore,
     looked: bool,
     making: impl Fn(TerminalViewId) -> bool,
 ) -> show_response::Laid {
+    let LaidFor {
+        size,
+        focus,
+        owns_size,
+    } = client;
     let layout = worktree.layout();
     if let Some(focus) = focus {
         assert!(
@@ -9358,6 +9644,7 @@ fn laid(
         },
         version: None,
         tabs: layout.tabs().iter().map(Tab::to_api).collect(),
+        owns_size: Some(owns_size),
     }
 }
 
@@ -9939,6 +10226,7 @@ mod tests {
             Asked::of_api(Event::TakeBack(7)),
             Ok(Asked::TakeBack(ViewId::of(7).unwrap()))
         );
+        assert_eq!(Asked::of_api(Event::TakeSize(())), Ok(Asked::TakeSize));
     }
 
     #[test]
@@ -10486,6 +10774,7 @@ mod tests {
             errands: Errands::start(),
             homes: Homes::start(FOLDER_LOOK).unwrap(),
             clients: BTreeMap::new(),
+            worktree_sizing: BTreeMap::new(),
             arrivals: 0,
             hold_arrivals: 0,
             known: BTreeMap::new(),
@@ -11205,7 +11494,15 @@ mod tests {
         ));
         let (client_out, _client_rx) = answers::channel(ANSWERS_MAX);
         let _ = layouts
-            .came(worktree, UNSHOWN_SIZE, Some(key), false, None, client_out)
+            .came(Arrival {
+                worktree,
+                size: UNSHOWN_SIZE,
+                runs_in: Some(key),
+                machine: None,
+                again: false,
+                asked_number: None,
+                out: client_out,
+            })
             .unwrap();
         layouts.settle();
         assert!(
@@ -11493,7 +11790,15 @@ mod tests {
 
         let (out, _rx) = answers::channel(8);
         let client = layouts
-            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .came(Arrival {
+                worktree,
+                size: UNSHOWN_SIZE,
+                runs_in: None,
+                machine: None,
+                again: false,
+                asked_number: None,
+                out,
+            })
             .unwrap();
 
         let asleep = Asleep {
@@ -11586,7 +11891,15 @@ mod tests {
         }
         let (out, _rx) = answers::channel(8);
         let client = layouts
-            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .came(Arrival {
+                worktree,
+                size: UNSHOWN_SIZE,
+                runs_in: None,
+                machine: None,
+                again: false,
+                asked_number: None,
+                out,
+            })
             .unwrap();
         layouts.focus(client, second.view()).unwrap();
         layouts.awaiting.making.clear();
@@ -11671,7 +11984,15 @@ mod tests {
 
         let (out, _rx) = answers::channel(8);
         let client = layouts
-            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .came(Arrival {
+                worktree,
+                size: UNSHOWN_SIZE,
+                runs_in: None,
+                machine: None,
+                again: false,
+                asked_number: None,
+                out,
+            })
             .unwrap();
         assert_eq!(
             layouts.clients[&client].showing(),
@@ -11728,7 +12049,15 @@ mod tests {
             .unwrap();
         let (out, _rx) = answers::channel(8);
         let other = layouts
-            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .came(Arrival {
+                worktree,
+                size: UNSHOWN_SIZE,
+                runs_in: None,
+                machine: None,
+                again: false,
+                asked_number: None,
+                out,
+            })
             .unwrap();
         layouts.focus(other, fourth.view()).unwrap();
         layouts.focus(client, second.view()).unwrap();
@@ -12859,5 +13188,674 @@ mod tests {
         assert_eq!(reused_main.project, project_id);
         assert_eq!(reused_main.project_name, "hub");
         assert_eq!(reused_main.role, Role::MainOrchestrator);
+    }
+
+    #[test]
+    fn terminal_index_refreshes_across_store_revision_changes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (core, _commands) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        assert!(layouts.store.kept_terminals().is_none());
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+
+        let dir = Dir::parse("/w/lune").unwrap();
+        let main = Subfolder::parse("main").unwrap();
+        let subfolders = Listed::of(BTreeSet::from([main.clone()])).unwrap();
+        let Some(Made::Project(project)) = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_clone(dir.clone(), subfolders.clone(), None),
+                name: None,
+            })
+            .unwrap()
+        else {
+            panic!("project made");
+        };
+        let Some(Made::Worktree(worktree)) = layouts
+            .store
+            .change(Change::AddWorktree {
+                project,
+                spot: Spot::in_clone(dir, subfolders, Some(main)),
+                name: None,
+                opens: Opens::Shell,
+            })
+            .unwrap()
+        else {
+            panic!("worktree made");
+        };
+        let t1 = layouts
+            .store
+            .projects()
+            .unwrap()
+            .terminals()
+            .next()
+            .unwrap()
+            .1
+            .id();
+        let (hold_tx, mut hold_rx) = answers::channel(HOLD_ANSWERS_MAX);
+        layouts.known.insert(
+            t1,
+            Known {
+                key: mux_key(1),
+                heard: Heard::Seen,
+                settled: Some(UNSHOWN_SIZE),
+                remade: None,
+                sizing: TerminalSizing::Phone(SizeHold {
+                    id: HoldId(NonZeroU64::new(1).unwrap()),
+                    size: UNSHOWN_SIZE,
+                    previous: None,
+                    out: hold_tx,
+                }),
+            },
+        );
+
+        let rev1 = layouts.store.revision();
+        layouts.settle();
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.len(), 1);
+        assert!(matches!(
+            layouts.known[&t1].sizing,
+            TerminalSizing::Phone(_)
+        ));
+
+        layouts.settle();
+        assert_eq!(layouts.store.revision(), rev1);
+        assert_eq!(layouts.store.kept_terminals().unwrap().1.len(), 1);
+
+        let mut next_id = 100u64;
+        let t2 = layouts
+            .store
+            .projects()
+            .unwrap()
+            .fresh_terminal(&mut || {
+                next_id += 1;
+                Ok(Id::of(next_id).unwrap())
+            })
+            .unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(
+                    t2,
+                    Dir::parse("/w/lune/main").unwrap(),
+                    Opens::Shell.runs(),
+                )),
+                placed: Placed::Tab,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let rev2 = layouts.store.revision();
+        assert_ne!(rev2, rev1);
+        layouts.settle();
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
+        assert_eq!(indexed.len(), 2);
+
+        layouts
+            .store
+            .relaid(lune_domain::projects::Relaid::Focus { view: t2.view() })
+            .unwrap();
+        assert_eq!(layouts.store.revision(), rev2);
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert_eq!(indexed.get(&t1), Some(&worktree));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
+
+        layouts
+            .store
+            .change(Change::Unopen { terminal: t1 })
+            .unwrap();
+        let rev3 = layouts.store.revision();
+        assert_ne!(rev3, rev2);
+        layouts.settle();
+        let (_, indexed) = layouts.store.kept_terminals().unwrap();
+        assert!(!indexed.contains_key(&t1));
+        assert_eq!(indexed.get(&t2), Some(&worktree));
+        assert!(matches!(layouts.known[&t1].sizing, TerminalSizing::Desktop));
+        assert!(matches!(
+            hold_rx.try_recv(),
+            Ok(Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Closed(())),
+            }))
+        ));
+    }
+
+    #[test]
+    fn tell_core_terminals_diffs_in_place_and_skips_unchanged_wakeups() {
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let dir = Dir::parse("/w/lune").unwrap();
+        let main = Subfolder::parse("main").unwrap();
+        let subfolders = Listed::of(BTreeSet::from([main.clone()])).unwrap();
+        let (projects, made) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_clone(dir.clone(), subfolders.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("project made");
+        };
+        let (projects, made) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(dir, subfolders, Some(main)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Worktree(worktree)) = made else {
+            panic!("worktree made");
+        };
+        let folder = Dir::parse("/w/lune/main").unwrap();
+        let mut projects = projects;
+        for _ in 0..4 {
+            let term = projects.fresh_terminal(&mut fresh).unwrap();
+            (projects, _) = projects
+                .changed(
+                    Change::Open {
+                        worktree,
+                        view: View::Terminal(Terminal::new(
+                            term,
+                            folder.clone(),
+                            Opens::Shell.runs(),
+                        )),
+                        placed: Placed::Tab,
+                        size: UNSHOWN_SIZE,
+                    },
+                    None,
+                    &mut fresh,
+                )
+                .unwrap();
+        }
+        let ids: Vec<TerminalViewId> = projects.terminals().map(|(_, t)| t.id()).collect();
+        assert_eq!(ids.len(), 5);
+        let [t_listed, t_unlisted, t_sleeping, t_lost, t_looking] =
+            [ids[0], ids[1], ids[2], ids[3], ids[4]];
+
+        let k_listed = mux_key(1);
+        let k_unlisted = mux_key(2);
+        let known = BTreeMap::from([
+            (
+                t_listed,
+                Known {
+                    key: k_listed,
+                    heard: Heard::Seen,
+                    settled: None,
+                    remade: None,
+                    sizing: TerminalSizing::Desktop,
+                },
+            ),
+            (
+                t_unlisted,
+                Known {
+                    key: k_unlisted,
+                    heard: Heard::Seen,
+                    settled: None,
+                    remade: None,
+                    sizing: TerminalSizing::Desktop,
+                },
+            ),
+        ]);
+        let make_listed = |title: &str, argv: &[&str], ended: bool| {
+            let is = if ended {
+                Is::Ended {
+                    exit: lune_domain::flows::TerminalExit::Code(0),
+                    statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+                }
+            } else {
+                Is::Running {
+                    root: AgentPid::new(10).unwrap(),
+                    front: Some(Foreground {
+                        pid: AgentPid::new(20).unwrap(),
+                        argv: own(argv),
+                    }),
+                    doing: None,
+                    resumes: None,
+                    statuses: ProgramStatuses::default(),
+                    viewers: 0,
+                    last_input_at: None,
+                }
+            };
+            BTreeMap::from([(
+                k_listed,
+                server::Terminal {
+                    tag: tag(t_listed.view()),
+                    size: Some(UNSHOWN_SIZE),
+                    cwd: Cwd::parse("/w/lune/main").ok(),
+                    title: title.to_owned(),
+                    is,
+                },
+            )])
+        };
+        let mut sleep_store = SleepStore::in_memory();
+        sleep_store
+            .insert(
+                t_sleeping.view(),
+                Asleep {
+                    harness: Harness::ClaudeCode,
+                    topic: Some(Said::new("working".to_owned()).unwrap()),
+                    since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+                },
+            )
+            .unwrap();
+        let restore_round = BTreeSet::from([t_looking]);
+        let mut attempts = Attempts::default();
+        let (core, commands) = mpsc::sync_channel(8);
+        let mut told = None;
+        let mut troubles = Troubles::default();
+
+        let listed = make_listed("⠋ Fixing bugs", &["claude", "--resume", "abc"], false);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &listed,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(ref map)) if map.len() == 5));
+
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &listed,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let spinner_only = make_listed("✳ Fixing bugs", &["claude", "--resume", "abc"], false);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &spinner_only,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let changed_argv = make_listed("✳ Fixing bugs", &["claude", "--resume", "xyz"], false);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &changed_argv,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(_))));
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &changed_argv,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let ended = make_listed("✳ Fixing bugs", &[], true);
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(_))));
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        for _ in 0..RESTORE_ATTEMPTS_MAX {
+            let _ = attempts.failed(t_lost.view(), "lune-mux is away");
+        }
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Core::Terminals(ref map))
+                if map.get(&t_lost.view()) == Some(&Located::Lost { restores: false })
+        ));
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(commands.try_recv().is_err());
+
+        let (smaller_projects, _) = projects
+            .changed(
+                Change::Unopen {
+                    terminal: t_looking,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        tell_core_terminals(
+            &core,
+            &mut told,
+            &mut troubles,
+            &smaller_projects,
+            &known,
+            &ended,
+            &sleep_store,
+            &Awaiting::default(),
+            &restore_round,
+            &attempts,
+            true,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Core::Terminals(ref map)) if map.len() == 4));
+    }
+
+    #[test]
+    fn moved_keeps_owner_over_earlier_spectator_and_excludes_inner_client_of_moved_terminal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+
+        let dir_from = Dir::parse("/w/from").unwrap();
+        let dir_to = Dir::parse("/w/to").unwrap();
+        let Ok(Some(Made::Project(project_from))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_from.clone(), None),
+            name: None,
+        }) else {
+            panic!("first project created");
+        };
+        let Ok(Some(Made::Project(project_to))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_to, None),
+            name: None,
+        }) else {
+            panic!("second project created");
+        };
+        let from = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_from)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let to = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_to)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let terminal = layouts.store.fresh_terminal().unwrap();
+        let view = terminal.view();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(terminal, dir_from, Runs::Shell)),
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let key = TerminalKey {
+            id: 42.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        layouts.known.insert(
+            terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+
+        let spectator_size = Size::of(60, 20).unwrap();
+        let owner_size = Size::of(120, 40).unwrap();
+        let (out1, _rx1) = answers::channel(ANSWERS_MAX);
+        let spectator = layouts
+            .came(Arrival {
+                worktree: from,
+                size: spectator_size,
+                runs_in: None,
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out: out1,
+            })
+            .unwrap();
+        let (out2, _rx2) = answers::channel(ANSWERS_MAX);
+        let owner = layouts
+            .came(Arrival {
+                worktree: from,
+                size: owner_size,
+                runs_in: None,
+                machine: MachineId::of(2),
+                again: false,
+                asked_number: None,
+                out: out2,
+            })
+            .unwrap();
+        layouts.take_size(owner);
+        assert_eq!(layouts.worktree_sizing[&from].owner, Some(owner));
+        assert!(spectator.0 < owner.0);
+
+        layouts.moved(terminal, MoveTo::Worktree(to)).unwrap();
+        layouts.settle();
+        assert_eq!(layouts.worktree_sizing[&to].owner, Some(owner));
+        assert_eq!(layouts.worktree_sizing[&to].size, owner_size);
+        assert_eq!(layouts.worktree_sizing[&from].owner, None);
+
+        let dir_third = Dir::parse("/w/third").unwrap();
+        let Ok(Some(Made::Project(project_third))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_third, None),
+            name: None,
+        }) else {
+            panic!("third project created");
+        };
+        let third = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_third)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        layouts.remove_client(spectator);
+        layouts.remove_client(owner);
+        let inner_size = Size::of(50, 16).unwrap();
+        let (out3, _rx3) = answers::channel(ANSWERS_MAX);
+        let inner = layouts
+            .came(Arrival {
+                worktree: to,
+                size: inner_size,
+                runs_in: Some(key),
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out: out3,
+            })
+            .unwrap();
+        assert_eq!(layouts.clients[&inner].showing(), Some((to, Some(view))));
+
+        layouts.moved(terminal, MoveTo::Worktree(third)).unwrap();
+        layouts.settle();
+        assert!(!layouts.worktree_sizing.contains_key(&third));
+        assert_eq!(layouts.worktree_size(third), UNSHOWN_SIZE);
+    }
+
+    #[test]
+    fn settle_drops_sizing_entry_when_owner_becomes_inner_client() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+
+        let dir_from = Dir::parse("/w/from").unwrap();
+        let dir_to = Dir::parse("/w/to").unwrap();
+        let Ok(Some(Made::Project(project_from))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_from.clone(), None),
+            name: None,
+        }) else {
+            panic!("first project created");
+        };
+        let Ok(Some(Made::Project(project_to))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir_to, None),
+            name: None,
+        }) else {
+            panic!("second project created");
+        };
+        let from = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_from)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let to = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_to)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let terminal = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree: from,
+                placed: Placed::Alone,
+                view: View::Terminal(Terminal::new(terminal, dir_from, Runs::Shell)),
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let key = TerminalKey {
+            id: 77.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        layouts.known.insert(
+            terminal,
+            Known {
+                key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+
+        let inner_size = Size::of(50, 16).unwrap();
+        let (out, _rx) = answers::channel(ANSWERS_MAX);
+        let client = layouts
+            .came(Arrival {
+                worktree: to,
+                size: inner_size,
+                runs_in: Some(key),
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out,
+            })
+            .unwrap();
+        assert_eq!(layouts.worktree_sizing[&to].owner, Some(client));
+
+        layouts.moved(terminal, MoveTo::Worktree(to)).unwrap();
+        layouts.settle();
+        assert!(!layouts.worktree_sizing.contains_key(&to));
+        assert_eq!(layouts.known[&terminal].settled, None);
     }
 }

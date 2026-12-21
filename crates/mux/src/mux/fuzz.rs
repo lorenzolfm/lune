@@ -1096,7 +1096,7 @@ impl Harness {
             let OracleSlot::Placed(placed) = slot else {
                 continue;
             };
-            let (program, statuses) = match &placed.program {
+            let program = match &placed.program {
                 OracleProgram::Runs {
                     pid,
                     foreground,
@@ -1106,7 +1106,6 @@ impl Harness {
                     last_input_at,
                     ..
                 } => {
-                    let said_statuses = statuses.to_mux();
                     let viewers = u32::try_from(
                         self.viewers
                             .values()
@@ -1114,23 +1113,20 @@ impl Harness {
                             .count(),
                     )
                     .expect("viewer count fits u32");
-                    (
-                        api::terminal::Program::Runs(api::Running {
-                            pid: pid.get(),
-                            foreground: foreground.as_ref().map(Foreground::said),
-                            ran: ran.as_ref().map(Doing::to_mux),
-                            resumes: resumes.as_deref().map(TerminalResumes::to_mux),
-                            statuses: said_statuses.clone(),
-                            viewers,
-                            last_input_at: last_input_at.map(Into::into),
-                        }),
-                        said_statuses,
-                    )
+                    api::terminal::Program::Runs(api::Running {
+                        pid: pid.get(),
+                        foreground: foreground.as_ref().map(Foreground::said),
+                        ran: ran.as_ref().map(Doing::to_mux),
+                        resumes: resumes.as_deref().map(TerminalResumes::to_mux),
+                        statuses: statuses.to_mux(),
+                        viewers,
+                        last_input_at: last_input_at.map(Into::into),
+                    })
                 }
                 OracleProgram::Ended { exit, statuses } => {
                     let mut ended = exit.said();
                     ended.statuses = statuses.to_ended_mux();
-                    (api::terminal::Program::Ended(ended), statuses.to_mux())
+                    api::terminal::Program::Ended(ended)
                 }
             };
             terminals.push(api::Terminal {
@@ -1140,7 +1136,6 @@ impl Harness {
                 title: placed.title.clone(),
                 cwd: placed.cwd.as_str().to_owned(),
                 program: Some(program),
-                statuses,
             });
         }
         assert!(terminals.len() <= TERMINALS_MAX);

@@ -126,7 +126,7 @@ fn valid_line() -> api::Line {
 
 fn valid_terminal(id: u32, running: bool) -> api::Terminal {
     let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let (statuses, running_statuses, ended_statuses) = if running {
+    let program = if running {
         let parsed = ProgramStatuses::new(
             Some(ProgramStatus {
                 phase: ProgramPhase::Working {
@@ -150,34 +150,6 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
             }],
         )
         .unwrap();
-        let said = parsed.to_mux();
-        (said.clone(), said, None)
-    } else {
-        let parsed = EndedProgramStatuses::new(
-            Some(EndedProgramStatus {
-                phase: TerminalPhase::Done {
-                    message: Some(Message::parse("message", "finished").unwrap()),
-                },
-                app: Some(AppName::parse("claude").unwrap()),
-                title: Some(Title::parse("title", "built").unwrap()),
-                at: Some(at),
-            }),
-            vec![EndedChildProgramStatus {
-                id: ChildId::parse("build/test").unwrap(),
-                status: EndedProgramStatus {
-                    phase: TerminalPhase::Error {
-                        message: Some(Message::parse("message", "failed").unwrap()),
-                    },
-                    app: None,
-                    title: None,
-                    at: Some(at),
-                },
-            }],
-        )
-        .unwrap();
-        (parsed.to_mux(), None, parsed.to_ended_mux())
-    };
-    let program = if running {
         let resume = ResumeRecord::new(
             ProcessPid::new(42).unwrap(),
             ProcStart::parse("12345".to_owned()).unwrap(),
@@ -206,14 +178,36 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
             }),
             ran: Some(ran),
             resumes: Some(resumes),
-            statuses: running_statuses,
+            statuses: parsed.to_mux(),
             viewers: 0,
             last_input_at: None,
         })
     } else {
+        let parsed = EndedProgramStatuses::new(
+            Some(EndedProgramStatus {
+                phase: TerminalPhase::Done {
+                    message: Some(Message::parse("message", "finished").unwrap()),
+                },
+                app: Some(AppName::parse("claude").unwrap()),
+                title: Some(Title::parse("title", "built").unwrap()),
+                at: Some(at),
+            }),
+            vec![EndedChildProgramStatus {
+                id: ChildId::parse("build/test").unwrap(),
+                status: EndedProgramStatus {
+                    phase: TerminalPhase::Error {
+                        message: Some(Message::parse("message", "failed").unwrap()),
+                    },
+                    app: None,
+                    title: None,
+                    at: Some(at),
+                },
+            }],
+        )
+        .unwrap();
         api::terminal::Program::Ended(api::Exit {
             how: Some(api::exit::How::Code(0)),
-            statuses: ended_statuses,
+            statuses: parsed.to_ended_mux(),
         })
     };
     api::Terminal {
@@ -226,7 +220,6 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
         title: "shell".to_owned(),
         cwd: "/tmp".to_owned(),
         program: Some(program),
-        statuses,
     }
 }
 

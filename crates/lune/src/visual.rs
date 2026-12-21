@@ -2248,13 +2248,31 @@ pub(crate) struct BorderStatus<'a> {
     pub right_scroll: Option<&'a str>,
 }
 
+#[cfg(test)]
 pub(crate) fn draw_cursor_cell(buffer: &mut Buffer, area: Rect, at: ScreenPos, selecting: bool) {
+    draw_cursor_cell_cropped(buffer, area, at, 0, 0, selecting);
+}
+
+pub(crate) fn draw_cursor_cell_cropped(
+    buffer: &mut Buffer,
+    area: Rect,
+    at: ScreenPos,
+    skip_columns: u16,
+    skip_rows: u16,
+    selecting: bool,
+) {
     assert_eq!(
         buffer.area.intersection(area),
         area,
         "visual cursor is painted inside the buffer"
     );
-    if at.row >= area.height || at.column >= area.width {
+    let (Some(row), Some(column)) = (
+        at.row.checked_sub(skip_rows),
+        at.column.checked_sub(skip_columns),
+    ) else {
+        return;
+    };
+    if row >= area.height || column >= area.width {
         return;
     }
     let style = Style::new().fg(moonlight::INK).bg(if selecting {
@@ -2262,8 +2280,8 @@ pub(crate) fn draw_cursor_cell(buffer: &mut Buffer, area: Rect, at: ScreenPos, s
     } else {
         moonlight::ACCENT
     });
-    let x = area.x + at.column;
-    let y = area.y + at.row;
+    let x = area.x + column;
+    let y = area.y + row;
     let cell = buffer
         .cell_mut((x, y))
         .expect("visual cursor cell lies inside buffer");
@@ -2271,13 +2289,13 @@ pub(crate) fn draw_cursor_cell(buffer: &mut Buffer, area: Rect, at: ScreenPos, s
     let is_wide =
         matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 2);
     cell.set_style(style);
-    if was_skip && at.column > 0 {
+    if was_skip && column > 0 {
         let leading = buffer
             .cell_mut((x - 1, y))
             .expect("leading wide-glyph cell lies inside buffer");
         leading.set_style(style);
     }
-    if is_wide && at.column + 1 < area.width {
+    if is_wide && column + 1 < area.width {
         let spacer = buffer
             .cell_mut((x + 1, y))
             .expect("trailing wide-glyph spacer lies inside buffer");
@@ -2334,7 +2352,18 @@ fn overwrite_narrow_cell(
     cell.set_style(style);
 }
 
+#[cfg(test)]
 pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash) {
+    draw_text_flash_cropped(buffer, area, flash, 0, 0);
+}
+
+pub(crate) fn draw_text_flash_cropped(
+    buffer: &mut Buffer,
+    area: Rect,
+    flash: &TextFlash,
+    skip_columns: u16,
+    skip_rows: u16,
+) {
     assert_eq!(
         buffer.area.intersection(area),
         area,
@@ -2363,16 +2392,23 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
     let active_badge = flash::badge_style();
     let done_badge = flash::prefix_done_style();
     for found in matches {
-        if found.at.row >= area.height || found.at.column >= area.width {
+        let Some(row) = found.at.row.checked_sub(skip_rows) else {
+            continue;
+        };
+        if row >= area.height {
             continue;
         }
-        let y = area.y + found.at.row;
-        let end = found
-            .at
-            .column
-            .saturating_add(found.columns.get())
-            .min(area.width);
-        for column in found.at.column..end {
+        let match_end = found.at.column.saturating_add(found.columns.get());
+        if match_end <= skip_columns {
+            continue;
+        }
+        let vis_start = found.at.column.saturating_sub(skip_columns);
+        if vis_start >= area.width {
+            continue;
+        }
+        let vis_end = (match_end - skip_columns).min(area.width);
+        let y = area.y + row;
+        for column in vis_start..vis_end {
             let cell = buffer
                 .cell_mut((area.x + column, y))
                 .expect("matched cell lies inside buffer");
@@ -2381,15 +2417,22 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
         let Some(badge) = found.badge else {
             continue;
         };
+        let Some(badge_col) = found.at.column.checked_sub(skip_columns) else {
+            continue;
+        };
+        if badge_col >= area.width {
+            continue;
+        }
+        let badge_at = ScreenPos::new(row, badge_col);
         match badge {
             Badge::One(first) => {
-                overwrite_narrow_cell(buffer, area, found.at, first, active_badge);
+                overwrite_narrow_cell(buffer, area, badge_at, first, active_badge);
             }
             Badge::Two(first, second) => {
                 draw_two_letter_badge(
                     buffer,
                     area,
-                    found.at,
+                    badge_at,
                     first,
                     second,
                     active_badge,
@@ -2400,7 +2443,7 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
                 draw_two_letter_badge(
                     buffer,
                     area,
-                    found.at,
+                    badge_at,
                     first,
                     second,
                     done_badge,
