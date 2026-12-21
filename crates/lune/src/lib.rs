@@ -45,6 +45,7 @@ mod jobs;
 mod journal_cli;
 mod ledger;
 mod live;
+mod local_time;
 mod log_window;
 mod machines;
 mod making;

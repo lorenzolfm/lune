@@ -185,13 +185,15 @@ final class FlowControlCoordinator {
 
 struct FlowControlButtons: View {
     let controls: [FlowControl]
+    let state: FlowState
     let disabled: Bool
     let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         ForEach(controls, id: \.self) { control in
+            let title = control.title(for: state)
             Button(
-                control.title,
+                title,
                 systemImage: control.systemImage,
                 role: control.isDestructive ? .destructive : nil
             ) {
@@ -199,7 +201,7 @@ struct FlowControlButtons: View {
             }
             .disabled(disabled)
             if control.supportsHarnessSwitch {
-                Menu("\(control.title) with harness", systemImage: control.systemImage) {
+                Menu("\(title) with harness", systemImage: control.systemImage) {
                     ForEach(Harness.choices, id: \.self) { harness in
                         Button {
                             perform(control, harness)
@@ -217,13 +219,19 @@ struct FlowControlButtons: View {
 
 struct FlowControlMenu: View {
     let controls: [FlowControl]
+    let state: FlowState
     let label: String
     let disabled: Bool
     let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         Menu {
-            FlowControlButtons(controls: controls, disabled: disabled, perform: perform)
+            FlowControlButtons(
+                controls: controls,
+                state: state,
+                disabled: disabled,
+                perform: perform
+            )
         } label: {
             Image(systemName: "ellipsis.circle")
                 .accessibilityLabel(label)

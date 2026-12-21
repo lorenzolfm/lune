@@ -2629,6 +2629,14 @@ impl Context {
         match action {
             Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
             Action::TalkHandsFree => "Hands-free (off)",
+            Action::FlowPause
+                if self
+                    .worktree_flow()
+                    .and_then(|(_, flow)| flow)
+                    .is_some_and(|flow| flow.status.waits_for_agent_quota()) =>
+            {
+                "Cancel auto-resume"
+            }
             _ => action.name(),
         }
     }
@@ -8100,6 +8108,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: None,
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: vec![
@@ -10902,6 +10911,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some("uncommitted files".to_owned()),
+            limit_resets_at: None,
             active_view: None,
             resume_session: Some(lune_domain::flows::SessionId::parse("sess-1").unwrap()),
             controls: vec![
@@ -10959,6 +10969,52 @@ mod tests {
     }
 
     #[test]
+    fn flow_pause_is_labeled_cancel_auto_resume_only_for_agent_quota_wait() {
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
+        let context_for = |status| {
+            let mut wt_row = worktree_row_data();
+            wt_row.flow = Some(Box::new(FlowRow {
+                harness: Some(lune_domain::agent::Harness::ClaudeCode),
+                harness_next: None,
+                flow_name: label("default"),
+                mode: FlowMode::Unattended,
+                step: StepAt::of(2, 4).unwrap(),
+                stage_label: label("implement"),
+                stage_skills: None,
+                badge: "agent quota limit".to_owned(),
+                status,
+                detail: None,
+                limit_resets_at: None,
+                active_view: None,
+                resume_session: None,
+                controls: vec![FlowControl::Pause, FlowControl::Abort],
+                step_limits: None,
+                landing: false,
+                since: None,
+            }));
+            Context::of_worktree(
+                Machine::Local,
+                directory("/w/lune"),
+                wt_row,
+                Origin::Sidebar,
+            )
+        };
+        let quota_ctx = context_for(lune_domain::flows::FlowStatus::Paused {
+            reason: lune_domain::flows::PauseReason::AgentQuotaLimited,
+            taken_over: false,
+            notice_dismissed: false,
+        });
+        assert_eq!(
+            quota_ctx.action_label(Action::FlowPause),
+            "Cancel auto-resume"
+        );
+        let running_ctx = context_for(lune_domain::flows::FlowStatus::Running);
+        assert_eq!(running_ctx.action_label(Action::FlowPause), "Pause");
+        let queued_ctx = context_for(lune_domain::flows::FlowStatus::Queued);
+        assert_eq!(queued_ctx.action_label(Action::FlowPause), "Pause");
+    }
+
+    #[test]
     fn flow_control_harness_picker_selects_any_flow_harness_for_resume_and_retry() {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
@@ -10976,6 +11032,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some("out of quota. Retry or resume with another harness".to_owned()),
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: vec![

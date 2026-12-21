@@ -1637,6 +1637,7 @@ mod tests {
                 reason: api::FlowPauseReason::StepFailed.into(),
                 taken_over: badge == "taken over",
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             }),
             _ => api::flow_summary::Status::Running(()),
         };
