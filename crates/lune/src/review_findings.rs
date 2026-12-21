@@ -81,6 +81,14 @@ impl ReviewSource {
     pub fn is_remote(&self) -> bool {
         matches!(self, ReviewSource::Remote { .. })
     }
+
+    #[must_use]
+    pub fn remote_pr(&self) -> Option<&GitHubPullPage> {
+        match self {
+            ReviewSource::Local(_) => None,
+            ReviewSource::Remote { pr, .. } => Some(pr),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1411,7 +1419,7 @@ impl FindingsPane {
 
     pub fn set_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
         if let FindingsPaneState::Loaded(view) = &self.state
-            && view.pinned_past_review
+            && (view.pinned_past_review || view.editor.is_some())
         {
             return false;
         }
@@ -4031,5 +4039,42 @@ mod tests {
             CommentOutcome::Deleted
         ));
         assert_eq!(comments.len(), 1);
+    }
+
+    #[test]
+    fn set_unavailable_preserves_open_draft_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl","picked":true}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
+
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(
+            &mut pane,
+            FindingsSyncTarget::Available {
+                pr,
+                source: ReviewSource::Local(dir.path().to_path_buf()),
+                head_sha: head,
+                worktree_head: None,
+            },
+            false,
+        ));
+        pane.key(&KeyEvent::from(KeyCode::Char('e')));
+        assert!(pane.is_capturing_keys());
+        assert!(pane.paste(" unsaved draft"));
+
+        assert!(
+            !pane.set_unavailable(FindingsUnavailableReason::Unreachable {
+                machine: "far".to_owned(),
+            }),
+            "transient disconnect must not overwrite an active draft editor"
+        );
+        assert!(pane.is_capturing_keys());
     }
 }

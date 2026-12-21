@@ -4494,8 +4494,8 @@ fn review_findings_read_save_conflict_record_issue_and_list_over_the_bridge() {
     use lune_protocol::github::GitHubPullPage;
     use luned::flows::review_store::{self, UpdateOutcome};
     use luned::review_findings::{
-        self, ReadReviewOutcome, ReviewMutationOp, decode_list_response, decode_read_response,
-        decode_record_issue_response, decode_update_response,
+        self, ReadReviewOutcome, ReadReviewTarget, ReviewMutationOp, decode_list_response,
+        decode_read_response, decode_record_issue_response, decode_update_response,
     };
 
     let here = Host::new();
@@ -4532,18 +4532,18 @@ fn review_findings_read_save_conflict_record_issue_and_list_over_the_bridge() {
     runtime.block_on(async {
         let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
 
+        let exact_target = ReadReviewTarget::Exact(reviewed_head.clone());
         let exact_raw = daemon
             .read_review_findings(review_findings::read_request(
                 on_far.clone(),
                 &pr,
-                Some(&reviewed_head),
-                false,
+                &exact_target,
             ))
             .await
             .unwrap()
             .into_inner();
         let ReadReviewOutcome::Loaded(loaded) =
-            decode_read_response(exact_raw, Some(&reviewed_head), false).unwrap()
+            decode_read_response(exact_raw, &exact_target).unwrap()
         else {
             panic!("expected loaded review from far");
         };
@@ -4552,33 +4552,33 @@ fn review_findings_read_save_conflict_record_issue_and_list_over_the_bridge() {
         assert_eq!(loaded.report.revision(), 0);
         assert_eq!(loaded.report.findings().len(), 2);
 
+        let moved_exact_target = ReadReviewTarget::Exact(moved_head.clone());
         let moved_exact_raw = daemon
             .read_review_findings(review_findings::read_request(
                 on_far.clone(),
                 &pr,
-                Some(&moved_head),
-                false,
+                &moved_exact_target,
             ))
             .await
             .unwrap()
             .into_inner();
         assert_eq!(
-            decode_read_response(moved_exact_raw, Some(&moved_head), false).unwrap(),
+            decode_read_response(moved_exact_raw, &moved_exact_target).unwrap(),
             ReadReviewOutcome::Absent
         );
 
+        let fallback_target = ReadReviewTarget::HeadOrLatest(moved_head.clone());
         let fallback_raw = daemon
             .read_review_findings(review_findings::read_request(
                 on_far.clone(),
                 &pr,
-                Some(&moved_head),
-                true,
+                &fallback_target,
             ))
             .await
             .unwrap()
             .into_inner();
         let ReadReviewOutcome::Loaded(fallback) =
-            decode_read_response(fallback_raw, Some(&moved_head), true).unwrap()
+            decode_read_response(fallback_raw, &fallback_target).unwrap()
         else {
             panic!("expected fallback to latest reviewed head");
         };
@@ -4695,7 +4695,7 @@ fn review_findings_report_unreachable_machine_and_older_luned_over_the_bridge() 
     use lune_domain::flows::GitOid;
     use lune_domain::reviews::{FindingId, IssueLink};
     use lune_protocol::github::GitHubPullPage;
-    use luned::review_findings::{self, ReviewMutationOp};
+    use luned::review_findings::{self, ReadReviewTarget, ReviewMutationOp};
 
     let here = Host::new();
     let ssh = FakeSsh::new(here.bin());
@@ -4724,13 +4724,9 @@ fn review_findings_report_unreachable_machine_and_older_luned_over_the_bridge() 
             let on = Some(On {
                 destination: destination.to_owned(),
             });
+            let read_target = ReadReviewTarget::HeadOrLatest(head.clone());
             let read_err = daemon
-                .read_review_findings(review_findings::read_request(
-                    on.clone(),
-                    &pr,
-                    Some(&head),
-                    true,
-                ))
+                .read_review_findings(review_findings::read_request(on.clone(), &pr, &read_target))
                 .await
                 .unwrap_err();
             assert_eq!(

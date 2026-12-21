@@ -669,6 +669,11 @@ impl ReviewPane {
 
     #[must_use]
     pub fn set_findings_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
+        if let FindingsState::Loaded(state) = &self.findings
+            && state.editor.is_some()
+        {
+            return false;
+        }
         if matches!(&self.findings, FindingsState::Unavailable(current) if *current == reason) {
             return false;
         }
@@ -4914,6 +4919,32 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             saved.findings()[0].body_str(),
             Some("initial typed while the pick was saving")
         );
+    }
+
+    #[test]
+    fn set_findings_unavailable_preserves_open_draft_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"d".repeat(40)).unwrap();
+        let json = format!(
+            r#"{{"head_sha":"{sha}","revision":1,"summary":"S","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":2,"side":"RIGHT","summary":"Check x","body":"initial"}}]}}"#
+        );
+        std::fs::write(dir.path().join("review.json"), json).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        assert!(sync_findings_from_disk(&mut pane, dir.path(), &sha, false));
+        pane.key(&KeyEvent::from(KeyCode::Char(')')));
+        pane.key(&KeyEvent::from(KeyCode::Char('i')));
+        assert!(pane.paste(" unsaved draft"));
+        assert!(pane.has_modal());
+
+        assert!(
+            !pane.set_findings_unavailable(FindingsUnavailableReason::Unreachable {
+                machine: "far".to_owned(),
+            }),
+            "transient disconnect must not destroy an open diff finding draft"
+        );
+        assert!(pane.has_modal());
     }
 
     #[test]

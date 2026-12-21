@@ -2621,6 +2621,16 @@ impl Viewed {
         self.layout.has_findings()
     }
 
+    #[must_use]
+    pub fn review_findings_view_ids(&self) -> (Vec<ViewId>, Vec<ViewId>) {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        assert!(self.layout.findings.len() <= LAYOUT_VIEWS_MAX);
+        (
+            self.layout.reviews.keys().copied().collect(),
+            self.layout.findings.keys().copied().collect(),
+        )
+    }
+
     pub fn review_needs_load(&self) -> bool {
         self.layout.review_needs_load()
     }

@@ -49,7 +49,7 @@ use luned::repositories::{
     GitHubRepository, REPOSITORIES_MAX, Repository,
 };
 use luned::review_findings::{
-    self, LoadedReview, ReadReviewOutcome, ReviewMutationOp, SavedReviewSummary,
+    self, LoadedReview, ReadReviewOutcome, ReadReviewTarget, ReviewMutationOp, SavedReviewSummary,
 };
 use luned::review_post::{
     self, InspectedReviewPost, Inspection as ReviewPostInspection, PostOutcome,
@@ -553,15 +553,13 @@ impl Luned {
     pub fn read_review_findings(
         &mut self,
         pr: &GitHubPullPage,
-        head_sha: Option<&GitOid>,
-        fallback_to_latest: bool,
+        target: &ReadReviewTarget,
     ) -> Result<ReadReviewOutcome, RemoteReviewError> {
-        let request =
-            review_findings::read_request(self.asked_on(), pr, head_sha, fallback_to_latest);
+        let request = review_findings::read_request(self.asked_on(), pr, target);
         let raw = self.ask_review(|daemon, patience| async move {
             daemon.read_review_findings(patience, request).await
         })?;
-        review_findings::decode_read_response(raw, head_sha, fallback_to_latest)
+        review_findings::decode_read_response(raw, target)
             .map_err(|why| RemoteReviewError::Failed(told_by(self.on.destination(), &why)))
     }
 

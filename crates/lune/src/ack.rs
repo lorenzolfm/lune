@@ -167,7 +167,10 @@ fn prefill_from_report(
 
 fn load_remote_prefill(luned: &mut Luned, page: &PullPage) -> Option<AckPrefill> {
     let gh_page = lune_protocol::github::GitHubPullPage::of(page.clone()).ok()?;
-    match luned.read_review_findings(&gh_page, None, true).ok()? {
+    match luned
+        .read_review_findings(&gh_page, &luned::review_findings::ReadReviewTarget::Latest)
+        .ok()?
+    {
         luned::review_findings::ReadReviewOutcome::Loaded(loaded) => {
             prefill_from_report(loaded.head_sha, &loaded.report)
         }

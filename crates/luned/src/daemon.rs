@@ -2369,8 +2369,7 @@ impl Daemon for Host {
                 .read_review_findings(crate::review_findings::read_request(
                     None,
                     &parsed.pr,
-                    parsed.head_sha.as_ref(),
-                    parsed.fallback_to_latest,
+                    &parsed.target,
                 ))
                 .await;
         }
@@ -2380,8 +2379,7 @@ impl Daemon for Host {
             Ok(crate::review_findings::execute_read(
                 &state_dir,
                 &parsed.pr,
-                parsed.head_sha.as_ref(),
-                parsed.fallback_to_latest,
+                &parsed.target,
             ))
         })
         .await??;

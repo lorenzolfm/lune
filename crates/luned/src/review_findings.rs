@@ -14,8 +14,8 @@ use crate::api::{
     AckKind, ListSavedReviewsRequest, ListSavedReviewsResponse, LoadedReviewFindings, On,
     ReadReviewFindingsRequest, ReadReviewFindingsResponse, RecordReviewFindingIssueRequest,
     RecordReviewFindingIssueResponse, ReviewReportMode, SavedReviewEntry, SavedReviewStage,
-    UpdateReviewFindingsRequest, UpdateReviewFindingsResponse, read_review_findings_response,
-    update_review_findings_request, update_review_findings_response,
+    UpdateReviewFindingsRequest, UpdateReviewFindingsResponse, read_review_findings_request,
+    read_review_findings_response, update_review_findings_request, update_review_findings_response,
 };
 use crate::flows::review_store::{
     self, LoadReviewOutcome, SAVED_REVIEWS_MAX, SavedReview, SavedReviewCounts, UpdateOutcome,
@@ -233,11 +233,48 @@ impl From<SavedReview> for SavedReviewSummary {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadReviewTarget {
+    Exact(GitOid),
+    HeadOrLatest(GitOid),
+    Latest,
+}
+
+impl ReadReviewTarget {
+    #[must_use]
+    pub fn to_api(&self) -> read_review_findings_request::Target {
+        match self {
+            ReadReviewTarget::Exact(head_sha) => {
+                read_review_findings_request::Target::ExactHeadSha(head_sha.as_str().to_owned())
+            }
+            ReadReviewTarget::HeadOrLatest(head_sha) => {
+                read_review_findings_request::Target::HeadShaOrLatest(head_sha.as_str().to_owned())
+            }
+            ReadReviewTarget::Latest => read_review_findings_request::Target::Latest(()),
+        }
+    }
+
+    pub fn of_api(raw: read_review_findings_request::Target) -> Result<ReadReviewTarget, String> {
+        match raw {
+            read_review_findings_request::Target::ExactHeadSha(sha) => {
+                let head_sha =
+                    GitOid::parse(&sha).map_err(|why| format!("exact_head_sha: {why}"))?;
+                Ok(ReadReviewTarget::Exact(head_sha))
+            }
+            read_review_findings_request::Target::HeadShaOrLatest(sha) => {
+                let head_sha =
+                    GitOid::parse(&sha).map_err(|why| format!("head_sha_or_latest: {why}"))?;
+                Ok(ReadReviewTarget::HeadOrLatest(head_sha))
+            }
+            read_review_findings_request::Target::Latest(()) => Ok(ReadReviewTarget::Latest),
+        }
+    }
+}
+
 pub struct ParsedReadRequest {
     pub on: Option<On>,
     pub pr: GitHubPullPage,
-    pub head_sha: Option<GitOid>,
-    pub fallback_to_latest: bool,
+    pub target: ReadReviewTarget,
 }
 
 pub struct ParsedUpdateRequest {
@@ -260,32 +297,25 @@ pub struct ParsedRecordIssueRequest {
 pub fn read_request(
     on: Option<On>,
     pr: &GitHubPullPage,
-    head_sha: Option<&GitOid>,
-    fallback_to_latest: bool,
+    target: &ReadReviewTarget,
 ) -> ReadReviewFindingsRequest {
-    assert!(head_sha.is_some() || fallback_to_latest);
     ReadReviewFindingsRequest {
         on,
         pr_url: pr.url().to_owned(),
-        head_sha: head_sha.map(|sha| sha.as_str().to_owned()),
-        fallback_to_latest,
+        target: Some(target.to_api()),
     }
 }
 
 pub fn parse_read_request(raw: ReadReviewFindingsRequest) -> Result<ParsedReadRequest, String> {
     let pr = GitHubPullPage::parse(&raw.pr_url).map_err(|why| format!("pr_url: {why}"))?;
-    let head_sha = match raw.head_sha {
-        Some(sha) => Some(GitOid::parse(&sha).map_err(|why| format!("head_sha: {why}"))?),
-        None => None,
-    };
-    if head_sha.is_none() && !raw.fallback_to_latest {
-        return Err("head_sha is required when fallback_to_latest is false".to_owned());
-    }
+    let target = raw
+        .target
+        .ok_or_else(|| "target is required".to_owned())
+        .and_then(ReadReviewTarget::of_api)?;
     Ok(ParsedReadRequest {
         on: raw.on,
         pr,
-        head_sha,
-        fallback_to_latest: raw.fallback_to_latest,
+        target,
     })
 }
 
@@ -293,29 +323,42 @@ pub fn parse_read_request(raw: ReadReviewFindingsRequest) -> Result<ParsedReadRe
 pub fn execute_read(
     state_dir: &Path,
     pr: &GitHubPullPage,
-    head_sha: Option<&GitOid>,
-    fallback_to_latest: bool,
+    target: &ReadReviewTarget,
 ) -> ReadReviewFindingsResponse {
-    assert!(head_sha.is_some() || fallback_to_latest);
-    if let Some(expected_head) = head_sha {
-        let dir = match review_dir(state_dir, pr, expected_head) {
-            Ok(dir) => dir,
-            Err(why) => return failed_read_response(&why),
-        };
-        match review_store::load_review_dir(&dir, expected_head) {
-            LoadReviewOutcome::Loaded { report, pr_summary } => {
-                return encode_loaded_read(&report, pr_summary.as_deref());
-            }
-            LoadReviewOutcome::Failed(why) => return failed_read_response(&why),
-            LoadReviewOutcome::Absent => {
-                if !fallback_to_latest {
-                    return ReadReviewFindingsResponse {
-                        outcome: Some(read_review_findings_response::Outcome::Absent(())),
-                    };
+    match target {
+        ReadReviewTarget::Exact(expected_head) => {
+            let dir = match review_dir(state_dir, pr, expected_head) {
+                Ok(dir) => dir,
+                Err(why) => return failed_read_response(&why),
+            };
+            match review_store::load_review_dir(&dir, expected_head) {
+                LoadReviewOutcome::Loaded { report, pr_summary } => {
+                    encode_loaded_read(&report, pr_summary.as_deref())
                 }
+                LoadReviewOutcome::Failed(why) => failed_read_response(&why),
+                LoadReviewOutcome::Absent => ReadReviewFindingsResponse {
+                    outcome: Some(read_review_findings_response::Outcome::Absent(())),
+                },
             }
         }
+        ReadReviewTarget::HeadOrLatest(expected_head) => {
+            let dir = match review_dir(state_dir, pr, expected_head) {
+                Ok(dir) => dir,
+                Err(why) => return failed_read_response(&why),
+            };
+            match review_store::load_review_dir(&dir, expected_head) {
+                LoadReviewOutcome::Loaded { report, pr_summary } => {
+                    encode_loaded_read(&report, pr_summary.as_deref())
+                }
+                LoadReviewOutcome::Failed(why) => failed_read_response(&why),
+                LoadReviewOutcome::Absent => execute_read_latest(state_dir, pr),
+            }
+        }
+        ReadReviewTarget::Latest => execute_read_latest(state_dir, pr),
     }
+}
+
+fn execute_read_latest(state_dir: &Path, pr: &GitHubPullPage) -> ReadReviewFindingsResponse {
     match review_store::latest_loaded_review_for_pull(state_dir, pr) {
         Ok(Some((_, report, pr_summary))) => encode_loaded_read(&report, pr_summary.as_deref()),
         Ok(None) => ReadReviewFindingsResponse {
@@ -327,8 +370,7 @@ pub fn execute_read(
 
 pub fn decode_read_response(
     raw: ReadReviewFindingsResponse,
-    expected_head: Option<&GitOid>,
-    fallback_to_latest: bool,
+    target: &ReadReviewTarget,
 ) -> Result<ReadReviewOutcome, String> {
     let outcome = raw
         .outcome
@@ -345,8 +387,7 @@ pub fn decode_read_response(
         }
         read_review_findings_response::Outcome::Loaded(loaded) => {
             let decoded = decode_loaded_findings(loaded)?;
-            if !fallback_to_latest
-                && let Some(expected) = expected_head
+            if let ReadReviewTarget::Exact(expected) = target
                 && decoded.head_sha != *expected
             {
                 return Err(format!(
@@ -696,6 +737,11 @@ fn decode_loaded_findings(raw: LoadedReviewFindings) -> Result<LoadedReview, Str
 }
 
 fn encode_saved_review_entry(saved: &SavedReview) -> Result<SavedReviewEntry, String> {
+    assert!(saved.counts.total <= FINDINGS_MAX);
+    assert!(saved.counts.picked <= saved.counts.total);
+    assert!(saved.counts.fixed <= saved.counts.total);
+    assert!(saved.counts.posted <= saved.counts.total);
+    assert!(saved.counts.filed <= saved.counts.total);
     let to_u32 = |value: usize, label: &str| {
         u32::try_from(value).map_err(|_| format!("saved review {label} count overflowed u32"))
     };
@@ -727,8 +773,13 @@ fn decode_saved_review_entry(raw: SavedReviewEntry) -> Result<SavedReviewSummary
         ));
     }
     let modified = match raw.modified {
-        Some(ts) => SystemTime::try_from(ts).unwrap_or(SystemTime::UNIX_EPOCH),
-        None => SystemTime::UNIX_EPOCH,
+        Some(ts) => {
+            if !(0..1_000_000_000).contains(&ts.nanos) {
+                return Err(format!("modified: invalid timestamp nanos ({})", ts.nanos));
+            }
+            SystemTime::try_from(ts).map_err(|err| format!("modified: invalid timestamp: {err}"))?
+        }
+        None => return Err("modified: timestamp is required".to_owned()),
     };
     let total = usize::try_from(raw.total).map_err(|_| "total count overflow".to_owned())?;
     if total > FINDINGS_MAX {
@@ -739,7 +790,9 @@ fn decode_saved_review_entry(raw: SavedReviewEntry) -> Result<SavedReviewSummary
     let bounded_count = |value: u32, label: &str| -> Result<usize, String> {
         let count = usize::try_from(value).map_err(|_| format!("{label} count overflow"))?;
         if count > total {
-            return Err("saved review count exceeded total findings".to_owned());
+            return Err(format!(
+                "saved review {label} count ({count}) exceeded total findings ({total})"
+            ));
         }
         Ok(count)
     };
@@ -793,9 +846,9 @@ mod tests {
         let report = sample_report(&head, "initial draft");
         review_store::save_review_dir(&dir, &report, Some("Adds backoff")).unwrap();
 
-        let read_raw = execute_read(state.path(), &pr, Some(&head), false);
-        let ReadReviewOutcome::Loaded(loaded) =
-            decode_read_response(read_raw, Some(&head), false).unwrap()
+        let exact = ReadReviewTarget::Exact(head.clone());
+        let read_raw = execute_read(state.path(), &pr, &exact);
+        let ReadReviewOutcome::Loaded(loaded) = decode_read_response(read_raw, &exact).unwrap()
         else {
             panic!("expected loaded review");
         };
@@ -864,17 +917,19 @@ mod tests {
         let other = sample_head('b');
         let report = sample_report(&other, "draft");
         let loaded = encode_loaded_findings(&report, None).unwrap();
+        let exact_head = ReadReviewTarget::Exact(head.clone());
+        let head_or_latest = ReadReviewTarget::HeadOrLatest(head.clone());
         let mismatch = ReadReviewFindingsResponse {
             outcome: Some(read_review_findings_response::Outcome::Loaded(loaded)),
         };
-        assert!(decode_read_response(mismatch, Some(&head), false).is_err());
+        assert!(decode_read_response(mismatch, &exact_head).is_err());
 
         let too_large_error = ReadReviewFindingsResponse {
             outcome: Some(read_review_findings_response::Outcome::Failed(
                 "x".repeat(REVIEW_ERROR_BYTES_MAX + 1),
             )),
         };
-        assert!(decode_read_response(too_large_error, Some(&head), true).is_err());
+        assert!(decode_read_response(too_large_error, &head_or_latest).is_err());
 
         let too_many_reviews = ListSavedReviewsResponse {
             reviews: vec![SavedReviewEntry::default(); SAVED_REVIEWS_MAX + 1],
@@ -884,9 +939,74 @@ mod tests {
         let bad_read = ReadReviewFindingsRequest {
             on: None,
             pr_url: sample_pr().url().to_owned(),
-            head_sha: None,
-            fallback_to_latest: false,
+            target: None,
         };
         assert!(parse_read_request(bad_read).is_err());
+
+        let missing_modified = ListSavedReviewsResponse {
+            reviews: vec![SavedReviewEntry {
+                pr_url: sample_pr().url().to_owned(),
+                head_sha: head.as_str().to_owned(),
+                mode: ReviewReportMode::OwnPr.into(),
+                summary: None,
+                modified: None,
+                total: 1,
+                picked: 0,
+                fixed: 0,
+                posted: 0,
+                filed: 0,
+                stage: SavedReviewStage::Findings.into(),
+            }],
+        };
+        assert!(
+            decode_list_response(missing_modified)
+                .unwrap_err()
+                .contains("modified")
+        );
+
+        let invalid_modified = ListSavedReviewsResponse {
+            reviews: vec![SavedReviewEntry {
+                pr_url: sample_pr().url().to_owned(),
+                head_sha: head.as_str().to_owned(),
+                mode: ReviewReportMode::OwnPr.into(),
+                summary: None,
+                modified: Some(Timestamp {
+                    seconds: 1,
+                    nanos: -1,
+                }),
+                total: 1,
+                picked: 0,
+                fixed: 0,
+                posted: 0,
+                filed: 0,
+                stage: SavedReviewStage::Findings.into(),
+            }],
+        };
+        assert!(
+            decode_list_response(invalid_modified)
+                .unwrap_err()
+                .contains("modified")
+        );
+
+        let excess_picked = ListSavedReviewsResponse {
+            reviews: vec![SavedReviewEntry {
+                pr_url: sample_pr().url().to_owned(),
+                head_sha: head.as_str().to_owned(),
+                mode: ReviewReportMode::OwnPr.into(),
+                summary: None,
+                modified: Some(Timestamp::from(SystemTime::UNIX_EPOCH)),
+                total: 1,
+                picked: 2,
+                fixed: 0,
+                posted: 0,
+                filed: 0,
+                stage: SavedReviewStage::Findings.into(),
+            }],
+        };
+        assert!(
+            decode_list_response(excess_picked)
+                .unwrap_err()
+                .contains("picked")
+        );
     }
 }

@@ -2716,8 +2716,11 @@ enum SavedReviewStage {
 message ReadReviewFindingsRequest {
   On on = 1;
   string pr_url = 2;
-  optional string head_sha = 3;
-  bool fallback_to_latest = 4;
+  oneof target {
+    string exact_head_sha = 3;
+    string head_sha_or_latest = 4;
+    google.protobuf.Empty latest = 5;
+  }
 }
 
 message LoadedReviewFindings {

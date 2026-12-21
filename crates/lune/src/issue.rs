@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_domain::reviews::{FindingId, IssueLink};
-use lune_protocol::github::{GitHubOwner, GitHubPullPage};
+use lune_protocol::github::GitHubOwner;
 use lune_protocol::said::Said;
 use luned::headless::{self, Harness};
 use luned::issues::{
@@ -37,9 +37,35 @@ const FOLLOWUP_TITLE: &str = "File follow-up issue";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FollowUpTarget {
     pub source: ReviewSource,
-    pub pr: GitHubPullPage,
     pub head_sha: GitOid,
     pub finding_id: FindingId,
+}
+
+#[derive(Debug)]
+pub struct FiledFollowUp {
+    pub filed: Filed,
+    pub recorded: Result<(), String>,
+}
+
+#[derive(Debug)]
+pub enum FilingOutcome {
+    Issue(Result<Filed, Unfiled>),
+    FollowUp {
+        target: FollowUpTarget,
+        filed: Result<FiledFollowUp, Unfiled>,
+    },
+}
+
+impl FilingOutcome {
+    pub fn filed_result(&self) -> Result<Filed, Unfiled> {
+        match self {
+            FilingOutcome::Issue(filed) => filed.clone(),
+            FilingOutcome::FollowUp { filed, .. } => filed
+                .as_ref()
+                .map(|done| done.filed.clone())
+                .map_err(Clone::clone),
+        }
+    }
 }
 
 pub fn record_followup_filed(
@@ -89,8 +115,10 @@ fn verify_followup_fileable(target: &FollowUpTarget, luned: &Path) -> Result<(),
             let machine = Machine::Remote(on.clone());
             let mut client = Luned::at_remote_review(luned, &machine, reach::ANSWER)
                 .map_err(|error| error.format_notice(on.as_str()))?;
+            let target_read =
+                luned::review_findings::ReadReviewTarget::Exact(target.head_sha.clone());
             match client
-                .read_review_findings(pr, Some(&target.head_sha), false)
+                .read_review_findings(pr, &target_read)
                 .map_err(|error| error.format_notice(on.as_str()))?
             {
                 luned::review_findings::ReadReviewOutcome::Loaded(loaded) => loaded
@@ -277,14 +305,19 @@ impl Prepared {
     #[must_use]
     pub fn into_refused(self, why: String) -> Event {
         let to = self.creation.on().clone();
+        let outcome = match self.followup {
+            Some(target) => FilingOutcome::FollowUp {
+                target,
+                filed: Err(Unfiled::Refused(why)),
+            },
+            None => FilingOutcome::Issue(Err(Unfiled::Refused(why))),
+        };
         Event::Filed {
             number: self.number,
             repository: self.repository,
             to,
             words: self.words,
-            followup: self.followup,
-            filed: Err(Unfiled::Refused(why)),
-            followup_recorded: None,
+            outcome,
         }
     }
 }
@@ -353,11 +386,6 @@ pub fn draft(
     ))
 }
 
-struct FiledOutcome {
-    filed: Result<Filed, Unfiled>,
-    followup_recorded: Option<Result<(), String>>,
-}
-
 pub fn start(
     prepared: Prepared,
     luned: &Path,
@@ -377,34 +405,38 @@ pub fn start(
     let on = repository.on.clone();
     let luned = luned.to_owned();
     let sent_to = creation.on().clone();
-    let followup_for_work = followup.clone();
+    let followup_for_cancel = followup.clone();
     Ok(slot.run_due(
         events,
-        move |outcome: Result<FiledOutcome, String>| {
-            let FiledOutcome {
-                filed,
-                followup_recorded,
-            } = outcome.unwrap_or_else(|why| FiledOutcome {
-                filed: Err(Unfiled::InDoubt(why)),
-                followup_recorded: None,
+        move |outcome: Result<FilingOutcome, String>| {
+            let outcome = outcome.unwrap_or_else(|why| match followup_for_cancel {
+                Some(target) => FilingOutcome::FollowUp {
+                    target,
+                    filed: Err(Unfiled::InDoubt(why)),
+                },
+                None => FilingOutcome::Issue(Err(Unfiled::InDoubt(why))),
             });
             Event::Filed {
                 number,
                 repository,
                 to: sent_to,
                 words,
-                followup,
-                filed,
-                followup_recorded,
+                outcome,
             }
         },
         move |due| {
-            if let Some(target) = followup_for_work.as_ref()
-                && let Err(why) = verify_followup_fileable(target, &luned)
-            {
-                due.pay(Ok(FiledOutcome {
+            let Some(target) = followup else {
+                let filed = match Luned::at(&luned, &on, reach::ANSWER) {
+                    Ok(mut luned) => luned.create_issue(&creation),
+                    Err(why) => Err(Unfiled::Refused(why)),
+                };
+                due.pay(Ok(FilingOutcome::Issue(filed)));
+                return;
+            };
+            if let Err(why) = verify_followup_fileable(&target, &luned) {
+                due.pay(Ok(FilingOutcome::FollowUp {
+                    target,
                     filed: Err(Unfiled::Refused(why)),
-                    followup_recorded: None,
                 }));
                 return;
             }
@@ -412,15 +444,16 @@ pub fn start(
                 Ok(mut luned) => luned.create_issue(&creation),
                 Err(why) => Err(Unfiled::Refused(why)),
             };
-            let followup_recorded = match (followup_for_work.as_ref(), filed.as_ref()) {
-                (Some(target), Ok(filed)) => {
-                    Some(record_followup_filed(target, filed, Some(&luned)))
+            let result = match filed {
+                Ok(filed) => {
+                    let recorded = record_followup_filed(&target, &filed, Some(&luned));
+                    Ok(FiledFollowUp { filed, recorded })
                 }
-                _ => None,
+                Err(unfiled) => Err(unfiled),
             };
-            due.pay(Ok(FiledOutcome {
-                filed,
-                followup_recorded,
+            due.pay(Ok(FilingOutcome::FollowUp {
+                target,
+                filed: result,
             }));
         },
     ))
@@ -2055,7 +2088,6 @@ mod tests {
             source: ReviewSource::Local(std::path::PathBuf::from(
                 "/tmp/reviews/cashubtc/lune/42/1111111111111111111111111111111111111111",
             )),
-            pr: GitHubPullPage::parse("https://github.com/cashubtc/lune/pull/42").unwrap(),
             head_sha: GitOid::parse(&"1".repeat(40)).unwrap(),
             finding_id: FindingId::parse("f2").unwrap(),
         };
