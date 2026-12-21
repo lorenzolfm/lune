@@ -61,7 +61,11 @@ enum Listing {
 
 #[derive(Debug)]
 enum Shown {
-    Listed { work: Work, stale: Option<String> },
+    Listed {
+        work: Work,
+        number_width: usize,
+        stale: Option<String>,
+    },
     Unhosted,
     Unlisted(String),
 }
@@ -103,6 +107,14 @@ enum Named {
 }
 
 #[derive(Debug)]
+struct CachedList {
+    width: usize,
+    top: usize,
+    below: usize,
+    lines: Vec<Line<'static>>,
+}
+
+#[derive(Debug)]
 pub struct Home {
     number: HomeId,
     on: Machine,
@@ -111,6 +123,11 @@ pub struct Home {
     listing: Listing,
     cursor: Option<Item>,
     marked: Marked,
+    list_cache: Option<CachedList>,
+    #[cfg(test)]
+    list_rebuilds: usize,
+    #[cfg(test)]
+    rows_formatted: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -145,6 +162,11 @@ impl Home {
             listing: Listing::Asking,
             cursor: None,
             marked: Marked::default(),
+            list_cache: None,
+            #[cfg(test)]
+            list_rebuilds: 0,
+            #[cfg(test)]
+            rows_formatted: 0,
         }
     }
 
@@ -256,10 +278,23 @@ impl Home {
             }
         };
         let shown = match (listed, last) {
-            (Ok(Listed::Work(work)), _) => Shown::Listed { work, stale: None },
+            (Ok(Listed::Work(work)), _) => {
+                let number_width = number_width(&work);
+                Shown::Listed {
+                    work,
+                    number_width,
+                    stale: None,
+                }
+            }
             (Ok(Listed::Unhosted), _) => Shown::Unhosted,
-            (Err(why), Some(Shown::Listed { work, .. })) => Shown::Listed {
+            (
+                Err(why),
+                Some(Shown::Listed {
+                    work, number_width, ..
+                }),
+            ) => Shown::Listed {
                 work,
+                number_width,
                 stale: Some(why),
             },
             (Err(why), None | Some(Shown::Unhosted | Shown::Unlisted(_))) => Shown::Unlisted(why),
@@ -268,6 +303,7 @@ impl Home {
             shown,
             next: Next::At(now),
         };
+        self.list_cache = None;
         let items = self.items();
         self.marked.retain(|item| items.contains(item));
         let near = was.map_or(0, |was| was.min(items.len().saturating_sub(1)));
@@ -386,7 +422,11 @@ impl Home {
     fn step_up(&mut self) {
         let items = self.items();
         let at = self.at(&items).map_or(0, |at| at.saturating_sub(1));
-        self.cursor = items.get(at).copied();
+        let next = items.get(at).copied();
+        if self.cursor != next {
+            self.cursor = next;
+            self.list_cache = None;
+        }
         self.held_on(&items);
     }
 
@@ -394,7 +434,11 @@ impl Home {
         let items = self.items();
         let last = items.len().saturating_sub(1);
         let at = self.at(&items).map_or(0, |at| (at + 1).min(last));
-        self.cursor = items.get(at).copied();
+        let next = items.get(at).copied();
+        if self.cursor != next {
+            self.cursor = next;
+            self.list_cache = None;
+        }
         self.held_on(&items);
     }
 
@@ -404,6 +448,7 @@ impl Home {
         };
         assert!(self.items().contains(&item), "only a listed item is marked");
         self.marked.toggle(item);
+        self.list_cache = None;
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -524,7 +569,7 @@ impl Home {
         hints
     }
 
-    fn draw_lists(&self, buffer: &mut Buffer, area: Rect) {
+    fn draw_lists(&mut self, buffer: &mut Buffer, area: Rect) {
         let width = usize::from(area.width);
         let dim = Style::new().add_modifier(Modifier::DIM);
         let head = match &self.named {
@@ -541,7 +586,6 @@ impl Home {
             Named::Not { .. } => Line::styled(" …", dim),
         };
         let mut head = vec![head];
-        let (lines, at) = self.list_lines(width);
         if let Listing::Came {
             shown: Shown::Listed {
                 stale: Some(why), ..
@@ -558,43 +602,120 @@ impl Home {
         head.push(Line::default());
         let rows = usize::from(area.height);
         let below = rows.saturating_sub(head.len());
+        let at = self.cursor_line();
         let top = match at {
-            Some(at) if at >= below => at + 1 - below,
+            Some(at) if below > 0 && at >= below => at + 1 - below,
             Some(_) | None => 0,
         };
-        let shown = head
-            .into_iter()
-            .chain(lines.into_iter().skip(top))
-            .take(rows);
-        for (line, y) in shown.zip(area.top()..area.bottom()) {
-            buffer.set_line(area.x, y, &line, area.width);
+        let cache_hit = self.list_cache.as_ref().is_some_and(|cached| {
+            cached.width == width && cached.top == top && cached.below == below
+        });
+        if !cache_hit {
+            #[cfg(test)]
+            let mut formatted = 0;
+            let lines = self.list_lines_window(
+                width,
+                top,
+                below,
+                #[cfg(test)]
+                &mut formatted,
+            );
+            self.list_cache = Some(CachedList {
+                width,
+                top,
+                below,
+                lines,
+            });
+            #[cfg(test)]
+            {
+                self.list_rebuilds += 1;
+                self.rows_formatted += formatted;
+            }
+        }
+        let lines = self
+            .list_cache
+            .as_ref()
+            .map_or(&[][..], |cached| cached.lines.as_slice());
+        for (line, y) in head
+            .iter()
+            .chain(lines.iter())
+            .take(rows)
+            .zip(area.top()..area.bottom())
+        {
+            buffer.set_line(area.x, y, line, area.width);
         }
     }
 
-    fn list_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
+    fn cursor_line(&self) -> Option<usize> {
+        let Listing::Came {
+            shown: Shown::Listed { work, .. },
+            ..
+        } = &self.listing
+        else {
+            return None;
+        };
+        let cursor = self.cursor?;
+        match cursor {
+            Item::Pull(number) => work
+                .pulls()
+                .iter()
+                .position(|pull| pull.number == number)
+                .map(|index| 1 + index),
+            Item::Issue(number) => {
+                let issues_start = 1 + work.pulls().len().max(1) + 2;
+                work.issues()
+                    .open()
+                    .iter()
+                    .position(|issue| issue.number == number)
+                    .map(|index| issues_start + index)
+            }
+        }
+    }
+
+    fn list_lines_window(
+        &self,
+        width: usize,
+        top: usize,
+        below: usize,
+        #[cfg(test)] rows_formatted: &mut usize,
+    ) -> Vec<Line<'static>> {
+        if below == 0 {
+            return Vec::new();
+        }
+        let end = top.saturating_add(below);
         let dim = Style::new().add_modifier(Modifier::DIM);
         let shown = match &self.listing {
-            Listing::Asking => return (vec![Line::styled(format!("   {ASKING}"), dim)], None),
+            Listing::Asking => {
+                return if top == 0 {
+                    vec![Line::styled(format!("   {ASKING}"), dim)]
+                } else {
+                    Vec::new()
+                };
+            }
             Listing::Came { shown, .. } => shown,
         };
-        let work = match shown {
-            Shown::Unhosted => return (menu::wrap(&format!(" {UNHOSTED}"), width, dim), None),
+        let (work, number_width) = match shown {
+            Shown::Unhosted => {
+                return menu::wrap(&format!(" {UNHOSTED}"), width, dim)
+                    .into_iter()
+                    .skip(top)
+                    .take(below)
+                    .collect();
+            }
             Shown::Unlisted(why) => {
                 let said = format!(" gh lists nothing here: {why}");
                 let red = Style::new().fg(moonlight::RED);
-                return (menu::wrap(&said, width, red), None);
+                return menu::wrap(&said, width, red)
+                    .into_iter()
+                    .skip(top)
+                    .take(below)
+                    .collect();
             }
-            Shown::Listed { work, .. } => work,
+            Shown::Listed {
+                work, number_width, ..
+            } => (work, *number_width),
         };
-        let number_width = work
-            .issues()
-            .open()
-            .iter()
-            .map(|it| it.number.width())
-            .chain(work.pulls().iter().map(|it| it.number.width()))
-            .max()
-            .unwrap_or(0);
-        let (mut lines, mut at) = (Vec::new(), None);
+        let mut lines = Vec::with_capacity(below);
         let heading = |title: &str, count: usize, more: bool| {
             let more = if more { "+" } else { "" };
             Line::from(vec![
@@ -605,71 +726,115 @@ impl Home {
                 Span::styled(format!(" · {count}{more}"), dim),
             ])
         };
-        lines.push(heading(
-            "Pull requests",
-            work.pulls().len(),
-            work.more().pulls,
-        ));
-        if work.pulls().is_empty() {
-            lines.push(Line::styled("   no open pull requests", dim));
-        }
-        for pull in work.pulls() {
-            let here = self.cursor == Some(Item::Pull(pull.number));
-            at = at.or(here.then_some(lines.len()));
-            let marked = self.marked.contains(&Item::Pull(pull.number));
-            let plain;
-            let side = if pull.mergeability == Some(Mergeability::Conflicting) {
-                Side::Conflicting {
-                    branch: &pull.branch,
-                    draft: pull.draft,
-                }
-            } else if pull.draft {
-                plain = format!("{}{SIDE_SEPARATOR}draft", pull.branch);
-                Side::Plain(&plain)
-            } else {
-                Side::Plain(pull.branch.as_str())
-            };
-            let pull_label = pull.number.to_string();
-            lines.push(row(
-                width,
-                (here, marked),
-                (&pull_label, number_width),
-                &pull.title,
-                side,
+        if top == 0 {
+            lines.push(heading(
+                "Pull requests",
+                work.pulls().len(),
+                work.more().pulls,
             ));
         }
-        lines.push(Line::default());
+        let pulls = work.pulls();
+        if pulls.is_empty() {
+            if (top..end).contains(&1) {
+                lines.push(Line::styled("   no open pull requests", dim));
+            }
+        } else {
+            let start = top.saturating_sub(1);
+            let stop = end.saturating_sub(1).min(pulls.len());
+            if start < stop {
+                for pull in &pulls[start..stop] {
+                    let here = self.cursor == Some(Item::Pull(pull.number));
+                    let marked = self.marked.contains(&Item::Pull(pull.number));
+                    let plain;
+                    let side = if pull.mergeability == Some(Mergeability::Conflicting) {
+                        Side::Conflicting {
+                            branch: &pull.branch,
+                            draft: pull.draft,
+                        }
+                    } else if pull.draft {
+                        plain = format!("{}{SIDE_SEPARATOR}draft", pull.branch);
+                        Side::Plain(&plain)
+                    } else {
+                        Side::Plain(pull.branch.as_str())
+                    };
+                    let pull_label = pull.number.to_string();
+                    lines.push(row(
+                        width,
+                        (here, marked),
+                        (&pull_label, number_width),
+                        &pull.title,
+                        side,
+                    ));
+                    #[cfg(test)]
+                    {
+                        *rows_formatted += 1;
+                    }
+                }
+            }
+        }
+        let separator_line = 1 + pulls.len().max(1);
+        if (top..end).contains(&separator_line) {
+            lines.push(Line::default());
+        }
+        let issues_heading_line = separator_line + 1;
         let issues = match work.issues() {
             Issues::Open(issues) => issues,
             Issues::Off => {
-                lines.push(Line::styled(
-                    " Issues",
-                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ));
-                lines.push(Line::styled(ISSUES_OFF, dim));
-                return (lines, at);
+                if (top..end).contains(&issues_heading_line) {
+                    lines.push(Line::styled(
+                        " Issues",
+                        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                if (top..end).contains(&(issues_heading_line + 1)) {
+                    lines.push(Line::styled(ISSUES_OFF, dim));
+                }
+                return lines;
             }
         };
-        lines.push(heading("Issues", issues.len(), work.more().issues));
+        if (top..end).contains(&issues_heading_line) {
+            lines.push(heading("Issues", issues.len(), work.more().issues));
+        }
+        let issues_start = issues_heading_line + 1;
         if issues.is_empty() {
-            lines.push(Line::styled("   no open issues", dim));
+            if (top..end).contains(&issues_start) {
+                lines.push(Line::styled("   no open issues", dim));
+            }
+        } else {
+            let start = top.saturating_sub(issues_start);
+            let stop = end.saturating_sub(issues_start).min(issues.len());
+            if start < stop {
+                for issue in &issues[start..stop] {
+                    let here = self.cursor == Some(Item::Issue(issue.number));
+                    let marked = self.marked.contains(&Item::Issue(issue.number));
+                    let side = issue.labels.join(", ");
+                    let issue_label = issue.number.to_string();
+                    lines.push(row(
+                        width,
+                        (here, marked),
+                        (&issue_label, number_width),
+                        &issue.title,
+                        Side::Plain(&side),
+                    ));
+                    #[cfg(test)]
+                    {
+                        *rows_formatted += 1;
+                    }
+                }
+            }
         }
-        for issue in issues {
-            let here = self.cursor == Some(Item::Issue(issue.number));
-            at = at.or(here.then_some(lines.len()));
-            let marked = self.marked.contains(&Item::Issue(issue.number));
-            let side = issue.labels.join(", ");
-            let issue_label = issue.number.to_string();
-            lines.push(row(
-                width,
-                (here, marked),
-                (&issue_label, number_width),
-                &issue.title,
-                Side::Plain(&side),
-            ));
-        }
-        (lines, at)
+        lines
     }
+}
+
+fn number_width(work: &Work) -> usize {
+    work.issues()
+        .open()
+        .iter()
+        .map(|it| it.number.width())
+        .chain(work.pulls().iter().map(|it| it.number.width()))
+        .max()
+        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -1604,6 +1769,358 @@ mod tests {
         assert_eq!(
             home.mouse(event(MouseEventKind::Down(left), copy_x, copy_y)),
             ask::Mouse::Copied(Excerpt::of("Docked reply text.".to_owned()).unwrap())
+        );
+    }
+
+    fn reference_draw_lists(home: &Home, buffer: &mut Buffer, area: Rect) {
+        let width = usize::from(area.width);
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let head_line = match &home.named {
+            Named::As { name, dir, .. } => Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    name.clone(),
+                    Style::new()
+                        .fg(moonlight::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", sidebar::short_cwd(dir.as_str())), dim),
+            ]),
+            Named::Not { .. } => Line::styled(" …", dim),
+        };
+        let mut head = vec![head_line];
+        if let Listing::Came {
+            shown: Shown::Listed {
+                stale: Some(why), ..
+            },
+            ..
+        } = &home.listing
+        {
+            let why = format!(" not listed again: {why}");
+            head.push(Line::styled(
+                sidebar::cut(&why, width),
+                Style::new().fg(moonlight::RED),
+            ));
+        }
+        head.push(Line::default());
+
+        let (lines, at) = reference_list_lines(home, width);
+        let rows = usize::from(area.height);
+        let below = rows.saturating_sub(head.len());
+        let top = match at {
+            Some(at) if at >= below => at + 1 - below,
+            Some(_) | None => 0,
+        };
+        let shown = head
+            .into_iter()
+            .chain(lines.into_iter().skip(top))
+            .take(rows);
+        for (line, y) in shown.zip(area.top()..area.bottom()) {
+            buffer.set_line(area.x, y, &line, area.width);
+        }
+    }
+
+    fn reference_list_lines(home: &Home, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let shown = match &home.listing {
+            Listing::Asking => return (vec![Line::styled(format!("   {ASKING}"), dim)], None),
+            Listing::Came { shown, .. } => shown,
+        };
+        let work = match shown {
+            Shown::Unhosted => return (menu::wrap(&format!(" {UNHOSTED}"), width, dim), None),
+            Shown::Unlisted(why) => {
+                let said = format!(" gh lists nothing here: {why}");
+                let red = Style::new().fg(moonlight::RED);
+                return (menu::wrap(&said, width, red), None);
+            }
+            Shown::Listed { work, .. } => work,
+        };
+        let width_num = work
+            .issues()
+            .open()
+            .iter()
+            .map(|it| it.number.width())
+            .chain(work.pulls().iter().map(|it| it.number.width()))
+            .max()
+            .unwrap_or(0);
+        let (mut lines, mut at) = (Vec::new(), None);
+        let heading = |title: &str, count: usize, more: bool| {
+            let more = if more { "+" } else { "" };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {title}"),
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" · {count}{more}"), dim),
+            ])
+        };
+        lines.push(heading(
+            "Pull requests",
+            work.pulls().len(),
+            work.more().pulls,
+        ));
+        if work.pulls().is_empty() {
+            lines.push(Line::styled("   no open pull requests", dim));
+        }
+        for pull in work.pulls() {
+            let here = home.cursor == Some(Item::Pull(pull.number));
+            at = at.or(here.then_some(lines.len()));
+            let marked = home.marked.contains(&Item::Pull(pull.number));
+            let plain;
+            let side = if pull.mergeability == Some(Mergeability::Conflicting) {
+                Side::Conflicting {
+                    branch: &pull.branch,
+                    draft: pull.draft,
+                }
+            } else if pull.draft {
+                plain = format!("{}{SIDE_SEPARATOR}draft", pull.branch);
+                Side::Plain(&plain)
+            } else {
+                Side::Plain(pull.branch.as_str())
+            };
+            let pull_label = pull.number.to_string();
+            lines.push(row(
+                width,
+                (here, marked),
+                (&pull_label, width_num),
+                &pull.title,
+                side,
+            ));
+        }
+        lines.push(Line::default());
+        let issues = match work.issues() {
+            Issues::Open(issues) => issues,
+            Issues::Off => {
+                lines.push(Line::styled(
+                    " Issues",
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::styled(ISSUES_OFF, dim));
+                return (lines, at);
+            }
+        };
+        lines.push(heading("Issues", issues.len(), work.more().issues));
+        if issues.is_empty() {
+            lines.push(Line::styled("   no open issues", dim));
+        }
+        for issue in issues {
+            let here = home.cursor == Some(Item::Issue(issue.number));
+            at = at.or(here.then_some(lines.len()));
+            let marked = home.marked.contains(&Item::Issue(issue.number));
+            let side = issue.labels.join(", ");
+            let issue_label = issue.number.to_string();
+            lines.push(row(
+                width,
+                (here, marked),
+                (&issue_label, width_num),
+                &issue.title,
+                Side::Plain(&side),
+            ));
+        }
+        (lines, at)
+    }
+
+    fn assert_lists_match_reference(home: &mut Home, area: Rect) {
+        let mut actual = Buffer::empty(area);
+        let mut expected = Buffer::empty(area);
+        home.draw_lists(&mut actual, area);
+        reference_draw_lists(home, &mut expected, area);
+        assert_eq!(actual, expected, "mismatch for area {area:?}");
+    }
+
+    fn full_work() -> Listed {
+        let issues: Vec<Issue> = (1..=50)
+            .map(|at| Issue {
+                number: issue_num(1000 + at),
+                title: format!("Issue title number {at} with enough text to wrap or truncate"),
+                labels: vec!["bug".to_owned(), "priority-high".to_owned()],
+            })
+            .collect();
+        let pulls: Vec<Pull> = (1..=50)
+            .map(|at| Pull {
+                number: pull_num(2000 + at),
+                title: format!("Pull request title {at} touching home list rendering"),
+                draft: at % 3 == 0,
+                branch: said(&format!("feature/branch-{at}")),
+                author: None,
+                mergeability: (at % 5 == 0).then_some(Mergeability::Conflicting),
+            })
+            .collect();
+        Listed::Work(Work::new(Issues::Open(issues), pulls, More::default()).unwrap())
+    }
+
+    #[test]
+    fn windowed_lists_match_reference_across_scrolling_marking_and_states() {
+        let (mut home, now) = (home(), Instant::now());
+        let area = Rect::new(0, 0, 60, 14);
+        assert_lists_match_reference(&mut home, area);
+        for tiny_height in 0..=4 {
+            assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, tiny_height));
+        }
+
+        home.listed(Ok(full_work()), now);
+        for step in 0..105 {
+            if step % 11 == 0 {
+                press(&mut home, KeyCode::Tab);
+            } else {
+                press(&mut home, KeyCode::Down);
+            }
+            assert_lists_match_reference(&mut home, area);
+        }
+        for _ in 0..105 {
+            press(&mut home, KeyCode::Up);
+            assert_lists_match_reference(&mut home, area);
+        }
+        for tiny_height in 0..=4 {
+            assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, tiny_height));
+        }
+
+        home.relist(now + AGAIN);
+        home.listed(Err("network timeout".to_owned()), now + AGAIN);
+        assert_lists_match_reference(&mut home, area);
+        for tiny_height in 0..=4 {
+            assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, tiny_height));
+        }
+
+        home.relist(now + AGAIN * 2);
+        home.listed(Ok(work(&[], &[])), now + AGAIN * 2);
+        assert_lists_match_reference(&mut home, area);
+
+        home.relist(now + AGAIN * 3);
+        let only_issues: [(u32, &str, &[&str]); 2] = [
+            (7, "Short number", &["docs"]),
+            (10000, "Wide number", &["bug"]),
+        ];
+        home.listed(Ok(work(&only_issues, &[])), now + AGAIN * 3);
+        assert_lists_match_reference(&mut home, area);
+        press(&mut home, KeyCode::Down);
+        assert_lists_match_reference(&mut home, area);
+
+        home.relist(now + AGAIN * 4);
+        let pulls = vec![Pull {
+            number: pull_num(42),
+            title: "Only PR".to_owned(),
+            draft: false,
+            branch: said("main-fix"),
+            author: None,
+            mergeability: None,
+        }];
+        home.listed(
+            Ok(Listed::Work(
+                Work::new(Issues::Off, pulls, More::default()).unwrap(),
+            )),
+            now + AGAIN * 4,
+        );
+        assert_lists_match_reference(&mut home, area);
+
+        home.relist(now + AGAIN * 5);
+        home.listed(
+            Ok(Listed::Work(
+                Work::new(Issues::Off, Vec::new(), More::default()).unwrap(),
+            )),
+            now + AGAIN * 5,
+        );
+        assert_lists_match_reference(&mut home, area);
+
+        home.relist(now + AGAIN * 6);
+        home.listed(Ok(Listed::Unhosted), now + AGAIN * 6);
+        assert_lists_match_reference(&mut home, area);
+
+        home.relist(now + AGAIN * 7);
+        home.listed(Err("gh missing".to_owned()), now + AGAIN * 7);
+        assert_lists_match_reference(&mut home, area);
+    }
+
+    #[test]
+    fn list_cache_hits_on_unchanged_redraws_and_invalidates_on_mutations_and_resize() {
+        let (mut home, now) = (home(), Instant::now());
+        home.listed(Ok(full_work()), now);
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buffer = Buffer::empty(area);
+
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        assert_eq!(home.list_rebuilds, 1);
+        let first_rows = home.rows_formatted;
+        assert!(first_rows > 0 && first_rows < 24, "formatted {first_rows}");
+
+        for _ in 0..10 {
+            home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        }
+        assert_eq!(home.list_rebuilds, 1);
+        assert_eq!(home.rows_formatted, first_rows);
+
+        press(&mut home, KeyCode::Up);
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            home.list_rebuilds, 1,
+            "clamped step_up does not invalidate cache"
+        );
+
+        press(&mut home, KeyCode::Down);
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        assert_eq!(home.list_rebuilds, 2);
+
+        press(&mut home, KeyCode::Up);
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        assert_eq!(home.list_rebuilds, 3);
+
+        home.mark();
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        assert_eq!(home.list_rebuilds, 4);
+
+        let wider = Rect::new(0, 0, 80, 24);
+        let mut wider_buf = Buffer::empty(wider);
+        home.draw(&mut wider_buf, wider, Focus::Insert, SystemTime::UNIX_EPOCH);
+        assert_eq!(home.list_rebuilds, 5);
+
+        let taller = Rect::new(0, 0, 80, 30);
+        let mut taller_buf = Buffer::empty(taller);
+        home.draw(
+            &mut taller_buf,
+            taller,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(home.list_rebuilds, 6);
+
+        home.relist(now + AGAIN);
+        home.listed(Err("stale".to_owned()), now + AGAIN);
+        home.draw(
+            &mut taller_buf,
+            taller,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(home.list_rebuilds, 7);
+
+        home.relist(now + AGAIN * 2);
+        home.listed(Ok(full_work()), now + AGAIN * 2);
+        home.draw(
+            &mut taller_buf,
+            taller,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(home.list_rebuilds, 8);
+    }
+
+    #[test]
+    fn redraw_1000_frames_of_full_home_at_60x24() {
+        let (mut home, now) = (home(), Instant::now());
+        home.listed(Ok(full_work()), now);
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buffer = Buffer::empty(area);
+        let started = Instant::now();
+        for _ in 0..1000 {
+            home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(home.list_rebuilds, 1);
+        assert_eq!(home.rows_formatted, 17);
+        assert_eq!(buffer[(1, 0)].symbol(), "l");
+        eprintln!(
+            "redraw_1000_frames_of_full_home_at_60x24: elapsed={elapsed:?} rebuilds={} rows_formatted={}",
+            home.list_rebuilds, home.rows_formatted
         );
     }
 }
