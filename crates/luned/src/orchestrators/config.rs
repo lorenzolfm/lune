@@ -1,15 +1,14 @@
-use std::env;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use lune_domain::projects::Dir;
-use rustix::fs::{Mode, OFlags};
 use toml::Value;
 
 use crate::answers::ANSWER_BYTES_MAX;
+use crate::config_file::{OwnerPolicy, read_bounded_file, read_config_file};
 use crate::state;
 
 pub const PASS_SECS_DEFAULT: u64 = 600;
@@ -32,8 +31,6 @@ pub const SKILL: &str = include_str!("../../../../skills/lune-orchestrator/SKILL
 
 const SKILL_NAME: &str = "lune-orchestrator";
 
-const CONFIG_BYTES_MAX: usize = 1024 * 1024;
-
 const CONFIG_KEYS_MAX: usize = 64;
 
 const CONFIG_WARNINGS_MAX: usize = 16;
@@ -43,7 +40,6 @@ const ORCHESTRATORS_KEYS: [&str; 1] = ["pass_secs"];
 const _: () = assert!(PASS_SECS_MIN > 0);
 const _: () = assert!(PASS_SECS_DEFAULT >= PASS_SECS_MIN);
 const _: () = assert!(PASS_SECS_DEFAULT <= PASS_SECS_MAX);
-const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(CONFIG_KEYS_MAX > 0);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 const _: () = assert!(!PASS_PROMPT.is_empty() && PASS_PROMPT.len() < ANSWER_BYTES_MAX);
@@ -152,24 +148,14 @@ impl CachedConfig {
     }
 }
 
-fn config_root() -> Option<PathBuf> {
-    let abs = |name: &str| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let dir = abs("XDG_CONFIG_HOME").or_else(|| abs("HOME").map(|home| home.join(".config")))?;
-    Some(dir.join("lune"))
-}
-
 #[must_use]
 pub fn config_path() -> Option<PathBuf> {
-    Some(config_root()?.join("config.toml"))
+    crate::config_file::config_path()
 }
 
 #[must_use]
 pub fn orchestrators_dir() -> Option<PathBuf> {
-    Some(config_root()?.join(ORCHESTRATORS_DIR))
+    Some(crate::config_file::config_root()?.join(ORCHESTRATORS_DIR))
 }
 
 pub fn main_folder() -> Result<Dir, String> {
@@ -224,12 +210,12 @@ pub fn load() -> OrchestratorConfig {
 
 #[must_use]
 pub fn load_from(path: &Path) -> OrchestratorConfig {
-    match read_owned_file(path, CONFIG_BYTES_MAX) {
+    match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(text)) => parse_toml(&text),
         Ok(None) => OrchestratorConfig::default(),
-        Err(why) => OrchestratorConfig {
+        Err(error) => OrchestratorConfig {
             pass_secs: PassSecs::DEFAULT,
-            warnings: vec![why],
+            warnings: vec![error.format_with_path(path)],
         },
     }
 }
@@ -389,47 +375,8 @@ fn safe_filename_stem(stem: &str) -> bool {
 }
 
 fn read_brief_file(path: &Path) -> Result<Option<String>, String> {
-    read_owned_file(path, ANSWER_BYTES_MAX)
-}
-
-fn read_owned_file(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
-    assert!(bytes_max > 0);
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    let file = File::from(fd);
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let uid = rustix::process::getuid().as_raw();
-    let owner = meta.uid();
-    if owner != uid && owner != 0 {
-        return Err(format!(
-            "{} is owned by uid {owner}, not {uid}",
-            path.display()
-        ));
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!("{} is writable by group or others", path.display()));
-    }
-    let limit = u64::try_from(bytes_max).expect("bytes_max fits u64") + 1;
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > bytes_max {
-        return Err(format!("{} exceeds {bytes_max} bytes", path.display()));
-    }
-    assert!(bytes.len() <= bytes_max);
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| format!("{} is not UTF-8", path.display()))
+    read_bounded_file(path, OwnerPolicy::CurrentUserOrRoot, ANSWER_BYTES_MAX)
+        .map_err(|error| error.format_with_path(path))
 }
 
 #[cfg(test)]
@@ -551,5 +498,24 @@ mod tests {
         assert_eq!(cfg.pass_secs, PassSecs::DEFAULT);
         assert_eq!(cfg.warnings.len(), 1);
         assert!(cfg.warnings[0].contains("writable by group or others"));
+    }
+
+    #[test]
+    fn rejects_oversized_brief_file_at_answer_bytes_max() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("lune.md");
+        fs::write(&brief, vec![b'a'; ANSWER_BYTES_MAX + 1]).unwrap();
+        fs::set_permissions(&brief, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = brief_in(
+            dir.path(),
+            &BriefTarget::Project("lune".to_owned()),
+            &skilled_at(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!("{} exceeds {ANSWER_BYTES_MAX} bytes", brief.display())
+        );
     }
 }
