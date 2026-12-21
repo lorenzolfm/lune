@@ -6,6 +6,7 @@ struct MachineView: View {
     @Environment(SensoryBus.self) private var sensory
     @State private var typed = ""
     @State private var refused: String?
+    @State private var confirmation: DestructiveConfirmation?
 
     var body: some View {
         MoonList {
@@ -51,8 +52,7 @@ struct MachineView: View {
                                 }
                                 .disabled(luned.reaches.last?.id == reach.id)
                                 Button("Remove", systemImage: "trash", role: .destructive) {
-                                    luned.remove(reach.host)
-                                    sensory.fire(.warning)
+                                    confirmRemove([reach.host])
                                 }
                             } label: {
                                 Image(systemName: "ellipsis.circle")
@@ -63,13 +63,10 @@ struct MachineView: View {
                         }
                     }
                     .onDelete { offsets in
-                        let hosts = offsets.map { luned.hosts[$0] }
-                        for host in hosts {
-                            luned.remove(host)
+                        let hosts = offsets.compactMap {
+                            luned.reaches.indices.contains($0) ? luned.reaches[$0].host : nil
                         }
-                        if !hosts.isEmpty {
-                            sensory.fire(.warning)
-                        }
+                        confirmRemove(hosts)
                     }
                     .onMove { moved, before in
                         var hosts = luned.hosts
@@ -86,7 +83,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    ErrorNotice(refused)
+                    ErrorNotice(refused, dismiss: { self.refused = nil })
                 }
             } header: {
                 Text("Add a machine")
@@ -96,12 +93,37 @@ struct MachineView: View {
                 )
             }
         }
+        .scrollDismissesKeyboard(.immediately)
+        .onChange(of: typed) { _, _ in
+            refused = nil
+        }
         .refreshable { await luned.refresh() }
         .navigationTitle("Machines")
         .toolbar {
             if !luned.reaches.isEmpty {
                 EditButton()
             }
+        }
+        .destructiveConfirmation($confirmation)
+    }
+
+    private func confirmRemove(_ hosts: [String]) {
+        guard !hosts.isEmpty else { return }
+        let removesLast = Set(luned.hosts).subtracting(hosts).isEmpty
+        confirmation = DestructiveConfirmation.removeMachine(hosts, removesLast: removesLast) {
+            removeHosts(hosts)
+        }
+    }
+
+    private func removeHosts(_ hosts: [String]) {
+        var present = Set(luned.hosts)
+        var removedAny = false
+        for host in hosts where present.remove(host) != nil {
+            luned.remove(host)
+            removedAny = true
+        }
+        if removedAny {
+            sensory.fire(.warning)
         }
     }
 

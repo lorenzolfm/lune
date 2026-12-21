@@ -32,6 +32,36 @@ struct DestructiveConfirmation {
             action: action
         )
     }
+
+    static func removeMachine(
+        _ hosts: [String],
+        removesLast: Bool,
+        action: @escaping () -> Void
+    ) -> Self {
+        precondition(!hosts.isEmpty)
+        let title: String
+        let actionTitle: String
+        let stopWatching: String
+        if hosts.count == 1, let host = hosts.first {
+            title = "Remove \(host)?"
+            actionTitle = "Remove machine"
+            stopWatching = "Lune will stop watching \(host)."
+        } else {
+            title = "Remove \(hosts.count) machines?"
+            actionTitle = "Remove \(hosts.count) machines"
+            stopWatching = "Lune will stop watching \(hosts.joined(separator: ", "))."
+        }
+        let consequence =
+            removesLast
+            ? "Removing the last watched machine resets your tabs and clears chat history."
+            : "You can add \(hosts.count == 1 ? "it" : "them") again later."
+        return Self(
+            title: title,
+            actionTitle: actionTitle,
+            message: "\(stopWatching) \(consequence)",
+            action: action
+        )
+    }
 }
 
 struct ActionFailure: Equatable {

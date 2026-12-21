@@ -20,6 +20,7 @@ struct TreeView: View {
 private struct MachineSection: View {
     let machine: Machine
     @Binding var failed: ActionFailure?
+    @Environment(Luned.self) private var luned
 
     var body: some View {
         Section {
@@ -70,7 +71,7 @@ private struct MachineSection: View {
                     }
                 }
             case .unkept(let why):
-                Text(why).foregroundStyle(Palette.mute)
+                ErrorNotice(why, retry: { Task { await luned.refresh() } })
             case .untold:
                 if machine.reached.isReached {
                     ContentUnavailableView(
