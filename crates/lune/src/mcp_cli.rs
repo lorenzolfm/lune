@@ -445,7 +445,7 @@ mod tests {
             &mut err,
         )
         .unwrap();
-        assert!(err.is_empty());
+        assert_eq!(err, b"");
 
         out.clear();
         execute(

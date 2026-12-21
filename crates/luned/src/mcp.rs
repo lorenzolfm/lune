@@ -1527,7 +1527,7 @@ env = { GITHUB_ORG = "lorenzolfm" }
         assert_eq!(global_names, vec!["github", "linear"]);
 
         let global_pi = parsed.registry.resolve_for_harness(Harness::Pi, None);
-        assert!(global_pi.is_empty());
+        assert_eq!(global_pi, Vec::new());
 
         let lune_claude = parsed
             .registry
@@ -1609,7 +1609,7 @@ url = "https://mcp.linear.app/mcp"
 headers = { Authorization = "Bearer ${LIN_TOKEN}" }
 "#,
         );
-        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.warnings, Vec::<String>::new());
         let dir = tempfile::tempdir().unwrap();
         let lookup = |name: &str| match name {
             "REPO" => Some("lorenzolfm/lune".to_owned()),
@@ -1723,11 +1723,11 @@ headers = { Authorization = "Bearer ${LIN_TOKEN}" }
         let disabled = toggle_server(&path, "demo", Some("lune"), Some(false)).unwrap();
         assert!(!disabled);
         let loaded = load_from(&path);
-        assert!(
+        assert_eq!(
             loaded
                 .registry
-                .resolve_for_harness(Harness::ClaudeCode, Some("lune"))
-                .is_empty()
+                .resolve_for_harness(Harness::ClaudeCode, Some("lune")),
+            Vec::new()
         );
         assert_eq!(
             loaded
