@@ -22197,7 +22197,7 @@ mod tests {
             " v f  Voice: Read faster",
             " v l  Voice: Read slower",
             " v n  Voice: Normal reading speed",
-            " Alt r           Hold to dictate (Normal, Insert)",
+            " Alt r           Voice: Dictate (Normal, Insert)",
             " Ctrl u  Half-page up",
             " Ctrl d  Half-page down",
             " v       Visual select by character",

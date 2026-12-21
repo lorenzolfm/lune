@@ -2211,6 +2211,7 @@ pub struct Context {
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
     hands_free: bool,
+    can_dictate: bool,
     pane_layout: PaneLayout,
 }
 
@@ -2495,6 +2496,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
         }
     }
@@ -2508,6 +2510,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
         }
     }
@@ -2529,6 +2532,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
         }
     }
@@ -2552,6 +2556,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
         }
     }
@@ -2577,6 +2582,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
         }
     }
@@ -2602,6 +2608,7 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
         }
     }
@@ -2609,6 +2616,12 @@ impl Context {
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
         self.hands_free = hands_free;
+        self
+    }
+
+    #[must_use]
+    pub fn with_dictation_target(mut self, can_dictate: bool) -> Context {
+        self.can_dictate = can_dictate;
         self
     }
 
@@ -3149,6 +3162,12 @@ impl Context {
             | Action::NormalSpeed => {
                 Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
             }
+            Action::Dictate => {
+                if !self.can_dictate {
+                    return None;
+                }
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
             Action::ShowTabs => {
                 if self.arranged().is_none_or(|it| it.is(Arranged::Tabs)) {
                     return None;
@@ -3222,8 +3241,7 @@ impl Context {
             | Action::NormalMode
             | Action::LockMode
             | Action::Menu
-            | Action::Palette
-            | Action::Dictate => return None,
+            | Action::Palette => return None,
         };
         Some(offer)
     }
@@ -7392,7 +7410,7 @@ impl AllKeys {
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
             chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
-            chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
+            chord_row(crate::dictation::KEY, "Voice: Dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
         let visual = named(&VISUAL_KEYS);
@@ -8668,6 +8686,7 @@ mod tests {
         let contexts = [
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
+            own_view().with_dictation_target(true),
             view_row(),
             agent_view,
             sleeping_view,
@@ -13225,6 +13244,32 @@ mod tests {
             Done::PruneOvernightQueues {
                 machines: vec![Machine::Local, remote],
             }
+        );
+    }
+
+    #[test]
+    fn dictate_is_offered_in_voice_menu_only_when_a_dictation_target_exists() {
+        let without_target = view_row();
+        assert!(without_target.offer(Action::Dictate).is_none());
+        let (menu, _) = stays(opened(without_target, Some('v')));
+        let hidden = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(
+            !hidden.iter().any(|line| line.contains(" d  Dictate")),
+            "{hidden:?}"
+        );
+
+        let context = view_row().with_dictation_target(true);
+        assert_eq!(context.action_label(Action::Dictate), "Dictate");
+        let (menu, wants) = stays(opened(context, Some('v')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        let lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(
+            lines.iter().any(|line| line.contains(" d  Dictate")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            closed(menu.key(&char('d'))),
+            Done::Shortcut(Shortcut::Dictate)
         );
     }
 }
