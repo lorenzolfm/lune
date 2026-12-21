@@ -865,19 +865,25 @@ impl Briefing {
                 let footer = [Line::default(), menu::keys_line(inner, keys)];
                 let lines_room = room.saturating_sub(footer.len());
                 let key = WrittenLayoutKey { inner, lines_room };
-                if layout.as_ref().is_none_or(|cached| cached.key != key) {
-                    let (text, style) = match said {
-                        Ok(said) => (said.as_str(), Style::new()),
-                        Err(why) => (why.as_str(), Style::new().fg(moonlight::RED)),
-                    };
-                    let lines = bounded_paragraphs(text, inner, style, lines_room, dim);
-                    *layout = Some(WrittenLayout { key, lines });
-                    #[cfg(test)]
-                    {
-                        self.stats.wraps += 1;
+                let cached = match layout {
+                    Some(cached) if cached.key == key => cached,
+                    slot => {
+                        let (text, style) = match said {
+                            Ok(said) => (said.as_str(), Style::new()),
+                            Err(why) => (why.as_str(), Style::new().fg(moonlight::RED)),
+                        };
+                        let lines = bounded_paragraphs(text, inner, style, lines_room, dim);
+                        #[cfg(test)]
+                        {
+                            self.stats.wraps += 1;
+                        }
+                        slot.insert(WrittenLayout { key, lines })
                     }
-                }
-                let cached = layout.as_ref().expect("written layout was just populated");
+                };
+                assert!(
+                    cached.lines.len() <= lines_room,
+                    "cached written brief fits within lines_room"
+                );
                 let at = at.as_ref().map(|at| format!("at {at}"));
                 box_room.draw(
                     buffer,
@@ -975,6 +981,14 @@ pub fn boxed(
     Some(BoxRoom::of(over)?.draw(buffer, title, right, lines))
 }
 
+fn clean_paragraph_line(line: &str) -> String {
+    let cleaned: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.trim_end().to_owned()
+}
+
 fn bounded_paragraphs(
     text: &str,
     width: usize,
@@ -992,16 +1006,12 @@ fn bounded_paragraphs(
             truncated = true;
             break;
         }
-        let line: String = line
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let line = line.trim_end();
+        let line = clean_paragraph_line(line);
         if line.is_empty() {
             lines.push(Line::default());
         } else {
             lines.extend(
-                menu::wrap_joined(line, width, style)
+                menu::wrap_joined(&line, width, style)
                     .into_iter()
                     .map(|(line, _)| line),
             );
@@ -1015,6 +1025,11 @@ fn bounded_paragraphs(
         let kept = lines_room.saturating_sub(1);
         lines.truncate(kept);
         lines.push(Line::styled(" …", ellipsis_style));
+        assert_eq!(
+            lines.len(),
+            lines_room,
+            "truncated brief fills lines_room with its ellipsis"
+        );
     }
     assert!(
         lines.len() <= lines_room,
@@ -1037,15 +1052,11 @@ pub fn paragraphs_joined(
 ) -> Vec<(Line<'static>, Option<Join>)> {
     let mut lines = Vec::new();
     for line in text.lines() {
-        let line: String = line
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let line = line.trim_end();
+        let line = clean_paragraph_line(line);
         if line.is_empty() {
             lines.push((Line::default(), None));
         } else {
-            lines.extend(menu::wrap_joined(line, width, style));
+            lines.extend(menu::wrap_joined(&line, width, style));
         }
     }
     assert!(
@@ -1993,7 +2004,7 @@ Its transcript is unknown: its harness names none for it.
             "a very long single line that wraps into many terminal rows when the inner width is small enough to split every word",
         ];
         for text in samples {
-            for width in [10, 24, 60] {
+            for width in [0, 1, 10, 24, 60] {
                 for lines_room in 0..=6 {
                     let mut expected = paragraphs(text, width, style);
                     if expected.len() > lines_room {
