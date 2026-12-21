@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -40,8 +39,8 @@ use crate::review_findings::{
     COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, DraftEditor,
     DraftPurpose, EditorOutcome, FindingsUnavailableReason, LoadOutcome, LoadedFindings,
     LocalDraft, ReviewMutation, ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin,
-    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display, short_sha,
-    tag_color, wrap_box_text,
+    ReviewSource, WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display,
+    short_sha, tag_color, wrap_box_text,
 };
 use crate::sidebar::{self, ACCENT};
 
@@ -177,9 +176,9 @@ pub enum ReviewAction {
     },
     FileFollowUp {
         pr: Option<lune_protocol::github::GitHubPullPage>,
-        review_dir: PathBuf,
+        source: ReviewSource,
         head_sha: GitOid,
-        finding_id: FindingId,
+        finding: Box<ReviewFinding>,
     },
     SendComments(CommentBatch),
     Jump(crate::dashboard::Jump),
@@ -255,7 +254,7 @@ enum FindingsState {
     Absent,
     Loaded(Box<LoadedFindingsState>),
     Failed {
-        dir: PathBuf,
+        source: ReviewSource,
         head_oid: GitOid,
         error: String,
     },
@@ -510,10 +509,15 @@ impl ReviewPane {
     }
 
     #[must_use]
-    pub fn needs_findings_sync(&self, dir: &Path, expected_head: &GitOid, force: bool) -> bool {
+    pub fn needs_findings_sync(
+        &self,
+        source: &ReviewSource,
+        expected_head: &GitOid,
+        force: bool,
+    ) -> bool {
         if let FindingsState::Loaded(state) = &self.findings
             && state.editor.is_some()
-            && state.loaded.dir == dir
+            && state.loaded.source == *source
             && state.loaded.report.head_sha() == expected_head
         {
             return false;
@@ -521,16 +525,16 @@ impl ReviewPane {
         if !force {
             match &self.findings {
                 FindingsState::Loaded(state)
-                    if state.loaded.dir == dir
+                    if state.loaded.source == *source
                         && state.loaded.report.head_sha() == expected_head =>
                 {
                     return false;
                 }
                 FindingsState::Failed {
-                    dir: cached_dir,
+                    source: cached_source,
                     head_oid,
                     ..
-                } if cached_dir == dir && head_oid == expected_head => {
+                } if cached_source == source && head_oid == expected_head => {
                     return false;
                 }
                 FindingsState::Unavailable(_)
@@ -545,15 +549,15 @@ impl ReviewPane {
     #[must_use]
     pub fn apply_findings_sync(
         &mut self,
-        dir: PathBuf,
+        source: ReviewSource,
         expected_head: GitOid,
         outcome: LoadOutcome,
         force: bool,
     ) -> bool {
-        if !self.needs_findings_sync(&dir, &expected_head, force) {
+        if !self.needs_findings_sync(&source, &expected_head, force) {
             return false;
         }
-        self.apply_findings_outcome(dir, expected_head, outcome)
+        self.apply_findings_outcome(source, expected_head, outcome)
     }
 
     pub fn apply_mutation_result(
@@ -564,7 +568,7 @@ impl ReviewPane {
         let matches_loaded = matches!(
             &self.findings,
             FindingsState::Loaded(state)
-                if state.loaded.dir == mutation.dir
+                if state.loaded.source == mutation.source
                     && *state.loaded.report.head_sha() == mutation.head_sha
         );
         if !matches_loaded {
@@ -587,6 +591,17 @@ impl ReviewPane {
                 latest_report,
                 latest_summary,
             }) => {
+                let (editor_msg, notice_msg) = if mutation.source.is_remote() {
+                    (
+                        "review findings changed on the remote machine and were reloaded; press Ctrl+S again to apply your draft",
+                        "review findings changed on the remote machine; reloaded latest findings",
+                    )
+                } else {
+                    (
+                        "review.json changed on disk and was reloaded; press Ctrl+S again to apply your draft",
+                        "review.json changed on disk; reloaded latest findings",
+                    )
+                };
                 if let FindingsState::Loaded(state) = &mut self.findings {
                     state.loaded.report = latest_report;
                     state.loaded.pr_summary = latest_summary;
@@ -600,10 +615,7 @@ impl ReviewPane {
                     if let Some(mut editor) = mutation.recovery_editor.clone()
                         && state.editor.is_none()
                     {
-                        editor.error = Some(
-                            "review.json changed on disk and was reloaded; press Ctrl+S again to apply your draft"
-                                .to_owned(),
-                        );
+                        editor.error = Some(editor_msg.to_owned());
                         state.editor = Some(*editor);
                     }
                 }
@@ -612,10 +624,7 @@ impl ReviewPane {
                     let (_, diff_area, _) = self.sync_geometry(self.last_area);
                     self.keep_display_visible(diff_area, None);
                 }
-                (
-                    true,
-                    Some("review.json changed on disk; reloaded latest findings".to_owned()),
-                )
+                (true, Some(notice_msg.to_owned()))
             }
             Err(why) => {
                 if let Some(mut editor) = mutation.recovery_editor.clone()
@@ -632,14 +641,14 @@ impl ReviewPane {
 
     pub fn apply_external_update(
         &mut self,
-        dir: &Path,
+        source: &ReviewSource,
         report: &ReviewReport,
         pr_summary: Option<&String>,
     ) -> bool {
         let FindingsState::Loaded(state) = &mut self.findings else {
             return false;
         };
-        if state.loaded.dir != dir || state.loaded.report.head_sha() != report.head_sha() {
+        if state.loaded.source != *source || state.loaded.report.head_sha() != report.head_sha() {
             return false;
         }
         if state.loaded.report == *report && state.loaded.pr_summary.as_ref() == pr_summary {
@@ -660,6 +669,11 @@ impl ReviewPane {
 
     #[must_use]
     pub fn set_findings_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
+        if let FindingsState::Loaded(state) = &self.findings
+            && state.editor.is_some()
+        {
+            return false;
+        }
         if matches!(&self.findings, FindingsState::Unavailable(current) if *current == reason) {
             return false;
         }
@@ -670,13 +684,21 @@ impl ReviewPane {
     }
 
     #[must_use]
+    pub fn set_findings_loading_if_unloaded(&mut self) -> bool {
+        if matches!(&self.findings, FindingsState::Loaded(_)) {
+            return false;
+        }
+        self.set_findings_unavailable(FindingsUnavailableReason::Loading)
+    }
+
+    #[must_use]
     pub fn clear_findings(&mut self) -> bool {
         self.set_findings_unavailable(FindingsUnavailableReason::NoReviewYet)
     }
 
     fn apply_findings_outcome(
         &mut self,
-        dir: PathBuf,
+        source: ReviewSource,
         head_oid: GitOid,
         outcome: LoadOutcome,
     ) -> bool {
@@ -700,7 +722,7 @@ impl ReviewPane {
             }
             LoadOutcome::Failed { error } => {
                 self.findings = FindingsState::Failed {
-                    dir,
+                    source,
                     head_oid,
                     error,
                 };
@@ -1156,7 +1178,7 @@ impl ReviewPane {
                 };
                 ReviewAction::MutateFindings(Box::new(ReviewMutation {
                     origin: ReviewMutationOrigin::ReviewPane,
-                    dir: state.loaded.dir.clone(),
+                    source: state.loaded.source.clone(),
                     head_sha: state.loaded.report.head_sha().clone(),
                     expected_revision: state.loaded.report.revision(),
                     op,
@@ -1201,7 +1223,7 @@ impl ReviewPane {
         }
         ReviewAction::MutateFindings(Box::new(ReviewMutation {
             origin: ReviewMutationOrigin::ReviewPane,
-            dir: state.loaded.dir.clone(),
+            source: state.loaded.source.clone(),
             head_sha: state.loaded.report.head_sha().clone(),
             expected_revision: state.loaded.report.revision(),
             op: ReviewMutationOp::ToggleFindingPicked { id },
@@ -1286,15 +1308,15 @@ impl ReviewPane {
         };
         state.selected_finding = Some(id.clone());
         let finding = match state.loaded.report.check_finding_fileable(&id) {
-            Ok(finding) => finding,
+            Ok(finding) => finding.clone(),
             Err(lune_domain::reviews::FollowUpBlocked::NotFound) => return ReviewAction::None,
             Err(blocked) => return ReviewAction::Notice(blocked.message(&id)),
         };
         ReviewAction::FileFollowUp {
             pr: None,
-            review_dir: state.loaded.dir.clone(),
+            source: state.loaded.source.clone(),
             head_sha: state.loaded.report.head_sha().clone(),
-            finding_id: finding.id().clone(),
+            finding: Box::new(finding),
         }
     }
 
@@ -1825,10 +1847,14 @@ impl ReviewPane {
                 Some((format!(" review.json error: {error}"), moonlight::RED))
             }
             FindingsState::Unavailable(reason) => reason.diff_banner().map(|text| {
-                let color = if matches!(reason, FindingsUnavailableReason::Failed(_)) {
-                    moonlight::RED
-                } else {
-                    moonlight::YELLOW
+                let color = match reason {
+                    FindingsUnavailableReason::Failed(_) => moonlight::RED,
+                    FindingsUnavailableReason::Loading => moonlight::MUTE,
+                    FindingsUnavailableReason::NoReviewYet
+                    | FindingsUnavailableReason::PrUnknown
+                    | FindingsUnavailableReason::HeadMoved { .. }
+                    | FindingsUnavailableReason::Unreachable { .. }
+                    | FindingsUnavailableReason::DaemonTooOld { .. } => moonlight::YELLOW,
                 };
                 (format!(" {text}"), color)
             }),
@@ -4460,21 +4486,22 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
 
     fn sync_findings_from_disk(
         pane: &mut ReviewPane,
-        dir: &Path,
+        dir: &std::path::Path,
         sha: &GitOid,
         force: bool,
     ) -> bool {
-        if !pane.needs_findings_sync(dir, sha, force) {
+        let source = ReviewSource::Local(dir.to_path_buf());
+        if !pane.needs_findings_sync(&source, sha, force) {
             return false;
         }
         let outcome = crate::review_findings::load_review_dir(dir, sha);
-        pane.apply_findings_sync(dir.to_owned(), sha.clone(), outcome, force)
+        pane.apply_findings_sync(source, sha.clone(), outcome, force)
     }
 
     fn key_and_apply_mutation(pane: &mut ReviewPane, key: &KeyEvent) -> ReviewAction {
         let action = pane.key(key);
         if let ReviewAction::MutateFindings(ref mutation) = action {
-            let outcome = crate::review_findings::execute_review_mutation(mutation);
+            let outcome = crate::review_findings::execute_review_mutation(mutation, None);
             let (_, notice) = pane.apply_mutation_result(mutation, outcome);
             if let Some(msg) = notice {
                 return ReviewAction::Notice(msg);
@@ -4872,7 +4899,7 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         assert!(pane.paste(" typed while the pick was saving"));
 
         std::fs::write(dir.path().join("review.json"), make_json(2, "external")).unwrap();
-        let conflict = crate::review_findings::execute_review_mutation(&pick);
+        let conflict = crate::review_findings::execute_review_mutation(&pick, None);
         assert!(matches!(conflict, Ok(UpdateOutcome::Conflict { .. })));
         let (_, notice) = pane.apply_mutation_result(&pick, conflict);
         assert!(notice.is_some_and(|msg| msg.contains("reloaded")));
@@ -4892,6 +4919,32 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             saved.findings()[0].body_str(),
             Some("initial typed while the pick was saving")
         );
+    }
+
+    #[test]
+    fn set_findings_unavailable_preserves_open_draft_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"d".repeat(40)).unwrap();
+        let json = format!(
+            r#"{{"head_sha":"{sha}","revision":1,"summary":"S","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":2,"side":"RIGHT","summary":"Check x","body":"initial"}}]}}"#
+        );
+        std::fs::write(dir.path().join("review.json"), json).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        assert!(sync_findings_from_disk(&mut pane, dir.path(), &sha, false));
+        pane.key(&KeyEvent::from(KeyCode::Char(')')));
+        pane.key(&KeyEvent::from(KeyCode::Char('i')));
+        assert!(pane.paste(" unsaved draft"));
+        assert!(pane.has_modal());
+
+        assert!(
+            !pane.set_findings_unavailable(FindingsUnavailableReason::Unreachable {
+                machine: "far".to_owned(),
+            }),
+            "transient disconnect must not destroy an open diff finding draft"
+        );
+        assert!(pane.has_modal());
     }
 
     #[test]

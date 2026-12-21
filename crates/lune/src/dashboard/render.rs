@@ -1074,6 +1074,7 @@ fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
         return "0".to_owned();
     }
     let mut running = 0usize;
+    let mut waiting = 0usize;
     let mut queued = 0usize;
     let mut held = 0usize;
     let mut paused = 0usize;
@@ -1081,15 +1082,23 @@ fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
     for item in flows {
         match item.status {
             QuietFlowStatus::Running => running += 1,
+            QuietFlowStatus::Waiting => waiting += 1,
             QuietFlowStatus::Queued => queued += 1,
             QuietFlowStatus::Held => held += 1,
             QuietFlowStatus::Paused => paused += 1,
             QuietFlowStatus::Done => done += 1,
         }
     }
+    assert_eq!(
+        running + waiting + queued + held + paused + done,
+        flows.len()
+    );
     let mut parts = Vec::new();
     if running > 0 {
         parts.push(format!("{running} running"));
+    }
+    if waiting > 0 {
+        parts.push(format!("{waiting} waiting"));
     }
     if queued > 0 {
         parts.push(format!("{queued} queued"));
@@ -1477,23 +1486,51 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
         segs.push(Seg::new(switch_cell(item.flow.harness_next), mute()));
-        if let Some((label, style)) = match item.status {
-            QuietFlowStatus::Queued => Some(("queued", Style::new().fg(moonlight::YELLOW))),
-            QuietFlowStatus::Held => Some(("held", mute())),
+        let inline = match item.status {
+            QuietFlowStatus::Queued => Some((
+                "queued",
+                Style::new().fg(moonlight::YELLOW),
+                item.flow
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_owned),
+            )),
+            QuietFlowStatus::Held => Some((
+                "held",
+                mute(),
+                item.flow
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_owned),
+            )),
+            QuietFlowStatus::Waiting => Some((
+                "waiting",
+                mute(),
+                crate::local_time::flow_reset_detail(
+                    item.flow.status,
+                    item.flow.limit_resets_at,
+                    item.flow.detail.as_deref(),
+                    view.wall,
+                )
+                .map(|text| match text.strip_prefix("waiting for ") {
+                    Some(rest) => rest.to_owned(),
+                    None => text,
+                }),
+            )),
             QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done => None,
-        } {
+        };
+        if let Some((label, style, detail)) = inline {
             const DETAIL_SEP_CELLS: usize = 3;
             let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
             let avail = inner.saturating_sub(used).saturating_sub(2);
             if avail >= label.len() {
                 segs.push(Seg::new(format!("  {label}"), style));
                 let rest = avail - label.len();
-                if let Some(detail) = item
-                    .flow
-                    .detail
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
+                if let Some(detail) = detail.as_deref()
                     && rest > DETAIL_SEP_CELLS
                 {
                     let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);

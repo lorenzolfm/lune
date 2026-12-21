@@ -406,9 +406,11 @@ row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
 rows, `y y` yanks the row's link (its pull request's, else its issue's) over
 OSC52, and `?` lists every key.
 
-Press `d d` on a sidebar view or worktree to close it. You can also press
-`d d` in a sleeping agent’s pane to close it without waking the agent.
-Closing the last view of a Git worktree removes its row from the sidebar.
+Press `d d` on a sidebar view, worktree or project to close it (closing a
+project always asks first, and leaves the repository and worktrees on disk).
+You can also press `d d` in a sleeping agent’s pane to close it without waking
+the agent. Closing the last view of a Git worktree removes its row from the
+sidebar.
 
 A strip of tabs under the sidebar's title splits it into sections: **Work**
 (the tree of machines, projects, worktrees and views), **Flows** (every flow on
@@ -482,6 +484,19 @@ In Normal, `Ctrl w` also works on the focused pane:
 
 `Layout` (`Space l`) also zooms and swaps panes, and grows or shrinks the
 focused one on the side you pick.
+
+Each worktree's layout takes its size from one lune at a time — the one you
+last typed or pasted into (or the first lune that shows a worktree nobody has
+sized yet). Opening a worktree from another window or another computer never
+resizes its terminals: a lune that does not own the size shows the layout at
+the owner's size (cropped around the focused cursor if smaller, or leaving
+extra space empty if larger) and notes this in the status and tab bars until
+you type or paste into a terminal to take it. When the owner resizes its
+window, the layout follows; when it leaves, the size stays until another lune
+takes it, or until a lune opens on the computer that last owned it while no
+owner is showing the worktree. A phone hold on a single terminal still goes
+before the layout's size and gives back the layout's current size when
+released.
 
 The status bar shows the newest notice and counts other active notices.
 Info fades after 3 seconds, warnings after 10 and errors after 15, unless

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 use lune_domain::projects::{
     Change, Closing, Made, MoveTo, ProjectId, Projects, ReviveWorktree, parse, written,
 };
-use lune_domain::projects::{FILE_BYTES_MAX, PATH_BYTES_MAX};
+use lune_domain::projects::{FILE_BYTES_MAX, PATH_BYTES_MAX, VIEWS_MAX};
 use lune_domain::projects::{Refused, Relaid, Size, TerminalViewId, ViewId, WorktreeId};
 
 use super::random_id;
@@ -179,6 +180,7 @@ enum Keeping {
         file: PathBuf,
         projects: Projects,
         written: Projects,
+        terminal_worktrees: HashMap<TerminalViewId, WorktreeId>,
     },
     Unkept(String),
 }
@@ -348,6 +350,18 @@ impl Store {
         }
     }
 
+    #[must_use]
+    pub fn kept_terminals(&self) -> Option<(&Projects, &HashMap<TerminalViewId, WorktreeId>)> {
+        match &self.keeping {
+            Keeping::Kept {
+                projects,
+                terminal_worktrees,
+                ..
+            } => Some((projects, terminal_worktrees)),
+            Keeping::Unkept(_) => None,
+        }
+    }
+
     pub fn fresh(&self) -> Result<ViewId, Failed> {
         let fresh = self.kept()?.fresh(&mut random_id);
         fresh.map(ViewId::new).map_err(Failed::Refused)
@@ -428,13 +442,23 @@ impl Store {
 
     pub fn relaid(&mut self, relaid: Relaid) -> Result<(), Failed> {
         let changed = self.kept()?.relaid(relaid).map_err(Failed::Refused)?;
-        let Keeping::Kept { projects, .. } = &mut self.keeping else {
+        let Keeping::Kept {
+            projects,
+            terminal_worktrees,
+            ..
+        } = &mut self.keeping
+        else {
             unreachable!("projects relaid are kept");
         };
         if *projects == changed {
             return Ok(());
         }
         *projects = changed;
+        assert_eq!(
+            terminal_worktrees.len(),
+            projects.terminals().count(),
+            "relaid projects preserve every indexed terminal"
+        );
         self.tell()
     }
 
@@ -483,10 +507,16 @@ impl Store {
     }
 
     fn took(&mut self, changed: Projects) -> Result<(), Failed> {
-        let Keeping::Kept { projects, .. } = &mut self.keeping else {
+        let Keeping::Kept {
+            projects,
+            terminal_worktrees,
+            ..
+        } = &mut self.keeping
+        else {
             unreachable!("projects changed are kept");
         };
         *projects = changed;
+        index_terminals(projects, terminal_worktrees);
         self.revision = self.revision.next();
         self.tell()
     }
@@ -545,14 +575,33 @@ impl Keeping {
         match read(&file) {
             Ok(projects) => {
                 let written = projects.clone();
+                let mut terminal_worktrees = HashMap::new();
+                index_terminals(&projects, &mut terminal_worktrees);
                 Keeping::Kept {
                     file,
                     projects,
                     written,
+                    terminal_worktrees,
                 }
             }
             Err(why) => Keeping::Unkept(left(&file, &why)),
         }
+    }
+}
+
+fn index_terminals(
+    projects: &Projects,
+    terminal_worktrees: &mut HashMap<TerminalViewId, WorktreeId>,
+) {
+    terminal_worktrees.clear();
+    for (worktree, terminal) in projects.terminals() {
+        let previous = terminal_worktrees.insert(terminal.id(), worktree.id());
+        assert!(
+            previous.is_none(),
+            "terminal {} appears once in projects",
+            terminal.id()
+        );
+        assert!(terminal_worktrees.len() <= VIEWS_MAX);
     }
 }
 

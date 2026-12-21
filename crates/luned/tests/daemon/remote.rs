@@ -4336,3 +4336,296 @@ fn port_forwarding_proxies_tcp_over_the_bridge_and_updates_host_forwards() {
         echo_task.abort();
     });
 }
+
+#[test]
+fn review_findings_read_save_conflict_record_issue_and_list_over_the_bridge() {
+    use lune_domain::flows::GitOid;
+    use lune_domain::reviews::{FindingId, IssueLink, ReviewReport, review_dir};
+    use lune_protocol::github::GitHubPullPage;
+    use luned::flows::review_store::{self, UpdateOutcome};
+    use luned::review_findings::{
+        self, ReadReviewOutcome, ReadReviewTarget, ReviewMutationOp, decode_list_response,
+        decode_read_response, decode_record_issue_response, decode_update_response,
+    };
+
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+    let reviewed_head = GitOid::parse(&"a".repeat(40)).unwrap();
+    let moved_head = GitOid::parse(&"b".repeat(40)).unwrap();
+    let far_state = far.home.path().join(".local/state/lune");
+    let here_state = here.home.path().join(".local/state/lune");
+    let far_review_dir = review_dir(&far_state, &pr, &reviewed_head).unwrap();
+    let initial = ReviewReport::parse(&format!(
+        r#"{{"head_sha":"{reviewed_head}","mode":"own-pr","summary":"Adds backoff","findings":[
+            {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"Check shift","body":"initial draft"}},
+            {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"Add jitter","body":"add bounded jitter"}}
+        ]}}"#
+    ))
+    .unwrap();
+    review_store::save_review_dir(&far_review_dir, &initial, Some("Adds backoff")).unwrap();
+
+    let on_far = Some(On {
+        destination: "far".to_owned(),
+    });
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+
+        let exact_target = ReadReviewTarget::Exact(reviewed_head.clone());
+        let exact_raw = daemon
+            .read_review_findings(review_findings::read_request(
+                on_far.clone(),
+                &pr,
+                &exact_target,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let ReadReviewOutcome::Loaded(loaded) =
+            decode_read_response(exact_raw, &exact_target).unwrap()
+        else {
+            panic!("expected loaded review from far");
+        };
+        assert_eq!(loaded.head_sha, reviewed_head);
+        assert_eq!(loaded.pr_summary.as_deref(), Some("Adds backoff"));
+        assert_eq!(loaded.report.revision(), 0);
+        assert_eq!(loaded.report.findings().len(), 2);
+
+        let moved_exact_target = ReadReviewTarget::Exact(moved_head.clone());
+        let moved_exact_raw = daemon
+            .read_review_findings(review_findings::read_request(
+                on_far.clone(),
+                &pr,
+                &moved_exact_target,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            decode_read_response(moved_exact_raw, &moved_exact_target).unwrap(),
+            ReadReviewOutcome::Absent
+        );
+
+        let fallback_target = ReadReviewTarget::HeadOrLatest(moved_head.clone());
+        let fallback_raw = daemon
+            .read_review_findings(review_findings::read_request(
+                on_far.clone(),
+                &pr,
+                &fallback_target,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let ReadReviewOutcome::Loaded(fallback) =
+            decode_read_response(fallback_raw, &fallback_target).unwrap()
+        else {
+            panic!("expected fallback to latest reviewed head");
+        };
+        assert_eq!(fallback.head_sha, reviewed_head);
+
+        let f1 = FindingId::parse("f1").unwrap();
+        let save_raw = daemon
+            .update_review_findings(review_findings::update_request(
+                on_far.clone(),
+                &pr,
+                &reviewed_head,
+                0,
+                &ReviewMutationOp::EditFindingDraft {
+                    id: f1.clone(),
+                    draft: "saved over bridge".to_owned(),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let UpdateOutcome::Saved { report: saved, .. } =
+            decode_update_response(save_raw, &reviewed_head).unwrap()
+        else {
+            panic!("expected save to succeed");
+        };
+        assert_eq!(saved.revision(), 1);
+        assert_eq!(
+            saved.finding(&f1).unwrap().body_str(),
+            Some("saved over bridge")
+        );
+
+        let conflict_raw = daemon
+            .update_review_findings(review_findings::update_request(
+                on_far.clone(),
+                &pr,
+                &reviewed_head,
+                0,
+                &ReviewMutationOp::EditFindingDraft {
+                    id: f1.clone(),
+                    draft: "stale overwrite attempt".to_owned(),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let UpdateOutcome::Conflict { latest_report, .. } =
+            decode_update_response(conflict_raw, &reviewed_head).unwrap()
+        else {
+            panic!("expected conflict for stale revision");
+        };
+        assert_eq!(latest_report.revision(), 1);
+        assert_eq!(
+            latest_report.finding(&f1).unwrap().body_str(),
+            Some("saved over bridge")
+        );
+
+        let f2 = FindingId::parse("f2").unwrap();
+        let issue_link = IssueLink::parse("https://github.com/acme/widget/issues/360").unwrap();
+        let record_raw = daemon
+            .record_review_finding_issue(review_findings::record_issue_request(
+                on_far.clone(),
+                &pr,
+                &reviewed_head,
+                &f2,
+                &issue_link,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let recorded = decode_record_issue_response(record_raw, &reviewed_head).unwrap();
+        assert_eq!(
+            recorded.report.finding(&f2).unwrap().issue_url(),
+            Some(&issue_link)
+        );
+
+        let listed_raw = daemon
+            .list_saved_reviews(review_findings::list_request(on_far))
+            .await
+            .unwrap()
+            .into_inner();
+        let listed = decode_list_response(listed_raw).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pr, pr);
+        assert_eq!(listed[0].head_sha, reviewed_head);
+        assert_eq!(listed[0].counts.total, 2);
+        assert_eq!(listed[0].counts.filed, 1);
+    });
+
+    let on_far_disk =
+        ReviewReport::parse(&fs::read_to_string(far_review_dir.join("review.json")).unwrap())
+            .unwrap();
+    let f1 = FindingId::parse("f1").unwrap();
+    let f2 = FindingId::parse("f2").unwrap();
+    assert_eq!(
+        on_far_disk.finding(&f1).unwrap().body_str(),
+        Some("saved over bridge")
+    );
+    assert_eq!(
+        on_far_disk
+            .finding(&f2)
+            .unwrap()
+            .issue_url()
+            .map(IssueLink::url),
+        Some("https://github.com/acme/widget/issues/360")
+    );
+    assert!(
+        !here_state.join("reviews").exists(),
+        "local machine must not keep a second copy of remote findings"
+    );
+}
+
+#[test]
+fn review_findings_report_unreachable_machine_and_older_luned_over_the_bridge() {
+    use lune_domain::flows::GitOid;
+    use lune_domain::reviews::{FindingId, IssueLink};
+    use lune_protocol::github::GitHubPullPage;
+    use luned::review_findings::{self, ReadReviewTarget, ReviewMutationOp};
+
+    let here = Host::new();
+    let ssh = FakeSsh::new(here.bin());
+    ssh.reaches_a_stand_in("older", &compatible("0.1.0"));
+    hosts(&here, "older\naway\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "older", |_| true);
+    let _ = unreached(&here, "away");
+
+    let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+    let head = GitOid::parse(&"a".repeat(40)).unwrap();
+    let f1 = FindingId::parse("f1").unwrap();
+    let link = IssueLink::parse("https://github.com/acme/widget/issues/99").unwrap();
+
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+
+        for (destination, expected_code) in
+            [("away", Code::Unavailable), ("older", Code::Unimplemented)]
+        {
+            let on = Some(On {
+                destination: destination.to_owned(),
+            });
+            let read_target = ReadReviewTarget::HeadOrLatest(head.clone());
+            let read_err = daemon
+                .read_review_findings(review_findings::read_request(on.clone(), &pr, &read_target))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                read_err.code(),
+                expected_code,
+                "{destination} read: {read_err}"
+            );
+
+            let update_err = daemon
+                .update_review_findings(review_findings::update_request(
+                    on.clone(),
+                    &pr,
+                    &head,
+                    0,
+                    &ReviewMutationOp::ToggleFindingPicked { id: f1.clone() },
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                update_err.code(),
+                expected_code,
+                "{destination} update: {update_err}"
+            );
+
+            let record_err = daemon
+                .record_review_finding_issue(review_findings::record_issue_request(
+                    on.clone(),
+                    &pr,
+                    &head,
+                    &f1,
+                    &link,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                record_err.code(),
+                expected_code,
+                "{destination} record: {record_err}"
+            );
+
+            let list_err = daemon
+                .list_saved_reviews(review_findings::list_request(on))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                list_err.code(),
+                expected_code,
+                "{destination} list: {list_err}"
+            );
+        }
+    });
+}

@@ -1,0 +1,137 @@
+import LunePhone
+import Testing
+
+@testable import Lune
+
+@MainActor
+struct FlowControlsTests {
+    private func flow(
+        state: FlowState,
+        harness: Harness? = .claudeCode,
+        harnessNext: Harness? = nil,
+        controls: [FlowControl] = [],
+        overnight: Bool = false
+    ) -> Flow {
+        Flow(
+            harness: harness,
+            harnessNext: harnessNext,
+            flowName: "pr",
+            progress: "1/3",
+            activeView: nil,
+            since: nil,
+            badge: "running",
+            state: state,
+            detail: nil,
+            limitResetsAt: nil,
+            controls: controls,
+            interactive: false,
+            overnight: overnight)
+    }
+
+    @Test func activeNonDoneFlowsAllowHarnessSwitchingWithoutPausedControls() {
+        let activeStates: [FlowState] = [
+            .queued, .running, .landing, .waitingInteractive, .held(noticeDismissed: false),
+            .confirmMerge,
+        ]
+        for state in activeStates {
+            let active = flow(state: state, controls: [.retryStep, .pause, .abort])
+            #expect(active.harnessSwitchMode == .active)
+            #expect(active.canSwitchHarness)
+            #expect(active.hasMenuActions)
+            #expect(active.switchHarnessControl == .resume)
+            #expect(active.acceptsHarnessSwitch(control: .resume, harness: .codex))
+            #expect(!active.acceptsHarnessSwitch(control: .retryStep, harness: .codex))
+            #expect(
+                active.busySpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Switching harness on feat…", .low))
+            #expect(
+                active.completedSpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Switched harness on feat to Codex"))
+        }
+
+        let doneStates: [FlowState] = [.merged, .readyToMerge, .reviewed]
+        for state in doneStates {
+            let done = flow(state: state, controls: [])
+            #expect(done.harnessSwitchMode == nil)
+            #expect(!done.canSwitchHarness)
+            #expect(done.switchHarnessControl == nil)
+            #expect(!done.hasMenuActions)
+            #expect(!done.acceptsHarnessSwitch(control: .resume, harness: .codex))
+        }
+    }
+
+    @Test func pausedAndWaitLimitFlowsRequirePausedControlToSwitchHarness() {
+        let pausedStates: [FlowState] = [
+            .paused(noticeDismissed: false),
+            .waitingForGithub,
+            .waitingForAgentQuota,
+        ]
+        for state in pausedStates {
+            let both = flow(state: state, controls: [.resume, .retryStep, .abort])
+            #expect(both.harnessSwitchMode == .paused(.resume))
+            #expect(both.canSwitchHarness)
+            #expect(both.switchHarnessControl == .resume)
+            #expect(both.acceptsHarnessSwitch(control: .resume, harness: .codex))
+            #expect(both.acceptsHarnessSwitch(control: .retryStep, harness: .codex))
+            #expect(
+                both.busySpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Resuming feat…", .low))
+            #expect(
+                both.completedSpoken(control: .resume, harness: .codex, worktree: "feat")
+                    == Spoken("Resumed feat with Codex"))
+
+            let retryOnly = flow(state: state, controls: [.retryStep, .abort])
+            #expect(retryOnly.harnessSwitchMode == .paused(.retryStep))
+            #expect(retryOnly.canSwitchHarness)
+            #expect(retryOnly.switchHarnessControl == .retryStep)
+            #expect(!retryOnly.acceptsHarnessSwitch(control: .resume, harness: .codex))
+            #expect(retryOnly.acceptsHarnessSwitch(control: .retryStep, harness: .codex))
+
+            let takenOver = flow(state: state, controls: [.advance, .abort])
+            #expect(takenOver.harnessSwitchMode == nil)
+            #expect(!takenOver.canSwitchHarness)
+            #expect(takenOver.switchHarnessControl == nil)
+            #expect(!takenOver.acceptsHarnessSwitch(control: .resume, harness: .codex))
+        }
+    }
+
+    @Test func overnightFlowsRejectDisallowedHarnesses() {
+        let overnight = flow(state: .running, harness: .claudeCode, overnight: true)
+        #expect(overnight.acceptsHarnessSwitch(control: .resume, harness: .claudeCode))
+        #expect(overnight.acceptsHarnessSwitch(control: .resume, harness: .antigravity))
+        #expect(!overnight.acceptsHarnessSwitch(control: .resume, harness: .codex))
+        #expect(!overnight.acceptsHarnessSwitch(control: .resume, harness: .pi))
+    }
+
+    @Test func harnessOptionsAnnotateCurrentPendingAndOvernightRestrictions() {
+        let pending = flow(state: .running, harness: .claudeCode, harnessNext: .codex)
+        #expect(
+            pending.harnessOptions == [
+                HarnessOption(
+                    harness: .claudeCode, title: "Claude · current (clears next)", isEnabled: true),
+                HarnessOption(harness: .antigravity, title: "agy", isEnabled: true),
+                HarnessOption(harness: .codex, title: "Codex · next", isEnabled: true),
+                HarnessOption(harness: .pi, title: "Pi", isEnabled: true),
+            ])
+
+        let overnight = flow(state: .running, harness: .claudeCode, overnight: true)
+        #expect(
+            overnight.harnessOptions == [
+                HarnessOption(harness: .claudeCode, title: "Claude · current", isEnabled: true),
+                HarnessOption(harness: .antigravity, title: "agy", isEnabled: true),
+                HarnessOption(
+                    harness: .codex, title: "Codex · unavailable overnight", isEnabled: false),
+                HarnessOption(harness: .pi, title: "Pi · unavailable overnight", isEnabled: false),
+            ])
+    }
+
+    @Test func harnessTitlesMatchSpokenWords() {
+        let switching = flow(state: .running, harness: .claudeCode, harnessNext: .antigravity)
+        #expect(switching.harnessWords?.shown == "Claude → agy")
+        #expect(switching.harnessWords?.spoken == "Claude, switching to agy")
+        #expect(Harness.claudeCode.title == "Claude")
+        #expect(Harness.codex.title == "Codex")
+        #expect(Harness.pi.title == "Pi")
+        #expect(Harness.antigravity.title == "agy")
+    }
+}

@@ -65,6 +65,10 @@ pub struct Ended {
 }
 
 pub fn terminal() -> (OwnedFd, OwnedFd) {
+    terminal_sized(120, 40)
+}
+
+pub fn terminal_sized(columns: u16, rows: u16) -> (OwnedFd, OwnedFd) {
     let controller = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     fcntl_setfd(&controller, FdFlags::CLOEXEC).unwrap();
     pty::grantpt(&controller).unwrap();
@@ -76,8 +80,8 @@ pub fn terminal() -> (OwnedFd, OwnedFd) {
     let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
     let tty: OwnedFd = rustix::fs::open(&path, flags, Mode::empty()).unwrap();
     let size = Winsize {
-        ws_row: 40,
-        ws_col: 120,
+        ws_row: rows,
+        ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -159,24 +163,40 @@ fn lune_at(program: &str, vars: Vars, dir: &Path) -> Command {
 pub struct Window {
     typed: File,
     said: Arc<Mutex<Vec<u8>>>,
+    columns: u16,
+    rows: u16,
     pub lune: Running,
 }
 
 impl Window {
     pub fn open(host: &Host, dir: &Directory, args: &[&str]) -> Window {
+        Window::open_sized(host, dir, args, 120, 40)
+    }
+
+    pub fn open_sized(
+        host: &Host,
+        dir: &Directory,
+        args: &[&str],
+        columns: u16,
+        rows: u16,
+    ) -> Window {
         let mut command = lune(host.vars(), &dir.path);
         command.args(args);
-        Window::running(command)
+        Window::running_sized(command, columns, rows)
     }
 
     pub fn opening(host: &Host, dir: &Directory, args: &[&str]) -> Window {
         let mut command = lune(host.vars(), &dir.path);
         command.args(args);
-        Window::started(command)
+        Window::started_sized(command, 120, 40)
     }
 
     pub fn running(command: Command) -> Window {
-        let mut window = Window::started(command);
+        Window::running_sized(command, 120, 40)
+    }
+
+    fn running_sized(command: Command, columns: u16, rows: u16) -> Window {
+        let mut window = Window::started_sized(command, columns, rows);
         eventually("lune draws its sidebar", || {
             window.shows("☾ lune").then_some(())
         });
@@ -202,8 +222,8 @@ impl Window {
         });
     }
 
-    fn started(mut command: Command) -> Window {
-        let (controller, tty) = terminal();
+    fn started_sized(mut command: Command, columns: u16, rows: u16) -> Window {
+        let (controller, tty) = terminal_sized(columns, rows);
         let typed = File::from(controller.try_clone().unwrap());
         let said = Arc::new(Mutex::new(Vec::new()));
         let reading = Arc::clone(&said);
@@ -219,7 +239,13 @@ impl Window {
         });
         let lune = spawn_on(&tty, &mut command);
         drop(tty);
-        Window { typed, said, lune }
+        Window {
+            typed,
+            said,
+            columns,
+            rows,
+            lune,
+        }
     }
 
     pub fn send(&mut self, sent: &str) {
@@ -228,7 +254,7 @@ impl Window {
 
     fn view(&self) -> View {
         let said = self.said.lock().unwrap().clone();
-        let size = Size::new(120, 40).unwrap();
+        let size = Size::new(self.columns, self.rows).unwrap();
         let mut screen = Screen::new(size, SCROLLBACK_BYTES_NONE).unwrap();
         screen.write(drawn(&said)).unwrap();
         assert!(!screen.syncs(), "a frame lune has not ended is not read");

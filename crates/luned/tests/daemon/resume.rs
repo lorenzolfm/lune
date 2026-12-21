@@ -48,6 +48,7 @@ impl<'a> Shown<'a> {
             runs_in: None,
             again: false,
             on: None,
+            machine: None,
         };
         asks.try_send(ShowRequest {
             event: Some(Event::Hello(hello)),

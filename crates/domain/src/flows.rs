@@ -752,13 +752,9 @@ impl ReviewSkills {
         self.iter().map(|skill| skill.as_str().to_owned()).collect()
     }
 
-    pub fn of_api(
-        stage_skill: Option<&str>,
-        stage_skills: &[String],
-    ) -> Result<Option<ReviewSkills>, String> {
-        let legacy = stage_skill.map(SkillName::parse).transpose()?;
+    pub fn of_api(stage_skills: &[String]) -> Result<Option<ReviewSkills>, String> {
         if stage_skills.is_empty() {
-            return Ok(legacy.map(ReviewSkills::single));
+            return Ok(None);
         }
         if stage_skills.len() > STAGE_SKILLS_MAX {
             return Err(format!(
@@ -771,11 +767,6 @@ impl ReviewSkills {
             parsed.push(SkillName::parse(raw)?);
         }
         let skills = ReviewSkills::from_list(parsed)?;
-        if let Some(legacy_skill) = legacy
-            && skills.single_skill() != Some(&legacy_skill)
-        {
-            return Err("flow stage_skill disagrees with stage_skills".to_owned());
-        }
         Ok(Some(skills))
     }
 }
@@ -6313,6 +6304,18 @@ impl FlowStatus {
 
     #[must_use]
     pub const fn to_api_status(self) -> api::flow_summary::Status {
+        self.to_api_status_with_reset(None)
+    }
+
+    #[must_use]
+    pub const fn to_api_status_with_reset(
+        self,
+        limit_resets_at_secs: Option<u64>,
+    ) -> api::flow_summary::Status {
+        assert!(
+            limit_resets_at_secs.is_none() || self.waits_for_limit(),
+            "only a limit-waiting pause carries a reset timestamp"
+        );
         match self {
             FlowStatus::Queued => api::flow_summary::Status::Queued(()),
             FlowStatus::Running => api::flow_summary::Status::Running(()),
@@ -6330,6 +6333,7 @@ impl FlowStatus {
                 reason: reason.to_api() as i32,
                 taken_over,
                 notice_dismissed,
+                limit_resets_at_secs,
             }),
             FlowStatus::Merged => api::flow_summary::Status::Merged(()),
             FlowStatus::PrOpen => api::flow_summary::Status::PrOpen(()),
@@ -6562,12 +6566,14 @@ pub struct FlowSummary {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub limit_resets_at_secs: Option<u64>,
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
     pub past_steps: Vec<PastStep>,
     pub step_limits: StepLimits,
     pub landing: bool,
+    pub overnight: bool,
 }
 
 impl FlowSummary {
@@ -7420,9 +7426,7 @@ impl FlowRun {
                 || [Some(self.harness), self.harness_next]
                     .into_iter()
                     .flatten()
-                    .any(|harness| {
-                        !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
-                    })
+                    .any(|harness| !harness.allowed_for_overnight())
                 || prompt.as_str() != format!("Tackle {}", order.issue.url())
             {
                 return Err("invalid overnight ship flow for this issue".to_owned());
@@ -8127,6 +8131,18 @@ impl FlowRun {
             self.harness_next.is_none() || !matches!(self.phase, FlowPhase::Done(_)),
             "a finished flow holds no pending switch"
         );
+        if self.overnight.is_some() {
+            assert!(
+                self.harness.allowed_for_overnight(),
+                "an overnight flow runs on an overnight-allowed harness"
+            );
+            if let Some(next) = self.harness_next {
+                assert!(
+                    next.allowed_for_overnight(),
+                    "an overnight flow switches only to an overnight-allowed harness"
+                );
+            }
+        }
         assert!(
             self.opened_draft.is_none() || self.opens_draft(),
             "only a flow that opens a draft pull request marks one ready"
@@ -8639,6 +8655,7 @@ impl FlowRun {
                 badge,
                 status: FlowStatus::Running,
                 detail: Some(detail),
+                limit_resets_at_secs: None,
                 active_view: self.active_view(),
                 resume_session: self.resume_session().cloned(),
                 controls: self.available_controls(),
@@ -8646,6 +8663,7 @@ impl FlowRun {
                 effort: stage.effort,
                 step_limits: self.policy.step_limits(),
                 landing: matches!(self.phase, FlowPhase::Landing(_)),
+                overnight: self.overnight.is_some(),
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -8763,6 +8781,14 @@ impl FlowRun {
                 .is_none_or(|text| text.len() <= REASON_BYTES_MAX),
             "a summary detail fits its bound"
         );
+        let limit_resets_at_secs = match &self.phase {
+            FlowPhase::Paused(paused) if !paused.is_taken_over() => paused.limit_resets_at_secs,
+            _ => None,
+        };
+        assert!(
+            limit_resets_at_secs.is_none() || status.waits_for_limit(),
+            "only a limit-waiting summary carries a reset timestamp"
+        );
         FlowSummary {
             worktree: self.worktree,
             flow_name: self.flow_name.clone(),
@@ -8775,6 +8801,7 @@ impl FlowRun {
             badge,
             status,
             detail,
+            limit_resets_at_secs,
             active_view: self.active_view(),
             resume_session: self.resume_session().cloned(),
             controls: self.available_controls(),
@@ -8782,6 +8809,7 @@ impl FlowRun {
             effort: stage.effort,
             step_limits: self.policy.step_limits(),
             landing: matches!(self.phase, FlowPhase::Landing(_)),
+            overnight: self.overnight.is_some(),
         }
     }
 
@@ -9052,9 +9080,7 @@ impl FlowRun {
             self.assert_invariants();
             return Ok(HarnessSwitch::Kept);
         }
-        if self.overnight.is_some()
-            && !matches!(to, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
-        {
+        if self.overnight.is_some() && !to.allowed_for_overnight() {
             return Err(format!(
                 "an overnight flow runs on claude or agy, whose quota Talk checks, not on {}",
                 to.program()
@@ -13067,7 +13093,7 @@ impl FlowRegistry {
         if !issue.is_on_github() {
             return Err("overnight orders require a github.com issue".to_owned());
         }
-        if !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity) {
+        if !harness.allowed_for_overnight() {
             return Err("overnight shipping requires a metered harness".to_owned());
         }
         if self.flows.values().any(|run| {
@@ -17839,6 +17865,7 @@ mod tests {
             )
         };
         started(&mut registry, 1, false);
+        assert!(!registry.summary(wt(1)).unwrap().overnight);
         assert!(registry.check_overnight_capacity(None).is_err());
         let project = ProjectId::of(1).unwrap();
         registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
@@ -17849,6 +17876,7 @@ mod tests {
         assert_eq!(registry.queued(), [] as [WorktreeId; 0]);
         registry.control(wt(1), FlowControl::Abort, 101).unwrap();
         assert!(opens_its_step(&ship(&mut registry, 2).unwrap().unwrap(), 2));
+        assert!(registry.summary(wt(2)).unwrap().overnight);
         assert!(ship(&mut registry, 2).is_err());
         registry.set_slots(FlowSlots::UNLIMITED);
         assert_eq!(ship(&mut registry, 3), Ok(None));
@@ -18674,6 +18702,10 @@ mod tests {
         let FlowPhase::Paused(paused) = &registry.get(wt(1)).unwrap().phase else {
             panic!("the flow waits");
         };
+        assert_eq!(
+            registry.summary(wt(1)).unwrap().limit_resets_at_secs,
+            Some(1200)
+        );
         let mut kept = serde_json::to_value(paused).unwrap();
         assert_eq!(kept["limit_resets_at_secs"], 1200);
         let read: PauseState = serde_json::from_value(kept.clone()).unwrap();
@@ -18695,6 +18727,18 @@ mod tests {
                 .contains("cannot wait for a limit reset"),
             "{refused}"
         );
+
+        registry
+            .control(wt(1), FlowControl::TakeOver, 1104)
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+            1105,
+        );
+        let taken_summary = registry.summary(wt(1)).unwrap();
+        assert!(taken_summary.status.is_taken_over());
+        assert_eq!(taken_summary.limit_resets_at_secs, None);
     }
 
     #[test]

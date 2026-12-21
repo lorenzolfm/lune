@@ -120,6 +120,7 @@ pub struct FlowLine {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub limit_resets_at: Option<SystemTime>,
     pub since: Option<SystemTime>,
     pub jump: Jump,
 }
@@ -627,6 +628,7 @@ fn flow_line(
         badge: sanitize_inline(&flow.badge),
         status: flow.status,
         detail: flow.detail.as_deref().map(sanitize_inline),
+        limit_resets_at: flow.limit_resets_at,
         since: flow.since,
         jump,
     }
@@ -812,6 +814,7 @@ pub(super) struct NeedsItem<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum QuietFlowStatus {
     Running,
+    Waiting,
     Queued,
     Held,
     Paused,
@@ -997,7 +1000,7 @@ impl<'a> BoardView<'a> {
                         reason,
                         taken_over,
                         notice_dismissed: false,
-                    } => {
+                    } if flow.status.needs_you() => {
                         needs_flows += 1;
                         let detail = flow_detail(flow);
                         let short = if taken_over {
@@ -1072,6 +1075,13 @@ impl<'a> BoardView<'a> {
                         status: QuietFlowStatus::Running,
                         machine: machine_name,
                     }),
+                    FlowStatus::Paused { .. } if flow.status.waits_for_limit() => {
+                        flows.push(FlowItem {
+                            flow,
+                            status: QuietFlowStatus::Waiting,
+                            machine: machine_name,
+                        });
+                    }
                     FlowStatus::Queued => flows.push(FlowItem {
                         flow,
                         status: QuietFlowStatus::Queued,
@@ -1084,10 +1094,7 @@ impl<'a> BoardView<'a> {
                         status: QuietFlowStatus::Held,
                         machine: machine_name,
                     }),
-                    FlowStatus::Paused {
-                        notice_dismissed: true,
-                        ..
-                    } => flows.push(FlowItem {
+                    FlowStatus::Paused { .. } => flows.push(FlowItem {
                         flow,
                         status: QuietFlowStatus::Paused,
                         machine: machine_name,
