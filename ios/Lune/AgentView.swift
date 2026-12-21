@@ -2,6 +2,12 @@ import GameController
 import LunePhone
 import SwiftUI
 
+private struct AgentViewState {
+    let agent: Agent?
+    let machine: Machine?
+    let availability: AgentAvailability
+}
+
 private enum ScreenDisclosure {
     case automatic
     case expanded
@@ -35,6 +41,7 @@ struct AgentView: View {
     @State private var unread: String?
     @State private var unanswered: String?
     @State private var loads: UInt64 = 0
+    @State private var retryCount: UInt64 = 0
     @State private var outbox = Outbox()
     @State private var sentOn: UInt64?
     @State private var answering = false
@@ -47,19 +54,14 @@ struct AgentView: View {
     @State private var sensory = SensoryCue()
 
     var body: some View {
-        let agent = luned.agent(at: terminal)
-        let machine = luned.model?.machines.first { $0.name == terminal.machine() }
-        let route = luned.reachedRoute(to: terminal)
-        let availability = AgentAvailability(agent: agent, machine: machine)
-        let reading = AgentScreenReading(
-            request: agent.map(AgentScreenRequest.init),
-            route: route,
-            active: isActive && scenePhase == .active)
+        let state = currentState()
+        let availability = state.availability
+        let reading = availability.screenReading(active: isActive && scenePhase == .active)
         MoonList {
-            if let machine {
+            if let machine = state.machine {
                 OfflineMachinesSection(machines: [machine], staleFooter: availability.staleFooter)
             }
-            AgentStatusHeader(agent: agent, machine: terminal.machine())
+            AgentStatusHeader(agent: state.agent, machine: terminal.terminalID.machine)
             if availability.showsWaitingContent {
                 if let unanswered {
                     Section { ErrorNotice(unanswered, dismiss: { self.unanswered = nil }) }
@@ -70,7 +72,7 @@ struct AgentView: View {
                             unread,
                             retry: {
                                 self.unread = nil
-                                Task { await refreshAndLoad() }
+                                retryCount += 1
                             })
                     }
                 }
@@ -108,7 +110,7 @@ struct AgentView: View {
         .onAppear {
             isVisible = isActive
             if !availability.hasAgent {
-                clearExitedState()
+                clearAgentState(invalidateLoads: true)
             }
         }
         .onDisappear {
@@ -123,13 +125,10 @@ struct AgentView: View {
                 dictation.stop()
             }
         }
-        .onChange(of: availability.hasAgent) { _, present in
-            if !present {
-                clearExitedState()
-            }
-        }
-        .onChange(of: availability.isReached) { _, reached in
-            if !reached {
+        .onChange(of: availability) { previous, current in
+            if current.clearsScreenState(after: previous) {
+                clearAgentState(invalidateLoads: !current.hasAgent)
+            } else if previous.isReached, !current.isReached {
                 typing = false
                 dictation.stop()
                 confirmation = nil
@@ -148,6 +147,10 @@ struct AgentView: View {
             }
         }
         .refreshable { await refreshAndLoad() }
+        .task(id: retryCount) {
+            guard retryCount > 0 else { return }
+            await refreshAndLoad()
+        }
         .task(id: reading) {
             guard reading.shouldLoad else { return }
             await load()
@@ -183,13 +186,13 @@ struct AgentView: View {
             }
             Section("Actions") {
                 Button("Escape", systemImage: "escape", role: .destructive) {
-                    let target = luned.agent(at: terminal)?.name ?? "this agent"
-                    confirmation = DestructiveConfirmation.sendEscape(to: target) {
-                        guard luned.agent(at: terminal) != nil,
-                            luned.reachedRoute(to: terminal) != nil,
-                            !answering, !outbox.locked
-                        else { return }
-                        answer(.escape, on: waiting.at)
+                    let state = currentState()
+                    guard let agent = state.agent, state.availability.canInteract else { return }
+                    let targetID = agent.identity
+                    let screen = waiting.at
+                    confirmation = DestructiveConfirmation.sendEscape(to: agent.name) {
+                        guard currentState().availability.agentID == targetID else { return }
+                        answer(.escape, on: screen)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -249,31 +252,46 @@ struct AgentView: View {
 }
 
 extension AgentView {
-    private func clearExitedState() {
-        loads += 1
+    private func currentState() -> AgentViewState {
+        let agent = luned.agent(at: terminal)
+        let machineName = terminal.terminalID.machine
+        let machine = luned.model?.machines.first { $0.name == machineName }
+        return AgentViewState(
+            agent: agent, machine: machine,
+            availability: AgentAvailability(agent: agent, machine: machine))
+    }
+
+    private func clearAgentState(invalidateLoads: Bool) {
+        if invalidateLoads {
+            loads += 1
+        }
         waiting = nil
         unread = nil
         unanswered = nil
         sentOn = nil
         confirmation = nil
+        outbox = Outbox()
+        screenDisclosure = .automatic
         typing = false
         dictation.stop()
+        assert(waiting == nil)
+        assert(unread == nil)
+        assert(unanswered == nil)
+        assert(sentOn == nil)
+        assert(confirmation == nil)
     }
 
     private func refreshAndLoad() async {
         await luned.refresh()
         guard !Task.isCancelled else { return }
         await luned.waitForGather()
-        let availability = AgentAvailability(
-            agent: luned.agent(at: terminal),
-            machine: luned.model?.machines.first { $0.name == terminal.machine() })
-        guard !Task.isCancelled,
-            availability.canRefreshLoad(hasRoute: luned.reachedRoute(to: terminal) != nil)
-        else { return }
+        let availability = currentState().availability
+        guard !Task.isCancelled, availability.canInteract else { return }
         await load(hapticOnError: true)
     }
 
     private func load(hapticOnError: Bool = false) async {
+        guard let targetAgent = currentState().availability.agentID else { return }
         loads += 1
         let load = loads
         let read: Result<Waiting, Error>
@@ -282,7 +300,9 @@ extension AgentView {
         } catch {
             read = .failure(error)
         }
-        guard load == loads, luned.agent(at: terminal) != nil else { return }
+        guard !Task.isCancelled, load == loads else { return }
+        let availability = currentState().availability
+        guard availability.agentID == targetAgent else { return }
         switch read {
         case .success(let read):
             if let sentOn, read.at.shown != sentOn, !busy {
@@ -296,14 +316,22 @@ extension AgentView {
             waiting = read
             unread = nil
         case .failure(let error):
+            guard availability.isReached else { return }
             unread = reason(error)
-            if hapticOnError, !Task.isCancelled { sensory.fire(.error) }
+            if hapticOnError, isVisible { sensory.fire(.error) }
         }
     }
 
     private func send(on screen: Screen) {
-        precondition(!answering)
+        precondition(
+            screen.terminal.terminalID == terminal.terminalID,
+            "reply target must match this agent terminal")
+        let availability = currentState().availability
+        guard let targetAgent = availability.agentID,
+            availability.canInteract, !answering, !outbox.locked
+        else { return }
         dictation.stop()
+        let activeOutbox = outbox
         let keyboard = GCKeyboard.coalesced != nil
         let going: (String) async throws -> Void = { words in
             if !keyboard {
@@ -312,17 +340,22 @@ extension AgentView {
             try await luned.answer(.text(text: words), on: screen)
         }
         Task {
-            await outbox.send(going)
+            await activeOutbox.send(going)
+            guard activeOutbox === outbox else { return }
             sentOn = nil
-            guard luned.agent(at: terminal) != nil else { return }
-            if luned.reachedRoute(to: terminal) != nil {
+            let afterSend = currentState().availability
+            guard afterSend.agentID == targetAgent else { return }
+            if afterSend.canInteract {
                 await load()
             }
-            if outbox.outgoing.clears() {
+            guard activeOutbox === outbox else { return }
+            let afterLoad = currentState().availability
+            guard afterLoad.agentID == targetAgent else { return }
+            if activeOutbox.outgoing.clears() {
                 sentOn = waiting?.at.shown
             }
-            if keyboard, isVisible, !answering, luned.agent(at: terminal) != nil,
-                luned.reachedRoute(to: terminal) != nil, let waiting, acceptsWords(waiting)
+            if keyboard, isVisible, !answering, afterLoad.canInteract,
+                let waiting, acceptsWords(waiting)
             {
                 typing = true
             }
@@ -330,26 +363,32 @@ extension AgentView {
     }
 
     private func answer(_ answer: Answer, on screen: Screen) {
-        precondition(!answering)
-        precondition(!outbox.locked)
+        precondition(
+            screen.terminal.terminalID == terminal.terminalID,
+            "answer target must match this agent terminal")
+        let availability = currentState().availability
+        guard let targetAgent = availability.agentID,
+            availability.canInteract, !answering, !outbox.locked
+        else { return }
         sensory.fire(answer.sensoryFeedback)
         dictation.stop()
         typing = false
         answering = true
         unanswered = nil
         Task {
+            defer { answering = false }
             do {
                 try await luned.answer(answer, on: screen)
             } catch {
-                if luned.agent(at: terminal) != nil {
+                if currentState().availability.agentID == targetAgent {
                     unanswered = reason(error)
-                    sensory.fire(.error)
+                    if isVisible { sensory.fire(.error) }
                 }
             }
-            if luned.agent(at: terminal) != nil, luned.reachedRoute(to: terminal) != nil {
+            let afterAnswer = currentState().availability
+            if afterAnswer.agentID == targetAgent, afterAnswer.canInteract {
                 await load()
             }
-            answering = false
         }
     }
 }

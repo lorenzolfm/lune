@@ -19,27 +19,58 @@ struct AgentScreenRequest: Equatable {
     }
 }
 
-struct AgentScreenReading: Equatable {
-    let request: AgentScreenRequest?
-    let route: At?
-    let active: Bool
+enum AgentScreenReading: Equatable {
+    case idle
+    case load(AgentScreenRequest, route: At)
 
     var shouldLoad: Bool {
-        active && request != nil && route != nil
+        if case .load = self { true } else { false }
     }
 }
 
-struct AgentAvailability: Equatable {
-    let hasAgent: Bool
-    let isReached: Bool
+enum AgentAvailability: Equatable {
+    case exited
+    case offline(AgentScreenRequest)
+    case reached(AgentScreenRequest, route: At)
 
     init(agent: Agent?, machine: Machine?) {
-        hasAgent = agent != nil
-        isReached = machine?.reached.isReached ?? false
+        guard let agent else {
+            self = .exited
+            return
+        }
+        let request = AgentScreenRequest(agent)
+        guard let machine else {
+            self = .offline(request)
+            return
+        }
+        precondition(
+            agent.machine == machine.name,
+            "agent and machine must belong to the same host")
+        if machine.reached.isReached {
+            assert(!machine.at.via.isEmpty, "reached route host must not be empty")
+            self = .reached(request, route: machine.at)
+        } else {
+            self = .offline(request)
+        }
+    }
+
+    var agentID: AgentID? {
+        switch self {
+        case .exited: nil
+        case .offline(let request), .reached(let request, _): request.identity
+        }
+    }
+
+    var hasAgent: Bool {
+        agentID != nil
+    }
+
+    var isReached: Bool {
+        if case .reached = self { true } else { false }
     }
 
     var canInteract: Bool {
-        hasAgent && isReached
+        isReached
     }
 
     var showsWaitingContent: Bool {
@@ -47,17 +78,30 @@ struct AgentAvailability: Equatable {
     }
 
     var staleFooter: String? {
-        hasAgent
-            ? "Agent status and screen may be out of date until this machine reconnects."
-            : nil
+        switch self {
+        case .offline:
+            "Agent status and screen may be out of date until this machine reconnects."
+        case .exited, .reached:
+            nil
+        }
     }
 
-    func canRefreshLoad(hasRoute: Bool) -> Bool {
-        hasAgent && hasRoute
+    func screenReading(active: Bool) -> AgentScreenReading {
+        guard active, case .reached(let request, let route) = self else {
+            return .idle
+        }
+        return .load(request, route: route)
     }
 
-    func shouldClearScreenState(after previous: AgentAvailability) -> Bool {
-        previous.hasAgent && !hasAgent
+    func clearsScreenState(after previous: AgentAvailability) -> Bool {
+        switch (previous.agentID, agentID) {
+        case (nil, _):
+            false
+        case (.some, nil):
+            true
+        case (let before?, let now?):
+            before != now
+        }
     }
 }
 

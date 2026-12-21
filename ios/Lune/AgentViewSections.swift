@@ -5,6 +5,17 @@ struct AgentStatusHeader: View {
     let agent: Agent?
     let machine: String
 
+    init(agent: Agent?, machine: String) {
+        precondition(!machine.isEmpty, "agent machine name must not be empty")
+        if let agent {
+            precondition(
+                agent.machine == machine,
+                "agent and header machine must belong to the same host")
+        }
+        self.agent = agent
+        self.machine = machine
+    }
+
     var body: some View {
         if let agent {
             Section {
