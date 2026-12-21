@@ -7053,18 +7053,12 @@ impl SidebarState {
                     continue;
                 };
                 let level = match flow.status {
-                    FlowStatus::Paused {
-                        notice_dismissed: false,
-                        ..
-                    } => Level::Warn,
+                    FlowStatus::Paused { .. } if flow.status.needs_you() => Level::Warn,
                     FlowStatus::ConfirmMerge
                     | FlowStatus::Held {
                         notice_dismissed: false,
                     } => Level::Info,
-                    FlowStatus::Paused {
-                        notice_dismissed: true,
-                        ..
-                    }
+                    FlowStatus::Paused { .. }
                     | FlowStatus::Held {
                         notice_dismissed: true,
                     }
@@ -7318,6 +7312,7 @@ impl SidebarState {
                         stage: flow.stage_label.to_string(),
                         badge: flow_line_text(flow),
                         detail: flow.detail.clone(),
+                        limit_resets_at: flow.limit_resets_at,
                         status: flow.status,
                         landing: flow.landing,
                         since: flow.since,
@@ -23147,6 +23142,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: Some(detail.to_owned()),
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls,
@@ -23320,6 +23316,7 @@ mod tests {
                  (skill make-illegal-states-unrepresentable); resume when ready"
                     .to_owned(),
             ),
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: vec![FlowControl::Resume, FlowControl::Abort],
@@ -31795,6 +31792,7 @@ mod tests {
             badge: "review".to_owned(),
             status,
             detail: None,
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: Vec::new(),
@@ -31802,6 +31800,33 @@ mod tests {
             landing: false,
             since: None,
         }
+    }
+
+    #[test]
+    fn limit_waiting_flows_emit_no_standing_warn_notices() {
+        let mut sidebar = own_two_sessions();
+        sidebar.edit(|state| {
+            for shelf in &mut state.shelves {
+                for known in shelf.projects_mut() {
+                    let name = known.project.listed().name().as_str().to_owned();
+                    if let Some(worktree) = known.worktrees_mut().first_mut() {
+                        let reason = if name == "older" {
+                            PauseReason::AgentQuotaLimited
+                        } else {
+                            PauseReason::GitHubRateLimited
+                        };
+                        let mut flow = shown_flow(FlowStatus::Paused {
+                            reason,
+                            taken_over: false,
+                            notice_dismissed: false,
+                        });
+                        flow.detail = Some("waiting for limit".to_owned());
+                        worktree.flow = Some(Box::new(flow));
+                    }
+                }
+            }
+        });
+        assert_eq!(toasted(&sidebar), Vec::new());
     }
 
     #[test]

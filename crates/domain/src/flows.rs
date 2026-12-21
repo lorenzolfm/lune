@@ -6304,6 +6304,18 @@ impl FlowStatus {
 
     #[must_use]
     pub const fn to_api_status(self) -> api::flow_summary::Status {
+        self.to_api_status_with_reset(None)
+    }
+
+    #[must_use]
+    pub const fn to_api_status_with_reset(
+        self,
+        limit_resets_at_secs: Option<u64>,
+    ) -> api::flow_summary::Status {
+        assert!(
+            limit_resets_at_secs.is_none() || self.waits_for_limit(),
+            "only a limit-waiting pause carries a reset timestamp"
+        );
         match self {
             FlowStatus::Queued => api::flow_summary::Status::Queued(()),
             FlowStatus::Running => api::flow_summary::Status::Running(()),
@@ -6321,6 +6333,7 @@ impl FlowStatus {
                 reason: reason.to_api() as i32,
                 taken_over,
                 notice_dismissed,
+                limit_resets_at_secs,
             }),
             FlowStatus::Merged => api::flow_summary::Status::Merged(()),
             FlowStatus::PrOpen => api::flow_summary::Status::PrOpen(()),
@@ -6553,6 +6566,7 @@ pub struct FlowSummary {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub limit_resets_at_secs: Option<u64>,
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
@@ -8630,6 +8644,7 @@ impl FlowRun {
                 badge,
                 status: FlowStatus::Running,
                 detail: Some(detail),
+                limit_resets_at_secs: None,
                 active_view: self.active_view(),
                 resume_session: self.resume_session().cloned(),
                 controls: self.available_controls(),
@@ -8754,6 +8769,14 @@ impl FlowRun {
                 .is_none_or(|text| text.len() <= REASON_BYTES_MAX),
             "a summary detail fits its bound"
         );
+        let limit_resets_at_secs = match &self.phase {
+            FlowPhase::Paused(paused) if !paused.is_taken_over() => paused.limit_resets_at_secs,
+            _ => None,
+        };
+        assert!(
+            limit_resets_at_secs.is_none() || status.waits_for_limit(),
+            "only a limit-waiting summary carries a reset timestamp"
+        );
         FlowSummary {
             worktree: self.worktree,
             flow_name: self.flow_name.clone(),
@@ -8766,6 +8789,7 @@ impl FlowRun {
             badge,
             status,
             detail,
+            limit_resets_at_secs,
             active_view: self.active_view(),
             resume_session: self.resume_session().cloned(),
             controls: self.available_controls(),
@@ -18665,6 +18689,10 @@ mod tests {
         let FlowPhase::Paused(paused) = &registry.get(wt(1)).unwrap().phase else {
             panic!("the flow waits");
         };
+        assert_eq!(
+            registry.summary(wt(1)).unwrap().limit_resets_at_secs,
+            Some(1200)
+        );
         let mut kept = serde_json::to_value(paused).unwrap();
         assert_eq!(kept["limit_resets_at_secs"], 1200);
         let read: PauseState = serde_json::from_value(kept.clone()).unwrap();
@@ -18686,6 +18714,18 @@ mod tests {
                 .contains("cannot wait for a limit reset"),
             "{refused}"
         );
+
+        registry
+            .control(wt(1), FlowControl::TakeOver, 1104)
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+            1105,
+        );
+        let taken_summary = registry.summary(wt(1)).unwrap();
+        assert!(taken_summary.status.is_taken_over());
+        assert_eq!(taken_summary.limit_resets_at_secs, None);
     }
 
     #[test]

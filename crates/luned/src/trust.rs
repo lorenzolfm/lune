@@ -1862,6 +1862,20 @@ mod tests {
     }
 
     #[test]
+    fn trust_harness_recognizes_claude_with_centralized_mcp_flags() {
+        assert_eq!(
+            TrustHarness::from_argv(
+                "claude",
+                &[
+                    "--mcp-config".to_owned(),
+                    "/tmp/lune-1000/mcp/claude-1.json".to_owned()
+                ]
+            ),
+            Some(TrustHarness::ClaudeCode)
+        );
+    }
+
+    #[test]
     fn claude_trust_discovers_mcp_json_in_owned_worktree_and_bare_root_but_not_standalone() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);

@@ -327,6 +327,16 @@ impl Argv {
         prompt: Option<String>,
         allowed_files: &[&str],
     ) -> Result<Argv, String> {
+        Self::launch_with_mcp(harness, options, prompt, allowed_files, &[])
+    }
+
+    pub fn launch_with_mcp(
+        harness: Harness,
+        options: &LaunchOptions,
+        prompt: Option<String>,
+        allowed_files: &[&str],
+        mcp_args: &[String],
+    ) -> Result<Argv, String> {
         options.validate(harness)?;
         let mut command = vec![harness.program().to_owned()];
         if let Some(model) = &options.model {
@@ -355,6 +365,7 @@ impl Argv {
                 command.extend(rules);
             }
         }
+        command.extend(mcp_args.iter().cloned());
         if let Some(words) = prompt {
             match harness {
                 Harness::ClaudeCode | Harness::Pi | Harness::Codex => command.push("--".to_owned()),
@@ -363,6 +374,22 @@ impl Argv {
             command.push(words);
         }
         Argv::parse(command)
+    }
+
+    pub fn with_harness_args(
+        &self,
+        harness: Harness,
+        extra_args: &[String],
+    ) -> Result<Argv, String> {
+        if extra_args.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut args = self.args().to_vec();
+        insert_harness_args(harness, &mut args, extra_args);
+        let mut words = Vec::with_capacity(1 + args.len());
+        words.push(self.program().to_owned());
+        words.extend(args);
+        Argv::parse(words)
     }
 
     pub fn of_api(argv: api::Argv) -> Result<Argv, String> {
@@ -390,6 +417,24 @@ impl Argv {
     pub fn args(&self) -> &[String] {
         &self.words[1..]
     }
+}
+
+pub fn insert_harness_args(harness: Harness, args: &mut Vec<String>, extra_args: &[String]) {
+    if extra_args.is_empty() {
+        return;
+    }
+    let before_len = args.len();
+    let separator = match harness {
+        Harness::ClaudeCode | Harness::Pi | Harness::Codex => "--",
+        Harness::Antigravity => "-i",
+    };
+    let pos = args
+        .iter()
+        .position(|arg| arg == separator)
+        .unwrap_or(args.len());
+    assert!(pos <= args.len());
+    args.splice(pos..pos, extra_args.iter().cloned());
+    assert_eq!(args.len(), before_len + extra_args.len());
 }
 
 #[must_use]
@@ -1727,6 +1772,62 @@ mod tests {
                 "{mode}"
             );
         }
+    }
+
+    #[test]
+    fn launch_with_mcp_places_flags_before_prompt_separator() {
+        let mcp = vec!["--mcp-config".to_owned(), "/run/lune/mcp/c.json".to_owned()];
+        for harness in [Harness::ClaudeCode, Harness::Pi, Harness::Codex] {
+            let argv = Argv::launch_with_mcp(
+                harness,
+                &LaunchOptions::default(),
+                Some("hello".to_owned()),
+                &[],
+                &mcp,
+            )
+            .unwrap();
+            assert_eq!(
+                argv.words(),
+                &[
+                    harness.program(),
+                    "--mcp-config",
+                    "/run/lune/mcp/c.json",
+                    "--",
+                    "hello"
+                ]
+            );
+        }
+        let agy_mcp = vec!["--settings".to_owned(), "/run/lune/mcp/a.json".to_owned()];
+        let agy = Argv::launch_with_mcp(
+            Harness::Antigravity,
+            &LaunchOptions::default(),
+            Some("hello".to_owned()),
+            &[],
+            &agy_mcp,
+        )
+        .unwrap();
+        assert_eq!(
+            agy.words(),
+            &["agy", "--settings", "/run/lune/mcp/a.json", "-i", "hello"]
+        );
+
+        let base = Argv::launch(
+            Harness::ClaudeCode,
+            &LaunchOptions::default(),
+            Some("hello".to_owned()),
+        )
+        .unwrap();
+        let injected = base.with_harness_args(Harness::ClaudeCode, &mcp).unwrap();
+        assert_eq!(
+            injected.words(),
+            &[
+                "claude",
+                "--mcp-config",
+                "/run/lune/mcp/c.json",
+                "--",
+                "hello"
+            ]
+        );
     }
 
     #[test]

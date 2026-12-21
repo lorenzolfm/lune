@@ -1226,7 +1226,9 @@ pub enum FlowGroup {
     NeedsYou,
     Running,
     Landing,
+    Waiting,
     Queued,
+    Paused,
     Overnight,
     Done,
 }
@@ -1245,6 +1247,7 @@ pub struct FlowEntry {
     pub stage: String,
     pub badge: String,
     pub detail: Option<String>,
+    pub limit_resets_at: Option<SystemTime>,
     pub status: FlowStatus,
     pub landing: bool,
     pub since: Option<SystemTime>,
@@ -1283,18 +1286,22 @@ impl Entry for FlowEntry {
     }
 
     fn group(&self) -> FlowGroup {
-        match self.status {
-            FlowStatus::Paused { .. }
-            | FlowStatus::WaitingInteractive
-            | FlowStatus::Held { .. }
-            | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
+        let group = match self.status {
+            FlowStatus::Paused { .. } if self.status.needs_you() => FlowGroup::NeedsYou,
+            FlowStatus::Paused { .. } if self.status.waits_for_limit() => FlowGroup::Waiting,
+            FlowStatus::Paused { .. } => FlowGroup::Paused,
+            FlowStatus::WaitingInteractive | FlowStatus::Held { .. } | FlowStatus::ConfirmMerge => {
+                FlowGroup::NeedsYou
+            }
             FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => FlowGroup::Done,
             FlowStatus::Queued => FlowGroup::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
                 FlowGroup::Landing
             }
             FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowGroup::Running,
-        }
+        };
+        assert_eq!(group == FlowGroup::NeedsYou, self.waits());
+        group
     }
 
     fn heading(group: FlowGroup) -> Option<&'static str> {
@@ -1302,7 +1309,9 @@ impl Entry for FlowEntry {
             FlowGroup::NeedsYou => "Needs you",
             FlowGroup::Running => "Running",
             FlowGroup::Landing => "Landing",
+            FlowGroup::Waiting => "Waiting",
             FlowGroup::Queued => "Queued",
+            FlowGroup::Paused => "Paused",
             FlowGroup::Overnight => "Overnight queue",
             FlowGroup::Done => "Done today",
         })
@@ -1338,10 +1347,24 @@ impl Entry for FlowEntry {
         indent.push_span(Span::raw(" ".repeat(gap)));
         assert!(indent.width() >= DETAIL_INDENT);
         lines.extend(pieced(pieces, DOT, indent, width));
-        if matches!(self.status, FlowStatus::Queued | FlowStatus::Held { .. })
-            && let Some(detail) = self.detail.as_deref()
+        let shows_detail = matches!(self.status, FlowStatus::Queued | FlowStatus::Held { .. })
+            || self.status.waits_for_limit()
+            || matches!(
+                self.status,
+                FlowStatus::Paused {
+                    notice_dismissed: false,
+                    ..
+                }
+            );
+        if shows_detail
+            && let Some(detail) = crate::local_time::flow_reset_detail(
+                self.status,
+                self.limit_resets_at,
+                self.detail.as_deref(),
+                wall,
+            )
         {
-            lines.extend(detail_lines(detail, width));
+            lines.extend(detail_lines(&detail, width));
         }
         lines
     }
@@ -1754,6 +1777,7 @@ mod tests {
             stage: "review".to_owned(),
             badge: "2/3 review".to_owned(),
             detail: None,
+            limit_resets_at: None,
             status,
             landing: false,
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(since)),
@@ -1766,6 +1790,77 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
         }
+    }
+
+    #[test]
+    fn limit_waits_and_dismissed_pauses_leave_needs_you_and_show_reset_detail() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut quota = flow(
+            1,
+            "quota-wait",
+            FlowStatus::Paused {
+                reason: PauseReason::AgentQuotaLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            100,
+        );
+        quota.detail = Some("waiting for agent quota until 18:20 UTC".to_owned());
+        quota.limit_resets_at = Some(wall + Duration::from_secs(3600));
+
+        let mut github = flow(
+            2,
+            "github-wait",
+            FlowStatus::Paused {
+                reason: PauseReason::GitHubRateLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            110,
+        );
+        github.detail = Some("waiting for GitHub's rate limit until 19:00 UTC".to_owned());
+
+        let mut dismissed = flow(
+            3,
+            "dismissed-pause",
+            FlowStatus::Paused {
+                reason: PauseReason::StepFailed,
+                taken_over: false,
+                notice_dismissed: true,
+            },
+            120,
+        );
+        dismissed.detail = Some("step failed".to_owned());
+
+        let mut actionable = flow(4, "needs-action", paused(), 130);
+        actionable.detail = Some("paused by user".to_owned());
+
+        assert_eq!(quota.group(), FlowGroup::Waiting);
+        assert!(!quota.waits());
+        assert_eq!(github.group(), FlowGroup::Waiting);
+        assert!(!github.waits());
+        assert_eq!(dismissed.group(), FlowGroup::Paused);
+        assert!(!dismissed.waits());
+        assert_eq!(actionable.group(), FlowGroup::NeedsYou);
+        assert!(actionable.waits());
+
+        let quota_text = text(&quota.lines(80, wall)).join("\n");
+        assert!(
+            quota_text.contains("waiting for agent quota until"),
+            "{quota_text}"
+        );
+        let github_text = text(&github.lines(80, wall)).join("\n");
+        assert!(
+            github_text.contains("waiting for GitHub's rate limit until 19:00 UTC"),
+            "{github_text}"
+        );
+        let actionable_text = text(&actionable.lines(80, wall)).join("\n");
+        assert!(
+            actionable_text.contains("paused by user"),
+            "{actionable_text}"
+        );
+        let dismissed_text = text(&dismissed.lines(80, wall)).join("\n");
+        assert!(!dismissed_text.contains("step failed"), "{dismissed_text}");
     }
 
     fn review(number: u64, stage: ReviewStage, modified: u64) -> SavedReview {

@@ -20905,6 +20905,7 @@ mod tests {
                         reason: luned::api::FlowPauseReason::UserPaused.into(),
                         taken_over: true,
                         notice_dismissed: false,
+                        limit_resets_at_secs: None,
                     },
                 )),
                 effort: None,
@@ -20945,6 +20946,7 @@ mod tests {
                 reason: luned::api::FlowPauseReason::UserPaused.into(),
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             },
         ));
         assert!(take_over_notice(&not_taken).is_err());
@@ -21010,6 +21012,7 @@ mod tests {
             badge: "step failed".to_owned(),
             status,
             detail: detail.map(str::to_owned),
+            limit_resets_at: None,
             active_view: None,
             resume_session: None,
             controls: Vec::new(),
