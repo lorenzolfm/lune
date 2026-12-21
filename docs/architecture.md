@@ -372,6 +372,10 @@ as not served:
   worktree or a terminal, reorder projects or worktrees, or reorder a
   worktree's terminals.
 
+The retired `FileIssue` RPC returns `Unimplemented` on both the local socket
+and the tailnet. Local clients use `DraftIssue` and `CreateIssue`. Neither
+replacement is served over the tailnet.
+
 The phone watches one luned per machine in its Machines list, each with its own
 connection, so every machine has to list the phone in its own `devices` file.
 The list holds `MACHINES_MAX` machines at the most, and a machine once: a name
