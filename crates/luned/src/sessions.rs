@@ -26,6 +26,7 @@ pub const METADATA_TAIL_BYTES: u64 = 128 * 1024;
 pub const SEARCH_FILE_BYTES_MAX: u64 = 1024 * 1024;
 pub const SEARCH_TOTAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
 pub const SCAN_TIME_BUDGET: Duration = Duration::from_millis(1500);
+pub const ENUMERATION_TTL: Duration = Duration::from_secs(2);
 pub const SNIPPET_CHARS_MAX: usize = 180;
 pub const PROMPT_CHARS_MAX: usize = 240;
 pub const REPLY_CHARS_MAX: usize = 240;
@@ -41,6 +42,7 @@ const _: () = assert!(SEARCH_FILE_BYTES_MAX > 0);
 const _: () = assert!(SEARCH_TOTAL_BYTES_MAX >= SEARCH_FILE_BYTES_MAX);
 const _: () = assert!(SNIPPET_CHARS_MAX > 16);
 const _: () = assert!(QUERY_BYTES_MAX > 0);
+const _: () = assert!(!ENUMERATION_TTL.is_zero());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionScope {
@@ -449,7 +451,7 @@ impl SessionsPage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct SessionMeta {
     cwd: Option<Dir>,
     title: Option<String>,
@@ -457,17 +459,27 @@ struct SessionMeta {
     latest_reply: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CacheEntry {
     size: u64,
     modified: SystemTime,
     meta: SessionMeta,
 }
 
+#[derive(Debug)]
+struct CachedEnumeration {
+    folders: Folders,
+    harness: Option<TranscriptHarness>,
+    collected_at: Instant,
+    files: Vec<SessionFile>,
+    truncated: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct SessionIndex {
     entries: HashMap<PathBuf, CacheEntry>,
     agy_workspaces: AgyWorkspaces,
+    enumeration: Option<CachedEnumeration>,
 }
 
 impl SessionIndex {
@@ -481,19 +493,33 @@ impl SessionIndex {
         self.entries.len()
     }
 
+    pub fn invalidate_enumeration(&mut self) {
+        self.enumeration = None;
+    }
+
     pub fn list_sessions(
         &mut self,
         folders: &Folders,
         ctx: &ProjectContext,
         req: &ListRequest,
     ) -> SessionsPage {
+        self.list_sessions_at(folders, ctx, req, Instant::now())
+    }
+
+    fn list_sessions_at(
+        &mut self,
+        folders: &Folders,
+        ctx: &ProjectContext,
+        req: &ListRequest,
+        now: Instant,
+    ) -> SessionsPage {
         assert!(req.limit > 0, "a list asks for at least one session");
         let mut sessions = Vec::new();
-        let truncated = self.scan(folders, ctx, req, |file, meta| {
+        let truncated = self.scan_at(folders, ctx, req, now, |file, meta, cwd| {
             if sessions.len() >= req.limit {
                 return ControlFlow::Break(());
             }
-            sessions.push(summary(file, meta, ctx, None));
+            sessions.push(summary(file, meta, cwd, ctx, None));
             ControlFlow::Continue(())
         });
         assert!(sessions.len() <= req.limit);
@@ -509,13 +535,23 @@ impl SessionIndex {
         ctx: &ProjectContext,
         req: &SearchRequest,
     ) -> SessionsPage {
+        self.search_sessions_at(folders, ctx, req, Instant::now())
+    }
+
+    fn search_sessions_at(
+        &mut self,
+        folders: &Folders,
+        ctx: &ProjectContext,
+        req: &SearchRequest,
+        now: Instant,
+    ) -> SessionsPage {
         if req.query.is_empty() {
-            return self.list_sessions(folders, ctx, &req.list);
+            return self.list_sessions_at(folders, ctx, &req.list, now);
         }
         let mut bytes_left = SEARCH_TOTAL_BYTES_MAX;
         let mut unsearched = false;
         let mut hits: Vec<(SessionMatch, SessionSummary)> = Vec::new();
-        let stopped = self.scan(folders, ctx, &req.list, |file, meta| {
+        let stopped = self.scan_at(folders, ctx, &req.list, now, |file, meta, cwd| {
             if bytes_left == 0 {
                 return ControlFlow::Break(());
             }
@@ -525,9 +561,9 @@ impl SessionIndex {
                 return ControlFlow::Continue(());
             };
             bytes_left -= tail.bytes_read;
-            match search_tail(file.harness, meta, &req.query, &tail) {
+            match search_tail(file.harness, meta, cwd, &req.query, &tail) {
                 Some(matched) => {
-                    let found = summary(file, meta, ctx, Some(matched.clone()));
+                    let found = summary(file, meta, cwd, ctx, Some(matched.clone()));
                     hits.push((matched, found));
                 }
                 None => unsearched |= tail.cut,
@@ -549,64 +585,78 @@ impl SessionIndex {
         }
     }
 
-    fn scan(
+    fn refresh_enumeration(
+        &mut self,
+        folders: &Folders,
+        wanted: Option<TranscriptHarness>,
+        now: Instant,
+        deadline: Instant,
+    ) {
+        let hit = self.enumeration.as_ref().is_some_and(|cached| {
+            cached.folders == *folders
+                && now.saturating_duration_since(cached.collected_at) < ENUMERATION_TTL
+                && (cached.harness.is_none() || cached.harness == wanted)
+        });
+        if hit {
+            return;
+        }
+        let (files, truncated) =
+            folders.enumerate_sessions(wanted, SESSIONS_SCAN_MAX, Some(deadline));
+        assert!(files.len() <= SESSIONS_SCAN_MAX);
+        self.enumeration = Some(CachedEnumeration {
+            folders: folders.clone(),
+            harness: wanted,
+            collected_at: now,
+            files,
+            truncated,
+        });
+    }
+
+    fn scan_at(
         &mut self,
         folders: &Folders,
         ctx: &ProjectContext,
         req: &ListRequest,
-        mut visit: impl FnMut(&SessionFile, &SessionMeta) -> ControlFlow<()>,
+        now: Instant,
+        mut visit: impl FnMut(&SessionFile, &SessionMeta, Option<&Dir>) -> ControlFlow<()>,
     ) -> bool {
         let started = Instant::now();
         let wanted = req.harness.and_then(TranscriptHarness::of);
-        let (files, mut truncated) = folders.enumerate_sessions(wanted, SESSIONS_SCAN_MAX);
+        self.refresh_enumeration(folders, wanted, now, started + SCAN_TIME_BUDGET);
+        let Some(enumeration) = self.enumeration.as_ref() else {
+            return false;
+        };
+        let files = &enumeration.files;
+        let mut truncated = enumeration.truncated;
         assert!(files.len() <= SESSIONS_SCAN_MAX);
         self.agy_workspaces.refresh(folders);
         let fitting = ctx.fitting(&req.scope);
-        for file in &files {
+        for file in files {
+            if wanted.is_some_and(|harness| file.harness != harness) {
+                continue;
+            }
             if started.elapsed() >= SCAN_TIME_BUDGET {
                 truncated = true;
                 break;
             }
-            let meta = match self.meta(file) {
+            let meta = match ensure_meta(&mut self.entries, file) {
                 Ok(meta) => meta,
                 Err(error) => {
                     truncated |= error.kind() != io::ErrorKind::NotFound;
                     continue;
                 }
             };
-            if !ctx.fits(&fitting, meta.cwd.as_ref()) {
+            let cwd = resolved_cwd(file, meta, &self.agy_workspaces);
+            if !ctx.fits(&fitting, cwd) {
                 continue;
             }
-            if visit(file, &meta).is_break() {
+            if visit(file, meta, cwd).is_break() {
                 truncated = true;
                 break;
             }
         }
         self.evict_if_needed();
         truncated
-    }
-
-    fn meta(&mut self, file: &SessionFile) -> io::Result<SessionMeta> {
-        let cached = self
-            .entries
-            .get(&file.path)
-            .filter(|entry| entry.size == file.size && entry.modified == file.modified);
-        let mut meta = if let Some(entry) = cached {
-            entry.meta.clone()
-        } else {
-            let meta = extract_file_metadata(file)?;
-            let entry = CacheEntry {
-                size: file.size,
-                modified: file.modified,
-                meta: meta.clone(),
-            };
-            self.entries.insert(file.path.clone(), entry);
-            meta
-        };
-        if file.harness == TranscriptHarness::Antigravity {
-            meta.cwd = self.agy_workspaces.of(&file.session_id).cloned();
-        }
-        Ok(meta)
     }
 
     fn evict_if_needed(&mut self) {
@@ -626,6 +676,39 @@ impl SessionIndex {
     }
 }
 
+fn ensure_meta<'a>(
+    entries: &'a mut HashMap<PathBuf, CacheEntry>,
+    file: &SessionFile,
+) -> io::Result<&'a SessionMeta> {
+    let fresh = entries
+        .get(&file.path)
+        .is_some_and(|entry| entry.size == file.size && entry.modified == file.modified);
+    if !fresh {
+        let meta = extract_file_metadata(file)?;
+        entries.insert(
+            file.path.clone(),
+            CacheEntry {
+                size: file.size,
+                modified: file.modified,
+                meta,
+            },
+        );
+    }
+    Ok(&entries[&file.path].meta)
+}
+
+fn resolved_cwd<'a>(
+    file: &SessionFile,
+    meta: &'a SessionMeta,
+    agy_workspaces: &'a AgyWorkspaces,
+) -> Option<&'a Dir> {
+    if file.harness == TranscriptHarness::Antigravity {
+        agy_workspaces.of(&file.session_id)
+    } else {
+        meta.cwd.as_ref()
+    }
+}
+
 fn bounded_limit(asked: u32) -> usize {
     let limit = match asked {
         0 => SESSIONS_LIMIT_DEFAULT,
@@ -637,15 +720,16 @@ fn bounded_limit(asked: u32) -> usize {
 fn summary(
     file: &SessionFile,
     meta: &SessionMeta,
+    cwd: Option<&Dir>,
     ctx: &ProjectContext,
     matched: Option<SessionMatch>,
 ) -> SessionSummary {
     let harness = file.harness.harness();
-    let worktree = meta.cwd.as_ref().and_then(|cwd| ctx.worktree_of(cwd));
+    let worktree = cwd.and_then(|cwd| ctx.worktree_of(cwd));
     SessionSummary {
         session_id: file.session_id.clone(),
         harness,
-        cwd: meta.cwd.clone(),
+        cwd: cwd.cloned(),
         title: meta.title.clone(),
         first_prompt: meta.first_prompt.clone(),
         latest_reply: meta.latest_reply.clone(),
@@ -789,6 +873,7 @@ impl<'a> Tally<'a> {
 fn search_tail(
     harness: TranscriptHarness,
     meta: &SessionMeta,
+    cwd: Option<&Dir>,
     query: &Query,
     tail: &Tail,
 ) -> Option<SessionMatch> {
@@ -810,7 +895,7 @@ fn search_tail(
     if let Some(title) = &meta.title {
         tally.read(title);
     }
-    if let Some(cwd) = &meta.cwd {
+    if let Some(cwd) = cwd {
         tally.read(cwd.as_str());
     }
     tally.matched()
@@ -1238,6 +1323,7 @@ mod tests {
                 .to_string(),
             ],
         );
+        index.invalidate_enumeration();
         let after = index.list_sessions(&folders, &ProjectContext::default(), &req);
         assert_eq!(
             after.sessions[0].latest_reply.as_deref(),
@@ -1424,5 +1510,199 @@ mod tests {
         let part = SessionsPage::of_api(vec![undated, summary.to_api()], false);
         assert_eq!(part.sessions, [summary]);
         assert!(part.truncated);
+    }
+
+    #[test]
+    fn enumeration_cache_reuses_snapshot_within_ttl_for_list_and_search() {
+        let (dir, folders) = temp_folders();
+        write_lines(&claude_file(&dir, 1), &[claude_user("/w", "alpha prompt")]);
+        let pi_id = "22222222-2222-4222-8222-222222222222";
+        write_lines(
+            &dir.path()
+                .join("pi/sessions/proj")
+                .join(format!("20261220_{pi_id}.jsonl")),
+            &[
+                json!({"type": "session", "version": 3, "id": pi_id, "cwd": "/w"}).to_string(),
+                json!({
+                    "type": "message",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "beta pi prompt"}]
+                    }
+                })
+                .to_string(),
+            ],
+        );
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let t0 = Instant::now();
+        let first = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), t0);
+        assert_eq!(first.sessions.len(), 2);
+
+        write_lines(
+            &claude_file(&dir, 2),
+            &[claude_user("/w", "gamma newly written")],
+        );
+
+        let within_ttl = t0 + Duration::from_millis(500);
+        let cached_list =
+            index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), within_ttl);
+        assert_eq!(cached_list.sessions.len(), 2);
+
+        let cached_search =
+            index.search_sessions_at(&folders, &ctx, &searching("gamma"), within_ttl);
+        assert_eq!(cached_search.sessions, []);
+
+        let pi_filtered = index.list_sessions_at(
+            &folders,
+            &ctx,
+            &ListRequest {
+                scope: SessionScope::All,
+                harness: Some(Harness::Pi),
+                limit: 50,
+            },
+            within_ttl,
+        );
+        assert_eq!(pi_filtered.sessions.len(), 1);
+        assert_eq!(pi_filtered.sessions[0].harness, Harness::Pi);
+    }
+
+    #[test]
+    fn expired_enumeration_ttl_re_enumerates_and_picks_up_new_files() {
+        let (dir, folders) = temp_folders();
+        write_lines(&claude_file(&dir, 1), &[claude_user("/w", "first session")]);
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let t0 = Instant::now();
+        let first = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), t0);
+        assert_eq!(first.sessions.len(), 1);
+
+        write_lines(
+            &claude_file(&dir, 2),
+            &[claude_user("/w", "second session")],
+        );
+
+        let still_fresh = t0 + ENUMERATION_TTL.saturating_sub(Duration::from_millis(1));
+        let before_expiry =
+            index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), still_fresh);
+        assert_eq!(before_expiry.sessions.len(), 1);
+
+        let expired = t0 + ENUMERATION_TTL;
+        let after_expiry =
+            index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), expired);
+        assert_eq!(after_expiry.sessions.len(), 2);
+    }
+
+    #[test]
+    fn enumeration_cache_keys_on_folders_and_cold_harness_filter() {
+        let (dir_a, folders_a) = temp_folders();
+        let (dir_b, folders_b) = temp_folders();
+        write_lines(&claude_file(&dir_a, 1), &[claude_user("/w", "from a")]);
+        let pi_id = "33333333-3333-4333-8333-333333333333";
+        write_lines(
+            &dir_a
+                .path()
+                .join("pi/sessions/proj")
+                .join(format!("20261220_{pi_id}.jsonl")),
+            &[json!({"type": "session", "version": 3, "id": pi_id, "cwd": "/w"}).to_string()],
+        );
+        write_lines(&claude_file(&dir_b, 9), &[claude_user("/w", "from b")]);
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let t0 = Instant::now();
+
+        let pi_cold = index.list_sessions_at(
+            &folders_a,
+            &ctx,
+            &ListRequest {
+                scope: SessionScope::All,
+                harness: Some(Harness::Pi),
+                limit: 50,
+            },
+            t0,
+        );
+        assert_eq!(pi_cold.sessions.len(), 1);
+        assert_eq!(pi_cold.sessions[0].harness, Harness::Pi);
+
+        let all_a = index.list_sessions_at(&folders_a, &ctx, &listing(SessionScope::All), t0);
+        assert_eq!(all_a.sessions.len(), 2);
+
+        let all_b = index.list_sessions_at(&folders_b, &ctx, &listing(SessionScope::All), t0);
+        assert_eq!(all_b.sessions.len(), 1);
+        assert_eq!(all_b.sessions[0].first_prompt.as_deref(), Some("from b"));
+    }
+
+    #[test]
+    fn borrowed_scope_check_filters_claude_and_agy_without_cloning_meta() {
+        let (dir, folders) = temp_folders();
+        let wt_a = "/repo/worktrees/alpha";
+        let wt_other = "/other/project";
+
+        write_lines(&claude_file(&dir, 1), &[claude_user(wt_a, "claude in a")]);
+        write_lines(
+            &claude_file(&dir, 2),
+            &[claude_user(wt_other, "claude in other")],
+        );
+
+        let agy_a = "77777777-7777-4777-8777-777777777777";
+        let agy_other = "88888888-8888-4888-8888-888888888888";
+        for (id, prompt) in [(agy_a, "agy in a"), (agy_other, "agy in other")] {
+            write_lines(
+                &dir.path()
+                    .join("agy/brain")
+                    .join(id)
+                    .join(".system_generated/logs/transcript.jsonl"),
+                &[json!({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>")
+                })
+                .to_string()],
+            );
+        }
+        write_lines(
+            &dir.path().join("agy/history.jsonl"),
+            &[
+                json!({"display": "a", "workspace": wt_a, "conversationId": agy_a}).to_string(),
+                json!({"display": "other", "workspace": wt_other, "conversationId": agy_other})
+                    .to_string(),
+            ],
+        );
+
+        let ctx = ProjectContext {
+            worktrees: vec![
+                known(wt_a, "/repo", 10, 1),
+                known(wt_other, wt_other, 20, 2),
+            ],
+            live: HashSet::new(),
+        };
+
+        let mut index = SessionIndex::new();
+        let warmed = index.list_sessions(&folders, &ctx, &listing(SessionScope::All));
+        assert_eq!(warmed.sessions.len(), 4);
+        assert_eq!(index.cached_len(), 4);
+
+        let only_a = index.list_sessions(
+            &folders,
+            &ctx,
+            &listing(SessionScope::Workspace(dir_at(wt_a))),
+        );
+        assert_eq!(only_a.sessions.len(), 2);
+        assert!(only_a.sessions.iter().all(|s| s.cwd == Some(dir_at(wt_a))));
+        assert!(
+            only_a
+                .sessions
+                .iter()
+                .any(|s| s.harness == Harness::Antigravity && s.session_id.as_str() == agy_a)
+        );
+        assert!(
+            only_a
+                .sessions
+                .iter()
+                .any(|s| s.harness == Harness::ClaudeCode)
+        );
     }
 }
