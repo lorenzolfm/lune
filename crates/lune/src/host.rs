@@ -142,7 +142,7 @@ use crate::talk;
 use crate::update;
 use crate::viewed::{
     self, Across, CursorStyle, DrawnTiles, Heeded, Placing, Viewed, VisualExit, VisualKeyed,
-    VisualSync,
+    VisualReadDone, VisualSync,
 };
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
@@ -284,6 +284,10 @@ pub enum Event {
         number: u64,
         watcher: u64,
         seen: Seen,
+    },
+    VisualRead {
+        number: u64,
+        read: VisualReadDone,
     },
     Daemon(Result<Host, String>),
     Notice(Level, Said),
@@ -6837,6 +6841,15 @@ impl App {
                 dirty |= self.sync_visual(VisualExit::KeepScroll);
                 dirty
             }
+            Event::VisualRead { number, read } => {
+                let keyed = self.pane.with_viewed_mut(|right| {
+                    (right.number() == number).then(|| right.visual_read_done(read))
+                });
+                match keyed.flatten() {
+                    Some(keyed) => self.apply_visual_keyed(keyed),
+                    None => false,
+                }
+            }
             Event::Work { number, listed } => {
                 let shown = self.home().is_some_and(|home| home.number() == number);
                 if let Some(home) = self.homes.iter_mut().find(|it| it.number() == number) {
@@ -9329,6 +9342,11 @@ impl App {
         let Some(keyed) = self.pane.with_viewed_mut(|right| right.visual_key(key)) else {
             return false;
         };
+        self.apply_visual_keyed(keyed)
+    }
+
+    #[must_use]
+    fn apply_visual_keyed(&mut self, keyed: VisualKeyed) -> bool {
         match keyed {
             VisualKeyed::Ignored => false,
             VisualKeyed::Changed => true,
@@ -33466,6 +33484,210 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|notice| notice.level() == Level::Warn
                     && notice.text().contains("single_key_shortcuts")),
             "invalid [keys] config surfaces a warning notice"
+        );
+    }
+
+    #[test]
+    fn run_loop_processes_seen_frames_redraws_and_esc_cancellation_while_visual_read_in_flight() {
+        use std::sync::Arc;
+        use std::thread;
+
+        use luned::mux::own::frames::Scrollback;
+
+        let scrollback = 600u32;
+        let mock = Arc::new(crate::viewed::tests::DelayedMockMux::start(
+            Duration::from_millis(10),
+            17,
+            4,
+            scrollback,
+            true,
+            Arc::new(|row| match row {
+                5 => "deepneedle match ".to_owned(),
+                _ => format!("history row {row:04} "),
+            }),
+        ));
+        let state = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            folder: Err(Said::new("none".to_owned()).unwrap()),
+            dir: state.path().to_owned(),
+            columns: 120,
+            rows: 24,
+        };
+        let (events, inbox) = events();
+        let to_loop = events.to_loop();
+        let arriving = Arriving {
+            start: None,
+            runs_in: None,
+            news: News::within(state.path()),
+            unkept: None,
+            colours: Colours::default(),
+            theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            accessibility: luned::accessibility::Setting::Read(
+                luned::accessibility::AccessibilityConfig::default(),
+            ),
+            keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
+            releases: false,
+            graphics: Graphics::Plain,
+            desktop: Desktop::unserved(&events),
+        };
+        let state_folder = state::Folder::at(state.path().to_owned());
+        let (mut app, mut runtime) = App::opened(launch, &state_folder, arriving, events);
+        app.sidebar.dismiss_every_notice();
+
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let initial_rows = [
+            "alpha beta  gamma",
+            "delta eps   zeta ",
+            "theta iota  kappa",
+            "lambda mu   nu   ",
+        ];
+        app.viewed_mut()
+            .unwrap()
+            .apply_test_frame(visual_test_frame(
+                11,
+                &initial_rows,
+                Some((0, 0)),
+                Scrollback::new(scrollback, 0).unwrap(),
+            ))
+            .unwrap();
+        let _watcher = app
+            .viewed_mut()
+            .unwrap()
+            .set_test_mux_socket(mock.socket.clone());
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let initial_pos = app.viewed().unwrap().visual_cursor_pos().unwrap();
+
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_for_feeder = Arc::clone(&done);
+        let mock_for_feeder = Arc::clone(&mock);
+        let feeder = thread::spawn(move || {
+            let key_event =
+                |code| Event::Input(Input::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            to_loop.send(key_event(KeyCode::Char('/'))).unwrap();
+            for ch in "deepneedle".chars() {
+                to_loop.send(key_event(KeyCode::Char(ch))).unwrap();
+            }
+            to_loop.send(key_event(KeyCode::Enter)).unwrap();
+
+            luned::tasks::shared().block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    mock_for_feeder.inflight_entered.notified(),
+                )
+                .await
+                .expect("read_rows reached mock server");
+            });
+
+            mock_for_feeder.wait_show_connected(Duration::from_secs(5));
+            let terminal = TerminalKey {
+                id: NonZeroU32::new(11).unwrap(),
+                made: lune_domain::mux::OwnMade::from_nanos(1),
+            };
+            mock_for_feeder.push_frame(
+                terminal,
+                17,
+                &[
+                    "alpha beta  gamma",
+                    "live-frame-ok    ",
+                    "theta iota  kappa",
+                    "lambda mu   nu   ",
+                ],
+                scrollback,
+            );
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            to_loop.send(key_event(KeyCode::Esc)).unwrap();
+            cancel_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            mock_for_feeder.gate.as_ref().unwrap().notify_waiters();
+            thread::sleep(Duration::from_millis(50));
+            done_for_feeder.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let writes = Writes::default();
+        let written = Rc::clone(&writes.written);
+        let viewport = ratatui::Viewport::Fixed(Rect::new(0, 0, 120, 24));
+        let mut terminal =
+            Terminal::with_options(CrosstermBackend::new(writes), TerminalOptions { viewport })
+                .unwrap();
+
+        let mut saw_live_frame = false;
+        let mut saw_cancelled = false;
+        let _looping = Looping::begun();
+        let start = Moment::now();
+        app.tick(start);
+        runtime
+            .perform(&mut app, terminal.backend_mut(), start)
+            .unwrap();
+        app.draw_due(&mut terminal, start).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "run_loop stalled: saw_live_frame={saw_live_frame} saw_cancelled={saw_cancelled}"
+            );
+            let wait = app.wait(Moment::now()).min(Duration::from_millis(20));
+            if let Ok(event) = inbox.recv_timeout(wait) {
+                let now = Moment::now();
+                runtime.on_event(&event);
+                app.handle_with_copies(event, now);
+                runtime
+                    .perform(&mut app, terminal.backend_mut(), now)
+                    .unwrap();
+            }
+            let now = Moment::now();
+            app.tick(now);
+            runtime
+                .perform(&mut app, terminal.backend_mut(), now)
+                .unwrap();
+            app.draw_due(&mut terminal, now).unwrap();
+
+            if !saw_live_frame
+                && written
+                    .borrow()
+                    .iter()
+                    .any(|chunk| String::from_utf8_lossy(chunk).contains("live-frame-ok"))
+            {
+                saw_live_frame = true;
+                let _ = seen_tx.send(());
+            }
+            if saw_live_frame && !saw_cancelled && !app.viewed().unwrap().has_pending_visual_read()
+            {
+                saw_cancelled = true;
+                let _ = cancel_tx.send(());
+            }
+        }
+        feeder.join().unwrap();
+
+        assert!(
+            saw_live_frame,
+            "run_loop rendered live Event::Seen frame while read_rows was in flight"
+        );
+        assert!(
+            saw_cancelled,
+            "Esc cancelled in-flight visual read immediately while read_rows was blocked"
+        );
+        assert_eq!(
+            app.viewed().unwrap().visual_cursor_pos().unwrap(),
+            initial_pos,
+            "cancelled search did not move VisualCursor"
         );
     }
 }
