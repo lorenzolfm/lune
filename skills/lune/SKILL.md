@@ -84,6 +84,11 @@ lune orchestrate --main [--harness <claude|pi|agy|codex>]
 lune orchestrate --list
 lune orchestrate --stop <project>|--main
 lune resume [--rules] [--reload] [--terminal <id>]
+lune mcp list [--project <name>] [--harness <claude|pi|agy|codex>] [--json]
+lune mcp add <name> [--command <cmd>] [--arg <arg>...] [--env <KEY=VAL>...] [--url <url>] [--header <KEY=VAL>...] [--allow <claude|pi|agy|codex>...] [--deny <claude|pi|agy|codex>...] [--disabled]
+lune mcp remove <name>
+lune mcp toggle <name> [--project <name>] [--enable|--disable]
+lune mcp import [--from <claude|codex|all>] [--dry-run] [--overwrite]
 lune terminate [--yes <plan>]
 lune info
 lune doctor

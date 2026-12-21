@@ -1132,6 +1132,7 @@ fn pi_builtin_rule() -> TrustRule {
             "--api-key",
             "--append-system-prompt",
             "--extension",
+            "--mcp-config",
             "--model",
             "--models",
             "--prompt-template",
@@ -1494,5 +1495,48 @@ enabled = false
         }
         let rust_flags = pi_builtin_rule().flags.expect("pi builtin has flags");
         assert_eq!(ts_flags, rust_flags);
+    }
+
+    #[test]
+    fn builtin_rules_preserve_mcp_launch_flags_for_all_harnesses() {
+        let claude = claude_builtin_rule().flags.expect("claude flags");
+        assert_eq!(
+            claude.get("--mcp-config"),
+            Some(&FlagRule {
+                action: FlagAction::Keep,
+                values: FlagValues::Many,
+            })
+        );
+        assert_eq!(
+            claude.get("--strict-mcp-config"),
+            Some(&FlagRule {
+                action: FlagAction::Keep,
+                values: FlagValues::None,
+            })
+        );
+        let codex = codex_builtin_rule().flags.expect("codex flags");
+        assert_eq!(
+            codex.get("--config"),
+            Some(&FlagRule {
+                action: FlagAction::Keep,
+                values: FlagValues::One,
+            })
+        );
+        let agy = agy_builtin_rule().flags.expect("agy flags");
+        assert_eq!(
+            agy.get("--settings"),
+            Some(&FlagRule {
+                action: FlagAction::Keep,
+                values: FlagValues::One,
+            })
+        );
+        let pi = pi_builtin_rule().flags.expect("pi flags");
+        assert_eq!(
+            pi.get("--mcp-config"),
+            Some(&FlagRule {
+                action: FlagAction::Keep,
+                values: FlagValues::One,
+            })
+        );
     }
 }

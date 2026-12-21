@@ -32,6 +32,7 @@ use crate::forward_cli;
 use crate::handoff;
 use crate::journal_cli;
 use crate::machines::{self, Added};
+use crate::mcp_cli;
 use crate::orchestrate;
 use crate::prune;
 use crate::rebase;
@@ -725,6 +726,13 @@ pub enum Command {
         action: term_cli::Action,
     },
     #[command(
+        about = "List, add, remove, toggle, or import centralized MCP servers in config.toml"
+    )]
+    Mcp {
+        #[command(subcommand)]
+        action: mcp_cli::Action,
+    },
+    #[command(
         about = "Search past agent session transcripts across Claude, Codex, Pi, and Antigravity \
                  (supports case-insensitive keywords and quoted exact phrases), locally or on a \
                  remote machine with `--on`. Exits 5 where no luned runs"
@@ -790,6 +798,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ask(folder, current, |daemon| watch(daemon, *after, output))
         }
         Command::Bridge => bridge::run(folder),
+        Command::Mcp { action } => mcp_cli::run(action),
         Command::Tray => crate::tray::run(folder),
         Command::Ssh { destination } => ssh(destination, folder),
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),

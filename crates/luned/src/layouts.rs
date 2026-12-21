@@ -871,6 +871,7 @@ pub fn start(
         continue_workers: Arc::new(AtomicUsize::new(0)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
         trust,
+        mcp_artifacts: BTreeMap::new(),
     };
     let thread = thread::Builder::new().name("layouts".to_owned());
     thread.spawn(move || run(layouts, &commands, sweep))?;
@@ -914,6 +915,18 @@ struct Layouts {
     continue_workers: Arc<AtomicUsize>,
     closed_views: VecDeque<ClosedView>,
     trust: crate::trust::TrustStore,
+    mcp_artifacts: BTreeMap<TerminalViewId, std::path::PathBuf>,
+}
+
+impl Drop for Layouts {
+    fn drop(&mut self) {
+        let paths: Vec<std::path::PathBuf> = std::mem::take(&mut self.mcp_artifacts)
+            .into_values()
+            .collect();
+        for path in paths {
+            crate::mcp::remove_ephemeral_file(&path);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2718,6 +2731,19 @@ impl Layouts {
         if let Some(removed) = self.known.remove(&terminal) {
             removed.close_hold();
         }
+        let still_held = self
+            .store
+            .projects()
+            .is_some_and(|projects| projects.holding_terminal(terminal.view()).is_some());
+        if !still_held {
+            self.cleanup_mcp_artifact(terminal);
+        }
+    }
+
+    fn cleanup_mcp_artifact(&mut self, terminal: TerminalViewId) {
+        if let Some(path) = self.mcp_artifacts.remove(&terminal) {
+            crate::mcp::remove_ephemeral_file(&path);
+        }
     }
 
     fn retain_known(&mut self, mut keep: impl FnMut(&TerminalViewId, &Known) -> bool) {
@@ -3077,10 +3103,15 @@ impl Layouts {
         &mut self,
         terminal: TerminalViewId,
         cwd: &Dir,
-        runs: RunsOwned,
+        mut runs: RunsOwned,
         inner: Size,
     ) -> Result<Pending<MakeCall, Opening>, String> {
+        if let Err(error) = self.inject_mcp(terminal, &mut runs) {
+            self.unopened(terminal);
+            return Err(error);
+        }
         let Some(call) = self.make(terminal, cwd.clone(), runs, inner) else {
+            self.cleanup_mcp_artifact(terminal);
             self.unopened(terminal);
             return Err(calls::UNCALLED.to_owned());
         };
@@ -3088,6 +3119,43 @@ impl Layouts {
             call,
             then: Opening { terminal, inner },
         })
+    }
+
+    fn inject_mcp(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) -> Result<(), String> {
+        let RunsOwned::Command { program, args, .. } = runs else {
+            return Ok(());
+        };
+        let Some(harness) = crate::mcp::harness_from_program(program) else {
+            return Ok(());
+        };
+        if crate::mcp::should_skip_injection(harness, args) {
+            return Ok(());
+        }
+        let project = self.project_name_for(terminal);
+        let runtime_dir = crate::folder::find().map_err(|error| error.to_string())?;
+        let prepared = crate::mcp::prepare_for_launch(
+            harness,
+            project.as_deref(),
+            &runtime_dir,
+            terminal.view().get(),
+        )?;
+        if prepared.args.is_empty() {
+            return Ok(());
+        }
+        lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
+        if let Some(artifact) = prepared.artifact
+            && let Some(previous) = self.mcp_artifacts.insert(terminal, artifact)
+        {
+            crate::mcp::remove_ephemeral_file(&previous);
+        }
+        Ok(())
+    }
+
+    fn project_name_for(&self, terminal: TerminalViewId) -> Option<String> {
+        let projects = self.store.projects()?;
+        let (worktree, _) = projects.holding_terminal(terminal.view())?;
+        let (project, _) = projects.find(worktree.id())?;
+        Some(project.name().as_str().to_owned())
     }
 
     fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) -> Option<Dir> {
@@ -3182,6 +3250,7 @@ impl Layouts {
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
+        self.cleanup_mcp_artifact(terminal);
         match self.holding(terminal) {
             Holding::Held => {}
             Holding::Unheld => {
@@ -10801,6 +10870,7 @@ mod tests {
             continue_workers: Arc::new(AtomicUsize::new(0)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
             trust: crate::trust::TrustStore::disabled(),
+            mcp_artifacts: BTreeMap::new(),
         }
     }
 
