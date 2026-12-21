@@ -4286,7 +4286,7 @@ pub struct SidebarState {
     told: told::Told<Topic>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
-    aloud_active: bool,
+    remote_reader: bool,
     hands_free: bool,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
@@ -5267,8 +5267,8 @@ impl Sidebar {
         self.edit_if(|state| state.aloud(shown))
     }
 
-    pub fn aloud_active(&mut self, active: bool) {
-        self.edit_without_layout(|state| state.aloud_active = active);
+    pub fn remote_reader(&mut self, remote: bool) {
+        self.edit_without_layout(|state| state.remote_reader = remote);
     }
 
     pub fn hands_free(&mut self, on: bool) {
@@ -5692,7 +5692,7 @@ impl SidebarState {
             told: told::Told::default(),
             image_going: None,
             aloud: None,
-            aloud_active: false,
+            remote_reader: false,
             hands_free: false,
             making: BTreeMap::new(),
             making_here: None,
@@ -10061,7 +10061,7 @@ impl SidebarState {
         let context = self
             .row_context()
             .with_hands_free(self.hands_free)
-            .with_aloud_active(self.aloud.is_some() || self.aloud_active);
+            .with_aloud_active(self.aloud.is_some() || self.remote_reader);
         if self.showing == Showing::Flows
             && let Some(order) = self.flows.lit().and_then(FlowItem::overnight).cloned()
         {

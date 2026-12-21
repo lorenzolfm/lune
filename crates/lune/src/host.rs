@@ -8596,7 +8596,8 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
-        self.sidebar.aloud_active(self.aloud_active());
+        self.sidebar
+            .remote_reader(matches!(self.desktop.reader(), Reader::Another(_)));
         self.sidebar.aloud(self.aloud_shown())
     }
 
@@ -14240,7 +14241,8 @@ impl App {
     }
 
     fn aloud_active(&self) -> bool {
-        self.aloud_shown().is_some() || matches!(self.desktop.reader(), Reader::Another(_))
+        self.aloud.as_ref().is_some_and(Aloud::active)
+            || matches!(self.desktop.reader(), Reader::Another(_))
     }
 
     fn nameable(&self, number: NonZeroU64, under: &Where) -> Skills {
@@ -14376,28 +14378,25 @@ impl App {
     fn control_reader(&mut self, voiced: Voiced, control: Control, from: Option<u64>) -> bool {
         let aloud = self.aloud(voiced);
         match control {
-            Control::Toggle => {
-                if !aloud.toggle() {
-                    if let Some(from) = from {
-                        self.desktop
-                            .voice_reply(from, peers::FromVoiceHolder::NothingPlaying);
-                    } else {
-                        self.sidebar
-                            .notify(Level::Info, aloud::NothingPlaying.to_string());
-                        return true;
-                    }
-                }
+            Control::Hush => {
+                let _ = aloud.press(aloud::Button::Stop);
             }
-            Control::Stop => {
-                if !aloud.press(aloud::Button::Stop) {
-                    if let Some(from) = from {
-                        self.desktop
-                            .voice_reply(from, peers::FromVoiceHolder::NothingPlaying);
-                    } else {
-                        self.sidebar
-                            .notify(Level::Info, aloud::NothingPlaying.to_string());
-                        return true;
-                    }
+            Control::Toggle | Control::Stop => {
+                let changed = if control == Control::Toggle {
+                    aloud.toggle()
+                } else {
+                    aloud.press(aloud::Button::Stop)
+                };
+                if changed {
+                    return false;
+                }
+                if let Some(from) = from {
+                    self.desktop
+                        .voice_reply(from, peers::FromVoiceHolder::NothingPlaying);
+                } else {
+                    self.sidebar
+                        .notify(Level::Info, aloud::NothingPlaying.to_string());
+                    return true;
                 }
             }
             Control::Speed(change) => match aloud.speed.change(change) {
@@ -14425,12 +14424,12 @@ impl App {
                         return true;
                     }
                 }
-                aloud::Changed::AtBound(percent) => {
+                aloud::Changed::AtBound(bound) => {
                     if let Some(from) = from {
                         self.desktop
-                            .voice_reply(from, peers::FromVoiceHolder::SpeedBound(percent));
+                            .voice_reply(from, peers::FromVoiceHolder::SpeedBound(bound));
                     } else {
-                        self.sidebar.notify(Level::Info, percent.bound_notice());
+                        self.sidebar.notify(Level::Info, bound.notice());
                         return true;
                     }
                 }
@@ -14448,7 +14447,7 @@ impl App {
                     let _ = aloud.press(aloud::Button::Stop);
                 }
             }
-            Reader::Another(holder) => holder.control(Control::Stop),
+            Reader::Another(holder) => holder.control(Control::Hush),
             Reader::Nobody(_) => {}
         }
     }
@@ -27480,6 +27479,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
             Event::ControlAloud {
                 voiced,
                 from: 1,
+                control: Control::Hush,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
                 control: Control::Toggle,
             },
             now,
@@ -28198,7 +28205,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -28246,7 +28253,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}

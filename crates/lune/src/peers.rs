@@ -18,7 +18,7 @@ use luned::{FolderNames, folder};
 use rustix::fs::{Mode, OFlags};
 
 use crate::alerts::Key;
-use crate::aloud::{Change, Control, NothingPlaying, NothingToRead, Percent};
+use crate::aloud::{Bound, Change, Control, NothingPlaying, NothingToRead, Percent};
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
 use crate::notices::{Level, Standing};
@@ -161,7 +161,7 @@ pub enum FromVoiceHolder {
     NothingPlaying,
     Speed(Percent),
     SpeedUnsaved(Percent),
-    SpeedBound(Percent),
+    SpeedBound(Bound),
 }
 
 const SELECTION: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -217,7 +217,15 @@ impl FromHolder {
 }
 
 impl ToVoiceHolder {
-    fn parse(text: &str) -> Option<ToVoiceHolder> {
+    fn decoder() -> impl FnMut(&str) -> Option<Self> {
+        let mut feedback = false;
+        move |text| {
+            let requested = std::mem::replace(&mut feedback, text.trim() == "stop-with-feedback");
+            Self::parse(text, requested)
+        }
+    }
+
+    fn parse(text: &str, feedback: bool) -> Option<ToVoiceHolder> {
         let mut words = text.split_whitespace();
         let line = match words.next()? {
             "selected" => {
@@ -229,7 +237,8 @@ impl ToVoiceHolder {
                 ToVoiceHolder::Brief(String::from_utf8(brief).ok()?)
             }
             "toggle" => ToVoiceHolder::Control(Control::Toggle),
-            "stopped" => ToVoiceHolder::Control(Control::Stop),
+            "stopped" if feedback => ToVoiceHolder::Control(Control::Stop),
+            "stopped" => ToVoiceHolder::Control(Control::Hush),
             "faster" => ToVoiceHolder::Control(Control::Speed(Change::Faster)),
             "slower" => ToVoiceHolder::Control(Control::Speed(Change::Slower)),
             "normal" => ToVoiceHolder::Control(Control::Speed(Change::Normal)),
@@ -248,7 +257,8 @@ impl ToVoiceHolder {
             ToVoiceHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
             ToVoiceHolder::Control(control) => match control {
                 Control::Toggle => "toggle\n",
-                Control::Stop => "stopped\n",
+                Control::Hush => "stopped\n",
+                Control::Stop => "stop-with-feedback\nstopped\n",
                 Control::Speed(Change::Faster) => "faster\n",
                 Control::Speed(Change::Slower) => "slower\n",
                 Control::Speed(Change::Normal) => "normal\n",
@@ -268,12 +278,7 @@ impl FromVoiceHolder {
             "nothing-playing" => FromVoiceHolder::NothingPlaying,
             "speed" => FromVoiceHolder::Speed(Percent::parse(words.next()?)?),
             "speed-unsaved" => FromVoiceHolder::SpeedUnsaved(Percent::parse(words.next()?)?),
-            "speed-bound" => {
-                let percent = Percent::parse(words.next()?)?;
-                percent
-                    .is_bound()
-                    .then_some(FromVoiceHolder::SpeedBound(percent))?
-            }
+            "speed-bound" => FromVoiceHolder::SpeedBound(Bound::parse(words.next()?)?),
             _ => return None,
         };
         words.next().is_none().then_some(line)
@@ -287,7 +292,9 @@ impl FromVoiceHolder {
             FromVoiceHolder::SpeedUnsaved(percent) => {
                 format!("speed-unsaved {}\n", percent.value())
             }
-            FromVoiceHolder::SpeedBound(percent) => format!("speed-bound {}\n", percent.value()),
+            FromVoiceHolder::SpeedBound(bound) => {
+                format!("speed-bound {}\n", bound.percent().value())
+            }
         }
     }
 }
@@ -526,7 +533,7 @@ fn hear(number: u64, stream: UnixStream, events: &ToLoop) {
 }
 
 fn hear_voice(voiced: Voiced, number: u64, stream: UnixStream, events: &ToLoop) {
-    for line in lines(stream, ToVoiceHolder::parse) {
+    for line in lines(stream, ToVoiceHolder::decoder()) {
         let event = match line {
             ToVoiceHolder::Selected(selected) => Event::ReadAloud {
                 voiced,
@@ -560,7 +567,10 @@ fn hear_voice(voiced: Voiced, number: u64, stream: UnixStream, events: &ToLoop) 
     )));
 }
 
-fn lines<L>(stream: UnixStream, parse: fn(&str) -> Option<L>) -> impl Iterator<Item = L> {
+fn lines<L>(
+    stream: UnixStream,
+    mut parse: impl FnMut(&str) -> Option<L>,
+) -> impl Iterator<Item = L> {
     let mut reader = BufReader::new(stream);
     std::iter::from_fn(move || {
         loop {
@@ -951,7 +961,7 @@ fn talk_voice(
                         Level::Warn,
                         format!("{}, could not save it for next time", percent.notice()),
                     ),
-                    FromVoiceHolder::SpeedBound(percent) => (Level::Info, percent.bound_notice()),
+                    FromVoiceHolder::SpeedBound(bound) => (Level::Info, bound.notice()),
                 };
                 let event = Event::Notice(
                     level,
@@ -1121,6 +1131,7 @@ mod tests {
             ToVoiceHolder::Brief(String::new()),
             ToVoiceHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
             ToVoiceHolder::Control(Control::Toggle),
+            ToVoiceHolder::Control(Control::Hush),
             ToVoiceHolder::Control(Control::Stop),
             ToVoiceHolder::Control(Control::Speed(Change::Faster)),
             ToVoiceHolder::Control(Control::Speed(Change::Slower)),
@@ -1129,23 +1140,37 @@ mod tests {
             ToVoiceHolder::Dictating(false),
         ];
         for line in voice_lines {
-            assert_eq!(
-                ToVoiceHolder::parse(&line.said()),
-                Some(line.clone()),
-                "{:?}",
-                line.said()
-            );
+            let message = line.said();
+            let mut decoded = message.lines().filter_map(ToVoiceHolder::decoder());
+            assert_eq!(decoded.next(), Some(line), "{message:?}");
+            assert_eq!(decoded.next(), None, "{message:?}");
         }
+        let mut decode = ToVoiceHolder::decoder();
+        assert_eq!(decode("stop-with-feedback"), None);
+        assert_eq!(
+            decode("stopped"),
+            Some(ToVoiceHolder::Control(Control::Stop))
+        );
+        assert_eq!(
+            decode("stopped"),
+            Some(ToVoiceHolder::Control(Control::Hush))
+        );
+        assert_eq!(decode("stop-with-feedback"), None);
+        assert_eq!(decode("invalid"), None);
+        assert_eq!(
+            decode("stopped"),
+            Some(ToVoiceHolder::Control(Control::Hush))
+        );
         for text in ["", "hello", "brief !!", "focused", "nothing-to-read"] {
-            assert_eq!(ToVoiceHolder::parse(text), None, "{text:?}");
+            assert_eq!(ToVoiceHolder::decoder()(text), None, "{text:?}");
         }
         for reply in [
             FromVoiceHolder::NothingToRead,
             FromVoiceHolder::NothingPlaying,
             FromVoiceHolder::Speed(Percent::parse("125").unwrap()),
             FromVoiceHolder::SpeedUnsaved(Percent::parse("150").unwrap()),
-            FromVoiceHolder::SpeedBound(Percent::parse("75").unwrap()),
-            FromVoiceHolder::SpeedBound(Percent::parse("200").unwrap()),
+            FromVoiceHolder::SpeedBound(Bound::Minimum),
+            FromVoiceHolder::SpeedBound(Bound::Maximum),
         ] {
             assert_eq!(FromVoiceHolder::parse(&reply.said()), Some(reply));
         }
@@ -1346,6 +1371,7 @@ mod tests {
         let patience = Patience::begun();
         for control in [
             Control::Toggle,
+            Control::Hush,
             Control::Speed(Change::Faster),
             Control::Stop,
         ] {
@@ -1368,10 +1394,7 @@ mod tests {
             warning,
             "Reading speed 1.25x, could not save it for next time"
         );
-        peers.reply(
-            number,
-            FromVoiceHolder::SpeedBound(Percent::parse("200").unwrap()),
-        );
+        peers.reply(number, FromVoiceHolder::SpeedBound(Bound::Maximum));
         assert_eq!(note(&clicked), "Reading speed already at maximum (2x)");
         peers.reply(number, FromVoiceHolder::NothingPlaying);
         assert_eq!(note(&clicked), NothingPlaying.to_string());
@@ -1664,7 +1687,8 @@ mod tests {
         let (stream, _) = first.accept().expect("the other comes");
         reaching.dictating(true);
         assert!(
-            lines(stream, ToVoiceHolder::parse).any(|line| line == ToVoiceHolder::Dictating(true))
+            lines(stream, ToVoiceHolder::decoder())
+                .any(|line| line == ToVoiceHolder::Dictating(true))
         );
         drop(first);
 

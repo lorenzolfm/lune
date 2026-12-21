@@ -26,11 +26,12 @@ use crate::voiced::{Echo, Voiced};
 
 mod speed;
 
-pub use speed::{Change, Changed, Percent, Speed};
+pub use speed::{Bound, Change, Changed, Percent, Speed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Control {
     Toggle,
+    Hush,
     Stop,
     Speed(Change),
 }
@@ -149,7 +150,7 @@ impl Shown {
             let gap = room - badge_slot - used;
             line.spans.push(Span::raw(" ".repeat(gap + 1)));
             line.spans.push(Span::styled(label, Style::new().fg(NAME)));
-            used = drawn_width(&line, width);
+            used = room;
         }
         let toggle = if self.paused() {
             Button::GoOn
@@ -846,6 +847,10 @@ impl Aloud {
             _reading: reading,
         });
         quiet
+    }
+
+    pub fn active(&self) -> bool {
+        self.queue.busy()
     }
 
     pub fn shown(&self) -> Option<Shown> {
