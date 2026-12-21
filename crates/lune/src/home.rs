@@ -1,15 +1,13 @@
 use std::collections::HashMap;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseEvent};
 use lune_domain::projects::{Dir, ProjectId};
-use lune_protocol::github::Mergeability;
 use lune_protocol::said::Said;
-use luned::asks::Marked;
 use luned::headless::Harness;
 use luned::keys::SingleKeyShortcuts;
-use luned::work::{self, Issues, Item, Listed, Work};
+use luned::work::{self, Listed};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -21,7 +19,7 @@ use crate::ask::{self, Ask};
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
 use crate::machines::Machine;
-use crate::menu::{self, Hint};
+use crate::menu::Hint;
 use crate::moonlight;
 use crate::sidebar::{self, ACCENT};
 
@@ -53,28 +51,658 @@ const _: () = assert!(CONFLICTS_CUT.as_bytes()[CONFLICTS.len()] == b' ');
 
 const ASK_ROWS_MIN: u16 = 4;
 
-#[derive(Debug)]
-enum Listing {
-    Asking,
-    Came { shown: Shown, next: Next },
+mod list_state {
+    use std::num::NonZeroUsize;
+    use std::time::Instant;
+
+    use lune_protocol::github::Mergeability;
+    use luned::asks::Marked;
+    use luned::work::{self, Issues, Item, Listed};
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+
+    use super::{AGAIN, ASKING, ISSUES_OFF, SIDE_SEPARATOR, Side, UNHOSTED, row};
+    use crate::menu;
+    use crate::moonlight;
+    use crate::sidebar::ACCENT;
+
+    mod listed_work {
+        use luned::work::{self, Work};
+
+        #[derive(Debug)]
+        pub(in crate::home) struct ListedWork {
+            work: Work,
+            number_width: usize,
+        }
+
+        impl ListedWork {
+            pub(super) fn new(work: Work) -> Self {
+                assert!(
+                    work.pulls().len() <= work::LISTED_MAX,
+                    "listed pull requests fit within the protocol limit"
+                );
+                assert!(
+                    work.issues().open().len() <= work::LISTED_MAX,
+                    "listed issues fit within the protocol limit"
+                );
+                let number_width = work
+                    .issues()
+                    .open()
+                    .iter()
+                    .map(|it| it.number.width())
+                    .chain(work.pulls().iter().map(|it| it.number.width()))
+                    .max()
+                    .unwrap_or(0);
+                if work.pulls().is_empty() && work.issues().open().is_empty() {
+                    assert_eq!(number_width, 0, "empty work has zero number width");
+                } else {
+                    assert!(
+                        number_width >= 2,
+                        "non-empty work formats prefixed positive numbers"
+                    );
+                }
+                Self { work, number_width }
+            }
+
+            pub(in crate::home) fn work(&self) -> &Work {
+                &self.work
+            }
+
+            pub(super) fn number_width(&self) -> usize {
+                self.number_width
+            }
+        }
+    }
+
+    mod cached_list {
+        use ratatui::text::Line;
+
+        use super::ListCacheKey;
+
+        #[derive(Debug)]
+        pub(super) struct CachedList {
+            key: ListCacheKey,
+            lines: Vec<Line<'static>>,
+        }
+
+        impl CachedList {
+            pub(super) fn new(key: ListCacheKey, lines: Vec<Line<'static>>) -> Self {
+                assert!(
+                    lines.len() <= key.window.rows.get(),
+                    "cached list fits inside the viewport window"
+                );
+                Self { key, lines }
+            }
+
+            pub(super) fn key(&self) -> ListCacheKey {
+                self.key
+            }
+
+            pub(super) fn lines(&self) -> &[Line<'static>] {
+                self.lines.as_slice()
+            }
+        }
+    }
+
+    use cached_list::CachedList;
+    use listed_work::ListedWork;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct ListWindow {
+        pub(super) width: usize,
+        pub(super) top: usize,
+        pub(super) rows: NonZeroUsize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ListCacheKey {
+        revision: u64,
+        window: ListWindow,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ListLayout {
+        pulls_start: usize,
+        separator: usize,
+        issues_heading: usize,
+        issues_start: usize,
+    }
+
+    impl ListLayout {
+        fn for_pulls(pulls_count: usize) -> Self {
+            assert!(
+                pulls_count <= work::LISTED_MAX,
+                "pull request count fits within the protocol limit"
+            );
+            let pulls_start = 1;
+            let separator = pulls_start + pulls_count.max(1);
+            let issues_heading = separator + 1;
+            let issues_start = issues_heading + 1;
+            assert!(separator > pulls_start);
+            assert_eq!(issues_start, issues_heading + 1);
+            Self {
+                pulls_start,
+                separator,
+                issues_heading,
+                issues_start,
+            }
+        }
+
+        fn total_lines(self, issues: &Issues) -> usize {
+            match issues {
+                Issues::Off => self.issues_heading + 2,
+                Issues::Open(open) => {
+                    assert!(
+                        open.len() <= work::LISTED_MAX,
+                        "issue count fits within the protocol limit"
+                    );
+                    self.issues_start + open.len().max(1)
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) enum Listing {
+        Asking,
+        Came { shown: Shown, next: Next },
+    }
+
+    #[derive(Debug)]
+    pub(super) enum Shown {
+        Listed {
+            listed: ListedWork,
+            stale: Option<String>,
+        },
+        Unhosted,
+        Unlisted(String),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Next {
+        Asking,
+        At(Instant),
+    }
+
+    #[derive(Debug)]
+    pub(super) struct ListState {
+        listing: Listing,
+        cursor: Option<Item>,
+        marked: Marked,
+        revision: u64,
+        cache: Option<CachedList>,
+        #[cfg(test)]
+        list_rebuilds: usize,
+        #[cfg(test)]
+        rows_formatted: usize,
+    }
+
+    impl ListState {
+        pub(super) fn new() -> Self {
+            Self {
+                listing: Listing::Asking,
+                cursor: None,
+                marked: Marked::default(),
+                revision: 0,
+                cache: None,
+                #[cfg(test)]
+                list_rebuilds: 0,
+                #[cfg(test)]
+                rows_formatted: 0,
+            }
+        }
+
+        pub(super) fn fetching(&self) -> bool {
+            match self.listing {
+                Listing::Asking
+                | Listing::Came {
+                    next: Next::Asking, ..
+                } => true,
+                Listing::Came {
+                    next: Next::At(_), ..
+                } => false,
+            }
+        }
+
+        pub(super) fn relist(&mut self, now: Instant) -> bool {
+            let Listing::Came { next, .. } = &mut self.listing else {
+                return false;
+            };
+            let due = matches!(*next, Next::At(at) if now >= at + AGAIN);
+            if due {
+                *next = Next::Asking;
+            }
+            due
+        }
+
+        pub(super) fn due(&self) -> Option<Instant> {
+            match self.listing {
+                Listing::Came {
+                    next: Next::At(at), ..
+                } => Some(at + AGAIN),
+                Listing::Came {
+                    next: Next::Asking, ..
+                }
+                | Listing::Asking => None,
+            }
+        }
+
+        pub(super) fn stale_reason(&self) -> Option<&str> {
+            match &self.listing {
+                Listing::Came {
+                    shown:
+                        Shown::Listed {
+                            stale: Some(why), ..
+                        },
+                    ..
+                } => Some(why.as_str()),
+                Listing::Asking
+                | Listing::Came {
+                    shown: Shown::Listed { stale: None, .. } | Shown::Unhosted | Shown::Unlisted(_),
+                    ..
+                } => None,
+            }
+        }
+
+        pub(super) fn marked(&self) -> &Marked {
+            &self.marked
+        }
+
+        #[cfg(test)]
+        pub(super) fn cursor(&self) -> Option<Item> {
+            self.cursor
+        }
+
+        #[cfg(test)]
+        pub(super) fn listing(&self) -> &Listing {
+            &self.listing
+        }
+
+        #[cfg(test)]
+        pub(super) fn list_rebuilds(&self) -> usize {
+            self.list_rebuilds
+        }
+
+        #[cfg(test)]
+        pub(super) fn rows_formatted(&self) -> usize {
+            self.rows_formatted
+        }
+
+        fn bump_revision(&mut self) {
+            self.revision = self
+                .revision
+                .checked_add(1)
+                .expect("list revisions do not wrap");
+        }
+
+        pub(super) fn listed(&mut self, listed: Result<Listed, String>, now: Instant) {
+            let was = self.at(&self.items());
+            let last = match std::mem::replace(&mut self.listing, Listing::Asking) {
+                Listing::Asking => None,
+                Listing::Came {
+                    shown,
+                    next: Next::Asking,
+                } => Some(shown),
+                Listing::Came {
+                    next: Next::At(_), ..
+                } => {
+                    unreachable!("a listing comes only when one was asked")
+                }
+            };
+            let shown = match (listed, last) {
+                (Ok(Listed::Work(work)), _) => Shown::Listed {
+                    listed: ListedWork::new(work),
+                    stale: None,
+                },
+                (Ok(Listed::Unhosted), _) => Shown::Unhosted,
+                (Err(why), Some(Shown::Listed { listed, .. })) => Shown::Listed {
+                    listed,
+                    stale: Some(why),
+                },
+                (Err(why), None | Some(Shown::Unhosted | Shown::Unlisted(_))) => {
+                    Shown::Unlisted(why)
+                }
+            };
+            self.listing = Listing::Came {
+                shown,
+                next: Next::At(now),
+            };
+            let items = self.items();
+            self.marked.retain(|item| items.contains(item));
+            let near = was.map_or(0, |was| was.min(items.len().saturating_sub(1)));
+            let kept = self.cursor.filter(|item| items.contains(item));
+            self.cursor = kept.or_else(|| items.get(near).copied());
+            self.cache = None;
+            self.bump_revision();
+            self.held_on(&items);
+        }
+
+        fn held_on(&self, items: &[Item]) {
+            assert_eq!(
+                self.cursor.is_some(),
+                !items.is_empty(),
+                "the cursor is on an item once any is listed"
+            );
+            if let Some(cursor) = self.cursor {
+                assert!(items.contains(&cursor), "the cursor is on a listed item");
+            }
+            assert!(
+                self.marked.iter().all(|marked| items.contains(marked)),
+                "only what is listed is marked"
+            );
+        }
+
+        fn at(&self, items: &[Item]) -> Option<usize> {
+            self.cursor
+                .and_then(|cursor| items.iter().position(|item| *item == cursor))
+        }
+
+        fn items(&self) -> Vec<Item> {
+            let Listing::Came {
+                shown: Shown::Listed { listed, .. },
+                ..
+            } = &self.listing
+            else {
+                return Vec::new();
+            };
+            let work = listed.work();
+            let pulls = work.pulls().iter().map(|pull| Item::Pull(pull.number));
+            pulls
+                .chain(
+                    work.issues()
+                        .open()
+                        .iter()
+                        .map(|issue| Item::Issue(issue.number)),
+                )
+                .collect()
+        }
+
+        fn set_cursor(&mut self, next: Option<Item>, items: &[Item]) {
+            if self.cursor != next {
+                self.cursor = next;
+                self.bump_revision();
+            }
+            self.held_on(items);
+        }
+
+        pub(super) fn step_up(&mut self) {
+            let items = self.items();
+            let at = self.at(&items).map_or(0, |at| at.saturating_sub(1));
+            let next = items.get(at).copied();
+            self.set_cursor(next, &items);
+        }
+
+        pub(super) fn step_down(&mut self) {
+            let items = self.items();
+            let last = items.len().saturating_sub(1);
+            let at = self.at(&items).map_or(0, |at| (at + 1).min(last));
+            let next = items.get(at).copied();
+            self.set_cursor(next, &items);
+        }
+
+        pub(super) fn mark(&mut self) {
+            let Some(item) = self.cursor else {
+                return;
+            };
+            assert!(self.items().contains(&item), "only a listed item is marked");
+            self.marked.toggle(item);
+            self.bump_revision();
+        }
+
+        pub(super) fn cursor_line(&self) -> Option<usize> {
+            let Listing::Came {
+                shown: Shown::Listed { listed, .. },
+                ..
+            } = &self.listing
+            else {
+                assert_eq!(
+                    self.cursor, None,
+                    "a cursor exists only when work is listed"
+                );
+                return None;
+            };
+            let cursor = self.cursor?;
+            let work = listed.work();
+            let layout = ListLayout::for_pulls(work.pulls().len());
+            let line = match cursor {
+                Item::Pull(number) => {
+                    let index = work
+                        .pulls()
+                        .iter()
+                        .position(|pull| pull.number == number)
+                        .expect("the cursor pull request is listed");
+                    layout.pulls_start + index
+                }
+                Item::Issue(number) => {
+                    let index = work
+                        .issues()
+                        .open()
+                        .iter()
+                        .position(|issue| issue.number == number)
+                        .expect("the cursor issue is listed");
+                    layout.issues_start + index
+                }
+            };
+            assert!(
+                line < layout.total_lines(work.issues()),
+                "cursor line is within the listed lines"
+            );
+            Some(line)
+        }
+
+        pub(super) fn visible_lines(&mut self, window: ListWindow) -> &[Line<'static>] {
+            let key = ListCacheKey {
+                revision: self.revision,
+                window,
+            };
+            let hit = self
+                .cache
+                .as_ref()
+                .is_some_and(|cached| cached.key() == key);
+            if hit {
+                let lines = self
+                    .cache
+                    .as_ref()
+                    .expect("cache hit implies cached list is present")
+                    .lines();
+                assert!(
+                    lines.len() <= window.rows.get(),
+                    "cached list fits inside the viewport window"
+                );
+                return lines;
+            }
+            #[cfg(test)]
+            let mut formatted = 0;
+            let lines = self.list_lines_window(
+                window,
+                #[cfg(test)]
+                &mut formatted,
+            );
+            #[cfg(test)]
+            {
+                self.list_rebuilds += 1;
+                self.rows_formatted += formatted;
+            }
+            self.cache.insert(CachedList::new(key, lines)).lines()
+        }
+
+        fn list_lines_window(
+            &self,
+            window: ListWindow,
+            #[cfg(test)] rows_formatted: &mut usize,
+        ) -> Vec<Line<'static>> {
+            let width = window.width;
+            let top = window.top;
+            let below = window.rows.get();
+            let end = top.saturating_add(below);
+            let dim = Style::new().add_modifier(Modifier::DIM);
+            let shown = match &self.listing {
+                Listing::Asking => {
+                    let lines = if top == 0 {
+                        vec![Line::styled(format!("   {ASKING}"), dim)]
+                    } else {
+                        Vec::new()
+                    };
+                    assert!(lines.len() <= below);
+                    return lines;
+                }
+                Listing::Came { shown, .. } => shown,
+            };
+            let listed = match shown {
+                Shown::Unhosted => {
+                    let lines: Vec<Line<'static>> = menu::wrap(&format!(" {UNHOSTED}"), width, dim)
+                        .into_iter()
+                        .skip(top)
+                        .take(below)
+                        .collect();
+                    assert!(lines.len() <= below);
+                    return lines;
+                }
+                Shown::Unlisted(why) => {
+                    let said = format!(" gh lists nothing here: {why}");
+                    let red = Style::new().fg(moonlight::RED);
+                    let lines: Vec<Line<'static>> = menu::wrap(&said, width, red)
+                        .into_iter()
+                        .skip(top)
+                        .take(below)
+                        .collect();
+                    assert!(lines.len() <= below);
+                    return lines;
+                }
+                Shown::Listed { listed, .. } => listed,
+            };
+            let work = listed.work();
+            let number_width = listed.number_width();
+            let pulls = work.pulls();
+            let layout = ListLayout::for_pulls(pulls.len());
+            let total_lines = layout.total_lines(work.issues());
+            let expected_lines = total_lines.saturating_sub(top).min(below);
+            let mut lines = Vec::with_capacity(expected_lines);
+            let heading = |title: &str, count: usize, more: bool| {
+                let more = if more { "+" } else { "" };
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {title}"),
+                        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" · {count}{more}"), dim),
+                ])
+            };
+            if top == 0 {
+                lines.push(heading("Pull requests", pulls.len(), work.more().pulls));
+            }
+            if pulls.is_empty() {
+                if (top..end).contains(&layout.pulls_start) {
+                    lines.push(Line::styled("   no open pull requests", dim));
+                }
+            } else {
+                let start = top.saturating_sub(layout.pulls_start);
+                let stop = end.saturating_sub(layout.pulls_start).min(pulls.len());
+                if start < stop {
+                    for pull in &pulls[start..stop] {
+                        assert!(
+                            number_width >= pull.number.width(),
+                            "precomputed number width covers every pull request number"
+                        );
+                        let here = self.cursor == Some(Item::Pull(pull.number));
+                        let marked = self.marked.contains(&Item::Pull(pull.number));
+                        let plain;
+                        let side = if pull.mergeability == Some(Mergeability::Conflicting) {
+                            Side::Conflicting {
+                                branch: &pull.branch,
+                                draft: pull.draft,
+                            }
+                        } else if pull.draft {
+                            plain = format!("{}{SIDE_SEPARATOR}draft", pull.branch);
+                            Side::Plain(&plain)
+                        } else {
+                            Side::Plain(pull.branch.as_str())
+                        };
+                        let pull_label = pull.number.to_string();
+                        lines.push(row(
+                            width,
+                            (here, marked),
+                            (&pull_label, number_width),
+                            &pull.title,
+                            side,
+                        ));
+                        #[cfg(test)]
+                        {
+                            *rows_formatted += 1;
+                        }
+                    }
+                }
+            }
+            if (top..end).contains(&layout.separator) {
+                lines.push(Line::default());
+            }
+            let issues = match work.issues() {
+                Issues::Open(issues) => issues,
+                Issues::Off => {
+                    if (top..end).contains(&layout.issues_heading) {
+                        lines.push(Line::styled(
+                            " Issues",
+                            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    if (top..end).contains(&(layout.issues_heading + 1)) {
+                        lines.push(Line::styled(ISSUES_OFF, dim));
+                    }
+                    assert_eq!(
+                        lines.len(),
+                        expected_lines,
+                        "windowed list matches exact visible line count"
+                    );
+                    return lines;
+                }
+            };
+            if (top..end).contains(&layout.issues_heading) {
+                lines.push(heading("Issues", issues.len(), work.more().issues));
+            }
+            if issues.is_empty() {
+                if (top..end).contains(&layout.issues_start) {
+                    lines.push(Line::styled("   no open issues", dim));
+                }
+            } else {
+                let start = top.saturating_sub(layout.issues_start);
+                let stop = end.saturating_sub(layout.issues_start).min(issues.len());
+                if start < stop {
+                    for issue in &issues[start..stop] {
+                        assert!(
+                            number_width >= issue.number.width(),
+                            "precomputed number width covers every issue number"
+                        );
+                        let here = self.cursor == Some(Item::Issue(issue.number));
+                        let marked = self.marked.contains(&Item::Issue(issue.number));
+                        let side = issue.labels.join(", ");
+                        let issue_label = issue.number.to_string();
+                        lines.push(row(
+                            width,
+                            (here, marked),
+                            (&issue_label, number_width),
+                            &issue.title,
+                            Side::Plain(&side),
+                        ));
+                        #[cfg(test)]
+                        {
+                            *rows_formatted += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                lines.len(),
+                expected_lines,
+                "windowed list matches exact visible line count"
+            );
+            lines
+        }
+    }
 }
 
-#[derive(Debug)]
-enum Shown {
-    Listed {
-        work: Work,
-        number_width: usize,
-        stale: Option<String>,
-    },
-    Unhosted,
-    Unlisted(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Next {
-    Asking,
-    At(Instant),
-}
+use list_state::{ListState, ListWindow};
+#[cfg(test)]
+use list_state::{Listing, Shown};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HomeId(NonZeroU64);
@@ -107,27 +735,12 @@ enum Named {
 }
 
 #[derive(Debug)]
-struct CachedList {
-    width: usize,
-    top: usize,
-    below: usize,
-    lines: Vec<Line<'static>>,
-}
-
-#[derive(Debug)]
 pub struct Home {
     number: HomeId,
     on: Machine,
     project: ProjectId,
     named: Named,
-    listing: Listing,
-    cursor: Option<Item>,
-    marked: Marked,
-    list_cache: Option<CachedList>,
-    #[cfg(test)]
-    list_rebuilds: usize,
-    #[cfg(test)]
-    rows_formatted: usize,
+    list: ListState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -159,14 +772,7 @@ impl Home {
             on,
             project,
             named: Named::Not { asks },
-            listing: Listing::Asking,
-            cursor: None,
-            marked: Marked::default(),
-            list_cache: None,
-            #[cfg(test)]
-            list_rebuilds: 0,
-            #[cfg(test)]
-            rows_formatted: 0,
+            list: ListState::new(),
         }
     }
 
@@ -229,126 +835,19 @@ impl Home {
     }
 
     pub fn fetching(&self) -> bool {
-        match self.listing {
-            Listing::Asking
-            | Listing::Came {
-                next: Next::Asking, ..
-            } => true,
-            Listing::Came {
-                next: Next::At(_), ..
-            } => false,
-        }
+        self.list.fetching()
     }
 
     pub fn relist(&mut self, now: Instant) -> bool {
-        let Listing::Came { next, .. } = &mut self.listing else {
-            return false;
-        };
-        let due = matches!(*next, Next::At(at) if now >= at + AGAIN);
-        if due {
-            *next = Next::Asking;
-        }
-        due
+        self.list.relist(now)
     }
 
     pub fn due(&self) -> Option<Instant> {
-        match self.listing {
-            Listing::Came {
-                next: Next::At(at), ..
-            } => Some(at + AGAIN),
-            Listing::Came {
-                next: Next::Asking, ..
-            }
-            | Listing::Asking => None,
-        }
+        self.list.due()
     }
 
     pub fn listed(&mut self, listed: Result<Listed, String>, now: Instant) {
-        let was = self.at(&self.items());
-        let last = match std::mem::replace(&mut self.listing, Listing::Asking) {
-            Listing::Asking => None,
-            Listing::Came {
-                shown,
-                next: Next::Asking,
-            } => Some(shown),
-            Listing::Came {
-                next: Next::At(_), ..
-            } => {
-                unreachable!("a listing comes only when one was asked")
-            }
-        };
-        let shown = match (listed, last) {
-            (Ok(Listed::Work(work)), _) => {
-                let number_width = number_width(&work);
-                Shown::Listed {
-                    work,
-                    number_width,
-                    stale: None,
-                }
-            }
-            (Ok(Listed::Unhosted), _) => Shown::Unhosted,
-            (
-                Err(why),
-                Some(Shown::Listed {
-                    work, number_width, ..
-                }),
-            ) => Shown::Listed {
-                work,
-                number_width,
-                stale: Some(why),
-            },
-            (Err(why), None | Some(Shown::Unhosted | Shown::Unlisted(_))) => Shown::Unlisted(why),
-        };
-        self.listing = Listing::Came {
-            shown,
-            next: Next::At(now),
-        };
-        self.list_cache = None;
-        let items = self.items();
-        self.marked.retain(|item| items.contains(item));
-        let near = was.map_or(0, |was| was.min(items.len().saturating_sub(1)));
-        let kept = self.cursor.filter(|item| items.contains(item));
-        self.cursor = kept.or_else(|| items.get(near).copied());
-        self.held_on(&items);
-    }
-
-    fn held_on(&self, items: &[Item]) {
-        assert_eq!(
-            self.cursor.is_some(),
-            !items.is_empty(),
-            "the cursor is on an item once any is listed"
-        );
-        if let Some(cursor) = self.cursor {
-            assert!(items.contains(&cursor), "the cursor is on a listed item");
-        }
-        assert!(
-            self.marked.iter().all(|marked| items.contains(marked)),
-            "only what is listed is marked"
-        );
-    }
-
-    fn at(&self, items: &[Item]) -> Option<usize> {
-        self.cursor
-            .and_then(|cursor| items.iter().position(|item| *item == cursor))
-    }
-
-    fn items(&self) -> Vec<Item> {
-        let Listing::Came {
-            shown: Shown::Listed { work, .. },
-            ..
-        } = &self.listing
-        else {
-            return Vec::new();
-        };
-        let pulls = work.pulls().iter().map(|pull| Item::Pull(pull.number));
-        pulls
-            .chain(
-                work.issues()
-                    .open()
-                    .iter()
-                    .map(|issue| Item::Issue(issue.number)),
-            )
-            .collect()
+        self.list.listed(listed, now);
     }
 
     pub fn key(
@@ -410,7 +909,7 @@ impl Home {
             ask::DockedKeyed::Ignored => Keyed::Ignored,
             ask::DockedKeyed::Changed => Keyed::Changed,
             ask::DockedKeyed::Send => ask
-                .prepare_turn(turns, self.marked.clone(), picked)
+                .prepare_turn(turns, self.list.marked().clone(), picked)
                 .map_or(Keyed::Changed, |pending| Keyed::Send(Box::new(pending))),
             ask::DockedKeyed::Copy(excerpt) => Keyed::Copy(excerpt),
             ask::DockedKeyed::Interrupt => {
@@ -420,35 +919,15 @@ impl Home {
     }
 
     fn step_up(&mut self) {
-        let items = self.items();
-        let at = self.at(&items).map_or(0, |at| at.saturating_sub(1));
-        let next = items.get(at).copied();
-        if self.cursor != next {
-            self.cursor = next;
-            self.list_cache = None;
-        }
-        self.held_on(&items);
+        self.list.step_up();
     }
 
     fn step_down(&mut self) {
-        let items = self.items();
-        let last = items.len().saturating_sub(1);
-        let at = self.at(&items).map_or(0, |at| (at + 1).min(last));
-        let next = items.get(at).copied();
-        if self.cursor != next {
-            self.cursor = next;
-            self.list_cache = None;
-        }
-        self.held_on(&items);
+        self.list.step_down();
     }
 
     fn mark(&mut self) {
-        let Some(item) = self.cursor else {
-            return;
-        };
-        assert!(self.items().contains(&item), "only a listed item is marked");
-        self.marked.toggle(item);
-        self.list_cache = None;
+        self.list.mark();
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -570,6 +1049,10 @@ impl Home {
     }
 
     fn draw_lists(&mut self, buffer: &mut Buffer, area: Rect) {
+        let rows = usize::from(area.height);
+        if rows == 0 {
+            return;
+        }
         let width = usize::from(area.width);
         let dim = Style::new().add_modifier(Modifier::DIM);
         let head = match &self.named {
@@ -586,13 +1069,7 @@ impl Home {
             Named::Not { .. } => Line::styled(" …", dim),
         };
         let mut head = vec![head];
-        if let Listing::Came {
-            shown: Shown::Listed {
-                stale: Some(why), ..
-            },
-            ..
-        } = &self.listing
-        {
+        if let Some(why) = self.list.stale_reason() {
             let why = format!(" not listed again: {why}");
             head.push(Line::styled(
                 sidebar::cut(&why, width),
@@ -600,42 +1077,31 @@ impl Home {
             ));
         }
         head.push(Line::default());
-        let rows = usize::from(area.height);
-        let below = rows.saturating_sub(head.len());
-        let at = self.cursor_line();
+        let Some(below) = NonZeroUsize::new(rows.saturating_sub(head.len())) else {
+            for (line, y) in head.iter().take(rows).zip(area.top()..area.bottom()) {
+                buffer.set_line(area.x, y, line, area.width);
+            }
+            return;
+        };
+        let at = self.list.cursor_line();
         let top = match at {
-            Some(at) if below > 0 && at >= below => at + 1 - below,
+            Some(at) if at >= below.get() => at + 1 - below.get(),
             Some(_) | None => 0,
         };
-        let cache_hit = self.list_cache.as_ref().is_some_and(|cached| {
-            cached.width == width && cached.top == top && cached.below == below
-        });
-        if !cache_hit {
-            #[cfg(test)]
-            let mut formatted = 0;
-            let lines = self.list_lines_window(
-                width,
-                top,
-                below,
-                #[cfg(test)]
-                &mut formatted,
-            );
-            self.list_cache = Some(CachedList {
-                width,
-                top,
-                below,
-                lines,
-            });
-            #[cfg(test)]
-            {
-                self.list_rebuilds += 1;
-                self.rows_formatted += formatted;
-            }
+        if let Some(at) = at {
+            assert!(at >= top, "scroll top does not pass the cursor");
+            assert!(at < top + below.get(), "scroll window contains the cursor");
         }
-        let lines = self
-            .list_cache
-            .as_ref()
-            .map_or(&[][..], |cached| cached.lines.as_slice());
+        let window = ListWindow {
+            width,
+            top,
+            rows: below,
+        };
+        let lines = self.list.visible_lines(window);
+        assert!(
+            lines.len() <= below.get(),
+            "visible list lines fit below the header"
+        );
         for (line, y) in head
             .iter()
             .chain(lines.iter())
@@ -645,196 +1111,6 @@ impl Home {
             buffer.set_line(area.x, y, line, area.width);
         }
     }
-
-    fn cursor_line(&self) -> Option<usize> {
-        let Listing::Came {
-            shown: Shown::Listed { work, .. },
-            ..
-        } = &self.listing
-        else {
-            return None;
-        };
-        let cursor = self.cursor?;
-        match cursor {
-            Item::Pull(number) => work
-                .pulls()
-                .iter()
-                .position(|pull| pull.number == number)
-                .map(|index| 1 + index),
-            Item::Issue(number) => {
-                let issues_start = 1 + work.pulls().len().max(1) + 2;
-                work.issues()
-                    .open()
-                    .iter()
-                    .position(|issue| issue.number == number)
-                    .map(|index| issues_start + index)
-            }
-        }
-    }
-
-    fn list_lines_window(
-        &self,
-        width: usize,
-        top: usize,
-        below: usize,
-        #[cfg(test)] rows_formatted: &mut usize,
-    ) -> Vec<Line<'static>> {
-        if below == 0 {
-            return Vec::new();
-        }
-        let end = top.saturating_add(below);
-        let dim = Style::new().add_modifier(Modifier::DIM);
-        let shown = match &self.listing {
-            Listing::Asking => {
-                return if top == 0 {
-                    vec![Line::styled(format!("   {ASKING}"), dim)]
-                } else {
-                    Vec::new()
-                };
-            }
-            Listing::Came { shown, .. } => shown,
-        };
-        let (work, number_width) = match shown {
-            Shown::Unhosted => {
-                return menu::wrap(&format!(" {UNHOSTED}"), width, dim)
-                    .into_iter()
-                    .skip(top)
-                    .take(below)
-                    .collect();
-            }
-            Shown::Unlisted(why) => {
-                let said = format!(" gh lists nothing here: {why}");
-                let red = Style::new().fg(moonlight::RED);
-                return menu::wrap(&said, width, red)
-                    .into_iter()
-                    .skip(top)
-                    .take(below)
-                    .collect();
-            }
-            Shown::Listed {
-                work, number_width, ..
-            } => (work, *number_width),
-        };
-        let mut lines = Vec::with_capacity(below);
-        let heading = |title: &str, count: usize, more: bool| {
-            let more = if more { "+" } else { "" };
-            Line::from(vec![
-                Span::styled(
-                    format!(" {title}"),
-                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" · {count}{more}"), dim),
-            ])
-        };
-        if top == 0 {
-            lines.push(heading(
-                "Pull requests",
-                work.pulls().len(),
-                work.more().pulls,
-            ));
-        }
-        let pulls = work.pulls();
-        if pulls.is_empty() {
-            if (top..end).contains(&1) {
-                lines.push(Line::styled("   no open pull requests", dim));
-            }
-        } else {
-            let start = top.saturating_sub(1);
-            let stop = end.saturating_sub(1).min(pulls.len());
-            if start < stop {
-                for pull in &pulls[start..stop] {
-                    let here = self.cursor == Some(Item::Pull(pull.number));
-                    let marked = self.marked.contains(&Item::Pull(pull.number));
-                    let plain;
-                    let side = if pull.mergeability == Some(Mergeability::Conflicting) {
-                        Side::Conflicting {
-                            branch: &pull.branch,
-                            draft: pull.draft,
-                        }
-                    } else if pull.draft {
-                        plain = format!("{}{SIDE_SEPARATOR}draft", pull.branch);
-                        Side::Plain(&plain)
-                    } else {
-                        Side::Plain(pull.branch.as_str())
-                    };
-                    let pull_label = pull.number.to_string();
-                    lines.push(row(
-                        width,
-                        (here, marked),
-                        (&pull_label, number_width),
-                        &pull.title,
-                        side,
-                    ));
-                    #[cfg(test)]
-                    {
-                        *rows_formatted += 1;
-                    }
-                }
-            }
-        }
-        let separator_line = 1 + pulls.len().max(1);
-        if (top..end).contains(&separator_line) {
-            lines.push(Line::default());
-        }
-        let issues_heading_line = separator_line + 1;
-        let issues = match work.issues() {
-            Issues::Open(issues) => issues,
-            Issues::Off => {
-                if (top..end).contains(&issues_heading_line) {
-                    lines.push(Line::styled(
-                        " Issues",
-                        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    ));
-                }
-                if (top..end).contains(&(issues_heading_line + 1)) {
-                    lines.push(Line::styled(ISSUES_OFF, dim));
-                }
-                return lines;
-            }
-        };
-        if (top..end).contains(&issues_heading_line) {
-            lines.push(heading("Issues", issues.len(), work.more().issues));
-        }
-        let issues_start = issues_heading_line + 1;
-        if issues.is_empty() {
-            if (top..end).contains(&issues_start) {
-                lines.push(Line::styled("   no open issues", dim));
-            }
-        } else {
-            let start = top.saturating_sub(issues_start);
-            let stop = end.saturating_sub(issues_start).min(issues.len());
-            if start < stop {
-                for issue in &issues[start..stop] {
-                    let here = self.cursor == Some(Item::Issue(issue.number));
-                    let marked = self.marked.contains(&Item::Issue(issue.number));
-                    let side = issue.labels.join(", ");
-                    let issue_label = issue.number.to_string();
-                    lines.push(row(
-                        width,
-                        (here, marked),
-                        (&issue_label, number_width),
-                        &issue.title,
-                        Side::Plain(&side),
-                    ));
-                    #[cfg(test)]
-                    {
-                        *rows_formatted += 1;
-                    }
-                }
-            }
-        }
-        lines
-    }
-}
-
-fn number_width(work: &Work) -> usize {
-    work.issues()
-        .open()
-        .iter()
-        .map(|it| it.number.width())
-        .chain(work.pulls().iter().map(|it| it.number.width()))
-        .max()
-        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -1013,9 +1289,12 @@ fn row(
 #[cfg(test)]
 mod tests {
 
-    use luned::work::{Issue, IssueNumber, More, Pull, PullNumber};
+    use lune_protocol::github::Mergeability;
+    use luned::asks::Marked;
+    use luned::work::{Issue, IssueNumber, Issues, Item, More, Pull, PullNumber, Work};
 
     use super::*;
+    use crate::menu;
 
     fn issue_num(at: u32) -> IssueNumber {
         IssueNumber::of(at).unwrap()
@@ -1113,13 +1392,13 @@ mod tests {
         press(&mut home, KeyCode::Tab);
         press(&mut home, KeyCode::Tab);
         assert_eq!(
-            home.marked,
+            *home.list.marked(),
             Marked::new([issue_num(507)], [pull_num(524)]).unwrap()
         );
         press(&mut home, KeyCode::Up);
         press(&mut home, KeyCode::BackTab);
         assert_eq!(
-            home.marked,
+            *home.list.marked(),
             Marked::new([], [pull_num(524)]).unwrap(),
             "a second mark takes it off"
         );
@@ -1193,7 +1472,7 @@ mod tests {
         press(&mut home, KeyCode::Tab);
         press(&mut home, KeyCode::Tab);
         assert_eq!(
-            home.marked,
+            *home.list.marked(),
             Marked::new([issue_num(507)], [pull_num(524)]).unwrap()
         );
         home.relist(now + AGAIN * 2);
@@ -1208,18 +1487,18 @@ mod tests {
             now + AGAIN * 3,
         );
         assert_eq!(
-            home.marked,
+            *home.list.marked(),
             Marked::new([], [pull_num(524)]).unwrap(),
             "#507 was closed"
         );
         assert_eq!(
-            home.cursor,
+            home.list.cursor(),
             Some(Item::Issue(issue_num(98))),
             "the cursor stays on its row"
         );
         press(&mut home, KeyCode::Down);
         assert_eq!(
-            home.cursor,
+            home.list.cursor(),
             Some(Item::Issue(issue_num(98))),
             "and no further than the last"
         );
@@ -1231,7 +1510,7 @@ mod tests {
         let (mut home, now) = (home(), Instant::now());
         home.listed(Ok(listed()), now);
         press(&mut home, KeyCode::Down);
-        assert_eq!(home.cursor, Some(Item::Issue(issue_num(507))));
+        assert_eq!(home.list.cursor(), Some(Item::Issue(issue_num(507))));
         home.relist(now + AGAIN);
         let pulls = [
             (545, "Fresh", "issue-544", false),
@@ -1241,23 +1520,26 @@ mod tests {
             [(507, "Open a project", &[]), (98, "Menu says no", &[])];
         home.listed(Ok(work(&issues, &pulls)), now + AGAIN);
         assert_eq!(
-            home.cursor,
+            home.list.cursor(),
             Some(Item::Issue(issue_num(507))),
             "a row above came, and the cursor kept #507"
         );
         press(&mut home, KeyCode::Tab);
-        assert_eq!(home.marked, Marked::new([issue_num(507)], []).unwrap());
-        assert_eq!(home.cursor, Some(Item::Issue(issue_num(98))));
+        assert_eq!(
+            *home.list.marked(),
+            Marked::new([issue_num(507)], []).unwrap()
+        );
+        assert_eq!(home.list.cursor(), Some(Item::Issue(issue_num(98))));
         press(&mut home, KeyCode::Up);
         home.relist(now + AGAIN * 2);
         let issues: [(u32, &str, &[&str]); 1] = [(98, "Menu says no", &[])];
         home.listed(Ok(work(&issues, &pulls)), now + AGAIN * 2);
         assert_eq!(
-            home.cursor,
+            home.list.cursor(),
             Some(Item::Issue(issue_num(98))),
             "#507 closed, and #98 took its place"
         );
-        assert_eq!(home.marked, Marked::default());
+        assert_eq!(*home.list.marked(), Marked::default());
     }
 
     #[test]
@@ -1286,10 +1568,13 @@ mod tests {
         );
         assert_eq!(lines[5..7], [" Issues", ISSUES_OFF]);
         press(&mut home, KeyCode::Tab);
-        assert_eq!(home.marked, Marked::new([], [pull_num(524)]).unwrap());
+        assert_eq!(
+            *home.list.marked(),
+            Marked::new([], [pull_num(524)]).unwrap()
+        );
         press(&mut home, KeyCode::Down);
         assert_eq!(
-            home.cursor,
+            home.list.cursor(),
             Some(Item::Pull(pull_num(524))),
             "no issue is listed to go down to"
         );
@@ -1314,11 +1599,11 @@ mod tests {
         assert_eq!(lines[5], " Issues · 50+");
         home.relist(now + AGAIN);
         home.listed(Ok(Listed::Unhosted), now + AGAIN);
-        assert_eq!(home.cursor, None, "nothing is listed to be on");
+        assert_eq!(home.list.cursor(), None, "nothing is listed to be on");
         let lines = shown(&mut home, 60, 14);
         assert_eq!(lines[2], " no remote on GitHub, so nothing is listed here");
         press(&mut home, KeyCode::Tab);
-        assert_eq!(home.marked, Marked::default());
+        assert_eq!(*home.list.marked(), Marked::default());
         assert_eq!(
             home.due(),
             Some(now + AGAIN * 2),
@@ -1447,7 +1732,7 @@ mod tests {
             let keyed = home.key(&key, &mut asks, &mut turns, Harness::ClaudeCode);
             assert!(matches!(keyed, Keyed::Ignored), "{key:?} -> {keyed:?}");
             assert_eq!(
-                (asks, home.marked.iter().count()),
+                (asks, home.list.marked().iter().count()),
                 (Some(ask::AskId::of(1)), 1),
                 "{key:?} keeps the idle home's ask and marks"
             );
@@ -1794,7 +2079,7 @@ mod tests {
                 stale: Some(why), ..
             },
             ..
-        } = &home.listing
+        } = home.list.listing()
         {
             let why = format!(" not listed again: {why}");
             head.push(Line::styled(
@@ -1822,7 +2107,7 @@ mod tests {
 
     fn reference_list_lines(home: &Home, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
         let dim = Style::new().add_modifier(Modifier::DIM);
-        let shown = match &home.listing {
+        let shown = match home.list.listing() {
             Listing::Asking => return (vec![Line::styled(format!("   {ASKING}"), dim)], None),
             Listing::Came { shown, .. } => shown,
         };
@@ -1833,7 +2118,7 @@ mod tests {
                 let red = Style::new().fg(moonlight::RED);
                 return (menu::wrap(&said, width, red), None);
             }
-            Shown::Listed { work, .. } => work,
+            Shown::Listed { listed, .. } => listed.work(),
         };
         let width_num = work
             .issues()
@@ -1863,9 +2148,9 @@ mod tests {
             lines.push(Line::styled("   no open pull requests", dim));
         }
         for pull in work.pulls() {
-            let here = home.cursor == Some(Item::Pull(pull.number));
+            let here = home.list.cursor() == Some(Item::Pull(pull.number));
             at = at.or(here.then_some(lines.len()));
-            let marked = home.marked.contains(&Item::Pull(pull.number));
+            let marked = home.list.marked().contains(&Item::Pull(pull.number));
             let plain;
             let side = if pull.mergeability == Some(Mergeability::Conflicting) {
                 Side::Conflicting {
@@ -1904,9 +2189,9 @@ mod tests {
             lines.push(Line::styled("   no open issues", dim));
         }
         for issue in issues {
-            let here = home.cursor == Some(Item::Issue(issue.number));
+            let here = home.list.cursor() == Some(Item::Issue(issue.number));
             at = at.or(here.then_some(lines.len()));
-            let marked = home.marked.contains(&Item::Issue(issue.number));
+            let marked = home.list.marked().contains(&Item::Issue(issue.number));
             let side = issue.labels.join(", ");
             let issue_label = issue.number.to_string();
             lines.push(row(
@@ -1957,6 +2242,7 @@ mod tests {
         for tiny_height in 0..=4 {
             assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, tiny_height));
         }
+        assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, 500));
 
         home.listed(Ok(full_work()), now);
         for step in 0..105 {
@@ -1974,6 +2260,7 @@ mod tests {
         for tiny_height in 0..=4 {
             assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, tiny_height));
         }
+        assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, 500));
 
         home.relist(now + AGAIN);
         home.listed(Err("network timeout".to_owned()), now + AGAIN);
@@ -1981,6 +2268,7 @@ mod tests {
         for tiny_height in 0..=4 {
             assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, tiny_height));
         }
+        assert_lists_match_reference(&mut home, Rect::new(0, 0, 60, 500));
 
         home.relist(now + AGAIN * 2);
         home.listed(Ok(work(&[], &[])), now + AGAIN * 2);
@@ -2039,39 +2327,57 @@ mod tests {
         let mut buffer = Buffer::empty(area);
 
         home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
-        assert_eq!(home.list_rebuilds, 1);
-        let first_rows = home.rows_formatted;
+        assert_eq!(home.list.list_rebuilds(), 1);
+        let first_rows = home.list.rows_formatted();
         assert!(first_rows > 0 && first_rows < 24, "formatted {first_rows}");
 
         for _ in 0..10 {
             home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         }
-        assert_eq!(home.list_rebuilds, 1);
-        assert_eq!(home.rows_formatted, first_rows);
+        assert_eq!(home.list.list_rebuilds(), 1);
+        assert_eq!(home.list.rows_formatted(), first_rows);
+
+        for tiny_height in 0..=2 {
+            let tiny = Rect::new(0, 0, 60, tiny_height);
+            let mut tiny_buf = Buffer::empty(tiny);
+            home.draw_lists(&mut tiny_buf, tiny);
+        }
+        assert_eq!(
+            home.list.list_rebuilds(),
+            1,
+            "zero-row list viewports do not rebuild or evict the cache"
+        );
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            home.list.list_rebuilds(),
+            1,
+            "cache remains warm after a zero-row list viewport"
+        );
 
         press(&mut home, KeyCode::Up);
         home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         assert_eq!(
-            home.list_rebuilds, 1,
+            home.list.list_rebuilds(),
+            1,
             "clamped step_up does not invalidate cache"
         );
 
         press(&mut home, KeyCode::Down);
         home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
-        assert_eq!(home.list_rebuilds, 2);
+        assert_eq!(home.list.list_rebuilds(), 2);
 
         press(&mut home, KeyCode::Up);
         home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
-        assert_eq!(home.list_rebuilds, 3);
+        assert_eq!(home.list.list_rebuilds(), 3);
 
         home.mark();
         home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
-        assert_eq!(home.list_rebuilds, 4);
+        assert_eq!(home.list.list_rebuilds(), 4);
 
         let wider = Rect::new(0, 0, 80, 24);
         let mut wider_buf = Buffer::empty(wider);
         home.draw(&mut wider_buf, wider, Focus::Insert, SystemTime::UNIX_EPOCH);
-        assert_eq!(home.list_rebuilds, 5);
+        assert_eq!(home.list.list_rebuilds(), 5);
 
         let taller = Rect::new(0, 0, 80, 30);
         let mut taller_buf = Buffer::empty(taller);
@@ -2081,9 +2387,21 @@ mod tests {
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
         );
-        assert_eq!(home.list_rebuilds, 6);
+        assert_eq!(home.list.list_rebuilds(), 6);
 
-        home.relist(now + AGAIN);
+        assert!(home.relist(now + AGAIN));
+        home.draw(
+            &mut taller_buf,
+            taller,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(
+            home.list.list_rebuilds(),
+            6,
+            "starting a relist does not invalidate the cached visible rows"
+        );
+
         home.listed(Err("stale".to_owned()), now + AGAIN);
         home.draw(
             &mut taller_buf,
@@ -2091,7 +2409,7 @@ mod tests {
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
         );
-        assert_eq!(home.list_rebuilds, 7);
+        assert_eq!(home.list.list_rebuilds(), 7);
 
         home.relist(now + AGAIN * 2);
         home.listed(Ok(full_work()), now + AGAIN * 2);
@@ -2101,7 +2419,7 @@ mod tests {
             Focus::Insert,
             SystemTime::UNIX_EPOCH,
         );
-        assert_eq!(home.list_rebuilds, 8);
+        assert_eq!(home.list.list_rebuilds(), 8);
     }
 
     #[test]
@@ -2113,8 +2431,8 @@ mod tests {
         for _ in 0..1000 {
             home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         }
-        assert_eq!(home.list_rebuilds, 1);
-        assert_eq!(home.rows_formatted, 17);
+        assert_eq!(home.list.list_rebuilds(), 1);
+        assert_eq!(home.list.rows_formatted(), 17);
         assert_eq!(buffer[(1, 0)].symbol(), "l");
     }
 }
