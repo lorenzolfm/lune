@@ -568,19 +568,19 @@ impl DashboardPane {
         area: Rect,
         focused: bool,
         shortcuts: SingleKeyShortcuts,
-    ) {
+    ) -> Option<crate::cursor::CursorPlacement> {
         self.nav.visible_need = None;
         if area.is_empty() {
-            return;
+            return None;
         }
         self.nav.last_area = Some(area);
         let Some(loaded) = &mut self.loaded else {
             let style = plots::mute();
             buffer.set_stringn(area.x, area.y, "reading…", usize::from(area.width), style);
-            return;
+            return crate::cursor::navigation_on_row(buffer, area, area.y);
         };
         let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
-        self.nav.visible_need = draw_frame(
+        let drawn = draw_frame(
             plan,
             self.nav.focused,
             &mut self.nav.rows,
@@ -591,12 +591,15 @@ impl DashboardPane {
             focused,
             shortcuts,
         );
+        self.nav.visible_need = drawn.need;
         let idx = self.nav.focused.index();
         self.nav.chosen = chosen_at(
             self.nav.focused,
             plan.sections[idx].rows(),
             self.nav.rows[idx],
         );
+        let row = drawn.focused_row.unwrap_or(area);
+        crate::cursor::navigation_on_row(buffer, row, row.y)
     }
 }
 

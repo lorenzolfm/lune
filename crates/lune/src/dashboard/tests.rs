@@ -813,6 +813,36 @@ fn tab_shift_tab_j_unfold_and_enter_work_across_all_six_sections() {
 }
 
 #[test]
+fn hardware_cursor_follows_the_focused_row_in_both_layouts() {
+    for (width, height) in [(120, 34), (80, 24)] {
+        let mut pane = DashboardPane::default();
+        pane.show(Arc::new(board_single(
+            vec![
+                simple_agent("one", State::Working, 3, Cost::Unreported),
+                simple_agent("two", State::Working, 4, Cost::Unreported),
+            ],
+            Vec::new(),
+            Vec::new(),
+        )));
+        let area = Rect::new(0, 0, width, height);
+        let _ = screen(&mut pane, width, height);
+        let _ = pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled);
+        let _ = pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled);
+        assert_eq!(pane.focused_section(), Section::Agents);
+        for expected in ["one", "two"] {
+            let mut buffer = Buffer::empty(area);
+            let cursor = pane
+                .draw(&mut buffer, area, true, SingleKeyShortcuts::Enabled)
+                .expect("a focused dashboard has a cursor");
+            let at = cursor.position;
+            let row: String = (at.x..width).map(|x| buffer[(x, at.y)].symbol()).collect();
+            assert!(row.contains(expected), "{expected}: {row}");
+            let _ = pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled);
+        }
+    }
+}
+
+#[test]
 fn cursor_and_focused_section_survive_board_refresh_and_reordering() {
     let mut pane = DashboardPane::default();
     pane.show(Arc::new(board_single(

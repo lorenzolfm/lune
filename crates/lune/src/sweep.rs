@@ -283,12 +283,6 @@ pub fn cells(text: &str) -> usize {
         .sum()
 }
 
-pub fn line_cells(line: &Line<'_>) -> usize {
-    line.styled_graphemes(Style::new())
-        .map(|it| usize::from(it.symbol.cell_width()))
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

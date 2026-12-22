@@ -26,6 +26,7 @@ use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR};
 
 const TITLE: &str = "ACK pull request";
+const END_MARK: char = '_';
 
 const CHECKING: &str = "Reading pull request head from GitHub…";
 
@@ -599,10 +600,15 @@ impl Ack {
         }
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = brief::room(over) else {
-            return cadence;
+            return (cadence, None);
         };
         let dim = Style::new().add_modifier(Modifier::DIM);
         let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
@@ -616,6 +622,7 @@ impl Ack {
             Machine::Remote(machine) => format!("{target} on {machine}"),
         };
         let mut lines = Vec::new();
+        let mut text_cursor: Option<(usize, u16)> = None;
 
         let (keys, spinner_visible): (Vec<(Hint, &'static str)>, bool) = match &self.stage {
             Stage::Checking => {
@@ -686,15 +693,22 @@ impl Ack {
                 body.push(Line::default());
                 body.push(kind_selector(draft.kind));
                 body.push(Line::default());
-                if draft.note.is_empty() {
-                    body.extend(menu::wrap("› _  (optional note)", inner, dim));
+                let note_start = body.len();
+                let (note_end_row, note_end_col) = if draft.note.is_empty() {
+                    body.extend(menu::wrap("›  (optional note)", inner, dim));
+                    (0usize, 3u16)
                 } else {
-                    body.extend(brief::paragraphs(
-                        &format!("› {}_", draft.note.as_str()),
+                    let mut wrapped = brief::paragraphs(
+                        &format!("› {}{END_MARK}", draft.note.as_str()),
                         inner,
                         Style::new().fg(ACCENT),
-                    ));
-                }
+                    );
+                    take_end_mark(&mut wrapped);
+                    let end = crate::cursor::wrapped_end(&wrapped);
+                    body.extend(wrapped);
+                    end
+                };
+                let note_body_row = note_start + note_end_row;
                 body.push(Line::default());
                 body.extend(menu::wrap("COMMENT review:", inner, dim));
                 let parsed_note = draft.note.to_ack_note();
@@ -704,6 +718,11 @@ impl Ack {
                     body.push(Line::default());
                     body.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
                 }
+                let header_len = header.len().min(content_room);
+                let body_room = content_room.saturating_sub(header_len);
+                let dropped = body.len().saturating_sub(body_room);
+                let note_line = header_len + note_body_row.saturating_sub(dropped);
+                text_cursor = Some((note_line, note_end_col));
                 append_fitted(&mut lines, header, body, content_room, Overflow::KeepBottom);
                 (
                     vec![
@@ -760,11 +779,19 @@ impl Ack {
 
         lines.push(Line::default());
         lines.push(menu::keys_line(inner, &keys));
-        brief::boxed(buffer, over, TITLE, &right, &lines);
+        let box_area = brief::boxed(buffer, over, TITLE, &right, &lines);
         if spinner_visible {
             cadence.spin();
         }
-        cadence
+        let cursor = box_area.and_then(|area| {
+            let content_area = crate::cursor::box_content(area);
+            if let Some((row, col)) = text_cursor {
+                crate::cursor::CursorPlacement::text_input_at(content_area, row, col)
+            } else {
+                crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
+            }
+        });
+        (cadence, cursor)
     }
 }
 
@@ -789,6 +816,19 @@ fn kind_selector(kind: AckKind) -> Line<'static> {
         Span::raw("    "),
         Span::styled(format!("[{utack_mark}] utACK (untested)"), utack_style),
     ])
+}
+
+fn take_end_mark(wrapped: &mut [Line<'static>]) {
+    let last = wrapped
+        .last_mut()
+        .and_then(|line| line.spans.last_mut())
+        .expect("a marked note wraps into at least one line");
+    let kept = last
+        .content
+        .strip_suffix(END_MARK)
+        .expect("a wrapped note ends with its mark")
+        .to_owned();
+    last.content = kept.into();
 }
 
 fn append_fitted(
@@ -926,6 +966,24 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_space_moves_the_hardware_cursor() {
+        let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
+        let sha = GitOid::parse(SHA_A).unwrap();
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
+        let area = Rect::new(0, 0, 90, 24);
+        let column = |ack: &Ack| {
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            cursor.expect("a note takes typing").position.x
+        };
+        let empty = column(&ack);
+        for (count, typed) in (1..).zip("ok ".chars()) {
+            assert_eq!(ack.key(&key(KeyCode::Char(typed))), Keyed::Nothing);
+            assert_eq!(column(&ack), empty + count);
+        }
+    }
+
+    #[test]
     fn key_rejects_control_chars_and_paste_bounds_note_in_one_pass() {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let sha = GitOid::parse(SHA_A).unwrap();
@@ -941,16 +999,35 @@ mod tests {
         assert!(screen.contains("› ok"), "{screen}");
         assert!(!screen.contains("› okline 2"), "{screen}");
         assert!(screen.contains("line 2"), "{screen}");
-        assert!(screen.contains("line 3_"), "{screen}");
+        assert!(screen.contains("line 3"), "{screen}");
+        assert!(!screen.contains("line 3_"), "{screen}");
+        let area = Rect::new(0, 0, 90, 24);
+        let mut before_buf = Buffer::empty(area);
+        let (_, before_cursor) = ack.draw(&mut before_buf, area, SystemTime::UNIX_EPOCH);
+        let before_cursor = before_cursor.expect("typing note reports hardware cursor");
+        assert_eq!(before_cursor.role, crate::cursor::CursorRole::TextInput);
         assert_eq!(
             ack.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
             Keyed::Nothing
         );
         let after_newline = render(&ack);
-        assert!(!after_newline.contains("line 3_"), "{after_newline}");
+        assert!(!after_newline.contains("│ _"), "{after_newline}");
+        let mut after_buf = Buffer::empty(area);
+        let (_, after_cursor) = ack.draw(&mut after_buf, area, SystemTime::UNIX_EPOCH);
+        let after_cursor = after_cursor.expect("trailing newline reports hardware cursor");
+        assert_eq!(after_cursor.role, crate::cursor::CursorRole::TextInput);
+        let row_at = |y: u16| -> String {
+            (0..area.width)
+                .map(|x| after_buf[(x, y)].symbol())
+                .collect()
+        };
         assert!(
-            after_newline.lines().any(|line| line.contains("│ _")),
-            "Shift+Enter moves cursor onto a new line:\n{after_newline}"
+            row_at(after_cursor.position.y.saturating_sub(1)).contains("line 3"),
+            "Shift+Enter moves cursor onto the line below line 3:\n{after_newline}"
+        );
+        assert!(
+            after_cursor.position.x < before_cursor.position.x,
+            "Shift+Enter resets cursor column to start of new line"
         );
         let submitting = ack.start_post().expect("note remains valid for AckNote");
         assert_eq!(
