@@ -261,16 +261,28 @@ impl Actor {
         true
     }
 
-    pub(super) fn show_ship_logs(&self) {
-        let ships: Vec<WorktreeId> = self
+    fn ships_held(&self) -> BTreeSet<WorktreeId> {
+        let ships: BTreeSet<WorktreeId> = self
             .registry
             .iter()
             .filter(|(worktree, run)| run.is_ship() && self.worktrees.holds(*worktree))
             .map(|(worktree, _)| worktree)
             .collect();
         assert!(ships.len() <= FLOWS_MAX);
-        if !ships.is_empty() {
-            let _layouts_gone = self.layouts.send(layouts::Command::ShowShipLogs(ships));
+        ships
+    }
+
+    pub(super) fn show_ship_logs(&mut self) {
+        let ships = self.ships_held();
+        if ships != self.shown_ship_logs {
+            self.tell_ship_logs(ships);
+        }
+    }
+
+    fn tell_ship_logs(&mut self, ships: BTreeSet<WorktreeId>) {
+        let told = layouts::Command::ShowShipLogs(ships.clone());
+        if self.layouts.send(told).is_ok() {
+            self.shown_ship_logs = ships;
         }
     }
 
@@ -281,7 +293,10 @@ impl Actor {
         if let Err(why) = self.ship_logs.retain(|id| worktrees.holds(id)) {
             crate::log::say(&format!("ships' logs of gone worktrees stay: {why}"));
         }
-        self.show_ship_logs();
+        let ships = self.ships_held();
+        if !ships.is_empty() || !self.shown_ship_logs.is_empty() {
+            self.tell_ship_logs(ships);
+        }
     }
 
     fn ship_line(&self, worktree: WorktreeId, run: &FlowRun) -> Option<LogLine> {
@@ -293,6 +308,12 @@ impl Actor {
         }
         assert!(run.is_ship());
         self.registry.log_line(worktree)
+    }
+
+    pub(super) fn owes_ship_notes(&self) -> bool {
+        self.ship_log_unkept
+            .iter()
+            .any(|worktree| self.ships_noted.contains_key(worktree))
     }
 
     pub(super) fn note_ships(&mut self) {
