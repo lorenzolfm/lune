@@ -17149,6 +17149,10 @@ mod tests {
             frames.push(began.lasted());
             written.borrow_mut().clear();
         }
+        let end = app.last_moment;
+        let shown = painted_buffer(&mut app, columns, rows, end);
+        find_text(&shown, &format!("{PROJECTS} projects"));
+        find_text(&shown, &format!("at step {}", FRAMES - 1));
         for (what, mut samples) in [("host update", updates), ("frame", frames)] {
             samples.sort_unstable();
             let p50 = samples[samples.len() / 2];
