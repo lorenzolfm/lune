@@ -1002,12 +1002,20 @@ fn decoding_changes_ascii(raw: &str) -> bool {
         .iter()
         .zip(bytes.iter().skip(1))
         .fold(false, |changes, (&byte, &next)| {
-            let escape = (byte == b'\\') & ((next == b'u') | (next == b'b'));
+            let pair = u16::from_be_bytes([byte, next]);
+            let unicode_escape = pair == 0x5c75;
+            let backspace_escape = pair == 0x5c62;
             let delete = byte == 0x7f;
-            let c1_control = (byte == 0xc2) & (next < 0xa0);
-            let dotted_capital_i = (byte == 0xc4) & (next == 0xb0);
-            let kelvin_sign = (byte == 0x84) & (next == 0xaa);
-            changes | escape | delete | c1_control | dotted_capital_i | kelvin_sign
+            let c1_control = pair.wrapping_sub(0xc280) < 0x20;
+            let dotted_capital_i = pair == 0xc4b0;
+            let kelvin_sign = pair == 0x84aa;
+            changes
+                | unicode_escape
+                | backspace_escape
+                | delete
+                | c1_control
+                | dotted_capital_i
+                | kelvin_sign
         })
 }
 
