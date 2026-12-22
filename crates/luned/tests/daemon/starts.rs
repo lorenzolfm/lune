@@ -344,11 +344,24 @@ pub fn in_sidebar(line: &str) -> String {
         .map_or_else(String::new, |(inside, _)| inside.to_owned())
 }
 
+pub fn sidebar_row_body(sidebar: &str) -> &str {
+    sidebar
+        .strip_prefix("▸ ")
+        .or_else(|| sidebar.strip_prefix("▹ "))
+        .or_else(|| sidebar.strip_prefix("  "))
+        .unwrap_or(sidebar)
+}
+
+pub fn is_seated_row(sidebar: &str) -> bool {
+    sidebar_row_body(sidebar).starts_with('▌')
+}
+
 pub fn is_worktree_row(sidebar: &str) -> bool {
-    let body = sidebar
+    let body = sidebar_row_body(sidebar);
+    let body = body
         .strip_prefix('▌')
-        .or_else(|| sidebar.strip_prefix(' '))
-        .unwrap_or(sidebar);
+        .or_else(|| body.strip_prefix(' '))
+        .unwrap_or(body);
     body.starts_with("▾ ") || body.starts_with("▸ ")
 }
 
@@ -357,7 +370,7 @@ pub fn seats_in(screen: &[String], view: &str) -> bool {
     let want = format!(" {view}");
     screen.iter().any(|line| {
         let sidebar = in_sidebar(line);
-        sidebar.starts_with('▌') && !is_worktree_row(&sidebar) && sidebar.contains(&want)
+        is_seated_row(&sidebar) && !is_worktree_row(&sidebar) && sidebar.contains(&want)
     })
 }
 

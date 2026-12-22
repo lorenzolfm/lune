@@ -12,8 +12,8 @@ use crate::projects::{project, worktree};
 use crate::starts::UNSHOWN;
 use crate::starts::{
     MENU, NORMAL, PULL_REQUEST, SPLIT, TAB, Window, cloned, directory, from_normal, grouped,
-    in_sidebar, is_worktree_row, mode, mouse, project_row, projects_of, seats_in, shown,
-    sidebar_view_rows, work_in, worktree_row,
+    in_sidebar, is_seated_row, is_worktree_row, mode, mouse, project_row, projects_of, seats_in,
+    shown, sidebar_view_rows, work_in, worktree_row,
 };
 use crate::worktree::{git, worktree_added};
 
@@ -1050,7 +1050,7 @@ fn a_tie_for_the_worktree_used_last_goes_to_the_first_listed_wherever_lune_picks
             );
             let work_rows = &rows[work + 1..other];
             let next = work_rows.first()?;
-            let seats_two_row = next.starts_with('▌') && next.contains(&worktree_row("two"));
+            let seats_two_row = is_seated_row(next) && next.contains(&worktree_row("two"));
             let seats_two_view = seats_in(&screen[work + 1..other], "sleep 600");
             let dropped_main = work_rows
                 .iter()
@@ -1600,7 +1600,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     let seated_view_row = |window: &Window| {
         window.screen().iter().position(|line| {
             let sidebar = in_sidebar(line);
-            sidebar.starts_with('▌') && !is_worktree_row(&sidebar)
+            is_seated_row(&sidebar) && !is_worktree_row(&sidebar)
         })
     };
     let right_row = eventually("the locked right pane is seated in the sidebar", || {
