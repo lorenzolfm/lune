@@ -983,7 +983,7 @@ impl ReviewPane {
         match viewer.focus() {
             ViewerFocus::Tree => match pane_key {
                 PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
-                    viewer.move_down(1, viewport)
+                    viewer.move_down(1, viewport);
                 }
                 PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => viewer.move_up(1, viewport),
                 PaneKey::Ctrl('d') => viewer.move_down(half_page, viewport),
