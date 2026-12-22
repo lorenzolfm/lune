@@ -1,40 +1,9 @@
 import LunePhone
 import SwiftUI
 
-enum NewAgentDestination: Hashable {
-    case agent(TerminalKey)
-    case terminal(TerminalPlace)
-
-    var buttonTitle: String {
-        switch self {
-        case .agent: "Open agent"
-        case .terminal: "Open terminal"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .agent: "bubble.left"
-        case .terminal: "terminal"
-        }
-    }
-}
-
-struct NewAgentDestinationView: View {
-    let destination: NewAgentDestination
-
-    var body: some View {
-        switch destination {
-        case .agent(let terminal):
-            AgentSessionView(terminal: terminal)
-        case .terminal(let place):
-            TerminalPage(place: place)
-        }
-    }
-}
-
 struct NewAgentView: View {
     private enum Field: Hashable {
+        case model
         case branch
         case prompt
     }
@@ -53,16 +22,21 @@ struct NewAgentView: View {
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
     @State private var landed: Landed?
+    @State private var refreshTask: Task<Void, Never>?
     @FocusState private var focusedField: Field?
 
     var body: some View {
         MoonList {
+            if let targetMachine {
+                OfflineMachinesSection(machines: [targetMachine])
+            }
             if let landed {
                 confirmationSections(for: landed)
             } else {
                 formSections
             }
         }
+        .refreshable { await luned.refresh() }
         .announce(landed.map { Spoken($0.words) })
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
@@ -78,6 +52,8 @@ struct NewAgentView: View {
         .onDisappear {
             focusedField = nil
             dictation.stop()
+            refreshTask?.cancel()
+            refreshTask = nil
         }
         .onChange(of: focusedField) { _, focused in
             if focused != nil {
@@ -86,6 +62,11 @@ struct NewAgentView: View {
         }
         .onChange(of: outbox.locked) { _, locked in
             if locked {
+                dictation.stop()
+            }
+        }
+        .onChange(of: reach) { _, now in
+            if now != .reached {
                 dictation.stop()
             }
         }
@@ -138,11 +119,11 @@ struct NewAgentView: View {
                         .focused($focusedField, equals: .prompt)
                         .opacity(outbox.locked ? 0.5 : 1)
                     DictationButton(
-                        dictation: dictation, outbox: outbox, enabled: landed == nil,
+                        dictation: dictation, outbox: outbox, enabled: launchState.canDictate,
                         start: startDictation)
                 }
                 DictationStatus(dictation: dictation)
-                OutboxNote(outbox: outbox, enabled: ready, retry: start)
+                OutboxNote(outbox: outbox, enabled: launchState.ready, retry: start)
             }
         }
         .disabled(outbox.locked)
@@ -159,6 +140,7 @@ struct NewAgentView: View {
             PromptedTextField("Model", text: $model, prompt: "default")
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .focused($focusedField, equals: .model)
             Picker("Reasoning effort", selection: $effort) {
                 Text("Default").tag("")
                 ForEach(effortLevels(harness: harness), id: \.self) { level in
@@ -218,11 +200,11 @@ struct NewAgentView: View {
                 }
             }
         }
-        if handoffDestination(for: landed) == nil {
-            Section {
-                LabeledProgressView("Waiting for the terminal to appear…")
-            }
-        }
+        NewAgentHandoffSection(
+            handoff: handoffStatus(for: landed),
+            isRefreshing: refreshTask != nil,
+            onRefresh: refreshHandoff
+        )
     }
 }
 
@@ -231,7 +213,7 @@ extension NewAgentView {
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let landed {
-                if let destination = handoffDestination(for: landed) {
+                if let destination = handoffStatus(for: landed).destination {
                     Button {
                         onOpen(destination)
                     } label: {
@@ -252,7 +234,7 @@ extension NewAgentView {
                 }
                 .buttonStyle(.bordered)
             } else {
-                if let hint = missingFieldHint {
+                if let hint = launchState.bottomBarHint {
                     Text(hint)
                         .font(.caption)
                         .foregroundStyle(Palette.mute)
@@ -288,7 +270,7 @@ extension NewAgentView {
                         .touchTarget()
                     }
                     .prominentAction()
-                    .disabled(!canStart)
+                    .disabled(!launchState.canStart)
                 }
             }
         }
@@ -301,41 +283,47 @@ extension NewAgentView {
         return outbox.locked ? "Close" : "Cancel"
     }
 
+    private var targetMachine: Machine? {
+        luned.model?.machines.first { $0.name == machine }
+    }
+
+    private var reach: NewAgentReach {
+        NewAgentReach(targetMachine)
+    }
+
+    private var launchState: NewAgentLaunchState {
+        NewAgentLaunchState(
+            machine: machine,
+            reach: reach,
+            branch: branch,
+            prompt: outbox.typed,
+            isLocked: outbox.locked,
+            isLanded: landed != nil
+        )
+    }
+
     private var trimmedBranch: String {
         branch.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var hasBranch: Bool {
-        !trimmedBranch.isEmpty
-    }
-
-    private var hasPrompt: Bool {
-        !outbox.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var ready: Bool {
-        landed == nil && hasBranch
-    }
-
-    private var canStart: Bool {
-        ready && outbox.ready
     }
 
     private var sentPrompt: String? {
         if case .sent(let words) = outbox.outgoing { words } else { nil }
     }
 
-    private var missingFieldHint: String? {
-        guard landed == nil, !outbox.locked else { return nil }
-        switch (hasBranch, hasPrompt) {
-        case (false, false):
-            return "Enter a branch name and prompt to start."
-        case (false, true):
-            return "Enter a branch name to start."
-        case (true, false):
-            return "Enter or dictate a prompt to start."
-        case (true, true):
-            return nil
+    private func handoffStatus(for landed: Landed) -> NewAgentHandoffStatus {
+        NewAgentHandoffStatus(
+            destination: handoffDestination(for: landed),
+            machine: machine,
+            reach: reach
+        )
+    }
+
+    private func refreshHandoff() {
+        guard refreshTask == nil else { return }
+        refreshTask = Task {
+            await luned.refresh()
+            guard !Task.isCancelled else { return }
+            refreshTask = nil
         }
     }
 
@@ -359,7 +347,7 @@ extension NewAgentView {
     }
 
     private func startDictation() {
-        guard landed == nil, !outbox.locked else { return }
+        guard launchState.canDictate else { return }
         focusedField = nil
         dictation.toggle(into: outbox)
     }
@@ -379,7 +367,7 @@ extension NewAgentView {
     }
 
     private func start() {
-        guard canStart else { return }
+        guard launchState.canStart else { return }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil
