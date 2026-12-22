@@ -147,7 +147,7 @@ struct NewAgentStateTests {
         #expect(landedOnline.bottomBarHint == nil)
     }
 
-    @Test func handoffStatusDistinguishesWaitingReachingOfflineAndReadyDestinations() {
+    @Test func handoffStatusDistinguishesWaitingReachingAndOffline() {
         let waiting = NewAgentHandoffStatus(
             destination: nil,
             machine: "vps",
@@ -178,28 +178,34 @@ struct NewAgentStateTests {
         #expect(reaching.destination == nil)
         #expect(reaching.showsProgress)
         #expect(reaching.statusMessage == "Reaching vps…")
+    }
 
+    @Test func handoffStatusIsReadyWithItsDestinationAlsoWhileOffline() {
         let key = FakeTerminalKey(machine: "vps", visitKey: "1-100")
-        let agentDestination = NewAgentDestination.agent(key)
         let readyAgent = NewAgentHandoffStatus(
-            destination: agentDestination,
+            destination: .agent(key),
             machine: "vps",
             reach: .reached
         )
-        #expect(readyAgent == .ready(agentDestination))
-        #expect(readyAgent.destination == agentDestination)
+        if case .agent(let terminal) = readyAgent.destination {
+            #expect(terminal === key)
+        } else {
+            Issue.record("expected the agent, not \(readyAgent)")
+        }
         #expect(!readyAgent.showsProgress)
         #expect(readyAgent.statusMessage == nil)
 
-        let terminalDestination = NewAgentDestination.terminal(
-            TerminalPlace(terminal: key, title: "shell"))
         let readyWhileOffline = NewAgentHandoffStatus(
-            destination: terminalDestination,
+            destination: .terminal(TerminalPlace(terminal: key, title: "shell")),
             machine: "vps",
             reach: .offline
         )
-        #expect(readyWhileOffline == .ready(terminalDestination))
-        #expect(readyWhileOffline.destination == terminalDestination)
+        if case .terminal(let place) = readyWhileOffline.destination {
+            #expect(place.terminal === key)
+            #expect(place.title == "shell")
+        } else {
+            Issue.record("expected the terminal, not \(readyWhileOffline)")
+        }
         #expect(!readyWhileOffline.showsProgress)
         #expect(readyWhileOffline.statusMessage == nil)
     }
