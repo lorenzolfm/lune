@@ -83,6 +83,15 @@ lune orchestrate <project> [--harness <claude|pi|agy|codex>]
 lune orchestrate --main [--harness <claude|pi|agy|codex>]
 lune orchestrate --list
 lune orchestrate --stop <project>|--main
+lune automations create --name <name> --project <dir> --prompt <prompt> (--preset <hourly|daily|weekdays|weekly> [--at <HH:MM>] | --cron <expr> | --once <rfc3339>) [--timezone <iana>] [--precheck <cmd>] [--precheck-timeout <secs>] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <mins>] [--quiet] [--paused] [--harness <claude|pi|agy|codex>] [--model <model>] [--effort <level>] [--permission-mode <mode>] [--extra-agent-arg <arg>] [--on <machine>]
+lune automations list [--on <machine>]
+lune automations show <target> [--on <machine>]
+lune automations edit <target> [--name <name>] [--project <dir>] [--prompt <prompt>] [--preset <hourly|daily|weekdays|weekly>] [--cron <expr>] [--once <rfc3339>] [--at <HH:MM>] [--timezone <iana>] [--precheck <cmd>|--clear-precheck] [--precheck-timeout <secs>] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <mins>] [--quiet <bool>] [--harness <claude|pi|agy|codex>|--clear-harness] [--model <model>] [--effort <level>] [--permission-mode <mode>] [--extra-agent-arg <arg>|--clear-extra-agent-args] [--on <machine>]
+lune automations pause <target> [--on <machine>]
+lune automations resume <target> [--on <machine>]
+lune automations run <target> [--on <machine>]
+lune automations runs [<target>] [--limit <n>] [--on <machine>]
+lune automations remove <target> [--on <machine>]
 lune resume [--rules] [--reload] [--terminal <id>]
 lune mcp list [--project <name>] [--harness <claude|pi|agy|codex>] [--json]
 lune mcp add <name> [--command <cmd>] [--arg <arg>...] [--env <KEY=VAL>...] [--url <url>] [--header <KEY=VAL>...] [--allow <claude|pi|agy|codex>...] [--deny <claude|pi|agy|codex>...] [--disabled]
@@ -412,8 +421,9 @@ and `Space l d`. When they ask you for one, tell them which:
   (interactive)…" (`s w`), or "From link…" (`s l`). While a ship is active,
   "Advance" (`s n`), "Auto the rest" (`s u`), "Take over" (`s o`), "Resume"
   (`s r`), "Retry step" (`s t`), "Skip step" (`s s`), "Pause" (`s z`) and
-  "Abort" (`s x`) control it. "Resume with harness…" (`s R`) and "Retry step
-  with harness…" (`s T`) first pick the agent the flow goes on with.
+  "Abort" (`s x`) control it. "Switch harness…" (`s h`) switches an active flow's
+  agent, and "Resume with harness…" (`s R`) and "Retry step with harness…"
+  (`s T`) first pick the agent a paused flow goes on with.
 - "Issue" (`i`) runs "File…" (`i f`, which picks a project with the focused one
   first, shows the target repository and any non-user owner warning, and lets
   you review the written title and body before filing) or "Tackle link…"

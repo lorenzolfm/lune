@@ -10,7 +10,7 @@ use lune_protocol::telemetry::AgentTelemetry;
 
 use crate::agent::{Agent, SeenAgent, Sighting};
 use crate::api;
-use crate::api::agent::{ReportedStatus, Status as LegacyStatus, WaitingFor as Waits};
+use crate::api::agent::ReportedStatus;
 use crate::process::AgentId;
 use crate::transcripts::TranscriptFile;
 
@@ -46,44 +46,25 @@ pub enum ActiveStatus {
 
 impl ActiveStatus {
     #[must_use]
-    pub fn to_api(&self) -> (LegacyStatus, Option<Waits>, ReportedStatus) {
-        let known = |status: api::Status| LegacyStatus::KnownStatus(status.into());
+    pub fn to_api(&self) -> ReportedStatus {
         match self {
-            ActiveStatus::Working => (known(api::Status::Busy), None, ReportedStatus::Working(())),
-            ActiveStatus::Idle => (known(api::Status::Idle), None, ReportedStatus::Idle(())),
-            ActiveStatus::Stopped => (
-                known(api::Status::Stopped),
-                None,
-                ReportedStatus::Stopped(()),
-            ),
-            ActiveStatus::Done { message } => (
-                known(api::Status::Done),
-                None,
-                ReportedStatus::Done(api::DoneStatus {
-                    message: message.clone().map(String::from),
-                }),
-            ),
-            ActiveStatus::Blocked { reason, message } => (
-                known(api::Status::Waiting),
-                reason.to_api_waiting_for(),
+            ActiveStatus::Working => ReportedStatus::Working(()),
+            ActiveStatus::Idle => ReportedStatus::Idle(()),
+            ActiveStatus::Stopped => ReportedStatus::Stopped(()),
+            ActiveStatus::Done { message } => ReportedStatus::Done(api::DoneStatus {
+                message: message.clone().map(String::from),
+            }),
+            ActiveStatus::Blocked { reason, message } => {
                 ReportedStatus::Blocked(api::BlockedStatus {
                     reason: reason.to_api_reason(),
                     message: message.clone().map(String::from),
-                }),
-            ),
-            ActiveStatus::Error { message } => (
-                known(api::Status::Error),
-                None,
-                ReportedStatus::Error(api::ErrorStatus {
-                    message: message.clone().map(String::from),
-                }),
-            ),
-            ActiveStatus::Shell => (known(api::Status::Shell), None, ReportedStatus::Shell(())),
-            ActiveStatus::Other(word) => (
-                LegacyStatus::OtherStatus(word.clone().into()),
-                None,
-                ReportedStatus::OtherReportedStatus(word.clone().into()),
-            ),
+                })
+            }
+            ActiveStatus::Error { message } => ReportedStatus::Error(api::ErrorStatus {
+                message: message.clone().map(String::from),
+            }),
+            ActiveStatus::Shell => ReportedStatus::Shell(()),
+            ActiveStatus::Other(word) => ReportedStatus::OtherReportedStatus(word.clone().into()),
         }
     }
 }

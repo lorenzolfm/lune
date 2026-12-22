@@ -28,6 +28,9 @@ pub enum Ends {
     Over,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechTiming(pub(super) ());
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechFile(());
 
@@ -57,6 +60,7 @@ impl Ears {
         &mut self,
         _: &Receiver<()>,
         _: Ends,
+        _: SpeechTiming,
         _: &dyn Fn(Hearing),
     ) -> Result<String, String> {
         match self.voiced.0 {}

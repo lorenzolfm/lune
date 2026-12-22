@@ -28,19 +28,22 @@ use lune_protocol::diff::ReadDiff;
 use lune_protocol::said::Said;
 use luned::api::ReadDiffResponse;
 use luned::flows::review_store::UpdateOutcome;
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
+use crate::menu::{self, PaneKey};
 use crate::moonlight;
 use crate::review_findings::{
-    COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, DraftEditor,
-    DraftPurpose, EditorOutcome, FindingsUnavailableReason, LoadOutcome, LoadedFindings,
-    LocalDraft, ReviewMutation, ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin,
-    ReviewSource, WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display,
-    short_sha, tag_color, wrap_box_text,
+    COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, DraftEditor, DraftPurpose,
+    EditorOutcome, FindingsUnavailableReason, LoadOutcome, LoadedFindings, LocalDraft,
+    ReviewMutation, ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin, ReviewSource,
+    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, comment_deleted_notice,
+    no_findings_picked_notice, nothing_picked_notice, sanitize_display, short_sha, tag_color,
+    wrap_box_text,
 };
 use crate::sidebar::{self, ACCENT};
 
@@ -847,7 +850,11 @@ impl ReviewPane {
         false
     }
 
-    pub fn run_command(&mut self, command: ReviewCommand) -> ReviewAction {
+    pub fn run_command(
+        &mut self,
+        command: ReviewCommand,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
         let (_, body, _) = if self.last_area.is_empty() {
             (Rect::default(), Rect::default(), false)
         } else {
@@ -864,17 +871,22 @@ impl ReviewPane {
             }
             ReviewCommand::EditDraft => self.open_edit_for_current(),
             ReviewCommand::TogglePick => self.toggle_pick_for_current(),
-            ReviewCommand::ActOnPicked => self.act_on_picked(),
+            ReviewCommand::ActOnPicked => self.act_on_picked(shortcuts),
             ReviewCommand::FileFollowUp => self.file_followup_for_current(),
         }
     }
 
     #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent) -> ReviewAction {
-        self.key_with_capacity(key, true)
+        self.key_with_capacity(key, true, SingleKeyShortcuts::Enabled)
     }
 
-    pub fn key_with_capacity(&mut self, key: &KeyEvent, has_capacity: bool) -> ReviewAction {
+    pub fn key_with_capacity(
+        &mut self,
+        key: &KeyEvent,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
         if key.kind == KeyEventKind::Release {
             return ReviewAction::None;
         }
@@ -884,22 +896,20 @@ impl ReviewPane {
             self.sync_geometry(self.last_area)
         };
         if self.has_modal() {
-            return self.modal_key(key, body, has_capacity);
+            return self.modal_key(key, body, has_capacity, shortcuts);
         }
         if self.is_searching() {
             return self.search_key(key, body);
         }
-        let bare = key.modifiers.is_empty();
-        let shift = key.modifiers == KeyModifiers::SHIFT;
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        if bare && key.code == KeyCode::Char('r') {
+        let pane_key = PaneKey::of(key, shortcuts);
+        if pane_key == PaneKey::Shortcut('r') {
             return ReviewAction::Reload;
         }
         let viewport = usize::from(body.height).max(1);
         let half_page = viewport.div_ceil(2);
         let last_area = self.last_area;
 
-        if key.code == KeyCode::Char('C') && (bare || shift) {
+        if pane_key == PaneKey::Shortcut('C') {
             self.local_editor = CommentDialog::browse(&self.local_comments);
             return ReviewAction::None;
         }
@@ -908,21 +918,21 @@ impl ReviewPane {
             PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused() && !viewer.is_selecting()
         );
         if in_diff {
-            match key.code {
-                KeyCode::Char('F') if shift || bare => {
+            match pane_key {
+                PaneKey::Shortcut('F') => {
                     return ReviewAction::OpenFindings {
                         selected: self.current_finding_id(),
                     };
                 }
-                KeyCode::Char(')') if shift || bare => {
+                PaneKey::Shortcut(')') => {
                     self.step_finding(StepDirection::Next, body);
                     return ReviewAction::None;
                 }
-                KeyCode::Char('(') if shift || bare => {
+                PaneKey::Shortcut('(') => {
                     self.step_finding(StepDirection::Prev, body);
                     return ReviewAction::None;
                 }
-                KeyCode::Char('i') if bare => {
+                PaneKey::Shortcut('i') => {
                     if self.current_finding_id().is_some() {
                         return self.open_edit_for_current();
                     }
@@ -931,19 +941,19 @@ impl ReviewPane {
                     }
                     return self.open_edit_for_current();
                 }
-                KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
-                    if bare && key.kind == KeyEventKind::Press =>
+                PaneKey::Bare(KeyCode::Delete | KeyCode::Backspace) | PaneKey::Shortcut('d')
+                    if key.kind == KeyEventKind::Press =>
                 {
-                    return self.delete_local_comment_at_cursor(body);
+                    return self.delete_local_comment_at_cursor(body, shortcuts);
                 }
-                KeyCode::Char('u') if bare && key.kind == KeyEventKind::Press => {
+                PaneKey::Shortcut('u') if key.kind == KeyEventKind::Press => {
                     return self.undo_delete_local_comment(body, has_capacity);
                 }
-                KeyCode::Char('x') if bare => {
+                PaneKey::Shortcut('x') => {
                     return self.toggle_pick_for_current();
                 }
-                KeyCode::Char('a') if bare => {
-                    return self.act_on_picked();
+                PaneKey::Shortcut('a') => {
+                    return self.act_on_picked(shortcuts);
                 }
                 _ => {}
             }
@@ -954,11 +964,11 @@ impl ReviewPane {
             PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused()
         );
         if can_comment {
-            match key.code {
-                KeyCode::Char('c') if bare => {
-                    return self.open_new_local_comment_editor();
+            match pane_key {
+                PaneKey::Shortcut('c') => {
+                    return self.open_new_local_comment_editor(shortcuts);
                 }
-                KeyCode::Char('S') if (shift || bare) && key.kind == KeyEventKind::Press => {
+                PaneKey::Shortcut('S') if key.kind == KeyEventKind::Press => {
                     return self.send_local_comments();
                 }
                 _ => {}
@@ -971,109 +981,106 @@ impl ReviewPane {
         let mut geometry_changed = false;
         let mut cursor_moved = false;
         match viewer.focus() {
-            ViewerFocus::Tree => match key.code {
-                KeyCode::Char('j') | KeyCode::Down if bare => viewer.move_down(1, viewport),
-                KeyCode::Char('k') | KeyCode::Up if bare => viewer.move_up(1, viewport),
-                KeyCode::Char('d') if ctrl => viewer.move_down(half_page, viewport),
-                KeyCode::Char('u') if ctrl => viewer.move_up(half_page, viewport),
-                KeyCode::PageDown if bare => viewer.move_down(viewport, viewport),
-                KeyCode::PageUp if bare => viewer.move_up(viewport, viewport),
-                KeyCode::Char('g') | KeyCode::Home if bare => viewer.top(viewport),
-                KeyCode::Char('G') if shift || bare => viewer.bottom(viewport),
-                KeyCode::End if bare => viewer.bottom(viewport),
-                KeyCode::Char('f') if bare => {
+            ViewerFocus::Tree => match pane_key {
+                PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
+                    viewer.move_down(1, viewport);
+                }
+                PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => viewer.move_up(1, viewport),
+                PaneKey::Ctrl('d') => viewer.move_down(half_page, viewport),
+                PaneKey::Ctrl('u') => viewer.move_up(half_page, viewport),
+                PaneKey::Bare(KeyCode::PageDown) => viewer.move_down(viewport, viewport),
+                PaneKey::Bare(KeyCode::PageUp) => viewer.move_up(viewport, viewport),
+                PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => viewer.top(viewport),
+                PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => viewer.bottom(viewport),
+                PaneKey::Shortcut('f') => {
                     viewer.toggle_sidebar();
                     geometry_changed = true;
                 }
-                KeyCode::Tab if bare => {
+                PaneKey::Bare(KeyCode::Tab) => {
                     viewer.toggle_focus(can_show_tree);
                     geometry_changed = true;
                 }
-                KeyCode::Char('m') if bare => viewer.toggle_viewed(),
-                KeyCode::Enter if bare => {
+                PaneKey::Shortcut('m') => viewer.toggle_viewed(),
+                PaneKey::Bare(KeyCode::Enter) => {
                     viewer.activate_tree_entry(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Esc if bare => viewer.unfocus_sidebar(),
+                PaneKey::Bare(KeyCode::Esc) => viewer.unfocus_sidebar(),
                 _ => {}
             },
-            ViewerFocus::Diff { .. } => match key.code {
-                KeyCode::Char('j') | KeyCode::Down if bare => {
+            ViewerFocus::Diff { .. } => match pane_key {
+                PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
                     viewer.move_down(1, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('k') | KeyCode::Up if bare => {
+                PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
                     viewer.move_up(1, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('d') if ctrl => {
+                PaneKey::Ctrl('d') => {
                     viewer.move_down(half_page, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('u') if ctrl => {
+                PaneKey::Ctrl('u') => {
                     viewer.move_up(half_page, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::PageDown if bare => {
+                PaneKey::Bare(KeyCode::PageDown) => {
                     viewer.move_down(viewport, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::PageUp if bare => {
+                PaneKey::Bare(KeyCode::PageUp) => {
                     viewer.move_up(viewport, viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('g') | KeyCode::Home if bare => {
+                PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
                     viewer.top(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('G') if shift || bare => {
+                PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => {
                     viewer.bottom(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::End if bare => {
-                    viewer.bottom(viewport);
-                    cursor_moved = true;
-                }
-                KeyCode::Char(']') if bare => {
+                PaneKey::Shortcut(']') => {
                     viewer.next_hunk(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('[') if bare => {
+                PaneKey::Shortcut('[') => {
                     viewer.prev_hunk(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('}') if shift || bare => {
+                PaneKey::Shortcut('}') => {
                     viewer.next_file(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('{') if shift || bare => {
+                PaneKey::Shortcut('{') => {
                     viewer.prev_file(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('s') if bare => {
+                PaneKey::Shortcut('s') => {
                     viewer.toggle_layout(body.width);
                     cursor_moved = true;
                 }
-                KeyCode::Char('f') if bare => {
+                PaneKey::Shortcut('f') => {
                     viewer.toggle_sidebar();
                     geometry_changed = true;
                 }
-                KeyCode::Tab if bare => {
+                PaneKey::Bare(KeyCode::Tab) => {
                     viewer.toggle_focus(can_show_tree);
                     geometry_changed = true;
                 }
-                KeyCode::Char('m') if bare => viewer.toggle_viewed(),
-                KeyCode::Char('v') if bare => viewer.toggle_select(),
-                KeyCode::Char('/') if bare => viewer.start_search(),
-                KeyCode::Char('n') if bare => {
+                PaneKey::Shortcut('m') => viewer.toggle_viewed(),
+                PaneKey::Shortcut('v') => viewer.toggle_select(),
+                PaneKey::Shortcut('/') => viewer.start_search(),
+                PaneKey::Shortcut('n') => {
                     viewer.search_next(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Char('N') if shift || bare => {
+                PaneKey::Shortcut('N') => {
                     viewer.search_prev(viewport);
                     cursor_moved = true;
                 }
-                KeyCode::Esc if bare => {
+                PaneKey::Bare(KeyCode::Esc) => {
                     if viewer.is_selecting() {
                         viewer.clear_select();
                     } else if viewer.committed_search().is_some() {
@@ -1082,12 +1089,12 @@ impl ReviewPane {
                         state.selected_finding = None;
                     }
                 }
-                KeyCode::Char('e') if bare => {
+                PaneKey::Shortcut('e') => {
                     if let Some(excerpt) = viewer.selected_excerpt() {
                         return ReviewAction::Explain(excerpt);
                     }
                 }
-                KeyCode::Char('?') if shift || bare => {
+                PaneKey::Shortcut('?') => {
                     if let Some(excerpt) = viewer.selected_excerpt() {
                         return ReviewAction::Ask(excerpt);
                     }
@@ -1108,7 +1115,13 @@ impl ReviewPane {
         ReviewAction::None
     }
 
-    fn modal_key(&mut self, key: &KeyEvent, body: Rect, has_capacity: bool) -> ReviewAction {
+    fn modal_key(
+        &mut self,
+        key: &KeyEvent,
+        body: Rect,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
         if let Some(local) = &mut self.local_editor {
             return match local.key(key, &mut self.local_comments, has_capacity) {
                 CommentOutcome::Continue => ReviewAction::None,
@@ -1130,7 +1143,7 @@ impl ReviewPane {
                     if !body.is_empty() {
                         self.keep_display_visible(body, None);
                     }
-                    ReviewAction::Info(COMMENT_DELETED_NOTICE)
+                    ReviewAction::Info(comment_deleted_notice(shortcuts))
                 }
                 CommentOutcome::Restored => {
                     self.invalidate_local_comments();
@@ -1233,7 +1246,7 @@ impl ReviewPane {
         }))
     }
 
-    fn act_on_picked(&self) -> ReviewAction {
+    fn act_on_picked(&self, shortcuts: SingleKeyShortcuts) -> ReviewAction {
         let FindingsState::Loaded(state) = &self.findings else {
             return ReviewAction::None;
         };
@@ -1245,9 +1258,7 @@ impl ReviewPane {
             .collect();
         if state.loaded.report.mode().is_own_pr() {
             if picked_ids.is_empty() {
-                return ReviewAction::Notice(
-                    "No findings picked — press x on findings to pick them first".to_owned(),
-                );
+                return ReviewAction::Notice(no_findings_picked_notice(shortcuts));
             }
             return ReviewAction::StartFix {
                 pr: None,
@@ -1266,9 +1277,7 @@ impl ReviewPane {
         {
             ReviewAction::AckPull { pr: None }
         } else {
-            ReviewAction::Notice(
-                "No findings or replies picked — press x on findings to pick them first".to_owned(),
-            )
+            ReviewAction::Notice(nothing_picked_notice(shortcuts))
         }
     }
 
@@ -1320,9 +1329,9 @@ impl ReviewPane {
         }
     }
 
-    fn open_new_local_comment_editor(&mut self) -> ReviewAction {
+    fn open_new_local_comment_editor(&mut self, shortcuts: SingleKeyShortcuts) -> ReviewAction {
         if self.local_comments.len() >= LOCAL_COMMENTS_MAX {
-            return ReviewAction::Notice(comment_buffer_full_notice());
+            return ReviewAction::Notice(comment_buffer_full_notice(shortcuts));
         }
         let PaneState::Loaded { viewer, .. } = &mut self.state else {
             return ReviewAction::None;
@@ -1389,7 +1398,11 @@ impl ReviewPane {
         true
     }
 
-    fn delete_local_comment_at_cursor(&mut self, body: Rect) -> ReviewAction {
+    fn delete_local_comment_at_cursor(
+        &mut self,
+        body: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
         let Some(id) = self.current_local_comment_id() else {
             return ReviewAction::None;
         };
@@ -1400,7 +1413,7 @@ impl ReviewPane {
         if !body.is_empty() {
             self.keep_display_visible(body, None);
         }
-        ReviewAction::Info(COMMENT_DELETED_NOTICE)
+        ReviewAction::Info(comment_deleted_notice(shortcuts))
     }
 
     fn undo_delete_local_comment(&mut self, body: Rect, has_capacity: bool) -> ReviewAction {
@@ -1841,11 +1854,13 @@ impl ReviewPane {
         }
     }
 
-    fn findings_banner(&self) -> Option<(String, Color)> {
+    fn findings_banner(&self) -> Option<FindingsBanner> {
         match &self.findings {
-            FindingsState::Failed { error, .. } => {
-                Some((format!(" review.json error: {error}"), moonlight::RED))
-            }
+            FindingsState::Failed { error, .. } => Some(FindingsBanner {
+                text: format!(" review.json error: {error}"),
+                presses: &[],
+                color: moonlight::RED,
+            }),
             FindingsState::Unavailable(reason) => reason.diff_banner().map(|text| {
                 let color = match reason {
                     FindingsUnavailableReason::Failed(_) => moonlight::RED,
@@ -1856,7 +1871,15 @@ impl ReviewPane {
                     | FindingsUnavailableReason::Unreachable { .. }
                     | FindingsUnavailableReason::DaemonTooOld { .. } => moonlight::YELLOW,
                 };
-                (format!(" {text}"), color)
+                let presses: &[_] = match reason {
+                    FindingsUnavailableReason::HeadMoved { .. } => &[('F', "to open findings")],
+                    _ => &[],
+                };
+                FindingsBanner {
+                    text: format!(" {text}"),
+                    presses,
+                    color,
+                }
             }),
             FindingsState::Absent => None,
             FindingsState::Loaded(state) => {
@@ -1867,26 +1890,27 @@ impl ReviewPane {
                     let reply_word = if replies == 1 { "reply" } else { "replies" };
                     let text = if comments > 0 {
                         let comment_word = if comments == 1 { "comment" } else { "comments" };
-                        format!(
-                            " {replies} {reply_word} and {comments} {comment_word} drafted — press a to post, F to edit"
-                        )
+                        format!(" {replies} {reply_word} and {comments} {comment_word} drafted")
                     } else {
-                        format!(" {replies} {reply_word} drafted — press a to post, F to edit")
+                        format!(" {replies} {reply_word} drafted")
                     };
-                    Some((text, moonlight::CYAN))
+                    Some(FindingsBanner {
+                        text,
+                        presses: &[('a', "to post"), ('F', "to edit")],
+                        color: moonlight::CYAN,
+                    })
                 } else {
                     report
                         .draft_ack()
                         .filter(|ack| !ack.is_posted())
-                        .map(|ack| {
-                            (
-                                format!(
-                                    " Ready to {} {} — press a to ACK, F for details",
-                                    ack.kind().tag(),
-                                    crate::review_findings::short_sha(report.head_sha())
-                                ),
-                                moonlight::GREEN,
-                            )
+                        .map(|ack| FindingsBanner {
+                            text: format!(
+                                " Ready to {} {}",
+                                ack.kind().tag(),
+                                crate::review_findings::short_sha(report.head_sha())
+                            ),
+                            presses: &[('a', "to ACK"), ('F', "for details")],
+                            color: moonlight::GREEN,
                         })
                 }
             }
@@ -1908,12 +1932,27 @@ impl ReviewPane {
         (!shows_inline_box(finding)).then_some((idx, finding))
     }
 
+    #[cfg(test)]
     pub fn draw(
         &mut self,
         buffer: &mut Buffer,
         area: Rect,
         focused: bool,
         kitty: Option<KittyTarget>,
+    ) -> (
+        Option<RibbonOverlay>,
+        Option<crate::cursor::CursorPlacement>,
+    ) {
+        self.draw_with_shortcuts(buffer, area, focused, kitty, SingleKeyShortcuts::Enabled)
+    }
+
+    pub fn draw_with_shortcuts(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        focused: bool,
+        kitty: Option<KittyTarget>,
+        shortcuts: SingleKeyShortcuts,
     ) -> (
         Option<RibbonOverlay>,
         Option<crate::cursor::CursorPlacement>,
@@ -1942,9 +1981,11 @@ impl ReviewPane {
             self.keep_display_visible(diff_area, None);
         }
 
-        if let Some((text, color)) = banner {
+        if let Some(banner) = banner {
             let banner_area = Rect::new(area.x, area.y + 1, area.width, 1);
-            draw_banner(buffer, banner_area, &text, color);
+            let presses = menu::press_hint(banner.presses, shortcuts);
+            let text = format!("{}{presses}", banner.text);
+            draw_banner(buffer, banner_area, &text, banner.color);
         }
 
         let suppress_kitty = self.has_modal();
@@ -2065,6 +2106,7 @@ impl ReviewPane {
                         selected_finding,
                         focused,
                         &mut self.cached_ribbon_cells,
+                        shortcuts,
                     );
                     None
                 } else {
@@ -2100,7 +2142,12 @@ impl ReviewPane {
 
         let search_cursor = if has_footer {
             let findings_context = self.findings_context();
-            draw_hints(buffer, footer, HintMode::of(&self.state, findings_context))
+            draw_hints(
+                buffer,
+                footer,
+                HintMode::of(&self.state, findings_context),
+                shortcuts,
+            )
         } else {
             None
         };
@@ -2714,6 +2761,12 @@ fn draw_selected_finding_strip(
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
+struct FindingsBanner {
+    text: String,
+    presses: &'static [(char, &'static str)],
+    color: Color,
+}
+
 #[derive(Clone, Copy)]
 enum HintMode<'a> {
     Loading,
@@ -2763,6 +2816,7 @@ fn draw_hints(
     buffer: &mut Buffer,
     area: Rect,
     mode: HintMode<'_>,
+    shortcuts: SingleKeyShortcuts,
 ) -> Option<crate::cursor::CursorPlacement> {
     assert_eq!(area.height, 1, "review hints bar occupies one row");
     let bg = moonlight::SURFACE;
@@ -2801,6 +2855,7 @@ fn draw_hints(
         ),
     };
     assert!(!text.is_empty(), "review hints text is non-empty");
+    let text = menu::pane_hints(text, shortcuts);
     buffer.set_stringn(
         area.x,
         area.y,
@@ -3112,6 +3167,7 @@ fn draw_with_comment_boxes(
     selected_finding: Option<&FindingId>,
     focused: bool,
     cached_ribbon_cells: &mut Option<(RibbonCellCacheKey, RibbonBatch)>,
+    shortcuts: SingleKeyShortcuts,
 ) {
     if area.is_empty() {
         return;
@@ -3127,6 +3183,8 @@ fn draw_with_comment_boxes(
         visible_plan_rows.len() <= visible_rows,
         "visible display rows fit viewport height"
     );
+    let finding_hint = menu::pane_hints(" i edit · t tag · x skip ", shortcuts);
+    let comment_hint = menu::pane_hints(" i edit · Del delete · C list · S send ", shortcuts);
     let selection = viewer.selection_range();
     let matcher = viewer.active_search_matcher();
     let search = matcher.as_ref();
@@ -3227,7 +3285,7 @@ fn draw_with_comment_boxes(
                                 is_selected && focused,
                                 CommentBoxStyle {
                                     inactive_border_fg,
-                                    active_hint: " i edit · t tag · x skip ",
+                                    active_hint: &finding_hint,
                                     body_fg,
                                 },
                                 || finding_comment_box_header(finding, rendered.out_of_diff),
@@ -3250,7 +3308,7 @@ fn draw_with_comment_boxes(
                                 active,
                                 CommentBoxStyle {
                                     inactive_border_fg: moonlight::CYAN,
-                                    active_hint: " i edit · Del delete · C list · S send ",
+                                    active_hint: &comment_hint,
                                     body_fg: moonlight::TEXT,
                                 },
                                 || local_comment_box_header(comment, rendered.out_of_diff),
@@ -3513,9 +3571,9 @@ struct CommentBoxHeader {
 }
 
 #[derive(Clone, Copy)]
-struct CommentBoxStyle {
+struct CommentBoxStyle<'a> {
     inactive_border_fg: Color,
-    active_hint: &'static str,
+    active_hint: &'a str,
     body_fg: Color,
 }
 
@@ -3589,7 +3647,7 @@ fn draw_rounded_comment_box_line(
     rendered: &RenderedBox,
     line_index: usize,
     active: bool,
-    style: CommentBoxStyle,
+    style: CommentBoxStyle<'_>,
     build_header: impl FnOnce() -> CommentBoxHeader,
 ) {
     assert!(line_index < rendered.height());
@@ -4229,6 +4287,7 @@ pub fn clear_kitty_ribbon(out: &mut impl io::Write, image_id: NonZeroU32) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review_findings::COMMENT_DELETED_NOTICE;
 
     const SAMPLE: &str = "\
 diff --git a/src/lib.rs b/src/lib.rs
@@ -5087,6 +5146,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 None,
                 true,
                 &mut ribbon_cells_cache,
+                SingleKeyShortcuts::Enabled,
             );
 
             for offset in 0..usize::from(diff_area.height) {
@@ -5169,6 +5229,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             None,
             true,
             &mut ribbon_cells_cache,
+            SingleKeyShortcuts::Enabled,
         );
         let comment_screen = buffer_text(&comment_only_buf, comment_only_area);
         assert!(
@@ -6512,6 +6573,162 @@ diff --git a/src/sample.rs b/src/sample.rs
             "active viewed filename should promote to TEXT on LIFTED"
         );
         moonlight::assert_buffer_contrast(&viewed_buf, "review active viewed file tree row");
+    }
+
+    #[test]
+    fn review_pane_respects_single_key_shortcuts_modes_and_preserves_search_and_editor() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        let area = Rect::new(0, 0, 110, 12);
+        pane.draw(&mut Buffer::empty(area), area, true, None);
+
+        for ch in [
+            'r', 'C', 'F', ')', '(', 'i', 'd', 'u', 'x', 'a', 'c', 'S', 'j', 'k', 'g', 'G', 'f',
+            'm', ']', '[', '}', '{', 's', 'v', '/', 'n', 'N', 'e', '?',
+        ] {
+            let mods = if ch.is_ascii_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            let ev = KeyEvent::new(KeyCode::Char(ch), mods);
+            assert_eq!(
+                pane.key_with_capacity(&ev, true, SingleKeyShortcuts::Disabled),
+                ReviewAction::None,
+                "bare/shifted {ch} suppressed in Disabled mode"
+            );
+            assert_eq!(
+                pane.key_with_capacity(&ev, true, SingleKeyShortcuts::Alt),
+                ReviewAction::None,
+                "bare/shifted {ch} suppressed in Alt mode"
+            );
+        }
+        assert!(!pane.is_capturing_keys());
+        assert!(!pane.is_searching());
+
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('R'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::Reload
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('F'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::OpenFindings { selected: None }
+        );
+
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert!(pane.is_searching(), "Alt+/ starts search");
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Char('r')),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Esc),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert!(!pane.is_searching());
+
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Down),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Down),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::None
+        );
+        assert!(pane.is_capturing_keys(), "Alt+c opens local comment editor");
+        for ch in ['o', 'k'] {
+            assert_eq!(
+                pane.key_with_capacity(
+                    &KeyEvent::from(KeyCode::Char(ch)),
+                    true,
+                    SingleKeyShortcuts::Disabled
+                ),
+                ReviewAction::None
+            );
+        }
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::None
+        );
+        assert!(!pane.is_capturing_keys());
+        assert_eq!(pane.local_comments().len(), 1);
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Delete),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            ReviewAction::Info("comment deleted")
+        );
+        assert!(pane.local_comments().is_empty());
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            ReviewAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(pane.local_comments().len(), 1);
     }
 
     #[test]

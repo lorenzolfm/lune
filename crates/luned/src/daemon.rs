@@ -369,6 +369,7 @@ pub async fn serve(
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
     let orchestrators = orchestrators::start(core.clone(), layouts.clone(), projects_kept)?;
+    let automations = crate::automations::start(core.clone(), projects_kept)?;
     flows
         .send(flows::Command::AttachReviewWatch(review_watch.clone()))
         .map_err(|_| io::Error::other("flows stopped before attaching review watch"))?;
@@ -434,6 +435,7 @@ pub async fn serve(
         flows,
         review_watch,
         orchestrators,
+        automations,
         talk,
         listings,
         git_refresher,
@@ -845,6 +847,7 @@ struct Host {
     flows: SyncSender<flows::Command>,
     review_watch: SyncSender<review_watch::Command>,
     orchestrators: SyncSender<orchestrators::Command>,
+    automations: SyncSender<crate::automations::Command>,
     talk: talk::TalkHandle,
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
@@ -1578,15 +1581,11 @@ impl Daemon for Host {
 
     async fn file_issue(
         &self,
-        request: Request<FileIssueRequest>,
+        _: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
-        let (on, filing) = Filing::of(request.into_inner()).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged_unsent(on).await? {
-            let answer = daemon.file_issue(filing.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.counted(answer)));
-        }
-        let answer = late(move || Ok::<_, Unfiled>(filing.file()?.answer()));
-        Ok(Response::new(self.counted(answer)))
+        Err(Status::unimplemented(
+            "FileIssue is retired; use DraftIssue and CreateIssue instead",
+        ))
     }
 
     type DraftIssueStream = Counted<Result<DraftIssueResponse, Status>>;
@@ -2467,6 +2466,287 @@ impl Daemon for Host {
                 state::folder().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
             crate::review_findings::execute_list(&state_dir).map_err(PreconditionFailed::new)
         })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn create_automation(
+        &self,
+        request: Request<api::CreateAutomationRequest>,
+    ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+        let req = request.into_inner();
+        let parsed_schedule = crate::automations::schedule::Schedule::of_api(req.schedule.clone())
+            .map_err(InvalidRequest::new)?;
+        let parsed_session_mode = crate::automations::store::SessionMode::of_api(req.session_mode)
+            .map_err(InvalidRequest::new)?;
+        let parsed_harness = req
+            .harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_launch = LaunchOptions::of_api(req.launch_options.clone())
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        parsed_launch
+            .validate(parsed_harness.unwrap_or(Harness::ClaudeCode))
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(req.on.clone()).await? {
+            let mut forwarded = req;
+            forwarded.on = None;
+            return daemon.create_automation(forwarded).await;
+        }
+        let spec = crate::automations::CreateSpec {
+            name: req.name,
+            project: req.project,
+            prompt: req.prompt,
+            schedule: parsed_schedule,
+            timezone: req.timezone,
+            precheck: req.precheck,
+            precheck_timeout_secs: req.precheck_timeout_secs,
+            session_mode: parsed_session_mode,
+            missed_run_grace_minutes: req.missed_run_grace_minutes,
+            paused: req.paused,
+            quiet: req.quiet,
+            harness: parsed_harness,
+            launch_options: parsed_launch,
+            extra_agent_args: req.extra_agent_args,
+        };
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::CreateAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Create {
+                        spec: Box::new(spec),
+                        answer,
+                    }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn list_automations(
+        &self,
+        request: Request<api::ListAutomationsRequest>,
+    ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+        let api::ListAutomationsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_automations(api::ListAutomationsRequest { on: None })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::ListAutomationsResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::List { answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn show_automation(
+        &self,
+        request: Request<api::ShowAutomationRequest>,
+    ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+        let api::ShowAutomationRequest { on, target } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .show_automation(api::ShowAutomationRequest { on: None, target })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::ShowAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Show { target, answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn update_automation(
+        &self,
+        request: Request<api::UpdateAutomationRequest>,
+    ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+        let req = request.into_inner();
+        let parsed_schedule = req
+            .schedule
+            .as_ref()
+            .map(|schedule| crate::automations::schedule::Schedule::of_api(Some(schedule.clone())))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_session_mode = req
+            .session_mode
+            .map(crate::automations::store::SessionMode::of_api)
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_harness = req
+            .harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_launch = req
+            .launch_options
+            .as_ref()
+            .map(|opts| LaunchOptions::of_api(Some(opts.clone())))
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        let precheck_patch = match (req.clear_precheck, req.precheck.as_ref()) {
+            (true, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("precheck and clear_precheck cannot both be set").into(),
+                );
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(cmd)) => crate::automations::FieldPatch::Set(cmd.clone()),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let harness_patch = match (req.clear_harness, parsed_harness) {
+            (true, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("harness and clear_harness cannot both be set").into(),
+                );
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(harness)) => crate::automations::FieldPatch::Set(harness),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let extra_agent_args_patch = if req.replace_extra_agent_args {
+            Some(req.extra_agent_args.clone())
+        } else if !req.extra_agent_args.is_empty() {
+            return Err(InvalidRequest::new(
+                "extra_agent_args requires replace_extra_agent_args to be true",
+            )
+            .into());
+        } else {
+            None
+        };
+        if let Some(mut daemon) = self.bridged_unsent(req.on.clone()).await? {
+            let mut forwarded = req;
+            forwarded.on = None;
+            return daemon.update_automation(forwarded).await;
+        }
+        let spec = crate::automations::UpdateSpec {
+            target: req.target,
+            name: req.name,
+            project: req.project,
+            prompt: req.prompt,
+            schedule: parsed_schedule,
+            timezone: req.timezone,
+            precheck: precheck_patch,
+            precheck_timeout_secs: req.precheck_timeout_secs,
+            session_mode: parsed_session_mode,
+            missed_run_grace_minutes: req.missed_run_grace_minutes,
+            paused: req.paused,
+            quiet: req.quiet,
+            harness: harness_patch,
+            launch_options: parsed_launch,
+            extra_agent_args: extra_agent_args_patch,
+        };
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::UpdateAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Update {
+                        spec: Box::new(spec),
+                        answer,
+                    }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn remove_automation(
+        &self,
+        request: Request<api::RemoveAutomationRequest>,
+    ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+        let api::RemoveAutomationRequest { on, target } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .remove_automation(api::RemoveAutomationRequest { on: None, target })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::RemoveAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Remove { target, answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn run_automation_now(
+        &self,
+        request: Request<api::RunAutomationNowRequest>,
+    ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+        let api::RunAutomationNowRequest { on, target } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .run_automation_now(api::RunAutomationNowRequest { on: None, target })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::RunAutomationNowResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::RunNow { target, answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn list_automation_runs(
+        &self,
+        request: Request<api::ListAutomationRunsRequest>,
+    ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+        let api::ListAutomationRunsRequest { on, target, limit } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_automation_runs(api::ListAutomationRunsRequest {
+                    on: None,
+                    target,
+                    limit,
+                })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::ListAutomationRunsResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::ListRuns {
+                        target,
+                        limit,
+                        answer,
+                    }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
         .await??;
         Ok(Response::new(response))
     }
@@ -4925,6 +5205,15 @@ fn overnight_queue_to_api(
     }
 }
 
+fn automation_daemon_error(error: crate::automations::AutomationError) -> DaemonError {
+    match error {
+        crate::automations::AutomationError::Invalid(why) => InvalidRequest::new(why).into(),
+        crate::automations::AutomationError::Precondition(why) => {
+            PreconditionFailed::new(why).into()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -5094,6 +5383,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
@@ -5214,6 +5504,19 @@ mod tests {
                 retired.message().contains("WatchChanges"),
                 "unexpected message: {}",
                 retired.message()
+            );
+
+            let retired_file_issue = host
+                .file_issue(Request::new(api::FileIssueRequest::default()))
+                .await
+                .err()
+                .expect("FileIssue is retired");
+            assert_eq!(retired_file_issue.code(), Code::Unimplemented);
+            assert!(
+                retired_file_issue.message().contains("DraftIssue")
+                    && retired_file_issue.message().contains("CreateIssue"),
+                "unexpected message: {}",
+                retired_file_issue.message()
             );
         });
     }
@@ -5520,6 +5823,7 @@ mod tests {
             flows,
             review_watch,
             orchestrators,
+            automations: mpsc::sync_channel(1).0,
             talk: crate::talk::TalkHandle::disconnected(),
             listings: Arc::default(),
             git_refresher: crate::git::Refresher::disconnected(),

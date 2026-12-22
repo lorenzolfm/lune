@@ -291,11 +291,10 @@ private struct WorktreeHeader: View {
                     .textCase(nil)
             }
             Menu {
-                if let flow = worktree.flow.active, !flow.controls.isEmpty {
+                if let flow = worktree.flow.active, flow.hasMenuActions {
                     Section("Flow") {
                         FlowControlButtons(
-                            controls: flow.controls,
-                            state: flow.state,
+                            flow: flow,
                             disabled: busy != nil
                         ) { control, harness in
                             performFlow(.control(control, harness: harness, flow: flow))

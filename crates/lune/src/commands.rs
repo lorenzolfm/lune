@@ -24,6 +24,7 @@ use luned::{Destination, LocalWatch, PeerPid, Shared, release};
 use prost::Message as _;
 
 use crate::agreed::{self, Agreed};
+use crate::automations_cli;
 use crate::bridge;
 use crate::daemon::{self, Unreached};
 use crate::doctor;
@@ -717,6 +718,14 @@ pub enum Command {
         harness: Option<start::StartHarness>,
     },
     #[command(
+        about = "Create, list, show, edit, pause, resume, trigger, inspect run history, and \
+                 remove scheduled agent automations, locally or on a remote machine with `--on`"
+    )]
+    Automations {
+        #[command(subcommand)]
+        action: automations_cli::Action,
+    },
+    #[command(
         about = "List, open, split, close, rename, focus, send keys to, or read any terminal \
                  managed by luned, locally or on a remote machine with `--on`. Exits 5 where no \
                  luned runs"
@@ -973,6 +982,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Automations { action } => automations_cli::run(action, folder),
         Command::Term { action } => term_cli::run(action, folder),
         Command::Search {
             query,

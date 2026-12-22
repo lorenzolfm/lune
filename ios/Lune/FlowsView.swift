@@ -28,18 +28,28 @@ extension FlowEntry {
     }
 }
 
+func staleOfflineFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {
+    switch (hasStaleFlows, hasStaleOvernight) {
+    case (true, true):
+        "Flows and overnight queues from offline machines may be out of date until they reconnect."
+    case (true, false):
+        "Flows from offline machines may be out of date until they reconnect."
+    case (false, true):
+        "Overnight queues from offline machines may be out of date until they reconnect."
+    case (false, false):
+        nil
+    }
+}
+
 struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
     @State private var flowCoordinator = FlowControlCoordinator()
+    @State private var overnightCoordinator = OvernightQueueCoordinator()
+    @State private var confirmation: DestructiveConfirmation?
     @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
-    @State private var overnightQueues: [String: OvernightQueue] = [:]
-    @State private var overnightChanges: [String: Int] = [:]
-    @State private var busyOvernight: Set<OvernightOrderKey> = []
-    @State private var pruningOvernight: Set<String> = []
-    @State private var isVisible = false
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
@@ -48,23 +58,23 @@ struct FlowsView: View {
                 guard entry.group == .done, let since = entry.flow.since else { return true }
                 return clock.date.timeIntervalSince(since) <= 86_400
             }
+            let groups = Dictionary(grouping: visible, by: \.group)
+            let overnight = overnightCoordinator.entries(for: model.machines)
+            let overnightFailures = overnightCoordinator.failures(for: model.machines)
             let hasStaleFlows = visible.contains { entry in
                 away.contains { $0.name == entry.machine }
             }
-            let groups = Dictionary(grouping: visible, by: \.group)
-            let overnight = model.machines.compactMap { machine in
-                overnightQueues[machine.name].map {
-                    OvernightQueueEntry(machine: machine.name, queue: $0)
-                }
-            }.filter(\.hasContent)
+            let hasStaleOvernight = overnight.contains { entry in
+                away.contains { $0.name == entry.machine }
+            }
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
-                    staleFooter: hasStaleFlows
-                        ? "Flows from offline machines may be out of date until they reconnect."
-                        : nil
+                    staleFooter: staleOfflineFooter(
+                        hasStaleFlows: hasStaleFlows,
+                        hasStaleOvernight: hasStaleOvernight)
                 )
-                if visible.isEmpty && overnight.isEmpty {
+                if visible.isEmpty && overnight.isEmpty && overnightFailures.isEmpty {
                     Section {
                         ContentUnavailableView {
                             if away.isEmpty {
@@ -109,10 +119,50 @@ struct FlowsView: View {
                 }
                 OvernightQueueSection(
                     entries: overnight,
-                    busyOrders: busyOvernight,
-                    pruningMachines: pruningOvernight,
-                    onRemove: { machine, order in removeOvernight(order, on: machine) },
-                    onPrune: { machine in pruneOvernight(on: machine) }
+                    failures: overnightFailures,
+                    loadingMachines: overnightCoordinator.loading,
+                    busyOrders: overnightCoordinator.busyOrders,
+                    pruningMachines: overnightCoordinator.pruningMachines,
+                    onRemove: { machine, order in
+                        let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
+                        guard order.canRemove, !overnightCoordinator.busyOrders.contains(key) else {
+                            return
+                        }
+                        confirmation = .removeOvernightOrder(
+                            "#\(order.issueNumber) · \(order.repository)",
+                            on: machine
+                        ) {
+                            overnightCoordinator.remove(
+                                order,
+                                on: machine,
+                                in: luned,
+                                feedback: flowFeedback(
+                                    failureTitle: "Couldn’t update overnight queue")
+                            )
+                        }
+                    },
+                    onPrune: { machine, count in
+                        guard count > 0, !overnightCoordinator.pruningMachines.contains(machine)
+                        else { return }
+                        confirmation = .clearOvernightOrders(count: count, on: machine) {
+                            overnightCoordinator.prune(
+                                on: machine,
+                                in: luned,
+                                feedback: flowFeedback(
+                                    failureTitle: "Couldn’t update overnight queue")
+                            )
+                        }
+                    },
+                    onRetry: { machine in
+                        Task {
+                            await overnightCoordinator.load(
+                                on: machine,
+                                in: luned,
+                                announcements: announcements,
+                                force: true
+                            )
+                        }
+                    }
                 )
             }
             .refreshable {
@@ -120,11 +170,15 @@ struct FlowsView: View {
                 await loadOvernightQueues()
             }
         }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
+        .onAppear { overnightCoordinator.isVisible = true }
+        .onDisappear { overnightCoordinator.isVisible = false }
         .task(id: reachedMachines) {
             await loadOvernightQueues()
         }
+        .onChange(of: knownMachines) {
+            overnightCoordinator.pruneRemoved(keeping: knownMachines)
+        }
+        .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
             feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
@@ -141,85 +195,21 @@ struct FlowsView: View {
         )
     }
 
+    private var knownMachines: [String] {
+        model.machines.map(\.name)
+    }
+
     private var reachedMachines: [String] {
         model.machines.filter(\.reached.isReached).map(\.name)
     }
 
     private func loadOvernightQueues() async {
-        await withTaskGroup(of: Void.self) { group in
-            for machine in reachedMachines {
-                group.addTask { await loadOvernightQueue(on: machine) }
-            }
-        }
-    }
-
-    private func loadOvernightQueue(on machine: String) async {
-        let changes = overnightChanges[machine]
-        guard let queue = try? await luned.overnightQueue(on: machine) else { return }
-        guard !Task.isCancelled, overnightChanges[machine] == changes else { return }
-        let previous = overnightQueues[machine]
-        overnightQueues[machine] = queue
-        announceOvernightChanges(on: machine, from: previous, to: queue)
-    }
-
-    private func changeOvernightQueue(
-        on machine: String, _ change: OvernightChange, busy: Spoken, completed: Spoken
-    ) async {
-        sensory.fire(.impact(weight: .light))
-        let pending = announcements.post(busy, settles: AnnouncementBus.busySettle)
-        do {
-            let queue = try await luned.changeOvernightQueue(on: machine, change)
-            let previous = overnightQueues[machine]
-            overnightChanges[machine, default: 0] += 1
-            overnightQueues[machine] = queue
-            announcements.post(completed)
-            announceOvernightChanges(on: machine, from: previous, to: queue)
-            sensory.fire(.success)
-        } catch {
-            announcements.cancel(pending)
-            failed = ActionFailure("Couldn’t update overnight queue", detail: reason(error))
-            sensory.fire(.error)
-            await loadOvernightQueue(on: machine)
-        }
-    }
-
-    private func announceOvernightChanges(
-        on machine: String, from previous: OvernightQueue?, to current: OvernightQueue
-    ) {
-        guard isVisible else { return }
-        let before = previous.map { OvernightQueueEntry(machine: machine, queue: $0) }
-        let after = OvernightQueueEntry(machine: machine, queue: current)
-        for spoken in after.spoken(since: before) {
-            announcements.post(spoken)
-        }
-    }
-
-    private func removeOvernight(_ order: OvernightOrder, on machine: String) {
-        guard order.state != .starting else { return }
-        let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
-        guard busyOvernight.insert(key).inserted else { return }
-        Task {
-            await changeOvernightQueue(
-                on: machine,
-                .remove(issueUrl: order.issueUrl),
-                busy: Spoken.removingOvernightOrder(order),
-                completed: Spoken.removedOvernightOrder(order)
-            )
-            busyOvernight.remove(key)
-        }
-    }
-
-    private func pruneOvernight(on machine: String) {
-        guard pruningOvernight.insert(machine).inserted else { return }
-        Task {
-            await changeOvernightQueue(
-                on: machine,
-                .clearNeedingYou,
-                busy: Spoken.clearingOvernightOrders(on: machine),
-                completed: Spoken.clearedOvernightOrders(on: machine)
-            )
-            pruningOvernight.remove(machine)
-        }
+        await overnightCoordinator.loadAll(
+            on: reachedMachines,
+            keeping: knownMachines,
+            in: luned,
+            announcements: announcements
+        )
     }
 }
 
@@ -255,10 +245,9 @@ private struct FlowRow: View {
                     .accessibilityHint("Opens the project. This flow has no active terminal.")
                 }
             }
-            if !entry.flow.controls.isEmpty {
+            if entry.flow.hasMenuActions {
                 FlowControlMenu(
-                    controls: entry.flow.controls,
-                    state: entry.flow.state,
+                    flow: entry.flow,
                     label: "Flow actions for \(entry.worktreeName)",
                     disabled: busy,
                     perform: perform
@@ -276,12 +265,7 @@ private struct FlowRow: View {
             }
         }
         .contextMenu {
-            FlowControlButtons(
-                controls: entry.flow.controls,
-                state: entry.flow.state,
-                disabled: busy,
-                perform: perform
-            )
+            FlowControlButtons(flow: entry.flow, disabled: busy, perform: perform)
         }
     }
 

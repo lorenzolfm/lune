@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, Write as _};
 use std::iter;
@@ -105,7 +105,7 @@ use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
-use crate::menu::{self, Choice, MenuId, Origin, Rename};
+use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename};
 use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
@@ -364,8 +364,14 @@ pub enum Event {
         said: Result<String, String>,
     },
     Reviews(Result<Vec<SavedReview>, String>),
-    OvernightQueue(Result<sections::OvernightQueueView, String>),
-    OvernightQueueChanged(Result<String, String>),
+    OvernightQueue {
+        on: Machine,
+        listed: Result<sections::OvernightQueueView, String>,
+    },
+    OvernightQueueChanged {
+        on: Machine,
+        changed: Result<String, String>,
+    },
     ListeningPorts {
         on: Destination,
         token: FetchToken,
@@ -3154,10 +3160,16 @@ enum Effect {
         control: FlowControl,
         harness: Option<FlowHarness>,
     },
-    ListOvernightQueue,
+    ListOvernightQueue {
+        on: Machine,
+    },
     RemoveOvernightOrder {
         on: Machine,
         issue: GitHubIssuePage,
+    },
+    RemoveOvernightOrders {
+        on: Machine,
+        issues: Vec<GitHubIssuePage>,
     },
     PruneOvernightQueue {
         on: Machine,
@@ -3544,6 +3556,8 @@ pub struct App {
     left_insert: Option<LeftInsert>,
     esc_again: luned::accessibility::EscAgainPolicy,
     motion: Motion,
+    dictation_mode: luned::accessibility::DictationMode,
+    speech_timing: luned::accessibility::SpeechTiming,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -3557,7 +3571,7 @@ pub struct App {
     state_folder: Option<state::Folder>,
     section: sections::Kept,
     reviews_listing: ReviewsListing,
-    overnight_listing: OvernightListing,
+    overnight_listings: BTreeMap<Machine, OvernightListing>,
     dir: PathBuf,
     gave_up: Option<String>,
     naming: Naming,
@@ -4002,9 +4016,10 @@ impl Runner {
         &self,
         app: &mut App,
         now: Moment,
+        on: Machine,
         action: ActionKind,
-        event: fn(Result<T, String>) -> Event,
-        ask: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+        event: fn(Machine, Result<T, String>) -> Event,
+        ask: impl FnOnce(&Path, &Machine) -> Result<T, String> + Send + 'static,
     ) {
         let ready = self.luned().and_then(|luned| {
             let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
@@ -4014,11 +4029,11 @@ impl Runner {
             Ok((luned, slot)) => {
                 let events = self.events.to_loop();
                 slot.run(move || {
-                    let asked = caught(action, || ask(&luned));
-                    events.deliver(event(asked));
+                    let asked = caught(action, || ask(&luned, &on));
+                    events.deliver(event(on, asked));
                 });
             }
-            Err(why) => app.apply_at(event(Err(why)), now),
+            Err(why) => app.apply_at(event(on, Err(why)), now),
         }
     }
 
@@ -4987,17 +5002,17 @@ impl Runner {
                 }
                 Err(busy) => app.apply_at(Event::Reviews(Err(busy.to_string())), now),
             },
-            Effect::ListOvernightQueue => {
+            Effect::ListOvernightQueue { on } => {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::ListOvernightQueue,
-                    Event::OvernightQueue,
-                    |luned| {
-                        let on = Machine::Local;
+                    |on, listed| Event::OvernightQueue { on, listed },
+                    |luned, on| {
                         let response =
-                            Luned::at(luned, &on, reach::ANSWER)?.list_overnight_queue()?;
-                        sections::OvernightQueueView::of_api(&on, response)
+                            Luned::at(luned, on, reach::ANSWER)?.list_overnight_queue()?;
+                        sections::OvernightQueueView::of_api(on, response)
                     },
                 );
             }
@@ -5005,12 +5020,31 @@ impl Runner {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::RemoveOvernightOrder,
-                    Event::OvernightQueueChanged,
-                    move |luned| {
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
                         let _ =
-                            Luned::at(luned, &on, reach::ANSWER)?.remove_overnight_queue(&issue)?;
-                        Ok(format!("Removed {} from the overnight queue", issue.url()))
+                            Luned::at(luned, on, reach::ANSWER)?.remove_overnight_queue(&issue)?;
+                        Ok(overnight_removed_notice(on, &issue))
+                    },
+                );
+            }
+            Effect::RemoveOvernightOrders { on, issues } => {
+                assert!(
+                    !issues.is_empty(),
+                    "removing overnight orders requires at least one issue"
+                );
+                self.ask_overnight(
+                    app,
+                    now,
+                    on,
+                    ActionKind::ClearOvernightOrders,
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
+                        let response = Luned::at(luned, on, reach::ANSWER)?
+                            .remove_overnight_orders(&issues)?;
+                        Ok(overnight_cleared_notice(on, response.removed.len()))
                     },
                 );
             }
@@ -5018,16 +5052,16 @@ impl Runner {
                 self.ask_overnight(
                     app,
                     now,
+                    on,
                     ActionKind::ClearOvernightOrders,
-                    Event::OvernightQueueChanged,
-                    move |luned| {
+                    |on, changed| Event::OvernightQueueChanged { on, changed },
+                    move |luned, on| {
                         let response =
-                            Luned::at(luned, &on, reach::ANSWER)?.prune_overnight_queue()?;
-                        Ok(match response.pruned {
-                            0 => "No overnight order needs you".to_owned(),
-                            1 => "Cleared 1 overnight order".to_owned(),
-                            n => format!("Cleared {n} overnight orders"),
-                        })
+                            Luned::at(luned, on, reach::ANSWER)?.prune_overnight_queue()?;
+                        Ok(overnight_cleared_notice(
+                            on,
+                            usize::try_from(response.pruned).expect("pruned count fits usize"),
+                        ))
                     },
                 );
             }
@@ -5712,6 +5746,7 @@ impl Runner {
         };
         let events = self.events.to_loop();
         let api_control = control.to_api();
+        let before_harness = app.sidebar.flow_harness(&on, worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control, harness)
@@ -5733,6 +5768,24 @@ impl Runner {
                 Ok(None) if control == FlowControl::TakeOver => {
                     let note = Said::new("flow: take over returned no flow".to_owned())
                         .expect("a take-over failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+                Ok(Some(summary)) if let Some(to) = harness => {
+                    match harness_switch_notice(before_harness, to, &summary) {
+                        Ok(note) => {
+                            let note = Said::new(note).expect("a harness switch notice says what");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note =
+                                Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }
+                Ok(None) if harness.is_some() => {
+                    let note = Said::new("flow: harness switch returned no flow".to_owned())
+                        .expect("a harness switch failure says why");
                     events.deliver(Event::Notice(Level::Error, note));
                 }
                 Ok(_) => {}
@@ -6058,6 +6111,8 @@ impl App {
             left_insert: None,
             esc_again: luned::accessibility::EscAgainPolicy::DEFAULT,
             motion: Motion::Full,
+            dictation_mode: luned::accessibility::DictationMode::Auto,
+            speech_timing: luned::accessibility::SpeechTiming::DEFAULT,
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -6073,7 +6128,7 @@ impl App {
             state_folder,
             section,
             reviews_listing: ReviewsListing::default(),
-            overnight_listing: OvernightListing::default(),
+            overnight_listings: BTreeMap::new(),
             dir,
             gave_up: None,
             naming: Naming::Idle,
@@ -6564,9 +6619,24 @@ impl App {
             Effect::KeepWidth => self.effects.keep_width = true,
             Effect::KeepSection => self.effects.keep_section = true,
             Effect::ListReviews(_) => self.apply_at(Event::Reviews(Err(why)), now),
-            Effect::ListOvernightQueue => self.apply_at(Event::OvernightQueue(Err(why)), now),
-            Effect::RemoveOvernightOrder { .. } | Effect::PruneOvernightQueue { .. } => {
-                self.apply_at(Event::OvernightQueueChanged(Err(why)), now);
+            Effect::ListOvernightQueue { on } => {
+                if let Some(listing) = self.overnight_listings.get_mut(&on)
+                    && listing.answer == OvernightAnswer::Outdated
+                {
+                    listing.answer = OvernightAnswer::Awaited;
+                }
+                self.apply_at(
+                    Event::OvernightQueue {
+                        on,
+                        listed: Err(why),
+                    },
+                    now,
+                );
+            }
+            Effect::RemoveOvernightOrder { on, .. }
+            | Effect::RemoveOvernightOrders { on, .. }
+            | Effect::PruneOvernightQueue { on } => {
+                self.notice_at(Level::Error, overnight_error_notice(&on, &why), now);
             }
         }
     }
@@ -6587,6 +6657,39 @@ fn greeting(colours: Colours) -> Greeting {
 fn layout_size(area: Rect) -> lune_domain::projects::Size {
     let size = window(area);
     viewed::layout_size(size.columns, size.lines)
+}
+
+fn overnight_machine_in(on: &Machine, configured: &HashSet<Destination>) -> bool {
+    match on {
+        Machine::Local => true,
+        Machine::Remote(dest) => configured.contains(dest),
+    }
+}
+
+fn overnight_error_notice(on: &Machine, why: &str) -> String {
+    match on.destination() {
+        Some(dest) => format!("overnight queue on {dest}: {why}"),
+        None => format!("overnight queue: {why}"),
+    }
+}
+
+fn overnight_removed_notice(on: &Machine, issue: &GitHubIssuePage) -> String {
+    match on.destination() {
+        Some(dest) => format!("Removed {} from {dest}'s overnight queue", issue.url()),
+        None => format!("Removed {} from the overnight queue", issue.url()),
+    }
+}
+
+fn overnight_cleared_notice(on: &Machine, count: usize) -> String {
+    let base = match count {
+        0 => "No overnight order needs you".to_owned(),
+        1 => "Cleared 1 overnight order".to_owned(),
+        n => format!("Cleared {n} overnight orders"),
+    };
+    match on.destination() {
+        Some(dest) => format!("{base} on {dest}"),
+        None => base,
+    }
 }
 
 fn caught<T>(action: ActionKind, asked: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -7344,6 +7447,11 @@ impl App {
                     .cloned()
                     .collect();
                 self.unreached_remotes = now_unreached;
+                let configured_remotes = &self.configured_remotes;
+                self.overnight_listings.retain(|on, listing| {
+                    listing.answer != OvernightAnswer::Heard
+                        || overnight_machine_in(on, configured_remotes)
+                });
                 let previous_forwards = std::mem::replace(
                     &mut self.active_forwards,
                     forwards::parse_active_forwards(&host.forwards),
@@ -7359,6 +7467,9 @@ impl App {
                 let restart_notices = collect_restart_notices(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                if self.sidebar.showing() == Showing::Flows {
+                    self.ask_overnight_queue(now.steady, false);
+                }
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_orchestrator_ends(now.system);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
@@ -7624,15 +7735,15 @@ impl App {
                 true
             }
             Event::Reviews(listed) => self.heard_reviews(listed),
-            Event::OvernightQueue(listed) => self.heard_overnight_queue(listed, now),
-            Event::OvernightQueueChanged(changed) => {
+            Event::OvernightQueue { on, listed } => self.heard_overnight_queue(on, listed, now),
+            Event::OvernightQueueChanged { on, changed } => {
                 match changed {
                     Ok(notice) => self.sidebar.notify(Level::Info, notice),
                     Err(why) => self
                         .sidebar
-                        .notify(Level::Error, format!("overnight queue: {why}")),
+                        .notify(Level::Error, overnight_error_notice(&on, &why)),
                 }
-                self.overnight_queue_changed(now.steady);
+                self.overnight_queue_changed(&on, now.steady);
                 true
             }
             Event::ListeningPorts { on, token, ports } => {
@@ -8503,6 +8614,8 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
+        self.sidebar
+            .remote_reader(matches!(self.desktop.reader(), Reader::Another(_)));
         self.sidebar.aloud(self.aloud_shown())
     }
 
@@ -8785,8 +8898,29 @@ impl App {
         self.queue_effect(Effect::Update { on, plan });
     }
 
+    fn overnight_machine_configured(&self, on: &Machine) -> bool {
+        overnight_machine_in(on, &self.configured_remotes)
+    }
+
     fn ask_overnight_queue(&mut self, now: Instant, at_once: bool) {
-        let listing = &mut self.overnight_listing;
+        let mut wanted = vec![Machine::Local];
+        let reached = self.work.get().reached().into_iter();
+        wanted.extend(reached.filter(|on| *on != Machine::Local));
+        assert!(
+            wanted.len() <= hardware::MACHINES_MAX,
+            "polled overnight machines stay within machine polling bound"
+        );
+        for on in wanted {
+            self.ask_overnight_queue_on(on, now, at_once);
+        }
+    }
+
+    fn ask_overnight_queue_on(&mut self, on: Machine, now: Instant, at_once: bool) {
+        assert!(
+            self.overnight_machine_configured(&on),
+            "only configured machines are polled for overnight queues"
+        );
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
         if listing.answer != OvernightAnswer::Heard {
             return;
         }
@@ -8798,24 +8932,30 @@ impl App {
         }
         listing.asked = Some(now);
         listing.answer = OvernightAnswer::Awaited;
-        self.queue_effect(Effect::ListOvernightQueue);
+        self.queue_effect(Effect::ListOvernightQueue { on });
     }
 
-    fn overnight_queue_changed(&mut self, now: Instant) {
-        match self.overnight_listing.answer {
-            OvernightAnswer::Heard => self.ask_overnight_queue(now, true),
+    fn overnight_queue_changed(&mut self, on: &Machine, now: Instant) {
+        if !self.overnight_machine_configured(on) {
+            return;
+        }
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
+        match listing.answer {
+            OvernightAnswer::Heard => self.ask_overnight_queue_on(on.clone(), now, true),
             OvernightAnswer::Awaited | OvernightAnswer::Outdated => {
-                self.overnight_listing.answer = OvernightAnswer::Outdated;
+                listing.answer = OvernightAnswer::Outdated;
             }
         }
     }
 
     fn heard_overnight_queue(
         &mut self,
+        on: Machine,
         listed: Result<sections::OvernightQueueView, String>,
         now: Moment,
     ) -> bool {
-        let listing = &mut self.overnight_listing;
+        let configured = self.overnight_machine_configured(&on);
+        let listing = self.overnight_listings.entry(on.clone()).or_default();
         assert!(listing.asked.is_some(), "a listing in flight was asked");
         let answer = mem::take(&mut listing.answer);
         assert_ne!(
@@ -8823,23 +8963,28 @@ impl App {
             OvernightAnswer::Heard,
             "only an asked listing is heard"
         );
+        if !configured {
+            let _ = self.overnight_listings.remove(&on);
+            return false;
+        }
         if answer == OvernightAnswer::Outdated {
-            self.ask_overnight_queue(now.steady, true);
+            self.ask_overnight_queue_on(on, now.steady, true);
             return false;
         }
         match listed {
             Ok(queue) => {
                 listing.failed = None;
-                self.sidebar.overnight_queue_listed(queue, now.system);
+                self.sidebar.overnight_queue_listed(on, queue, now.system);
                 true
             }
             Err(why) if listing.failed.as_ref() == Some(&why) => false,
             Err(why) => {
                 listing.failed = Some(why.clone());
-                self.sidebar.notify(
-                    Level::Warn,
-                    format!("the overnight queue is not listed: {why}"),
-                );
+                let notice = match on.destination() {
+                    Some(dest) => format!("the overnight queue on {dest} is not listed: {why}"),
+                    None => format!("the overnight queue is not listed: {why}"),
+                };
+                self.sidebar.notify(Level::Warn, notice);
                 true
             }
         }
@@ -9471,7 +9616,8 @@ impl App {
                         || self
                             .worktree_comments
                             .contains_key(&(open.source.machine(), open.worktree));
-                    let action = open.panel.key_with_capacity(key, has_capacity);
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    let action = open.panel.key_with_capacity(key, has_capacity, shortcuts);
                     let changed = (open.panel.comments().revision() != before)
                         .then(|| open.panel.comments().clone());
                     (open.source.machine(), open.worktree, action, changed)
@@ -9661,7 +9807,11 @@ impl App {
             matches!(self.holder(), Holder::Terminal(_)),
             "visual keys only dispatch when a terminal view holds keys"
         );
-        let Some(keyed) = self.pane.with_viewed_mut(|right| right.visual_key(key)) else {
+        let shortcuts = self.sidebar.single_key_shortcuts();
+        let Some(keyed) = self
+            .pane
+            .with_viewed_mut(|right| right.visual_key(key, shortcuts))
+        else {
             return false;
         };
         match keyed {
@@ -9852,7 +10002,8 @@ impl App {
         }
     }
 
-    fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
+    fn run_shortcut(&mut self, shortcut: Shortcut, now: Moment) {
+        let wall = now.system;
         match shortcut {
             Shortcut::Revive => self.revive_view(),
             Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
@@ -9864,6 +10015,14 @@ impl App {
             }
             Shortcut::ControlAloud(control) => {
                 let _ = self.control_aloud(control);
+            }
+            Shortcut::Dictate => {
+                if !self.dictate_toggle(now) {
+                    self.sidebar.notify(
+                        Level::Info,
+                        "focus an unlocked terminal to dictate".to_owned(),
+                    );
+                }
             }
             Shortcut::Collapse => self.toggle_collapse(wall),
             Shortcut::Swap => self.swap_focus(wall),
@@ -9918,7 +10077,9 @@ impl App {
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
         context
             .with_hands_free(self.hands_free.talk.on())
+            .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
+            .with_aloud_active(self.aloud_active())
     }
 
     fn palette(&self) -> Palette {
@@ -9945,20 +10106,21 @@ impl App {
         let mut home_keyed = home::Keyed::Ignored;
         let inputs = self.inputs;
         let picked = self.sidebar.kept_harness();
+        let shortcuts = self.sidebar.single_key_shortcuts();
         let mut changed_comments = None;
         let (heeded, action) = self
             .pane
             .with_right_mut(|right| match right {
                 Right::Worktree(right) => {
                     if !right.reviews() {
-                        return right.key(key.event(), inputs, true);
+                        return right.key(key.event(), inputs, true, shortcuts);
                     }
                     let before = right.review_comments().map(CommentBuffer::revision);
                     let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
                         || self
                             .worktree_comments
                             .contains_key(&(right.machine().clone(), right.worktree()));
-                    let outcome = right.key(key.event(), inputs, has_capacity);
+                    let outcome = right.key(key.event(), inputs, has_capacity, shortcuts);
                     if let Some(comments) = right.review_comments()
                         && before != Some(comments.revision())
                     {
@@ -9978,10 +10140,8 @@ impl App {
                 }
                 Right::Making(shown) => {
                     let failed = matches!(self.sidebar.making(shown.menu), Some(Shown::Unmade(_)));
-                    let leaves = matches!(
-                        key.code(),
-                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
-                    );
+                    let leaves = matches!(key.code(), KeyCode::Esc | KeyCode::Enter)
+                        || PaneKey::of(key.event(), shortcuts) == PaneKey::Shortcut('q');
                     if failed && leaves {
                         leave_making = true;
                     }
@@ -10733,6 +10893,8 @@ impl App {
         let config = setting.config();
         self.esc_again = config.esc_again;
         self.motion = Motion::of_reduced(config.reduced_motion);
+        self.dictation_mode = config.dictation_mode;
+        self.speech_timing = config.speech_timing;
         self.sidebar.set_toast_timing(config.toast_timing);
         if let Some(why) = setting.warning() {
             self.sidebar.notify(Level::Warn, why.to_owned());
@@ -11148,7 +11310,7 @@ impl App {
             Hit::Menu(..) => {}
             Hit::Aloud(button) => {
                 if let Some(aloud) = &mut self.aloud {
-                    aloud.press(button);
+                    let _ = aloud.press(button);
                 }
             }
         }
@@ -11432,9 +11594,10 @@ impl App {
                 self.review(asking, &on, worktree, view, wall);
             }
             Asked::ReviewCommand(command) => {
+                let shortcuts = self.sidebar.single_key_shortcuts();
                 let action = self
                     .pane
-                    .with_viewed_mut(|viewed| viewed.review_command(command))
+                    .with_viewed_mut(|viewed| viewed.review_command(command, shortcuts))
                     .unwrap_or(ReviewAction::None);
                 let _ = self.handle_review_action(action, wall);
             }
@@ -11580,8 +11743,25 @@ impl App {
             Asked::RemoveOvernightOrder { on, issue } => {
                 self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
             }
-            Asked::PruneOvernightQueue { on } => {
-                self.queue_effect(Effect::PruneOvernightQueue { on });
+            Asked::RemoveOvernightOrders { on, issues } => {
+                assert!(
+                    !issues.is_empty(),
+                    "removing overnight orders requires at least one issue"
+                );
+                self.queue_effect(Effect::RemoveOvernightOrders { on, issues });
+            }
+            Asked::PruneOvernightQueues { machines } => {
+                assert!(
+                    !machines.is_empty(),
+                    "pruning overnight queues requires at least one machine"
+                );
+                assert!(
+                    machines.len() <= hardware::MACHINES_MAX,
+                    "pruned overnight machines stay within machine polling bound"
+                );
+                for on in machines {
+                    self.queue_effect(Effect::PruneOvernightQueue { on });
+                }
             }
             Asked::Pull {
                 menu,
@@ -11697,7 +11877,7 @@ impl App {
                 self.queue_effect(Effect::Checks { menu, on, page });
             }
             Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),
-            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
+            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, now),
             Asked::Brief(brief) => {
                 let number = self.next_brief();
                 let harness = self.sidebar.kept_harness();
@@ -12287,10 +12467,12 @@ impl App {
         let state = self.worktree_comments.get_mut(&(on.clone(), worktree));
         let Some(state) = state.filter(|state| state.current.same_snapshot(batch.snapshot()))
         else {
-            self.sidebar.notify(
-                Level::Warn,
-                "comments changed — press S to send again".to_owned(),
+            let presses = menu::press_hint(
+                &[('S', "to send again")],
+                self.sidebar.single_key_shortcuts(),
             );
+            self.sidebar
+                .notify(Level::Warn, format!("comments changed{presses}"));
             return;
         };
         if state.sending.is_some() {
@@ -13755,7 +13937,7 @@ impl App {
             }
             Picked::Shortcut(shortcut) => {
                 self.give(self.pane.side(), None, wall);
-                self.run_shortcut(shortcut, wall);
+                self.run_shortcut(shortcut, now);
             }
             Picked::Menu {
                 context,
@@ -13919,19 +14101,20 @@ impl App {
         self.queue_effect(Effect::InspectReviewPost(inspecting));
     }
 
+    fn has_session_dictation_target(&self) -> bool {
+        matches!(
+            self.pane.side(),
+            SplitSide::Session(_) | SplitSide::Collapsed(_)
+        ) && self.overlay() == PanelOverlay::None
+            && self.right_insert_target().is_some()
+            && !self.is_focused_view_locked()
+    }
+
     fn take_dictation_target(&mut self) -> Option<Where> {
-        let waiting_on_session = self.overlay() == PanelOverlay::None
-            && matches!(
-                (self.holder(), self.pane.side()),
-                (
-                    Holder::Sidebar(Holding::Afloat),
-                    SplitSide::Session(_) | SplitSide::Collapsed(_)
-                )
-            )
+        let waiting_on_session = matches!(self.holder(), Holder::Sidebar(Holding::Afloat))
             && self.sidebar.floating_waits();
         let on_session = (matches!(self.holder(), Holder::Terminal(_)) || waiting_on_session)
-            && self.right_insert_target().is_some()
-            && !self.is_focused_view_locked();
+            && self.has_session_dictation_target();
         match self.over.take() {
             None if on_session => {
                 if waiting_on_session {
@@ -13963,7 +14146,23 @@ impl App {
         }
     }
 
+    fn dictation_trigger(&self) -> dictation::Trigger {
+        if self.releases && self.dictation_mode == luned::accessibility::DictationMode::Auto {
+            dictation::Trigger::HoldOrTap
+        } else {
+            dictation::Trigger::Toggle
+        }
+    }
+
     fn dictate(&mut self, now: Moment) -> bool {
+        self.dictate_with_trigger(now, self.dictation_trigger())
+    }
+
+    fn dictate_toggle(&mut self, now: Moment) -> bool {
+        self.dictate_with_trigger(now, dictation::Trigger::Toggle)
+    }
+
+    fn dictate_with_trigger(&mut self, now: Moment, trigger: dictation::Trigger) -> bool {
         let Some(under) = self.take_dictation_target() else {
             return false;
         };
@@ -13991,15 +14190,13 @@ impl App {
                 let speech = self
                     .speech
                     .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
-                let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
-                Dictation::hearing(
+                let listening = speech.listen(
                     number,
-                    listening,
-                    skills,
-                    stopping,
-                    self.releases,
-                    now.steady,
-                )
+                    voiced::Ends::Asked,
+                    self.speech_timing,
+                    &self.events,
+                );
+                Dictation::hearing(number, listening, skills, stopping, trigger, now.steady)
             }
             Ok(voiced) => {
                 if let Some(fetch) = &mut self.fetching {
@@ -14066,6 +14263,11 @@ impl App {
 
     fn aloud_shown(&self) -> Option<aloud::Shown> {
         self.aloud.as_ref().and_then(Aloud::shown)
+    }
+
+    fn aloud_active(&self) -> bool {
+        self.aloud.as_ref().is_some_and(Aloud::active)
+            || matches!(self.desktop.reader(), Reader::Another(_))
     }
 
     fn nameable(&self, number: NonZeroU64, under: &Where) -> Skills {
@@ -14201,33 +14403,62 @@ impl App {
     fn control_reader(&mut self, voiced: Voiced, control: Control, from: Option<u64>) -> bool {
         let aloud = self.aloud(voiced);
         match control {
-            Control::Toggle => aloud.toggle(),
-            Control::Stop => aloud.press(aloud::Button::Stop),
-            Control::Speed(change) => {
-                let percent = aloud.speed.change(change);
-                let saved = self.state_folder.as_ref().map_or_else(
-                    || Err(state::Unset.to_string()),
-                    |folder| percent.keep(folder),
-                );
+            Control::Hush => {
+                let _ = aloud.press(aloud::Button::Stop);
+            }
+            Control::Toggle | Control::Stop => {
+                let changed = if control == Control::Toggle {
+                    aloud.toggle()
+                } else {
+                    aloud.press(aloud::Button::Stop)
+                };
+                if changed {
+                    return false;
+                }
                 if let Some(from) = from {
-                    let reply = match saved {
-                        Ok(()) => peers::FromVoiceHolder::Speed(percent),
-                        Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
-                    };
-                    self.desktop.voice_reply(from, reply);
-                }
-                if let Err(why) = saved {
-                    self.sidebar.notify(
-                        Level::Warn,
-                        format!("{}, could not save: {why}", percent.notice()),
-                    );
-                    return true;
-                }
-                if from.is_none() {
-                    self.sidebar.notify(Level::Info, percent.notice());
+                    self.desktop
+                        .voice_reply(from, peers::FromVoiceHolder::NothingPlaying);
+                } else {
+                    self.sidebar
+                        .notify(Level::Info, aloud::NothingPlaying.to_string());
                     return true;
                 }
             }
+            Control::Speed(change) => match aloud.speed.change(change) {
+                aloud::Changed::To(percent) => {
+                    let saved = self.state_folder.as_ref().map_or_else(
+                        || Err(state::Unset.to_string()),
+                        |folder| percent.keep(folder),
+                    );
+                    if let Some(from) = from {
+                        let reply = match saved {
+                            Ok(()) => peers::FromVoiceHolder::Speed(percent),
+                            Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
+                        };
+                        self.desktop.voice_reply(from, reply);
+                    }
+                    if let Err(why) = saved {
+                        self.sidebar.notify(
+                            Level::Warn,
+                            format!("{}, could not save: {why}", percent.notice()),
+                        );
+                        return true;
+                    }
+                    if from.is_none() {
+                        self.sidebar.notify(Level::Info, percent.notice());
+                        return true;
+                    }
+                }
+                aloud::Changed::AtBound(bound) => {
+                    if let Some(from) = from {
+                        self.desktop
+                            .voice_reply(from, peers::FromVoiceHolder::SpeedBound(bound));
+                    } else {
+                        self.sidebar.notify(Level::Info, bound.notice());
+                        return true;
+                    }
+                }
+            },
         }
         false
     }
@@ -14238,10 +14469,10 @@ impl App {
                 if let Some(aloud) = &mut self.aloud
                     && aloud.shown().is_some()
                 {
-                    aloud.press(aloud::Button::Stop);
+                    let _ = aloud.press(aloud::Button::Stop);
                 }
             }
-            Reader::Another(holder) => holder.control(Control::Stop),
+            Reader::Another(holder) => holder.control(Control::Hush),
             Reader::Nobody(_) => {}
         }
     }
@@ -14566,7 +14797,7 @@ impl App {
         } else {
             voiced::Ends::Paused
         };
-        let listening = speech.listen(number, ends, &self.events);
+        let listening = speech.listen(number, ends, self.speech_timing, &self.events);
         Some(Ear {
             number,
             mic,
@@ -15944,13 +16175,16 @@ impl App {
         let hover = self.pointer.filter(uncovered).map(spot);
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
+        let shortcuts = self.sidebar.single_key_shortcuts();
         let mut views_clean = Some(views_clean);
         let (right_cursor, overlays) = self
             .pane
             .with_right_mut(|right| {
                 let views_clean = views_clean.take().expect("draw uses views_clean once");
                 match right {
-                    Right::Worktree(shown) => shown.draw(views_clean, hover, kitty_cell_px),
+                    Right::Worktree(shown) => {
+                        shown.draw(views_clean, hover, kitty_cell_px, shortcuts)
+                    }
                     Right::Home(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
                         let home = self.homes.shown_mut(shown);
@@ -16009,7 +16243,7 @@ impl App {
         let diff_cursor = self
             .diff_panel
             .as_mut()
-            .and_then(|open| open.panel.draw(buffer, diff_area));
+            .and_then(|open| open.panel.draw(buffer, diff_area, shortcuts));
         let (beside, log_cursor) = match &mut self.log {
             Some(open) => {
                 let (log_cadence, log_cursor) =
@@ -16255,6 +16489,38 @@ fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String>
         flows::FlowStatus::StoppingForTakeOver => Ok(format!("ship: stopping {what} for takeover")),
         _ => Err("take over returned a flow that is not taken over".to_owned()),
     }
+}
+
+fn harness_switch_notice(
+    before: Option<agents::Harness>,
+    to: FlowHarness,
+    summary: &luned::api::FlowSummary,
+) -> Result<String, String> {
+    let row = rows::FlowRow::of_api(summary)?;
+    row.took_switch(to)?;
+    assert!(
+        row.harness == Some(to.harness()) || row.harness_next == Some(to),
+        "took_switch guarantees the summary reflects the requested harness"
+    );
+    let notice = if row.harness_next == Some(to) {
+        match row.harness {
+            Some(now) => format!(
+                "ship: switches from {} to {} at its next step",
+                now.program(),
+                to.program()
+            ),
+            None => format!("ship: switches to {} at its next step", to.program()),
+        }
+    } else if before == Some(to.harness()) {
+        format!("ship: stays on {}", to.program())
+    } else {
+        match before {
+            Some(from) => format!("ship: switched from {} to {}", from.program(), to.program()),
+            None => format!("ship: switched to {}", to.program()),
+        }
+    };
+    assert!(!notice.is_empty(), "a harness switch notice is non-empty");
+    Ok(notice)
 }
 
 fn flow_transition(
@@ -16828,7 +17094,7 @@ mod tests {
     }
 
     fn busy_host(views: u32, topic: &str) -> Host {
-        use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=views)
             .map(|id| api::Terminal {
@@ -16866,7 +17132,7 @@ mod tests {
             pid: views,
             harness: Some(Harness::ClaudeCode.into()),
             cwd: "/w/lune".to_owned(),
-            status: Some(Reported::KnownStatus(Status::Busy.into())),
+            reported_status: Some(ReportedStatus::Working(())),
             status_since: None,
             terminal: Some(api::TerminalKey { id: views, made_at }),
             topic: Some(topic.to_owned()),
@@ -16878,6 +17144,111 @@ mod tests {
             }),
             agents: vec![agent],
             ..Host::default()
+        }
+    }
+
+    fn many_projects_host(projects: u32, step: u32) -> Host {
+        use luned::api::{self, projects};
+        const WORKTREES_PER_PROJECT: u32 = 3;
+        const TERMINALS_PER_WORKTREE: u32 = 4;
+        let made_at = Some(prost_types::Timestamp::default());
+        let mut agents = Vec::new();
+        let mut held = Vec::new();
+        for project in 1..=projects {
+            let mut worktrees = Vec::new();
+            for nth in 0..WORKTREES_PER_PROJECT {
+                let worktree = project * WORKTREES_PER_PROJECT + nth;
+                let folder = format!("/w/project-{project}/branch-{nth}");
+                let mut terminals = Vec::new();
+                for slot in 0..TERMINALS_PER_WORKTREE {
+                    let id = worktree * TERMINALS_PER_WORKTREE + slot;
+                    let key = api::TerminalKey { id, made_at };
+                    terminals.push(api::Terminal {
+                        id: u64::from(id),
+                        found: Some(api::terminal::Found::Key(key)),
+                        folder: folder.clone(),
+                        command: Some("claude".to_owned()),
+                        ..api::Terminal::default()
+                    });
+                    agents.push(api::Agent {
+                        pid: id,
+                        harness: Some(api::Harness::ClaudeCode.into()),
+                        cwd: folder.clone(),
+                        reported_status: Some(api::agent::ReportedStatus::Working(())),
+                        terminal: Some(key),
+                        topic: Some(format!("topic {id} at step {step}")),
+                        ..api::Agent::default()
+                    });
+                }
+                worktrees.push(api::Worktree {
+                    id: u64::from(worktree),
+                    name: format!("branch-{nth}"),
+                    folder,
+                    seen: Some(api::worktree::Seen::Unread(())),
+                    terminals,
+                    ..api::Worktree::default()
+                });
+            }
+            held.push(api::Project {
+                id: u64::from(project),
+                name: format!("project-{project}"),
+                dir: format!("/w/project-{project}"),
+                missing: false,
+                holds: Some(api::project::Holds::Clone(api::project::Clone {
+                    worktrees,
+                    listing: None,
+                })),
+            });
+        }
+        Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(projects::Kept {
+                    projects: held,
+                    version: None,
+                })),
+            }),
+            agents,
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "frame time benchmark for a TUI with 40 projects and 480 terminals"]
+    fn tui_frame_benchmark() {
+        const PROJECTS: u32 = 40;
+        const FRAMES: u32 = 500;
+        let (columns, rows) = (200, 60);
+        let (mut terminal, written) = test_terminal(columns, rows);
+        let (mut app, _inbox, _state) = test_app(columns, rows);
+        let start = Moment::now();
+        let mut updates = Vec::new();
+        let mut frames = Vec::new();
+        for step in 0..FRAMES {
+            let offset = Duration::from_millis(100) * step;
+            let now = Moment {
+                steady: start.steady + offset,
+                system: start.system + offset,
+            };
+            let host = many_projects_host(PROJECTS, step);
+            let began = lune_waits::Began::now();
+            app.handle_at(Event::Daemon(Ok(host)), now);
+            app.tick(now);
+            updates.push(began.lasted());
+            app.pacing.mark_dirty();
+            let began = lune_waits::Began::now();
+            assert!(drew(&mut app, &mut terminal, &written, now));
+            frames.push(began.lasted());
+            written.borrow_mut().clear();
+        }
+        let end = app.last_moment;
+        let shown = painted_buffer(&mut app, columns, rows, end);
+        find_text(&shown, &format!("{PROJECTS} projects"));
+        find_text(&shown, &format!("at step {}", FRAMES - 1));
+        for (what, mut samples) in [("host update", updates), ("frame", frames)] {
+            samples.sort_unstable();
+            let p50 = samples[samples.len() / 2];
+            let p95 = samples[samples.len() * 95 / 100];
+            eprintln!("tui bench: {what} ({FRAMES} ops): p50={p50:?} p95={p95:?}");
         }
     }
 
@@ -17228,7 +17599,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            true,
+            dictation::Trigger::HoldOrTap,
             now.steady,
         );
         app.over = Some(Over::Dictation(dictation, Where::Session(None)));
@@ -19734,7 +20105,7 @@ mod tests {
 
     #[test]
     fn a_worktree_view_s_titles_follow_its_agy_agent_from_auto_title_to_live_topics() {
-        use luned::api::{self, Harness, NameSource, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, NameSource, agent::ReportedStatus, projects};
 
         let (mut terminal, written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
@@ -19786,7 +20157,7 @@ mod tests {
                 pid: 42,
                 harness: Some(Harness::Antigravity.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(Status::Idle.into())),
+                reported_status: Some(ReportedStatus::Idle(())),
                 terminal: Some(api::TerminalKey { id: 1, made_at }),
                 name: Some(api::Name {
                     text: "Initial agy title".to_owned(),
@@ -20563,7 +20934,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            false,
+            dictation::Trigger::Toggle,
             now.steady,
         );
         app.give(
@@ -20911,6 +21282,7 @@ mod tests {
                 effort: None,
                 step_limits: None,
                 landing: false,
+                overnight: false,
                 since_secs: None,
             };
         assert_eq!(
@@ -21000,6 +21372,69 @@ mod tests {
     }
 
     #[test]
+    fn harness_switch_notice_distinguishes_now_at_next_step_and_kept() {
+        let summary = |harness: luned::api::Harness, next: Option<luned::api::Harness>| {
+            luned::api::FlowSummary {
+                worktree: 1,
+                flow_name: "default".to_owned(),
+                mode: luned::api::FlowMode::Unattended.into(),
+                harness: harness.into(),
+                harness_next: next.map(Into::into),
+                step_number: 1,
+                step_total: 4,
+                stage_label: "implement".to_owned(),
+                badge: "1/4 implement".to_owned(),
+                status: Some(luned::api::flow_summary::Status::Running(())),
+                ..luned::api::FlowSummary::default()
+            }
+        };
+
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched from claude to codex".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(
+                    luned::api::Harness::ClaudeCode,
+                    Some(luned::api::Harness::Codex)
+                ),
+            ),
+            Ok("ship: switches from claude to codex at its next step".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::ClaudeCode,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            ),
+            Ok("ship: stays on claude".to_owned())
+        );
+        assert_eq!(
+            harness_switch_notice(
+                None,
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::Codex, None),
+            ),
+            Ok("ship: switched to codex".to_owned())
+        );
+        assert!(
+            harness_switch_notice(
+                Some(agents::Harness::ClaudeCode),
+                FlowHarness::Codex,
+                &summary(luned::api::Harness::ClaudeCode, None),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
@@ -21018,6 +21453,7 @@ mod tests {
             controls: Vec::new(),
             step_limits: None,
             landing: false,
+            overnight: false,
             since: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
@@ -21441,7 +21877,7 @@ mod tests {
         );
     }
 
-    fn overnight_listed(number: u32) -> sections::OvernightQueueView {
+    fn overnight_listed_on(on: &Machine, number: u32) -> sections::OvernightQueueView {
         use luned::api::list_overnight_queue_response::Admission;
         use luned::api::overnight_order::State;
         let response = luned::api::ListOvernightQueueResponse {
@@ -21454,7 +21890,11 @@ mod tests {
             admission: Some(Admission::Stopped("settings".to_owned())),
             notices: Vec::new(),
         };
-        sections::OvernightQueueView::of_api(&Machine::Local, response).unwrap()
+        sections::OvernightQueueView::of_api(on, response).unwrap()
+    }
+
+    fn overnight_listed(number: u32) -> sections::OvernightQueueView {
+        overnight_listed_on(&Machine::Local, number)
     }
 
     #[test]
@@ -21466,26 +21906,253 @@ mod tests {
         let asks = |app: &mut App| {
             app.take_effects()
                 .iter()
-                .filter(|effect| matches!(effect, Effect::ListOvernightQueue))
+                .filter(|effect| {
+                    matches!(effect, Effect::ListOvernightQueue { on: Machine::Local })
+                })
                 .count()
         };
         app.follow(Asked::Section(Showing::Flows), now);
         assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
         assert_eq!(asks(&mut app), 1);
 
-        let removed = || Event::OvernightQueueChanged(Ok("Removed 7".to_owned()));
+        let removed = || Event::OvernightQueueChanged {
+            on: Machine::Local,
+            changed: Ok("Removed 7".to_owned()),
+        };
         app.handle_at(removed(), now);
         assert_eq!(asks(&mut app), 0, "one listing is in flight at a time");
-        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(7))), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(7)),
+            },
+            now,
+        );
         assert!(!sidebar_text(&mut app, now).contains("o/r #7"));
         assert_eq!(asks(&mut app), 1, "the outdated listing is asked again");
 
-        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(8))), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(8)),
+            },
+            now,
+        );
         assert!(sidebar_text(&mut app, now).contains("o/r #8"));
         app.handle_at(removed(), now);
         assert_eq!(asks(&mut app), 1, "a change lists the queue at once");
-        app.handle_at(Event::OvernightQueue(Err("busy".to_owned())), now);
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Err("busy".to_owned()),
+            },
+            now,
+        );
         assert!(sidebar_text(&mut app, now).contains("o/r #8"));
+    }
+
+    #[test]
+    fn remote_ssh_machines_are_polled_for_overnight_queues_and_errors_stay_isolated() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
+        let asked: Vec<Machine> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ListOvernightQueue { on } => Some(on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, vec![Machine::Local, remote.clone()]);
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(11)),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 22)),
+            },
+            now,
+        );
+        let drawn = sidebar_text(&mut app, now);
+        assert!(drawn.contains("o/r #11"), "{drawn}");
+        assert!(drawn.contains("o/r #22"), "{drawn}");
+        assert!(drawn.contains("box"), "{drawn}");
+
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        let polled_again: Vec<Machine> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ListOvernightQueue { on } => Some(on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(polled_again, vec![remote.clone()]);
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote,
+                listed: Err("timeout".to_owned()),
+            },
+            now,
+        );
+        let drawn_after_error = sidebar_text(&mut app, now);
+        assert!(drawn_after_error.contains("o/r #11"), "{drawn_after_error}");
+        assert!(drawn_after_error.contains("o/r #22"), "{drawn_after_error}");
+    }
+
+    #[test]
+    fn forgetting_a_remote_prunes_its_overnight_queue_and_drops_inflight_replies() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::OvernightQueue {
+                on: Machine::Local,
+                listed: Ok(overnight_listed(11)),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 22)),
+            },
+            now,
+        );
+        assert!(sidebar_text(&mut app, now).contains("o/r #22"));
+
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+        let drawn_after_forget = sidebar_text(&mut app, now);
+        assert!(
+            drawn_after_forget.contains("o/r #11"),
+            "{drawn_after_forget}"
+        );
+        assert!(
+            !drawn_after_forget.contains("o/r #22"),
+            "{drawn_after_forget}"
+        );
+
+        app.handle_at(
+            Event::OvernightQueue {
+                on: remote.clone(),
+                listed: Ok(overnight_listed_on(&remote, 23)),
+            },
+            now,
+        );
+        let drawn_after_late = sidebar_text(&mut app, now);
+        assert!(!drawn_after_late.contains("o/r #23"), "{drawn_after_late}");
+        assert!(!app.overnight_listings.contains_key(&remote));
+    }
+
+    #[test]
+    fn refusing_overnight_effects_does_not_requeue_onto_a_full_effects_queue() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let remote_dest: Destination = "box".parse().unwrap();
+        let remote = Machine::Remote(remote_dest.clone());
+        host.remotes.push(luned::api::Remote {
+            destination: remote_dest.to_string(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host::default(),
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Section(Showing::Flows), now);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::OvernightQueueChanged {
+                on: remote.clone(),
+                changed: Ok("Updated".to_owned()),
+            },
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.refuse_effect(
+            Effect::ListOvernightQueue { on: remote.clone() },
+            EFFECTS_QUEUE_FULL.to_owned(),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.refuse_effect(
+            Effect::PruneOvernightQueue { on: remote.clone() },
+            EFFECTS_QUEUE_FULL.to_owned(),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        let issue = GitHubIssuePage::parse("https://github.com/o/r/issues/7").unwrap();
+        assert_eq!(
+            overnight_error_notice(&Machine::Local, "busy"),
+            "overnight queue: busy"
+        );
+        assert_eq!(
+            overnight_error_notice(&remote, "busy"),
+            "overnight queue on box: busy"
+        );
+        assert_eq!(
+            overnight_removed_notice(&remote, &issue),
+            "Removed https://github.com/o/r/issues/7 from box's overnight queue"
+        );
+        assert_eq!(
+            overnight_cleared_notice(&remote, 2),
+            "Cleared 2 overnight orders on box"
+        );
     }
 
     #[test]
@@ -26538,7 +27205,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 30,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: talk.to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            reported_status: Some(api::agent::ReportedStatus::Idle(())),
             terminal: Some(api::TerminalKey { id: 30, made_at }),
             topic: Some("the morning brief".to_owned()),
             telemetry: Some(api::AgentTelemetry {
@@ -26936,6 +27603,140 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let mut reply = String::new();
         peer.read_to_string(&mut reply).unwrap();
         assert_eq!(reply, "speed-unsaved 125\n");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn idle_controls_and_speed_bounds_report_notices_while_hush_stays_quiet() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        assert!(!app.context().aloud_active());
+
+        app.hush();
+        assert_eq!(app.sidebar.notices().newest(), None);
+
+        assert!(app.control_aloud(Control::Toggle));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+        assert!(app.control_aloud(Control::Stop));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 0.75x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at minimum (0.75x)")
+        );
+
+        app.state_folder = Some(state::Folder::at(state.path().to_owned()));
+        for _ in 0..5 {
+            assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        }
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 2x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at maximum (2x)")
+        );
+
+        let _quiet = app.aloud.as_mut().unwrap().test_reading();
+        assert!(app.context().aloud_active());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_hears_idle_control_and_speed_bound_replies() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        let (holder, mut peer) = UnixStream::pair().unwrap();
+        let voiced = voiced::VOICE.unwrap();
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peer(
+                voiced,
+                1,
+                peers::VoicePeered::Came(holder),
+            )),
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Hush,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Toggle,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Stop,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        app.state_folder = None;
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        assert_eq!(app.sidebar.notices().newest(), None);
+        drop(app);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).unwrap();
+        assert_eq!(
+            reply,
+            "nothing-playing\nnothing-playing\nspeed 75\nspeed-bound 75\n"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_window_keeps_aloud_active_for_remote_voice_controls() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, _holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        assert!(matches!(app.desktop.reader(), Reader::Another(_)));
+        assert!(app.context().aloud_active());
     }
 
     #[cfg(feature = "voice")]
@@ -27600,7 +28401,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -27648,7 +28449,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -27776,7 +28577,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 7,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: "/w/lune-issue-7".to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Waiting.into())),
+            reported_status: Some(api::agent::ReportedStatus::Blocked(
+                api::BlockedStatus::default(),
+            )),
             terminal: Some(api::TerminalKey { id: 3, made_at }),
             topic: Some("asks first".to_owned()),
             ..api::Agent::default()
@@ -33065,6 +33868,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 )),
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
@@ -33093,6 +33897,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 esc_again: luned::accessibility::EscAgainPolicy::Unlimited,
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, too_late.system);
@@ -33106,6 +33911,87 @@ diff --git a/src/lib.rs b/src/lib.rs
             vec![esc],
             "unlimited esc_again forwards Escape after 30 s"
         );
+    }
+
+    #[test]
+    fn accessibility_applies_dictation_mode_and_speech_timing() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        app.releases = true;
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Auto
+        );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::HoldOrTap);
+        assert_eq!(
+            app.speech_timing,
+            luned::accessibility::SpeechTiming::DEFAULT
+        );
+
+        let timing = luned::accessibility::SpeechTiming::DEFAULT
+            .with_pause_ms(Some(15_000))
+            .expect("15s pause is valid")
+            .with_unspoken_s(None)
+            .expect("unlimited unspoken is valid")
+            .with_max_turn_s(Some(3_000))
+            .expect("50m max turn is valid");
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                dictation_mode: luned::accessibility::DictationMode::Toggle,
+                speech_timing: timing,
+                ..luned::accessibility::AccessibilityConfig::default()
+            },
+        ));
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Toggle
+        );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::Toggle);
+        assert_eq!(app.speech_timing, timing);
+
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11), (2, 12)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while sidebar has focus"
+        );
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(app.over.is_none());
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("focus an unlocked terminal to dictate")
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert!(
+            app.context().fits(crate::actions::Action::Dictate),
+            "dictate is offered on an unlocked terminal"
+        );
+
+        let locked = app.focused_terminal_view().expect("focused terminal");
+        assert_eq!(app.locked.try_lock(locked.clone()), LockOutcome::Locked);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while focused terminal is locked"
+        );
+        assert!(app.locked.unlock(&locked));
+
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(matches!(app.over, Some(Over::Dictation(..))));
     }
 
     #[test]
@@ -33264,7 +34150,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             assert_eq!(app.window_move(), WindowMove::Idle);
         }
 
-        app.run_shortcut(Shortcut::Swap, now.system);
+        app.run_shortcut(Shortcut::Swap, now);
         assert!(
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
@@ -33550,7 +34436,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         status: luned::api::Status,
         duplicate_topics: bool,
     ) -> Host {
-        use luned::api::{self, Harness, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, Status, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
             .map(|id| api::Terminal {
@@ -33584,12 +34470,22 @@ diff --git a/src/lib.rs b/src/lib.rs
             projects: vec![project],
             version: None,
         };
+        let reported_status = match status {
+            Status::Busy => Some(ReportedStatus::Working(())),
+            Status::Idle => Some(ReportedStatus::Idle(())),
+            Status::Stopped => Some(ReportedStatus::Stopped(())),
+            Status::Done => Some(ReportedStatus::Done(api::DoneStatus::default())),
+            Status::Waiting => Some(ReportedStatus::Blocked(api::BlockedStatus::default())),
+            Status::Error => Some(ReportedStatus::Error(api::ErrorStatus::default())),
+            Status::Shell => Some(ReportedStatus::Shell(())),
+            Status::Unspecified => None,
+        };
         let agents = (1..=agent_count)
             .map(|id| api::Agent {
                 pid: id,
                 harness: Some(Harness::ClaudeCode.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(status.into())),
+                reported_status: reported_status.clone(),
                 status_since: None,
                 terminal: Some(api::TerminalKey { id, made_at }),
                 topic: Some(if duplicate_topics {
@@ -34372,7 +35268,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::WidenSidebar, now.system);
+        app.run_shortcut(Shortcut::WidenSidebar, now);
         assert_eq!(app.width.columns(), initial + crate::width::STEP);
         assert!(
             app.take_effects()
@@ -34380,7 +35276,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::NarrowSidebar, now.system);
+        app.run_shortcut(Shortcut::NarrowSidebar, now);
         assert_eq!(app.width.columns(), initial);
         assert!(
             app.take_effects()
@@ -35217,5 +36113,208 @@ diff --git a/src/lib.rs b/src/lib.rs
                 );
             }
         }
+    }
+
+    #[test]
+    fn alt_pane_shortcuts_cover_every_pane_action_without_shadowing_voice_or_navigation() {
+        let panes: [(&str, &[char]); 6] = [
+            (
+                "diff_panel",
+                &[
+                    crate::actions::DIFF_PANEL,
+                    'r',
+                    'C',
+                    'S',
+                    'j',
+                    'k',
+                    'n',
+                    'N',
+                    'g',
+                    'G',
+                    'v',
+                    'c',
+                    'i',
+                    'd',
+                    'u',
+                ],
+            ),
+            (
+                "review",
+                &[
+                    'r', 'C', 'F', ')', '(', 'i', 'd', 'u', 'x', 'a', 'c', 'S', 'j', 'k', 'g', 'G',
+                    'f', 'm', ']', '[', '}', '{', 's', 'v', '/', 'n', 'N', 'e', '?',
+                ],
+            ),
+            ("dashboard", &['j', 'k', 'g', 'G', 'r']),
+            (
+                "findings",
+                &['j', 'k', 'g', 'G', 'x', 't', 'e', 'i', 'a', 'f'],
+            ),
+            (
+                "visual",
+                &[
+                    'g',
+                    'h',
+                    'j',
+                    'k',
+                    'l',
+                    'w',
+                    'b',
+                    'G',
+                    'n',
+                    'N',
+                    '/',
+                    'v',
+                    'V',
+                    'y',
+                    crate::visual::TEXT_FLASH_KEY,
+                ],
+            ),
+            ("making", &['q']),
+        ];
+
+        for (pane_name, expected) in panes {
+            let mut reached = Vec::new();
+            for c in '!'..='~' {
+                let plain = KeyEvent::from(KeyCode::Char(c));
+                for mode in [SingleKeyShortcuts::Disabled, SingleKeyShortcuts::Alt] {
+                    assert_eq!(
+                        PaneKey::of(&plain, mode),
+                        PaneKey::Other,
+                        "{pane_name} {mode:?} {c}"
+                    );
+                }
+                let mods = if c.is_ascii_uppercase() {
+                    KeyModifiers::ALT | KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::ALT
+                };
+                let alt = KeyEvent::new(KeyCode::Char(c), mods);
+                if let PaneKey::Shortcut(mapped) = PaneKey::of(&alt, SingleKeyShortcuts::Alt)
+                    && expected.contains(&mapped)
+                {
+                    let chord = (alt.code, alt.modifiers);
+                    assert_ne!(chord, aloud::KEY, "{pane_name} {c}");
+                    assert_ne!(chord, dictation::KEY, "{pane_name} {c}");
+                    assert!(normal_always_chord(chord).is_none(), "{pane_name} {c}");
+                    assert!(normal_nav_chord(chord).is_none(), "{pane_name} {c}");
+                    assert!(
+                        !reached.contains(&mapped),
+                        "{pane_name} duplicate Alt mapping for {mapped} via {c}"
+                    );
+                    reached.push(mapped);
+                }
+            }
+            for &ch in expected {
+                assert!(
+                    reached.contains(&ch),
+                    "{pane_name} shortcut {ch} unreachable in Alt mode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_making_respects_single_key_shortcuts_modes() {
+        use crate::menu::Pull;
+
+        let setup_failed = |mode: SingleKeyShortcuts| {
+            let (terminal, _written) = test_terminal(80, 24);
+            let (mut app, _inbox, _state) = test_app(80, 24);
+            let now = Moment::now();
+            app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+            app.sidebar.set_single_key_shortcuts(mode);
+            app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+            app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+            let url = "https://github.com/lorenzolfm/lune/issues/7";
+            let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, now);
+            app.handle_at(
+                Event::Pulled {
+                    menu,
+                    found: Err("gh: no issue".to_owned()),
+                },
+                now,
+            );
+            assert_eq!(making_shown(&app), Some(menu));
+            (app, terminal, menu, now)
+        };
+
+        let (mut app, mut terminal, menu, now) = setup_failed(SingleKeyShortcuts::Disabled);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "bare q does not dismiss failed making in Disabled mode"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "Alt+q does not dismiss failed making in Disabled mode"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            None,
+            "Enter dismisses failed making in Disabled mode"
+        );
+
+        let (mut app, mut terminal, menu, now) = setup_failed(SingleKeyShortcuts::Alt);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "bare q does not dismiss failed making in Alt mode"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            None,
+            "Alt+q dismisses failed making in Alt mode"
+        );
+
+        let (mut app, mut terminal, _menu, now) = setup_failed(SingleKeyShortcuts::Enabled);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            None,
+            "bare q dismisses failed making in Enabled mode"
+        );
     }
 }
