@@ -26,6 +26,7 @@ pub const METADATA_TAIL_BYTES: u64 = 128 * 1024;
 pub const SEARCH_FILE_BYTES_MAX: u64 = 1024 * 1024;
 pub const SEARCH_TOTAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
 pub const SCAN_TIME_BUDGET: Duration = Duration::from_millis(1500);
+pub const ENUMERATION_TIME_BUDGET: Duration = Duration::from_millis(1000);
 pub const ENUMERATION_TTL: Duration = Duration::from_secs(2);
 pub const SNIPPET_CHARS_MAX: usize = 180;
 pub const PROMPT_CHARS_MAX: usize = 240;
@@ -42,7 +43,9 @@ const _: () = assert!(SEARCH_FILE_BYTES_MAX > 0);
 const _: () = assert!(SEARCH_TOTAL_BYTES_MAX >= SEARCH_FILE_BYTES_MAX);
 const _: () = assert!(SNIPPET_CHARS_MAX > 16);
 const _: () = assert!(QUERY_BYTES_MAX > 0);
-const _: () = assert!(!ENUMERATION_TTL.is_zero());
+const _: () = assert!(!ENUMERATION_TIME_BUDGET.is_zero());
+const _: () = assert!(ENUMERATION_TIME_BUDGET.as_millis() < SCAN_TIME_BUDGET.as_millis());
+const _: () = assert!(ENUMERATION_TTL.as_millis() > ENUMERATION_TIME_BUDGET.as_millis());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionScope {
@@ -475,6 +478,31 @@ struct CachedEnumeration {
     truncated: bool,
 }
 
+impl CachedEnumeration {
+    fn collect(
+        folders: &Folders,
+        wanted: Option<TranscriptHarness>,
+        now: Instant,
+        deadline: Instant,
+    ) -> CachedEnumeration {
+        let (files, truncated) = folders.enumerate_sessions(wanted, SESSIONS_SCAN_MAX, deadline);
+        assert!(files.len() <= SESSIONS_SCAN_MAX);
+        CachedEnumeration {
+            folders: folders.clone(),
+            harness: wanted,
+            collected_at: now,
+            files,
+            truncated,
+        }
+    }
+
+    fn answers(&self, folders: &Folders, wanted: Option<TranscriptHarness>, now: Instant) -> bool {
+        let fresh = now.saturating_duration_since(self.collected_at) < ENUMERATION_TTL;
+        let whole_for_every_harness = self.harness.is_none() && !self.truncated;
+        fresh && self.folders == *folders && (self.harness == wanted || whole_for_every_harness)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SessionIndex {
     entries: HashMap<PathBuf, CacheEntry>,
@@ -491,10 +519,6 @@ impl SessionIndex {
     #[must_use]
     pub fn cached_len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn invalidate_enumeration(&mut self) {
-        self.enumeration = None;
     }
 
     pub fn list_sessions(
@@ -585,33 +609,6 @@ impl SessionIndex {
         }
     }
 
-    fn refresh_enumeration(
-        &mut self,
-        folders: &Folders,
-        wanted: Option<TranscriptHarness>,
-        now: Instant,
-        deadline: Instant,
-    ) {
-        let hit = self.enumeration.as_ref().is_some_and(|cached| {
-            cached.folders == *folders
-                && now.saturating_duration_since(cached.collected_at) < ENUMERATION_TTL
-                && (cached.harness.is_none() || cached.harness == wanted)
-        });
-        if hit {
-            return;
-        }
-        let (files, truncated) =
-            folders.enumerate_sessions(wanted, SESSIONS_SCAN_MAX, Some(deadline));
-        assert!(files.len() <= SESSIONS_SCAN_MAX);
-        self.enumeration = Some(CachedEnumeration {
-            folders: folders.clone(),
-            harness: wanted,
-            collected_at: now,
-            files,
-            truncated,
-        });
-    }
-
     fn scan_at(
         &mut self,
         folders: &Folders,
@@ -622,16 +619,19 @@ impl SessionIndex {
     ) -> bool {
         let started = Instant::now();
         let wanted = req.harness.and_then(TranscriptHarness::of);
-        self.refresh_enumeration(folders, wanted, now, started + SCAN_TIME_BUDGET);
-        let Some(enumeration) = self.enumeration.as_ref() else {
-            return false;
-        };
-        let files = &enumeration.files;
+        let enumeration = self
+            .enumeration
+            .take()
+            .filter(|cached| cached.answers(folders, wanted, now))
+            .unwrap_or_else(|| {
+                let deadline = started + ENUMERATION_TIME_BUDGET;
+                CachedEnumeration::collect(folders, wanted, now, deadline)
+            });
+        let enumeration = self.enumeration.insert(enumeration);
         let mut truncated = enumeration.truncated;
-        assert!(files.len() <= SESSIONS_SCAN_MAX);
         self.agy_workspaces.refresh(folders);
         let fitting = ctx.fitting(&req.scope);
-        for file in files {
+        for file in &enumeration.files {
             if wanted.is_some_and(|harness| file.harness != harness) {
                 continue;
             }
@@ -1300,7 +1300,9 @@ mod tests {
             harness: None,
             limit: 10,
         };
-        let before = index.list_sessions(&folders, &ProjectContext::default(), &req);
+        let ctx = ProjectContext::default();
+        let now = Instant::now();
+        let before = index.list_sessions_at(&folders, &ctx, &req, now);
         assert_eq!(
             before.sessions[0].first_prompt.as_deref(),
             Some("first version prompt")
@@ -1323,8 +1325,7 @@ mod tests {
                 .to_string(),
             ],
         );
-        index.invalidate_enumeration();
-        let after = index.list_sessions(&folders, &ProjectContext::default(), &req);
+        let after = index.list_sessions_at(&folders, &ctx, &req, now + ENUMERATION_TTL);
         assert_eq!(
             after.sessions[0].latest_reply.as_deref(),
             Some("updated reply text")
@@ -1633,6 +1634,47 @@ mod tests {
         let all_b = index.list_sessions_at(&folders_b, &ctx, &listing(SessionScope::All), t0);
         assert_eq!(all_b.sessions.len(), 1);
         assert_eq!(all_b.sessions[0].first_prompt.as_deref(), Some("from b"));
+    }
+
+    #[test]
+    fn a_cut_enumeration_of_every_harness_does_not_answer_for_one() {
+        let (dir, folders) = temp_folders();
+        let pi_id = "44444444-4444-4444-8444-444444444444";
+        let pi_file = dir
+            .path()
+            .join("pi/sessions/proj")
+            .join(format!("20261220_{pi_id}.jsonl"));
+        write_lines(
+            &pi_file,
+            &[json!({"type": "session", "version": 3, "id": pi_id, "cwd": "/w"}).to_string()],
+        );
+        File::options()
+            .write(true)
+            .open(&pi_file)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        for number in 0..u32::try_from(SESSIONS_SCAN_MAX).unwrap() {
+            write_lines(
+                &claude_file(&dir, number),
+                &[claude_user("/w", "newer than pi")],
+            );
+        }
+
+        let mut index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let now = Instant::now();
+        let all = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), now);
+        assert!(all.truncated);
+
+        let only_pi = ListRequest {
+            harness: Some(Harness::Pi),
+            ..listing(SessionScope::All)
+        };
+        let pi = index.list_sessions_at(&folders, &ctx, &only_pi, now);
+        assert_eq!(pi.sessions.len(), 1);
+        assert_eq!(pi.sessions[0].session_id.as_str(), pi_id);
+        assert!(!pi.truncated);
     }
 
     #[test]

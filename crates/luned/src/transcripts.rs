@@ -189,7 +189,7 @@ impl Folders {
         &self,
         harness_filter: Option<TranscriptHarness>,
         max_files: usize,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> (Vec<SessionFile>, bool) {
         assert!(max_files > 0, "session enumeration scans at least one file");
         let mut files = Vec::new();
@@ -217,8 +217,10 @@ impl Folders {
 }
 
 pub const HARNESS_SESSIONS_MAX: usize = 8192;
+const DEADLINE_CHECK_ENTRIES: usize = 64;
 
 const _: () = assert!(HARNESS_SESSIONS_MAX > 0);
+const _: () = assert!(DEADLINE_CHECK_ENTRIES > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionFile {
@@ -435,8 +437,8 @@ fn compare_session_files(left: &SessionFile, right: &SessionFile) -> std::cmp::O
         .then_with(|| left.path.cmp(&right.path))
 }
 
-fn deadline_reached(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|limit| Instant::now() >= limit)
+fn deadline_reached(deadline: Instant) -> bool {
+    Instant::now() >= deadline
 }
 
 fn entry_is_dir(entry: &fs::DirEntry) -> bool {
@@ -488,19 +490,12 @@ fn push_session_entry(
 ) {
     let path = entry.path();
     let meta = match entry.file_type() {
-        Ok(kind) if kind.is_file() => match entry.metadata() {
-            Ok(meta) => meta,
-            Err(_) => return,
-        },
-        Ok(kind) if kind.is_symlink() => match fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => return,
-        },
-        Ok(_) => return,
-        Err(_) => match fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => return,
-        },
+        Ok(kind) if kind.is_file() => entry.metadata(),
+        Ok(kind) if kind.is_dir() => return,
+        Ok(_) | Err(_) => fs::metadata(&path),
+    };
+    let Ok(meta) = meta else {
+        return;
     };
     push_session_file_with_meta(harness, session_id, path, &meta, out);
 }
@@ -508,7 +503,7 @@ fn push_session_entry(
 fn enumerate_harness_sessions(
     harness: TranscriptHarness,
     root: &Folder,
-    deadline: Option<Instant>,
+    deadline: Instant,
     out: &mut Vec<SessionFile>,
 ) -> bool {
     let max_len = out.len() + HARNESS_SESSIONS_MAX;
@@ -525,12 +520,9 @@ fn enumerate_harness_sessions(
 fn enumerate_claude_sessions(
     root: &Path,
     max_len: usize,
-    deadline: Option<Instant>,
+    deadline: Instant,
     out: &mut Vec<SessionFile>,
 ) -> bool {
-    if deadline_reached(deadline) {
-        return true;
-    }
     let dirs = claude_project_dirs(&root.join("projects"));
     for dir in dirs {
         if deadline_reached(deadline) {
@@ -540,7 +532,7 @@ fn enumerate_claude_sessions(
             continue;
         };
         for (index, entry) in entries.flatten().enumerate() {
-            if index.is_multiple_of(64) && deadline_reached(deadline) {
+            if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
                 return true;
             }
             if out.len() >= max_len {
@@ -565,17 +557,14 @@ fn enumerate_claude_sessions(
 fn enumerate_agy_sessions(
     root: &Path,
     max_len: usize,
-    deadline: Option<Instant>,
+    deadline: Instant,
     out: &mut Vec<SessionFile>,
 ) -> bool {
-    if deadline_reached(deadline) {
-        return true;
-    }
     let Ok(entries) = fs::read_dir(root.join("brain")) else {
         return false;
     };
     for (index, entry) in entries.flatten().enumerate() {
-        if index.is_multiple_of(64) && deadline_reached(deadline) {
+        if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
             return true;
         }
         if out.len() >= max_len {
@@ -600,12 +589,9 @@ fn enumerate_agy_sessions(
 fn enumerate_pi_sessions(
     root: &Path,
     max_len: usize,
-    deadline: Option<Instant>,
+    deadline: Instant,
     out: &mut Vec<SessionFile>,
 ) -> bool {
-    if deadline_reached(deadline) {
-        return true;
-    }
     let Ok(folders) = fs::read_dir(root.join("sessions")) else {
         return false;
     };
@@ -621,7 +607,7 @@ fn enumerate_pi_sessions(
             continue;
         };
         for (index, entry) in entries.flatten().enumerate() {
-            if index.is_multiple_of(64) && deadline_reached(deadline) {
+            if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
                 return true;
             }
             if out.len() >= max_len {
@@ -656,7 +642,7 @@ fn sorted_subdirs_desc(dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn codex_rollout_session_id_from_name(name: &str) -> Option<SessionId> {
+fn codex_rollout_session_id(name: &str) -> Option<SessionId> {
     let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
     let id = stem.get(stem.len().checked_sub(UUID_BYTES)?..)?;
     crate::resume::trust::is_uuid(id)
@@ -664,20 +650,12 @@ fn codex_rollout_session_id_from_name(name: &str) -> Option<SessionId> {
         .flatten()
 }
 
-#[cfg(test)]
-fn codex_rollout_session_id(path: &Path) -> Option<SessionId> {
-    codex_rollout_session_id_from_name(path.file_name()?.to_str()?)
-}
-
 fn enumerate_codex_sessions(
     root: &Path,
     max_len: usize,
-    deadline: Option<Instant>,
+    deadline: Instant,
     out: &mut Vec<SessionFile>,
 ) -> bool {
-    if deadline_reached(deadline) {
-        return true;
-    }
     let sessions = root.join("sessions");
     for year in sorted_subdirs_desc(&sessions) {
         if deadline_reached(deadline) {
@@ -695,17 +673,14 @@ fn enumerate_codex_sessions(
                     continue;
                 };
                 for (index, entry) in entries.flatten().enumerate() {
-                    if index.is_multiple_of(64) && deadline_reached(deadline) {
+                    if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
                         return true;
                     }
                     if out.len() >= max_len {
                         return true;
                     }
                     let file_name = entry.file_name();
-                    let Some(id) = file_name
-                        .to_str()
-                        .and_then(codex_rollout_session_id_from_name)
-                    else {
+                    let Some(id) = file_name.to_str().and_then(codex_rollout_session_id) else {
                         continue;
                     };
                     push_session_entry(TranscriptHarness::Codex, id, &entry, out);
@@ -4294,9 +4269,8 @@ mod tests {
     #[test]
     fn a_rollout_names_its_session_by_the_uuid_it_ends_in() {
         let id = "019a0000-0000-7000-8000-000000000001";
-        let named = |name: &str| codex_rollout_session_id(Path::new(name));
         assert_eq!(
-            named(&format!("rollout-2026-12-19T22-23-44-{id}.jsonl")),
+            codex_rollout_session_id(&format!("rollout-2026-12-19T22-23-44-{id}.jsonl")),
             SessionId::parse(id)
         );
         for name in [
@@ -4305,7 +4279,7 @@ mod tests {
             format!("rollout-é{}.jsonl", &id[1..]),
             format!("{id}.jsonl"),
         ] {
-            assert_eq!(named(&name), None, "{name}");
+            assert_eq!(codex_rollout_session_id(&name), None, "{name}");
         }
     }
 
@@ -4700,7 +4674,8 @@ mod tests {
             codex: Folder::parse(codex),
         };
 
-        let (all_files, all_truncated) = folders.enumerate_sessions(None, 32, None);
+        let far = Instant::now() + std::time::Duration::from_secs(3600);
+        let (all_files, all_truncated) = folders.enumerate_sessions(None, 32, far);
         let expected_total = if cfg!(unix) { 6 } else { 5 };
         assert_eq!(all_files.len(), expected_total);
         assert!(!all_truncated);
@@ -4709,16 +4684,15 @@ mod tests {
         expected.sort_by(compare_session_files);
         assert_eq!(all_files, expected);
 
-        let (top_three, top_truncated) = folders.enumerate_sessions(None, 3, None);
+        let (top_three, top_truncated) = folders.enumerate_sessions(None, 3, far);
         assert!(top_truncated);
         assert_eq!(top_three, expected[..3]);
 
-        let (exact_fit, exact_truncated) = folders.enumerate_sessions(None, expected_total, None);
+        let (exact_fit, exact_truncated) = folders.enumerate_sessions(None, expected_total, far);
         assert!(!exact_truncated);
         assert_eq!(exact_fit, expected);
 
-        let (stopped, deadline_truncated) =
-            folders.enumerate_sessions(None, 32, Some(Instant::now()));
+        let (stopped, deadline_truncated) = folders.enumerate_sessions(None, 32, Instant::now());
         assert!(deadline_truncated);
         assert_eq!(stopped, []);
     }
