@@ -100,25 +100,40 @@ impl Orders {
         next
     }
 
-    fn note(&mut self, line: &LogLine) -> bool {
+    fn noted(&self, line: &LogLine) -> Option<Orders> {
         let repeats = self
             .notes
             .back()
             .is_some_and(|last| last.said == line.said() && last.tone == line.tone());
         if repeats {
-            return false;
+            return None;
         }
-        let seq = self.next_seq();
-        if self.notes.len() == NOTES_MAX {
-            self.notes.pop_front();
+        let mut next = self.clone();
+        let seq = next.next_seq();
+        if next.notes.len() == NOTES_MAX {
+            next.notes.pop_front();
         }
-        self.notes.push_back(Note {
+        next.notes.push_back(Note {
             seq,
             tone: line.tone(),
             said: line.said().to_owned(),
         });
-        assert!(self.notes.len() <= NOTES_MAX);
-        true
+        assert!(next.notes.len() <= NOTES_MAX);
+        Some(next)
+    }
+
+    fn ordered(&self, step: StepOrder) -> Orders {
+        let mut next = self.clone();
+        let seq = next.next_seq();
+        next.step = Some(Ordered { seq, step });
+        next
+    }
+
+    fn voided(&self) -> Option<Orders> {
+        self.step.as_ref()?;
+        let mut next = self.clone();
+        next.step = None;
+        Some(next)
     }
 
     pub fn notes_past(&self, seen: u64) -> impl Iterator<Item = &Note> {
@@ -207,37 +222,33 @@ impl ShipLogs {
     fn changed(
         &mut self,
         worktree: WorktreeId,
-        change: impl FnOnce(&mut Orders) -> bool,
+        change: impl FnOnce(&Orders) -> Option<Orders>,
     ) -> Result<(), String> {
         let Some(state) = &self.state else {
             return Err("a ship's log is kept nowhere".to_owned());
         };
         let dir = dir_in(state, worktree);
-        let mut next = match self.held.get(&worktree) {
-            Some(held) => held.clone(),
-            None => Orders::read(&dir).ok().flatten().unwrap_or_default(),
-        };
-        if change(&mut next) {
+        let held = self
+            .held
+            .entry(worktree)
+            .or_insert_with(|| Orders::read(&dir).ok().flatten().unwrap_or_default());
+        if let Some(next) = change(held) {
             next.write(&dir)?;
+            *held = next;
         }
-        self.held.insert(worktree, next);
         Ok(())
     }
 
     pub(crate) fn note(&mut self, worktree: WorktreeId, line: &LogLine) -> Result<(), String> {
-        self.changed(worktree, |orders| orders.note(line))
+        self.changed(worktree, |orders| orders.noted(line))
     }
 
     pub(crate) fn order(&mut self, worktree: WorktreeId, step: StepOrder) -> Result<(), String> {
-        self.changed(worktree, |orders| {
-            let seq = orders.next_seq();
-            orders.step = Some(Ordered { seq, step });
-            true
-        })
+        self.changed(worktree, |orders| Some(orders.ordered(step)))
     }
 
     pub(crate) fn void(&mut self, worktree: WorktreeId) -> Result<(), String> {
-        self.changed(worktree, |orders| orders.step.take().is_some())
+        self.changed(worktree, Orders::voided)
     }
 
     pub(crate) fn void_all(&mut self) -> Result<(), String> {
@@ -383,5 +394,51 @@ mod tests {
         logs.retain(|worktree| worktree == wt(2)).unwrap();
         assert!(!dir_in(state.path(), wt(1)).exists());
         assert_eq!(logs.orders(wt(2)).notes_past(0).count(), 1);
+    }
+
+    fn unwritable<R>(state: &Path, worktree: WorktreeId, during: impl FnOnce() -> R) -> R {
+        let dir = dir_in(state, worktree);
+        let aside = state.join("aside");
+        fs::rename(&dir, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &dir).unwrap();
+        let said = during();
+        fs::remove_file(&dir).unwrap();
+        fs::rename(&aside, &dir).unwrap();
+        said
+    }
+
+    #[test]
+    fn a_repeated_note_and_an_empty_void_write_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let mut logs = ShipLogs::in_state(Some(state.path().to_path_buf()));
+        logs.note(wt(1), &line("steady")).unwrap();
+
+        unwritable(state.path(), wt(1), || {
+            logs.note(wt(1), &line("steady")).unwrap();
+            logs.void(wt(1)).unwrap();
+            assert!(logs.note(wt(1), &line("other")).is_err());
+        });
+    }
+
+    #[test]
+    fn a_failed_write_keeps_what_was_written_and_is_made_good_later() {
+        let state = tempfile::tempdir().unwrap();
+        let mut logs = ShipLogs::in_state(Some(state.path().to_path_buf()));
+        logs.note(wt(1), &line("written")).unwrap();
+
+        unwritable(state.path(), wt(1), || {
+            assert!(logs.note(wt(1), &line("unwritten")).is_err());
+            assert!(logs.order(wt(1), step(1)).is_err());
+        });
+
+        logs.note(wt(1), &line("written")).unwrap();
+        logs.note(wt(1), &line("unwritten")).unwrap();
+        let orders = logs.orders(wt(1));
+        let said: Vec<&str> = orders
+            .notes_past(0)
+            .map(|note| note.said.as_str())
+            .collect();
+        assert_eq!(said, ["written", "unwritten"]);
+        assert!(!orders.wants("7-1-1"));
     }
 }
