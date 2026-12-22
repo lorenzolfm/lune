@@ -1,7 +1,7 @@
 import LunePhone
 import SwiftUI
 
-private enum FlowGroup: String, CaseIterable {
+enum FlowGroup: String, CaseIterable {
     case needsYou = "Needs you"
     case running = "Running"
     case landing = "Landing"
@@ -11,12 +11,12 @@ private enum FlowGroup: String, CaseIterable {
     case done = "Done today"
 }
 
-extension FlowEntry {
-    fileprivate var group: FlowGroup {
-        switch flow.state {
-        case .paused(let noticeDismissed):
+extension FlowState {
+    var group: FlowGroup {
+        switch self {
+        case .paused(let noticeDismissed), .held(let noticeDismissed):
             noticeDismissed ? .paused : .needsYou
-        case .waitingInteractive, .held, .confirmMerge:
+        case .waitingInteractive, .confirmMerge:
             .needsYou
         case .waitingForGithub, .waitingForAgentQuota:
             .waiting
@@ -55,10 +55,12 @@ struct FlowsView: View {
         TimelineView(.everyMinute) { clock in
             let away = model.machines.filter { !$0.reached.isReached }
             let visible = model.flows.filter { entry in
-                guard entry.group == .done, let since = entry.flow.since else { return true }
+                guard entry.flow.state.group == .done, let since = entry.flow.since else {
+                    return true
+                }
                 return clock.date.timeIntervalSince(since) <= 86_400
             }
-            let groups = Dictionary(grouping: visible, by: \.group)
+            let groups = Dictionary(grouping: visible, by: \.flow.state.group)
             let overnight = overnightCoordinator.entries(for: model.machines)
             let overnightFailures = overnightCoordinator.failures(for: model.machines)
             let hasStaleFlows = visible.contains { entry in
@@ -302,7 +304,7 @@ private struct FlowRow: View {
                 }
             }
             HStack(spacing: 7) {
-                StatusDot(tint: Palette.flow(flow.state), status: entry.group.rawValue)
+                StatusDot(tint: Palette.flow(flow.state), status: flow.state.group.rawValue)
                 AdaptiveStack(spacing: 7) {
                     Text(flow.progress).font(Palette.Typography.rowSubtitle)
                     if let harnesses = flow.harnessWords {

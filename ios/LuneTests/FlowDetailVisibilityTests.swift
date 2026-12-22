@@ -41,6 +41,29 @@ struct FlowDetailVisibilityTests {
         #expect(!flow(state: pausedDismissed).showsDetail)
     }
 
+    @Test func onlyFlowsThatWaitAreGroupedUnderNeedsYou() {
+        let groups: [(FlowState, FlowGroup)] = [
+            (.held(noticeDismissed: false), .needsYou),
+            (.held(noticeDismissed: true), .paused),
+            (.paused(noticeDismissed: false), .needsYou),
+            (.paused(noticeDismissed: true), .paused),
+            (.waitingInteractive, .needsYou),
+            (.confirmMerge, .needsYou),
+            (.waitingForGithub, .waiting),
+            (.waitingForAgentQuota, .waiting),
+            (.running, .running),
+            (.landing, .landing),
+            (.queued, .queued),
+            (.merged, .done),
+            (.readyToMerge, .done),
+            (.reviewed, .done),
+        ]
+        for (state, group) in groups {
+            #expect(state.group == group)
+            #expect((state.group == .needsYou) == state.waits())
+        }
+    }
+
     @Test func nonDismissibleStatesReportNotDismissedAndExpectedHeaderDetailVisibility() {
         let detailStates: [FlowState] = [
             .confirmMerge, .queued, .waitingForGithub, .waitingForAgentQuota,
