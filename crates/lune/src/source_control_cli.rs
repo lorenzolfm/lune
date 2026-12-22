@@ -3,11 +3,14 @@ use std::process::ExitCode;
 
 use lune_domain::projects::Dir;
 use luned::Destination;
-use luned::source_control::{PushOutcome, Uncreated};
+use luned::source_control::{
+    ManualPush, PushOutcome, StageChange, StagePaths, StageTarget, Uncreated,
+};
 
 use crate::agreed;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
+use crate::review_findings::short_sha;
 use crate::start::UNFINISHED;
 
 fn machine_of(on: Option<&Destination>) -> Machine {
@@ -34,6 +37,17 @@ fn failed(why: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn stage_target(all: bool, paths: &[String]) -> Result<Option<StageTarget>, String> {
+    match (all, paths) {
+        (true, []) => Ok(Some(StageTarget::All)),
+        (true, _) => Err("--all stages every file, so it takes no paths".to_owned()),
+        (false, []) => Ok(None),
+        (false, paths) => {
+            StagePaths::parse(paths.to_vec()).map(|paths| Some(StageTarget::Paths(paths)))
+        }
+    }
+}
+
 pub fn commit(
     dir: Option<&Path>,
     on: Option<&Destination>,
@@ -47,20 +61,23 @@ pub fn commit(
         Ok(dir) => dir,
         Err(why) => return failed(&why),
     };
+    let target = match stage_target(all, paths) {
+        Ok(target) => target,
+        Err(why) => return failed(&why),
+    };
     let machine = machine_of(on);
     let mut luned = match Luned::at(folder, &machine, reach::ANSWER) {
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };
-    if (all || !paths.is_empty())
-        && let Err(why) = luned.git_stage(&dir, paths.to_vec(), all, false)
+    if let Some(target) = target
+        && let Err(why) = luned.git_stage(&dir, target, StageChange::Stage)
     {
         return failed(&format!("stage failed: {why}"));
     }
     match luned.git_commit(&dir, message.to_owned(), amend) {
         Ok(committed) => {
-            let short = &committed.oid[..committed.oid.len().min(7)];
-            println!("{short} {}", committed.summary);
+            println!("{} {}", short_sha(&committed.oid), committed.summary);
             ExitCode::SUCCESS
         }
         Err(why) => failed(&why),
@@ -82,13 +99,20 @@ pub fn push(
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };
-    match luned.git_push(&dir, force_with_lease, None) {
+    let push = if force_with_lease {
+        ManualPush::ForceWithLease {
+            confirmed_head: None,
+        }
+    } else {
+        ManualPush::FastForward
+    };
+    match luned.git_push(&dir, push) {
         Ok(PushOutcome::Pushed {
             branch,
             oid,
             forced_with_lease,
         }) => {
-            let short = &oid[..oid.len().min(7)];
+            let short = short_sha(&oid);
             if forced_with_lease {
                 println!("pushed {branch} ({short}) with --force-with-lease");
             } else {
@@ -101,7 +125,7 @@ pub fn push(
             local_head,
             reason,
         }) => {
-            let short = &local_head[..local_head.len().min(7)];
+            let short = short_sha(&local_head);
             eprintln!(
                 "lune: {reason} (branch {branch} at {short}); re-run with --force-with-lease to confirm"
             );

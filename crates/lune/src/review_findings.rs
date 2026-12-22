@@ -307,7 +307,11 @@ fn is_allowed_draft_char(ch: char) -> bool {
     !ch.is_control() || ch == '\n' || ch == '\t'
 }
 
-fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -> (String, bool) {
+pub(crate) fn sanitize_draft_input(
+    raw: &str,
+    bytes_budget: usize,
+    scan_bytes_max: usize,
+) -> (String, bool) {
     let mut out = String::with_capacity(raw.len().min(bytes_budget));
     let mut scanned_bytes = 0usize;
     let mut truncated = false;
@@ -1002,7 +1006,7 @@ fn byte_at_char_col(line: &str, col: usize) -> usize {
         .map_or(line.len(), |(byte, _)| byte)
 }
 
-fn wrap_editable_lines(
+pub(crate) fn wrap_editable_lines(
     text: &str,
     cursor: usize,
     width: usize,

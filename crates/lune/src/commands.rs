@@ -487,6 +487,7 @@ pub enum Command {
         #[arg(
             short = 'a',
             long,
+            conflicts_with = "paths",
             help = "Stage all modified and untracked files before committing"
         )]
         all: bool,
@@ -1679,6 +1680,8 @@ mod tests {
             }
             _ => panic!("expected Commit subcommand"),
         }
+
+        assert!(TestCli::try_parse_from(["lune", "commit", "-m", "x", "--all", "a.txt"]).is_err());
 
         let parsed =
             TestCli::try_parse_from(["lune", "push", "--force-with-lease", "--on", "devbox"])

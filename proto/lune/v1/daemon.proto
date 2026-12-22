@@ -2849,12 +2849,25 @@ message ListSavedReviewsResponse {
   repeated SavedReviewEntry reviews = 1;
 }
 
-message GitFileStatus {
+enum GitFileState {
+  GIT_FILE_STATE_UNSPECIFIED = 0;
+  GIT_FILE_STATE_UNTRACKED = 1;
+  GIT_FILE_STATE_UNSTAGED = 2;
+  GIT_FILE_STATE_STAGED = 3;
+  GIT_FILE_STATE_PARTLY_STAGED = 4;
+}
+
+message GitFile {
   string path = 1;
-  bool staged = 2;
-  bool unstaged = 3;
-  bool untracked = 4;
-  string status = 5;
+  GitFileState state = 2;
+}
+
+enum GitOperation {
+  GIT_OPERATION_UNSPECIFIED = 0;
+  GIT_OPERATION_REBASE = 1;
+  GIT_OPERATION_MERGE = 2;
+  GIT_OPERATION_CHERRY_PICK = 3;
+  GIT_OPERATION_REVERT = 4;
 }
 
 message GitStatusRequest {
@@ -2865,23 +2878,38 @@ message GitStatusRequest {
 message GitStatusResponse {
   optional string branch = 1;
   optional string base_branch = 2;
-  uint32 ahead = 3;
-  uint32 behind = 4;
-  repeated GitFileStatus files = 5;
-  optional string in_progress = 6;
-  bool has_upstream = 7;
+  Upstream upstream = 3;
+  repeated GitFile files = 4;
+  optional GitOperation in_progress = 5;
+
+  message Upstream {
+    uint32 ahead = 1;
+    uint32 behind = 2;
+  }
 }
 
 message GitStageRequest {
   On on = 1;
   string dir = 2;
-  repeated string paths = 3;
-  bool all = 4;
-  bool unstage = 5;
+  oneof target {
+    google.protobuf.Empty all = 3;
+    Paths paths = 4;
+  }
+  Change change = 5;
+
+  message Paths {
+    repeated string paths = 1;
+  }
+
+  enum Change {
+    CHANGE_UNSPECIFIED = 0;
+    CHANGE_STAGE = 1;
+    CHANGE_UNSTAGE = 2;
+  }
 }
 
 message GitStageResponse {
-  repeated GitFileStatus files = 1;
+  repeated GitFile files = 1;
 }
 
 message GitCommitRequest {
@@ -2899,8 +2927,14 @@ message GitCommitResponse {
 message GitPushRequest {
   On on = 1;
   string dir = 2;
-  bool force_with_lease = 3;
-  optional string expected_head = 4;
+  oneof push {
+    google.protobuf.Empty fast_forward = 3;
+    ForceWithLease force_with_lease = 4;
+  }
+
+  message ForceWithLease {
+    optional string confirmed_head = 1;
+  }
 }
 
 message GitPushResponse {

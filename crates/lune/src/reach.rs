@@ -57,6 +57,10 @@ use luned::review_post::{
 };
 use luned::sessions::{SessionScope, SessionsPage};
 use luned::skills::{Name, Runs, Skill, clean_description};
+use luned::source_control::{
+    self, Committed, CreatedPullRequest, DraftKind, DraftedText, ManualPush, PushOutcome,
+    StageChange, StageTarget, Uncreated, WorktreeFile, WorktreeStatus,
+};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
 };
@@ -655,32 +659,23 @@ impl Luned {
         Rebased::of_api(answer, branch).map_err(|why| Unrebased::InDoubt(told_by(on, &why)))
     }
 
-    pub fn git_status(
-        &mut self,
-        dir: &Dir,
-    ) -> Result<luned::source_control::WorktreeStatus, String> {
-        let request = luned::source_control::status_request(self.asked_on(), dir);
+    pub fn git_status(&mut self, dir: &Dir) -> Result<WorktreeStatus, String> {
+        let request = source_control::status_request(self.asked_on(), dir);
         let reply =
             self.ask(|daemon, patience| async move { daemon.git_status(patience, request).await })?;
-        Ok(luned::source_control::WorktreeStatus::of_api(reply))
+        WorktreeStatus::of_api(reply).map_err(|why| told_by(self.on.destination(), &why))
     }
 
     pub fn git_stage(
         &mut self,
         dir: &Dir,
-        paths: Vec<String>,
-        all: bool,
-        unstage: bool,
-    ) -> Result<Vec<luned::source_control::FileStatus>, String> {
-        let request =
-            luned::source_control::stage_request(self.asked_on(), dir, paths, all, unstage);
+        target: StageTarget,
+        change: StageChange,
+    ) -> Result<Vec<WorktreeFile>, String> {
+        let request = source_control::stage_request(self.asked_on(), dir, target, change);
         let reply =
             self.ask(|daemon, patience| async move { daemon.git_stage(patience, request).await })?;
-        Ok(reply
-            .files
-            .into_iter()
-            .map(luned::source_control::FileStatus::of_api)
-            .collect())
+        source_control::staged_of_api(reply).map_err(|why| told_by(self.on.destination(), &why))
     }
 
     pub fn git_commit(
@@ -688,34 +683,20 @@ impl Luned {
         dir: &Dir,
         message: String,
         amend: bool,
-    ) -> Result<luned::source_control::Committed, String> {
-        let request = luned::source_control::commit_request(self.asked_on(), dir, message, amend);
-        let answer = self.answer_of(
-            luned::source_control::COMMITTING,
-            |daemon, patience| async move { daemon.git_commit(patience, request).await },
-        )?;
-        luned::source_control::Committed::of_api(answer)
-            .map_err(|why| told_by(self.on.destination(), &why))
+    ) -> Result<Committed, String> {
+        let request = source_control::commit_request(self.asked_on(), dir, message, amend);
+        let answer = self.answer_of(source_control::COMMITTING, |daemon, patience| async move {
+            daemon.git_commit(patience, request).await
+        })?;
+        Committed::of_api(answer).map_err(|why| told_by(self.on.destination(), &why))
     }
 
-    pub fn git_push(
-        &mut self,
-        dir: &Dir,
-        force_with_lease: bool,
-        expected_head: Option<String>,
-    ) -> Result<luned::source_control::PushOutcome, String> {
-        let request = luned::source_control::push_request(
-            self.asked_on(),
-            dir,
-            force_with_lease,
-            expected_head,
-        );
-        let answer = self.answer_of(
-            luned::source_control::PUSHING,
-            |daemon, patience| async move { daemon.git_push(patience, request).await },
-        )?;
-        luned::source_control::PushOutcome::of_api(answer)
-            .map_err(|why| told_by(self.on.destination(), &why))
+    pub fn git_push(&mut self, dir: &Dir, push: ManualPush) -> Result<PushOutcome, String> {
+        let request = source_control::push_request(self.asked_on(), dir, push);
+        let answer = self.answer_of(source_control::PUSHING, |daemon, patience| async move {
+            daemon.git_push(patience, request).await
+        })?;
+        PushOutcome::of_api(answer).map_err(|why| told_by(self.on.destination(), &why))
     }
 
     pub fn create_pull_request(
@@ -725,43 +706,33 @@ impl Luned {
         body: String,
         base: Option<String>,
         draft: bool,
-    ) -> Result<luned::source_control::CreatedPullRequest, luned::source_control::Uncreated> {
-        let request = luned::source_control::create_pr_request(
-            self.asked_on(),
-            dir,
-            title,
-            body,
-            base,
-            draft,
-        );
-        let answer = self.answer_or_code(
-            luned::source_control::CREATING_PR,
-            |daemon, patience| async move { daemon.create_pull_request(patience, request).await },
-        );
+    ) -> Result<CreatedPullRequest, Uncreated> {
+        let request =
+            source_control::create_pr_request(self.asked_on(), dir, title, body, base, draft);
+        let answer = self
+            .answer_or_code(source_control::CREATING_PR, |daemon, patience| async move {
+                daemon.create_pull_request(patience, request).await
+            });
         let answer = answer.map_err(|error| match error {
-            AnswerError::Refused(why) => luned::source_control::Uncreated::Refused(why),
-            AnswerError::Asked(why, code) => luned::source_control::Uncreated::of(why, Some(code)),
-            AnswerError::InDoubt(why) => luned::source_control::Uncreated::InDoubt(why),
+            AnswerError::Refused(why) => Uncreated::Refused(why),
+            AnswerError::Asked(why, code) => Uncreated::of(why, code),
+            AnswerError::InDoubt(why) => Uncreated::InDoubt(why),
         })?;
-        luned::source_control::CreatedPullRequest::of_api(answer).map_err(|why| {
-            luned::source_control::Uncreated::InDoubt(told_by(self.on.destination(), &why))
-        })
+        CreatedPullRequest::of_api(answer)
+            .map_err(|why| Uncreated::InDoubt(told_by(self.on.destination(), &why)))
     }
 
     pub fn draft_source_control(
         &mut self,
         dir: &Dir,
-        kind: luned::source_control::DraftKind,
-        harness: Option<lune_domain::agent::Harness>,
-        wanted: &Wanted,
-    ) -> Option<Result<luned::source_control::DraftedText, String>> {
-        let request = luned::source_control::draft_request(self.asked_on(), dir, kind, harness);
-        let drafted = self.answer_if_wanted(
-            luned::source_control::DRAFTING,
-            wanted,
-            |daemon, patience| async move { daemon.draft_source_control(patience, request).await },
-        )?;
-        Some(drafted.map(luned::source_control::DraftedText::of_api))
+        kind: DraftKind,
+        harness: Harness,
+    ) -> Result<DraftedText, String> {
+        let request = source_control::draft_request(self.asked_on(), dir, kind, harness);
+        self.answer_of(source_control::DRAFTING, |daemon, patience| async move {
+            daemon.draft_source_control(patience, request).await
+        })
+        .map(DraftedText::of_api)
     }
 
     pub fn start_flow(

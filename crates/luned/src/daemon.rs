@@ -104,7 +104,9 @@ use crate::prunes::{self, Lunes, Occupied};
 use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
 use crate::sayings::ToSay;
-use crate::source_control::{self, DraftKind, Uncreated};
+use crate::source_control::{
+    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncreated,
+};
 use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
@@ -1645,10 +1647,10 @@ impl Daemon for Host {
                 .git_status(source_control::status_request(None, &dir))
                 .await;
         }
-        let status = blocking(move || source_control::status_at(&dir))
+        let status = blocking(move || git::worktree_status(&dir))
             .await?
             .map_err(PreconditionFailed::new)?;
-        Ok(Response::new(status.to_api()))
+        Ok(Response::new(status.into_api()))
     }
 
     async fn git_stage(
@@ -1658,32 +1660,26 @@ impl Daemon for Host {
         let GitStageRequest {
             on,
             dir,
-            paths,
-            all,
-            unstage,
+            target,
+            change,
         } = request.into_inner();
         let dir = directory(&dir)?;
+        let target = StageTarget::of_api(target).map_err(InvalidRequest::new)?;
+        let change = StageChange::of_api(change).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
-                .git_stage(source_control::stage_request(
-                    None, &dir, paths, all, unstage,
-                ))
+                .git_stage(source_control::stage_request(None, &dir, target, change))
                 .await;
         }
         let git_refresher = self.git_refresher.clone();
         let files = blocking(move || {
-            let files = source_control::stage_at(&dir, &paths, all, unstage)?;
+            let files = source_control::stage_at(&dir, &target, change)?;
             let _ = git_refresher.refresh(&dir);
             Ok::<_, String>(files)
         })
         .await?
         .map_err(PreconditionFailed::new)?;
-        Ok(Response::new(GitStageResponse {
-            files: files
-                .iter()
-                .map(source_control::FileStatus::to_api)
-                .collect(),
-        }))
+        Ok(Response::new(source_control::staged_response(files)))
     }
 
     type GitCommitStream = Counted<Result<GitCommitResponse, Status>>;
@@ -1708,10 +1704,10 @@ impl Daemon for Host {
         }
         let git_refresher = self.git_refresher.clone();
         let answer = late(move || {
-            let committed = source_control::commit_at(&dir, &message, amend)
-                .map_err(PreconditionFailed::new)?;
+            let committed =
+                git::commit_changes(&dir, &message, amend).map_err(PreconditionFailed::new)?;
             let _ = git_refresher.refresh(&dir);
-            Ok::<_, PreconditionFailed>(committed.to_api())
+            Ok::<_, PreconditionFailed>(committed.into_api())
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1722,34 +1718,25 @@ impl Daemon for Host {
         &self,
         request: Request<GitPushRequest>,
     ) -> Result<Response<Self::GitPushStream>, Status> {
-        let GitPushRequest {
-            on,
-            dir,
-            force_with_lease,
-            expected_head,
-        } = request.into_inner();
+        let GitPushRequest { on, dir, push } = request.into_inner();
         let dir = directory(&dir)?;
+        let push = ManualPush::of_api(push).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let answer = daemon
-                .git_push(source_control::push_request(
-                    None,
-                    &dir,
-                    force_with_lease,
-                    expected_head,
-                ))
+                .git_push(source_control::push_request(None, &dir, push))
                 .await?
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
         let git_refresher = self.git_refresher.clone();
         let answer = late(move || {
-            let outcome = source_control::push_at(&dir, force_with_lease, expected_head.as_deref())
-                .map_err(PreconditionFailed::new)?;
-            if matches!(outcome, source_control::PushOutcome::Pushed { .. }) {
+            let outcome = git::push_manually(&dir, &push)
+                .map_err(|rejection| PreconditionFailed::new(rejection.to_string()))?;
+            if matches!(outcome, PushOutcome::Pushed { .. }) {
                 let _ = git_refresher.refresh(&dir);
-                source_control::invalidate_github_repo(&dir);
+                source_control::forget_pulls(&dir);
             }
-            Ok::<_, PreconditionFailed>(outcome.to_api())
+            Ok::<_, PreconditionFailed>(outcome.into_api())
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1788,7 +1775,7 @@ impl Daemon for Host {
                 draft,
             )?;
             let _ = git_refresher.refresh(&dir);
-            source_control::invalidate_github_repo(&dir);
+            source_control::forget_pulls(&dir);
             Ok::<_, Uncreated>(created.to_api())
         });
         Ok(Response::new(self.counted(answer)))
@@ -1812,12 +1799,7 @@ impl Daemon for Host {
             Harness::said(harness).map_err(|why| InvalidRequest::new(format!("harness: {why}")))?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let answer = daemon
-                .draft_source_control(source_control::draft_request(
-                    None,
-                    &dir,
-                    kind,
-                    Some(harness),
-                ))
+                .draft_source_control(source_control::draft_request(None, &dir, kind, harness))
                 .await?
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));

@@ -34,8 +34,7 @@ use crate::review_findings::{
     sanitize_display, wrap_box_text,
 };
 use crate::sidebar::ACCENT;
-use crate::source_control_drawer::{DrawerAction, SourceControlDrawer};
-use luned::source_control::DraftKind;
+use crate::source_control_drawer::{DrawerAction, SourceControlAsk, SourceControlDrawer};
 
 pub const PANEL_WIDTH_MAX: u16 = 96;
 
@@ -110,30 +109,18 @@ pub enum DiffPanelAction {
     SendComments(CommentBatch),
     Info(&'static str),
     Notice(String),
-    RefreshSourceControl,
-    ToggleStage {
-        path: String,
-        unstage: bool,
-    },
-    StageAll {
-        unstage: bool,
-    },
-    Commit {
-        message: String,
-        amend: bool,
-    },
-    Push {
-        force_with_lease: bool,
-        expected_head: Option<String>,
-    },
-    CreatePr {
-        title: String,
-        body: String,
-        base: Option<String>,
-        draft: bool,
-    },
-    DraftSourceControl(DraftKind),
-    FixHookWithAgent(String),
+    SourceControl(SourceControlAsk),
+    FixCommitWithAgent(String),
+}
+
+impl From<DrawerAction> for DiffPanelAction {
+    fn from(action: DrawerAction) -> DiffPanelAction {
+        match action {
+            DrawerAction::None => DiffPanelAction::None,
+            DrawerAction::Ask(ask) => DiffPanelAction::SourceControl(ask),
+            DrawerAction::FixCommitWithAgent(why) => DiffPanelAction::FixCommitWithAgent(why),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1032,7 +1019,7 @@ impl DiffPanel {
 
     #[must_use]
     pub fn is_capturing_keys(&self) -> bool {
-        self.editor.is_some() || self.source_control.is_capturing_keys()
+        self.editor.is_some() || self.source_control.has_modal()
     }
 
     #[cfg(test)]
@@ -1139,42 +1126,11 @@ impl DiffPanel {
             return self.modal_key(key, has_capacity, shortcuts);
         }
         if self.source_control.is_open() {
-            return match self.source_control.key(key) {
-                DrawerAction::None => DiffPanelAction::None,
-                DrawerAction::RefreshStatus => DiffPanelAction::RefreshSourceControl,
-                DrawerAction::ToggleStage { path, unstage } => {
-                    DiffPanelAction::ToggleStage { path, unstage }
-                }
-                DrawerAction::StageAll { unstage } => DiffPanelAction::StageAll { unstage },
-                DrawerAction::Commit { message, amend } => {
-                    DiffPanelAction::Commit { message, amend }
-                }
-                DrawerAction::Push {
-                    force_with_lease,
-                    expected_head,
-                } => DiffPanelAction::Push {
-                    force_with_lease,
-                    expected_head,
-                },
-                DrawerAction::CreatePr {
-                    title,
-                    body,
-                    base,
-                    draft,
-                } => DiffPanelAction::CreatePr {
-                    title,
-                    body,
-                    base,
-                    draft,
-                },
-                DrawerAction::Draft(kind) => DiffPanelAction::DraftSourceControl(kind),
-                DrawerAction::FixHookWithAgent(err) => DiffPanelAction::FixHookWithAgent(err),
-            };
+            return self.source_control.key(key, shortcuts).into();
         }
         let pane_key = PaneKey::of(key, shortcuts);
         if pane_key == PaneKey::Shortcut('s') && key.kind == KeyEventKind::Press {
-            self.source_control.open();
-            return DiffPanelAction::RefreshSourceControl;
+            return self.source_control.open().into();
         }
         if pane_key == PaneKey::Shortcut(DIFF_PANEL) {
             return DiffPanelAction::Close;
@@ -1586,9 +1542,7 @@ impl DiffPanel {
         };
         if !drawer_area.is_empty() {
             let drawer_cursor = self.source_control.draw_drawer(buffer, drawer_area);
-            if self.source_control.is_open() {
-                active_cursor = drawer_cursor.or(active_cursor);
-            }
+            active_cursor = drawer_cursor.or(active_cursor);
         }
         if has_footer {
             let effective_footer = if self.source_control.is_open() {
@@ -2566,10 +2520,10 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
         ),
         FooterMode::SourceControl => (
             &[
-                " Space stage · a all · U unstage · c commit · A amend · p push · P PR · s close",
-                " Space stage · c commit · p push · P PR · s close",
-                " c commit · p push · P PR · s",
-                " s close",
+                " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · s/Esc close",
+                " Enter stage · c commit · p push · P PR · s/Esc close",
+                " c commit · p push · P PR · Esc",
+                " Esc close",
             ],
             moonlight::MUTE,
         ),
@@ -5436,8 +5390,6 @@ new mode 100755\n";
 
     #[test]
     fn source_control_drawer_toggles_and_preserves_panel_width() {
-        use luned::source_control::{FileStatus, WorktreeStatus};
-
         assert_eq!(panel_width(300), PANEL_WIDTH_MAX);
 
         let mut panel = DiffPanel::loading(said("feat"));
@@ -5445,33 +5397,11 @@ new mode 100755\n";
         assert!(!panel.source_control().is_open());
 
         let action = panel.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
-        assert_eq!(action, DiffPanelAction::RefreshSourceControl);
-        assert!(panel.source_control().is_open());
-
-        panel.source_control_mut().set_status(WorktreeStatus {
-            branch: Some("feat".to_owned()),
-            base_branch: Some("main".to_owned()),
-            ahead: 1,
-            behind: 0,
-            files: vec![FileStatus {
-                path: "src/lib.rs".to_owned(),
-                staged: false,
-                unstaged: true,
-                untracked: false,
-                status: " M".to_owned(),
-            }],
-            in_progress: None,
-            has_upstream: true,
-        });
-
-        let stage = panel.key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(
-            stage,
-            DiffPanelAction::ToggleStage {
-                path: "src/lib.rs".to_owned(),
-                unstage: false,
-            }
+            action,
+            DiffPanelAction::SourceControl(SourceControlAsk::Status)
         );
+        assert!(panel.source_control().is_open());
 
         let open_commit = panel.key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         assert_eq!(open_commit, DiffPanelAction::None);

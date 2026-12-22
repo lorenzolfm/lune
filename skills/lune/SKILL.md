@@ -217,8 +217,8 @@ lune update [--mux]
   [Merged worktrees](#merged-worktrees).
 - `rebase` rebases the branch of a worktree onto upstream: see
   [Rebase onto upstream](#rebase-onto-upstream).
-- `commit` stages optional `<path>` arguments (or all modified and untracked
-  files with `--all`) and commits or amends (`--amend`) through luned with
+- `commit` stages optional `<path>` arguments, each a file or folder and no
+  pattern (or, with `--all` and no paths, all modified and untracked files), and commits or amends (`--amend`) through luned with
   `--message`, keeping git hooks enabled and refusing while a rebase, merge,
   cherry-pick, or revert is in progress. Pass `--dir` and `--on <machine>` to
   target a worktree on another watched machine.
