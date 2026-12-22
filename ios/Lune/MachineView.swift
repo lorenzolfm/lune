@@ -156,14 +156,10 @@ struct MachineView: View {
     private func add() {
         guard !typed.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         do {
-            let beforeCount = luned.hosts.count
-            try luned.add(typed)
-            let added = luned.hosts.last ?? typed.trimmingCharacters(in: .whitespaces)
+            let added = try luned.add(typed)
             typed = ""
             refused = nil
-            if luned.hosts.count > beforeCount {
-                announcements.post(Spoken.addedMachine(added))
-            }
+            announcements.post(Spoken.addedMachine(added))
             sensory.fire(.success)
         } catch {
             let why = reason(error)

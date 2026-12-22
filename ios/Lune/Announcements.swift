@@ -85,8 +85,8 @@ struct Spoken: Equatable {
         switch removal.targets {
         case .single(let host):
             return Spoken("Removed \(host)")
-        case .multiple(let first, let second, let rest):
-            let hosts = [first, second] + rest
+        case .multiple:
+            let hosts = removal.targets.hosts
             return Spoken("Removed \(hosts.count) machines: \(hosts.joined(separator: ", "))")
         }
     }
@@ -160,6 +160,7 @@ final class AnnouncementBus {
     private let sleep: (Duration) async throws -> Void
     @ObservationIgnored private var scheduled: ScheduledAnnouncement?
     @ObservationIgnored private var nextToken: UInt64 = 0
+    @ObservationIgnored private var surfaces: [UUID] = []
 
     init(
         deliver: @escaping (Spoken) -> Void = { $0.post() },
@@ -202,6 +203,20 @@ final class AnnouncementBus {
     func cancelPending() {
         scheduled?.task.cancel()
         scheduled = nil
+    }
+
+    func uncover(_ surface: UUID) {
+        close(surface)
+        surfaces.append(surface)
+    }
+
+    func close(_ surface: UUID) {
+        surfaces.removeAll { $0 == surface }
+        assert(!surfaces.contains(surface), "a closed surface must not speak")
+    }
+
+    func isFrontmost(_ surface: UUID) -> Bool {
+        surfaces.last == surface
     }
 
     private func emit(_ spoken: Spoken) {
@@ -295,46 +310,47 @@ extension AwayMachine {
     }
 }
 
-extension Array where Element == MachineReach {
-    func offlineSpoken(since before: [MachineReach]) -> Spoken? {
-        let beforeOffline = Set(
-            before.compactMap { machine -> String? in
-                if case .unreached = machine.reached { machine.name } else { nil }
-            })
-        var seenOffline: Set<String> = []
-        let newlyOffline = compactMap { machine -> String? in
-            guard case .unreached = machine.reached, !beforeOffline.contains(machine.name),
-                seenOffline.insert(machine.name).inserted
-            else { return nil }
-            return machine.name
-        }
-        if !newlyOffline.isEmpty {
-            return Spoken.machinesOffline(newlyOffline)
-        }
-        let nowOnline = Set(filter(\.isReached).map(\.name))
-        var seenOnline: Set<String> = []
-        let recovered = before.compactMap { machine -> String? in
-            guard case .unreached = machine.reached, nowOnline.contains(machine.name),
-                seenOnline.insert(machine.name).inserted
-            else { return nil }
-            return machine.name
-        }
-        if !recovered.isEmpty {
-            return Spoken.machinesOnline(recovered)
-        }
-        return nil
+struct MachineOutages: Equatable {
+    private enum Outage {
+        case offline
+        case retrying
     }
-}
 
-extension Array where Element == Machine {
-    func offlineSpoken(since before: [Machine]) -> Spoken? {
-        map(MachineReach.init).offlineSpoken(since: before.map(MachineReach.init))
+    private var outages: [String: Outage] = [:]
+
+    init(_ machines: [MachineReach]) {
+        _ = heard(machines)
+    }
+
+    mutating func heard(_ machines: [MachineReach]) -> [Spoken] {
+        var next: [String: Outage] = [:]
+        var seen: Set<String> = []
+        var offline: [String] = []
+        var online: [String] = []
+        for machine in machines where seen.insert(machine.name).inserted {
+            let before = outages[machine.name]
+            switch machine.reached {
+            case .unreached:
+                next[machine.name] = .offline
+                if before != .offline { offline.append(machine.name) }
+            case .reaching:
+                if before != nil { next[machine.name] = .retrying }
+            case .reached:
+                if before != nil { online.append(machine.name) }
+            }
+        }
+        outages = next
+        var news: [Spoken] = []
+        if !offline.isEmpty { news.append(.machinesOffline(offline)) }
+        if !online.isEmpty { news.append(.machinesOnline(online)) }
+        return news
     }
 }
 
 extension FilteredWork {
     var searchSpoken: Spoken? {
         guard case .filtered(let query) = mode else { return nil }
+        guard hasMatches else { return Spoken("No results for \(query)") }
         let issueCount: Int =
             if case .open(let shown, _) = issues {
                 shown.count
@@ -342,9 +358,6 @@ extension FilteredWork {
                 0
             }
         let pullCount = pulls.count
-        guard issueCount > 0 || pullCount > 0 else {
-            return Spoken("No results for \(query)")
-        }
         var parts: [String] = []
         if issueCount > 0 {
             parts.append(issueCount == 1 ? "1 issue" : "\(issueCount) issues")

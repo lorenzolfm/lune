@@ -75,13 +75,15 @@ final class Luned {
 
     var hosts: [String] { reaches.map(\.host) }
 
-    func add(_ named: String) throws {
+    @discardableResult
+    func add(_ named: String) throws -> String {
         let host = try admitted(named: named, watched: hosts)
         precondition(!hosts.contains(host))
         reaches.append(reaching(host))
         keep()
         if watching, let added = reaches.last { start(added) }
         gatherNow()
+        return host
     }
 
     func remove(_ host: String) {

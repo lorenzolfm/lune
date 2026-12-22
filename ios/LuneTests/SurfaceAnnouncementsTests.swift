@@ -77,30 +77,52 @@ struct SurfaceAnnouncementsTests {
                 == Spoken("linux is offline: down", .high))
     }
 
-    @Test func offlineMachinesSpeakOnlyNewOfflineOrRecoveredTransitions() {
-        let offline = Reached.unreached(why: Explained("offline"), since: nil)
-        let onlineMac = makeMachine("mac", reached: .reached)
-        let onlineLinux = makeMachine("linux", reached: .reached)
-        let offlineMac = makeMachine("mac", reached: offline)
-        let offlineLinux = makeMachine("linux", reached: offline)
+    @Test func outagesSpeakOnlyNewlyOfflineAndRecoveredMachines() {
+        let mac = Spoken("mac is offline", .high)
+        var outages = MachineOutages([reach("mac", offline), reach("linux", .reached)])
 
-        #expect([offlineMac].offlineSpoken(since: [offlineMac]) == nil)
+        #expect(outages.heard([reach("mac", offline), reach("linux", .reached)]).isEmpty)
         #expect(
-            [offlineMac, onlineLinux].offlineSpoken(since: [onlineMac, onlineLinux])
-                == Spoken("mac is offline", .high))
+            outages.heard([reach("mac", .reached), reach("linux", offline)])
+                == [Spoken("linux is offline", .high), Spoken("mac is back online")])
+        #expect(outages.heard([reach("mac", offline), reach("linux", offline)]) == [mac])
         #expect(
-            [offlineMac, offlineLinux].offlineSpoken(since: [onlineMac, onlineLinux])
-                == Spoken("2 machines offline: mac, linux", .high))
+            outages.heard([reach("mac", .reached), reach("linux", .reached)])
+                == [Spoken("2 machines back online: mac, linux")])
         #expect(
-            [onlineMac, onlineLinux].offlineSpoken(since: [offlineMac, onlineLinux])
-                == Spoken("mac is back online"))
-        #expect(
-            [onlineMac, onlineLinux].offlineSpoken(since: [offlineMac, offlineLinux])
-                == Spoken("2 machines back online: mac, linux"))
-        #expect([onlineLinux].offlineSpoken(since: [offlineMac, onlineLinux]) == nil)
-        #expect(
-            [onlineMac, offlineLinux].offlineSpoken(since: [offlineMac, onlineLinux])
-                == Spoken("linux is offline", .high))
+            outages.heard([reach("mac", offline), reach("linux", offline)])
+                == [Spoken("2 machines offline: mac, linux", .high)])
+        #expect(outages.heard([reach("linux", offline)]).isEmpty)
+        #expect(outages.heard([reach("mac", .reached), reach("linux", offline)]).isEmpty)
+    }
+
+    @Test func aRetriedMachineSpeaksWhetherItCameBack() {
+        var outages = MachineOutages([reach("mac", .reaching)])
+        #expect(outages.heard([reach("mac", .reached)]).isEmpty)
+
+        #expect(outages.heard([reach("mac", offline)]) == [Spoken("mac is offline", .high)])
+        #expect(outages.heard([reach("mac", .reaching)]).isEmpty)
+        #expect(outages.heard([reach("mac", offline)]) == [Spoken("mac is offline", .high)])
+        #expect(outages.heard([reach("mac", .reaching)]).isEmpty)
+        #expect(outages.heard([reach("mac", .reached)]) == [Spoken("mac is back online")])
+    }
+
+    @Test func onlyTheFrontmostSurfaceSpeaks() {
+        let bus = AnnouncementBus(deliver: { _ in })
+        let tab = UUID()
+        let sheet = UUID()
+
+        #expect(!bus.isFrontmost(tab))
+        bus.uncover(tab)
+        #expect(bus.isFrontmost(tab))
+        bus.uncover(sheet)
+        #expect(bus.isFrontmost(sheet))
+        #expect(!bus.isFrontmost(tab))
+        bus.close(sheet)
+        #expect(bus.isFrontmost(tab))
+        bus.uncover(tab)
+        bus.close(tab)
+        #expect(!bus.isFrontmost(tab))
     }
 
     @Test func filteredWorkSpeaksSearchCountsAndZeroResults() {
@@ -176,51 +198,39 @@ struct SurfaceAnnouncementsTests {
                 == Spoken("Not sent: offline", .high))
     }
 
-    @Test func outboxEarlyCancellationAnnouncesCancelledAndPreservesDraft() async {
-        var posted: [Spoken] = []
-        let bus = AnnouncementBus(deliver: { posted.append($0) })
+    @Test func aCancelledSendKeepsTheDraftAndTellsItsOutcome() async {
         let outbox = Outbox()
+        let blank = await outbox.send { _ in }
+        #expect(blank == .skipped)
         outbox.typed = "hello"
 
         let (entered, enter) = AsyncStream<Void>.makeStream()
         let task = Task {
-            await outbox.send(
-                { _ in
-                    enter.yield()
-                    try await Task.sleep(for: .seconds(600))
-                },
-                announcements: bus
-            )
+            await outbox.send { _ in
+                enter.yield()
+                try await Task.sleep(for: .seconds(600))
+            }
         }
         for await _ in entered { break }
         #expect(outbox.locked)
         task.cancel()
-        let cancelledOutcome = await task.value
+        let cancelled = await task.value
 
-        #expect(cancelledOutcome == .cancelled)
+        #expect(cancelled == .cancelled)
         #expect(outbox.outgoing == .typing)
         #expect(outbox.typed == "hello")
-        #expect(posted == [Spoken.cancelled])
 
-        let failedOutcome = await outbox.send(
-            { _ in throw SendFailureError() }, announcements: bus)
-        #expect(failedOutcome == .failed)
-        #expect(posted == [Spoken.cancelled])
+        let failed = await outbox.send { _ in throw SendFailureError() }
+        #expect(failed == .failed)
 
-        let sentOutcome = await outbox.send({ _ in }, announcements: bus)
-        #expect(sentOutcome == .sent)
+        let sent = await outbox.send { _ in }
+        #expect(sent == .sent)
         #expect(outbox.typed.isEmpty)
-        #expect(posted == [Spoken.cancelled])
     }
 
-    private func makeMachine(_ name: String, reached: Reached) -> Machine {
-        Machine(
-            name: name,
-            at: At(via: name, on: nil),
-            reached: reached,
-            mainOrchestrator: nil,
-            held: .untold,
-            tally: Tally(waiting: 0, dots: 0, busy: 0)
-        )
+    private let offline = Reached.unreached(why: Explained("offline"), since: nil)
+
+    private func reach(_ name: String, _ reached: Reached) -> MachineReach {
+        MachineReach(name: name, via: name, reached: reached)
     }
 }

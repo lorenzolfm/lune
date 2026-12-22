@@ -20,10 +20,7 @@ final class Outbox {
     }
 
     @discardableResult
-    func send(
-        _ going: (String) async throws -> Void,
-        announcements: AnnouncementBus? = nil
-    ) async -> OutboxSendOutcome {
+    func send(_ going: (String) async throws -> Void) async -> OutboxSendOutcome {
         guard let sending = outgoing.send(typed: typed), case .sending(let words) = sending
         else { return .skipped }
         outgoing = sending
@@ -35,7 +32,6 @@ final class Outbox {
         } catch {
             if Task.isCancelled || error is CancellationError {
                 outgoing = .typing
-                announcements?.post(.cancelled)
                 outcome = .cancelled
             } else {
                 outgoing = outgoing.unsent(why: reason(error))

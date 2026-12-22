@@ -109,6 +109,8 @@ private struct StatusAnnouncement: ViewModifier {
 }
 
 private struct ScrollbackAnnouncement: ViewModifier {
+    private static let settles = Duration.milliseconds(400)
+
     let scrollback: Scrollback?
     @State private var status: Spoken?
 
@@ -123,7 +125,7 @@ private struct ScrollbackAnnouncement: ViewModifier {
                     status = spoken
                 }
             }
-            .announce(status, settles: AnnouncementBus.searchSettle)
+            .announce(status, settles: ScrollbackAnnouncement.settles)
     }
 }
 
@@ -146,51 +148,41 @@ private struct TurnAnnouncement: ViewModifier {
 
 private struct ReachabilityAnnouncement: ViewModifier {
     let machine: MachineReach?
-    @State private var isVisible = false
-    @State private var status: Spoken?
+    @Environment(AnnouncementBus.self) private var announcements
+    @State private var surface = UUID()
 
     func body(content: Content) -> some View {
         content
-            .onAppear { isVisible = true }
-            .onDisappear {
-                isVisible = false
-                status = nil
-            }
+            .onAppear { announcements.uncover(surface) }
+            .onDisappear { announcements.close(surface) }
             .onChange(of: machine) { before, now in
-                guard isVisible else { return }
-                if let spoken = AwayMachine.transition(
-                    from: before?.away, to: now?.away, activeHost: now?.name)
-                {
-                    status = spoken
-                } else if now?.away == nil {
-                    status = nil
-                }
+                guard announcements.isFrontmost(surface) else { return }
+                AwayMachine.transition(
+                    from: before?.away, to: now?.away, activeHost: now?.name)?.post()
             }
-            .announce(status)
     }
 }
 
 private struct OfflineMachinesAnnouncement: ViewModifier {
     let reaches: [MachineReach]
-    @State private var isVisible = false
-    @State private var status: Spoken?
+    @Environment(AnnouncementBus.self) private var announcements
+    @State private var surface = UUID()
+    @State private var outages = MachineOutages([])
 
     func body(content: Content) -> some View {
         content
-            .onAppear { isVisible = true }
-            .onDisappear {
-                isVisible = false
-                status = nil
+            .onAppear {
+                outages = MachineOutages(reaches)
+                announcements.uncover(surface)
             }
-            .onChange(of: reaches) { before, now in
-                guard isVisible else { return }
-                if let spoken = now.offlineSpoken(since: before) {
-                    status = spoken
-                } else if now.allSatisfy(\.isReached), status?.priority == .high {
-                    status = nil
+            .onDisappear { announcements.close(surface) }
+            .onChange(of: reaches) { _, now in
+                let news = outages.heard(now)
+                guard announcements.isFrontmost(surface) else { return }
+                for spoken in news {
+                    spoken.post()
                 }
             }
-            .announce(status)
     }
 }
 
