@@ -8144,13 +8144,8 @@ fn skill_row(
         let dim = Style::new().add_modifier(Modifier::DIM);
         spans.push(Span::styled(sidebar::cut(description, room), dim));
     }
-    let line = Line::from(spans);
-    let (state, ground) = if selected {
-        (moonlight::SelectionState::Focused, BOX_HIGHLIGHT)
-    } else {
-        (moonlight::SelectionState::None, Color::Reset)
-    };
-    moonlight::selection_line(line, state, ground)
+    let state = moonlight::SelectionState::focused_if(selected);
+    moonlight::selection_line(Line::from(spans), state, state.box_ground())
 }
 
 fn search_lines(

@@ -51,6 +51,32 @@ pub enum SelectionState {
 
 impl SelectionState {
     #[must_use]
+    pub const fn focused_if(focused: bool) -> SelectionState {
+        if focused {
+            SelectionState::Focused
+        } else {
+            SelectionState::None
+        }
+    }
+
+    #[must_use]
+    pub const fn pane_ground(self) -> Color {
+        match self {
+            SelectionState::Focused => SELECTION_FOCUSED,
+            SelectionState::Resting => SURFACE,
+            SelectionState::None => Color::Reset,
+        }
+    }
+
+    #[must_use]
+    pub const fn box_ground(self) -> Color {
+        match self {
+            SelectionState::Focused => SELECTION_BOX,
+            SelectionState::Resting | SelectionState::None => Color::Reset,
+        }
+    }
+
+    #[must_use]
     pub const fn marker(self) -> &'static str {
         match self {
             SelectionState::Focused => "▸ ",
@@ -140,20 +166,13 @@ pub fn paint_selection_row(buffer: &mut Buffer, area: Rect, state: SelectionStat
             }
         }
     }
-    let style = state.marker_style(ground);
-    let glyph = match state {
-        SelectionState::Focused => "▸",
-        SelectionState::Resting => "▹",
-        SelectionState::None => " ",
-    };
-    if let Some(cell) = buffer.cell_mut((area.x, area.y)) {
-        cell.set_symbol(glyph).set_style(style);
-    }
-    if area.width >= 2
-        && let Some(cell) = buffer.cell_mut((area.x + 1, area.y))
-    {
-        cell.set_symbol(" ").set_style(style);
-    }
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        state.marker(),
+        usize::from(area.width),
+        state.marker_style(ground),
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -875,6 +894,27 @@ mod tests {
             .set_symbol("│")
             .set_style(Style::new().fg(LIFTED).bg(INK));
         assert_buffer_contrast(&buffer, "lifted stroke on ink");
+    }
+
+    #[test]
+    fn every_selection_marker_fills_the_gutter() {
+        for state in [
+            SelectionState::None,
+            SelectionState::Focused,
+            SelectionState::Resting,
+        ] {
+            assert_eq!(state.marker_span(INK).width(), SELECTION_GUTTER);
+            for width in 0..=3 {
+                let mut buffer = Buffer::with_lines(["abcd"]);
+                paint_selection_row(&mut buffer, Rect::new(0, 0, width, 1), state, INK);
+                let painted = usize::from(width).min(SELECTION_GUTTER);
+                let marker: String = state.marker().chars().take(painted).collect();
+                let expected = Buffer::with_lines([format!("{marker}{}", &"abcd"[painted..])]);
+                for x in 0..4 {
+                    assert_eq!(buffer[(x, 0)].symbol(), expected[(x, 0)].symbol());
+                }
+            }
+        }
     }
 
     #[test]

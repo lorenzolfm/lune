@@ -6438,15 +6438,8 @@ impl Picker {
             if self.picks() {
                 spots.add(lines.len(), 0..width, pick);
             }
-            let (state, ground) = if lit {
-                (moonlight::SelectionState::Focused, menu::BOX_HIGHLIGHT)
-            } else {
-                (
-                    moonlight::SelectionState::None,
-                    ratatui::style::Color::Reset,
-                )
-            };
-            lines.push(moonlight::selection_line(line, state, ground));
+            let state = moonlight::SelectionState::focused_if(lit);
+            lines.push(moonlight::selection_line(line, state, state.box_ground()));
         }
     }
 

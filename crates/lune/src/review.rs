@@ -2908,7 +2908,7 @@ fn draw_search_hint(
 fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, focused: bool) {
     let width = usize::from(area.width);
     let content_width = width.saturating_sub(moonlight::SELECTION_GUTTER);
-    let gutter = u16::try_from(moonlight::SELECTION_GUTTER).unwrap_or(2);
+    let gutter = u16::try_from(moonlight::SELECTION_GUTTER).expect("selection gutter fits u16");
     let content_x = area.x.saturating_add(gutter);
     let content_area_width = area.width.saturating_sub(gutter);
     let tree_focused = focused && viewer.is_tree_focused();
@@ -2918,15 +2918,12 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
             break;
         };
         let active = index == viewer.tree_cursor();
-        let (selection, bg) = if active && tree_focused {
-            (
-                moonlight::SelectionState::Focused,
-                moonlight::SELECTION_FOCUSED,
-            )
+        let selection = if active && tree_focused {
+            moonlight::SelectionState::Focused
         } else if active {
-            (moonlight::SelectionState::Resting, moonlight::SURFACE)
+            moonlight::SelectionState::Resting
         } else {
-            (moonlight::SelectionState::None, Color::Reset)
+            moonlight::SelectionState::None
         };
         let indent = " ".repeat((entry.depth * 2).min(content_width / 2));
         let line = match &entry.node {
@@ -2993,7 +2990,12 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
         if content_area_width > 0 {
             buffer.set_line(content_x, y, &line, content_area_width);
         }
-        moonlight::paint_selection_row(buffer, Rect::new(area.x, y, area.width, 1), selection, bg);
+        moonlight::paint_selection_row(
+            buffer,
+            Rect::new(area.x, y, area.width, 1),
+            selection,
+            selection.pane_ground(),
+        );
     }
 }
 
@@ -3325,19 +3327,12 @@ fn draw_split_single_row(
     };
     match row {
         SplitLine::FileHeader { file } => {
-            let state = if is_cursor {
-                moonlight::SelectionState::Focused
-            } else if row_index == viewer.cursor() {
-                moonlight::SelectionState::Resting
-            } else {
-                moonlight::SelectionState::None
-            };
             draw_file_banner(
                 buffer,
                 Rect::new(area.x, y, area.width, 1),
                 viewer,
                 *file,
-                state,
+                header_state(viewer, row_index, is_cursor),
             );
         }
         SplitLine::BinaryNotice { .. } => {
@@ -3416,13 +3411,6 @@ fn draw_unified_single_row(
     let Some(row) = viewer.unified().rows.get(row_index) else {
         return;
     };
-    let header_state = if is_cursor {
-        moonlight::SelectionState::Focused
-    } else if row_index == viewer.cursor() {
-        moonlight::SelectionState::Resting
-    } else {
-        moonlight::SelectionState::None
-    };
     let row_mark = crate::indicators::DiffRowMark::of(is_cursor, is_selected);
     let prefix_width = LINE_NUMBER_COLS + 1 + LINE_NUMBER_COLS + 3;
     let (old_text, new_text, marker, marker_fg, base_bg, emphasis_bg, text, syntax, emphasis) =
@@ -3433,16 +3421,13 @@ fn draw_unified_single_row(
                     Rect::new(area.x, y, area.width, 1),
                     viewer,
                     *file,
-                    header_state,
+                    header_state(viewer, row_index, is_cursor),
                 );
                 return;
             }
             UnifiedRow::HunkHeader { text, .. } => {
-                let bg = if header_state == moonlight::SelectionState::Focused {
-                    moonlight::SELECTION_FOCUSED
-                } else {
-                    moonlight::SURFACE
-                };
+                let state = header_state(viewer, row_index, is_cursor);
+                let bg = header_ground(state);
                 fill_row(
                     buffer,
                     Rect::new(area.x, y, area.width, 1),
@@ -3454,7 +3439,7 @@ fn draw_unified_single_row(
                 );
                 let line = moonlight::selection_line(
                     Line::from(Span::styled(shown, Style::new().fg(moonlight::CYAN).bg(bg))),
-                    header_state,
+                    state,
                     bg,
                 );
                 buffer.set_line(area.x, y, &line, area.width);
@@ -4060,6 +4045,23 @@ fn draw_unified(buffer: &mut Buffer, area: Rect, viewer: &Viewer, focused: bool)
     }
 }
 
+fn header_state(viewer: &Viewer, row_index: usize, is_cursor: bool) -> moonlight::SelectionState {
+    if is_cursor {
+        moonlight::SelectionState::Focused
+    } else if row_index == viewer.cursor() {
+        moonlight::SelectionState::Resting
+    } else {
+        moonlight::SelectionState::None
+    }
+}
+
+const fn header_ground(state: moonlight::SelectionState) -> Color {
+    match state {
+        moonlight::SelectionState::Focused => moonlight::SELECTION_FOCUSED,
+        moonlight::SelectionState::Resting | moonlight::SelectionState::None => moonlight::SURFACE,
+    }
+}
+
 fn draw_file_banner(
     buffer: &mut Buffer,
     area: Rect,
@@ -4072,11 +4074,7 @@ fn draw_file_banner(
         "banner file index in bounds"
     );
     let file = &viewer.patch().files[file_index];
-    let bg = if state == moonlight::SelectionState::Focused {
-        moonlight::SELECTION_FOCUSED
-    } else {
-        moonlight::SURFACE
-    };
+    let bg = header_ground(state);
     fill_row(buffer, area, Style::new().bg(bg));
     let seen = viewer.is_viewed(file_index);
     let badge = if seen { "✓" } else { file.status().badge() };

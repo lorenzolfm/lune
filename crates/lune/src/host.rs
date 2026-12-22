@@ -63,7 +63,7 @@ use luned::{Destination, Direction, Growth, Towards};
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
@@ -1622,37 +1622,29 @@ impl CommentTargetPicker {
                 .take(body_room)
             {
                 let active = idx == self.cursor;
-                let bg = if active {
-                    moonlight::LIFTED
-                } else {
-                    Color::Reset
-                };
-                let marker = if active { " ▸ " } else { "   " };
+                let state = moonlight::SelectionState::focused_if(active);
                 let label_style = Style::new()
                     .fg(if active {
                         moonlight::CYAN
                     } else {
                         moonlight::BLUE
                     })
-                    .bg(bg)
                     .add_modifier(if active {
                         Modifier::BOLD
                     } else {
                         Modifier::empty()
                     });
-                let status_style = Style::new()
-                    .fg(if target.send_warning().is_some() {
-                        moonlight::YELLOW
-                    } else {
-                        moonlight::MUTE
-                    })
-                    .bg(bg);
+                let status_style = Style::new().fg(if target.send_warning().is_some() {
+                    moonlight::YELLOW
+                } else {
+                    moonlight::MUTE
+                });
                 let status_text = format!("  {}", sidebar::status_label(&target.status));
-                lines.push(Line::from(vec![
-                    Span::styled(marker, Style::new().fg(moonlight::CYAN).bg(bg)),
+                let line = Line::from(vec![
                     Span::styled(labels[idx].clone(), label_style),
                     Span::styled(status_text, status_style),
-                ]));
+                ]);
+                lines.push(moonlight::selection_line(line, state, state.box_ground()));
             }
         }
         lines.extend(footer);

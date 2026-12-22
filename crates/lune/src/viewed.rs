@@ -2968,7 +2968,7 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
             .add_modifier(Modifier::BOLD)
     } else {
         let background = match layout {
-            PhoneOverlayLayout::Card { .. } => menu::BOX_HIGHLIGHT,
+            PhoneOverlayLayout::Card { .. } => moonlight::SURFACE,
             PhoneOverlayLayout::Compact { .. } => moonlight::LIFTED,
         };
         moonlight::on(moonlight::TEXT, background)
@@ -7474,6 +7474,13 @@ diff --git a/src/lib.rs b/src/lib.rs
             buffer[(button.x, button.y)].bg,
             buffer[(button.x - 1, button.y)].bg
         );
+        for mine in [false, true] {
+            let mut buffer = Buffer::empty(area);
+            draw_phone_overlay(&mut buffer, area, Size::of(30, 15).unwrap(), mine);
+            moonlight::Look::Colourless.recolour(&mut buffer);
+            let button_cell = &buffer[(button.x, button.y)];
+            assert_eq!(button_cell.modifier.contains(Modifier::REVERSED), mine);
+        }
     }
 
     #[test]

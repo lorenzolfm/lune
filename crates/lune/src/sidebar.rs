@@ -230,7 +230,6 @@ pub const NAME: Color = moonlight::TEXT;
 pub const TAG: Color = moonlight::YELLOW;
 pub const ERROR: Color = moonlight::RED;
 pub const LIT: Color = moonlight::SELECTION_FOCUSED;
-const RESTING: Color = moonlight::SURFACE;
 
 const MARK: usize = 1;
 
@@ -12893,12 +12892,9 @@ impl SidebarState {
         };
         let lifted = landing.is_some();
         let lit = match (&landing, highlight) {
-            (Some((_, lifted)), _) => Some((
-                lifted.clone(),
-                None,
-                moonlight::SelectionState::Focused,
-                LIT,
-            )),
+            (Some((_, lifted)), _) => {
+                Some((lifted.clone(), None, moonlight::SelectionState::Focused))
+            }
             (None, Highlight::Lit(at)) => {
                 let held = self.selected().map(|(spans, held)| {
                     let rows = spans.rows();
@@ -12906,13 +12902,12 @@ impl SidebarState {
                 });
                 let one = at.map(|at| (at..at + 1, self.home_row(at)));
                 held.or(one)
-                    .map(|(rows, home)| (rows, home, moonlight::SelectionState::Focused, LIT))
+                    .map(|(rows, home)| (rows, home, moonlight::SelectionState::Focused))
             }
             (None, Highlight::Resting(at)) => Some((
                 at..at + 1,
                 self.home_row(at),
                 moonlight::SelectionState::Resting,
-                RESTING,
             )),
             (None, Highlight::Off) => None,
         };
@@ -12953,10 +12948,10 @@ impl SidebarState {
             .as_ref()
             .and_then(|_| self.sheet_viewport(width, room, wall))
         {
-            let (state, background) = if self.keys.held() {
-                (moonlight::SelectionState::Focused, LIT)
+            let state = if self.keys.held() {
+                moonlight::SelectionState::Focused
             } else {
-                (moonlight::SelectionState::Resting, RESTING)
+                moonlight::SelectionState::Resting
             };
             let filled = width.saturating_sub(TRAILING + moonlight::SELECTION_GUTTER);
             let mut active_line = None;
@@ -12986,7 +12981,7 @@ impl SidebarState {
                     } else {
                         moonlight::SelectionState::None
                     };
-                    moonlight::selection_line(drawn_line, line_state, background)
+                    moonlight::selection_line(drawn_line, line_state, state.pane_ground())
                 })
                 .collect();
             let marks = sheet
@@ -13035,14 +13030,13 @@ impl SidebarState {
                 if first >= shown.end {
                     continue;
                 }
-                let lights = |(rows, home, _, _): &&(
+                let lights = |(rows, home, _): &&(
                     Range<usize>,
                     Option<usize>,
                     moonlight::SelectionState,
-                    Color,
                 )| { rows.contains(&at) || *home == Some(at) };
                 let on = lit.as_ref().filter(lights);
-                let selected = on.is_some_and(|(rows, _, _, _)| rows.contains(&at));
+                let selected = on.is_some_and(|(rows, _, _)| rows.contains(&at));
                 let row_flash = self.flash().map(|session| match FlashRow::of(row) {
                     Some(flash_row) => session.row_lookup(&flash_row.id()),
                     None => flash::RowLookup::Dimmed,
@@ -13093,13 +13087,13 @@ impl SidebarState {
                         active_line = Some(HEADER + drawn.len());
                     }
                     let (line_state, ground) = match on {
-                        Some((_, _, state, background)) => (
+                        Some((_, _, state)) => (
                             if selected && row_offset == 0 {
                                 *state
                             } else {
                                 moonlight::SelectionState::None
                             },
-                            *background,
+                            state.pane_ground(),
                         ),
                         None => (moonlight::SelectionState::None, Color::Reset),
                     };
@@ -16224,7 +16218,11 @@ mod tests {
             now.system,
         );
         sidebar.draw_rows(&mut buffer, area, now.system);
-        let lit: &[Color] = if focused { &[LIT, RESTING] } else { &[RESTING] };
+        let lit: &[Color] = if focused {
+            &[LIT, moonlight::SURFACE]
+        } else {
+            &[moonlight::SURFACE]
+        };
         in_moonlight(&buffer, &[&[Color::Reset], lit].concat());
         buffer
     }
@@ -26252,7 +26250,7 @@ mod tests {
         let buffer = drawn(&mut sidebar, true, area.width, area.height);
         assert_eq!(buffer[(1, 14)].bg, LIT);
         assert_ne!(buffer[(1, 13)].bg, LIT);
-        assert_ne!(buffer[(1, 13)].bg, RESTING);
+        assert_ne!(buffer[(1, 13)].bg, moonlight::SURFACE);
         type_in(&mut sidebar, "k");
         assert_eq!(sidebar.lit_spot(), Some(&nixos_view));
 
