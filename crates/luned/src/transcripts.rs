@@ -292,28 +292,14 @@ pub(crate) struct ExtractedLine {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExtractMode {
-    Search,
-    Metadata {
-        need_cwd: bool,
-        need_title: bool,
-        need_first_prompt: bool,
-        need_latest_reply: bool,
-    },
+pub(crate) enum LineField {
+    Title,
+    Cwd,
+    UserText,
+    AssistantText,
 }
 
-pub(crate) fn extract_line(
-    harness: TranscriptHarness,
-    mode: ExtractMode,
-    line: &str,
-) -> ExtractedLine {
-    if !line_might_matter(harness, mode, line) {
-        return ExtractedLine::default();
-    }
-    extract_line_parsed(harness, line)
-}
-
-pub(crate) fn extract_line_parsed(harness: TranscriptHarness, line: &str) -> ExtractedLine {
+pub(crate) fn extract_line(harness: TranscriptHarness, line: &str) -> ExtractedLine {
     let Ok(record) = serde_json::from_str::<Value>(line) else {
         return ExtractedLine::default();
     };
@@ -328,79 +314,37 @@ pub(crate) fn extract_line_parsed(harness: TranscriptHarness, line: &str) -> Ext
     }
 }
 
-pub(crate) fn line_might_matter(harness: TranscriptHarness, mode: ExtractMode, line: &str) -> bool {
-    match (harness, mode) {
-        (TranscriptHarness::Claude, ExtractMode::Search) => {
-            has_json_str_field(line, r#""type""#, r#""user""#)
-                || has_json_str_field(line, r#""type""#, r#""assistant""#)
+pub(crate) fn line_might_say(harness: TranscriptHarness, field: LineField, line: &str) -> bool {
+    let of_type = |value| has_json_str_field(line, r#""type""#, value);
+    let of_role = |value| has_json_str_field(line, r#""role""#, value);
+    match (harness, field) {
+        (TranscriptHarness::Claude, LineField::Title) => of_type(r#""ai-title""#),
+        (TranscriptHarness::Claude, LineField::Cwd) => has_json_key(line, r#""cwd""#),
+        (TranscriptHarness::Claude, LineField::UserText) => of_type(r#""user""#),
+        (TranscriptHarness::Claude, LineField::AssistantText) => of_type(r#""assistant""#),
+        (TranscriptHarness::Antigravity, LineField::UserText) => of_type(r#""USER_INPUT""#),
+        (TranscriptHarness::Antigravity, LineField::AssistantText) => {
+            of_type(r#""PLANNER_RESPONSE""#)
         }
-        (
-            TranscriptHarness::Claude,
-            ExtractMode::Metadata {
-                need_cwd,
-                need_title,
-                need_first_prompt,
-                need_latest_reply,
-            },
-        ) => {
-            (need_cwd && has_json_key(line, r#""cwd""#))
-                || (need_title && has_json_str_field(line, r#""type""#, r#""ai-title""#))
-                || (need_first_prompt && has_json_str_field(line, r#""type""#, r#""user""#))
-                || (need_latest_reply && has_json_str_field(line, r#""type""#, r#""assistant""#))
+        (TranscriptHarness::Pi, LineField::Cwd) => of_type(r#""session""#),
+        (TranscriptHarness::Codex, LineField::Cwd) => of_type(r#""session_meta""#),
+        (TranscriptHarness::Pi | TranscriptHarness::Codex, LineField::UserText) => {
+            of_role(r#""user""#)
         }
-        (TranscriptHarness::Antigravity, ExtractMode::Search) => {
-            has_json_str_field(line, r#""type""#, r#""USER_INPUT""#)
-                || has_json_str_field(line, r#""type""#, r#""PLANNER_RESPONSE""#)
+        (TranscriptHarness::Pi, LineField::AssistantText) => of_role(r#""assistant""#),
+        (TranscriptHarness::Codex, LineField::AssistantText) => {
+            of_role(r#""assistant""#) || of_type(r#""task_complete""#)
         }
-        (
-            TranscriptHarness::Antigravity,
-            ExtractMode::Metadata {
-                need_first_prompt,
-                need_latest_reply,
-                ..
-            },
-        ) => {
-            (need_first_prompt && has_json_str_field(line, r#""type""#, r#""USER_INPUT""#))
-                || (need_latest_reply
-                    && has_json_str_field(line, r#""type""#, r#""PLANNER_RESPONSE""#))
-        }
-        (TranscriptHarness::Pi, ExtractMode::Search) => {
-            has_json_str_field(line, r#""role""#, r#""user""#)
-                || has_json_str_field(line, r#""role""#, r#""assistant""#)
-        }
-        (
-            TranscriptHarness::Pi,
-            ExtractMode::Metadata {
-                need_cwd,
-                need_first_prompt,
-                need_latest_reply,
-                ..
-            },
-        ) => {
-            (need_cwd && has_json_str_field(line, r#""type""#, r#""session""#))
-                || (need_first_prompt && has_json_str_field(line, r#""role""#, r#""user""#))
-                || (need_latest_reply && has_json_str_field(line, r#""role""#, r#""assistant""#))
-        }
-        (TranscriptHarness::Codex, ExtractMode::Search) => {
-            has_json_str_field(line, r#""role""#, r#""user""#)
-                || has_json_str_field(line, r#""role""#, r#""assistant""#)
-                || has_json_str_field(line, r#""type""#, r#""task_complete""#)
-        }
-        (
-            TranscriptHarness::Codex,
-            ExtractMode::Metadata {
-                need_cwd,
-                need_first_prompt,
-                need_latest_reply,
-                ..
-            },
-        ) => {
-            (need_cwd && has_json_str_field(line, r#""type""#, r#""session_meta""#))
-                || (need_first_prompt && has_json_str_field(line, r#""role""#, r#""user""#))
-                || (need_latest_reply
-                    && (has_json_str_field(line, r#""role""#, r#""assistant""#)
-                        || has_json_str_field(line, r#""type""#, r#""task_complete""#)))
-        }
+        (TranscriptHarness::Antigravity, LineField::Title | LineField::Cwd)
+        | (TranscriptHarness::Pi | TranscriptHarness::Codex, LineField::Title) => false,
+    }
+}
+
+pub(crate) fn extraction_rewrites(harness: TranscriptHarness, raw: &str) -> bool {
+    match harness {
+        TranscriptHarness::Claude => raw.contains("pasted_content"),
+        TranscriptHarness::Pi => raw.contains("<skill name="),
+        TranscriptHarness::Antigravity | TranscriptHarness::Codex => false,
     }
 }
 

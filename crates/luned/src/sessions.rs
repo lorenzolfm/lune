@@ -13,8 +13,8 @@ use prost_types::Timestamp;
 use crate::api;
 use crate::log;
 use crate::transcripts::{
-    AgyWorkspaces, ExtractMode, Folders, SessionFile, SessionId, TITLE_CHARS, TranscriptHarness,
-    extract_line, extract_line_parsed, line_might_matter, one_line,
+    AgyWorkspaces, Folders, LineField, SessionFile, SessionId, TITLE_CHARS, TranscriptHarness,
+    extract_line, extraction_rewrites, line_might_say, one_line,
 };
 
 pub const SESSIONS_LIMIT_DEFAULT: u32 = 50;
@@ -810,7 +810,7 @@ fn read_tail(path: &Path, bytes_max: u64) -> io::Result<Tail> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let start = file_len.saturating_sub(bytes_max);
-    let to_read = usize::try_from((file_len - start).min(bytes_max)).unwrap_or(0);
+    let to_read = usize::try_from(file_len - start).expect("a tail's length is a usize");
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::with_capacity(to_read);
     file.take(bytes_max).read_to_end(&mut bytes)?;
@@ -824,10 +824,7 @@ fn read_tail(path: &Path, bytes_max: u64) -> io::Result<Tail> {
         };
         String::from_utf8_lossy(whole).into_owned()
     } else {
-        match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-        }
+        text_of(bytes)
     };
     Ok(Tail {
         text,
@@ -839,13 +836,15 @@ fn read_tail(path: &Path, bytes_max: u64) -> io::Result<Tail> {
 fn read_head(path: &Path, bytes_max: u64) -> io::Result<String> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let to_read = usize::try_from(file_len.min(bytes_max)).unwrap_or(0);
+    let to_read = usize::try_from(file_len.min(bytes_max)).expect("a head's length is a usize");
     let mut bytes = Vec::with_capacity(to_read);
     file.take(bytes_max).read_to_end(&mut bytes)?;
-    Ok(match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    })
+    Ok(text_of(bytes))
+}
+
+fn text_of(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 fn extract_file_metadata(file: &SessionFile) -> io::Result<SessionMeta> {
@@ -868,18 +867,17 @@ fn extract_file_metadata(file: &SessionFile) -> io::Result<SessionMeta> {
         if !need_cwd && !need_first_prompt {
             break;
         }
-        let mode = ExtractMode::Metadata {
-            need_cwd,
-            need_title: false,
-            need_first_prompt,
-            need_latest_reply: false,
-        };
-        let extracted = extract_line(file.harness, mode, line);
+        let might_say = |field| line_might_say(file.harness, field, line);
+        if !(need_cwd && might_say(LineField::Cwd)
+            || need_first_prompt && might_say(LineField::UserText))
+        {
+            continue;
+        }
+        let extracted = extract_line(file.harness, line);
         cwd = cwd.or(extracted.cwd);
         if first_prompt.is_none() {
             first_prompt = extracted
                 .user_text
-                .filter(|prompt| has_visible_plain_char(prompt))
                 .and_then(|prompt| plain_line(&prompt, PROMPT_CHARS_MAX));
         }
     }
@@ -890,13 +888,13 @@ fn extract_file_metadata(file: &SessionFile) -> io::Result<SessionMeta> {
         if !need_title && !need_latest_reply {
             break;
         }
-        let mode = ExtractMode::Metadata {
-            need_cwd: false,
-            need_title,
-            need_first_prompt: false,
-            need_latest_reply,
-        };
-        let extracted = extract_line(file.harness, mode, line);
+        let might_say = |field| line_might_say(file.harness, field, line);
+        if !(need_title && might_say(LineField::Title)
+            || need_latest_reply && might_say(LineField::AssistantText))
+        {
+            continue;
+        }
+        let extracted = extract_line(file.harness, line);
         if title.is_none() {
             title = extracted.title;
         }
@@ -922,16 +920,14 @@ struct AsciiNeedle<'a> {
 
 impl<'a> AsciiNeedle<'a> {
     fn new(needle_lower: &'a [u8]) -> Self {
+        assert!(!needle_lower.is_empty(), "a needle holds at least one byte");
+        assert!(needle_lower.is_ascii(), "a needle folds case as ASCII does");
         let len = needle_lower.len();
-        let mut skip = [len.max(1); 256];
-        if let Some((_, init)) = needle_lower.split_last() {
-            for (index, &byte) in init.iter().enumerate() {
-                let step = len - 1 - index;
-                skip[usize::from(byte)] = step;
-                if byte.is_ascii_lowercase() {
-                    skip[usize::from(byte.to_ascii_uppercase())] = step;
-                }
-            }
+        let mut skip = [len; 256];
+        for (index, &byte) in needle_lower[..len - 1].iter().enumerate() {
+            let step = len - 1 - index;
+            skip[usize::from(byte)] = step;
+            skip[usize::from(byte.to_ascii_uppercase())] = step;
         }
         Self {
             bytes: needle_lower,
@@ -941,9 +937,6 @@ impl<'a> AsciiNeedle<'a> {
 
     fn matches(&self, haystack: &[u8]) -> bool {
         let len = self.bytes.len();
-        if len == 0 {
-            return true;
-        }
         if len > haystack.len() {
             return false;
         }
@@ -999,22 +992,23 @@ impl<'a> QueryPrefilter<'a> {
         {
             return true;
         }
-        contains_unicode_escape(text)
-            || (harness == TranscriptHarness::Claude && text.contains("<pasted_content"))
+        decoding_changes_ascii(text) || extraction_rewrites(harness, text)
     }
 }
 
-fn contains_unicode_escape(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while let Some(rel) = text[pos..].find('\\') {
-        let at = pos + rel;
-        if bytes.get(at + 1) == Some(&b'u') {
-            return true;
-        }
-        pos = at + 1;
-    }
-    false
+fn decoding_changes_ascii(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes
+        .iter()
+        .zip(bytes.iter().skip(1))
+        .fold(false, |changes, (&byte, &next)| {
+            let escape = (byte == b'\\') & ((next == b'u') | (next == b'b'));
+            let delete = byte == 0x7f;
+            let c1_control = (byte == 0xc2) & (next < 0xa0);
+            let dotted_capital_i = (byte == 0xc4) & (next == 0xb0);
+            let kelvin_sign = (byte == 0x84) & (next == 0xaa);
+            changes | escape | delete | c1_control | dotted_capital_i | kelvin_sign
+        })
 }
 
 fn is_safe_ascii_term(term: &str) -> bool {
@@ -1090,13 +1084,15 @@ fn search_tail(
     let mut tally = Tally::new(query);
     if prefilter.might_match(harness, &tail.text) {
         for line in tail.text.lines() {
-            if !line_might_matter(harness, ExtractMode::Search, line) {
+            if !line_might_say(harness, LineField::UserText, line)
+                && !line_might_say(harness, LineField::AssistantText, line)
+            {
                 continue;
             }
             if !prefilter.might_match(harness, line) {
                 continue;
             }
-            let extracted = extract_line_parsed(harness, line);
+            let extracted = extract_line(harness, line);
             for text in [extracted.user_text, extracted.assistant_text]
                 .into_iter()
                 .flatten()
@@ -1966,6 +1962,56 @@ mod tests {
         let matched = page.sessions[0].matched.as_ref().unwrap();
         assert_eq!(matched.count.get(), 1);
         assert!(matched.snippet.contains("foobarbaz"));
+    }
+
+    #[test]
+    fn search_finds_ascii_words_that_only_decoding_or_folding_spells() {
+        let said = [
+            ("back\u{8}space", "backspace"),
+            ("dele\u{7f}ted", "deleted"),
+            ("next\u{9f}door", "nextdoor"),
+            ("300 \u{212a}elvin", "kelvin"),
+            ("\u{130}", "i"),
+            ("open</pasted_content>ended", "openended"),
+        ];
+        for (text, query) in said {
+            let (dir, folders) = temp_folders();
+            write_lines(&claude_file(&dir, 1), &[claude_user("/w", text)]);
+            let page = SessionIndex::new().search_sessions(
+                &folders,
+                &ProjectContext::default(),
+                &searching(query),
+            );
+            assert_eq!(page.sessions.len(), 1, "{query} is in {text:?}");
+        }
+    }
+
+    #[test]
+    fn every_character_that_lowercases_into_ascii_skips_the_prefilter() {
+        for ch in ('\u{80}'..=char::MAX).filter(|ch| ch.to_lowercase().any(|low| low.is_ascii())) {
+            assert!(decoding_changes_ascii(&format!("{ch}.")), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn search_finds_a_pi_skill_as_you_typed_it() {
+        let (dir, folders) = temp_folders();
+        let prompt = "<skill name=\"fold-check\" location=\"/s/SKILL.md\">\nRead.\n</skill>";
+        write_lines(
+            &dir.path()
+                .join("pi/sessions/proj")
+                .join("20261219_cccccccc-3333-4333-8333-333333333333.jsonl"),
+            &[
+                json!({"type": "message", "message": {"role": "user", "content": prompt}})
+                    .to_string(),
+            ],
+        );
+        let page = SessionIndex::new().search_sessions(
+            &folders,
+            &ProjectContext::default(),
+            &searching("skill:fold-check"),
+        );
+        assert_eq!(page.sessions.len(), 1);
     }
 
     #[test]
