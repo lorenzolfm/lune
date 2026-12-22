@@ -1,21 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
-};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::projects::{Dir, PROJECTS_MAX, WORKTREES_MAX};
 use lune_protocol::github::GitHubOwner;
 use serde_json::{Map, Value};
 
+use crate::fs_atomic::{
+    FileLock, FileStamp, atomic_write, atomic_write_if, file_stamp_of, read_bounded,
+    read_bounded_file, try_file_stamp,
+};
 use crate::{agy, github, links, log, state};
 
 const CLAUDE_CONFIG_FILE: &str = ".claude.json";
@@ -60,7 +61,6 @@ const GH_LOGIN_CACHE_TTL: Duration = Duration::from_secs(300);
 
 const GH_LOGIN_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static AGY_MUTEX: Mutex<()> = Mutex::new(());
 static CLAUDE_MUTEX: Mutex<()> = Mutex::new(());
 static SSH_HOST_CACHE: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
@@ -1465,31 +1465,6 @@ fn read_mcp_server_names(path: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    ino: u64,
-    len: u64,
-    mode: u32,
-    modified: Option<SystemTime>,
-}
-
-fn file_stamp_of(meta: &Metadata) -> FileStamp {
-    FileStamp {
-        ino: meta.ino(),
-        len: meta.len(),
-        mode: meta.permissions().mode() & 0o777,
-        modified: meta.modified().ok(),
-    }
-}
-
-fn file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
-    match fs::metadata(path) {
-        Ok(meta) => Ok(Some(file_stamp_of(&meta))),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn resolve_target(path: &Path) -> io::Result<PathBuf> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path),
@@ -1515,8 +1490,9 @@ fn edit_json_object(
         let mut text = serde_json::to_string_pretty(&map)?;
         text.push('\n');
         let wrote = atomic_write_if(&target, text.as_bytes(), mode, || {
-            Ok(file_stamp(&target)? == stamp)
-        })?;
+            Ok(try_file_stamp(&target)? == stamp)
+        })?
+        .is_some();
         if wrote {
             return Ok(());
         }
@@ -1561,77 +1537,6 @@ fn read_json_object(
     Ok((map, Some(stamp), mode))
 }
 
-fn read_bounded_file(file: File, bytes_max: u64) -> io::Result<Vec<u8>> {
-    assert!(bytes_max > 0);
-    let mut bytes = Vec::new();
-    file.take(bytes_max + 1).read_to_end(&mut bytes)?;
-    let len = u64::try_from(bytes.len()).expect("bounded read fits in u64");
-    if len <= bytes_max {
-        Ok(bytes)
-    } else {
-        Err(io::Error::new(
-            ErrorKind::FileTooLarge,
-            format!("it holds more than {bytes_max} bytes"),
-        ))
-    }
-}
-
-fn read_bounded(path: &Path, bytes_max: u64) -> io::Result<Vec<u8>> {
-    read_bounded_file(File::open(path)?, bytes_max)
-}
-
-fn atomic_write_if(
-    path: &Path,
-    bytes: &[u8],
-    mode: u32,
-    holds: impl FnOnce() -> io::Result<bool>,
-) -> io::Result<bool> {
-    assert_eq!(mode & !0o777, 0);
-    let dir = path.parent().ok_or_else(|| {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("{}: atomic write target has no parent", path.display()),
-        )
-    })?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "{}: atomic write target has no UTF-8 file name",
-                    path.display()
-                ),
-            )
-        })?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let new = dir.join(format!(".{file_name}.{}.{seq}.new", std::process::id()));
-    let write_and_rename = || -> io::Result<bool> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&new)?;
-        file.write_all(bytes)?;
-        file.set_permissions(Permissions::from_mode(mode))?;
-        drop(file);
-        if !holds()? {
-            return Ok(false);
-        }
-        fs::rename(&new, path)?;
-        Ok(true)
-    };
-    let written = write_and_rename();
-    if !matches!(written, Ok(true))
-        && let Err(error) = fs::remove_file(&new)
-        && error.kind() != ErrorKind::NotFound
-    {
-        log::say(&format!("{}: {error}", new.display()));
-    }
-    written
-}
-
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
@@ -1667,34 +1572,14 @@ fn write_marker(path: &Path, done: &BTreeSet<TrustHarness>) -> io::Result<()> {
         text.push_str(harness.marker_name());
         text.push('\n');
     }
-    let wrote = atomic_write_if(path, text.as_bytes(), 0o600, || Ok(true))?;
-    assert!(wrote, "unconditional atomic_write_if always writes");
+    atomic_write(path, text.as_bytes(), 0o600)?;
     Ok(())
-}
-
-struct FileLock(File);
-
-impl FileLock {
-    fn acquire(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        file.lock()?;
-        Ok(FileLock(file))
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Arc;
     use std::thread;
 

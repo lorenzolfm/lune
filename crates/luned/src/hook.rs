@@ -1,16 +1,16 @@
 use std::collections::{HashMap, hash_map::Entry};
-use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
-use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind};
 use std::num::NonZeroU64;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_protocol::telemetry::{ContextWindow, UsedPermille};
 use serde_json::{Map, Value};
 
 use crate::agent::{FILE_BYTES_MAX, named_pid};
+use crate::fs_atomic::{FileStamp, atomic_write, file_stamp_of, read_bounded, read_bounded_file};
 use crate::log;
 use crate::process::{self, AgentId};
 use crate::statuses::SOURCE_AGENTS_MAX;
@@ -83,57 +83,10 @@ const SCRIPT_BYTES_MAX: u64 = 64 * 1024;
 
 pub(crate) const SETTINGS_BYTES_MAX: u64 = 1024 * 1024;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 const _: () = assert!(FILES_MAX > 0);
 const _: () = assert!(SCRIPT_BYTES_MAX <= SETTINGS_BYTES_MAX);
 const _: () = assert!(DATED_LATE.as_secs() > 0);
 const _: () = assert!(TORN.as_secs() > 0);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    pub(crate) ino: u64,
-    pub(crate) len: u64,
-    pub(crate) mode: u32,
-    pub(crate) modified: Option<SystemTime>,
-}
-
-pub(crate) fn file_stamp_of(meta: &Metadata) -> FileStamp {
-    FileStamp {
-        ino: meta.ino(),
-        len: meta.len(),
-        mode: meta.permissions().mode() & 0o777,
-        modified: meta.modified().ok(),
-    }
-}
-
-pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some(file_stamp_of(&meta))
-}
-
-pub(crate) struct FileLock(File);
-
-impl FileLock {
-    pub(crate) fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(FileLock(file))),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
 
 pub(crate) fn temp_file_pid(path: &Path) -> Option<u32> {
     let name = path.file_name()?.to_str()?;
@@ -148,74 +101,10 @@ pub(crate) fn temp_file_pid(path: &Path) -> Option<u32> {
     (pid > 1).then_some(pid)
 }
 
-pub(crate) fn read_bounded_file(file: File, bytes_max: u64) -> io::Result<Vec<u8>> {
-    assert!(bytes_max > 0);
-    let mut bytes = Vec::new();
-    file.take(bytes_max + 1).read_to_end(&mut bytes)?;
-    let len = u64::try_from(bytes.len()).expect("a length under a u64 limit fits a u64");
-    if len <= bytes_max {
-        Ok(bytes)
-    } else {
-        let why = format!("it holds more than {bytes_max} bytes");
-        Err(io::Error::new(ErrorKind::FileTooLarge, why))
-    }
-}
-
-pub(crate) fn read_bounded(path: &Path, bytes_max: u64) -> io::Result<Vec<u8>> {
-    read_bounded_file(File::open(path)?, bytes_max)
-}
-
 pub(crate) fn dated_since(modified: SystemTime, started: SystemTime) -> bool {
     modified
         .checked_add(DATED_LATE)
         .is_none_or(|late| started <= late)
-}
-
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<FileStamp> {
-    let written = atomic_write_if(path, bytes, mode, || Ok(true))?;
-    Ok(written.expect("a write that waits on nothing is made"))
-}
-
-pub(crate) fn atomic_write_if(
-    path: &Path,
-    bytes: &[u8],
-    mode: u32,
-    holds: impl FnOnce() -> io::Result<bool>,
-) -> io::Result<Option<FileStamp>> {
-    assert_eq!(mode & !0o777, 0);
-    let dir = path
-        .parent()
-        .expect("atomic write target has a parent directory");
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("atomic write target has a UTF-8 file name");
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let new = dir.join(format!(".{file_name}.{}.{seq}.new", std::process::id()));
-    let write_and_rename = || -> io::Result<Option<FileStamp>> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&new)?;
-        file.write_all(bytes)?;
-        file.set_permissions(Permissions::from_mode(mode))?;
-        let stamp = file_stamp_of(&file.metadata()?);
-        drop(file);
-        if !holds()? {
-            return Ok(None);
-        }
-        fs::rename(&new, path)?;
-        Ok(Some(stamp))
-    };
-    let written = write_and_rename();
-    if !matches!(written, Ok(Some(_)))
-        && let Err(error) = fs::remove_file(&new)
-        && error.kind() != ErrorKind::NotFound
-    {
-        log::say(&format!("{}: {error}", new.display()));
-    }
-    written
 }
 
 pub(crate) fn write_script(
@@ -818,7 +707,11 @@ pub(crate) fn parse_context(raw: &Value, null_usage_is_zero: bool) -> Option<Con
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use serde_json::json;
+
+    use crate::fs_atomic::file_stamp;
 
     use super::*;
 
