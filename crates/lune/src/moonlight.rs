@@ -3,8 +3,9 @@ use std::env;
 use lune_protocol::moonlight::{self, ColorScheme, Contrast, Hue, Rgb, Theme};
 use luned::theme::Chosen;
 use ratatui::buffer::{Buffer, Cell};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 pub const fn colour_of(Rgb { red, green, blue }: Rgb) -> Color {
     Color::Rgb(red, green, blue)
@@ -35,6 +36,73 @@ pub const CURSOR: Color = colour_of(DARK_TINTS.cursor);
 pub const SELECTED: Color = colour_of(DARK_TINTS.selected);
 pub const FOUND: Color = colour_of(DARK_TINTS.found);
 pub const HEADER: Color = colour_of(DARK_TINTS.header);
+pub const SELECTION_FOCUSED: Color = colour_of(DARK_TINTS.selection_focused);
+pub const SELECTION_BOX: Color = colour_of(DARK_TINTS.selection_box);
+
+pub const SELECTION_GUTTER: usize = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionState {
+    #[default]
+    None,
+    Focused,
+    Resting,
+}
+
+impl SelectionState {
+    #[must_use]
+    pub const fn focused_if(focused: bool) -> SelectionState {
+        if focused {
+            SelectionState::Focused
+        } else {
+            SelectionState::None
+        }
+    }
+
+    #[must_use]
+    pub const fn pane_ground(self) -> Color {
+        match self {
+            SelectionState::Focused => SELECTION_FOCUSED,
+            SelectionState::Resting => SURFACE,
+            SelectionState::None => Color::Reset,
+        }
+    }
+
+    #[must_use]
+    pub const fn box_ground(self) -> Color {
+        match self {
+            SelectionState::Focused => SELECTION_BOX,
+            SelectionState::Resting | SelectionState::None => Color::Reset,
+        }
+    }
+
+    #[must_use]
+    pub const fn marker(self) -> &'static str {
+        match self {
+            SelectionState::Focused => "▸ ",
+            SelectionState::Resting => "▹ ",
+            SelectionState::None => "  ",
+        }
+    }
+
+    #[must_use]
+    pub const fn marker_style(self, ground: Color) -> Style {
+        let style = match self {
+            SelectionState::Focused => Style::new().fg(ACCENT),
+            SelectionState::Resting => Style::new().fg(EDGE),
+            SelectionState::None => Style::new(),
+        };
+        match ground {
+            Color::Reset => style,
+            bg => style.bg(bg),
+        }
+    }
+
+    #[must_use]
+    pub fn marker_span(self, ground: Color) -> Span<'static> {
+        Span::styled(self.marker(), self.marker_style(ground))
+    }
+}
 
 #[must_use]
 pub const fn hue(hue: Hue) -> Color {
@@ -76,6 +144,37 @@ pub fn paint_bg(cell: &mut Cell, ground: Color) {
     cell.set_fg(readable_on(cell.fg, ground));
 }
 
+#[must_use]
+pub fn selection_line(line: Line<'_>, state: SelectionState, ground: Color) -> Line<'_> {
+    let mut line = if ground == Color::Reset {
+        line
+    } else {
+        line_on(line, ground)
+    };
+    line.spans.insert(0, state.marker_span(ground));
+    line
+}
+
+pub fn paint_selection_row(buffer: &mut Buffer, area: Rect, state: SelectionState, ground: Color) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if ground != Color::Reset {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buffer.cell_mut((x, area.y)) {
+                paint_bg(cell, ground);
+            }
+        }
+    }
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        state.marker(),
+        usize::from(area.width),
+        state.marker_style(ground),
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tints {
     deleted: Rgb,
@@ -86,6 +185,8 @@ struct Tints {
     selected: Rgb,
     found: Rgb,
     header: Rgb,
+    selection_focused: Rgb,
+    selection_box: Rgb,
 }
 
 impl Tints {
@@ -98,7 +199,7 @@ impl Tints {
         }
     }
 
-    const fn all(self) -> [Rgb; 8] {
+    const fn all(self) -> [Rgb; 10] {
         [
             self.deleted,
             self.deleted_emphasis,
@@ -108,6 +209,8 @@ impl Tints {
             self.selected,
             self.found,
             self.header,
+            self.selection_focused,
+            self.selection_box,
         ]
     }
 }
@@ -125,6 +228,8 @@ const DARK_TINTS: Tints = Tints {
     selected: rgb(0x3d, 0x35, 0x5c),
     found: rgb(0x59, 0x4b, 0x28),
     header: rgb(0x23, 0x24, 0x34),
+    selection_focused: rgb(0x3a, 0x38, 0x53),
+    selection_box: rgb(0x2c, 0x2b, 0x3d),
 };
 
 const LIGHT_TINTS: Tints = Tints {
@@ -136,6 +241,8 @@ const LIGHT_TINTS: Tints = Tints {
     selected: rgb(0xdc, 0xd5, 0xf1),
     found: rgb(0xf6, 0xe7, 0xb9),
     header: rgb(0xf0, 0xef, 0xf7),
+    selection_focused: rgb(0xe3, 0xdf, 0xf0),
+    selection_box: rgb(0xef, 0xec, 0xf6),
 };
 
 const HIGH_CONTRAST_DARK_TINTS: Tints = Tints {
@@ -147,6 +254,8 @@ const HIGH_CONTRAST_DARK_TINTS: Tints = Tints {
     selected: rgb(0x2e, 0x26, 0x50),
     found: rgb(0x3f, 0x33, 0x10),
     header: rgb(0x15, 0x14, 0x1f),
+    selection_focused: rgb(0x21, 0x20, 0x36),
+    selection_box: rgb(0x16, 0x16, 0x24),
 };
 
 const HIGH_CONTRAST_LIGHT_TINTS: Tints = Tints {
@@ -158,6 +267,8 @@ const HIGH_CONTRAST_LIGHT_TINTS: Tints = Tints {
     selected: rgb(0xe0, 0xda, 0xf4),
     found: rgb(0xfa, 0xed, 0xc4),
     header: rgb(0xf6, 0xf5, 0xfb),
+    selection_focused: rgb(0xea, 0xe7, 0xf5),
+    selection_box: rgb(0xf5, 0xf3, 0xfa),
 };
 
 const TOKENS_LEN: usize = moonlight::ALL.len() + DARK_TINTS.all().len();
@@ -180,8 +291,7 @@ const fn tokens(theme: Theme, tints: Tints) -> [Rgb; TOKENS_LEN] {
 
 const TOKENS: [Rgb; TOKENS_LEN] = tokens(moonlight::DARK, DARK_TINTS);
 
-const REVERSED_GROUNDS: [Rgb; 12] = [
-    moonlight::LIFTED,
+const REVERSED_GROUNDS: [Rgb; 13] = [
     moonlight::TEXT,
     moonlight::RED,
     moonlight::GREEN,
@@ -193,6 +303,8 @@ const REVERSED_GROUNDS: [Rgb; 12] = [
     moonlight::MUTE,
     DARK_TINTS.selected,
     DARK_TINTS.found,
+    DARK_TINTS.selection_focused,
+    DARK_TINTS.selection_box,
 ];
 
 const fn token_at(colour: Rgb) -> Option<usize> {
@@ -382,14 +494,19 @@ fn scheme_of_fgbg(said: &str) -> Option<ColorScheme> {
 }
 
 #[cfg(test)]
-pub fn all() -> [Color; 15] {
-    moonlight::ALL.map(colour_of)
+pub fn all() -> [Color; TOKENS_LEN] {
+    TOKENS.map(colour_of)
+}
+
+#[cfg(test)]
+pub fn all_of(scheme: ColorScheme, contrast: Contrast) -> [Color; TOKENS_LEN] {
+    tokens(Theme::of(scheme, contrast), Tints::of(scheme, contrast)).map(colour_of)
 }
 
 #[cfg(test)]
 fn contrast_min_of(symbol: &str) -> Option<f64> {
     let drawn = symbol.trim();
-    let is_stroke = |ch| matches!(ch, '\u{2500}'..='\u{257F}' | '░' | '▏' | '▕');
+    let is_stroke = |ch| matches!(ch, '\u{2500}'..='\u{257F}' | '░' | '▏' | '▕' | '▸' | '▹');
     let is_block = |ch| matches!(ch, '\u{2580}'..='\u{259F}');
     if drawn.is_empty() {
         None
@@ -520,6 +637,8 @@ mod tests {
             SELECTED,
             FOUND,
             HEADER,
+            SELECTION_FOCUSED,
+            SELECTION_BOX,
         ];
         assert_eq!(named.len(), TOKENS_LEN);
         for look in LOOKS {
@@ -548,7 +667,13 @@ mod tests {
 
         let mut buffer = painted(Style::new().fg(TEXT).bg(LIFTED));
         Look::Colourless.recolour(&mut buffer);
-        assert!(buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+
+        for selection_bg in [SELECTION_FOCUSED, SELECTION_BOX] {
+            let mut buffer = painted(Style::new().fg(TEXT).bg(selection_bg));
+            Look::Colourless.recolour(&mut buffer);
+            assert!(buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+        }
 
         let mut buffer = painted(Style::new().fg(MUTE).bg(RAISED));
         Look::Colourless.recolour(&mut buffer);
@@ -769,5 +894,106 @@ mod tests {
             .set_symbol("│")
             .set_style(Style::new().fg(LIFTED).bg(INK));
         assert_buffer_contrast(&buffer, "lifted stroke on ink");
+    }
+
+    #[test]
+    fn every_selection_marker_fills_the_gutter() {
+        for state in [
+            SelectionState::None,
+            SelectionState::Focused,
+            SelectionState::Resting,
+        ] {
+            assert_eq!(state.marker_span(INK).width(), SELECTION_GUTTER);
+            for width in 0..=3 {
+                let mut buffer = Buffer::with_lines(["abcd"]);
+                paint_selection_row(&mut buffer, Rect::new(0, 0, width, 1), state, INK);
+                let painted = usize::from(width).min(SELECTION_GUTTER);
+                let marker: String = state.marker().chars().take(painted).collect();
+                let expected = Buffer::with_lines([format!("{marker}{}", &"abcd"[painted..])]);
+                for x in 0..4 {
+                    assert_eq!(buffer[(x, 0)].symbol(), expected[(x, 0)].symbol());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selection_markers_meet_non_text_contrast_across_all_themes_and_grounds() {
+        let grounds = [
+            INK,
+            SURFACE,
+            LIFTED,
+            CURSOR,
+            SELECTION_FOCUSED,
+            SELECTION_BOX,
+        ];
+        for ground in grounds {
+            for state in [SelectionState::Focused, SelectionState::Resting] {
+                let line = selection_line(
+                    Line::from(Span::styled("item", Style::new().fg(TEXT))),
+                    state,
+                    ground,
+                );
+                let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 1));
+                buffer.set_line(0, 0, &line, 8);
+                assert_buffer_contrast(&buffer, "selection_line");
+
+                let mut painted_buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+                painted_buf.set_string(2, 0, "item", Style::new().fg(TEXT));
+                paint_selection_row(&mut painted_buf, Rect::new(0, 0, 8, 1), state, ground);
+                assert_buffer_contrast(&painted_buf, "paint_selection_row");
+            }
+        }
+    }
+
+    #[test]
+    fn colourless_reverses_only_focused_selection_rows_not_modal_interiors() {
+        let mut modal = Buffer::empty(Rect::new(0, 0, 12, 2));
+        let unselected = selection_line(
+            Line::from(Span::styled("alpha", Style::new().fg(TEXT))),
+            SelectionState::None,
+            LIFTED,
+        );
+        let focused = selection_line(
+            Line::from(Span::styled("beta", Style::new().fg(TEXT))),
+            SelectionState::Focused,
+            SELECTION_BOX,
+        );
+        modal.set_line(0, 0, &unselected, 12);
+        modal.set_line(0, 1, &focused, 12);
+        Look::Colourless.recolour(&mut modal);
+        assert_eq!(modal[(0, 0)].symbol(), " ");
+        assert!(!modal[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!modal[(2, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(modal[(0, 1)].symbol(), "▸");
+        assert!(modal[(0, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(modal[(2, 1)].modifier.contains(Modifier::REVERSED));
+
+        let mut pane = Buffer::empty(Rect::new(0, 0, 12, 3));
+        let focused_row = selection_line(
+            Line::from(Span::styled("main", Style::new().fg(TEXT))),
+            SelectionState::Focused,
+            SELECTION_FOCUSED,
+        );
+        let resting_row = selection_line(
+            Line::from(Span::styled("work", Style::new().fg(TEXT))),
+            SelectionState::Resting,
+            SURFACE,
+        );
+        let plain_row = selection_line(
+            Line::from(Span::styled("idle", Style::new().fg(TEXT))),
+            SelectionState::None,
+            Color::Reset,
+        );
+        pane.set_line(0, 0, &focused_row, 12);
+        pane.set_line(0, 1, &resting_row, 12);
+        pane.set_line(0, 2, &plain_row, 12);
+        Look::Colourless.recolour(&mut pane);
+        assert_eq!(pane[(0, 0)].symbol(), "▸");
+        assert!(pane[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(pane[(0, 1)].symbol(), "▹");
+        assert!(!pane[(0, 1)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(pane[(0, 2)].symbol(), " ");
+        assert!(!pane[(0, 2)].modifier.contains(Modifier::REVERSED));
     }
 }

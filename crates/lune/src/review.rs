@@ -2907,6 +2907,10 @@ fn draw_search_hint(
 
 fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, focused: bool) {
     let width = usize::from(area.width);
+    let content_width = width.saturating_sub(moonlight::SELECTION_GUTTER);
+    let gutter = u16::try_from(moonlight::SELECTION_GUTTER).expect("selection gutter fits u16");
+    let content_x = area.x.saturating_add(gutter);
+    let content_area_width = area.width.saturating_sub(gutter);
     let tree_focused = focused && viewer.is_tree_focused();
     for (offset, y) in (area.top()..area.bottom()).enumerate() {
         let index = scroll.saturating_add(offset);
@@ -2914,22 +2918,15 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
             break;
         };
         let active = index == viewer.tree_cursor();
-        let bg = if active && tree_focused {
-            moonlight::LIFTED
+        let selection = if active && tree_focused {
+            moonlight::SelectionState::Focused
         } else if active {
-            moonlight::SURFACE
+            moonlight::SelectionState::Resting
         } else {
-            Color::Reset
+            moonlight::SelectionState::None
         };
-        if bg != Color::Reset {
-            fill_row(
-                buffer,
-                Rect::new(area.x, y, area.width, 1),
-                Style::new().bg(bg),
-            );
-        }
-        let indent = " ".repeat((entry.depth * 2).min(width / 2));
-        match &entry.node {
+        let indent = " ".repeat((entry.depth * 2).min(content_width / 2));
+        let line = match &entry.node {
             TreeNode::Dir {
                 name,
                 path,
@@ -2938,27 +2935,18 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
             } => {
                 let stats = format!(" +{added} -{deleted}");
                 let chevron = if viewer.is_folded(path) { "▸" } else { "▾" };
-                let lead = format!(" {indent}{chevron} ");
-                let room = width.saturating_sub(lead.width() + stats.width() + 1);
+                let lead = format!("{indent}{chevron} ");
+                let room = content_width.saturating_sub(lead.width() + stats.width() + 1);
                 let shown = sidebar::cut(name, room);
-                let pad = width.saturating_sub(lead.width() + shown.width() + stats.width());
-                let line = moonlight::line_on(
-                    Line::from(vec![
-                        Span::styled(lead, Style::new().fg(moonlight::MUTE).bg(bg)),
-                        Span::styled(shown, Style::new().fg(moonlight::BLUE).bg(bg)),
-                        Span::styled(" ".repeat(pad), Style::new().bg(bg)),
-                        Span::styled(
-                            format!(" +{added}"),
-                            Style::new().fg(moonlight::GREEN).bg(bg),
-                        ),
-                        Span::styled(
-                            format!(" -{deleted}"),
-                            Style::new().fg(moonlight::RED).bg(bg),
-                        ),
-                    ]),
-                    bg,
-                );
-                buffer.set_line(area.x, y, &line, area.width);
+                let pad =
+                    content_width.saturating_sub(lead.width() + shown.width() + stats.width());
+                Line::from(vec![
+                    Span::styled(lead, Style::new().fg(moonlight::MUTE)),
+                    Span::styled(shown, Style::new().fg(moonlight::BLUE)),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(format!(" +{added}"), Style::new().fg(moonlight::GREEN)),
+                    Span::styled(format!(" -{deleted}"), Style::new().fg(moonlight::RED)),
+                ])
             }
             TreeNode::File {
                 file,
@@ -2980,34 +2968,34 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
                     (status.badge(), color)
                 };
                 let stats = format!(" +{added} -{deleted}");
-                let lead = format!(" {indent}{badge} ");
-                let room = width.saturating_sub(lead.width() + stats.width() + 1);
+                let lead = format!("{indent}{badge} ");
+                let room = content_width.saturating_sub(lead.width() + stats.width() + 1);
                 let shown = sidebar::cut(name, room);
-                let pad = width.saturating_sub(lead.width() + shown.width() + stats.width());
+                let pad =
+                    content_width.saturating_sub(lead.width() + shown.width() + stats.width());
                 let name_fg = if seen {
                     moonlight::MUTE
                 } else {
                     moonlight::TEXT
                 };
-                let line = moonlight::line_on(
-                    Line::from(vec![
-                        Span::styled(lead, Style::new().fg(badge_color).bg(bg)),
-                        Span::styled(shown, Style::new().fg(name_fg).bg(bg)),
-                        Span::styled(" ".repeat(pad), Style::new().bg(bg)),
-                        Span::styled(
-                            format!(" +{added}"),
-                            Style::new().fg(moonlight::GREEN).bg(bg),
-                        ),
-                        Span::styled(
-                            format!(" -{deleted}"),
-                            Style::new().fg(moonlight::RED).bg(bg),
-                        ),
-                    ]),
-                    bg,
-                );
-                buffer.set_line(area.x, y, &line, area.width);
+                Line::from(vec![
+                    Span::styled(lead, Style::new().fg(badge_color)),
+                    Span::styled(shown, Style::new().fg(name_fg)),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(format!(" +{added}"), Style::new().fg(moonlight::GREEN)),
+                    Span::styled(format!(" -{deleted}"), Style::new().fg(moonlight::RED)),
+                ])
             }
+        };
+        if content_area_width > 0 {
+            buffer.set_line(content_x, y, &line, content_area_width);
         }
+        moonlight::paint_selection_row(
+            buffer,
+            Rect::new(area.x, y, area.width, 1),
+            selection,
+            selection.pane_ground(),
+        );
     }
 }
 
@@ -3344,7 +3332,7 @@ fn draw_split_single_row(
                 Rect::new(area.x, y, area.width, 1),
                 viewer,
                 *file,
-                is_cursor,
+                header_state(viewer, row_index, is_cursor),
             );
         }
         SplitLine::BinaryNotice { .. } => {
@@ -3433,29 +3421,28 @@ fn draw_unified_single_row(
                     Rect::new(area.x, y, area.width, 1),
                     viewer,
                     *file,
-                    is_cursor,
+                    header_state(viewer, row_index, is_cursor),
                 );
                 return;
             }
             UnifiedRow::HunkHeader { text, .. } => {
-                let bg = if is_cursor {
-                    moonlight::LIFTED
-                } else {
-                    moonlight::SURFACE
-                };
+                let state = header_state(viewer, row_index, is_cursor);
+                let bg = header_ground(state);
                 fill_row(
                     buffer,
                     Rect::new(area.x, y, area.width, 1),
                     Style::new().bg(bg),
                 );
-                let shown = sidebar::cut(&format!(" {text}"), usize::from(area.width));
-                buffer.set_stringn(
-                    area.x,
-                    y,
-                    &shown,
-                    usize::from(area.width),
-                    Style::new().fg(moonlight::CYAN).bg(bg),
+                let shown = sidebar::cut(
+                    text,
+                    usize::from(area.width).saturating_sub(moonlight::SELECTION_GUTTER),
                 );
+                let line = moonlight::selection_line(
+                    Line::from(Span::styled(shown, Style::new().fg(moonlight::CYAN).bg(bg))),
+                    state,
+                    bg,
+                );
+                buffer.set_line(area.x, y, &line, area.width);
                 return;
             }
             UnifiedRow::BinaryNotice { .. } => {
@@ -4058,23 +4045,36 @@ fn draw_unified(buffer: &mut Buffer, area: Rect, viewer: &Viewer, focused: bool)
     }
 }
 
+fn header_state(viewer: &Viewer, row_index: usize, is_cursor: bool) -> moonlight::SelectionState {
+    if is_cursor {
+        moonlight::SelectionState::Focused
+    } else if row_index == viewer.cursor() {
+        moonlight::SelectionState::Resting
+    } else {
+        moonlight::SelectionState::None
+    }
+}
+
+const fn header_ground(state: moonlight::SelectionState) -> Color {
+    match state {
+        moonlight::SelectionState::Focused => moonlight::SELECTION_FOCUSED,
+        moonlight::SelectionState::Resting | moonlight::SelectionState::None => moonlight::SURFACE,
+    }
+}
+
 fn draw_file_banner(
     buffer: &mut Buffer,
     area: Rect,
     viewer: &Viewer,
     file_index: usize,
-    is_cursor: bool,
+    state: moonlight::SelectionState,
 ) {
     assert!(
         file_index < viewer.patch().files.len(),
         "banner file index in bounds"
     );
     let file = &viewer.patch().files[file_index];
-    let bg = if is_cursor {
-        moonlight::LIFTED
-    } else {
-        moonlight::SURFACE
-    };
+    let bg = header_ground(state);
     fill_row(buffer, area, Style::new().bg(bg));
     let seen = viewer.is_viewed(file_index);
     let badge = if seen { "✓" } else { file.status().badge() };
@@ -4083,30 +4083,34 @@ fn draw_file_banner(
     } else {
         moonlight::YELLOW
     };
-    let line = Line::from(vec![
-        Span::styled(
-            format!(" {badge} "),
-            Style::new()
-                .fg(badge_color)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            file.path().as_str().to_owned(),
-            Style::new()
-                .fg(moonlight::TEXT)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  +{}", file.added),
-            Style::new().fg(moonlight::GREEN).bg(bg),
-        ),
-        Span::styled(
-            format!(" -{}", file.deleted),
-            Style::new().fg(moonlight::RED).bg(bg),
-        ),
-    ]);
+    let line = moonlight::selection_line(
+        Line::from(vec![
+            Span::styled(
+                format!("{badge} "),
+                Style::new()
+                    .fg(badge_color)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                file.path().as_str().to_owned(),
+                Style::new()
+                    .fg(moonlight::TEXT)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  +{}", file.added),
+                Style::new().fg(moonlight::GREEN).bg(bg),
+            ),
+            Span::styled(
+                format!(" -{}", file.deleted),
+                Style::new().fg(moonlight::RED).bg(bg),
+            ),
+        ]),
+        state,
+        bg,
+    );
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
@@ -6571,9 +6575,9 @@ diff --git a/src/sample.rs b/src/sample.rs
         pane.draw(&mut dir_buf, area, true, None);
         assert!(
             dir_buf.content().iter().any(|cell| cell.symbol() == "▾"
-                && cell.bg == moonlight::LIFTED
+                && cell.bg == moonlight::SELECTION_FOCUSED
                 && cell.fg == moonlight::TEXT),
-            "active directory chevron should promote to TEXT on LIFTED"
+            "active directory chevron should promote to TEXT on SELECTION_FOCUSED"
         );
         moonlight::assert_buffer_contrast(&dir_buf, "review active dir tree row");
 
@@ -6582,9 +6586,9 @@ diff --git a/src/sample.rs b/src/sample.rs
         pane.draw(&mut folded_buf, area, true, None);
         assert!(
             folded_buf.content().iter().any(|cell| cell.symbol() == "▸"
-                && cell.bg == moonlight::LIFTED
+                && cell.bg == moonlight::SELECTION_FOCUSED
                 && cell.fg == moonlight::TEXT),
-            "active folded directory chevron should promote to TEXT on LIFTED"
+            "active folded directory chevron should promote to TEXT on SELECTION_FOCUSED"
         );
         moonlight::assert_buffer_contrast(&folded_buf, "review active folded dir tree row");
 
@@ -6597,14 +6601,14 @@ diff --git a/src/sample.rs b/src/sample.rs
             viewed_buf
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "✓" && cell.bg == moonlight::LIFTED),
-            "active viewed file should show check badge on LIFTED"
+                .any(|cell| cell.symbol() == "✓" && cell.bg == moonlight::SELECTION_FOCUSED),
+            "active viewed file should show check badge on SELECTION_FOCUSED"
         );
         assert!(
             viewed_buf.content().iter().any(|cell| cell.symbol() == "l"
-                && cell.bg == moonlight::LIFTED
+                && cell.bg == moonlight::SELECTION_FOCUSED
                 && cell.fg == moonlight::TEXT),
-            "active viewed filename should promote to TEXT on LIFTED"
+            "active viewed filename should promote to TEXT on SELECTION_FOCUSED"
         );
         moonlight::assert_buffer_contrast(&viewed_buf, "review active viewed file tree row");
     }

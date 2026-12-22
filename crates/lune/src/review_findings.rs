@@ -490,20 +490,20 @@ impl CommentDialog {
                     .skip(start)
                     .take(count)
                 {
-                    let marker = if index == *cursor { "▸" } else { " " };
-                    let style = if index == *cursor {
-                        Style::new().fg(ACCENT).bg(moonlight::LIFTED)
-                    } else {
-                        Style::new().fg(moonlight::TEXT)
-                    };
-                    let label = format!(
-                        "{marker} {} · {}",
-                        note.anchor().location_label(),
-                        note.body()
+                    let active = index == *cursor;
+                    let state = moonlight::SelectionState::focused_if(active);
+                    let label = format!("{} · {}", note.anchor().location_label(), note.body());
+                    let label = Span::styled(
+                        sidebar::cut(
+                            &sanitize_display(&label),
+                            room.inner().saturating_sub(moonlight::SELECTION_GUTTER),
+                        ),
+                        Style::new().fg(if active { ACCENT } else { moonlight::TEXT }),
                     );
-                    lines.push(Line::styled(
-                        sidebar::cut(&sanitize_display(&label), room.inner()),
-                        style,
+                    lines.push(moonlight::selection_line(
+                        Line::from(label),
+                        state,
+                        state.box_ground(),
                     ));
                 }
                 let hints: &[(Hint, &str)] = if snapshot.can_undo() {
@@ -2693,12 +2693,8 @@ fn format_draft_ack_row(
     width: usize,
     shortcuts: SingleKeyShortcuts,
 ) -> Line<'static> {
-    let bg = if active {
-        moonlight::LIFTED
-    } else {
-        moonlight::INK
-    };
-    let marker = if active { " ▸ " } else { "   " };
+    let state = moonlight::SelectionState::focused_if(active);
+    let bg = row_bg(active);
     let (badge, badge_color) = if ack.is_posted() {
         ("[✓]", moonlight::GREEN)
     } else {
@@ -2716,7 +2712,6 @@ fn format_draft_ack_row(
         status_badges.push((Cow::Borrowed(" [edited]"), moonlight::CYAN));
     }
     let mut spans = vec![
-        Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
         Span::styled(
             badge,
             Style::new()
@@ -2725,7 +2720,10 @@ fn format_draft_ack_row(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            sidebar::cut(&line, width.saturating_sub(marker.width() + badge.width())),
+            sidebar::cut(
+                &line,
+                width.saturating_sub(moonlight::SELECTION_GUTTER + badge.width()),
+            ),
             Style::new()
                 .fg(if active { ACCENT } else { moonlight::TEXT })
                 .bg(bg)
@@ -2735,12 +2733,12 @@ fn format_draft_ack_row(
     for (text, color) in status_badges {
         spans.push(Span::styled(text, Style::new().fg(color).bg(bg)));
     }
-    Line::from(spans)
+    moonlight::selection_line(Line::from(spans), state, bg)
 }
 
 const fn row_bg(active: bool) -> Color {
     if active {
-        moonlight::LIFTED
+        moonlight::SELECTION_FOCUSED
     } else {
         moonlight::INK
     }
@@ -2776,7 +2774,7 @@ struct SelectableHeaderRow<'a> {
 
 fn format_selectable_header_row(row: SelectableHeaderRow<'_>) -> Line<'static> {
     let bg = row_bg(row.active);
-    let marker = if row.active { " ▸ " } else { "   " };
+    let state = moonlight::SelectionState::focused_if(row.active);
     let (checkbox, check_color) = if row.done {
         ("[✓]", moonlight::GREEN)
     } else if row.picked {
@@ -2789,7 +2787,8 @@ fn format_selectable_header_row(row: SelectableHeaderRow<'_>) -> Line<'static> {
         .iter()
         .map(|(text, _)| text.width())
         .sum();
-    let fixed_width = marker.width() + checkbox.width() + row.loc.width() + badge_width;
+    let fixed_width =
+        moonlight::SELECTION_GUTTER + checkbox.width() + row.loc.width() + badge_width;
     let skill_badge = match row.skill_badge {
         Some(raw_skill) => {
             let skill_room = row.width.saturating_sub(fixed_width);
@@ -2817,7 +2816,6 @@ fn format_selectable_header_row(row: SelectableHeaderRow<'_>) -> Line<'static> {
         moonlight::TEXT
     };
     let mut spans = vec![
-        Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
         Span::styled(
             checkbox,
             moonlight::on(check_color, bg).add_modifier(Modifier::BOLD),
@@ -2845,7 +2843,7 @@ fn format_selectable_header_row(row: SelectableHeaderRow<'_>) -> Line<'static> {
     if !trailing.is_empty() {
         spans.push(Span::styled(trailing, moonlight::on(text_fg, bg)));
     }
-    Line::from(spans)
+    moonlight::selection_line(Line::from(spans), state, bg)
 }
 
 fn format_thread_reply_row(reply: &ThreadReply, active: bool, width: usize) -> Line<'static> {
@@ -3146,12 +3144,7 @@ impl PastReviewsPicker {
                 .take(body_room)
             {
                 let active = idx == self.cursor;
-                let bg = if active {
-                    moonlight::LIFTED
-                } else {
-                    Color::Reset
-                };
-                let marker = if active { " ▸ " } else { "   " };
+                let selection = moonlight::SelectionState::focused_if(active);
                 let pr_label = format!("{}{}", review.pr.repository(), review.pr.number());
                 let sha = short_sha(&review.head_sha);
                 let mode_tag = if review.mode.is_own_pr() { "own" } else { "pr" };
@@ -3172,7 +3165,7 @@ impl PastReviewsPicker {
                     )
                 };
                 let head_part = format!("{pr_label} · {sha} · {mode_tag} · {stats}");
-                let used = marker.width() + head_part.width() + 2;
+                let used = moonlight::SELECTION_GUTTER + head_part.width() + 2;
                 let summary_room = inner.saturating_sub(used);
                 let summary = review
                     .summary
@@ -3184,24 +3177,24 @@ impl PastReviewsPicker {
                     .filter(|_| summary_room > 2)
                     .map(|text| format!("  {}", sidebar::cut(&text, summary_room)))
                     .unwrap_or_default();
-                let mut spans = vec![
-                    Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
-                    Span::styled(
-                        head_part,
-                        Style::new()
-                            .fg(if active { ACCENT } else { moonlight::BLUE })
-                            .bg(bg)
-                            .add_modifier(if active {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    ),
-                ];
+                let mut spans = vec![Span::styled(
+                    head_part,
+                    Style::new()
+                        .fg(if active { ACCENT } else { moonlight::BLUE })
+                        .add_modifier(if active {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                )];
                 if !summary.is_empty() {
-                    spans.push(Span::styled(summary, moonlight::on(moonlight::MUTE, bg)));
+                    spans.push(Span::styled(summary, Style::new().fg(moonlight::MUTE)));
                 }
-                lines.push(Line::from(spans));
+                lines.push(moonlight::selection_line(
+                    Line::from(spans),
+                    selection,
+                    selection.box_ground(),
+                ));
             }
         }
         lines.extend(footer);
@@ -3464,12 +3457,12 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(posted_rendered.starts_with(" ▸ [✓]"), "{posted_rendered}");
+        assert!(posted_rendered.starts_with("▸ [✓]"), "{posted_rendered}");
         assert!(posted_rendered.contains("[answered]"), "{posted_rendered}");
         assert!(posted_rendered.contains("[posted]"), "{posted_rendered}");
         assert_eq!(
             posted_line.spans.last().unwrap().style,
-            moonlight::on(moonlight::MUTE, moonlight::LIFTED)
+            moonlight::on(moonlight::MUTE, moonlight::SELECTION_FOCUSED)
         );
     }
 
@@ -4136,6 +4129,19 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         pane.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
         moonlight::assert_buffer_contrast(&buffer, "review_findings loaded pane");
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        for text in ["cap shift", "use checked_shl"] {
+            let row = (0..area.height)
+                .find(|y| {
+                    let line: String = (0..area.width).map(|x| buffer[(x, *y)].symbol()).collect();
+                    line.contains(text)
+                })
+                .expect(text);
+            assert!(
+                buffer[(0, row)].modifier.contains(Modifier::REVERSED),
+                "{text} is on the selected finding"
+            );
+        }
     }
 
     #[test]

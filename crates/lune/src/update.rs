@@ -13,7 +13,7 @@ use luned::release::{self, Build};
 use luned::{Destination, log};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use lune_domain::projects::WorktreeId;
@@ -672,12 +672,7 @@ impl Modal {
         let room = inner.saturating_sub(5).max(1);
         for (at, item) in self.items.iter().enumerate() {
             let active = at == self.cursor;
-            let bg = if active {
-                moonlight::LIFTED
-            } else {
-                Color::Reset
-            };
-            let marker = if active { " ▸ " } else { "   " };
+            let state = moonlight::SelectionState::focused_if(active);
             let fg = if item.refused.is_some() {
                 moonlight::RED
             } else if active {
@@ -689,13 +684,12 @@ impl Modal {
             if active {
                 weight = Modifier::BOLD;
             }
-            lines.push(Line::from(vec![
-                Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
-                Span::styled(
-                    item.title(),
-                    Style::new().fg(fg).bg(bg).add_modifier(weight),
-                ),
-            ]));
+            let title = Span::styled(item.title(), Style::new().fg(fg).add_modifier(weight));
+            lines.push(moonlight::selection_line(
+                Line::from(title),
+                state,
+                state.box_ground(),
+            ));
             let said = said_of(item);
             let shown = if active { said.len() } else { 0 };
             for said in &said[..shown] {
