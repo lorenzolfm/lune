@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::icons;
+use crate::indicators;
 use crate::machines::Machine;
 use crate::moonlight;
 use crate::sidebar::{
@@ -1319,7 +1320,7 @@ impl Entry for FlowEntry {
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
-        let (glyph, bold) = crate::indicators::text_flow_glyph(self.status.kind());
+        let (glyph, bold) = indicators::flow_status_glyph(self.status.kind());
         let weight = if bold && self.waits() {
             Modifier::BOLD
         } else {
@@ -1329,7 +1330,12 @@ impl Entry for FlowEntry {
             .fg(moonlight::hue(self.status.hue()))
             .add_modifier(weight);
         let name = Style::new().fg(moonlight::TEXT);
-        let mut lines = named_lines(&Span::styled(glyph, hue), &self.name, name, width);
+        let mut lines = named_lines(
+            &Span::styled(format!("{glyph} "), hue),
+            &self.name,
+            name,
+            width,
+        );
         let mute = Style::new().fg(moonlight::MUTE);
         let mut pieces = vec![Piece::kept(self.told(), hue)];
         if let Some(since) = self.since {

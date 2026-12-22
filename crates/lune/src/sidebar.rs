@@ -6232,8 +6232,8 @@ impl SidebarState {
                         .map(|badge| format!("● {badge}"))
                         .or_else(|| {
                             flow.as_ref().map(|flow| {
-                                let (glyph, _) = indicators::text_flow_glyph(flow.status.kind());
-                                format!("{glyph}{}", flow.badge)
+                                let (glyph, _) = indicators::flow_status_glyph(flow.status.kind());
+                                format!("{glyph} {}", flow.badge)
                             })
                         });
                     items.push(tray::Item::Worktree(tray::Worktree {

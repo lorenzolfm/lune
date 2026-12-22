@@ -60,19 +60,6 @@ pub const fn flow_status_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
 }
 
 #[must_use]
-pub const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
-    match kind {
-        FlowBadgeKind::Queued => ("◦ ", false),
-        FlowBadgeKind::Running => ("▸ ", false),
-        FlowBadgeKind::WaitingInteractive => ("◈ ", false),
-        FlowBadgeKind::Held | FlowBadgeKind::Paused => ("⏸ ", true),
-        FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
-        FlowBadgeKind::Merged => ("✓ ", false),
-        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => ("✓ ", true),
-    }
-}
-
-#[must_use]
 pub fn live_flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, bool) {
     match kind {
         FlowBadgeKind::Running => (spinner_frame.glyph().to_owned(), false),
@@ -87,15 +74,7 @@ pub fn live_flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (Str
 pub const fn step_stage_glyph(ordering: Ordering, status: FlowStatus) -> &'static str {
     match ordering {
         Ordering::Less => STEP_COMPLETED_GLYPH,
-        Ordering::Equal => match status {
-            FlowStatus::Running | FlowStatus::StoppingForTakeOver => FLOW_RUNNING_GLYPH,
-            FlowStatus::Queued => FLOW_QUEUED_GLYPH,
-            FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => DONE_GLYPH,
-            FlowStatus::WaitingInteractive
-            | FlowStatus::Held { .. }
-            | FlowStatus::ConfirmMerge
-            | FlowStatus::Paused { .. } => FLOW_PAUSED_GLYPH,
-        },
+        Ordering::Equal => flow_status_glyph(status.kind()).0,
         Ordering::Greater => STEP_PENDING_GLYPH,
     }
 }
@@ -518,10 +497,6 @@ mod tests {
             assert!(!glyph.contains('\u{fe0f}'), "{kind:?}");
             assert!(!glyph.contains('\u{fe0e}'), "{kind:?}");
 
-            let (text_glyph, text_bold) = text_flow_glyph(kind);
-            assert_eq!(text_glyph.trim_end(), glyph, "{kind:?}");
-            assert_eq!(text_bold, bold, "{kind:?}");
-
             let (live_glyph, live_bold) = live_flow_glyph(kind, SpinnerFrame::F3);
             assert_eq!(live_bold, bold, "{kind:?}");
             assert_eq!(live_glyph.width(), 1, "{kind:?}");
@@ -540,10 +515,12 @@ mod tests {
             step_stage_glyph(Ordering::Equal, FlowStatus::Merged),
             step_stage_glyph(Ordering::Equal, FlowStatus::Queued),
             step_stage_glyph(Ordering::Equal, paused),
+            step_stage_glyph(Ordering::Equal, FlowStatus::WaitingInteractive),
+            step_stage_glyph(Ordering::Equal, FlowStatus::ConfirmMerge),
             step_stage_glyph(Ordering::Greater, FlowStatus::Running),
         ];
         let unique: HashSet<&str> = stage_glyphs.into_iter().collect();
-        assert_eq!(unique.len(), 6, "{stage_glyphs:?}");
+        assert_eq!(unique.len(), stage_glyphs.len(), "{stage_glyphs:?}");
         for glyph in stage_glyphs {
             assert_eq!(glyph.width(), 1, "{glyph:?} must be single-width");
             assert!(!glyph.contains('\u{fe0f}'));
