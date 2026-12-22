@@ -12322,7 +12322,54 @@ mod tests {
     }
 
     #[test]
-    fn poll_dispatchers_preserve_last_pr_poll_update_parity() {
+    fn only_pull_request_checks_put_off_the_next_pr_poll() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const INNER: &str = "LUNE_TEST_POLL_DISPATCHERS";
+        if std::env::var_os(INNER).is_none() {
+            let folder = tempfile::tempdir().unwrap();
+            let bin = folder.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let gh = bin.join("gh");
+            fs::write(
+                &gh,
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                     'api rate_limit') printf '%s\\n' '{\"resources\":{\"core\":{\"limit\":5000,\"remaining\":0,\"reset\":99999999999},\"graphql\":{\"limit\":5000,\"remaining\":5000,\"reset\":1}}}' ;;\n\
+                     'pr view --json state,isDraft,url -- 55') printf '%s\\n' '{\"state\":\"MERGED\",\"isDraft\":false,\"url\":\"https://github.com/acme/repo/pull/55\"}' ;;\n\
+                     *) printf 'unexpected gh args: %s\\n' \"$*\" >&2; exit 2 ;;\n\
+                 esac\n",
+            )
+            .unwrap();
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            let current_path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                std::iter::once(bin).chain(std::env::split_paths(&current_path)),
+            )
+            .unwrap();
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "flows::tests::only_pull_request_checks_put_off_the_next_pr_poll",
+                ])
+                .env("PATH", path)
+                .env("HOME", folder.path())
+                .env("XDG_STATE_HOME", folder.path().join("state"))
+                .env("XDG_DATA_HOME", folder.path().join("data"))
+                .env("XDG_CONFIG_HOME", folder.path().join("config"))
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            let stderr = String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+            assert!(
+                stdout.contains("1 passed"),
+                "stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
@@ -12349,14 +12396,24 @@ mod tests {
         assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
         assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
         let done = patience.heard("agent quota read reply", &h.worker_rx);
+        assert!(matches!(
+            done.report,
+            WorkerReport::PrPoll(Some(FlowEvent::AgentQuotaLimitRead { .. }))
+        ));
         drop(done);
         h.actor.pr_poll_in_flight.remove(&wt(1));
 
+        let limit_asked_at_secs = unix_now_secs();
         h.actor.dispatch_limit_read(wt(1), &h.worker_tx);
         assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
         assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
         let done = patience.heard("limit read reply", &h.worker_rx);
-        drop(done);
+        let WorkerReport::PrPoll(Some(FlowEvent::GitHubLimitRead { resets_at_secs })) = done.report
+        else {
+            panic!("a limit read reports when the limit resets");
+        };
+        assert!(resets_at_secs >= limit_asked_at_secs + quota::WAIT_SECS_MAX);
+        drop(done.slot);
         h.actor.pr_poll_in_flight.remove(&wt(1));
 
         let held_slots: Vec<_> = (0..WORKERS_MAX)
@@ -12383,6 +12440,13 @@ mod tests {
         assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
         assert!(h.actor.last_pr_poll.contains_key(&wt(1)));
         let done = patience.heard("land-after check reply", &h.worker_rx);
+        assert!(matches!(
+            done.report,
+            WorkerReport::PrPoll(Some(FlowEvent::LandAfterChecked {
+                state: lune_domain::flows::PrState::Merged,
+                ..
+            }))
+        ));
         drop(done);
         h.actor.pr_poll_in_flight.remove(&wt(1));
         assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
