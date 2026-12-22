@@ -101,6 +101,12 @@ service Daemon {
   rpc RemoveAutomation(RemoveAutomationRequest) returns (RemoveAutomationResponse);
   rpc RunAutomationNow(RunAutomationNowRequest) returns (RunAutomationNowResponse);
   rpc ListAutomationRuns(ListAutomationRunsRequest) returns (ListAutomationRunsResponse);
+  rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
+  rpc GitStage(GitStageRequest) returns (GitStageResponse);
+  rpc GitCommit(GitCommitRequest) returns (stream GitCommitResponse);
+  rpc GitPush(GitPushRequest) returns (stream GitPushResponse);
+  rpc CreatePullRequest(CreatePullRequestRequest) returns (stream CreatePullRequestResponse);
+  rpc DraftSourceControl(DraftSourceControlRequest) returns (stream DraftSourceControlResponse);
 }
 
 message On {
@@ -2841,6 +2847,146 @@ message SavedReviewEntry {
 
 message ListSavedReviewsResponse {
   repeated SavedReviewEntry reviews = 1;
+}
+
+enum GitFileState {
+  GIT_FILE_STATE_UNSPECIFIED = 0;
+  GIT_FILE_STATE_UNTRACKED = 1;
+  GIT_FILE_STATE_UNSTAGED = 2;
+  GIT_FILE_STATE_STAGED = 3;
+  GIT_FILE_STATE_PARTLY_STAGED = 4;
+}
+
+message GitFile {
+  string path = 1;
+  GitFileState state = 2;
+}
+
+enum GitOperation {
+  GIT_OPERATION_UNSPECIFIED = 0;
+  GIT_OPERATION_REBASE = 1;
+  GIT_OPERATION_MERGE = 2;
+  GIT_OPERATION_CHERRY_PICK = 3;
+  GIT_OPERATION_REVERT = 4;
+}
+
+message GitStatusRequest {
+  On on = 1;
+  string dir = 2;
+}
+
+message GitStatusResponse {
+  optional string branch = 1;
+  optional string base_branch = 2;
+  Upstream upstream = 3;
+  repeated GitFile files = 4;
+  optional GitOperation in_progress = 5;
+
+  message Upstream {
+    uint32 ahead = 1;
+    uint32 behind = 2;
+  }
+}
+
+message GitStageRequest {
+  On on = 1;
+  string dir = 2;
+  oneof target {
+    google.protobuf.Empty all = 3;
+    Paths paths = 4;
+  }
+  Change change = 5;
+
+  message Paths {
+    repeated string paths = 1;
+  }
+
+  enum Change {
+    CHANGE_UNSPECIFIED = 0;
+    CHANGE_STAGE = 1;
+    CHANGE_UNSTAGE = 2;
+  }
+}
+
+message GitStageResponse {
+  repeated GitFile files = 1;
+}
+
+message GitCommitRequest {
+  On on = 1;
+  string dir = 2;
+  string message = 3;
+  bool amend = 4;
+}
+
+message GitCommitResponse {
+  string oid = 1;
+  string summary = 2;
+}
+
+message GitPushRequest {
+  On on = 1;
+  string dir = 2;
+  oneof push {
+    google.protobuf.Empty fast_forward = 3;
+    ForceWithLease force_with_lease = 4;
+  }
+
+  message ForceWithLease {
+    optional string confirmed_head = 1;
+  }
+}
+
+message GitPushResponse {
+  oneof outcome {
+    Pushed pushed = 1;
+    NeedsForceWithLease needs_force_with_lease = 2;
+  }
+
+  message Pushed {
+    string branch = 1;
+    string oid = 2;
+    bool forced_with_lease = 3;
+  }
+
+  message NeedsForceWithLease {
+    string branch = 1;
+    string local_head = 2;
+    string reason = 3;
+  }
+}
+
+message CreatePullRequestRequest {
+  On on = 1;
+  string dir = 2;
+  string title = 3;
+  string body = 4;
+  optional string base = 5;
+  bool draft = 6;
+}
+
+message CreatePullRequestResponse {
+  string url = 1;
+  string title = 2;
+  bool draft = 3;
+}
+
+message DraftSourceControlRequest {
+  On on = 1;
+  string dir = 2;
+  DraftKind kind = 3;
+  optional Harness harness = 4;
+
+  enum DraftKind {
+    DRAFT_KIND_UNSPECIFIED = 0;
+    DRAFT_KIND_COMMIT = 1;
+    DRAFT_KIND_PULL_REQUEST = 2;
+  }
+}
+
+message DraftSourceControlResponse {
+  string title = 1;
+  string body = 2;
 }
 
 enum AutomationPreset {

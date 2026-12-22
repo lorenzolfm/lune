@@ -294,6 +294,23 @@ impl Git {
         Named(self.command)
     }
 
+    #[must_use]
+    pub fn paths<I, S>(mut self, paths: I) -> Named
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.command.args(&self.words);
+        let mut paths = paths.into_iter().peekable();
+        if paths.peek().is_some() {
+            self.command
+                .env("GIT_LITERAL_PATHSPECS", "1")
+                .arg("--")
+                .args(paths);
+        }
+        Named(self.command)
+    }
+
     pub fn run(self, limit: Duration) -> io::Result<Ran> {
         self.named(std::iter::empty::<&str>()).run(limit)
     }
@@ -318,6 +335,10 @@ impl Named {
 
     pub fn run_reading(mut self, limit: Duration, stdin: Stdio) -> io::Result<Ran> {
         program::run_reading(read_by_luned(&mut self.0), limit, stdin)
+    }
+
+    pub fn run_alone_reading(mut self, limit: Duration, stdin: Stdio) -> io::Result<Ran> {
+        program::run_alone_reading(&mut self.0, limit, stdin)
     }
 }
 
@@ -2218,6 +2239,383 @@ pub fn rebase_in_progress(dir: &Dir) -> Result<bool, String> {
     Ok(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Rebase,
+    Merge,
+    CherryPick,
+    Revert,
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Operation::Rebase => "rebase",
+            Operation::Merge => "merge",
+            Operation::CherryPick => "cherry-pick",
+            Operation::Revert => "revert",
+        })
+    }
+}
+
+const IN_PROGRESS_MARKERS: [(&str, Operation); 5] = [
+    ("rebase-merge", Operation::Rebase),
+    ("rebase-apply", Operation::Rebase),
+    ("MERGE_HEAD", Operation::Merge),
+    ("CHERRY_PICK_HEAD", Operation::CherryPick),
+    ("REVERT_HEAD", Operation::Revert),
+];
+
+pub fn in_progress_operation(dir: &Dir) -> Result<Option<Operation>, String> {
+    let mut args = Vec::with_capacity(IN_PROGRESS_MARKERS.len() * 2);
+    for (marker, _) in IN_PROGRESS_MARKERS {
+        args.push("--git-path");
+        args.push(marker);
+    }
+    let said = says(dir, "rev-parse", &args, &[] as &[&str])?;
+    let paths: Vec<&str> = said.lines().collect();
+    if paths.len() != IN_PROGRESS_MARKERS.len() {
+        return Err(format!(
+            "git rev-parse --git-path in {dir} returned {} paths of {}",
+            paths.len(),
+            IN_PROGRESS_MARKERS.len()
+        ));
+    }
+    for (rel, (_, operation)) in paths.into_iter().zip(IN_PROGRESS_MARKERS) {
+        let full = dir.as_path().join(rel);
+        if full
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", full.display()))?
+        {
+            return Ok(Some(operation));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileState {
+    Untracked,
+    Unstaged,
+    Staged,
+    PartlyStaged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeFile {
+    pub path: String,
+    pub state: FileState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Divergence {
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeStatus {
+    pub branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub upstream: Option<Divergence>,
+    pub files: Vec<WorktreeFile>,
+    pub in_progress: Option<Operation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub oid: GitOid,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualPush {
+    FastForward,
+    ForceWithLease { confirmed_head: Option<GitOid> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushOutcome {
+    Pushed {
+        branch: ShortBranch,
+        oid: GitOid,
+        forced_with_lease: bool,
+    },
+    NeedsForceWithLease {
+        branch: ShortBranch,
+        local_head: GitOid,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagePaths(Vec<String>);
+
+impl StagePaths {
+    pub fn parse(paths: Vec<String>) -> Result<StagePaths, String> {
+        if paths.is_empty() {
+            return Err("no paths to stage or unstage".to_owned());
+        }
+        for path in &paths {
+            if path.is_empty() {
+                return Err("a path to stage or unstage is empty".to_owned());
+            }
+            if path.contains('\0') {
+                return Err(format!("{path:?} holds a NUL byte"));
+            }
+        }
+        Ok(StagePaths(paths))
+    }
+
+    #[must_use]
+    pub fn into_vec(self) -> Vec<String> {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StageTarget {
+    All,
+    Paths(StagePaths),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageChange {
+    Stage,
+    Unstage,
+}
+
+fn parse_porcelain_z(raw: &[u8]) -> Result<Vec<WorktreeFile>, String> {
+    let mut files = Vec::new();
+    for record in raw.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let [index, worktree, b' ', path @ ..] = record else {
+            return Err(format!(
+                "{:?} is no status record",
+                String::from_utf8_lossy(record)
+            ));
+        };
+        if path.is_empty() {
+            return Err("a status record names no path".to_owned());
+        }
+        let state = match (index, worktree) {
+            (b'?', b'?') => FileState::Untracked,
+            (b' ', _) => FileState::Unstaged,
+            (_, b' ') => FileState::Staged,
+            _ => FileState::PartlyStaged,
+        };
+        files.push(WorktreeFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            state,
+        });
+    }
+    Ok(files)
+}
+
+pub fn worktree_files(dir: &Dir) -> Result<Vec<WorktreeFile>, String> {
+    let mut git = Git::at(dir, "status");
+    git.args(["--porcelain=v1", "-z", "-uall", "--no-renames"]);
+    let ran = git
+        .run(LIMIT)
+        .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
+    ran.answer()
+        .and_then(|stdout| parse_porcelain_z(&stdout))
+        .map_err(|why| format!("git status in {dir}: {why}"))
+}
+
+fn upstream_divergence(dir: &Dir) -> Result<Option<Divergence>, String> {
+    let mut git = Git::at(dir, "rev-list");
+    git.args(["--left-right", "--count", "HEAD...@{upstream}"]);
+    let ran = git
+        .run(LIMIT)
+        .map_err(|error| format!("git rev-list in {dir} could not be run: {error}"))?;
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => {
+            let text = String::from_utf8_lossy(&stdout);
+            let counts = text
+                .trim()
+                .split_once('\t')
+                .and_then(|(ahead, behind)| Some((ahead.parse().ok()?, behind.parse().ok()?)));
+            let Some((ahead, behind)) = counts else {
+                return Err(format!(
+                    "git rev-list in {dir} said {text:?}, no two counts"
+                ));
+            };
+            Ok(Some(Divergence { ahead, behind }))
+        }
+        Ran::Ended { .. } => Ok(None),
+        Ran::Stuck => Err(format!("git rev-list in {dir}: it did not answer in time")),
+    }
+}
+
+pub fn worktree_status(dir: &Dir) -> Result<WorktreeStatus, String> {
+    Ok(WorktreeStatus {
+        branch: branch(dir)?.map(|name| name.to_string()),
+        base_branch: default_branch(dir, LIMIT)
+            .ok()
+            .map(|base| base.branch().to_owned()),
+        upstream: upstream_divergence(dir)?,
+        files: worktree_files(dir)?,
+        in_progress: in_progress_operation(dir)?,
+    })
+}
+
+pub fn change_stage(dir: &Dir, target: &StageTarget, change: StageChange) -> Result<(), String> {
+    let (command, words): (&'static str, &[&'static str]) = match (change, target) {
+        (StageChange::Stage, StageTarget::All) => ("add", &["-A"]),
+        (StageChange::Stage, StageTarget::Paths(_)) => ("add", &[]),
+        (StageChange::Unstage, _) if commit_oid(dir, "HEAD")?.is_some() => {
+            ("reset", &["-q", "HEAD"])
+        }
+        (StageChange::Unstage, StageTarget::All) => ("rm", &["--cached", "-q", "-r", "--", "."]),
+        (StageChange::Unstage, StageTarget::Paths(_)) => ("rm", &["--cached", "-q"]),
+    };
+    let mut git = Git::at(dir, command);
+    git.saying_in_english().args(words.iter().copied());
+    let paths: &[String] = match target {
+        StageTarget::All => &[],
+        StageTarget::Paths(StagePaths(paths)) => paths,
+    };
+    git.paths(paths)
+        .run_alone(LIMIT)
+        .map_err(|error| format!("git {command} in {dir} could not be run: {error}"))?
+        .answer()
+        .map(|_| ())
+        .map_err(|why| format!("git {command} in {dir}: {why}"))
+}
+
+const COMMIT_FAILURE_BYTES_MAX: usize = 4 * 1024;
+
+fn last_bytes(text: &str, bytes_max: usize) -> &str {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(bytes_max));
+    let kept = &text[start..];
+    assert!(kept.len() <= bytes_max, "the kept end is within its bound");
+    kept
+}
+
+pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed, String> {
+    if let Some(operation) = in_progress_operation(dir)? {
+        return Err(format!(
+            "cannot commit while a git {operation} is in progress in {dir}; finish or abort it \
+             first"
+        ));
+    }
+    if message.trim().is_empty() {
+        return Err("commit message must not be empty".to_owned());
+    }
+    if message.contains('\0') {
+        return Err("commit message must not contain NUL bytes".to_owned());
+    }
+    let stdin = program::saying(message)
+        .map_err(|error| format!("git commit message could not be piped: {error}"))?;
+    let mut git = Git::at(dir, "commit");
+    git.saying_in_english().editing_nothing();
+    if amend {
+        git.arg("--amend");
+    }
+    git.args(["-F", "-"]);
+    let ran = git
+        .named(std::iter::empty::<&str>())
+        .run_alone_reading(PUSH_LIMIT, stdin)
+        .map_err(|error| format!("git commit in {dir} could not be run: {error}"))?;
+    match ran {
+        Ran::Ended { status, .. } if status.success() => {}
+        Ran::Ended {
+            status,
+            stdout,
+            stderr,
+        } => {
+            let said = [stderr, stdout]
+                .iter()
+                .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
+                .find(|text| !text.is_empty())
+                .unwrap_or_else(|| format!("exited with {status}"));
+            return Err(format!(
+                "git commit failed: {}",
+                last_bytes(&said, COMMIT_FAILURE_BYTES_MAX)
+            ));
+        }
+        Ran::Stuck => {
+            return Err(format!("git commit in {dir}: it did not answer in time"));
+        }
+    }
+    let oid = commit_oid(dir, "HEAD")?
+        .ok_or_else(|| format!("git commit succeeded in {dir} but HEAD has no commit"))?;
+    let summary = message
+        .trim()
+        .lines()
+        .next()
+        .expect("a message that is not blank has a first line")
+        .to_owned();
+    Ok(Committed { oid, summary })
+}
+
+const PATCH_WORDS: [&str; 5] = ["-p", "-M", "--no-textconv", "--no-color", "--no-ext-diff"];
+
+fn draft_patch(
+    dir: &Dir,
+    command: &'static str,
+    words: &[&'static str],
+    trees: &[&str],
+    bytes_max: u64,
+) -> Result<String, String> {
+    let mut git = Git::at(dir, command);
+    git.args(words.iter().copied())
+        .args(PATCH_WORDS)
+        .fetching_nothing_lazily();
+    let (ran, _) = git
+        .named(trees)
+        .run_prefix(LIMIT, bytes_max)
+        .map_err(|error| format!("git {command} in {dir} could not be run: {error}"))?;
+    let patch = ran
+        .answer()
+        .map_err(|why| format!("git {command} in {dir}: {why}"))?;
+    Ok(String::from_utf8_lossy(&patch).into_owned())
+}
+
+pub fn diff_for_commit_draft(dir: &Dir, bytes_max: u64) -> Result<String, String> {
+    let head = commit_oid(dir, "HEAD")?;
+    let tree = [head.as_ref().map_or(EMPTY_TREE, GitOid::as_str)];
+    let staged = draft_patch(dir, "diff-index", &["--cached"], &tree, bytes_max)?;
+    if !staged.is_empty() {
+        return Ok(staged);
+    }
+    draft_patch(dir, "diff-index", &[], &tree, bytes_max)
+}
+
+pub fn diff_for_pr_draft(dir: &Dir, bytes_max: u64) -> Result<String, String> {
+    let base = default_branch(dir, LIMIT)?.reference();
+    let missing = |name: &str| format!("{name} in {dir} has no commit");
+    let base_oid = commit_oid(dir, &base)?.ok_or_else(|| missing(&base))?;
+    let head_oid = commit_oid(dir, "HEAD")?.ok_or_else(|| missing("HEAD"))?;
+    let fork_oid = merge_base(dir, &base_oid, &head_oid)?;
+    let range = format!("{base_oid}..{head_oid}");
+    let mut log = Git::at(dir, "log");
+    log.args(["--oneline", "--no-decorate", "--no-color", "-n", "30"]);
+    let commits = log
+        .named([range.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git log {range} in {dir} could not be run: {error}"))?
+        .answer()
+        .map_err(|why| format!("git log {range} in {dir}: {why}"))?;
+    if commits.is_empty() {
+        return Ok(String::new());
+    }
+    let patch = draft_patch(
+        dir,
+        "diff-tree",
+        &["-r", "--no-commit-id"],
+        &[fork_oid.as_str(), head_oid.as_str()],
+        bytes_max,
+    )?;
+    Ok(format!(
+        "Commits:\n{}\nDiff:\n{patch}",
+        String::from_utf8_lossy(&commits)
+    ))
+}
+
 pub(crate) fn commit_oid(dir: &Dir, rev: &str) -> Result<Option<GitOid>, String> {
     assert!(!rev.is_empty(), "revision to resolve is non-empty");
     assert!(!rev.contains('\0'), "revision to resolve has no NUL");
@@ -2882,6 +3280,81 @@ pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, PushReje
     push_if_ahead_replacing(dir, branch, None, false)
 }
 
+enum PushPlan<'t> {
+    Arrived,
+    Contained,
+    Send(PushMode<'t>),
+    Rewritten { remote_head: &'t GitOid },
+}
+
+fn unseen_remote(target: &PushTarget, local_head: &GitOid, unseen: &GitOid) -> PushRejection {
+    PushRejection::Stale {
+        local_head: local_head.clone(),
+        why: format!(
+            "remote tracking ref for {} on {} is at {unseen}, which was never integrated into {}; \
+             integrate remote changes before pushing",
+            target.branch, target.remote, target.branch
+        ),
+    }
+}
+
+fn plan_push<'t>(
+    dir: &Dir,
+    target: &PushTarget,
+    tracking: &'t PushTracking,
+    head: &GitOid,
+    replacing_head: Option<&GitOid>,
+) -> Result<PushPlan<'t>, PushRejection> {
+    let TargetTracking::Mapped {
+        remote_head: Some(remote_head),
+        ..
+    } = &tracking.target
+    else {
+        return Ok(PushPlan::Send(PushMode::FastForward));
+    };
+    if head == remote_head {
+        return Ok(PushPlan::Arrived);
+    }
+    if replacing_head == Some(remote_head) {
+        return Ok(PushPlan::Send(PushMode::ForceWithLease(Lease::At(
+            remote_head,
+        ))));
+    }
+    if is_ancestor(dir, head.as_str(), remote_head.as_str()).map_err(PushRejection::Other)? {
+        return Ok(PushPlan::Contained);
+    }
+    if is_ancestor(dir, remote_head.as_str(), head.as_str()).map_err(PushRejection::Other)? {
+        return Ok(PushPlan::Send(PushMode::FastForward));
+    }
+    if remote_head_seen_by_branch(dir, &target.branch, head, remote_head)
+        .map_err(PushRejection::Other)?
+    {
+        Ok(PushPlan::Rewritten { remote_head })
+    } else {
+        Err(unseen_remote(target, head, remote_head))
+    }
+}
+
+fn push_target(dir: &Dir, branch: &ShortBranch) -> Result<(PushTarget, PushTracking), String> {
+    let target = PushTarget {
+        remote: push_remote(dir, branch)?,
+        branch: branch.clone(),
+    };
+    let tracking = push_tracking(dir, &target)?;
+    Ok((target, tracking))
+}
+
+fn track_if_untracked(
+    dir: &Dir,
+    target: &PushTarget,
+    tracking: &PushTracking,
+) -> Result<(), PushRejection> {
+    match tracking.upstream {
+        UpstreamConfig::None => track(dir, target, &tracking.target).map_err(PushRejection::Other),
+        UpstreamConfig::Configured => Ok(()),
+    }
+}
+
 pub fn push_if_ahead_replacing(
     dir: &Dir,
     branch: &ShortBranch,
@@ -2895,60 +3368,15 @@ pub fn push_if_ahead_replacing(
     }
     verify_checked_out_branch(dir, branch).map_err(PushRejection::Other)?;
     let head = branch_commit_oid(dir, branch).map_err(PushRejection::Other)?;
-    let remote = push_remote(dir, branch).map_err(PushRejection::Other)?;
-    let target = PushTarget {
-        remote,
-        branch: branch.clone(),
-    };
-    let tracking = push_tracking(dir, &target).map_err(PushRejection::Other)?;
-    let mode = match &tracking.target {
-        TargetTracking::Unmapped
-        | TargetTracking::Mapped {
-            remote_head: None, ..
-        } => PushMode::FastForward,
-        TargetTracking::Mapped {
-            remote_head: Some(remote_head),
-            ..
-        } => {
-            if head == *remote_head {
-                if tracking.upstream == UpstreamConfig::None {
-                    track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
-                }
-                return Ok(head);
-            }
-            if replacing_head == Some(remote_head) {
-                PushMode::ForceWithLease(Lease::At(remote_head))
-            } else if is_ancestor(dir, head.as_str(), remote_head.as_str())
-                .map_err(PushRejection::Other)?
-            {
-                return Ok(head);
-            } else if is_ancestor(dir, remote_head.as_str(), head.as_str())
-                .map_err(PushRejection::Other)?
-            {
-                PushMode::FastForward
-            } else {
-                match classify_remote_tip(dir, &target.branch, &head, Some(remote_head))
-                    .map_err(PushRejection::Other)?
-                {
-                    RemoteTip::SeenOnBranch(expected) => {
-                        PushMode::ForceWithLease(Lease::At(expected))
-                    }
-                    RemoteTip::UnseenByBranch(unseen) => {
-                        return Err(PushRejection::Stale {
-                            local_head: head,
-                            why: format!(
-                                "remote tracking ref for {} on {} is at {unseen}, which was never \
-                                 integrated into {}; integrate remote changes before pushing",
-                                target.branch, target.remote, target.branch
-                            ),
-                        });
-                    }
-                    RemoteTip::Absent => {
-                        unreachable!("Some(remote_head) never classifies as Absent")
-                    }
-                }
-            }
+    let (target, tracking) = push_target(dir, branch).map_err(PushRejection::Other)?;
+    let mode = match plan_push(dir, &target, &tracking, &head, replacing_head)? {
+        PushPlan::Arrived => {
+            track_if_untracked(dir, &target, &tracking)?;
+            return Ok(head);
         }
+        PushPlan::Contained => return Ok(head),
+        PushPlan::Send(mode) => mode,
+        PushPlan::Rewritten { remote_head } => PushMode::ForceWithLease(Lease::At(remote_head)),
     };
     if check_arrived
         && remote_branch_head(dir, &target.remote, &target.branch)
@@ -2957,15 +3385,11 @@ pub fn push_if_ahead_replacing(
             == Some(&head)
     {
         update_tracking_ref(dir, &tracking.target, &head).map_err(PushRejection::Other)?;
-        if tracking.upstream == UpstreamConfig::None {
-            track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
-        }
+        track_if_untracked(dir, &target, &tracking)?;
         return Ok(head);
     }
     push_branch(dir, &target, &head, mode)?;
-    if tracking.upstream == UpstreamConfig::None {
-        track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
-    }
+    track_if_untracked(dir, &target, &tracking)?;
     Ok(head)
 }
 
@@ -3006,6 +3430,79 @@ pub fn push_force_with_lease_replacing(
         check_arrived,
     )?;
     Ok(expected_head.clone())
+}
+
+pub fn push_manually(dir: &Dir, push: &ManualPush) -> Result<PushOutcome, PushRejection> {
+    if let Some(operation) = in_progress_operation(dir).map_err(PushRejection::Other)? {
+        return Err(PushRejection::Other(format!(
+            "cannot push while a git {operation} is in progress in {dir}; finish or abort it first"
+        )));
+    }
+    let branch = checked_out_branch(dir)
+        .map_err(PushRejection::Other)?
+        .ok_or_else(|| PushRejection::Other(format!("{dir} has a detached HEAD; cannot push")))?;
+    let head = branch_commit_oid(dir, &branch).map_err(PushRejection::Other)?;
+    match push {
+        ManualPush::FastForward => push_fast_forward(dir, branch, head),
+        ManualPush::ForceWithLease { confirmed_head } => {
+            if let Some(confirmed) = confirmed_head
+                && head != *confirmed
+            {
+                return Err(PushRejection::Other(format!(
+                    "{branch} moved to {head} after a push of {confirmed} was confirmed; not \
+                     pushing"
+                )));
+            }
+            push_oid_force_with_lease_checked(dir, &branch, &head, &head, None, false)?;
+            Ok(PushOutcome::Pushed {
+                branch,
+                oid: head,
+                forced_with_lease: true,
+            })
+        }
+    }
+}
+
+fn push_fast_forward(
+    dir: &Dir,
+    branch: ShortBranch,
+    head: GitOid,
+) -> Result<PushOutcome, PushRejection> {
+    let (target, tracking) = push_target(dir, &branch).map_err(PushRejection::Other)?;
+    match plan_push(dir, &target, &tracking, &head, None)? {
+        PushPlan::Arrived => {}
+        PushPlan::Send(mode) => {
+            assert_eq!(
+                mode,
+                PushMode::FastForward,
+                "a push that replaces no head never forces"
+            );
+            push_branch(dir, &target, &head, mode)?;
+        }
+        PushPlan::Contained => {
+            return Err(PushRejection::Other(format!(
+                "{} on {} already has {head} and newer commits; nothing was pushed",
+                target.branch, target.remote
+            )));
+        }
+        PushPlan::Rewritten { .. } => {
+            return Ok(PushOutcome::NeedsForceWithLease {
+                reason: format!(
+                    "branch {branch} diverged from {}/{branch} after local history rewrite; \
+                     confirm --force-with-lease to push",
+                    target.remote
+                ),
+                branch,
+                local_head: head,
+            });
+        }
+    }
+    track_if_untracked(dir, &target, &tracking)?;
+    Ok(PushOutcome::Pushed {
+        branch,
+        oid: head,
+        forced_with_lease: false,
+    })
 }
 
 pub fn push_oid_force_with_lease(
@@ -3066,14 +3563,7 @@ fn push_oid_force_with_lease_checked(
                     RemoteTip::Absent => Lease::Absent,
                     RemoteTip::SeenOnBranch(expected) => Lease::At(expected),
                     RemoteTip::UnseenByBranch(unseen) => {
-                        return Err(PushRejection::Stale {
-                            local_head: local_head.clone(),
-                            why: format!(
-                                "remote tracking ref for {} on {} is at {unseen}, which was never \
-                                 integrated into {}; integrate remote changes before pushing",
-                                target.branch, target.remote, target.branch
-                            ),
-                        });
+                        return Err(unseen_remote(&target, local_head, unseen));
                     }
                 }
             }

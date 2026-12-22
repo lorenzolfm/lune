@@ -3072,6 +3072,11 @@ pub enum Asked {
         on: Machine,
         worktree: WorktreeId,
     },
+    SourceControl {
+        on: Machine,
+        worktree: WorktreeId,
+        intent: crate::menu::SourceControlIntent,
+    },
     Dashboard {
         on: Machine,
         worktree: Option<WorktreeId>,
@@ -11220,6 +11225,15 @@ impl SidebarState {
             Done::PastReviews => Asked::PastReviews,
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
+            Done::SourceControl {
+                on,
+                worktree,
+                intent,
+            } => Asked::SourceControl {
+                on,
+                worktree,
+                intent,
+            },
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
             Done::ToggleMotion => Asked::ToggleMotion,
             Done::Talk(asked) => Asked::Talk(asked),

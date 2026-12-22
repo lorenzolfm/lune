@@ -105,7 +105,7 @@ use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
-use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename};
+use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
 use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
@@ -134,6 +134,9 @@ use crate::sidebar::{
     SidebarDisplay, SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
+use crate::source_control_drawer::{
+    DrawerAction, SourceControlAnswer, SourceControlAsk, SourceControlDrawer,
+};
 use crate::speech::{self, Listening, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
@@ -392,6 +395,15 @@ pub enum Event {
     Rebased {
         menu: MenuId,
         rebased: Result<Rebased, Unrebased>,
+    },
+    SourceControl {
+        on: Machine,
+        worktree: WorktreeId,
+        answer: SourceControlAnswer,
+    },
+    CommitFixSent {
+        label: String,
+        result: Result<(), String>,
     },
     Briefed {
         number: BriefId,
@@ -3086,6 +3098,18 @@ enum Effect {
         worktree: WorktreeId,
         revision: NonZeroU64,
     },
+    SourceControl {
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        ask: SourceControlAsk,
+    },
+    SendCommitFix {
+        on: Machine,
+        key: TerminalKey,
+        label: String,
+        prompt: String,
+    },
     SyncReviewFindings {
         generation: NonZeroU64,
         state_dir: Option<PathBuf>,
@@ -4733,6 +4757,20 @@ impl Runner {
                 worktree,
                 revision,
             } => self.perform_diff_panel(app, on, worktree, revision, now),
+            Effect::SourceControl {
+                on,
+                worktree,
+                dir,
+                ask,
+            } => self.perform_source_control(app, on, worktree, dir, ask, now),
+            Effect::SendCommitFix {
+                on,
+                key,
+                label,
+                prompt,
+            } => {
+                self.perform_send_commit_fix(app, on, key, label, prompt, now);
+            }
             Effect::SyncReviewFindings {
                 generation,
                 state_dir,
@@ -5237,6 +5275,96 @@ impl Runner {
                 revision,
                 loaded,
             });
+        });
+    }
+
+    fn perform_source_control(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        dir: Dir,
+        ask: SourceControlAsk,
+        now: Moment,
+    ) {
+        let ready = self
+            .luned()
+            .map(ToOwned::to_owned)
+            .and_then(|luned| Ok((luned, jobs::try_slot().map_err(|busy| busy.to_string())?)));
+        let (luned, slot) = match ready {
+            Ok(ready) => ready,
+            Err(why) => {
+                let answer = ask.unsent(why);
+                app.apply_at(
+                    Event::SourceControl {
+                        on,
+                        worktree,
+                        answer,
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let harness = app.sidebar.kept_harness();
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let asked = ask.clone();
+            let answer = caught(DIFF_PANICKED, || {
+                Ok(match Luned::at(&luned, &on, reach::ANSWER) {
+                    Ok(mut client) => asked.answered_by(&mut client, &dir, harness),
+                    Err(why) => asked.unsent(why),
+                })
+            })
+            .unwrap_or_else(|why| ask.lost(why));
+            events.deliver(Event::SourceControl {
+                on,
+                worktree,
+                answer,
+            });
+        });
+    }
+
+    fn perform_send_commit_fix(
+        &self,
+        app: &mut App,
+        on: Machine,
+        key: TerminalKey,
+        label: String,
+        prompt: String,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::CommitFixSent {
+                        label,
+                        result: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::CommitFixSent {
+                        label,
+                        result: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let result = Luned::at(&luned, &on, reach::ANSWER)
+                .and_then(|mut client| client.typed(key, &prompt));
+            events.deliver(Event::CommitFixSent { label, result });
         });
     }
 
@@ -6510,6 +6638,23 @@ impl App {
                 worktree,
                 revision,
             } => self.diff_panel_refused(on, worktree, revision, why, now),
+            Effect::SourceControl {
+                on, worktree, ask, ..
+            } => self.apply_at(
+                Event::SourceControl {
+                    on,
+                    worktree,
+                    answer: ask.unsent(why),
+                },
+                now,
+            ),
+            Effect::SendCommitFix { label, .. } => self.apply_at(
+                Event::CommitFixSent {
+                    label,
+                    result: Err(why),
+                },
+                now,
+            ),
             Effect::SyncReviewFindings { generation, .. } => {
                 self.review_sync_busy(generation);
             }
@@ -7298,6 +7443,24 @@ impl App {
                     dirty |= self.fetch_diff_panel();
                 }
                 dirty
+            }
+            Event::SourceControl {
+                on,
+                worktree,
+                answer,
+            } => self.source_control_answered(&on, worktree, answer),
+            Event::CommitFixSent { label, result } => {
+                match result {
+                    Ok(()) => {
+                        self.sidebar
+                            .notify(Level::Info, format!("sent the commit failure to {label}"));
+                    }
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("send to {label}: {why}"));
+                    }
+                }
+                true
             }
             Event::DiffPanelChanged { worktree } => {
                 if self.diff_panel.as_ref().is_some_and(|panel| {
@@ -9640,6 +9803,12 @@ impl App {
                     DiffPanelAction::SendComments(batch) => {
                         self.send_diff_comments(on, worktree, batch, now.system);
                     }
+                    DiffPanelAction::SourceControl(ask) => {
+                        self.ask_source_control(&on, worktree, ask, now);
+                    }
+                    DiffPanelAction::FixCommitWithAgent(why) => {
+                        self.fix_commit_with_agent(on, worktree, &why);
+                    }
                 }
                 true
             }
@@ -11609,6 +11778,13 @@ impl App {
             Asked::DiffPanel { on, worktree } => {
                 self.toggle_diff_panel(on, worktree, wall);
             }
+            Asked::SourceControl {
+                on,
+                worktree,
+                intent,
+            } => {
+                self.open_source_control(&on, worktree, intent, now);
+            }
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
             }
@@ -12629,6 +12805,127 @@ impl App {
             revision,
         });
         false
+    }
+
+    fn worktree_dir(&self, on: &Machine, worktree: WorktreeId) -> Option<Dir> {
+        self.projected
+            .holding(on, worktree)
+            .map(|(_, row)| row.folder.clone())
+    }
+
+    fn ask_source_control(
+        &mut self,
+        on: &Machine,
+        worktree: WorktreeId,
+        ask: SourceControlAsk,
+        now: Moment,
+    ) {
+        if let Some(dir) = self.worktree_dir(on, worktree) {
+            self.queue_effect(Effect::SourceControl {
+                on: on.clone(),
+                worktree,
+                dir,
+                ask,
+            });
+        } else {
+            let answer = ask.unsent("lune knows no folder of this worktree".to_owned());
+            self.apply_at(
+                Event::SourceControl {
+                    on: on.clone(),
+                    worktree,
+                    answer,
+                },
+                now,
+            );
+        }
+    }
+
+    fn source_control_of(
+        &mut self,
+        on: &Machine,
+        worktree: WorktreeId,
+    ) -> Option<&mut SourceControlDrawer> {
+        self.diff_panel
+            .as_mut()
+            .filter(|open| open.source.matches(on) && open.worktree == worktree)
+            .map(|open| open.panel.source_control_mut())
+    }
+
+    fn source_control_answered(
+        &mut self,
+        on: &Machine,
+        worktree: WorktreeId,
+        answer: SourceControlAnswer,
+    ) -> bool {
+        let news = answer.news();
+        let (changed_files, changed_branch) = (answer.changed_files(), answer.changed_branch());
+        let shown = match self.source_control_of(on, worktree) {
+            Some(drawer) => {
+                let shown = drawer.answered(answer);
+                if changed_files {
+                    let _ = self.fetch_diff_panel();
+                }
+                if changed_branch && let Some(dir) = self.worktree_dir(on, worktree) {
+                    self.queue_effect(Effect::SourceControl {
+                        on: on.clone(),
+                        worktree,
+                        dir,
+                        ask: SourceControlAsk::Status,
+                    });
+                }
+                shown
+            }
+            None if matches!(answer, SourceControlAnswer::Status(_)) => return false,
+            None => false,
+        };
+        if !shown && let Some((level, news)) = news {
+            self.sidebar.notify(level, news);
+        }
+        true
+    }
+
+    fn open_source_control(
+        &mut self,
+        on: &Machine,
+        worktree: WorktreeId,
+        intent: SourceControlIntent,
+        now: Moment,
+    ) {
+        if self.source_control_of(on, worktree).is_none() {
+            self.open_diff_panel(on.clone(), worktree, now.system);
+        }
+        let drawer = self
+            .source_control_of(on, worktree)
+            .expect("the diff panel of the worktree is open");
+        for action in [drawer.open(), drawer.start(intent)] {
+            match action {
+                DrawerAction::Ask(ask) => self.ask_source_control(on, worktree, ask, now),
+                DrawerAction::None | DrawerAction::FixCommitWithAgent(_) => {}
+            }
+        }
+    }
+
+    fn fix_commit_with_agent(&mut self, on: Machine, worktree: WorktreeId, why: &str) {
+        let agents = self.sidebar.worktree_agents(&on, worktree);
+        let Some(target) = agents
+            .into_iter()
+            .find(|agent| agent.send_warning().is_none())
+        else {
+            self.sidebar.notify(
+                Level::Warn,
+                "no agent in this worktree is free to fix the commit".to_owned(),
+            );
+            return;
+        };
+        self.queue_effect(Effect::SendCommitFix {
+            on,
+            key: target.key,
+            label: target.label,
+            prompt: format!(
+                "`git commit` failed in this worktree. Fix the cause without bypassing the git \
+                 hooks, and leave the commit to me:\n\n{why}\n"
+            ),
+        });
     }
 
     fn review_sync_busy(&mut self, generation: NonZeroU64) {
@@ -24019,6 +24316,62 @@ diff --git a/src/two.rs b/src/two.rs\n\
         run_palette_diff_panel(&mut app, &mut terminal);
         assert!(app.diff_panel.is_none());
         assert!(matches!(app.holder(), Holder::Sidebar(_)));
+    }
+
+    #[test]
+    fn source_control_opens_from_the_menu_and_asks_through_the_host() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let _ = app.take_effects();
+        let asks = |app: &mut App| -> Vec<SourceControlAsk> {
+            app.take_effects()
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::SourceControl { ask, .. } => Some(ask),
+                    _ => None,
+                })
+                .collect()
+        };
+        app.follow(
+            Asked::SourceControl {
+                on: Machine::Local,
+                worktree,
+                intent: SourceControlIntent::Push,
+            },
+            now,
+        );
+        let push = SourceControlAsk::Push(luned::source_control::ManualPush::FastForward);
+        assert_eq!(asks(&mut app), [SourceControlAsk::Status, push.clone()]);
+
+        let answered =
+            |app: &mut App, answer| app.source_control_answered(&Machine::Local, worktree, answer);
+        assert!(answered(&mut app, push.unsent("no way".to_owned())));
+        let status = luned::source_control::WorktreeStatus {
+            branch: Some("work".to_owned()),
+            base_branch: None,
+            upstream: None,
+            files: vec![luned::source_control::WorktreeFile {
+                path: "a.txt".to_owned(),
+                state: luned::source_control::FileState::Untracked,
+            }],
+            in_progress: None,
+        };
+        assert!(answered(&mut app, SourceControlAnswer::Status(Ok(status))));
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(
+            matches!(asks(&mut app).as_slice(), [SourceControlAsk::Stage { .. }]),
+            "Enter stages the selected file"
+        );
+
+        app.close_diff_panel(now.system);
+        let late = SourceControlAnswer::Status(Err("late".to_owned()));
+        assert!(!answered(&mut app, late), "a closed panel drops its status");
     }
 
     #[test]

@@ -197,9 +197,13 @@ impl Daemon for OverTailnet {
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
     type NewProjectStream = <Host as Daemon>::NewProjectStream;
     type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
+    type CreatePullRequestStream = <Host as Daemon>::CreatePullRequestStream;
     type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
+    type DraftSourceControlStream = <Host as Daemon>::DraftSourceControlStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
     type FramesStream = <Host as Daemon>::FramesStream;
+    type GitCommitStream = <Host as Daemon>::GitCommitStream;
+    type GitPushStream = <Host as Daemon>::GitPushStream;
     type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
     type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
     type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
@@ -542,6 +546,78 @@ impl Daemon for OverTailnet {
             .await?
             .into();
         Daemon::rebase(&*self.0, request).await
+    }
+
+    async fn git_status(
+        &self,
+        mut request: Request<api::GitStatusRequest>,
+    ) -> Result<Response<api::GitStatusResponse>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitStatus", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_status(&*self.0, request).await
+    }
+
+    async fn git_stage(
+        &self,
+        mut request: Request<api::GitStageRequest>,
+    ) -> Result<Response<api::GitStageResponse>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitStage", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_stage(&*self.0, request).await
+    }
+
+    async fn git_commit(
+        &self,
+        mut request: Request<api::GitCommitRequest>,
+    ) -> Result<Response<Self::GitCommitStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitCommit", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_commit(&*self.0, request).await
+    }
+
+    async fn git_push(
+        &self,
+        mut request: Request<api::GitPushRequest>,
+    ) -> Result<Response<Self::GitPushStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitPush", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_push(&*self.0, request).await
+    }
+
+    async fn create_pull_request(
+        &self,
+        mut request: Request<api::CreatePullRequestRequest>,
+    ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("CreatePullRequest", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::create_pull_request(&*self.0, request).await
+    }
+
+    async fn draft_source_control(
+        &self,
+        mut request: Request<api::DraftSourceControlRequest>,
+    ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("DraftSourceControl", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::draft_source_control(&*self.0, request).await
     }
 
     async fn waiting(
@@ -1674,9 +1750,13 @@ mod tests {
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type NewProjectStream = <Host as Daemon>::NewProjectStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
+            type CreatePullRequestStream = <Host as Daemon>::CreatePullRequestStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
+            type DraftSourceControlStream = <Host as Daemon>::DraftSourceControlStream;
             type FileIssueStream = BoxStream<api::FileIssueResponse>;
             type FramesStream = BoxStream<ToViewer>;
+            type GitCommitStream = <Host as Daemon>::GitCommitStream;
+            type GitPushStream = <Host as Daemon>::GitPushStream;
             type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
             type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
             type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
@@ -2034,6 +2114,42 @@ mod tests {
                 Ok(Response::new(Box::pin(tokio_stream::once(Ok(
                     api::RebaseResponse::default(),
                 )))))
+            }
+            async fn git_status(
+                &self,
+                _: Request<api::GitStatusRequest>,
+            ) -> Result<Response<api::GitStatusResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn git_stage(
+                &self,
+                _: Request<api::GitStageRequest>,
+            ) -> Result<Response<api::GitStageResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn git_commit(
+                &self,
+                _: Request<api::GitCommitRequest>,
+            ) -> Result<Response<Self::GitCommitStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn git_push(
+                &self,
+                _: Request<api::GitPushRequest>,
+            ) -> Result<Response<Self::GitPushStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn create_pull_request(
+                &self,
+                _: Request<api::CreatePullRequestRequest>,
+            ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn draft_source_control(
+                &self,
+                _: Request<api::DraftSourceControlRequest>,
+            ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+                Err(Status::unimplemented("unused"))
             }
             async fn waiting(
                 &self,

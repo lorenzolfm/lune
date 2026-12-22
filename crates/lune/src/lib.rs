@@ -80,6 +80,8 @@ mod sections;
 mod ship;
 mod sidebar;
 mod skills;
+mod source_control_cli;
+mod source_control_drawer;
 mod speech;
 mod spots;
 mod start;

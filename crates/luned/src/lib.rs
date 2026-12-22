@@ -73,6 +73,7 @@ pub mod shells;
 mod shows;
 pub mod skills;
 pub mod sleep;
+pub mod source_control;
 pub(crate) mod stamp;
 pub mod state;
 mod statuses;
