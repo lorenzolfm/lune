@@ -2084,7 +2084,7 @@ mod tests {
         let rendered = row_text(&buffer, area);
         assert!(
             rendered.contains(&format!(
-                "☾ {PILL_LEFT}INSERT{PILL_RIGHT} ●2 •1 ⠋3 › {} vps:lune › {} main (feat)",
+                "☾ {PILL_LEFT}INSERT{PILL_RIGHT} ◈2 •1 ⠋3 › {} vps:lune › {} main (feat)",
                 icons::PROJECT,
                 icons::WORKTREE
             )),
@@ -2459,7 +2459,7 @@ mod tests {
             (
                 LiveMark::Waiting,
                 Duration::from_mins(3),
-                "●",
+                "◈",
                 "3m",
                 Duration::from_mins(1),
             ),
@@ -3223,5 +3223,68 @@ mod tests {
         );
         assert!(!inner_row.contains("type to take"), "{inner_row}");
         moonlight::assert_buffer_contrast(&inner_buf, "statusbar foreign size inner");
+    }
+
+    #[test]
+    fn status_bar_marks_and_tallies_remain_distinct_under_colourless() {
+        use std::collections::HashSet;
+
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 120, 1);
+
+        let tallies_snapshot = Snapshot {
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: true,
+            },
+            tallies: CollapsedTallies {
+                waiting: 2,
+                unread: 1,
+                busy: 3,
+            },
+            ..Snapshot::default()
+        };
+        let mut tally_buf = Buffer::empty(area);
+        draw(
+            &mut tally_buf,
+            area,
+            &tallies_snapshot,
+            SpinnerFrame::REST,
+            wall,
+        );
+        moonlight::Look::Colourless.recolour(&mut tally_buf);
+        let tally_row = row_text(&tally_buf, area);
+        assert!(tally_row.contains("◈2 •1 ⠋3"), "{tally_row}");
+
+        let marks = [
+            (LiveMark::Waiting, "◈"),
+            (LiveMark::Idle, "●"),
+            (LiveMark::Error, "✗"),
+            (LiveMark::Ended, "○"),
+            (LiveMark::Busy, SpinnerFrame::REST.glyph()),
+        ];
+        let mut seen = HashSet::new();
+        for (mark, expected) in marks {
+            let snapshot = Snapshot {
+                view: Some(ViewInfo {
+                    marked: Some(ViewMarked { mark, since: None }),
+                    icon: None,
+                    label: "agent".to_owned(),
+                    harness: None,
+                    telemetry: None,
+                }),
+                ..Snapshot::default()
+            };
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            moonlight::Look::Colourless.recolour(&mut buffer);
+            let row = row_text(&buffer, area);
+            assert!(
+                row.contains(&format!("{expected} agent")),
+                "{mark:?}: {row}"
+            );
+            seen.insert(expected);
+        }
+        assert_eq!(seen.len(), marks.len());
     }
 }

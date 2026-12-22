@@ -588,7 +588,7 @@ fn render_120x40_shows_ranked_boxes_headings_counts_and_rows() {
     assert!(text.contains("asks permission"), "{text}");
     assert!(text.contains("2 of 14 checks failed"), "{text}");
     assert!(
-        text.contains("■■□") && text.contains("2/3 review"),
+        text.contains("■▸□") && text.contains("2/3 review"),
         "{text}"
     );
     assert!(
@@ -2657,4 +2657,85 @@ fn automations_render_next_run_and_recent_outcomes_in_wide_and_narrow_layouts() 
         tight.contains("Flows"),
         "missing Flows header in tight layout:\n{tight}"
     );
+}
+
+#[test]
+fn step_tracker_renders_distinct_stage_glyphs_under_colourless() {
+    use std::collections::HashSet;
+
+    let step = StepAt::of(2, 3).unwrap();
+    let paused = FlowStatus::Paused {
+        reason: PauseReason::UserPaused,
+        taken_over: false,
+        notice_dismissed: false,
+    };
+    let make_flow = |name: &str, status: FlowStatus| FlowLine {
+        harness: None,
+        harness_next: None,
+        name: name.to_owned(),
+        place: place("lune", name),
+        step,
+        stage: "review".to_owned(),
+        badge: "stage".to_owned(),
+        status,
+        detail: None,
+        limit_resets_at: None,
+        since: Some(wall() - Duration::from_secs(60)),
+        jump: wt_jump(Machine::Local, 1),
+    };
+    let flows = vec![
+        make_flow("run-flow", FlowStatus::Running),
+        make_flow("done-flow", FlowStatus::Merged),
+        make_flow("queue-flow", FlowStatus::Queued),
+        make_flow("pause-flow", paused),
+    ];
+    let board = board_single(Vec::new(), flows, Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let area = Rect::new(0, 0, 120, 30);
+    let mut buffer = Buffer::empty(area);
+    pane.draw(&mut buffer, area, true, SingleKeyShortcuts::Enabled);
+    moonlight::Look::Colourless.recolour(&mut buffer);
+
+    let text: String = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let expected_pane_trackers = ["■▸□", "■✓□", "■◦□"];
+    for tracker in expected_pane_trackers {
+        assert!(text.contains(tracker), "missing {tracker} in:\n{text}");
+    }
+
+    let render_tracker_colourless = |status: FlowStatus| -> String {
+        let segs = super::plots::step_tracker(step, status);
+        let spans: Vec<ratatui::text::Span<'static>> = segs
+            .into_iter()
+            .map(|seg| ratatui::text::Span::styled(seg.text, seg.style))
+            .collect();
+        let line = ratatui::text::Line::from(spans);
+        let tracker_area = Rect::new(0, 0, 3, 1);
+        let mut tracker_buf = Buffer::empty(tracker_area);
+        ratatui::widgets::Widget::render(line, tracker_area, &mut tracker_buf);
+        moonlight::Look::Colourless.recolour(&mut tracker_buf);
+        (0..3)
+            .map(|x| tracker_buf[(x, 0)].symbol())
+            .collect::<String>()
+    };
+    let rendered = [
+        render_tracker_colourless(FlowStatus::Running),
+        render_tracker_colourless(FlowStatus::Merged),
+        render_tracker_colourless(FlowStatus::Queued),
+        render_tracker_colourless(paused),
+    ];
+    assert_eq!(rendered, ["■▸□", "■✓□", "■◦□", "■⏸□"]);
+    let stage_symbols: HashSet<char> = rendered
+        .iter()
+        .flat_map(|tracker| tracker.chars())
+        .collect();
+    assert_eq!(stage_symbols.len(), 6, "{stage_symbols:?}");
 }
