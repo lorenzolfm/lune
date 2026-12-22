@@ -120,13 +120,16 @@ struct ChatHistory {
 
     mutating func pick(_ machine: String, _ harness: Harness, carryDraft: Bool = false) {
         if current?.machine == machine && current?.harness == harness { return }
-        let source = current
         let next = targetThread(for: machine, harness: harness)
-        let draft = carryDraft ? transferableDraft(from: source, to: next) : nil
-        let clearedEarly = draft != nil && source?.turns.isEmpty == true
-        if clearedEarly { source?.outbox.typed = "" }
+        guard carryDraft, let source = current, !source.busy, next.outbox.typed.isEmpty,
+            let draft = source.outbox.takeDraft()
+        else {
+            show(next)
+            return
+        }
         show(next)
-        finishDraftTransfer(draft, from: source, to: next, clearedEarly: clearedEarly)
+        let holder = current === next ? next : source
+        holder.outbox.typed = draft
     }
 
     private func targetThread(for machine: String, harness: Harness) -> ChatThread {
@@ -135,28 +138,6 @@ struct ChatHistory {
             $0.machine == machine && $0.harness == harness && (!freshOnly || $0.unsent)
         }
         return existing ?? ChatThread(machine: machine, harness: harness)
-    }
-
-    private func transferableDraft(from source: ChatThread?, to target: ChatThread) -> String? {
-        guard let source, !source.busy, !source.outbox.locked, !source.outbox.typed.isEmpty,
-            !target.outbox.locked, target.outbox.typed.isEmpty
-        else { return nil }
-        return source.outbox.typed
-    }
-
-    private func finishDraftTransfer(
-        _ draft: String?,
-        from source: ChatThread?,
-        to target: ChatThread,
-        clearedEarly: Bool
-    ) {
-        guard let draft else { return }
-        if current === target {
-            if !clearedEarly { source?.outbox.typed = "" }
-            target.outbox.typed = draft
-        } else if clearedEarly {
-            source?.outbox.typed = draft
-        }
     }
 
     mutating func show(_ next: ChatThread) {

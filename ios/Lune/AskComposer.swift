@@ -114,6 +114,10 @@ enum BriefStatus: Equatable {
         self == .empty
     }
 
+    var disconnected: BriefStatus {
+        loaded.map(BriefStatus.ready) ?? .empty
+    }
+
     static func loaded(from brief: TalkBrief, existing: LoadedBrief?) -> BriefStatus {
         let fresh = LoadedBrief(brief)
         let retained = fresh ?? (existing?.session == brief.session ? existing : nil)
@@ -129,7 +133,6 @@ enum BriefStatus: Equatable {
 
 struct TalkBriefContent: View {
     let status: BriefStatus
-    var showFailure = true
     let retry: () -> Void
 
     var body: some View {
@@ -162,10 +165,8 @@ struct TalkBriefContent: View {
         case .ready:
             EmptyView()
         case .failed(_, let message, _):
-            if showFailure {
-                Section {
-                    ErrorNotice(message, retry: retry)
-                }
+            Section {
+                ErrorNotice(message, retry: retry)
             }
         }
     }

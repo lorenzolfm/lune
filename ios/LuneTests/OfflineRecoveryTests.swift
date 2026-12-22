@@ -4,6 +4,8 @@ import Testing
 
 @testable import Lune
 
+private struct OfflineSendError: Error {}
+
 @MainActor
 struct OfflineRecoveryTests {
     private var offline: Reached {
@@ -123,27 +125,60 @@ struct OfflineRecoveryTests {
         #expect(chats.recent.contains { $0 === source })
     }
 
-    @Test func offlineHostBannerShowsRetryOnlyWhenUnreachedWithoutSwitchAndWithCallback() {
+    @Test func chatHistoryLeavesNoFailureBehindWithACarriedDraft() async throws {
+        var chats = ChatHistory()
+        chats.pick("mac", .claudeCode)
+        let source = try #require(chats.current)
+        source.outbox.typed = "ship the fix"
+        await source.outbox.send { _ in throw OfflineSendError() }
+        guard case .failed = source.outbox.outgoing else {
+            Issue.record("a send that throws must fail")
+            return
+        }
+
+        chats.pick("linux", .claudeCode, carryDraft: true)
+
+        #expect(chats.current?.outbox.typed == "ship the fix")
+        #expect(source.outbox.typed.isEmpty)
+        #expect(source.outbox.outgoing == .typing)
+    }
+
+    @Test func aLockedOutboxKeepsItsDraft() async {
+        let outbox = Outbox()
+        outbox.typed = "on its way"
+        await outbox.send { _ in
+            #expect(outbox.takeDraft() == nil)
+            #expect(outbox.typed == "on its way")
+        }
+    }
+
+    @Test func aDisconnectedBriefKeepsOnlyWhatWasLoaded() throws {
+        let brief = try #require(
+            LoadedBrief(
+                TalkBrief(
+                    session: "s1", briefedAt: nil, brief: "All quiet", preparing: false, error: nil)
+            ))
+        let interrupted: [(LoadedBrief?) -> BriefStatus] = [
+            { .loading(existing: $0, request: .retryFailed, machine: "mac") },
+            { .preparing(existing: $0) },
+            { .failed(existing: $0, message: "connection lost") },
+        ]
+        for status in interrupted {
+            #expect(status(brief).disconnected == .ready(brief))
+            #expect(status(nil).disconnected == .empty)
+        }
+        #expect(BriefStatus.ready(brief).disconnected == .ready(brief))
+        #expect(BriefStatus.empty.disconnected == .empty)
+    }
+
+    @Test func offlineHostBannerShowsRetryOnlyWhenUnreachedWithoutSwitch() {
         let unreached = AwayMachine(name: "mac", via: "hub", status: offlineAway)
         let reaching = AwayMachine(name: "mac", via: "hub", status: .reaching)
         let switchAction = HostSwitchAction(target: "linux") {}
 
-        var retried = false
-        let eligible = OfflineHostBanner(away: unreached, switchAction: nil) {
-            retried = true
-        }
-        #expect(eligible.showsRetry)
-        eligible.retry?()
-        #expect(retried)
-
-        let whileReaching = OfflineHostBanner(away: reaching, switchAction: nil) {}
-        #expect(!whileReaching.showsRetry)
-
-        let withSwitch = OfflineHostBanner(away: unreached, switchAction: switchAction) {}
-        #expect(!withSwitch.showsRetry)
-
-        let withoutCallback = OfflineHostBanner(away: unreached, switchAction: nil, retry: nil)
-        #expect(!withoutCallback.showsRetry)
+        #expect(OfflineHostBanner(away: unreached, switchAction: nil) { _ in }.showsRetry)
+        #expect(!OfflineHostBanner(away: reaching, switchAction: nil) { _ in }.showsRetry)
+        #expect(!OfflineHostBanner(away: unreached, switchAction: switchAction) { _ in }.showsRetry)
     }
 
     @Test func machineReachPickerTitleAndSymbolMatchReachabilityStates() {

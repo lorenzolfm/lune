@@ -228,7 +228,7 @@ private struct ChatTranscript: View {
         .offlineHostBannerInset(
             away: activeMachine?.away,
             switchAction: switchAction,
-            retry: { Task { await luned.refresh() } }
+            retry: { luned.refresh(via: $0) }
         )
         .safeAreaInset(edge: .bottom) {
             AskComposer(
@@ -273,7 +273,10 @@ private struct ChatTranscript: View {
             let target = MachineReachability.alternateOnlineHost(
                 in: machines, excluding: thread.machine)
         else { return nil }
-        return HostSwitchAction(target: target) { switchOfflineHost(target, thread.harness) }
+        return HostSwitchAction(target: target) {
+            dictation.stop()
+            switchOfflineHost(target, thread.harness)
+        }
     }
 
     private var waiting: Bool { thread.busy && !thread.outbox.locked }
