@@ -114,6 +114,7 @@ struct ProjectView: View {
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
+        .announceOfflineMachines(machine.map { [$0] } ?? [])
     }
 
     private func confirmClose(_ worktree: Worktree) {

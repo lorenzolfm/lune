@@ -55,33 +55,35 @@ use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
     ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
     CloseForwardRequest, CloseForwardResponse, ControlFlowRequest, CreateIssueRequest,
-    DraftIssueRequest, DraftIssueResponse, DumpTerminalRequest, DumpTerminalResponse,
-    FileIssueRequest, FileIssueResponse, FlowStateResponse, FocusViewRequest, FramesRequest,
-    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
-    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
-    InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest,
-    JournalResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
-    KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
-    ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListForwardsRequest,
-    ListForwardsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
-    ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
-    ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSessionsRequest, ListSessionsResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
-    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
-    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
-    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
-    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SearchSessionsRequest, SearchSessionsResponse,
-    SendInputRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse,
-    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
-    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
-    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    CreatePullRequestRequest, CreatePullRequestResponse, DraftIssueRequest, DraftIssueResponse,
+    DraftSourceControlRequest, DraftSourceControlResponse, DumpTerminalRequest,
+    DumpTerminalResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FocusViewRequest,
+    FramesRequest, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
+    GitStageRequest, GitStageResponse, GitStatusRequest, GitStatusResponse, HardwareRequest,
+    HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse, InspectPullAckRequest,
+    InspectPullAckResponse, InspectReviewPostRequest, InspectReviewPostResponse,
+    IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest, JournalResponse,
+    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
+    ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
+    ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
+    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse,
+    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
+    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
+    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
+    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
+    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
+    SearchSessionsResponse, SendInputRequest, SetFlowLimitsRequest, SetFlowLimitsResponse,
+    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -102,6 +104,9 @@ use crate::prunes::{self, Lunes, Occupied};
 use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
 use crate::sayings::ToSay;
+use crate::source_control::{
+    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncreated,
+};
 use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
@@ -369,6 +374,7 @@ pub async fn serve(
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
     let orchestrators = orchestrators::start(core.clone(), layouts.clone(), projects_kept)?;
+    let automations = crate::automations::start(core.clone(), projects_kept)?;
     flows
         .send(flows::Command::AttachReviewWatch(review_watch.clone()))
         .map_err(|_| io::Error::other("flows stopped before attaching review watch"))?;
@@ -434,6 +440,7 @@ pub async fn serve(
         flows,
         review_watch,
         orchestrators,
+        automations,
         talk,
         listings,
         git_refresher,
@@ -845,6 +852,7 @@ struct Host {
     flows: SyncSender<flows::Command>,
     review_watch: SyncSender<review_watch::Command>,
     orchestrators: SyncSender<orchestrators::Command>,
+    automations: SyncSender<crate::automations::Command>,
     talk: talk::TalkHandle,
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
@@ -1625,6 +1633,185 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let answer = late(move || Ok::<_, Unfiled>(creation.create()?.answer()));
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    async fn git_status(
+        &self,
+        request: Request<GitStatusRequest>,
+    ) -> Result<Response<GitStatusResponse>, Status> {
+        let GitStatusRequest { on, dir } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .git_status(source_control::status_request(None, &dir))
+                .await;
+        }
+        let status = blocking(move || git::worktree_status(&dir))
+            .await?
+            .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(status.into_api()))
+    }
+
+    async fn git_stage(
+        &self,
+        request: Request<GitStageRequest>,
+    ) -> Result<Response<GitStageResponse>, Status> {
+        let GitStageRequest {
+            on,
+            dir,
+            target,
+            change,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        let target = StageTarget::of_api(target).map_err(InvalidRequest::new)?;
+        let change = StageChange::of_api(change).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .git_stage(source_control::stage_request(None, &dir, target, change))
+                .await;
+        }
+        let git_refresher = self.git_refresher.clone();
+        let files = blocking(move || {
+            let files = source_control::stage_at(&dir, &target, change)?;
+            let _ = git_refresher.refresh(&dir);
+            Ok::<_, String>(files)
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(source_control::staged_response(files)))
+    }
+
+    type GitCommitStream = Counted<Result<GitCommitResponse, Status>>;
+
+    async fn git_commit(
+        &self,
+        request: Request<GitCommitRequest>,
+    ) -> Result<Response<Self::GitCommitStream>, Status> {
+        let GitCommitRequest {
+            on,
+            dir,
+            message,
+            amend,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .git_commit(source_control::commit_request(None, &dir, message, amend))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let git_refresher = self.git_refresher.clone();
+        let answer = late(move || {
+            let committed =
+                git::commit_changes(&dir, &message, amend).map_err(PreconditionFailed::new)?;
+            let _ = git_refresher.refresh(&dir);
+            Ok::<_, PreconditionFailed>(committed.into_api())
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type GitPushStream = Counted<Result<GitPushResponse, Status>>;
+
+    async fn git_push(
+        &self,
+        request: Request<GitPushRequest>,
+    ) -> Result<Response<Self::GitPushStream>, Status> {
+        let GitPushRequest { on, dir, push } = request.into_inner();
+        let dir = directory(&dir)?;
+        let push = ManualPush::of_api(push).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .git_push(source_control::push_request(None, &dir, push))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let git_refresher = self.git_refresher.clone();
+        let answer = late(move || {
+            let outcome = git::push_manually(&dir, &push)
+                .map_err(|rejection| PreconditionFailed::new(rejection.to_string()))?;
+            if matches!(outcome, PushOutcome::Pushed { .. }) {
+                let _ = git_refresher.refresh(&dir);
+                source_control::forget_pulls(&dir);
+            }
+            Ok::<_, PreconditionFailed>(outcome.into_api())
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type CreatePullRequestStream = Counted<Result<CreatePullRequestResponse, Status>>;
+
+    async fn create_pull_request(
+        &self,
+        request: Request<CreatePullRequestRequest>,
+    ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+        let CreatePullRequestRequest {
+            on,
+            dir,
+            title,
+            body,
+            base,
+            draft,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .create_pull_request(source_control::create_pr_request(
+                    None, &dir, title, body, base, draft,
+                ))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let git_refresher = self.git_refresher.clone();
+        let answer = late(move || {
+            let created = source_control::create_pull_request_at(
+                &dir,
+                &title,
+                &body,
+                base.as_deref(),
+                draft,
+            )?;
+            let _ = git_refresher.refresh(&dir);
+            source_control::forget_pulls(&dir);
+            Ok::<_, Uncreated>(created.to_api())
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type DraftSourceControlStream = Counted<Result<DraftSourceControlResponse, Status>>;
+
+    async fn draft_source_control(
+        &self,
+        request: Request<DraftSourceControlRequest>,
+    ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+        let DraftSourceControlRequest {
+            on,
+            dir,
+            kind,
+            harness,
+        } = request.into_inner();
+        let dir = directory(&dir)?;
+        let kind = DraftKind::of_api(kind).map_err(InvalidRequest::new)?;
+        let harness =
+            Harness::said(harness).map_err(|why| InvalidRequest::new(format!("harness: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .draft_source_control(source_control::draft_request(None, &dir, kind, harness))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late_cancellable(move |wanted| {
+            let drafted = source_control::draft_while(&dir, kind, harness, wanted)?;
+            Some(
+                drafted
+                    .map(|text| text.to_api())
+                    .map_err(PreconditionFailed::new),
+            )
+        });
         Ok(Response::new(self.counted(answer)))
     }
 
@@ -2463,6 +2650,287 @@ impl Daemon for Host {
                 state::folder().map_err(|unset| PreconditionFailed::new(unset.to_string()))?;
             crate::review_findings::execute_list(&state_dir).map_err(PreconditionFailed::new)
         })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn create_automation(
+        &self,
+        request: Request<api::CreateAutomationRequest>,
+    ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+        let req = request.into_inner();
+        let parsed_schedule = crate::automations::schedule::Schedule::of_api(req.schedule.clone())
+            .map_err(InvalidRequest::new)?;
+        let parsed_session_mode = crate::automations::store::SessionMode::of_api(req.session_mode)
+            .map_err(InvalidRequest::new)?;
+        let parsed_harness = req
+            .harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_launch = LaunchOptions::of_api(req.launch_options.clone())
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        parsed_launch
+            .validate(parsed_harness.unwrap_or(Harness::ClaudeCode))
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(req.on.clone()).await? {
+            let mut forwarded = req;
+            forwarded.on = None;
+            return daemon.create_automation(forwarded).await;
+        }
+        let spec = crate::automations::CreateSpec {
+            name: req.name,
+            project: req.project,
+            prompt: req.prompt,
+            schedule: parsed_schedule,
+            timezone: req.timezone,
+            precheck: req.precheck,
+            precheck_timeout_secs: req.precheck_timeout_secs,
+            session_mode: parsed_session_mode,
+            missed_run_grace_minutes: req.missed_run_grace_minutes,
+            paused: req.paused,
+            quiet: req.quiet,
+            harness: parsed_harness,
+            launch_options: parsed_launch,
+            extra_agent_args: req.extra_agent_args,
+        };
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::CreateAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Create {
+                        spec: Box::new(spec),
+                        answer,
+                    }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn list_automations(
+        &self,
+        request: Request<api::ListAutomationsRequest>,
+    ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+        let api::ListAutomationsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_automations(api::ListAutomationsRequest { on: None })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::ListAutomationsResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::List { answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn show_automation(
+        &self,
+        request: Request<api::ShowAutomationRequest>,
+    ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+        let api::ShowAutomationRequest { on, target } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .show_automation(api::ShowAutomationRequest { on: None, target })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::ShowAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Show { target, answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn update_automation(
+        &self,
+        request: Request<api::UpdateAutomationRequest>,
+    ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+        let req = request.into_inner();
+        let parsed_schedule = req
+            .schedule
+            .as_ref()
+            .map(|schedule| crate::automations::schedule::Schedule::of_api(Some(schedule.clone())))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_session_mode = req
+            .session_mode
+            .map(crate::automations::store::SessionMode::of_api)
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_harness = req
+            .harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let parsed_launch = req
+            .launch_options
+            .as_ref()
+            .map(|opts| LaunchOptions::of_api(Some(opts.clone())))
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        let precheck_patch = match (req.clear_precheck, req.precheck.as_ref()) {
+            (true, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("precheck and clear_precheck cannot both be set").into(),
+                );
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(cmd)) => crate::automations::FieldPatch::Set(cmd.clone()),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let harness_patch = match (req.clear_harness, parsed_harness) {
+            (true, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("harness and clear_harness cannot both be set").into(),
+                );
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(harness)) => crate::automations::FieldPatch::Set(harness),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let extra_agent_args_patch = if req.replace_extra_agent_args {
+            Some(req.extra_agent_args.clone())
+        } else if !req.extra_agent_args.is_empty() {
+            return Err(InvalidRequest::new(
+                "extra_agent_args requires replace_extra_agent_args to be true",
+            )
+            .into());
+        } else {
+            None
+        };
+        if let Some(mut daemon) = self.bridged_unsent(req.on.clone()).await? {
+            let mut forwarded = req;
+            forwarded.on = None;
+            return daemon.update_automation(forwarded).await;
+        }
+        let spec = crate::automations::UpdateSpec {
+            target: req.target,
+            name: req.name,
+            project: req.project,
+            prompt: req.prompt,
+            schedule: parsed_schedule,
+            timezone: req.timezone,
+            precheck: precheck_patch,
+            precheck_timeout_secs: req.precheck_timeout_secs,
+            session_mode: parsed_session_mode,
+            missed_run_grace_minutes: req.missed_run_grace_minutes,
+            paused: req.paused,
+            quiet: req.quiet,
+            harness: harness_patch,
+            launch_options: parsed_launch,
+            extra_agent_args: extra_agent_args_patch,
+        };
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::UpdateAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Update {
+                        spec: Box::new(spec),
+                        answer,
+                    }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn remove_automation(
+        &self,
+        request: Request<api::RemoveAutomationRequest>,
+    ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+        let api::RemoveAutomationRequest { on, target } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .remove_automation(api::RemoveAutomationRequest { on: None, target })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::RemoveAutomationResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::Remove { target, answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn run_automation_now(
+        &self,
+        request: Request<api::RunAutomationNowRequest>,
+    ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+        let api::RunAutomationNowRequest { on, target } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .run_automation_now(api::RunAutomationNowRequest { on: None, target })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::RunAutomationNowResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::RunNow { target, answer }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn list_automation_runs(
+        &self,
+        request: Request<api::ListAutomationRunsRequest>,
+    ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+        let api::ListAutomationRunsRequest { on, target, limit } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_automation_runs(api::ListAutomationRunsRequest {
+                    on: None,
+                    target,
+                    limit,
+                })
+                .await;
+        }
+        let automations = self.automations.clone();
+        let response = blocking(
+            move || -> Result<api::ListAutomationRunsResponse, DaemonError> {
+                let reply = crate::automations::ask(&automations, |answer| {
+                    crate::automations::Command::ListRuns {
+                        target,
+                        limit,
+                        answer,
+                    }
+                })
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+                reply.map_err(automation_daemon_error)
+            },
+        )
         .await??;
         Ok(Response::new(response))
     }
@@ -4921,6 +5389,15 @@ fn overnight_queue_to_api(
     }
 }
 
+fn automation_daemon_error(error: crate::automations::AutomationError) -> DaemonError {
+    match error {
+        crate::automations::AutomationError::Invalid(why) => InvalidRequest::new(why).into(),
+        crate::automations::AutomationError::Precondition(why) => {
+            PreconditionFailed::new(why).into()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -5090,6 +5567,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
@@ -5529,6 +6007,7 @@ mod tests {
             flows,
             review_watch,
             orchestrators,
+            automations: mpsc::sync_channel(1).0,
             talk: crate::talk::TalkHandle::disconnected(),
             listings: Arc::default(),
             git_refresher: crate::git::Refresher::disconnected(),

@@ -1,24 +1,59 @@
 name: Garimpo images
 
 on:
+  pull_request:
+    paths:
+      - .github/workflows/garimpo.yml
+      - nix/garimpo.nix
+      - garimpo.toml
+      - rust-toolchain.toml
+      - flake.nix
+      - flake.lock
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/mutants.toml
+      - .config/nextest.toml
+      - fuzz/**
+      - crates/mux/**
+      - crates/domain/**
+      - crates/protocol/**
+      - crates/waits/**
+      - crates/*/Cargo.toml
+      - proto/**
   push:
     branches: [main]
+    paths:
+      - .github/workflows/garimpo.yml
+      - nix/garimpo.nix
+      - garimpo.toml
+      - rust-toolchain.toml
+      - flake.nix
+      - flake.lock
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/mutants.toml
+      - .config/nextest.toml
+      - fuzz/**
+      - crates/mux/**
+      - crates/domain/**
+      - crates/protocol/**
+      - crates/waits/**
+      - crates/*/Cargo.toml
+      - proto/**
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
   group: garimpo-images-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  publish:
-    if: github.ref == 'refs/heads/main'
+  validate:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
-      packages: write
 
     steps:
       - name: actions/checkout v7
@@ -26,12 +61,106 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: actions/cache/restore v6.1.0, Nix flake inputs cache
+        id: cache-inputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-inputs
+          key: nix-inputs-v1-shared-${{ hashFiles('flake.lock') }}
+
+      - name: actions/cache/restore v6.1.0, Nix toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: actions/cache/restore v6.1.0, Nix release deps cache
+        id: cache-release
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-release
+          key: nix-release-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: nix-release-v1-x86_64-linux-
+
+      - name: actions/cache/restore v6.1.0, Garimpo fuzz deps cache
+        id: cache-garimpo-fuzz
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-garimpo-fuzz
+          key: nix-garimpo-fuzz-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml', 'nix/garimpo.nix', 'Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}
+
+      - name: Collect restored local Nix binary caches
+        id: nix-caches
+        run: |
+          set -euo pipefail
+          if [[ -z ${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
+            echo "collect-nix-caches: RUNNER_TEMP must name an existing directory" >&2
+            exit 1
+          fi
+          if [[ $RUNNER_TEMP == *[[:space:]?#]* ]]; then
+            echo "collect-nix-caches: RUNNER_TEMP must not contain whitespace, ? or #: $RUNNER_TEMP" >&2
+            exit 1
+          fi
+          if [[ -z ${GITHUB_OUTPUT:-} ]]; then
+            echo "collect-nix-caches: GITHUB_OUTPUT must be set" >&2
+            exit 1
+          fi
+          runner_temp="${RUNNER_TEMP%/}"
+          urls=()
+          for cache in garimpo-fuzz inputs release toolchain; do
+            dir="$runner_temp/nix-cache-$cache"
+            if [[ ! -e $dir ]]; then
+              continue
+            fi
+            if [[ ! -d $dir ]]; then
+              echo "collect-nix-caches: expected directory at $dir" >&2
+              exit 1
+            fi
+            if [[ ! -f $dir/nix-cache-info ]]; then
+              echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
+              continue
+            fi
+            urls+=("file://$dir?trusted=1&priority=$((${#urls[@]} + 1))")
+          done
+          printf 'extra-substituters=%s\n' "${urls[*]}" >> "$GITHUB_OUTPUT"
+          prefetch_urls=("${urls[@]}" "https://cache.nixos.org")
+          printf 'prefetch-substituters=%s\n' "${prefetch_urls[*]}" >> "$GITHUB_OUTPUT"
+
       - name: cachix/install-nix-action v31
         uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+            connect-timeout = 5
+            stalled-download-timeout = 30
+            download-attempts = 3
+            fallback = true
             access-tokens = github.com=${{ github.token }}
+            ${{ steps.nix-caches.outputs.extra-substituters != '' && format('extra-substituters = {0}', steps.nix-caches.outputs.extra-substituters) || '' }}
+
+      - name: Prefetch flake inputs from local cache, cache.nixos.org, and GitHub
+        env:
+          PREFETCH_SUBSTITUTERS: ${{ steps.nix-caches.outputs.prefetch-substituters }}
+        run: |
+          set -euo pipefail
+          if [[ -z ${PREFETCH_SUBSTITUTERS:-} ]]; then
+            echo "prefetch-inputs: PREFETCH_SUBSTITUTERS must be set" >&2
+            exit 1
+          fi
+          read -r -a prefetch_urls <<<"$PREFETCH_SUBSTITUTERS"
+          substituters_max=10
+          if (( ${#prefetch_urls[@]} == 0 || ${#prefetch_urls[@]} > substituters_max )); then
+            echo "prefetch-inputs: expected 1..$substituters_max substituters, got ${#prefetch_urls[@]}" >&2
+            exit 1
+          fi
+          for url in "${prefetch_urls[@]}"; do
+            if [[ $url != "https://cache.nixos.org" && ! $url =~ ^file:///[^[:space:]]+$ ]]; then
+              echo "prefetch-inputs: disallowed substituter URL: $url" >&2
+              exit 1
+            fi
+          done
+          nix flake prefetch-inputs --option substituters "$PREFETCH_SUBSTITUTERS" --option extra-substituters ""
 
       - name: Build both Linux images
         run: nix build -L -f nix/garimpo.nix smoke
@@ -39,6 +168,90 @@ jobs:
       - name: Exercise the Garimpo entrypoint offline
         timeout-minutes: 10
         run: ./result/bin/check-garimpo-images
+
+      - name: Export Garimpo fuzz deps cache
+        id: export-fuzz-cache
+        if: github.ref == 'refs/heads/main' && steps.cache-garimpo-fuzz.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          runner_temp="${RUNNER_TEMP%/}"
+          target_dir="$runner_temp/nix-cache-garimpo-fuzz"
+          fuzz_deps="$(nix build --no-link --print-out-paths -f nix/garimpo.nix fuzzDeps)"
+          if [[ ! -e $fuzz_deps ]]; then
+            echo "export-fuzz-cache: missing realized fuzzDeps at $fuzz_deps" >&2
+            exit 1
+          fi
+          stage="$(mktemp -d "$runner_temp/.nix-cache-garimpo-fuzz.XXXXXX")"
+          cleanup_stage() {
+            if [[ -n ${stage:-} && -d $stage ]]; then
+              rm -rf -- "$stage"
+            fi
+          }
+          trap cleanup_stage EXIT
+          nix copy --no-check-sigs --to "file://$stage?compression=none" "$fuzz_deps"
+          store_base="${fuzz_deps#/nix/store/}"
+          store_hash="${store_base%%-*}"
+          if [[ ! -f $stage/nix-cache-info || ! -f $stage/$store_hash.narinfo ]]; then
+            echo "export-fuzz-cache: export did not produce cache metadata for $fuzz_deps" >&2
+            exit 1
+          fi
+          rm -rf -- "$target_dir"
+          mv -- "$stage" "$target_dir"
+          stage=""
+          trap - EXIT
+          echo "saved=true" >> "$GITHUB_OUTPUT"
+
+      - name: actions/cache/save v6.1.0, Garimpo fuzz deps cache
+        if: github.ref == 'refs/heads/main' && steps.cache-garimpo-fuzz.outputs.cache-hit != 'true' && steps.export-fuzz-cache.outputs.saved == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-garimpo-fuzz
+          key: ${{ steps.cache-garimpo-fuzz.outputs.cache-primary-key }}
+
+      - name: Stage built image tarballs for publishing
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP%/}/garimpo-images"
+          rm -rf -- "$stage"
+          mkdir -p "$stage"
+          cp "$(nix build --no-link --print-out-paths -f nix/garimpo.nix fuzzImage)" "$stage/lune-fuzz.tar"
+          cp "$(nix build --no-link --print-out-paths -f nix/garimpo.nix mutantsImage)" "$stage/lune-mutants.tar"
+
+      - name: actions/upload-artifact v7, Garimpo image tarballs
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: garimpo-images
+          path: ${{ runner.temp }}/garimpo-images
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: actions/download-artifact v8, Garimpo image tarballs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: garimpo-images
+          path: ${{ runner.temp }}/garimpo-images
+
+      - name: Load verified image tarballs
+        run: |
+          set -euo pipefail
+          docker load --input "${RUNNER_TEMP%/}/garimpo-images/lune-fuzz.tar"
+          docker load --input "${RUNNER_TEMP%/}/garimpo-images/lune-mutants.tar"
 
       - name: docker/login-action v4.8.0
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
@@ -49,6 +262,7 @@ jobs:
 
       - name: Push revision and main tags
         run: |
+          set -euo pipefail
           for image in lune-fuzz lune-mutants; do
             for tag in "$GITHUB_SHA" main; do
               ref="ghcr.io/lorenzolfm/$image:$tag"

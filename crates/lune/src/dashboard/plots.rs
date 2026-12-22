@@ -6,6 +6,7 @@ use lune_protocol::telemetry::UsedPermille;
 use ratatui::style::{Color, Style};
 use unicode_width::UnicodeWidthStr as _;
 
+use crate::indicators;
 use crate::moonlight;
 
 pub const METER_WARN_PERMILLE: u16 = 800;
@@ -276,22 +277,23 @@ pub fn step_tracker(step: StepAt, status: FlowStatus) -> Vec<Seg> {
     assert!(current <= total);
     let mut segs = Vec::with_capacity(total);
     for idx in 1..=total {
-        let (glyph, style) = match idx.cmp(&current) {
-            std::cmp::Ordering::Less => ("■", mute()),
+        let ordering = idx.cmp(&current);
+        let glyph = indicators::step_stage_glyph(ordering, status);
+        let style = match ordering {
+            std::cmp::Ordering::Less | std::cmp::Ordering::Greater => mute(),
             std::cmp::Ordering::Equal => match status {
                 FlowStatus::Running | FlowStatus::StoppingForTakeOver => {
-                    ("■", Style::new().fg(moonlight::BLUE))
+                    Style::new().fg(moonlight::BLUE)
                 }
-                FlowStatus::Queued => ("◦", Style::new().fg(moonlight::YELLOW)),
+                FlowStatus::Queued => Style::new().fg(moonlight::YELLOW),
                 FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => {
-                    ("■", Style::new().fg(moonlight::GREEN))
+                    Style::new().fg(moonlight::GREEN)
                 }
                 FlowStatus::WaitingInteractive
                 | FlowStatus::Held { .. }
                 | FlowStatus::ConfirmMerge
-                | FlowStatus::Paused { .. } => ("□", mute()),
+                | FlowStatus::Paused { .. } => mute(),
             },
-            std::cmp::Ordering::Greater => ("□", mute()),
         };
         segs.push(Seg::new(glyph, style));
     }

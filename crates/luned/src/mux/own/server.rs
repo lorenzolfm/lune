@@ -1518,10 +1518,7 @@ impl Terminals {
     }
 
     pub fn rows_reader_at(socket: &Path) -> Result<RowsReader, Failure> {
-        let server = tasks::shared()
-            .block_on(Server::here_at(socket))?
-            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
-        Ok(RowsReader { server })
+        tasks::shared().block_on(RowsReader::connect_at(socket))
     }
 
     pub fn read_rows(
@@ -1658,6 +1655,23 @@ pub struct RowsReader {
 }
 
 impl RowsReader {
+    pub async fn connect_at(socket: &Path) -> Result<Self, Failure> {
+        let server = Server::here_at(socket)
+            .await?
+            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
+        Ok(Self { server })
+    }
+
+    pub async fn read_rows_async(
+        &self,
+        key: TerminalKey,
+        from: u32,
+        count: lune_protocol::ReadRowsCount,
+        expected_epoch: Option<u64>,
+    ) -> Result<RowsOutcome, Failure> {
+        read_rows_with_async(&self.server, key, from, count, expected_epoch).await
+    }
+
     pub fn read_rows(
         &self,
         key: TerminalKey,
@@ -1676,13 +1690,32 @@ fn read_rows_with(
     count: lune_protocol::ReadRowsCount,
     expected_epoch: Option<u64>,
 ) -> Result<RowsOutcome, Failure> {
+    tasks::shared().block_on(read_rows_with_async(
+        server,
+        key,
+        from,
+        count,
+        expected_epoch,
+    ))
+}
+
+async fn read_rows_with_async(
+    server: &Server,
+    key: TerminalKey,
+    from: u32,
+    count: lune_protocol::ReadRowsCount,
+    expected_epoch: Option<u64>,
+) -> Result<RowsOutcome, Failure> {
     let request = api::ReadRowsRequest {
         terminal: Some(key.said()),
         from: Some(from),
         count: count.get(),
         expected_epoch,
     };
-    let response = match server.ask(|mut client| async move { client.read_rows(request).await }) {
+    let response = match server
+        .asked(|mut client| async move { client.read_rows(request).await })
+        .await
+    {
         Ok(response) => response,
         Err(status) if status.code() == Code::Aborted => return Ok(RowsOutcome::Changed),
         Err(status) => return Err(refused(&status)),

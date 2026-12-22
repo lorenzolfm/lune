@@ -7,6 +7,7 @@ struct AskView: View {
     let opening: Opening?
     var onDismissSheet: (() -> Void)?
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var turns: [AskTurn] = []
@@ -26,11 +27,6 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
-            if let away = activeMachineReach?.away {
-                Section {
-                    OfflineHostBanner(away: away, switchAction: talkSwitchAction, style: .inline)
-                }
-            }
             if place.isTalk {
                 TalkBriefContent(status: briefStatus, retry: retryBrief)
             }
@@ -46,6 +42,7 @@ struct AskView: View {
         }
         .announce(briefStatus.failure.map(Spoken.error))
         .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
+        .announceReachability(of: activeMachineReach)
         .announceNews(of: turns.last)
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.immediately)
@@ -70,6 +67,11 @@ struct AskView: View {
         .interactiveDismissDisabled(busy)
         .navigationBarBackButtonHidden(busy)
         .destructiveConfirmation($confirmation)
+        .offlineHostBannerInset(
+            away: activeMachineReach?.away,
+            switchAction: talkSwitchAction,
+            retry: { luned.refresh(via: $0) }
+        )
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: outbox,
@@ -102,9 +104,12 @@ struct AskView: View {
         }
         .onChange(of: machines, initial: true) { _, _ in latchTalkHost() }
         .onChange(of: activeMachine) { _, _ in resetForHostChange() }
+        .onChange(of: activeMachineIsReached) { _, reached in
+            if !reached { briefStatus = briefStatus.disconnected }
+        }
         .refreshable {
-            if !(activeMachineReach?.isReached ?? false) { await luned.refresh() }
-            if place.isTalk {
+            if !activeMachineIsReached { await luned.refresh() }
+            if place.isTalk, activeMachineIsReached {
                 await loadBrief()
                 if briefStatus.isPreparing { briefRetryCount &+= 1 }
             }
@@ -118,9 +123,7 @@ struct AskView: View {
 }
 
 extension AskView {
-    private var machines: [MachineReach] {
-        luned.machineReaches
-    }
+    private var machines: [MachineReach] { luned.machineReaches }
 
     private var activeMachine: String? {
         guard place.isTalk else { return place.machine }
@@ -136,6 +139,10 @@ extension AskView {
         return machines.first { $0.name == name }
     }
 
+    private var activeMachineIsReached: Bool {
+        activeMachineReach?.isReached ?? false
+    }
+
     private var talkSwitchAction: HostSwitchAction? {
         guard place.isTalk, let name = activeMachine,
             let target = MachineReachability.alternateOnlineHost(in: machines, excluding: name)
@@ -143,20 +150,14 @@ extension AskView {
         return HostSwitchAction(target: target) { selectedHost = target }
     }
 
-    private var busy: Bool {
-        asking != nil || resending || outbox.locked
-    }
+    private var busy: Bool { asking != nil || resending || outbox.locked }
 
-    private var showEmptyHint: Bool {
-        turns.isEmpty && (!place.isTalk || briefStatus.isEmpty)
-    }
+    private var showEmptyHint: Bool { turns.isEmpty && (!place.isTalk || briefStatus.isEmpty) }
 
     private var talkPollKey: TalkPollKey {
-        guard place.isTalk, scenePhase == .active else { return .inactive }
-        let machine = activeMachine
-        let reached = activeMachineReach?.isReached ?? false
-        return .active(
-            machine: machine, epoch: hostEpoch, reached: reached, retryCount: briefRetryCount)
+        TalkPollKey.resolve(
+            isTalk: place.isTalk, sceneActive: scenePhase == .active, reach: activeMachineReach,
+            epoch: hostEpoch, retryCount: briefRetryCount)
     }
 
     private func latchTalkHost() {
@@ -258,18 +259,13 @@ extension AskView {
     }
 
     private func loadBrief(_ request: BriefRequest = .fetch) async {
-        let target = activeMachine
-        let epoch = hostEpoch
-        let retryCount = briefRetryCount
+        let asked = talkPollKey
         do {
-            let loaded = try await luned.talkBrief(on: target, request: request)
-            guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target,
-                briefRetryCount == retryCount
-            else { return }
+            let loaded = try await luned.talkBrief(on: activeMachine, request: request)
+            guard !Task.isCancelled, talkPollKey == asked else { return }
             briefStatus = BriefStatus.loaded(from: loaded, existing: briefStatus.loaded)
         } catch {
-            guard !Task.isCancelled, !(error is CancellationError), hostEpoch == epoch,
-                activeMachine == target, briefRetryCount == retryCount
+            guard !Task.isCancelled, !(error is CancellationError), talkPollKey == asked
             else { return }
             briefStatus = .failed(existing: briefStatus.loaded, message: reason(error))
         }
@@ -333,9 +329,13 @@ extension AskView {
         }
         listener.sending = Task {
             defer { if hostEpoch == epoch { listener.sending = nil } }
-            await currentOutbox.send(going)
-            guard !Task.isCancelled, hostEpoch == epoch else { return }
-            if keyboard { typing = true }
+            let outcome = await currentOutbox.send(going)
+            guard hostEpoch == epoch else { return }
+            if outcome == .cancelled {
+                announcements.post(.cancelled)
+            } else if !Task.isCancelled, keyboard {
+                typing = true
+            }
         }
     }
 

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use toml::Value;
 
 use crate::config_file::{OwnerPolicy, read_config_file};
+use crate::stamp::Stamp;
 
-use super::stamp::Stamp;
 use super::tz::TimeOfDay;
 
 const CONFIG_KEYS_MAX: usize = 64;

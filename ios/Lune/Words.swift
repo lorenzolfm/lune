@@ -282,6 +282,18 @@ extension WorktreeFlow {
     }
 }
 
+extension FlowState {
+    var isNoticeDismissed: Bool {
+        switch self {
+        case .paused(let noticeDismissed), .held(let noticeDismissed):
+            noticeDismissed
+        case .queued, .running, .landing, .waitingForGithub, .waitingForAgentQuota,
+            .waitingInteractive, .confirmMerge, .merged, .readyToMerge, .reviewed:
+            false
+        }
+    }
+}
+
 extension Flow {
     var harnessWords: (shown: String, spoken: String)? {
         switch (harness, harnessNext) {
@@ -304,28 +316,18 @@ extension Flow {
 
     var showsDetail: Bool {
         switch state {
-        case .paused(let noticeDismissed): !noticeDismissed
-        case .held, .confirmMerge, .queued, .waitingForGithub, .waitingForAgentQuota: true
+        case .paused(let noticeDismissed), .held(let noticeDismissed): !noticeDismissed
+        case .confirmMerge, .queued, .waitingForGithub, .waitingForAgentQuota: true
         case .running, .landing, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
 
     var awaitingIdleText: String? {
-        guard let why = awaitingIdle?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !why.isEmpty
-        else {
-            return nil
-        }
-        return "Waiting: \(why)"
+        awaitingIdle.map { "Waiting: \($0)" }
     }
 
     var awaitingIdleMenuText: String? {
-        guard let why = awaitingIdle?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !why.isEmpty
-        else {
-            return nil
-        }
-        return "Recovery unavailable: \(why)"
+        awaitingIdle.map { "Recovery unavailable: \($0)" }
     }
 
     var displayDetail: String? {

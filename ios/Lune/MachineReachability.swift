@@ -44,6 +44,11 @@ enum AwayReach: Equatable {
         case .unreached: "offline"
         }
     }
+
+    var isUnreached: Bool {
+        if case .unreached = self { return true }
+        return false
+    }
 }
 
 struct AwayMachine: Equatable {
@@ -264,38 +269,15 @@ struct ChatHostMenu: View {
 }
 
 struct OfflineHostBanner: View {
-    enum Style {
-        case card
-        case inline
-    }
-
     let away: AwayMachine
     let switchAction: HostSwitchAction?
-    let style: Style
+    let retry: (String) -> Void
 
-    init(
-        away: AwayMachine,
-        switchAction: HostSwitchAction? = nil,
-        style: Style = .card
-    ) {
-        self.away = away
-        self.switchAction = switchAction
-        self.style = style
+    var showsRetry: Bool {
+        switchAction == nil && away.status.isUnreached
     }
 
     var body: some View {
-        switch style {
-        case .card:
-            content
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
-        case .inline:
-            content
-        }
-    }
-
-    private var content: some View {
         VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
             Label(away.name, systemImage: away.status.indicatorSymbol)
                 .font(Palette.Typography.rowTitle)
@@ -311,8 +293,39 @@ struct OfflineHostBanner: View {
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
+            } else if showsRetry {
+                Button {
+                    retry(away.via)
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(Palette.Typography.rowSubtitle.weight(.medium))
+                        .foregroundStyle(Palette.accent)
+                        .touchTarget()
+                }
+                .buttonStyle(.borderless)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+extension View {
+    func offlineHostBannerInset(
+        away: AwayMachine?,
+        switchAction: HostSwitchAction?,
+        retry: @escaping (String) -> Void
+    ) -> some View {
+        safeAreaInset(edge: .top, spacing: 0) {
+            if let away {
+                OfflineHostBanner(away: away, switchAction: switchAction, retry: retry)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .background(Palette.ink)
+            }
+        }
     }
 }

@@ -54,6 +54,9 @@ lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismi
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
+lune commit --message "<message>" [--amend] [--all] [--dir <dir>] [--on <machine>] [<path>...]
+lune push [--force-with-lease] [--on <machine>] [<dir>]
+lune pr --title "<title>" [--body "<body>"] [--base <branch>] [--draft] [--dir <dir>] [--on <machine>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
 lune term list [--on <machine>]
@@ -83,6 +86,15 @@ lune orchestrate <project> [--harness <claude|pi|agy|codex>]
 lune orchestrate --main [--harness <claude|pi|agy|codex>]
 lune orchestrate --list
 lune orchestrate --stop <project>|--main
+lune automations create --name <name> --project <dir> --prompt <prompt> (--preset <hourly|daily|weekdays|weekly> [--at <HH:MM>] | --cron <expr> | --once <rfc3339>) [--timezone <iana>] [--precheck <cmd>] [--precheck-timeout <secs>] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <mins>] [--quiet] [--paused] [--harness <claude|pi|agy|codex>] [--model <model>] [--effort <level>] [--permission-mode <mode>] [--extra-agent-arg <arg>] [--on <machine>]
+lune automations list [--on <machine>]
+lune automations show <target> [--on <machine>]
+lune automations edit <target> [--name <name>] [--project <dir>] [--prompt <prompt>] [--preset <hourly|daily|weekdays|weekly>] [--cron <expr>] [--once <rfc3339>] [--at <HH:MM>] [--timezone <iana>] [--precheck <cmd>|--clear-precheck] [--precheck-timeout <secs>] [--reuse-session|--fresh-session] [--missed-run-grace-minutes <mins>] [--quiet <bool>] [--harness <claude|pi|agy|codex>|--clear-harness] [--model <model>] [--effort <level>] [--permission-mode <mode>] [--extra-agent-arg <arg>|--clear-extra-agent-args] [--on <machine>]
+lune automations pause <target> [--on <machine>]
+lune automations resume <target> [--on <machine>]
+lune automations run <target> [--on <machine>]
+lune automations runs [<target>] [--limit <n>] [--on <machine>]
+lune automations remove <target> [--on <machine>]
 lune resume [--rules] [--reload] [--terminal <id>]
 lune mcp list [--project <name>] [--harness <claude|pi|agy|codex>] [--json]
 lune mcp add <name> [--command <cmd>] [--arg <arg>...] [--env <KEY=VAL>...] [--url <url>] [--header <KEY=VAL>...] [--allow <claude|pi|agy|codex>...] [--deny <claude|pi|agy|codex>...] [--disabled]
@@ -205,6 +217,20 @@ lune update [--mux]
   [Merged worktrees](#merged-worktrees).
 - `rebase` rebases the branch of a worktree onto upstream: see
   [Rebase onto upstream](#rebase-onto-upstream).
+- `commit` stages optional `<path>` arguments, each a file or folder and no
+  pattern (or, with `--all` and no paths, all modified and untracked files), and commits or amends (`--amend`) through luned with
+  `--message`, keeping git hooks enabled and refusing while a rebase, merge,
+  cherry-pick, or revert is in progress. Pass `--dir` and `--on <machine>` to
+  target a worktree on another watched machine.
+- `push` pushes the worktree's branch through luned with lease safety and
+  stale-remote protection. When a locally rewritten branch needs
+  `--force-with-lease`, it pushes nothing and exits 4; re-run with
+  `--force-with-lease` only after confirming. Pass `--on <machine>` and `<dir>`
+  for a remote worktree.
+- `pr` creates a GitHub pull request for the worktree's branch through luned
+  with `--title` (and optional `--body`, `--base`, `--draft`, `--dir`, and
+  `--on <machine>`), printing the created pull request URL and exiting 4 if the
+  status is in doubt.
 - `ssh` has luned watch another machine, as **Machine => Add…** (`m a`) does: it adds
   the machine to lune's hosts file, and says how the first ssh to it went.
   luned's ssh asks nothing, so a machine whose host key ssh has yet to know is

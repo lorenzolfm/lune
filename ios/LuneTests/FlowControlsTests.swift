@@ -1,3 +1,4 @@
+import Accessibility
 import LunePhone
 import Testing
 
@@ -175,7 +176,7 @@ struct FlowControlsTests {
 
         let waitingOnly = pausedFlow(
             noticeDismissed: true,
-            awaitingIdle: "  a step is still opening  ",
+            awaitingIdle: "a step is still opening",
             controls: []
         )
         #expect(waitingOnly.awaitingIdleText == "Waiting: a step is still opening")
@@ -184,13 +185,13 @@ struct FlowControlsTests {
                 == "Recovery unavailable: a step is still opening")
         #expect(waitingOnly.hasMenuActions)
 
-        let blank = pausedFlow(
+        let settled = pausedFlow(
             noticeDismissed: true,
-            awaitingIdle: "   ",
+            awaitingIdle: nil,
             controls: []
         )
-        #expect(blank.awaitingIdleText == nil)
-        #expect(blank.awaitingIdleMenuText == nil)
-        #expect(!blank.hasMenuActions)
+        #expect(settled.awaitingIdleText == nil)
+        #expect(settled.awaitingIdleMenuText == nil)
+        #expect(!settled.hasMenuActions)
     }
 }

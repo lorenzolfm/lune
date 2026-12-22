@@ -35,9 +35,14 @@ struct ChatView: View {
     var body: some View {
         Group {
             if let thread = chats.current {
-                ChatTranscript(thread: thread, machines: machines, pick: pick)
-                    .id(thread.id)
-                    .toolbar { controls(thread) }
+                ChatTranscript(
+                    thread: thread,
+                    machines: machines,
+                    pick: { pick($0, $1) },
+                    switchOfflineHost: { pick($0, $1, carryDraft: true) }
+                )
+                .id(thread.id)
+                .toolbar { controls(thread) }
             } else {
                 ContentUnavailableView("Connect a machine", systemImage: "desktopcomputer")
             }
@@ -86,7 +91,7 @@ struct ChatView: View {
             history(current)
         }
         ToolbarItem(placement: .principal) {
-            ChatHostMenu(current: current, machines: machines, pick: pick)
+            ChatHostMenu(current: current, machines: machines) { pick($0, $1) }
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button("New chat", systemImage: "square.and.pencil") {
@@ -120,8 +125,8 @@ struct ChatView: View {
         }
     }
 
-    private func pick(_ machine: String, _ harness: Harness) {
-        chats.pick(machine, harness)
+    private func pick(_ machine: String, _ harness: Harness, carryDraft: Bool = false) {
+        chats.pick(machine, harness, carryDraft: carryDraft)
     }
 }
 
@@ -148,7 +153,9 @@ private struct ChatTranscript: View {
     let thread: ChatThread
     let machines: [MachineReach]
     let pick: (String, Harness) -> Void
+    let switchOfflineHost: (String, Harness) -> Void
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var harnessIconSize: CGFloat = 20
@@ -219,18 +226,11 @@ private struct ChatTranscript: View {
         }
         .refreshable { await luned.refresh() }
         .background(Palette.ink.ignoresSafeArea())
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if let away = activeMachine?.away {
-                OfflineHostBanner(
-                    away: away,
-                    switchAction: switchAction
-                )
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
-                .background(Palette.ink)
-            }
-        }
+        .offlineHostBannerInset(
+            away: activeMachine?.away,
+            switchAction: switchAction,
+            retry: { luned.refresh(via: $0) }
+        )
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: thread.outbox, dictation: dictation,
@@ -239,7 +239,7 @@ private struct ChatTranscript: View {
                     dictation.stop()
                     dictation.clearNotice()
                     if GCKeyboard.coalesced == nil { typing = false }
-                    thread.send(using: luned)
+                    thread.send(using: luned, announcements: announcements)
                 },
                 toggleDictation: {
                     typing = false
@@ -250,6 +250,7 @@ private struct ChatTranscript: View {
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
         .announce(waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil)
+        .announceReachability(of: activeMachine)
         .announceNews(of: thread.turns.last)
         .onDisappear {
             typing = false
@@ -274,7 +275,10 @@ private struct ChatTranscript: View {
             let target = MachineReachability.alternateOnlineHost(
                 in: machines, excluding: thread.machine)
         else { return nil }
-        return HostSwitchAction(target: target) { pick(target, thread.harness) }
+        return HostSwitchAction(target: target) {
+            dictation.stop()
+            switchOfflineHost(target, thread.harness)
+        }
     }
 
     private var waiting: Bool { thread.busy && !thread.outbox.locked }

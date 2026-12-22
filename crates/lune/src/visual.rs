@@ -517,8 +517,8 @@ where
     }
 
     #[must_use]
-    pub(crate) fn matches_screen(&self, screen: &Screen) -> bool {
-        let viewport = Viewport::of_screen(screen);
+    pub(crate) fn matches_snapshot(&self, snapshot: &ScreenSnapshot) -> bool {
+        let viewport = snapshot.viewport;
         if viewport.size() != self.viewport.size()
             || viewport.scrollback() != self.viewport.scrollback()
         {
@@ -527,12 +527,12 @@ where
         let cache = self.cache.borrow();
         let page_size = self.page_size.get();
         let top = viewport.viewport_top();
-        for (offset_row, live) in screen.lines().iter().enumerate() {
+        for (offset_row, live) in snapshot.rows.iter().enumerate() {
             let row = top + u32::try_from(offset_row).expect("screen row index fits in u32");
             let page_index = row / page_size;
             let offset = usize::try_from(row % page_size).expect("u32 fits in usize");
             if let Some(cached) = cache.get_ref(page_index, offset)
-                && !cached.matches_attached_row(live)
+                && cached != live
             {
                 return false;
             }
@@ -679,6 +679,38 @@ impl RowSource for ScreenRows<'_> {
             return Ok(None);
         };
         Ok(Some(Cow::Owned(VisualRow::from_attached_row(line))))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenSnapshot {
+    viewport: Viewport,
+    rows: Vec<VisualRow>,
+}
+
+impl ScreenSnapshot {
+    #[must_use]
+    pub(crate) fn from_screen(screen: &Screen) -> Self {
+        let rows = screen
+            .lines()
+            .iter()
+            .map(VisualRow::from_attached_row)
+            .collect();
+        Self {
+            viewport: Viewport::of_screen(screen),
+            rows,
+        }
+    }
+}
+
+impl RowSource for ScreenSnapshot {
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+        let top = self.viewport.viewport_top();
+        let Some(offset) = row.checked_sub(top) else {
+            return Ok(None);
+        };
+        let index = usize::try_from(offset).expect("u32 fits in usize");
+        Ok(self.rows.get(index).map(Cow::Borrowed))
     }
 }
 
@@ -1286,6 +1318,35 @@ impl VisualCursor {
             return Ok(None);
         };
         Ok(Some(self.commit_move(self.viewport, found)))
+    }
+
+    pub(crate) fn land(
+        &mut self,
+        read: Self,
+        moved: Option<MoveOutcome>,
+    ) -> Result<Option<MoveOutcome>, RowError> {
+        self.assert_invariants();
+        read.assert_invariants();
+        let kept = self.viewport.scrollback();
+        if read.viewport.size() != self.viewport.size() || read.viewport.scrollback() > kept {
+            return Err(RowError::StaleSnapshot);
+        }
+        let target = read.pos();
+        self.search = read.search;
+        let Some(moved) = moved else {
+            return Ok(None);
+        };
+        assert_eq!(moved.pos(), target);
+        let candidate = if moved.scroll().is_none() {
+            self.viewport
+        } else if read.viewport.scrolled_back() == 0 {
+            self.viewport.with_back(0)
+        } else {
+            self.viewport.with_back(kept - read.viewport.viewport_top())
+        };
+        let landed = self.commit_move(candidate, target);
+        assert_eq!(landed.pos(), target);
+        Ok(Some(landed))
     }
 
     pub fn jump_to_screen(&mut self, at: ScreenPos) -> MoveOutcome {
@@ -2228,20 +2289,16 @@ pub(crate) fn draw_cursor_cell_cropped(
     skip_columns: u16,
     skip_rows: u16,
     selecting: bool,
-) {
+) -> Option<Position> {
     assert_eq!(
         buffer.area.intersection(area),
         area,
         "visual cursor is painted inside the buffer"
     );
-    let (Some(row), Some(column)) = (
-        at.row.checked_sub(skip_rows),
-        at.column.checked_sub(skip_columns),
-    ) else {
-        return;
-    };
+    let row = at.row.checked_sub(skip_rows)?;
+    let column = at.column.checked_sub(skip_columns)?;
     if row >= area.height || column >= area.width {
-        return;
+        return None;
     }
     let style = Style::new().fg(moonlight::INK).bg(if selecting {
         moonlight::MAUVE
@@ -2269,6 +2326,7 @@ pub(crate) fn draw_cursor_cell_cropped(
             .expect("trailing wide-glyph spacer lies inside buffer");
         spacer.set_style(style);
     }
+    Some(Position::new(x, y))
 }
 
 fn overwrite_narrow_cell(
@@ -2458,14 +2516,14 @@ pub(crate) fn draw_border_status(
     buffer: &mut Buffer,
     bounds: BorderBounds,
     status: BorderStatus<'_>,
-) {
+) -> Option<Rect> {
     assert_eq!(
         buffer.area.intersection(bounds.views),
         bounds.views,
         "visual border status lies inside the buffer"
     );
     if bounds.outer.height < 2 || bounds.outer.width < 4 {
-        return;
+        return None;
     }
     let bottom = bounds.outer.bottom() - 1;
     let inner_left = bounds.outer.left().saturating_add(1);
@@ -2476,7 +2534,7 @@ pub(crate) fn draw_border_status(
         .min(bounds.views.right())
         .min(buffer.area.right());
     if inner_left >= inner_right || !bounds.views.contains(Position::new(inner_left, bottom)) {
-        return;
+        return None;
     }
     assert!(inner_left < inner_right);
     let mut left_end = inner_left;
@@ -2504,6 +2562,7 @@ pub(crate) fn draw_border_status(
             buffer.set_stringn(x, bottom, scroll, usize::from(scroll_width), style);
         }
     }
+    (left_end > inner_left).then(|| Rect::new(inner_left, bottom, left_end - inner_left, 1))
 }
 
 #[cfg(test)]

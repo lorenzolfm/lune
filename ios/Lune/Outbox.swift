@@ -1,6 +1,13 @@
 import LunePhone
 import SwiftUI
 
+enum OutboxSendOutcome: Equatable {
+    case skipped
+    case sent
+    case failed
+    case cancelled
+}
+
 @Observable
 final class Outbox {
     var typed = ""
@@ -12,23 +19,41 @@ final class Outbox {
         !locked && !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func send(_ going: (String) async throws -> Void) async {
+    @discardableResult
+    func send(_ going: (String) async throws -> Void) async -> OutboxSendOutcome {
         guard let sending = outgoing.send(typed: typed), case .sending(let words) = sending
-        else { return }
+        else { return .skipped }
         outgoing = sending
+        let outcome: OutboxSendOutcome
         do {
             try await going(words)
             outgoing = outgoing.arrived()
+            outcome = .sent
         } catch {
-            outgoing = Task.isCancelled ? .typing : outgoing.unsent(why: reason(error))
+            if Task.isCancelled || error is CancellationError {
+                outgoing = .typing
+                outcome = .cancelled
+            } else {
+                outgoing = outgoing.unsent(why: reason(error))
+                outcome = .failed
+            }
         }
         if outgoing.clears() {
             typed = ""
         }
+        return outcome
     }
 
     func movedOn() {
         outgoing = outgoing.movedOn()
+    }
+
+    func takeDraft() -> String? {
+        guard !locked, !typed.isEmpty else { return nil }
+        let draft = typed
+        typed = ""
+        outgoing = .typing
+        return draft
     }
 
     func loadDraft(_ words: String) -> Bool {
@@ -93,13 +118,17 @@ struct OutboxNote: View {
     }
 }
 
-extension View {
-    func typed(into outbox: Outbox) -> some View {
-        disabled(outbox.locked)
+private struct OutboxTypingModifier: ViewModifier {
+    let outbox: Outbox
+    @Environment(AnnouncementBus.self) private var announcements
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(outbox.locked)
             .opacity(outbox.locked ? 0.5 : 1)
             .onChange(of: outbox.outgoing) { _, now in
-                if let told = now.told() {
-                    AccessibilityNotification.Announcement(told).post()
+                if let spoken = now.spoken {
+                    announcements.post(spoken)
                 }
             }
             .sensoryFeedback(trigger: outbox.outgoing) { _, now in
@@ -109,6 +138,12 @@ extension View {
                 case .typing, .sending: nil
                 }
             }
+    }
+}
+
+extension View {
+    func typed(into outbox: Outbox) -> some View {
+        modifier(OutboxTypingModifier(outbox: outbox))
     }
 
     func draftReplaceAlert(

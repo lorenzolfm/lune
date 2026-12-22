@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+
+use lune_domain::flows::{FlowBadgeKind, FlowStatus};
 use lune_protocol::github::{IssueNumber, IssueState, PullNumber, PullRequest, State, Verdict};
 use luned::forwards::ForwardHealth;
 use ratatui::style::{Color, Modifier, Style};
@@ -5,9 +8,76 @@ use ratatui::text::Span;
 
 use crate::icons;
 use crate::moonlight;
+use crate::sidebar::{Mark, SpinnerFrame};
 
 pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
 const STALE_SUFFIX: &str = "~";
+
+pub const WAITING_GLYPH: &str = "◈";
+pub const DONE_GLYPH: &str = "✓";
+pub const FAILED_GLYPH: &str = "✗";
+pub const IDLE_GLYPH: &str = "●";
+pub const ENDED_GLYPH: &str = "○";
+pub const SHELL_GLYPH: &str = "$";
+pub const SLEEPING_GLYPH: &str = "☾";
+pub const UNREPORTED_GLYPH: &str = "?";
+
+pub const FLOW_QUEUED_GLYPH: &str = "◦";
+pub const FLOW_RUNNING_GLYPH: &str = "▸";
+pub const FLOW_PAUSED_GLYPH: &str = "⏸";
+pub const FLOW_CONFIRM_MERGE_GLYPH: &str = "⇡";
+
+pub const STEP_COMPLETED_GLYPH: &str = "■";
+pub const STEP_PENDING_GLYPH: &str = "□";
+
+#[must_use]
+pub fn agent_mark_glyph(mark: &Mark, spinner_frame: SpinnerFrame) -> String {
+    match mark {
+        Mark::Waiting => WAITING_GLYPH.to_owned(),
+        Mark::Idle => IDLE_GLYPH.to_owned(),
+        Mark::Finished | Mark::Passed => DONE_GLYPH.to_owned(),
+        Mark::Busy => spinner_frame.glyph().to_owned(),
+        Mark::Error | Mark::Failed => FAILED_GLYPH.to_owned(),
+        Mark::Shell | Mark::Ran => SHELL_GLYPH.to_owned(),
+        Mark::Sleeping => SLEEPING_GLYPH.to_owned(),
+        Mark::Ended => ENDED_GLYPH.to_owned(),
+        Mark::Other(letter) => letter.to_string(),
+        Mark::Unreported => UNREPORTED_GLYPH.to_owned(),
+    }
+}
+
+#[must_use]
+pub const fn flow_status_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
+    match kind {
+        FlowBadgeKind::Queued => (FLOW_QUEUED_GLYPH, false),
+        FlowBadgeKind::Running => (FLOW_RUNNING_GLYPH, false),
+        FlowBadgeKind::WaitingInteractive => (WAITING_GLYPH, false),
+        FlowBadgeKind::Held | FlowBadgeKind::Paused => (FLOW_PAUSED_GLYPH, true),
+        FlowBadgeKind::ConfirmMerge => (FLOW_CONFIRM_MERGE_GLYPH, true),
+        FlowBadgeKind::Merged => (DONE_GLYPH, false),
+        FlowBadgeKind::PrOpen | FlowBadgeKind::Reviewed => (DONE_GLYPH, true),
+    }
+}
+
+#[must_use]
+pub fn live_flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, bool) {
+    match kind {
+        FlowBadgeKind::Running => (spinner_frame.glyph().to_owned(), false),
+        other => {
+            let (glyph, bold) = flow_status_glyph(other);
+            (glyph.to_owned(), bold)
+        }
+    }
+}
+
+#[must_use]
+pub const fn step_stage_glyph(ordering: Ordering, status: FlowStatus) -> &'static str {
+    match ordering {
+        Ordering::Less => STEP_COMPLETED_GLYPH,
+        Ordering::Equal => flow_status_glyph(status.kind()).0,
+        Ordering::Greater => STEP_PENDING_GLYPH,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PullChecks {
@@ -347,6 +417,114 @@ mod tests {
             assert_eq!(mark.is_active(), is_active);
             assert_eq!(mark.glyph().width(), 1);
             assert!(!mark.glyph().contains('\u{fe0f}'));
+        }
+    }
+
+    #[test]
+    fn agent_status_glyphs_are_distinct_single_width_without_variation_selectors() {
+        use std::collections::HashSet;
+        use unicode_width::UnicodeWidthStr;
+
+        let states = [
+            (Mark::Waiting, WAITING_GLYPH),
+            (Mark::Idle, IDLE_GLYPH),
+            (Mark::Finished, DONE_GLYPH),
+            (Mark::Passed, DONE_GLYPH),
+            (Mark::Error, FAILED_GLYPH),
+            (Mark::Failed, FAILED_GLYPH),
+            (Mark::Ended, ENDED_GLYPH),
+            (Mark::Busy, SpinnerFrame::REST.glyph()),
+            (Mark::Shell, SHELL_GLYPH),
+            (Mark::Ran, SHELL_GLYPH),
+            (Mark::Sleeping, SLEEPING_GLYPH),
+            (Mark::Unreported, UNREPORTED_GLYPH),
+        ];
+        for (mark, expected) in &states {
+            let glyph = agent_mark_glyph(mark, SpinnerFrame::REST);
+            assert_eq!(glyph, *expected, "{mark:?}");
+            assert_eq!(
+                glyph.width(),
+                1,
+                "{mark:?} -> {glyph:?} must be single-width"
+            );
+            assert!(!glyph.contains('\u{fe0f}'), "{mark:?}");
+            assert!(!glyph.contains('\u{fe0e}'), "{mark:?}");
+        }
+
+        let core_distinct: HashSet<String> = [
+            Mark::Waiting,
+            Mark::Idle,
+            Mark::Finished,
+            Mark::Error,
+            Mark::Ended,
+            Mark::Busy,
+            Mark::Shell,
+            Mark::Sleeping,
+            Mark::Unreported,
+        ]
+        .iter()
+        .map(|mark| agent_mark_glyph(mark, SpinnerFrame::REST))
+        .collect();
+        assert_eq!(core_distinct.len(), 9);
+    }
+
+    #[test]
+    fn flow_and_step_stage_glyphs_are_distinct_single_width_without_variation_selectors() {
+        use lune_domain::flows::PauseReason;
+        use std::collections::HashSet;
+        use unicode_width::UnicodeWidthStr;
+
+        let flow_kinds = [
+            (FlowBadgeKind::Queued, FLOW_QUEUED_GLYPH, false),
+            (FlowBadgeKind::Running, FLOW_RUNNING_GLYPH, false),
+            (FlowBadgeKind::WaitingInteractive, WAITING_GLYPH, false),
+            (FlowBadgeKind::Held, FLOW_PAUSED_GLYPH, true),
+            (FlowBadgeKind::Paused, FLOW_PAUSED_GLYPH, true),
+            (FlowBadgeKind::ConfirmMerge, FLOW_CONFIRM_MERGE_GLYPH, true),
+            (FlowBadgeKind::Merged, DONE_GLYPH, false),
+            (FlowBadgeKind::PrOpen, DONE_GLYPH, true),
+            (FlowBadgeKind::Reviewed, DONE_GLYPH, true),
+        ];
+        for (kind, expected, expected_bold) in flow_kinds {
+            let (glyph, bold) = flow_status_glyph(kind);
+            assert_eq!(glyph, expected, "{kind:?}");
+            assert_eq!(bold, expected_bold, "{kind:?}");
+            assert_eq!(
+                glyph.width(),
+                1,
+                "{kind:?} -> {glyph:?} must be single-width"
+            );
+            assert!(!glyph.contains('\u{fe0f}'), "{kind:?}");
+            assert!(!glyph.contains('\u{fe0e}'), "{kind:?}");
+
+            let (live_glyph, live_bold) = live_flow_glyph(kind, SpinnerFrame::F3);
+            assert_eq!(live_bold, bold, "{kind:?}");
+            assert_eq!(live_glyph.width(), 1, "{kind:?}");
+            assert!(!live_glyph.contains('\u{fe0f}'), "{kind:?}");
+            assert!(!live_glyph.contains('\u{fe0e}'), "{kind:?}");
+        }
+
+        let paused = FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: false,
+        };
+        let stage_glyphs = [
+            step_stage_glyph(Ordering::Less, FlowStatus::Running),
+            step_stage_glyph(Ordering::Equal, FlowStatus::Running),
+            step_stage_glyph(Ordering::Equal, FlowStatus::Merged),
+            step_stage_glyph(Ordering::Equal, FlowStatus::Queued),
+            step_stage_glyph(Ordering::Equal, paused),
+            step_stage_glyph(Ordering::Equal, FlowStatus::WaitingInteractive),
+            step_stage_glyph(Ordering::Equal, FlowStatus::ConfirmMerge),
+            step_stage_glyph(Ordering::Greater, FlowStatus::Running),
+        ];
+        let unique: HashSet<&str> = stage_glyphs.into_iter().collect();
+        assert_eq!(unique.len(), stage_glyphs.len(), "{stage_glyphs:?}");
+        for glyph in stage_glyphs {
+            assert_eq!(glyph.width(), 1, "{glyph:?} must be single-width");
+            assert!(!glyph.contains('\u{fe0f}'));
+            assert!(!glyph.contains('\u{fe0e}'));
         }
     }
 }

@@ -15,11 +15,13 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::GitHubIssuePage;
 use lune_protocol::program_status::Title;
 use luned::flows::review_store::SavedReview;
+use luned::keys::SingleKeyShortcuts;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::icons;
+use crate::indicators;
 use crate::machines::Machine;
 use crate::moonlight;
 use crate::sidebar::{
@@ -1318,7 +1320,7 @@ impl Entry for FlowEntry {
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
-        let (glyph, bold) = sidebar::text_flow_glyph(self.status.kind());
+        let (glyph, bold) = indicators::flow_status_glyph(self.status.kind());
         let weight = if bold && self.waits() {
             Modifier::BOLD
         } else {
@@ -1328,7 +1330,12 @@ impl Entry for FlowEntry {
             .fg(moonlight::hue(self.status.hue()))
             .add_modifier(weight);
         let name = Style::new().fg(moonlight::TEXT);
-        let mut lines = named_lines(&Span::styled(glyph, hue), &self.name, name, width);
+        let mut lines = named_lines(
+            &Span::styled(format!("{glyph} "), hue),
+            &self.name,
+            name,
+            width,
+        );
         let mute = Style::new().fg(moonlight::MUTE);
         let mut pieces = vec![Piece::kept(self.told(), hue)];
         if let Some(since) = self.since {
@@ -1528,7 +1535,10 @@ impl OvernightQueueView {
 }
 
 #[must_use]
-pub fn overnight_headers(queues: &[(Machine, OvernightQueueView)]) -> Vec<String> {
+pub fn overnight_headers(
+    queues: &[(Machine, OvernightQueueView)],
+    shortcuts: SingleKeyShortcuts,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let mut any_orders = false;
     let mut any_waits = false;
@@ -1547,9 +1557,20 @@ pub fn overnight_headers(queues: &[(Machine, OvernightQueueView)]) -> Vec<String
     }
     if any_waits {
         assert!(any_orders);
-        lines.push(format!(
-            "Enter open · Space menu · Del remove · {CLEAR_LEFT_ORDERS} clear orders that need you"
-        ));
+        match shortcuts {
+            SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
+                let clear = crate::menu::single_key_label(
+                    crate::menu::Label::char(CLEAR_LEFT_ORDERS),
+                    shortcuts,
+                );
+                lines.push(format!(
+                    "Enter open · Space menu · Del remove · {clear} clear orders that need you"
+                ));
+            }
+            SingleKeyShortcuts::Disabled => {
+                lines.push("Enter open · Space menu · Del remove order".to_owned());
+            }
+        }
     } else if any_orders {
         lines.push("Enter open · Space menu · Del remove order".to_owned());
     }
@@ -2257,7 +2278,10 @@ mod tests {
     fn overnight_sheet(view: &OvernightQueueView, flows: Vec<FlowEntry>) -> Sheet<FlowItem> {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let mut sheet = Sheet::default();
-        sheet.set_header(overnight_headers(&[(Machine::Local, view.clone())]));
+        sheet.set_header(overnight_headers(
+            &[(Machine::Local, view.clone())],
+            SingleKeyShortcuts::Enabled,
+        ));
         sheet.set(sorted_flow_items(flows, view.orders.clone(), wall));
         sheet
     }
@@ -2290,7 +2314,7 @@ mod tests {
         response.notices.clear();
         let quiet = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
         assert_eq!(
-            overnight_headers(&[(Machine::Local, quiet)]),
+            overnight_headers(&[(Machine::Local, quiet)], SingleKeyShortcuts::Enabled),
             Vec::<String>::new()
         );
 
@@ -2308,6 +2332,30 @@ mod tests {
         let mut unknown = overnight_response();
         unknown.orders[0].state = None;
         assert!(OvernightQueueView::of_api(&Machine::Local, unknown).is_err());
+    }
+
+    #[test]
+    fn overnight_queue_header_adapts_clear_hint_to_single_key_shortcuts_mode() {
+        let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        let queues = [(Machine::Local, view)];
+        assert_eq!(
+            overnight_headers(&queues, SingleKeyShortcuts::Enabled)
+                .last()
+                .map(String::as_str),
+            Some("Enter open · Space menu · Del remove · P clear orders that need you")
+        );
+        assert_eq!(
+            overnight_headers(&queues, SingleKeyShortcuts::Alt)
+                .last()
+                .map(String::as_str),
+            Some("Enter open · Space menu · Del remove · Alt P clear orders that need you")
+        );
+        assert_eq!(
+            overnight_headers(&queues, SingleKeyShortcuts::Disabled)
+                .last()
+                .map(String::as_str),
+            Some("Enter open · Space menu · Del remove order")
+        );
     }
 
     #[test]
@@ -2342,7 +2390,10 @@ mod tests {
         let local = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
         let remote_machine = Machine::Remote("box".parse().unwrap());
         let remote = OvernightQueueView::of_api(&remote_machine, overnight_response()).unwrap();
-        let headers = overnight_headers(&[(Machine::Local, local), (remote_machine, remote)]);
+        let headers = overnight_headers(
+            &[(Machine::Local, local), (remote_machine, remote)],
+            SingleKeyShortcuts::Enabled,
+        );
         assert!(
             headers
                 .iter()

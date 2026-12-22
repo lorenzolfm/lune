@@ -230,7 +230,8 @@ struct MachineReachabilityTests {
         #expect(outbox.locked)
         #expect(outbox.typed == "draft message")
         inFlight.cancel()
-        await inFlight.value
+        let outcome = await inFlight.value
+        #expect(outcome == .cancelled)
         #expect(outbox.typed == "draft message")
 
         await outbox.send { _ in }

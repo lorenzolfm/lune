@@ -24,6 +24,7 @@ use luned::{Destination, LocalWatch, PeerPid, Shared, release};
 use prost::Message as _;
 
 use crate::agreed::{self, Agreed};
+use crate::automations_cli;
 use crate::bridge;
 use crate::daemon::{self, Unreached};
 use crate::doctor;
@@ -40,6 +41,7 @@ use crate::resume;
 use crate::review_cli;
 use crate::review_post_cli;
 use crate::search_cli;
+use crate::source_control_cli;
 use crate::start;
 use crate::term_cli;
 use crate::terminate;
@@ -468,6 +470,110 @@ pub enum Command {
         dir: Option<PathBuf>,
     },
     #[command(
+        about = "Stage optional paths and commit or amend changes in a worktree through luned, \
+                 keeping git hooks enabled and refusing when a rebase, merge, cherry-pick, or \
+                 revert is in progress"
+    )]
+    Commit {
+        #[arg(
+            short = 'm',
+            long = "message",
+            value_name = "MESSAGE",
+            help = "The commit message"
+        )]
+        message: String,
+        #[arg(long, help = "Amend the previous commit instead of creating a new one")]
+        amend: bool,
+        #[arg(
+            short = 'a',
+            long,
+            conflicts_with = "paths",
+            help = "Stage all modified and untracked files before committing"
+        )]
+        all: bool,
+        #[arg(
+            long = "dir",
+            value_name = "DIR",
+            help = "A directory of the worktree. Without one, this one"
+        )]
+        dir: Option<PathBuf>,
+        #[arg(
+            long = "on",
+            value_name = "MACHINE",
+            help = "Run the commit on this remote machine through luned's ssh bridge"
+        )]
+        on: Option<Destination>,
+        #[arg(
+            value_name = "PATH",
+            help = "Specific file paths to stage before committing"
+        )]
+        paths: Vec<String>,
+    },
+    #[command(
+        about = "Push the current worktree branch through luned with lease safety and stale-remote \
+                 protection. Diverged local rewrites require explicit --force-with-lease"
+    )]
+    Push {
+        #[arg(
+            long = "force-with-lease",
+            help = "Confirm a --force-with-lease push for a locally rewritten branch"
+        )]
+        force_with_lease: bool,
+        #[arg(
+            value_name = "DIR",
+            help = "A directory of the worktree. Without one, this one"
+        )]
+        dir: Option<PathBuf>,
+        #[arg(
+            long = "on",
+            value_name = "MACHINE",
+            help = "Run the push on this remote machine through luned's ssh bridge"
+        )]
+        on: Option<Destination>,
+    },
+    #[command(
+        alias = "create-pr",
+        about = "Create a GitHub pull request for the current worktree branch through luned using \
+                 gh pr create"
+    )]
+    Pr {
+        #[arg(
+            short = 't',
+            long = "title",
+            value_name = "TITLE",
+            help = "The pull request title"
+        )]
+        title: String,
+        #[arg(
+            short = 'b',
+            long = "body",
+            default_value = "",
+            value_name = "BODY",
+            help = "The pull request body"
+        )]
+        body: String,
+        #[arg(
+            long = "base",
+            value_name = "BRANCH",
+            help = "The base branch to target on GitHub"
+        )]
+        base: Option<String>,
+        #[arg(long, help = "Create the pull request as a draft")]
+        draft: bool,
+        #[arg(
+            long = "dir",
+            value_name = "DIR",
+            help = "A directory of the worktree. Without one, this one"
+        )]
+        dir: Option<PathBuf>,
+        #[arg(
+            long = "on",
+            value_name = "MACHINE",
+            help = "Run pull request creation on this remote machine through luned's ssh bridge"
+        )]
+        on: Option<Destination>,
+    },
+    #[command(
         about = "Reset lune: end every lune, luned and lune-mux, on this machine and on \
                  each machine of lune's hosts file, and the shells and agents in lune-mux's \
                  terminals with them, and forget every project and worktree, so that the next \
@@ -717,6 +823,14 @@ pub enum Command {
         harness: Option<start::StartHarness>,
     },
     #[command(
+        about = "Create, list, show, edit, pause, resume, trigger, inspect run history, and \
+                 remove scheduled agent automations, locally or on a remote machine with `--on`"
+    )]
+    Automations {
+        #[command(subcommand)]
+        action: automations_cli::Action,
+    },
+    #[command(
         about = "List, open, split, close, rename, focus, send keys to, or read any terminal \
                  managed by luned, locally or on a remote machine with `--on`. Exits 5 where no \
                  luned runs"
@@ -803,6 +917,43 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Ssh { destination } => ssh(destination, folder),
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
+        Command::Commit {
+            dir,
+            on,
+            message,
+            amend,
+            all,
+            paths,
+        } => source_control_cli::commit(
+            dir.as_deref(),
+            on.as_ref(),
+            message,
+            *amend,
+            *all,
+            paths,
+            folder,
+        ),
+        Command::Push {
+            dir,
+            on,
+            force_with_lease,
+        } => source_control_cli::push(dir.as_deref(), on.as_ref(), *force_with_lease, folder),
+        Command::Pr {
+            dir,
+            on,
+            title,
+            body,
+            base,
+            draft,
+        } => source_control_cli::create_pr(
+            dir.as_deref(),
+            on.as_ref(),
+            title,
+            body,
+            base.as_deref(),
+            *draft,
+            folder,
+        ),
         Command::Say { text, now, stop } => say(text.as_deref(), *now, *stop, folder),
         Command::Talk {
             action: Some(action),
@@ -973,6 +1124,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Automations { action } => automations_cli::run(action, folder),
         Command::Term { action } => term_cli::run(action, folder),
         Command::Search {
             query,
@@ -1485,5 +1637,93 @@ fn span(secs: u64) -> String {
         (0, 0) => format!("{seconds}s"),
         (0, _) => format!("{minutes}m {seconds}s"),
         _ => format!("{hours}h {minutes}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Command, Destination};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[test]
+    fn parses_commit_push_and_pr_subcommands() {
+        let parsed = TestCli::try_parse_from([
+            "lune",
+            "commit",
+            "-m",
+            "feat: add source control",
+            "--all",
+            "--amend",
+            "--on",
+            "devbox",
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Commit {
+                message,
+                amend,
+                all,
+                on,
+                ..
+            } => {
+                assert_eq!(message, "feat: add source control");
+                assert!(amend);
+                assert!(all);
+                assert_eq!(on.as_ref().map(Destination::as_str), Some("devbox"));
+            }
+            _ => panic!("expected Commit subcommand"),
+        }
+
+        assert!(TestCli::try_parse_from(["lune", "commit", "-m", "x", "--all", "a.txt"]).is_err());
+
+        let parsed =
+            TestCli::try_parse_from(["lune", "push", "--force-with-lease", "--on", "devbox"])
+                .unwrap();
+        match parsed.command {
+            Command::Push {
+                force_with_lease,
+                on,
+                ..
+            } => {
+                assert!(force_with_lease);
+                assert_eq!(on.as_ref().map(Destination::as_str), Some("devbox"));
+            }
+            _ => panic!("expected Push subcommand"),
+        }
+
+        let parsed = TestCli::try_parse_from([
+            "lune",
+            "create-pr",
+            "--title",
+            "Add RPCs",
+            "--body",
+            "Details",
+            "--base",
+            "main",
+            "--draft",
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Pr {
+                title,
+                body,
+                base,
+                draft,
+                ..
+            } => {
+                assert_eq!(title, "Add RPCs");
+                assert_eq!(body, "Details");
+                assert_eq!(base.as_deref(), Some("main"));
+                assert!(draft);
+            }
+            _ => panic!("expected Pr subcommand"),
+        }
     }
 }
