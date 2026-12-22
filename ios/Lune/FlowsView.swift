@@ -322,6 +322,9 @@ private struct FlowRow: View {
                     .foregroundStyle(Palette.mute)
                     .adaptiveLineLimit(2)
             }
+            if let waiting = flow.awaitingIdleText {
+                InlineBusyLabel(waiting, announces: false)
+            }
             Text("\(entry.project.name) · \(entry.machine)")
                 .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)

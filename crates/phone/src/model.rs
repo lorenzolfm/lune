@@ -417,6 +417,7 @@ pub struct Flow {
     pub badge: String,
     pub state: FlowState,
     pub detail: Option<String>,
+    pub awaiting_idle: Option<String>,
     pub limit_resets_at: Option<SystemTime>,
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
@@ -1358,6 +1359,14 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     {
         return Err("flow detail exceeds limit".to_owned());
     }
+    let paused = match &said.status {
+        Some(api::flow_summary::Status::Paused(paused)) => Some(paused),
+        _ => None,
+    };
+    let awaiting_idle = paused.and_then(|paused| paused.awaiting_idle.as_deref());
+    if awaiting_idle.is_some_and(|why| why.len() > lune_domain::flows::REASON_BYTES_MAX) {
+        return Err("flow awaiting_idle exceeds limit".to_owned());
+    }
     if let Some(limits) = said.step_limits.as_ref() {
         let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
     }
@@ -1427,6 +1436,10 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
+    let awaiting_idle = awaiting_idle
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
     let limit_resets_at = match &said.status {
         Some(api::flow_summary::Status::Paused(paused)) => match paused.limit_resets_at_secs {
             Some(secs)
@@ -1475,6 +1488,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         badge: said.badge.clone(),
         state,
         detail,
+        awaiting_idle,
         limit_resets_at,
         controls,
         interactive,
@@ -1938,6 +1952,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             })),
             effort: None,
             step_limits: None,
@@ -2168,6 +2183,7 @@ mod tests {
                     taken_over: false,
                     notice_dismissed: false,
                     limit_resets_at_secs: None,
+                    awaiting_idle: None,
                 }),
             ),
             flowing(2, "old", 12, api::flow_summary::Status::ConfirmMerge(())),
@@ -2281,6 +2297,7 @@ mod tests {
                     taken_over: false,
                     notice_dismissed: false,
                     limit_resets_at_secs: None,
+                    awaiting_idle: None,
                 }),
                 false,
             ),
@@ -2453,6 +2470,7 @@ mod tests {
                 taken_over,
                 notice_dismissed: false,
                 limit_resets_at_secs: (!taken_over).then_some(1_700_000_000),
+                awaiting_idle: None,
             }));
             summary
                 .controls
@@ -2473,6 +2491,7 @@ mod tests {
                 taken_over: true,
                 notice_dismissed: false,
                 limit_resets_at_secs: Some(1_700_000_000),
+                awaiting_idle: None,
             }));
         assert!(flow_of(5, &taken_over_with_reset).is_err());
 
@@ -2482,6 +2501,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             limit_resets_at_secs: Some(1_700_000_000),
+            awaiting_idle: None,
         }));
         assert!(flow_of(5, &dirty_with_reset).is_err());
 
@@ -2502,6 +2522,7 @@ mod tests {
                     taken_over: false,
                     notice_dismissed: true,
                     limit_resets_at_secs: Some(1_700_000_000),
+                    awaiting_idle: None,
                 }));
             let parsed = flow_of(5, &dismissed_wait).unwrap();
             assert_eq!(parsed.state, expected);
@@ -2528,6 +2549,7 @@ mod tests {
                 taken_over,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }));
             summary.controls = vec![
                 api::FlowControl::RetryStep.into(),
@@ -3241,6 +3263,27 @@ mod tests {
         .unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);
         assert_eq!(confirming.progress, "4/4 merge?");
+        assert_eq!(confirming.awaiting_idle, None);
+
+        let awaiting = |why: &str| {
+            let mut settling = paused(5);
+            settling.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::UserPaused.into(),
+                taken_over: false,
+                notice_dismissed: false,
+                limit_resets_at_secs: None,
+                awaiting_idle: Some(why.to_owned()),
+            }));
+            flow_of(5, &settling).map(|flow| flow.awaiting_idle)
+        };
+        assert_eq!(
+            awaiting("  current step is still ending  ")
+                .unwrap()
+                .as_deref(),
+            Some("current step is still ending")
+        );
+        assert_eq!(awaiting("   ").unwrap(), None);
+        assert!(awaiting(&"w".repeat(lune_domain::flows::REASON_BYTES_MAX + 1)).is_err());
 
         let missing_status = summary(None);
         assert!(flow_of(5, &missing_status).is_err());
@@ -3287,6 +3330,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: true,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }));
         assert!(flow_of(5, &dismissed_with_dismiss).is_err());
 
@@ -3296,6 +3340,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: true,
             limit_resets_at_secs: None,
+            awaiting_idle: None,
         }));
         let parsed_dismissed = flow_of(5, &dismissed).unwrap();
         assert_eq!(
@@ -3312,6 +3357,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             },
         )));
         assert!(flow_of(5, &structured_unspecified).is_err());
@@ -3339,6 +3385,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: Some(1_700_000_000),
+                awaiting_idle: None,
             },
         )));
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];

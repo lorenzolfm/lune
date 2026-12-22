@@ -54,7 +54,7 @@ extension Flow {
     }
 
     var hasMenuActions: Bool {
-        !controls.isEmpty || canSwitchHarness
+        !controls.isEmpty || canSwitchHarness || awaitingIdleMenuText != nil
     }
 
     var switchHarnessControl: FlowControl? {
@@ -309,6 +309,10 @@ struct FlowControlButtons: View {
     let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
+        if let waiting = flow.awaitingIdleMenuText {
+            Button(waiting, systemImage: "clock") {}
+                .disabled(true)
+        }
         ForEach(flow.controls, id: \.self) { control in
             let title = control.title(for: flow.state)
             Button(

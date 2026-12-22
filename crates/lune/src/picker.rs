@@ -13885,6 +13885,7 @@ mod tests {
                 notice_dismissed: false,
             },
             detail: None,
+            awaiting_idle: None,
             limit_resets_at: None,
             active_view: None,
             resume_session: None,

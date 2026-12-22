@@ -23,10 +23,34 @@ struct FlowControlsTests {
             badge: "running",
             state: state,
             detail: nil,
+            awaitingIdle: nil,
             limitResetsAt: nil,
             controls: controls,
             interactive: false,
             overnight: overnight)
+    }
+
+    private func pausedFlow(
+        noticeDismissed: Bool,
+        detail: String? = nil,
+        awaitingIdle: String? = nil,
+        controls: [FlowControl] = []
+    ) -> Flow {
+        Flow(
+            harness: .claudeCode,
+            harnessNext: nil,
+            flowName: "pr",
+            progress: "1/3",
+            activeView: nil,
+            since: nil,
+            badge: "paused",
+            state: .paused(noticeDismissed: noticeDismissed),
+            detail: detail,
+            awaitingIdle: awaitingIdle,
+            limitResetsAt: nil,
+            controls: controls,
+            interactive: false,
+            overnight: false)
     }
 
     @Test func activeNonDoneFlowsAllowHarnessSwitchingWithoutPausedControls() {
@@ -134,5 +158,40 @@ struct FlowControlsTests {
         #expect(Harness.codex.title == "Codex")
         #expect(Harness.pi.title == "Pi")
         #expect(Harness.antigravity.title == "agy")
+    }
+
+    @Test func awaitingIdleStaysVisibleWhenPauseNoticeIsDismissed() {
+        let settling = pausedFlow(
+            noticeDismissed: true,
+            detail: "user paused",
+            awaitingIdle: "current step is still ending",
+            controls: [.abort]
+        )
+        #expect(!settling.showsDetail)
+        #expect(settling.awaitingIdleText == "Waiting: current step is still ending")
+        #expect(
+            settling.awaitingIdleMenuText
+                == "Recovery unavailable: current step is still ending")
+        #expect(settling.hasMenuActions)
+
+        let waitingOnly = pausedFlow(
+            noticeDismissed: true,
+            awaitingIdle: "a step is still opening",
+            controls: []
+        )
+        #expect(waitingOnly.awaitingIdleText == "Waiting: a step is still opening")
+        #expect(
+            waitingOnly.awaitingIdleMenuText
+                == "Recovery unavailable: a step is still opening")
+        #expect(waitingOnly.hasMenuActions)
+
+        let settled = pausedFlow(
+            noticeDismissed: true,
+            awaitingIdle: nil,
+            controls: []
+        )
+        #expect(settled.awaitingIdleText == nil)
+        #expect(settled.awaitingIdleMenuText == nil)
+        #expect(!settled.hasMenuActions)
     }
 }

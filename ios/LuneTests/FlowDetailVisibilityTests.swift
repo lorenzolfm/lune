@@ -16,6 +16,7 @@ struct FlowDetailVisibilityTests {
             badge: "held",
             state: state,
             detail: detail,
+            awaitingIdle: nil,
             limitResetsAt: nil,
             controls: [],
             interactive: false,

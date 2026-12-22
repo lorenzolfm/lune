@@ -1151,6 +1151,15 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
     }
+    if let Some(waiting) = waiting_said(flow) {
+        println!("  {waiting}");
+    }
+}
+
+fn waiting_said(flow: &FlowRow) -> Option<String> {
+    let why = flow.awaiting_idle.as_deref()?;
+    assert!(flow.is_paused(), "only a paused flow awaits idle");
+    Some(format!("waiting: {why}"))
 }
 
 fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
@@ -1181,6 +1190,9 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     }
     if let Some(detail) = &flow.detail {
         println!("detail: {detail}");
+    }
+    if let Some(waiting) = waiting_said(flow) {
+        println!("{waiting}");
     }
     if let Some(view) = flow.active_view {
         println!("view: {view}");
@@ -1638,6 +1650,7 @@ mod tests {
                 taken_over: badge == "taken over",
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }),
             _ => api::flow_summary::Status::Running(()),
         };
@@ -1655,6 +1668,17 @@ mod tests {
             ..FlowSummary::default()
         };
         ListedFlow::of(&said).unwrap()
+    }
+
+    #[test]
+    fn a_settling_flow_says_what_it_waits_for() {
+        let mut settling = listed(1, Harness::ClaudeCode, None, "paused").row;
+        assert_eq!(waiting_said(&settling), None);
+        settling.awaiting_idle = Some("current step is still ending".to_owned());
+        assert_eq!(
+            waiting_said(&settling).as_deref(),
+            Some("waiting: current step is still ending")
+        );
     }
 
     #[test]

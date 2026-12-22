@@ -249,6 +249,7 @@ fn mock_fixture() -> Board {
                 badge: "running".to_owned(),
                 status: FlowStatus::Running,
                 detail: None,
+                awaiting_idle: None,
                 limit_resets_at: None,
                 since: Some(now - Duration::from_mins(18)),
                 jump: view_jump(Machine::Local, 12, 13),
@@ -263,6 +264,7 @@ fn mock_fixture() -> Board {
                 badge: "running".to_owned(),
                 status: FlowStatus::Running,
                 detail: None,
+                awaiting_idle: None,
                 limit_resets_at: None,
                 since: Some(now - Duration::from_mins(2)),
                 jump: view_jump(Machine::Local, 14, 15),
@@ -374,6 +376,7 @@ fn mock_fixture() -> Board {
                     notice_dismissed: false,
                 },
                 detail: Some("the step failed".to_owned()),
+                awaiting_idle: None,
                 limit_resets_at: None,
                 since: Some(now - Duration::from_mins(40)),
                 jump: wt_jump(mac.clone(), 44),
@@ -388,6 +391,7 @@ fn mock_fixture() -> Board {
                 badge: "running".to_owned(),
                 status: FlowStatus::Running,
                 detail: None,
+                awaiting_idle: None,
                 limit_resets_at: None,
                 since: Some(now - Duration::from_mins(6)),
                 jump: view_jump(mac.clone(), 40, 41),
@@ -1153,6 +1157,7 @@ fn paused_flow_waits_on_user_until_notice_is_dismissed() {
             notice_dismissed,
         },
         detail: None,
+        awaiting_idle: None,
         limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(600)),
         jump: view_jump(Machine::Local, 2, 3),
@@ -1169,6 +1174,36 @@ fn paused_flow_waits_on_user_until_notice_is_dismissed() {
     assert!(check(false).contains("Needs you 1"));
     assert!(check(true).contains("Needs you 0"));
     assert!(check(true).contains("✓ Nothing needs you"));
+}
+
+#[test]
+fn a_paused_flow_that_needs_you_says_what_it_waits_for() {
+    let flow = FlowLine {
+        harness: Some(Harness::Codex),
+        harness_next: None,
+        name: "ship".to_owned(),
+        place: place("lune", "issue-1"),
+        step: step(2, 3),
+        stage: "review".to_owned(),
+        badge: "paused".to_owned(),
+        status: FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: false,
+        },
+        detail: Some("you paused it".to_owned()),
+        awaiting_idle: Some("current step is still ending".to_owned()),
+        limit_resets_at: None,
+        since: None,
+        jump: view_jump(Machine::Local, 2, 3),
+    };
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(Vec::new(), vec![flow], Vec::new())));
+    let shown = screen(&mut pane, 160, 34).join("\n");
+    assert!(
+        shown.contains("paused at 2/3 review: you paused it · current step is still ending"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -1968,6 +2003,7 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
         badge: "queued".to_owned(),
         status: FlowStatus::Queued,
         detail: Some("#1 in the queue: this machine runs 2 flows, at its limit of 2".to_owned()),
+        awaiting_idle: None,
         limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
@@ -2010,6 +2046,7 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
         badge: "2/3 implement".to_owned(),
         status: FlowStatus::Running,
         detail: None,
+        awaiting_idle: None,
         limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
@@ -2033,6 +2070,7 @@ fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
         badge: "held".to_owned(),
         status: FlowStatus::Held { notice_dismissed },
         detail: Some("waiting for deploy".to_owned()),
+        awaiting_idle: None,
         limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
@@ -2073,6 +2111,7 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
             notice_dismissed: false,
         },
         detail: Some("waiting for agent quota until 18:20 UTC: 5-hour limit reached".to_owned()),
+        awaiting_idle: None,
         limit_resets_at: Some(wall() + Duration::from_secs(3600)),
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 10),
@@ -2091,6 +2130,7 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
             notice_dismissed: false,
         },
         detail: Some("waiting for GitHub's rate limit until 19:00 UTC: API rate limit".to_owned()),
+        awaiting_idle: None,
         limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(120)),
         jump: wt_jump(Machine::Local, 11),
@@ -2679,6 +2719,7 @@ fn step_tracker_renders_distinct_stage_glyphs_under_colourless() {
         badge: "stage".to_owned(),
         status,
         detail: None,
+        awaiting_idle: None,
         limit_resets_at: None,
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 1),

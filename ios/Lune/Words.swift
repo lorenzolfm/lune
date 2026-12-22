@@ -322,6 +322,14 @@ extension Flow {
         }
     }
 
+    var awaitingIdleText: String? {
+        awaitingIdle.map { "Waiting: \($0)" }
+    }
+
+    var awaitingIdleMenuText: String? {
+        awaitingIdle.map { "Recovery unavailable: \($0)" }
+    }
+
     var displayDetail: String? {
         guard let resetsAt = limitResetsAt else { return detail }
         switch state {
