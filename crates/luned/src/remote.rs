@@ -263,7 +263,7 @@ fn node() -> String {
 
 pub enum Reached {
     Reaching,
-    Host(remote::Host),
+    Host(Box<remote::Host>),
     Unreached {
         since: SystemTime,
         failed: Failed,
@@ -275,7 +275,7 @@ impl Reached {
     pub fn into_api(self, destination: &Destination) -> api::Remote {
         let reached = match self {
             Reached::Reaching => remote::Reached::Reaching(()),
-            Reached::Host(host) => remote::Reached::Host(host),
+            Reached::Host(host) => remote::Reached::Host(*host),
             Reached::Unreached {
                 since,
                 failed,
@@ -1008,7 +1008,7 @@ async fn watched(
             lune_protocol::HOST_SUBAGENTS_BYTES_MAX,
         );
         sanitize_remote_host(&destination, &mut host, &mut anomalies);
-        if !told(&core, &destination, Reached::Host(host)).await {
+        if !told(&core, &destination, Reached::Host(Box::new(host))).await {
             return;
         }
         bridged.synced(Some(version));

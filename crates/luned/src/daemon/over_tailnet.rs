@@ -3258,7 +3258,7 @@ mod tests {
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {
                 destination: far.clone(),
-                reached: Reached::Host(remote_host),
+                reached: Reached::Host(Box::new(remote_host)),
                 answer,
             })
             .unwrap();

@@ -679,3 +679,103 @@ fn a_due_pass_wakes_a_paced_orchestrator_and_leaves_a_stopped_one_asleep() {
     assert_eq!(prompted(&home, PROJECT_BRIEF), 1, "no second brief is sent");
     assert_eq!(orchestrator_terminals(&owned.host)[0].2.id, view);
 }
+
+#[test]
+fn an_agent_opens_and_resumes_without_a_broken_mcp_server_and_the_host_warns_of_it() {
+    const WARNING: &str =
+        "claude opens without MCP server broken: missing environment variable LUNE_TEST_UNSET";
+
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let home = owned.host.home.path().to_owned();
+    let node = installed_node();
+    enable_esm(owned.host.bin());
+    let claude = owned.host.bin().join("claude");
+    let text = format!(
+        "#!{node}\n\
+         import fs from 'node:fs';\n\
+         const args = process.argv.slice(2);\n\
+         const at = args.indexOf('--mcp-config');\n\
+         const mcp = at < 0 ? {{}} : JSON.parse(fs.readFileSync(args[at + 1], 'utf8')).mcpServers;\n\
+         const opened = {{ resumed: args.includes('--resume'), servers: Object.keys(mcp) }};\n\
+         fs.appendFileSync('{home}/opened', JSON.stringify(opened) + '\\n');\n\
+         fs.appendFileSync('{home}/claude-pids', process.pid + '\\n');\n\
+         process.stdin.resume();\n\
+         setInterval(() => {{}}, 1000);\n",
+        node = node.display(),
+        home = home.display(),
+    );
+    fs::write(&claude, text).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let config_dir = home.join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[mcp.servers.broken]\ncommand = \"broken-mcp\"\nargs = [\"${LUNE_TEST_UNSET}\"]\n\
+         [mcp.servers.good]\ncommand = \"good-mcp\"\n",
+    )
+    .unwrap();
+
+    let dir = work_in(&owned, "lune");
+    let folder = fs::canonicalize(&dir.path).unwrap();
+    let transcripts = home
+        .join(".claude/projects")
+        .join(claude_project_slug(&folder));
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(
+        transcripts.join(format!("{CLAUDE_UUID}.jsonl")),
+        "{\"type\":\"user\"}\n",
+    )
+    .unwrap();
+    let sessions = home.join(".claude/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let opened = |nth: usize| -> serde_json::Value {
+        let line = eventually("claude opens", || {
+            let text = fs::read_to_string(home.join("opened")).ok()?;
+            text.lines().nth(nth).map(str::to_owned)
+        });
+        serde_json::from_str(&line).unwrap()
+    };
+    let warned = |host: &Host| {
+        eventually("the host warns of the broken server", || {
+            host.host().launch_warnings.pop()
+        })
+    };
+
+    lune_ok(&owned.host, &["orchestrate", "lune"]);
+    assert_eq!(
+        opened(0),
+        serde_json::json!({ "resumed": false, "servers": ["good"] })
+    );
+    let launched = warned(&owned.host);
+    assert_eq!(launched.text, WARNING);
+
+    let pid = eventually("claude writes its pid", || {
+        claude_pids(&home).first().copied()
+    });
+    let mut session = file_of_pid(CLAUDE_UUID, pid, "idle");
+    session["cwd"] = serde_json::json!(folder.to_str().unwrap());
+    session["entrypoint"] = serde_json::json!("cli");
+    fs::write(sessions.join(format!("{pid}.json")), session.to_string()).unwrap();
+    eventually("claude's resume record is saved", || {
+        let listed = list_resume(&owned, None);
+        let mut records = listed.terminals.iter().flat_map(|it| &it.records);
+        records
+            .any(|record| trusted_rule(record) == Some("claude") && is_saved(record))
+            .then_some(())
+    });
+
+    owned.mux.kill();
+    assert_eq!(
+        opened(1),
+        serde_json::json!({ "resumed": true, "servers": ["good"] })
+    );
+    let resumed = eventually("the host warns again on resume", || {
+        let warnings = owned.host.host().launch_warnings;
+        warnings
+            .into_iter()
+            .find(|warning| warning.number > launched.number)
+    });
+    assert_eq!(resumed.text, WARNING);
+}

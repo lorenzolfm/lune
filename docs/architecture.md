@@ -333,6 +333,13 @@ back on its own:
   journals it as `restart_resumed`, and carries it on `Host.restart_notice` for
   `lune` to show as a notice.
 
+A terminal that opens or resumes Claude Code or Codex gets the `[mcp]` servers of
+`config.toml` in its arguments (`luned/src/mcp.rs`). A server that cannot be
+prepared, for example because an environment variable is missing, is skipped, and
+the agent opens with the others. `layouts` logs which servers were skipped and
+why, and `core` carries the warning on `Host.launch_warnings` for a few minutes
+(`luned/src/launch_warnings.rs`), for `lune` to show as a notice.
+
 ### Other machines
 
 `lune ssh <destination>` adds a line to the `hosts` file. luned runs

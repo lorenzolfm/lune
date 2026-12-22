@@ -33,6 +33,7 @@ use crate::custom_agents::{CustomAgentRegistry, CustomSeenAgent};
 use crate::git;
 use crate::github::Found;
 use crate::journal::{self, Kind, Noted};
+use crate::launch_warnings::LaunchWarnings;
 use crate::mux::own::server::{self, Is};
 use crate::orchestrators::pacer::{PublicStatus, RunningAgent, Standing};
 use crate::process::{self, AgentId, AgentPid};
@@ -400,10 +401,6 @@ pub enum GitStatusStored {
     Untracked,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Remote carries Reached snapshot including automation summaries"
-)]
 pub enum Command {
     Agents(Scan),
     PiAgents(Scan),
@@ -489,6 +486,7 @@ pub enum Command {
     RestartFlowsDone(SideOutcome),
     RestartAgentsPending,
     RestartAgentsDone(SideOutcome),
+    LaunchWarning(String),
     Automations(Vec<api::AutomationSummary>),
 }
 
@@ -561,6 +559,7 @@ pub struct Local {
     pub watched_reviews: Arc<Vec<api::WatchedReview>>,
     pub needs: Arc<Vec<api::Need>>,
     pub restart_notice: Option<api::RestartNotice>,
+    pub launch_warnings: Arc<Vec<api::LaunchWarning>>,
     pub automations: Arc<Vec<api::AutomationSummary>>,
 }
 
@@ -594,6 +593,7 @@ impl Local {
             github_budget: Some(crate::github::client().snapshot().to_api()),
             needs: (*self.needs).clone(),
             restart_notice: self.restart_notice.clone(),
+            launch_warnings: (*self.launch_warnings).clone(),
             automations: (*self.automations).clone(),
         }
     }
@@ -615,6 +615,7 @@ impl Local {
             watched_reviews: (*self.watched_reviews).clone(),
             needs: (*self.needs).clone(),
             restart_notice: self.restart_notice.clone(),
+            launch_warnings: (*self.launch_warnings).clone(),
             automations: (*self.automations).clone(),
         }
     }
@@ -708,6 +709,7 @@ impl LocalSnapshot {
                 watched_reviews: Arc::new(Vec::new()),
                 needs: Arc::new(Vec::new()),
                 restart_notice: None,
+                launch_warnings: Arc::new(Vec::new()),
                 automations: Arc::new(Vec::new()),
             }),
         }
@@ -1088,6 +1090,7 @@ struct Known {
     waiters: Waiters,
     sayings: Sayings,
     restart_tracker: RestartTracker,
+    launch_warnings: LaunchWarnings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
     flows_owed: bool,
@@ -1114,6 +1117,7 @@ impl Known {
             watched_reviews: Arc::new(Vec::new()),
             needs: Arc::new(Vec::new()),
             restart_notice: None,
+            launch_warnings: Arc::new(Vec::new()),
             automations: Arc::new(Vec::new()),
         };
         let known = Known {
@@ -1152,6 +1156,7 @@ impl Known {
             waiters: Waiters::new(),
             sayings: Sayings::default(),
             restart_tracker: RestartTracker::default(),
+            launch_warnings: LaunchWarnings::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
             flows_owed: false,
@@ -1530,6 +1535,11 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     known.retry_flows_if_owed();
                     known.finish_local(None, now);
                 }
+            }
+            Command::LaunchWarning(text) => {
+                known.launch_warnings.take(&text, SystemTime::now());
+                known.retry_flows_if_owed();
+                known.refresh_timed();
             }
             Command::WorktreeForPull {
                 pr,
@@ -2264,6 +2274,7 @@ impl Known {
             watched_reviews: Arc::clone(&self.local.watched_reviews),
             needs: Arc::clone(&self.local.needs),
             restart_notice: self.restart_tracker.fresh(now),
+            launch_warnings: Arc::new(self.launch_warnings.fresh(now)),
             automations: Arc::clone(&self.local.automations),
         }
     }
@@ -2862,6 +2873,11 @@ impl Known {
             next.get_or_insert_with(|| (*self.local).clone()).sayings =
                 Arc::new(self.sayings.fresh(now));
         }
+        self.launch_warnings.prune(now);
+        if !self.launch_warnings.matches(&self.local.launch_warnings) {
+            next.get_or_insert_with(|| (*self.local).clone())
+                .launch_warnings = Arc::new(self.launch_warnings.fresh(now));
+        }
         if let Some(notice) = self.restart_tracker.tick(now) {
             journal::say(
                 &notice.text,
@@ -2877,6 +2893,7 @@ impl Known {
             return;
         };
         assert!(self.sayings.matches(&local.sayings));
+        assert!(self.launch_warnings.matches(&local.launch_warnings));
         assert_eq!(local.unread as usize, local.unread_files.len());
         if self.local.agents.is_empty() != local.agents.is_empty() {
             let previous = self.agent_presence.send_replace(!local.agents.is_empty());
@@ -3862,7 +3879,7 @@ osc_7501_app = "opencode"
             let (answer, _answered) = oneshot::channel();
             Command::Remote {
                 destination: machine(name),
-                reached: Reached::Host(api::remote::Host::default()),
+                reached: Reached::Host(Box::default()),
                 answer,
             }
         };
@@ -4790,13 +4807,13 @@ osc_7501_app = "opencode"
             .unwrap();
         ask(&core, |answer| Command::Remote {
             destination: machine("vps-1"),
-            reached: Reached::Host(remote_host(1)),
+            reached: Reached::Host(Box::new(remote_host(1))),
             answer,
         })
         .unwrap();
         ask(&core, |answer| Command::Remote {
             destination: machine("vps-2"),
-            reached: Reached::Host(remote_host(2)),
+            reached: Reached::Host(Box::new(remote_host(2))),
             answer,
         })
         .unwrap();
@@ -4839,7 +4856,7 @@ osc_7501_app = "opencode"
 
         ask(&core, |answer| Command::Remote {
             destination: machine("vps-1"),
-            reached: Reached::Host(remote_host(1)),
+            reached: Reached::Host(Box::new(remote_host(1))),
             answer,
         })
         .unwrap();
@@ -4852,7 +4869,7 @@ osc_7501_app = "opencode"
 
         ask(&core, |answer| Command::Remote {
             destination: machine("vps-1"),
-            reached: Reached::Host(remote_host(3)),
+            reached: Reached::Host(Box::new(remote_host(3))),
             answer,
         })
         .unwrap();
@@ -4913,7 +4930,7 @@ osc_7501_app = "opencode"
         .unwrap();
         ask(&core, |answer| Command::Remote {
             destination: machine("vps"),
-            reached: Reached::Host(remote_host(1)),
+            reached: Reached::Host(Box::new(remote_host(1))),
             answer,
         })
         .unwrap();
@@ -4953,7 +4970,7 @@ osc_7501_app = "opencode"
 
         ask(&core, |answer| Command::Remote {
             destination: machine("vps"),
-            reached: Reached::Host(remote_host(9)),
+            reached: Reached::Host(Box::new(remote_host(9))),
             answer,
         })
         .unwrap();
