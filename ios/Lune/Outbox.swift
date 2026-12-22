@@ -52,6 +52,14 @@ final class Outbox {
         outgoing = outgoing.movedOn()
     }
 
+    func takeDraft() -> String? {
+        guard !locked, !typed.isEmpty else { return nil }
+        let draft = typed
+        typed = ""
+        outgoing = .typing
+        return draft
+    }
+
     func loadDraft(_ words: String) -> Bool {
         let existing = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         if existing.isEmpty || typed == words {

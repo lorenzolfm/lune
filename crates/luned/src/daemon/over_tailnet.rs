@@ -197,9 +197,13 @@ impl Daemon for OverTailnet {
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
     type NewProjectStream = <Host as Daemon>::NewProjectStream;
     type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
+    type CreatePullRequestStream = <Host as Daemon>::CreatePullRequestStream;
     type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
+    type DraftSourceControlStream = <Host as Daemon>::DraftSourceControlStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
     type FramesStream = <Host as Daemon>::FramesStream;
+    type GitCommitStream = <Host as Daemon>::GitCommitStream;
+    type GitPushStream = <Host as Daemon>::GitPushStream;
     type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
     type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
     type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
@@ -436,6 +440,55 @@ impl Daemon for OverTailnet {
         Err(unserved("DumpTerminal").into())
     }
 
+    async fn create_automation(
+        &self,
+        _: Request<api::CreateAutomationRequest>,
+    ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+        Err(unserved("CreateAutomation").into())
+    }
+
+    async fn list_automations(
+        &self,
+        _: Request<api::ListAutomationsRequest>,
+    ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+        Err(unserved("ListAutomations").into())
+    }
+
+    async fn show_automation(
+        &self,
+        _: Request<api::ShowAutomationRequest>,
+    ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+        Err(unserved("ShowAutomation").into())
+    }
+
+    async fn update_automation(
+        &self,
+        _: Request<api::UpdateAutomationRequest>,
+    ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+        Err(unserved("UpdateAutomation").into())
+    }
+
+    async fn remove_automation(
+        &self,
+        _: Request<api::RemoveAutomationRequest>,
+    ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+        Err(unserved("RemoveAutomation").into())
+    }
+
+    async fn run_automation_now(
+        &self,
+        _: Request<api::RunAutomationNowRequest>,
+    ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+        Err(unserved("RunAutomationNow").into())
+    }
+
+    async fn list_automation_runs(
+        &self,
+        _: Request<api::ListAutomationRunsRequest>,
+    ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+        Err(unserved("ListAutomationRuns").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -493,6 +546,78 @@ impl Daemon for OverTailnet {
             .await?
             .into();
         Daemon::rebase(&*self.0, request).await
+    }
+
+    async fn git_status(
+        &self,
+        mut request: Request<api::GitStatusRequest>,
+    ) -> Result<Response<api::GitStatusResponse>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitStatus", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_status(&*self.0, request).await
+    }
+
+    async fn git_stage(
+        &self,
+        mut request: Request<api::GitStageRequest>,
+    ) -> Result<Response<api::GitStageResponse>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitStage", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_stage(&*self.0, request).await
+    }
+
+    async fn git_commit(
+        &self,
+        mut request: Request<api::GitCommitRequest>,
+    ) -> Result<Response<Self::GitCommitStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitCommit", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_commit(&*self.0, request).await
+    }
+
+    async fn git_push(
+        &self,
+        mut request: Request<api::GitPushRequest>,
+    ) -> Result<Response<Self::GitPushStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("GitPush", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::git_push(&*self.0, request).await
+    }
+
+    async fn create_pull_request(
+        &self,
+        mut request: Request<api::CreatePullRequestRequest>,
+    ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("CreatePullRequest", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::create_pull_request(&*self.0, request).await
+    }
+
+    async fn draft_source_control(
+        &self,
+        mut request: Request<api::DraftSourceControlRequest>,
+    ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("DraftSourceControl", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
+        Daemon::draft_source_control(&*self.0, request).await
     }
 
     async fn waiting(
@@ -1061,6 +1186,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
@@ -1624,9 +1750,13 @@ mod tests {
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type NewProjectStream = <Host as Daemon>::NewProjectStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
+            type CreatePullRequestStream = <Host as Daemon>::CreatePullRequestStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
+            type DraftSourceControlStream = <Host as Daemon>::DraftSourceControlStream;
             type FileIssueStream = BoxStream<api::FileIssueResponse>;
             type FramesStream = BoxStream<ToViewer>;
+            type GitCommitStream = <Host as Daemon>::GitCommitStream;
+            type GitPushStream = <Host as Daemon>::GitPushStream;
             type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
             type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
             type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
@@ -1874,6 +2004,48 @@ mod tests {
             ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn create_automation(
+                &self,
+                _: Request<api::CreateAutomationRequest>,
+            ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_automations(
+                &self,
+                _: Request<api::ListAutomationsRequest>,
+            ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn show_automation(
+                &self,
+                _: Request<api::ShowAutomationRequest>,
+            ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_automation(
+                &self,
+                _: Request<api::UpdateAutomationRequest>,
+            ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn remove_automation(
+                &self,
+                _: Request<api::RemoveAutomationRequest>,
+            ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn run_automation_now(
+                &self,
+                _: Request<api::RunAutomationNowRequest>,
+            ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_automation_runs(
+                &self,
+                _: Request<api::ListAutomationRunsRequest>,
+            ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn list_work(
                 &self,
                 _: Request<ListWorkRequest>,
@@ -1942,6 +2114,42 @@ mod tests {
                 Ok(Response::new(Box::pin(tokio_stream::once(Ok(
                     api::RebaseResponse::default(),
                 )))))
+            }
+            async fn git_status(
+                &self,
+                _: Request<api::GitStatusRequest>,
+            ) -> Result<Response<api::GitStatusResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn git_stage(
+                &self,
+                _: Request<api::GitStageRequest>,
+            ) -> Result<Response<api::GitStageResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn git_commit(
+                &self,
+                _: Request<api::GitCommitRequest>,
+            ) -> Result<Response<Self::GitCommitStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn git_push(
+                &self,
+                _: Request<api::GitPushRequest>,
+            ) -> Result<Response<Self::GitPushStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn create_pull_request(
+                &self,
+                _: Request<api::CreatePullRequestRequest>,
+            ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn draft_source_control(
+                &self,
+                _: Request<api::DraftSourceControlRequest>,
+            ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+                Err(Status::unimplemented("unused"))
             }
             async fn waiting(
                 &self,
@@ -2241,6 +2449,7 @@ mod tests {
                     flows,
                     review_watch,
                     orchestrators,
+                    automations: mpsc::sync_channel(1).0,
                     talk: crate::talk::TalkHandle::disconnected(),
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
@@ -2419,6 +2628,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),
@@ -2698,6 +2908,7 @@ mod tests {
                     flows,
                     review_watch,
                     orchestrators,
+                    automations: mpsc::sync_channel(1).0,
                     talk: crate::talk::TalkHandle::disconnected(),
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
@@ -3060,6 +3271,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),
@@ -3306,6 +3518,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),

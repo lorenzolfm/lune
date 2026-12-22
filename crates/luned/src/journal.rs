@@ -94,10 +94,15 @@ pub enum Kind {
     NeedsYouDone,
     RestartResumed,
     TalkQueue,
+    AutomationCreated,
+    AutomationUpdated,
+    AutomationRemoved,
+    AutomationRunStarted,
+    AutomationRunFinished,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 29] = [
+    pub const ALL: [Kind; 34] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
@@ -127,6 +132,11 @@ impl Kind {
         Kind::NeedsYouDone,
         Kind::RestartResumed,
         Kind::TalkQueue,
+        Kind::AutomationCreated,
+        Kind::AutomationUpdated,
+        Kind::AutomationRemoved,
+        Kind::AutomationRunStarted,
+        Kind::AutomationRunFinished,
     ];
 
     #[must_use]
@@ -161,6 +171,11 @@ impl Kind {
             Kind::NeedsYouDone => "needs_you_done",
             Kind::RestartResumed => "restart_resumed",
             Kind::TalkQueue => "talk_queue",
+            Kind::AutomationCreated => "automation_created",
+            Kind::AutomationUpdated => "automation_updated",
+            Kind::AutomationRemoved => "automation_removed",
+            Kind::AutomationRunStarted => "automation_run_started",
+            Kind::AutomationRunFinished => "automation_run_finished",
         }
     }
 }

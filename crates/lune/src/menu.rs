@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -794,22 +795,170 @@ pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifier
 
 const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
 
+const PANE_ALT_REMAPS: [(char, char); 2] = [('r', 'R'), ('u', 'z')];
+
+fn alt_char(remaps: &[(char, char)], plain: char) -> char {
+    remaps
+        .iter()
+        .find_map(|&(from, to)| (from == plain).then_some(to))
+        .unwrap_or(plain)
+}
+
+fn plain_char(remaps: &[(char, char)], pressed: char) -> Option<char> {
+    if remaps.iter().any(|&(plain, _)| plain == pressed) {
+        return None;
+    }
+    let remapped = remaps
+        .iter()
+        .find_map(|&(plain, alternate)| (alternate == pressed).then_some(plain));
+    Some(remapped.unwrap_or(pressed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneKey {
+    Shortcut(char),
+    Ctrl(char),
+    Bare(KeyCode),
+    Other,
+}
+
+impl PaneKey {
+    pub(crate) fn of(key: &KeyEvent, mode: SingleKeyShortcuts) -> PaneKey {
+        if key.kind == KeyEventKind::Release {
+            return PaneKey::Other;
+        }
+        match key.code {
+            KeyCode::Char(c) if key.modifiers == KeyModifiers::CONTROL => PaneKey::Ctrl(c),
+            KeyCode::Char(c) => {
+                shortcut_char(c, key.modifiers, mode).map_or(PaneKey::Other, PaneKey::Shortcut)
+            }
+            KeyCode::Tab | KeyCode::BackTab if key.modifiers == KeyModifiers::SHIFT => {
+                PaneKey::Bare(KeyCode::BackTab)
+            }
+            code if key.modifiers.is_empty() => PaneKey::Bare(code),
+            _ => PaneKey::Other,
+        }
+    }
+}
+
+fn shortcut_char(
+    character: char,
+    modifiers: KeyModifiers,
+    mode: SingleKeyShortcuts,
+) -> Option<char> {
+    let held = if character.is_ascii_lowercase() {
+        modifiers
+    } else {
+        modifiers.difference(KeyModifiers::SHIFT)
+    };
+    if held != shortcut_modifiers(mode)? {
+        return None;
+    }
+    match mode {
+        SingleKeyShortcuts::Alt => plain_char(&PANE_ALT_REMAPS, character),
+        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Disabled => Some(character),
+    }
+}
+
+pub(crate) fn pane_hint(plain: char, mode: SingleKeyShortcuts) -> Option<Hint> {
+    match mode {
+        SingleKeyShortcuts::Enabled => Some(Hint::Char(plain)),
+        SingleKeyShortcuts::Alt => Some(Hint::Alt(alt_char(&PANE_ALT_REMAPS, plain))),
+        SingleKeyShortcuts::Disabled => None,
+    }
+}
+
+pub(crate) fn pane_key_label(plain: char, mode: SingleKeyShortcuts) -> Option<String> {
+    shortcut_modifiers(mode)?;
+    Some(pane_single_key_label(Label::char(plain), mode))
+}
+
+pub(crate) fn press_hint(presses: &[(char, &str)], mode: SingleKeyShortcuts) -> String {
+    let spelled: Vec<String> = presses
+        .iter()
+        .filter_map(|(plain, does)| Some(format!("{} {does}", pane_key_label(*plain, mode)?)))
+        .collect();
+    if spelled.is_empty() {
+        String::new()
+    } else {
+        format!(" — press {}", spelled.join(", "))
+    }
+}
+
+pub(crate) fn close_chord_label(mode: SingleKeyShortcuts) -> Option<String> {
+    shortcut_modifiers(mode)?;
+    Some(pane_single_key_label(SidebarChord::Close.label(), mode))
+}
+
+pub(crate) fn pane_keys(keys: &str, mode: SingleKeyShortcuts) -> Option<String> {
+    if mode == SingleKeyShortcuts::Enabled {
+        return Some(keys.to_owned());
+    }
+    if keys == "dd" {
+        return close_chord_label(mode);
+    }
+    let alternatives: Vec<&str> = if keys == "/" {
+        vec![keys]
+    } else {
+        keys.split('/').collect()
+    };
+    let mut spelled = Vec::with_capacity(alternatives.len());
+    let mut alt_said = false;
+    for key in alternatives {
+        let mut characters = key.chars();
+        let (Some(plain), None) = (characters.next(), characters.next()) else {
+            spelled.push(key.to_owned());
+            continue;
+        };
+        if mode == SingleKeyShortcuts::Alt {
+            let pressed = alt_char(&PANE_ALT_REMAPS, plain);
+            spelled.push(if alt_said {
+                pressed.to_string()
+            } else {
+                format!("Alt {pressed}")
+            });
+            alt_said = true;
+        }
+    }
+    (!spelled.is_empty()).then(|| spelled.join("/"))
+}
+
+pub(crate) fn pane_hints(hints: &'static str, mode: SingleKeyShortcuts) -> Cow<'static, str> {
+    if mode == SingleKeyShortcuts::Enabled {
+        return Cow::Borrowed(hints);
+    }
+    let shown: Vec<String> = hints
+        .trim()
+        .split(" · ")
+        .filter_map(|hint| match hint.split_once(' ') {
+            Some((keys, does)) => Some(format!("{} {does}", pane_keys(keys, mode)?)),
+            None => pane_keys(hint, mode),
+        })
+        .collect();
+    if shown.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let before = if hints.starts_with(' ') { " " } else { "" };
+    let after = if hints.ends_with(' ') { " " } else { "" };
+    Cow::Owned(format!("{before}{}{after}", shown.join(" · ")))
+}
+
+pub(crate) fn space_keys(action: Action) -> String {
+    let Placement::Sub { domain, key, .. } = action.placement() else {
+        unreachable!("the action is in a Space menu group")
+    };
+    format!("Space {} {key}", domain.key())
+}
+
 #[must_use]
 pub fn filter_clear_hint(mode: SingleKeyShortcuts) -> String {
     match mode {
         SingleKeyShortcuts::Enabled => format!("{FILTER_PROJECT} clears"),
         SingleKeyShortcuts::Alt => {
-            let key = ALT_REMAPS
-                .into_iter()
-                .find_map(|(plain, alternate)| (plain == FILTER_PROJECT).then_some(alternate))
-                .unwrap_or(FILTER_PROJECT);
-            format!("Alt+{key} clears")
+            format!("Alt+{} clears", alt_char(&ALT_REMAPS, FILTER_PROJECT))
         }
         SingleKeyShortcuts::Disabled => {
-            let Placement::Sub { domain, key, .. } = Action::FilterProject.placement() else {
-                unreachable!("the project filter is in the Space menu")
-            };
-            format!("Space {} {key} clears", domain.key())
+            format!("{} clears", space_keys(Action::FilterProject))
         }
     }
 }
@@ -830,16 +979,10 @@ impl BareKey {
             return None;
         }
         if mode == SingleKeyShortcuts::Alt {
-            for (plain, alternate) in ALT_REMAPS {
-                if character == plain {
-                    return None;
-                }
-                if character == alternate {
-                    character = plain;
-                    break;
-                }
+            character = plain_char(&ALT_REMAPS, character)?;
+            if Top::of(character).is_none() && character != CLEAR_LEFT_ORDERS {
+                return None;
             }
-            Top::of(character)?;
         }
         Some(Self {
             code: KeyCode::Char(character),
@@ -2001,6 +2144,7 @@ impl Chain {
             | Offer::PastReviews
             | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
+            | Offer::SourceControl(..)
             | Offer::Dashboard(_)
             | Offer::Section(_)
             | Offer::ToggleMotion
@@ -2213,6 +2357,7 @@ pub struct Context {
     hands_free: bool,
     can_dictate: bool,
     pane_layout: PaneLayout,
+    aloud_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2369,6 +2514,13 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceControlIntent {
+    Commit,
+    Push,
+    CreatePull,
+}
+
 enum Offer<'t> {
     SearchSkills(SkillsIn<'t>),
     Skill(OpenPlace<'t>, NameRef<'static>),
@@ -2384,6 +2536,7 @@ enum Offer<'t> {
     PastReviews,
     ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
+    SourceControl(WorktreeId, SourceControlIntent),
     Dashboard(Option<WorktreeId>),
     Section(Showing),
     ToggleMotion,
@@ -2498,6 +2651,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2512,6 +2666,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2534,6 +2689,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2558,6 +2714,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2584,6 +2741,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2610,6 +2768,7 @@ impl Context {
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2635,6 +2794,18 @@ impl Context {
     #[must_use]
     pub fn hands_free(&self) -> bool {
         self.hands_free
+    }
+
+    #[must_use]
+    pub fn with_aloud_active(mut self, aloud_active: bool) -> Context {
+        self.aloud_active = aloud_active;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn aloud_active(&self) -> bool {
+        self.aloud_active
     }
 
     #[must_use]
@@ -3127,6 +3298,18 @@ impl Context {
             Action::Forward => Offer::Forward,
             Action::Update => Offer::Update,
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
+            Action::Commit => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::Commit,
+            ),
+            Action::Push => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::Push,
+            ),
+            Action::CreatePull => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::CreatePull,
+            ),
             Action::OpenPull => {
                 self.worktree_row()?;
                 Offer::OpenPull(self.pull_request())
@@ -3154,12 +3337,13 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud
-            | Action::PauseAloud
-            | Action::StopAloud
-            | Action::ReadFaster
-            | Action::ReadSlower
-            | Action::NormalSpeed => {
+            Action::ReadAloud | Action::ReadFaster | Action::ReadSlower | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
+            Action::PauseAloud | Action::StopAloud => {
+                if !self.aloud_active {
+                    return None;
+                }
                 Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
             }
             Action::Dictate => {
@@ -3847,6 +4031,11 @@ pub enum Done {
         on: Machine,
         worktree: WorktreeId,
     },
+    SourceControl {
+        on: Machine,
+        worktree: WorktreeId,
+        intent: SourceControlIntent,
+    },
     Dashboard {
         on: Machine,
         worktree: Option<WorktreeId>,
@@ -4108,7 +4297,7 @@ impl ModelEdit {
     }
 
     fn shown(&self, columns: usize) -> String {
-        let mut shown = format!("{}▏", self.input);
+        let mut shown = self.input.clone();
         while shown.width() > columns && !shown.is_empty() {
             shown.remove(0);
         }
@@ -4226,17 +4415,21 @@ impl LaunchForm {
         width: usize,
         body: &mut Vec<Line<'static>>,
         spots: &mut Spots<Choice>,
-    ) {
+    ) -> Option<(usize, u16)> {
         let picked = self.choices.picked(harness);
         let default = self.choices.default_of(harness);
         let model = match &self.editing {
-            Some(edit) => edit.shown(launch_option_room("Model", inner)),
+            Some(edit) => edit.shown(launch_option_room("Model", inner).saturating_sub(1)),
             None => picked_or_default(
                 picked.model.as_ref().map(ModelName::as_str),
                 default.model.as_ref().map(ModelName::as_str),
                 launch_option_room("Model", inner),
             ),
         };
+        let text_cursor = self.editing.as_ref().map(|_| {
+            let column = launch_option_lead("Model") + model.width();
+            (body.len(), u16::try_from(column).unwrap_or(u16::MAX))
+        });
         let effort = picked_or_default(
             picked.effort.map(Effort::as_str),
             default.effort.map(Effort::as_str),
@@ -4265,6 +4458,7 @@ impl LaunchForm {
         if let Some(wrong) = self.editing.as_ref().and_then(|edit| edit.wrong.as_ref()) {
             body.extend(wrap(wrong, width, Style::new().fg(moonlight::RED)));
         }
+        text_cursor
     }
 }
 
@@ -4283,8 +4477,12 @@ fn picked_or_default(picked: Option<&str>, default: Option<&str>, room: usize) -
     }
 }
 
+fn launch_option_lead(label: &str) -> usize {
+    " m  : ".len() + label.width()
+}
+
 fn launch_option_room(label: &str, inner: usize) -> usize {
-    inner.saturating_sub(" m  : ".len() + label.width())
+    inner.saturating_sub(launch_option_lead(label))
 }
 
 fn launch_option_line(key: char, label: &str, value: &str, inner: usize) -> Line<'static> {
@@ -4670,12 +4868,7 @@ impl Menu {
     }
 
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         match self {
             Menu::Interactive(menu) => menu.lines(width, room, frame),
             Menu::Waiting(menu) => menu.lines(width, room, frame),
@@ -4980,6 +5173,11 @@ impl InteractiveMenu {
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
+            }),
+            Offer::SourceControl(worktree, intent) => InteractiveDid::Closed(Done::SourceControl {
+                on: context.machine().clone(),
+                worktree,
+                intent,
             }),
             Offer::Arrange(worktree, view, arranged) => InteractiveDid::Closed(Done::Arrange {
                 on: context.machine().clone(),
@@ -5532,12 +5730,7 @@ impl InteractiveMenu {
     }
 
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         render_lines(
             self.lists(),
             width,
@@ -5551,7 +5744,12 @@ impl InteractiveMenu {
         matches!(&self.stage, InteractiveStage::Choosing(_))
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let frame = sidebar::frame(wall);
         render_draw(
             self.number,
@@ -5583,6 +5781,7 @@ impl InteractiveMenu {
             .cwd()
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
         let mut spots = Spots::default();
+        let mut text_cursor: Option<(usize, u16)> = None;
         let (title, right, body, (footer, keys)) = match &self.stage {
             InteractiveStage::NewAgent { keys, .. } => {
                 let mut body = Vec::new();
@@ -5593,7 +5792,8 @@ impl InteractiveMenu {
                 );
                 body.push(agent_line(keys.agent, inner));
                 let harness = keys.agent.harness();
-                keys.launch
+                text_cursor = keys
+                    .launch
                     .render_lines(harness, inner, width, &mut body, &mut spots);
                 let hints: &[(Hint, &str)] = if keys.launch.editing() {
                     &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
@@ -5627,7 +5827,7 @@ impl InteractiveMenu {
                 );
                 body.push(agent_line(Picked::ByYou(*agent), inner));
                 if Pull::launches_agent(work) {
-                    launch.render_lines(*agent, inner, width, &mut body, &mut spots);
+                    text_cursor = launch.render_lines(*agent, inner, width, &mut body, &mut spots);
                 }
                 if let Some(wrong) = wrong {
                     body.extend(wrap(wrong, width, Style::new().fg(moonlight::RED)));
@@ -5668,11 +5868,9 @@ impl InteractiveMenu {
                 )
             }
             InteractiveStage::Typing { keys, prompt } => {
-                let typed = sidebar::tail(&format!("{}_", prompt.typed()), width.saturating_sub(2));
-                let mut body = vec![Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled(typed, Style::new().fg(ACCENT)),
-                ])];
+                let (query_line, col) = sidebar::query(prompt.typed(), width);
+                text_cursor = Some((0, col));
+                let mut body = vec![query_line];
                 let harness_error = prompt.harness_error(keys.agent.harness());
                 let says = match (prompt.says(), harness_error.as_deref()) {
                     (Says::Wrong(wrong), _) => Says::Wrong(wrong),
@@ -5707,7 +5905,8 @@ impl InteractiveMenu {
                 } else {
                     (body_room, false)
                 };
-                let (mut body, found) = search_lines(skills.search(), width, search_rows_max);
+                let (mut body, found, col) = search_lines(skills.search(), width, search_rows_max);
+                text_cursor = col.map(|col| (0, col));
                 spots = found;
                 if show_agent {
                     spots.add(
@@ -5804,6 +6003,7 @@ impl InteractiveMenu {
             spots,
             footer,
             keys,
+            text_cursor,
         }
     }
 }
@@ -5930,12 +6130,7 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         render_lines(
             false,
             width,
@@ -5944,7 +6139,12 @@ impl WaitingMenu {
         )
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let frame = sidebar::frame(wall);
         render_draw(self.number, false, buffer, over, |width, body| {
             self.shown(width, body, frame)
@@ -5992,6 +6192,7 @@ impl WaitingMenu {
             spots: Spots::default(),
             footer,
             keys,
+            text_cursor: None,
         }
     }
 }
@@ -6374,12 +6575,7 @@ impl MakingMenu {
 
     #[cfg(test)]
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
         let (title, right) = match &self.stage {
             MakingStage::ResolvingIssue { dir, number, .. } => {
@@ -6403,6 +6599,7 @@ impl MakingMenu {
                 spots: Spots::default(),
                 footer,
                 keys,
+                text_cursor: None,
             },
         )
     }
@@ -6635,12 +6832,7 @@ impl PullingMenu {
     }
 }
 
-fn render_lines(
-    lists: bool,
-    width: usize,
-    room: usize,
-    mut shown: Shown,
-) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+fn render_lines(lists: bool, width: usize, room: usize, mut shown: Shown) -> MenuLines {
     let body = room.saturating_sub(2);
     if lists && shown.body.len() > body && body > 0 {
         shown.body.truncate(body - 1);
@@ -6658,10 +6850,10 @@ fn render_draw(
     buffer: &mut Buffer,
     over: Rect,
     shown: impl Fn(usize, usize) -> Shown,
-) -> (Drawn, Cadence) {
+) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
     let mut cadence = Cadence::default();
-    let Some((area, spots, spins)) = float(buffer, over, widest, shown) else {
-        return (Drawn::Nothing, cadence);
+    let Some((area, spots, spins, cursor)) = float(buffer, over, widest, shown) else {
+        return (Drawn::Nothing, cadence, None);
     };
     if spins {
         cadence.spin();
@@ -6673,6 +6865,7 @@ fn render_draw(
             spots,
         },
         cadence,
+        cursor,
     )
 }
 
@@ -6713,6 +6906,7 @@ fn shown_keys(keys: &Keys, choosing: bool, right: String, width: usize) -> Shown
         spots,
         footer,
         keys: footer_keys,
+        text_cursor: None,
     }
 }
 
@@ -6724,6 +6918,13 @@ pub fn says_lines(says: Says<'_>, width: usize) -> Vec<Line<'static>> {
     }
 }
 
+pub type MenuLines = (
+    Vec<Line<'static>>,
+    Spots<Choice>,
+    Option<usize>,
+    Option<(usize, u16)>,
+);
+
 struct Shown {
     title: String,
     right: String,
@@ -6732,6 +6933,7 @@ struct Shown {
     spots: Spots<Choice>,
     footer: Line<'static>,
     keys: Spots<KeyEvent>,
+    text_cursor: Option<(usize, u16)>,
 }
 
 impl Shown {
@@ -6746,11 +6948,7 @@ impl Shown {
         widest.max(4 + self.title.width() + tail)
     }
 
-    fn lines(
-        self,
-        width: usize,
-        room: usize,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    fn lines(self, width: usize, room: usize) -> MenuLines {
         let Shown {
             title,
             right,
@@ -6759,6 +6957,7 @@ impl Shown {
             spots,
             footer,
             keys,
+            text_cursor,
         } = self;
         let mut lines = Vec::with_capacity(room);
         if room >= 2 {
@@ -6770,12 +6969,15 @@ impl Shown {
         let spinner = spinner
             .filter(|at| width > 0 && *at < shown_body)
             .map(|at| ruled + at);
+        let text_cursor = text_cursor
+            .filter(|(row, _)| *row < shown_body)
+            .map(|(row, col)| (ruled + row, col));
         let mut spots = spots.first(shown_body).down(ruled);
         if room >= 1 {
             spots.extend(keys.map(Choice::Key).down(lines.len()));
             lines.push(footer);
         }
-        (lines, spots, spinner)
+        (lines, spots, spinner, text_cursor)
     }
 }
 
@@ -6784,7 +6986,12 @@ fn float(
     over: Rect,
     widest: bool,
     shown: impl Fn(usize, usize) -> Shown,
-) -> Option<(Rect, Spots<Choice>, bool)> {
+) -> Option<(
+    Rect,
+    Spots<Choice>,
+    bool,
+    Option<crate::cursor::CursorPlacement>,
+)> {
     let (fewest, most) = FLOATING;
     let most = most.min(usize::from(over.width.saturating_sub(2)));
     let room = usize::from(over.height.saturating_sub(1));
@@ -6796,14 +7003,20 @@ fn float(
     } else {
         shown(most, room - 2).takes().clamp(fewest.min(most), most)
     };
-    let (lines, spots, spinner) = shown(inner, room - 2).lines(inner, room);
+    let (lines, spots, spinner, text_cursor) = shown(inner, room - 2).lines(inner, room);
     let (rule, rest) = lines.split_first()?;
     let width = u16::try_from(inner + 2).unwrap_or(over.width);
     let height = u16::try_from(lines.len() + 1).unwrap_or(over.height);
     let area = Rect::new(over.right() - width, over.bottom() - height, width, height);
     boxed(buffer, area, rule, rest);
     let inside = Rect::new(area.x + 1, area.y, width - 2, height - 1);
-    Some((area, spots.placed(inside), spinner.is_some()))
+    let content_area = crate::cursor::box_content(area);
+    let cursor = if let Some((row, col)) = text_cursor {
+        crate::cursor::CursorPlacement::text_input_at(inside, row, col)
+    } else {
+        crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
+    };
+    Some((area, spots.placed(inside), spinner.is_some(), cursor))
 }
 
 pub fn boxed(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[Line<'_>]) {
@@ -7322,7 +7535,11 @@ const _: () = {
     }
 };
 
-fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+fn format_single_key_label(
+    label: Label,
+    keys: SingleKeyShortcuts,
+    remaps: &[(char, char)],
+) -> String {
     match (label, keys) {
         (Label::Key(KeyCode::Char(' '), KeyModifiers::NONE), _) => label.to_string(),
         (
@@ -7332,20 +7549,27 @@ fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
             SingleKeyShortcuts::Disabled,
         ) => "off".to_owned(),
         (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
-            let key = ALT_REMAPS
-                .into_iter()
-                .find_map(|(plain, alternate)| (c == plain).then_some(alternate))
-                .unwrap_or(c);
-            format!("Alt {key}")
+            format!("Alt {}", alt_char(remaps, c))
         }
         (Label::Two(first, second), SingleKeyShortcuts::Alt) => {
+            let first = alt_char(remaps, first.get());
+            let second = alt_char(remaps, second.get());
             format!("Alt {first} / Alt {second}")
         }
         (Label::Chord(first, second), SingleKeyShortcuts::Alt) => {
+            let first = alt_char(remaps, first.get());
             format!("Alt {first} {second}")
         }
         _ => label.to_string(),
     }
+}
+
+pub(crate) fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    format_single_key_label(label, keys, &ALT_REMAPS)
+}
+
+fn pane_single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    format_single_key_label(label, keys, &PANE_ALT_REMAPS)
 }
 
 impl AllKeys {
@@ -7360,6 +7584,13 @@ impl AllKeys {
         let named_normal = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: single_key_label(*label, keys),
+                does: (*does).to_owned(),
+            };
+            entries.iter().map(row).collect()
+        };
+        let named_pane = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
+            let row = |(label, does): &(Label, &str)| KeysRow {
+                keys: pane_single_key_label(*label, keys),
                 does: (*does).to_owned(),
             };
             entries.iter().map(row).collect()
@@ -7413,9 +7644,9 @@ impl AllKeys {
             chord_row(crate::dictation::KEY, "Voice: Dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
-        let visual = named(&VISUAL_KEYS);
-        let review = named(&REVIEW_KEYS);
-        let dashboard = named(&DASHBOARD_KEYS);
+        let visual = named_pane(&VISUAL_KEYS);
+        let review = named_pane(&REVIEW_KEYS);
+        let dashboard = named_pane(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
@@ -7904,19 +8135,20 @@ fn search_lines(
     search: &Search,
     width: usize,
     rows_max: usize,
-) -> (Vec<Line<'static>>, Spots<Choice>) {
+) -> (Vec<Line<'static>>, Spots<Choice>, Option<u16>) {
     let Some(list_rows_max) = rows_max.checked_sub(1) else {
-        return (Vec::new(), Spots::default());
+        return (Vec::new(), Spots::default(), None);
     };
     let list_rows = search.total().clamp(1, SEARCH_ROWS).min(list_rows_max);
     let (body, spots) = skill_list(search, width, list_rows);
     assert!(body.len() <= list_rows);
     let mut lines = Vec::with_capacity(1 + list_rows);
-    lines.push(sidebar::query(search.term(), width));
+    let (query_line, col) = sidebar::query(search.term(), width);
+    lines.push(query_line);
     lines.extend(body);
     lines.resize(1 + list_rows, Line::default());
     assert_eq!(lines.len(), 1 + list_rows);
-    (lines, spots.map(Choice::Skill).down(1))
+    (lines, spots.map(Choice::Skill).down(1), Some(col))
 }
 
 #[cfg(test)]
@@ -8390,7 +8622,7 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[..3],
             [
                 "─ New worktree ────────────────",
-                " _",
+                " ",
                 " its branch: one git has is",
             ]
         );
@@ -8697,6 +8929,7 @@ mod tests {
             open_pr_ctx,
             project_on(Machine::Local),
             Context::of_machine(vps, Origin::Sidebar),
+            Context::of_machine(Machine::Local, Origin::Views).with_aloud_active(true),
             view_context_arranged(Machine::Local, row(), Some(Grouped::Panes)),
         ];
         for action in Action::ALL
@@ -9491,7 +9724,7 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[..3],
             [
                 "─ Rename ──────────────────────",
-                "  _",
+                "  ",
                 " a project keeps a name: type",
             ]
         );
@@ -9523,7 +9756,7 @@ mod tests {
         let (menu, _) = stays(menu.key(&char('r')));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
-            [" _", " its new name; with none, it"]
+            [" ", " its new name; with none, it"]
         );
         let unshelved = view_context_of(Machine::Local, unshelved_row());
         assert!(!unshelved.fits(Action::RenameTerminal));
@@ -9546,7 +9779,7 @@ mod tests {
                 text(&menu.lines(31, 9, SpinnerFrame::REST).0),
                 [
                     "─ ssh ─────────────────────────",
-                    " me x_",
+                    " me x",
                     " not a destination: \"me x\" is",
                     " more than one word",
                     " <ENTER> - Add, <ESC> - Back",
@@ -9558,7 +9791,7 @@ mod tests {
             let (menu, _) = stays(menu.key(&char('@')));
             let (menu, _) = stays(menu.key(&char('v')));
             let lines = text(&menu.lines(31, 9, SpinnerFrame::REST).0);
-            assert_eq!(lines[1..3], [" me@v_", " what you type ssh to it: a"]);
+            assert_eq!(lines[1..3], [" me@v", " what you type ssh to it: a"]);
             let added = closed(menu.key(&KeyEvent::from(KeyCode::Enter)));
             assert_eq!(added, Done::Ssh("me@v".parse().unwrap()));
         }
@@ -10012,7 +10245,7 @@ mod tests {
         );
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
-            ["─ Skills ────────── lune/main ─", " _", " finding skills…"]
+            ["─ Skills ────────── lune/main ─", " ", " finding skills…"]
         );
         menu.found(CLAUDE, first, Ok(skills(&["code-review", "tigerstyle"])));
         let lit: Vec<_> = menu.lines(31, 6, SpinnerFrame::REST).0[2..4]
@@ -10051,7 +10284,7 @@ mod tests {
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
             [
                 "─ Skills ────────── lune/main ─".to_owned(),
-                " ti_".to_owned(),
+                " ti".to_owned(),
                 " /tigerstyle  tigerstyle it".to_owned(),
             ]
         );
@@ -10095,7 +10328,7 @@ mod tests {
         );
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[..3],
-            ["─ Skills ────────── lune/main ─", " t_", " finding skills…",]
+            ["─ Skills ────────── lune/main ─", " t", " finding skills…",]
         );
         menu.found(CLAUDE, first, Ok(skills(&["tigerstyle"])));
         assert_eq!(
@@ -10247,7 +10480,7 @@ mod tests {
         let (mut menu, _) = stays(menu.key(&char('/')));
         menu.found(CLAUDE, first, Ok(skills(&["code-review", "tigerstyle"])));
         let skill = |name: &str| Name::new(name.to_owned()).expect("a name");
-        let (_, spots, _) = menu.lines(31, 6, SpinnerFrame::REST);
+        let (_, spots, _, _) = menu.lines(31, 6, SpinnerFrame::REST);
         assert_eq!(spots.at(Position::new(4, 1)), None);
         assert_eq!(
             spots.at(Position::new(4, 2)),
@@ -10603,7 +10836,7 @@ mod tests {
 
     fn clicked(menu: &InteractiveMenu, text: &str) -> Option<Choice> {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 20));
-        let (drawn, _) = menu.draw(&mut buffer, Rect::new(10, 0, 50, 20), UNIX_EPOCH);
+        let (drawn, _, _) = menu.draw(&mut buffer, Rect::new(10, 0, 50, 20), UNIX_EPOCH);
         let at = drawn_at(&buffer, text).expect("drawn");
         assert!(
             drawn.boxed().is_some_and(|area| area.contains(at)),
@@ -11001,7 +11234,7 @@ mod tests {
             " opens it",
             " <ESC> - Close",
         ];
-        let (lines, spots, _) = menu.lines(31, 14, SpinnerFrame::REST);
+        let (lines, spots, _, _) = menu.lines(31, 14, SpinnerFrame::REST);
         assert_eq!(text(&lines), refused);
         assert_eq!(
             spots.at(Position::new(4, 3)),
@@ -12894,6 +13127,23 @@ mod tests {
     }
 
     #[test]
+    fn voice_menu_hides_pause_and_stop_when_aloud_is_idle() {
+        let idle = Context::of_machine(Machine::Local, Origin::Views);
+        assert!(!idle.aloud_active());
+        assert!(idle.offer(Action::ReadAloud).is_some());
+        assert!(idle.offer(Action::ReadFaster).is_some());
+        assert!(idle.offer(Action::ReadSlower).is_some());
+        assert!(idle.offer(Action::NormalSpeed).is_some());
+        assert!(idle.offer(Action::PauseAloud).is_none());
+        assert!(idle.offer(Action::StopAloud).is_none());
+
+        let active = idle.with_aloud_active(true);
+        assert!(active.aloud_active());
+        assert!(active.offer(Action::PauseAloud).is_some());
+        assert!(active.offer(Action::StopAloud).is_some());
+    }
+
+    #[test]
     fn all_keys_reflects_single_key_shortcuts_mode() {
         let rendered = |mode: SingleKeyShortcuts| -> String {
             AllKeys::rows(80, mode)
@@ -12928,6 +13178,137 @@ mod tests {
         assert!(alt.contains("Alt m"), "{alt}");
         assert!(alt.contains("Alt 1"), "{alt}");
         assert!(alt.contains("Alt ?"), "{alt}");
+        assert!(alt.contains("Alt h / Alt l"), "{alt}");
+        assert!(alt.contains("Alt g t"), "{alt}");
+        assert!(alt.contains("Alt g T"), "{alt}");
+        assert!(alt.contains("Alt ) / Alt ("), "{alt}");
+        assert!(alt.contains("Alt F"), "{alt}");
+        assert!(alt.contains("Alt R"), "{alt}");
+
+        let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
+        for group_name in ["Visual", "Review", "Dashboard"] {
+            let rows = &disabled_groups
+                .iter()
+                .find(|(name, _)| *name == group_name)
+                .expect("group exists")
+                .1;
+            assert!(
+                rows.iter().any(|row| row.keys == "off"),
+                "{group_name} shows off in Disabled mode"
+            );
+            for row in rows {
+                let is_single_char = row.keys.chars().count() == 1;
+                assert!(
+                    !is_single_char,
+                    "{group_name} must not show bare char key {:?} in Disabled mode",
+                    row.keys
+                );
+            }
+        }
+        let alt_groups = AllKeys::groups(SingleKeyShortcuts::Alt);
+        let dashboard_rows = &alt_groups
+            .iter()
+            .find(|(name, _)| *name == "Dashboard")
+            .expect("Dashboard group exists")
+            .1;
+        assert!(
+            dashboard_rows
+                .iter()
+                .any(|row| row.keys == "Alt R" && row.does == "Resolve open need"),
+            "Dashboard Resolve open need remaps to Alt R in Alt mode"
+        );
+    }
+
+    #[test]
+    fn pane_key_enforces_mode_and_remaps_voice_collisions() {
+        use SingleKeyShortcuts::{Alt, Disabled, Enabled};
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+        let release = KeyEvent::new_with_kind(KeyCode::Char('j'), NONE, KeyEventKind::Release);
+        assert_eq!(PaneKey::of(&release, Enabled), PaneKey::Other);
+
+        let characters = [
+            ('j', NONE, Enabled, PaneKey::Shortcut('j')),
+            ('j', SHIFT, Enabled, PaneKey::Other),
+            ('G', SHIFT, Enabled, PaneKey::Shortcut('G')),
+            ('j', ALT, Enabled, PaneKey::Other),
+            ('j', NONE, Alt, PaneKey::Other),
+            ('j', ALT, Alt, PaneKey::Shortcut('j')),
+            ('G', ALT.union(SHIFT), Alt, PaneKey::Shortcut('G')),
+            ('r', ALT, Alt, PaneKey::Other),
+            ('R', ALT.union(SHIFT), Alt, PaneKey::Shortcut('r')),
+            ('R', ALT, Alt, PaneKey::Shortcut('r')),
+            ('u', ALT, Alt, PaneKey::Other),
+            ('z', ALT, Alt, PaneKey::Shortcut('u')),
+        ];
+        for (character, modifiers, mode, expected) in characters {
+            let key = KeyEvent::new(KeyCode::Char(character), modifiers);
+            assert_eq!(PaneKey::of(&key, mode), expected, "{key:?} {mode:?}");
+        }
+        for character in ['j', 'G', 'r', 'u', '?', 'R', 'z'] {
+            for modifiers in [NONE, ALT] {
+                let key = KeyEvent::new(KeyCode::Char(character), modifiers);
+                assert_eq!(PaneKey::of(&key, Disabled), PaneKey::Other, "{key:?}");
+            }
+        }
+        let of = |code, modifiers, mode| PaneKey::of(&KeyEvent::new(code, modifiers), mode);
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(of(KeyCode::Char('d'), CONTROL, mode), PaneKey::Ctrl('d'));
+            assert_eq!(of(KeyCode::Down, NONE, mode), PaneKey::Bare(KeyCode::Down));
+            assert_eq!(of(KeyCode::Down, SHIFT, mode), PaneKey::Other);
+            assert_eq!(of(KeyCode::Tab, NONE, mode), PaneKey::Bare(KeyCode::Tab));
+            for code in [KeyCode::Tab, KeyCode::BackTab] {
+                assert_eq!(of(code, SHIFT, mode), PaneKey::Bare(KeyCode::BackTab));
+            }
+        }
+    }
+
+    #[test]
+    fn pane_hints_name_the_keys_each_mode_takes() {
+        use SingleKeyShortcuts::{Alt, Disabled, Enabled};
+        let cases = [
+            (
+                " j/k move · Enter fold · r reload · D/Esc close",
+                " Alt j/k move · Enter fold · Alt R reload · Alt D/Esc close",
+                " Enter fold · Esc close",
+            ),
+            (
+                " VISUAL · c comment · / search · dd close",
+                " VISUAL · Alt c comment · Alt / search · Alt d d close",
+                " VISUAL",
+            ),
+            (
+                " i edit · Del delete ",
+                " Alt i edit · Del delete ",
+                " Del delete ",
+            ),
+            (" r · Esc", " Alt R · Esc", " Esc"),
+            (" r reload · dd close", " Alt R reload · Alt d d close", ""),
+        ];
+        for (enabled, alt, disabled) in cases {
+            assert_eq!(pane_hints(enabled, Enabled), enabled);
+            assert_eq!(pane_hints(enabled, Alt), alt);
+            assert_eq!(pane_hints(enabled, Disabled), disabled);
+        }
+
+        let presses = [('u', "to undo"), ('F', "to edit")];
+        assert_eq!(
+            press_hint(&presses, Enabled),
+            " — press u to undo, F to edit"
+        );
+        assert_eq!(
+            press_hint(&presses, Alt),
+            " — press Alt z to undo, Alt F to edit"
+        );
+        assert_eq!(press_hint(&presses, Disabled), "");
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(
+                crate::review_findings::comment_deleted_notice(mode),
+                format!("comment deleted{}", press_hint(&[('u', "to undo")], mode))
+            );
+        }
     }
 
     #[test]
@@ -13116,6 +13497,25 @@ mod tests {
             assert_eq!(wants, InteractiveWants::Nothing);
             assert!(!next.searching());
             menu = next;
+        }
+    }
+
+    #[test]
+    fn a_typed_model_places_the_hardware_cursor_after_it() {
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        let (menu, _) = stays(menu.key(&char('n')));
+        let (mut menu, _) = stays(menu.key(&char('m')));
+        for typed in ["opus", &"x".repeat(80)] {
+            assert!(menu.paste(typed));
+            let area = Rect::new(0, 0, 60, 20);
+            let mut buffer = Buffer::empty(area);
+            let (_, _, cursor) = menu.draw(&mut buffer, area, UNIX_EPOCH);
+            let cursor = cursor.expect("a typed model has a caret");
+            assert_eq!(cursor.role, crate::cursor::CursorRole::TextInput);
+            let Position { x, y } = cursor.position;
+            let last = typed.chars().next_back().unwrap().to_string();
+            assert_eq!(buffer[(x - 1, y)].symbol(), last);
+            assert_eq!(buffer[(x, y)].symbol(), " ");
         }
     }
 

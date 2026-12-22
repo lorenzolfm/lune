@@ -520,7 +520,6 @@ struct TalkCache {
 enum BodyTailKey {
     Prompt {
         typed_version: u64,
-        cursor: bool,
     },
     Turning {
         harness: Harness,
@@ -576,7 +575,6 @@ impl LayoutCache {
         turn: Option<&ActiveTurn>,
         inner: usize,
         rows_max: usize,
-        cursor: bool,
         wall: SystemTime,
     ) -> &BodyCache {
         let tail = match turn {
@@ -586,7 +584,6 @@ impl LayoutCache {
             },
             None => BodyTailKey::Prompt {
                 typed_version: typed.version(),
-                cursor,
             },
         };
         let key = BodyCacheKey {
@@ -1320,11 +1317,11 @@ impl Ask {
         over: Rect,
         picked: Harness,
         wall: SystemTime,
-    ) -> Cadence {
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some(box_room) = BoxRoom::of(over) else {
             self.unshown();
-            return cadence;
+            return (cadence, None);
         };
         let (inner, room) = (box_room.inner(), box_room.room());
         let switches = self.switches_agent();
@@ -1367,7 +1364,6 @@ impl Ask {
             self.turn.as_ref(),
             inner,
             body_rows_max,
-            true,
             wall,
         );
         let kept_spinner = body.kept_spinner && inner > 0;
@@ -1385,6 +1381,7 @@ impl Ask {
         );
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
+        let cursor = cursor_placement(buffer, box_area, body, self.turn.is_some());
         if finish_draw(&mut self.drawn, buffer, box_area, body, footer.len(), spots) {
             #[cfg(test)]
             {
@@ -1394,7 +1391,7 @@ impl Ask {
         if kept_spinner {
             cadence.spin();
         }
-        cadence
+        (cadence, cursor)
     }
 
     pub fn draw_docked(
@@ -1406,7 +1403,7 @@ impl Ask {
         hints: &[(Hint, &str)],
         cursor: bool,
         wall: SystemTime,
-    ) -> (u16, Cadence) {
+    ) -> (u16, Cadence, Option<crate::cursor::CursorPlacement>) {
         assert!(
             most <= area.height,
             "docked ask row budget fits in the home area"
@@ -1419,7 +1416,7 @@ impl Ask {
             .filter(|inner| *inner > 0)
         else {
             self.unshown();
-            return (0, cadence);
+            return (0, cadence, None);
         };
         let body_rows_max = usize::from(most.saturating_sub(3));
         let layout = self.layout.get_or_insert_default();
@@ -1429,7 +1426,6 @@ impl Ask {
             self.turn.as_ref(),
             inner,
             body_rows_max,
-            cursor,
             wall,
         );
         let kept_spinner = body.kept_spinner;
@@ -1446,6 +1442,9 @@ impl Ask {
             .chain(&footer)
             .collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
+        let placement = cursor
+            .then(|| cursor_placement(buffer, asked, body, self.turn.is_some()))
+            .flatten();
         if finish_draw(&mut self.drawn, buffer, asked, body, footer.len(), spots) {
             #[cfg(test)]
             {
@@ -1455,13 +1454,28 @@ impl Ask {
         if kept_spinner {
             cadence.spin();
         }
-        (rows, cadence)
+        (rows, cadence, placement)
     }
 
     #[cfg(test)]
     fn layout_stats(&self) -> LayoutStats {
         self.layout.as_deref().map_or_default(|layout| layout.stats)
     }
+}
+
+fn cursor_placement(
+    buffer: &Buffer,
+    box_area: Rect,
+    body: &BodyCache,
+    turning: bool,
+) -> Option<crate::cursor::CursorPlacement> {
+    let content_area = crate::cursor::box_content(box_area);
+    if !turning && let Some(last) = body.rows.last() {
+        let row = body.rows.len() - 1;
+        let col = u16::try_from(last.line.width()).unwrap_or(u16::MAX);
+        return crate::cursor::CursorPlacement::text_input_at(content_area, row, col);
+    }
+    crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
 }
 
 fn finish_draw(
@@ -1558,8 +1572,8 @@ fn build_body(
                 })
                 .collect()
         }
-        BodyTailKey::Prompt { cursor, .. } => {
-            prompt_rows(typed.as_str(), !talk.is_empty(), cursor, key.inner, yours)
+        BodyTailKey::Prompt { .. } => {
+            prompt_rows(typed.as_str(), !talk.is_empty(), key.inner, yours)
         }
     };
     let talk_rows = cached_talk_rows(
@@ -1643,13 +1657,7 @@ fn cached_talk_rows<'a>(
     &cached.rows
 }
 
-fn prompt_rows(
-    typed: &str,
-    after_talk: bool,
-    cursor: bool,
-    inner: usize,
-    style: Style,
-) -> Vec<BodyRow> {
+fn prompt_rows(typed: &str, after_talk: bool, inner: usize, style: Style) -> Vec<BodyRow> {
     let mut rows = Vec::new();
     if after_talk {
         rows.push(BodyRow {
@@ -1659,43 +1667,13 @@ fn prompt_rows(
             spinner: false,
         });
     }
-    let prompt = if cursor {
-        format!("› {typed}_")
-    } else {
-        format!("› {typed}")
-    };
+    let prompt = format!("› {typed}");
     for (line, join) in menu::wrap_joined(&prompt, inner, style) {
         rows.push(BodyRow {
             line,
             join,
             cut: None,
             spinner: false,
-        });
-    }
-    if cursor {
-        let last_row = rows
-            .last_mut()
-            .expect("wrapped prompt has at least one line");
-        let last_grapheme = last_row
-            .line
-            .styled_graphemes(Style::new())
-            .last()
-            .expect("wrapped prompt line has at least one grapheme");
-        let without_cursor = last_grapheme
-            .symbol
-            .strip_suffix('_')
-            .expect("wrapped prompt ends with the input cursor");
-        let width = sweep::line_cells(&last_row.line)
-            .checked_sub(1)
-            .expect("wrapped prompt line includes its one-cell margin");
-        let cursor_cells = sweep::cells(last_grapheme.symbol);
-        assert!(
-            width >= cursor_cells,
-            "prompt line width covers its cursor glyph"
-        );
-        last_row.cut = Some(RowCut {
-            column: width - cursor_cells,
-            took: without_cursor.to_owned(),
         });
     }
     rows
@@ -2050,7 +2028,7 @@ mod tests {
             shown(&mut ask, 50, 6),
             [
                 "╭─ Ask ────────────────────────────── lune/main ─╮",
-                "│ › close bipa and elo_                          │",
+                "│ › close bipa and elo                           │",
                 "│                                                │",
                 "│ \u{ec82} claude  <TAB> another agent                  │",
                 "│ <ENTER> Send  <Alt r> Dictate  <ESC> Close     │",
@@ -2122,7 +2100,7 @@ mod tests {
             lines[7..9],
             [
                 "│                                                │",
-                "│ › yes_                                         │",
+                "│ › yes                                          │",
             ]
         );
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Send);
@@ -2141,7 +2119,7 @@ mod tests {
                 "│ › yes                                          │",
                 "│ ask: claude failed: no such session            │",
                 "│                                                │",
-                "│ › _                                            │",
+                "│ ›                                              │",
             ]
         );
         assert!(!ask.turning());
@@ -2199,7 +2177,7 @@ mod tests {
                 "│   $ lune open tab 6                  │",
                 "│ Opened six tabs.                     │",
                 "│                                      │",
-                "│ › _                                  │",
+                "│ ›                                    │",
                 "│                                      │",
                 "│ \u{ec82} claude  <TAB> another agent        │",
                 "│ <ENTER>/<Alt r>/<Alt y>/<ESC>        │",
@@ -2527,17 +2505,17 @@ mod tests {
             ask.draw(&mut buffer, area, Harness::ClaudeCode, drawn.system)
         };
         assert_eq!(
-            paint(50, 4).wait(drawn, drawn),
+            paint(50, 4).0.wait(drawn, drawn),
             None,
             "height 4 leaves zero body lines"
         );
         assert_eq!(
-            paint(50, 5).wait(drawn, drawn),
+            paint(50, 5).0.wait(drawn, drawn),
             None,
             "height 5 drains the spinner to show ellipsis"
         );
         assert_eq!(
-            paint(50, 6).wait(drawn, drawn),
+            paint(50, 6).0.wait(drawn, drawn),
             Some(sidebar::SPIN),
             "height 6 keeps the spinner on screen"
         );
@@ -3466,12 +3444,8 @@ mod tests {
         ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, false, t5);
         assert_eq!(
             ask.layout_stats(),
-            LayoutStats {
-                talk_wraps: after_docked.talk_wraps,
-                body_rebuilds: after_docked.body_rebuilds + 1,
-                page_rebuilds: after_docked.page_rebuilds + 1,
-            },
-            "toggling docked cursor rebuilds body and page without rewrapping talk"
+            after_docked,
+            "toggling docked cursor reuses body and page"
         );
 
         let _ = ask.in_a_turn(Harness::ClaudeCode, Some(2));
@@ -3521,7 +3495,7 @@ mod tests {
             "long reply preserves trailing lines: {lines:#?}"
         );
         assert!(
-            lines.iter().any(|line| line.contains("› next_")),
+            lines.iter().any(|line| line.contains("› next ")),
             "prompt remains visible below truncated talk: {lines:#?}"
         );
     }
@@ -3542,7 +3516,7 @@ mod tests {
         );
         let lines = shown(&mut ask, 72, 12);
         assert!(
-            lines.iter().any(|line| line.contains("› status?_")),
+            lines.iter().any(|line| line.contains("› status? ")),
             "trimmed prompt renders after refusal: {lines:#?}"
         );
     }

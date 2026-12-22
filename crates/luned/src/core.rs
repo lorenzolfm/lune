@@ -400,6 +400,10 @@ pub enum GitStatusStored {
     Untracked,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Remote carries Reached snapshot including automation summaries"
+)]
 pub enum Command {
     Agents(Scan),
     PiAgents(Scan),
@@ -485,6 +489,7 @@ pub enum Command {
     RestartFlowsDone(SideOutcome),
     RestartAgentsPending,
     RestartAgentsDone(SideOutcome),
+    Automations(Vec<api::AutomationSummary>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -556,6 +561,7 @@ pub struct Local {
     pub watched_reviews: Arc<Vec<api::WatchedReview>>,
     pub needs: Arc<Vec<api::Need>>,
     pub restart_notice: Option<api::RestartNotice>,
+    pub automations: Arc<Vec<api::AutomationSummary>>,
 }
 
 impl Local {
@@ -588,6 +594,7 @@ impl Local {
             github_budget: Some(crate::github::client().snapshot().to_api()),
             needs: (*self.needs).clone(),
             restart_notice: self.restart_notice.clone(),
+            automations: (*self.automations).clone(),
         }
     }
 
@@ -608,6 +615,7 @@ impl Local {
             watched_reviews: (*self.watched_reviews).clone(),
             needs: (*self.needs).clone(),
             restart_notice: self.restart_notice.clone(),
+            automations: (*self.automations).clone(),
         }
     }
 }
@@ -700,6 +708,7 @@ impl LocalSnapshot {
                 watched_reviews: Arc::new(Vec::new()),
                 needs: Arc::new(Vec::new()),
                 restart_notice: None,
+                automations: Arc::new(Vec::new()),
             }),
         }
     }
@@ -1105,6 +1114,7 @@ impl Known {
             watched_reviews: Arc::new(Vec::new()),
             needs: Arc::new(Vec::new()),
             restart_notice: None,
+            automations: Arc::new(Vec::new()),
         };
         let known = Known {
             found: Scan {
@@ -1480,6 +1490,13 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 } else {
                     let mut next = (*known.local).clone();
                     next.needs = Arc::new(needs);
+                    known.publish_local(next);
+                }
+            }
+            Command::Automations(automations) => {
+                if automations != *known.local.automations {
+                    let mut next = (*known.local).clone();
+                    next.automations = Arc::new(automations);
                     known.publish_local(next);
                 }
             }
@@ -2247,6 +2264,7 @@ impl Known {
             watched_reviews: Arc::clone(&self.local.watched_reviews),
             needs: Arc::clone(&self.local.needs),
             restart_notice: self.restart_tracker.fresh(now),
+            automations: Arc::clone(&self.local.automations),
         }
     }
 

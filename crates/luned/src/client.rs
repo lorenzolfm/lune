@@ -1288,6 +1288,83 @@ impl Shared {
         .await
     }
 
+    pub async fn create_automation(
+        &self,
+        answer: Answer,
+        request: api::CreateAutomationRequest,
+    ) -> Result<api::CreateAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.create_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn list_automations(
+        &self,
+        answer: Answer,
+        request: api::ListAutomationsRequest,
+    ) -> Result<api::ListAutomationsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_automations(request).await
+        })
+        .await
+    }
+
+    pub async fn show_automation(
+        &self,
+        answer: Answer,
+        request: api::ShowAutomationRequest,
+    ) -> Result<api::ShowAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.show_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn update_automation(
+        &self,
+        answer: Answer,
+        request: api::UpdateAutomationRequest,
+    ) -> Result<api::UpdateAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn remove_automation(
+        &self,
+        answer: Answer,
+        request: api::RemoveAutomationRequest,
+    ) -> Result<api::RemoveAutomationResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.remove_automation(request).await
+        })
+        .await
+    }
+
+    pub async fn run_automation_now(
+        &self,
+        answer: Answer,
+        request: api::RunAutomationNowRequest,
+    ) -> Result<api::RunAutomationNowResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.run_automation_now(request).await
+        })
+        .await
+    }
+
+    pub async fn list_automation_runs(
+        &self,
+        answer: Answer,
+        request: api::ListAutomationRunsRequest,
+    ) -> Result<api::ListAutomationRunsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_automation_runs(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -1321,6 +1398,72 @@ impl Shared {
             answer,
             |mut daemon| async move { daemon.rebase(request).await },
         )
+        .await
+    }
+
+    pub async fn git_status(
+        &self,
+        answer: Answer,
+        request: api::GitStatusRequest,
+    ) -> Result<api::GitStatusResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.git_status(request).await
+        })
+        .await
+    }
+
+    pub async fn git_stage(
+        &self,
+        answer: Answer,
+        request: api::GitStageRequest,
+    ) -> Result<api::GitStageResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.git_stage(request).await
+        })
+        .await
+    }
+
+    pub async fn git_commit(
+        &self,
+        answer: Answer,
+        request: api::GitCommitRequest,
+    ) -> Result<Held<Streaming<api::GitCommitResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.git_commit(request).await
+        })
+        .await
+    }
+
+    pub async fn git_push(
+        &self,
+        answer: Answer,
+        request: api::GitPushRequest,
+    ) -> Result<Held<Streaming<api::GitPushResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.git_push(request).await
+        })
+        .await
+    }
+
+    pub async fn create_pull_request(
+        &self,
+        answer: Answer,
+        request: api::CreatePullRequestRequest,
+    ) -> Result<Held<Streaming<api::CreatePullRequestResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.create_pull_request(request).await
+        })
+        .await
+    }
+
+    pub async fn draft_source_control(
+        &self,
+        answer: Answer,
+        request: api::DraftSourceControlRequest,
+    ) -> Result<Held<Streaming<api::DraftSourceControlResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.draft_source_control(request).await
+        })
         .await
     }
 
@@ -2492,6 +2635,14 @@ mod tests {
         type PrunesStream = Pin<Box<dyn Stream<Item = Result<PrunesResponse, Status>> + Send>>;
         type ReadDiffStream = Pin<Box<dyn Stream<Item = Result<ReadDiffResponse, Status>> + Send>>;
         type RebaseStream = Pin<Box<dyn Stream<Item = Result<RebaseResponse, Status>> + Send>>;
+        type GitCommitStream =
+            Pin<Box<dyn Stream<Item = Result<api::GitCommitResponse, Status>> + Send>>;
+        type GitPushStream =
+            Pin<Box<dyn Stream<Item = Result<api::GitPushResponse, Status>> + Send>>;
+        type CreatePullRequestStream =
+            Pin<Box<dyn Stream<Item = Result<api::CreatePullRequestResponse, Status>> + Send>>;
+        type DraftSourceControlStream =
+            Pin<Box<dyn Stream<Item = Result<api::DraftSourceControlResponse, Status>> + Send>>;
         type ShowStream = Pin<Box<dyn Stream<Item = Result<ShowResponse, Status>> + Send>>;
         type TunnelStream =
             Pin<Box<dyn Stream<Item = Result<api::TunnelFromServer, Status>> + Send>>;
@@ -2742,6 +2893,48 @@ mod tests {
             Err(unserved())
         }
 
+        async fn git_status(
+            &self,
+            _: GrpcRequest<api::GitStatusRequest>,
+        ) -> Result<GrpcResponse<api::GitStatusResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn git_stage(
+            &self,
+            _: GrpcRequest<api::GitStageRequest>,
+        ) -> Result<GrpcResponse<api::GitStageResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn git_commit(
+            &self,
+            _: GrpcRequest<api::GitCommitRequest>,
+        ) -> Result<GrpcResponse<Self::GitCommitStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn git_push(
+            &self,
+            _: GrpcRequest<api::GitPushRequest>,
+        ) -> Result<GrpcResponse<Self::GitPushStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn create_pull_request(
+            &self,
+            _: GrpcRequest<api::CreatePullRequestRequest>,
+        ) -> Result<GrpcResponse<Self::CreatePullRequestStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn draft_source_control(
+            &self,
+            _: GrpcRequest<api::DraftSourceControlRequest>,
+        ) -> Result<GrpcResponse<Self::DraftSourceControlStream>, Status> {
+            Err(unserved())
+        }
+
         async fn file_issue(
             &self,
             _: GrpcRequest<FileIssueRequest>,
@@ -2956,6 +3149,55 @@ mod tests {
             &self,
             _: GrpcRequest<api::ListSavedReviewsRequest>,
         ) -> Result<GrpcResponse<api::ListSavedReviewsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn create_automation(
+            &self,
+            _: GrpcRequest<api::CreateAutomationRequest>,
+        ) -> Result<GrpcResponse<api::CreateAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_automations(
+            &self,
+            _: GrpcRequest<api::ListAutomationsRequest>,
+        ) -> Result<GrpcResponse<api::ListAutomationsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn show_automation(
+            &self,
+            _: GrpcRequest<api::ShowAutomationRequest>,
+        ) -> Result<GrpcResponse<api::ShowAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_automation(
+            &self,
+            _: GrpcRequest<api::UpdateAutomationRequest>,
+        ) -> Result<GrpcResponse<api::UpdateAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn remove_automation(
+            &self,
+            _: GrpcRequest<api::RemoveAutomationRequest>,
+        ) -> Result<GrpcResponse<api::RemoveAutomationResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn run_automation_now(
+            &self,
+            _: GrpcRequest<api::RunAutomationNowRequest>,
+        ) -> Result<GrpcResponse<api::RunAutomationNowResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_automation_runs(
+            &self,
+            _: GrpcRequest<api::ListAutomationRunsRequest>,
+        ) -> Result<GrpcResponse<api::ListAutomationRunsResponse>, Status> {
             Err(unserved())
         }
 

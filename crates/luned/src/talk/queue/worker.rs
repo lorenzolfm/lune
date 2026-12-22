@@ -15,11 +15,11 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
 use tokio::sync::watch as tokio_watch;
 
 use super::super::config::{self, CachedConfig};
-use super::super::stamp::FileStamp;
 use super::{
     FILE, ORDERS_MAX, Order, Prepared, QueueLimits, State, budget, edit, limits, limits_from,
     night, open, origin, read, tz,
 };
+use crate::stamp::FileStamp;
 use crate::{core, flows, git, github, journal, layouts, links, log, projects};
 
 const POLL: Duration = Duration::from_secs(5);
@@ -512,6 +512,11 @@ pub(crate) async fn follow(
 async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHooks) {
     assert!(!hooks.fallback.is_zero());
     assert!(hooks.fallback <= WINDOW_WAIT_MAX);
+    let queue_root = Arc::clone(&hooks.queue_root);
+    if let Err(error) = tokio::task::spawn_blocking(move || make_queue_dir(&queue_root)).await {
+        log::say(&format!("Talk queue stopped: {error}"));
+        return;
+    }
     let mut watches = QueueWatches::new();
     let mut state = FollowState::default();
     let mut last_error = None;
@@ -605,6 +610,18 @@ async fn follow_with(worker: Worker, pending: Arc<AtomicBool>, hooks: FollowHook
                 }
             }
         }
+    }
+}
+
+fn make_queue_dir(queue_root: &QueueRootFn) {
+    let Ok(dir) = queue_root() else {
+        return;
+    };
+    if let Err(error) = fs::create_dir_all(&dir) {
+        log::say(&format!(
+            "Talk queue cannot make {}: {error}",
+            dir.display()
+        ));
     }
 }
 
@@ -1409,7 +1426,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_directory_falls_back_then_attaches_watch_when_created() {
+    async fn missing_directory_is_made_and_watched_before_the_first_check() {
         let base = tempfile::tempdir().unwrap();
         let queue_dir = base.path().join("Talk");
         let config_file = base.path().join("config").join(CONFIG_FILE);
@@ -1426,7 +1443,7 @@ mod tests {
                 parses_hook.fetch_add(1, Ordering::AcqRel);
                 read(dir)
             }),
-            fallback: Duration::from_millis(50),
+            fallback: WINDOW_WAIT_MAX,
         };
         let task = tokio::spawn(follow_with(dummy_worker(), Arc::clone(&pending), hooks));
 
@@ -1441,7 +1458,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        lune_waits::eventually_async("fallback detects newly created queue folder", async || {
+        lune_waits::eventually_async("watch wakes on the first order", async || {
             pending.load(Ordering::Acquire).then_some(())
         })
         .await;
@@ -1458,7 +1475,7 @@ mod tests {
         let settled = parses.load(Ordering::Acquire);
         lune_waits::through_async(
             SHORT_QUIET,
-            "attached watch stops fallback polling once idle",
+            "attached watch does not poll once idle",
             || {
                 let current = parses.load(Ordering::Acquire);
                 (current > settled).then_some(current)
@@ -1596,9 +1613,14 @@ mod tests {
         let queue_dir_hook = queue_dir.clone();
         let parses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let parses_hook = Arc::clone(&parses);
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks_hook = Arc::clone(&checks);
         let pending = Arc::new(AtomicBool::new(false));
         let hooks = FollowHooks {
-            queue_root: Arc::new(move || Ok(queue_dir_hook.clone())),
+            queue_root: Arc::new(move || {
+                checks_hook.fetch_add(1, Ordering::AcqRel);
+                Ok(queue_dir_hook.clone())
+            }),
             config_path: Arc::new(|| None),
             now: Arc::new(|| local_at(12, 0, 0)),
             read_orders: Arc::new(move |dir| {
@@ -1620,7 +1642,12 @@ mod tests {
         })
         .await;
 
+        let checked = checks.load(Ordering::Acquire);
         fs::remove_dir_all(&queue_dir).unwrap();
+        lune_waits::eventually_async("removed queue dir is checked", async || {
+            (checks.load(Ordering::Acquire) > checked).then_some(())
+        })
+        .await;
         edit(&queue_dir, |orders| {
             orders.push(order(1, State::Queued));
             Ok(())

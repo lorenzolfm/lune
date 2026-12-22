@@ -1238,6 +1238,55 @@ impl Daemon for StandIn {
         Err(Status::unimplemented(""))
     }
 
+    async fn create_automation(
+        &self,
+        _: Request<api::CreateAutomationRequest>,
+    ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in creates no automation"))
+    }
+
+    async fn list_automations(
+        &self,
+        _: Request<api::ListAutomationsRequest>,
+    ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no automations"))
+    }
+
+    async fn show_automation(
+        &self,
+        _: Request<api::ShowAutomationRequest>,
+    ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in shows no automation"))
+    }
+
+    async fn update_automation(
+        &self,
+        _: Request<api::UpdateAutomationRequest>,
+    ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in updates no automation"))
+    }
+
+    async fn remove_automation(
+        &self,
+        _: Request<api::RemoveAutomationRequest>,
+    ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in removes no automation"))
+    }
+
+    async fn run_automation_now(
+        &self,
+        _: Request<api::RunAutomationNowRequest>,
+    ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+        Err(Status::unimplemented("a stand-in runs no automation"))
+    }
+
+    async fn list_automation_runs(
+        &self,
+        _: Request<api::ListAutomationRunsRequest>,
+    ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no automation runs"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,
@@ -1545,6 +1594,58 @@ impl Daemon for StandIn {
         _: Request<RebaseRequest>,
     ) -> Result<Response<Self::RebaseStream>, Status> {
         Err(Status::unimplemented("a stand-in rebases no branch"))
+    }
+
+    async fn git_status(
+        &self,
+        _: Request<api::GitStatusRequest>,
+    ) -> Result<Response<api::GitStatusResponse>, Status> {
+        Err(Status::unimplemented("a stand-in reads no git status"))
+    }
+
+    async fn git_stage(
+        &self,
+        _: Request<api::GitStageRequest>,
+    ) -> Result<Response<api::GitStageResponse>, Status> {
+        Err(Status::unimplemented("a stand-in stages no files"))
+    }
+
+    type GitCommitStream = tokio_stream::Empty<Result<api::GitCommitResponse, Status>>;
+
+    async fn git_commit(
+        &self,
+        _: Request<api::GitCommitRequest>,
+    ) -> Result<Response<Self::GitCommitStream>, Status> {
+        Err(Status::unimplemented("a stand-in makes no commits"))
+    }
+
+    type GitPushStream = tokio_stream::Empty<Result<api::GitPushResponse, Status>>;
+
+    async fn git_push(
+        &self,
+        _: Request<api::GitPushRequest>,
+    ) -> Result<Response<Self::GitPushStream>, Status> {
+        Err(Status::unimplemented("a stand-in pushes no branch"))
+    }
+
+    type CreatePullRequestStream =
+        tokio_stream::Empty<Result<api::CreatePullRequestResponse, Status>>;
+
+    async fn create_pull_request(
+        &self,
+        _: Request<api::CreatePullRequestRequest>,
+    ) -> Result<Response<Self::CreatePullRequestStream>, Status> {
+        Err(Status::unimplemented("a stand-in opens no pull request"))
+    }
+
+    type DraftSourceControlStream =
+        tokio_stream::Empty<Result<api::DraftSourceControlResponse, Status>>;
+
+    async fn draft_source_control(
+        &self,
+        _: Request<api::DraftSourceControlRequest>,
+    ) -> Result<Response<Self::DraftSourceControlStream>, Status> {
+        Err(Status::unimplemented("a stand-in drafts nothing"))
     }
 
     type KeepImageStream = tokio_stream::Empty<Result<KeepImageResponse, Status>>;

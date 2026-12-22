@@ -8,10 +8,7 @@ let
   };
   inherit (pkgs) lib;
   inherit (lune.packages.${system}.luned.compiled) src cargoVendorDir buildInputs;
-  toolchain = pkgs.rust-bin.fromRustupToolchain {
-    inherit ((builtins.fromTOML (builtins.readFile ../rust-toolchain.toml)).toolchain) channel;
-    profile = "minimal";
-  };
+  toolchain = pkgs.rust-bin.fromRustupToolchainFile ../rust-toolchain.toml;
   craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
   manifest = builtins.fromTOML (builtins.readFile ../garimpo.toml);
   fuzzName = "lune-fuzz";
@@ -110,11 +107,8 @@ let
       ../fuzz/fuzz_targets
     ];
   };
-  fuzz = craneLib.mkCargoDerivation {
-    inherit src buildInputs;
-    postUnpack = ''
-      cp -r ${fuzzSrc} "$sourceRoot/fuzz"
-    '';
+  fuzzCommonArgs = {
+    inherit buildInputs;
     pname = "lune-mux-fuzz";
     version = "0.0.0";
     cargoVendorDir = fuzzVendor;
@@ -123,8 +117,6 @@ let
       pkgs.pkg-config
       pkgs.removeReferencesTo
     ];
-    cargoArtifacts = null;
-    doInstallCargoArtifacts = false;
     doCheck = false;
     strictDeps = true;
     RUSTFLAGS = lib.concatStringsSep " " [
@@ -141,8 +133,44 @@ let
       cargo build --manifest-path fuzz/Cargo.toml --release --locked --bins \
         --target ${host} --target-dir target
     '';
-    installPhaseCommand = lib.concatMapStrings installTarget manifest.fuzz_targets;
   };
+  fuzzDeps = craneLib.buildDepsOnly (
+    fuzzCommonArgs
+    // {
+      dummySrc = craneLib.mkDummySrc {
+        src = lib.fileset.toSource {
+          root = ../.;
+          fileset = lib.fileset.unions [
+            ../Cargo.toml
+            ../Cargo.lock
+            (lib.fileset.fileFilter (file: file.name == "Cargo.toml") ../crates)
+            ../fuzz/Cargo.toml
+            ../fuzz/Cargo.lock
+          ];
+        };
+        cargoLock = ../fuzz/Cargo.lock;
+        extraDummyScript = ''
+          cp ${../fuzz/Cargo.lock} "$out/fuzz/Cargo.lock"
+          for target in "$out"/fuzz/fuzz_targets/*.rs; do
+            rm -f "$target"
+            printf '#![no_main]\nlibfuzzer_sys::fuzz_target!(|_data: &[u8]| {});\n' > "$target"
+          done
+        '';
+      };
+    }
+  );
+  fuzz = craneLib.mkCargoDerivation (
+    fuzzCommonArgs
+    // {
+      inherit src;
+      postUnpack = ''
+        cp -r ${fuzzSrc} "$sourceRoot/fuzz"
+      '';
+      cargoArtifacts = fuzzDeps;
+      doInstallCargoArtifacts = false;
+      installPhaseCommand = lib.concatMapStrings installTarget manifest.fuzz_targets;
+    }
+  );
 
   tools = [
     toolchain
@@ -203,7 +231,7 @@ let
 in
 assert pkgs.stdenv.hostPlatform.isLinux;
 {
-  inherit fuzzImage mutantsImage;
+  inherit fuzzDeps fuzzImage mutantsImage;
 
   smoke = pkgs.writeShellApplication {
     name = "check-garimpo-images";
