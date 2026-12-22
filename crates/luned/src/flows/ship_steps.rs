@@ -149,7 +149,6 @@ impl Actor {
             }
         }
         step.state = State::Over;
-        self.bump_state_revision();
         for (path, said) in unsaid {
             if let Err(error) = std::fs::write(&path, said) {
                 self.say(worktree, &format!("{}: {error}", path.display()));
@@ -185,7 +184,6 @@ impl Actor {
             },
         };
         self.ship_steps.insert(worktree, step);
-        self.bump_state_revision();
         Ok(())
     }
 
@@ -214,7 +212,6 @@ impl Actor {
         {
             *withdrawn = true;
             *at = Instant::now();
-            self.bump_state_revision();
         }
         self.withdraw_order(worktree);
     }
@@ -223,7 +220,6 @@ impl Actor {
         self.stopping_ship_step(worktree);
         if let Some(step) = self.ship_steps.get_mut(&worktree) {
             step.state = State::Over;
-            self.bump_state_revision();
         }
     }
 
@@ -246,7 +242,6 @@ impl Actor {
                 at: Instant::now(),
                 exit,
             };
-            self.bump_state_revision();
         }
         true
     }
@@ -266,14 +261,7 @@ impl Actor {
         true
     }
 
-    pub(super) fn show_ship_logs(&mut self) {
-        self.push_ship_logs(false);
-    }
-
-    fn push_ship_logs(&mut self, force: bool) {
-        if !force && self.ship_logs_revision == Some(self.state_revision) {
-            return;
-        }
+    fn ships_held(&self) -> BTreeSet<WorktreeId> {
         let ships: BTreeSet<WorktreeId> = self
             .registry
             .iter()
@@ -281,35 +269,34 @@ impl Actor {
             .map(|(worktree, _)| worktree)
             .collect();
         assert!(ships.len() <= FLOWS_MAX);
-        let changed = ships != self.shown_ship_logs;
-        let should_send = changed || (force && !ships.is_empty());
-        if should_send {
-            let ordered: Vec<WorktreeId> = ships.iter().copied().collect();
-            if self
-                .layouts
-                .send(layouts::Command::ShowShipLogs(ordered))
-                .is_ok()
-            {
-                self.shown_ship_logs = ships;
-                self.ship_logs_revision = Some(self.state_revision);
-            }
-        } else {
-            self.ship_logs_revision = Some(self.state_revision);
+        ships
+    }
+
+    pub(super) fn show_ship_logs(&mut self) {
+        let ships = self.ships_held();
+        if ships != self.shown_ship_logs {
+            self.tell_ship_logs(ships);
+        }
+    }
+
+    fn tell_ship_logs(&mut self, ships: BTreeSet<WorktreeId>) {
+        let told = layouts::Command::ShowShipLogs(ships.clone());
+        if self.layouts.send(told).is_ok() {
+            self.shown_ship_logs = ships;
         }
     }
 
     pub(super) fn keep_ship_logs(&mut self) {
-        let steps_before = self.ship_steps.len();
         let worktrees = &self.worktrees;
         self.ship_steps.retain(|id, _| worktrees.holds(*id));
         self.ships_noted.retain(|id, _| worktrees.holds(*id));
         if let Err(why) = self.ship_logs.retain(|id| worktrees.holds(id)) {
             crate::log::say(&format!("ships' logs of gone worktrees stay: {why}"));
         }
-        if self.ship_steps.len() != steps_before {
-            self.bump_state_revision();
+        let ships = self.ships_held();
+        if !ships.is_empty() || !self.shown_ship_logs.is_empty() {
+            self.tell_ship_logs(ships);
         }
-        self.push_ship_logs(true);
     }
 
     fn ship_line(&self, worktree: WorktreeId, run: &FlowRun) -> Option<LogLine> {
@@ -321,6 +308,12 @@ impl Actor {
         }
         assert!(run.is_ship());
         self.registry.log_line(worktree)
+    }
+
+    pub(super) fn owes_ship_notes(&self) -> bool {
+        self.ship_log_unkept
+            .iter()
+            .any(|worktree| self.ships_noted.contains_key(worktree))
     }
 
     pub(super) fn note_ships(&mut self) {

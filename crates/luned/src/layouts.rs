@@ -238,7 +238,7 @@ pub enum Command {
         argv: Argv,
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
-    ShowShipLogs(Vec<WorktreeId>),
+    ShowShipLogs(BTreeSet<WorktreeId>),
     CanRemoveMergedWorktree {
         worktree: WorktreeId,
         folder: Dir,
@@ -1973,7 +1973,7 @@ impl Layouts {
             }
             Command::ShowShipLogs(worktrees) => {
                 assert!(worktrees.len() <= lune_domain::flows::FLOWS_MAX);
-                self.ship_logs_wanted = worktrees.into_iter().collect();
+                self.ship_logs_wanted = worktrees;
                 self.reconcile_ship_logs();
             }
             Command::CanRemoveMergedWorktree {
@@ -4011,8 +4011,7 @@ impl Layouts {
     }
 
     fn reconcile_ship_logs(&mut self) {
-        let worktrees: Vec<WorktreeId> = self.ship_logs_wanted.iter().copied().collect();
-        for worktree in worktrees {
+        for worktree in self.ship_logs_wanted.clone() {
             if let Err(why) = self.ship_log(worktree) {
                 self.troubles.say(format!(
                     "worktree {worktree} does not show its ship's log: {why}"
@@ -11144,7 +11143,7 @@ mod tests {
         let worktree = prepare_ship(&mut layouts, spot);
         let log = lone_log(&layouts, worktree);
         assert!(layouts.awaiting.making.is_empty());
-        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
         log_made(&mut layouts, log, mux_key(1));
         log_runs(&mut layouts, mux_key(1), "_ship");
         assert!(!layouts.step_running(log.view()));
@@ -11195,7 +11194,7 @@ mod tests {
         let spot = Spot::in_clone(root, listed, Some(branch));
         let worktree = prepare_ship(&mut layouts, spot);
         let log = lone_log(&layouts, worktree);
-        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
         log_made(&mut layouts, log, mux_key(1));
         log_runs(&mut layouts, mux_key(1), "_step");
         let (beside, _opened) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
@@ -11214,7 +11213,7 @@ mod tests {
             Ok(crate::flows::Command::TerminalExited { view, .. }) if view == log.view()
         ));
 
-        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
         let layout = layouts.layout(worktree).unwrap();
         assert_eq!(layout.len(), 2);
         assert_ne!(layout.ship_log().unwrap().id(), log);
@@ -11234,7 +11233,7 @@ mod tests {
         let spot = Spot::in_clone(root, listed, Some(branch));
         let worktree = prepare_ship(&mut layouts, spot);
         let log = lone_log(&layouts, worktree);
-        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
         assert_eq!(layouts.ship_logs_wanted, BTreeSet::from([worktree]));
         log_made(&mut layouts, log, mux_key(1));
         log_runs(&mut layouts, mux_key(1), "_step");
@@ -11255,7 +11254,7 @@ mod tests {
         let replacement = layout.ship_log().unwrap().id();
         assert_ne!(replacement, log);
 
-        layouts.heard(Command::ShowShipLogs(Vec::new()));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::new()));
         assert!(layouts.ship_logs_wanted.is_empty());
         log_made(&mut layouts, replacement, mux_key(3));
         log_runs(&mut layouts, mux_key(3), "_step");
@@ -11296,7 +11295,7 @@ mod tests {
         log_ships(&mut layouts.store, &BTreeMap::from([(stepping, step)]));
         assert_eq!(lone_log(&layouts, stepping).view(), step);
 
-        layouts.heard(Command::ShowShipLogs(vec![idle, stepping]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([idle, stepping])));
         let layout = layouts.layout(idle).unwrap();
         assert_eq!(layout.len(), 2, "a view the user has open stays");
         assert_eq!(layout.last_focus(), Some(shell));
