@@ -707,7 +707,11 @@ pub(crate) fn parse_context(raw: &Value, null_usage_is_zero: bool) -> Option<Con
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use serde_json::json;
+
+    use crate::fs_atomic::file_stamp;
 
     use super::*;
 
@@ -888,16 +892,13 @@ mod tests {
             panic!("expected a cached status");
         };
         let mut file = File::create(&path).unwrap();
-        io::Write::write_all(&mut file, b"new").unwrap();
+        file.write_all(b"new").unwrap();
         file.set_modified(before.modified().unwrap()).unwrap();
         drop(file);
         let after = StatusStamp::of(&fs::metadata(&path).unwrap());
         assert_eq!(stamp.device, after.device);
         stamp.ctime = (after.ctime.0 - 1, after.ctime.1);
-        assert_eq!(
-            crate::fs_atomic::file_stamp(&path),
-            Some(file_stamp_of(&before))
-        );
+        assert_eq!(file_stamp(&path), Some(file_stamp_of(&before)));
         assert_eq!(
             scanner.scan(&mut troubles, parse),
             (vec!["new".to_owned()], false)

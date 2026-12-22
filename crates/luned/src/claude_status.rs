@@ -862,6 +862,7 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::fs_atomic::atomic_write;
     use crate::process;
 
     use super::*;
@@ -1458,7 +1459,7 @@ mod tests {
         fs::create_dir_all(lune.join(FOLDER)).unwrap();
 
         let settings_path = claude.join(SETTINGS_FILE);
-        crate::fs_atomic::atomic_write(
+        atomic_write(
             &settings_path,
             json!({ "effortLevel": "high" }).to_string().as_bytes(),
             0o600,
@@ -1475,8 +1476,7 @@ mod tests {
                 "model": { "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6" }
             }
         });
-        crate::fs_atomic::atomic_write(&status_file, envelope.to_string().as_bytes(), 0o600)
-            .unwrap();
+        atomic_write(&status_file, envelope.to_string().as_bytes(), 0o600).unwrap();
 
         let mut files = StatusFiles::new(&lune, Some(claude), None);
         let (first, retry) = files.scan();
@@ -1494,8 +1494,7 @@ mod tests {
         let mut updated: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         updated["effortLevel"] = json!("medium");
-        crate::fs_atomic::atomic_write(&settings_path, updated.to_string().as_bytes(), 0o600)
-            .unwrap();
+        atomic_write(&settings_path, updated.to_string().as_bytes(), 0o600).unwrap();
 
         let (recomputed, retry) = files.scan();
         assert!(!retry);

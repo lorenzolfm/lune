@@ -42,28 +42,28 @@ pub(crate) struct FileLock(File);
 
 impl FileLock {
     pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
+        let file = open_lock_file(path)?;
         file.lock()?;
         Ok(FileLock(file))
     }
 
     pub(crate) fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+        let file = open_lock_file(path)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(FileLock(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
+}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
 }
 
 impl Drop for FileLock {
@@ -183,12 +183,20 @@ mod tests {
     }
 
     #[test]
-    fn acquire_creates_lock_file_with_private_permissions() {
+    fn either_way_to_lock_creates_a_private_file_and_excludes_the_other() {
         let scratch = TempDir::new().unwrap();
-        let lock_path = scratch.path().join(".test.lock");
-        let lock = FileLock::acquire(&lock_path).unwrap();
-        let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let waited = scratch.path().join(".waited.lock");
+        let lock = FileLock::acquire(&waited).unwrap();
+        assert_eq!(mode_of(&waited), 0o600);
+        assert!(FileLock::try_acquire(&waited).unwrap().is_none());
         drop(lock);
+        assert!(FileLock::try_acquire(&waited).unwrap().is_some());
+
+        let tried = scratch.path().join(".tried.lock");
+        let lock = FileLock::try_acquire(&tried).unwrap();
+        assert!(lock.is_some());
+        assert_eq!(mode_of(&tried), 0o600);
     }
 }
