@@ -7,6 +7,7 @@ struct AskView: View {
     let opening: Opening?
     var onDismissSheet: (() -> Void)?
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var turns: [AskTurn] = []
@@ -41,6 +42,7 @@ struct AskView: View {
         }
         .announce(briefStatus.failure.map(Spoken.error))
         .announce(asking != nil || resending ? Spoken("Waiting for Claude", .low) : nil)
+        .announceReachability(of: activeMachineReach)
         .announceNews(of: turns.last)
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.immediately)
@@ -121,9 +123,7 @@ struct AskView: View {
 }
 
 extension AskView {
-    private var machines: [MachineReach] {
-        luned.machineReaches
-    }
+    private var machines: [MachineReach] { luned.machineReaches }
 
     private var activeMachine: String? {
         guard place.isTalk else { return place.machine }
@@ -150,13 +150,9 @@ extension AskView {
         return HostSwitchAction(target: target) { selectedHost = target }
     }
 
-    private var busy: Bool {
-        asking != nil || resending || outbox.locked
-    }
+    private var busy: Bool { asking != nil || resending || outbox.locked }
 
-    private var showEmptyHint: Bool {
-        turns.isEmpty && (!place.isTalk || briefStatus.isEmpty)
-    }
+    private var showEmptyHint: Bool { turns.isEmpty && (!place.isTalk || briefStatus.isEmpty) }
 
     private var talkPollKey: TalkPollKey {
         TalkPollKey.resolve(
@@ -333,9 +329,13 @@ extension AskView {
         }
         listener.sending = Task {
             defer { if hostEpoch == epoch { listener.sending = nil } }
-            await currentOutbox.send(going)
-            guard !Task.isCancelled, hostEpoch == epoch else { return }
-            if keyboard { typing = true }
+            let outcome = await currentOutbox.send(going)
+            guard hostEpoch == epoch else { return }
+            if outcome == .cancelled {
+                announcements.post(.cancelled)
+            } else if !Task.isCancelled, keyboard {
+                typing = true
+            }
         }
     }
 

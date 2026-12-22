@@ -155,6 +155,7 @@ private struct ChatTranscript: View {
     let pick: (String, Harness) -> Void
     let switchOfflineHost: (String, Harness) -> Void
     @Environment(Luned.self) private var luned
+    @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var harnessIconSize: CGFloat = 20
@@ -238,7 +239,7 @@ private struct ChatTranscript: View {
                     dictation.stop()
                     dictation.clearNotice()
                     if GCKeyboard.coalesced == nil { typing = false }
-                    thread.send(using: luned)
+                    thread.send(using: luned, announcements: announcements)
                 },
                 toggleDictation: {
                     typing = false
@@ -249,6 +250,7 @@ private struct ChatTranscript: View {
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
         .announce(waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil)
+        .announceReachability(of: activeMachine)
         .announceNews(of: thread.turns.last)
         .onDisappear {
             typing = false

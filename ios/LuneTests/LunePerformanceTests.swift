@@ -170,7 +170,7 @@ struct LunePerformanceTests {
             let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-999")
             let luned = makeSawTestLuned(defaults: defaults, terminal: terminal)
 
-            try? luned.add("mac")
+            _ = try? luned.add("mac")
             await luned.waitForGather()
 
             let beforeAgent = luned.agent(at: terminal)
@@ -227,7 +227,7 @@ struct LunePerformanceTests {
                     Model(machines: [], inbox: [], flows: [], needs: [], subscriptions: [])
                 })
 
-            try? luned.add("mac")
+            _ = try? luned.add("mac")
             await luned.waitForGather()
 
             luned.saw(terminal)
@@ -249,7 +249,7 @@ extension LunePerformanceTests {
             gatherWindow: .milliseconds(20),
             initialVisits: FakeVisits(),
             gatherCompute: { _ in model })
-        try? luned.add("mac")
+        _ = try? luned.add("mac")
         await luned.waitForGather()
         return luned
     }
@@ -338,7 +338,7 @@ extension LunePerformanceTests {
         await withIsolatedDefaults { defaults in
             let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-999")
             let luned = makeSawTestLuned(defaults: defaults, terminal: terminal)
-            try? luned.add("mac")
+            _ = try? luned.add("mac")
             await luned.waitForGather()
 
             let wakes = LockedBox<Int>(0)

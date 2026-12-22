@@ -66,6 +66,7 @@ struct UsageView: View {
             }
             .refreshable { await luned.refresh() }
         }
+        .announceOfflineMachines(model.machines)
     }
 }
 

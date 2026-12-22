@@ -292,13 +292,35 @@ struct AnnouncementBusTests {
                 notices: ["new notice"]))
         #expect(stillBlank.spoken(since: blankDetails).isEmpty)
     }
+
+    @Test func busDebouncesRapidSearchUpdatesUntilSearchSettleCompletes() async {
+        var posted: [Spoken] = []
+        let sleeps = PendingSleeps()
+        let bus = AnnouncementBus(
+            deliver: { posted.append($0) },
+            sleep: { try await sleeps.wait(for: $0) }
+        )
+
+        bus.post(Spoken("2 issues matching d"), settles: AnnouncementBus.searchSettle)
+        await Task.yield()
+        bus.post(Spoken("1 issue matching da"), settles: AnnouncementBus.searchSettle)
+        await Task.yield()
+        #expect(sleeps.durations == [AnnouncementBus.searchSettle, AnnouncementBus.searchSettle])
+        #expect(posted.isEmpty)
+
+        sleeps.resumeAll()
+        await Task.yield()
+        #expect(posted == [Spoken("1 issue matching da")])
+    }
 }
 
 @MainActor
 private final class PendingSleeps {
+    private typealias Waiter = CheckedContinuation<Void, Error>
+
     private struct Entry {
         let id: UInt64
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: Waiter
     }
 
     private var entries: [Entry] = []
@@ -311,7 +333,7 @@ private final class PendingSleeps {
         nextID &+= 1
         let id = nextID
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: Waiter) in
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
                 } else {

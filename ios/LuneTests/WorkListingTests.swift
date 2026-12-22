@@ -163,9 +163,12 @@ struct WorkListingTests {
         let issue12 = FakeIssueNumber(12)
         let pull7 = FakePullNumber(7)
 
-        #expect(listing.toggle(issue: issue45))
-        #expect(listing.toggle(issue: issue12))
-        #expect(listing.toggle(pull: pull7))
+        let toggledIssue45 = listing.toggle(issue: issue45)
+        #expect(toggledIssue45)
+        let toggledIssue12 = listing.toggle(issue: issue12)
+        #expect(toggledIssue12)
+        let toggledPull7 = listing.toggle(pull: pull7)
+        #expect(toggledPull7)
         #expect(listing.selectedCount == 3)
         #expect(listing.isSelected(issue: issue12))
         #expect(listing.isSelected(issue: issue45))
@@ -203,21 +206,26 @@ struct WorkListingTests {
 
     @Test func listingRejectsTogglingItemsAbsentFromListed() {
         var listing = sampleListing()
-        #expect(!listing.toggle(issue: FakeIssueNumber(999)))
-        #expect(!listing.toggle(pull: FakePullNumber(999)))
+        let toggledAbsentIssue = listing.toggle(issue: FakeIssueNumber(999))
+        #expect(!toggledAbsentIssue)
+        let toggledAbsentPull = listing.toggle(pull: FakePullNumber(999))
+        #expect(!toggledAbsentPull)
         #expect(listing.selectedCount == 0)
         #expect(listing.marked == nil)
 
         var unhosted = Listing(.unhosted, keeping: nil)
-        #expect(!unhosted.toggle(issue: FakeIssueNumber(12)))
-        #expect(!unhosted.toggle(pull: FakePullNumber(7)))
+        let toggledUnhostedIssue = unhosted.toggle(issue: FakeIssueNumber(12))
+        #expect(!toggledUnhostedIssue)
+        let toggledUnhostedPull = unhosted.toggle(pull: FakePullNumber(7))
+        #expect(!toggledUnhostedPull)
         #expect(unhosted.selectedCount == 0)
 
         var issuesOff = Listing(
             .work(issues: .off, pulls: samplePulls(), morePulls: false),
             keeping: nil
         )
-        #expect(!issuesOff.toggle(issue: FakeIssueNumber(12)))
+        let toggledIssueWithIssuesOff = issuesOff.toggle(issue: FakeIssueNumber(12))
+        #expect(!toggledIssueWithIssuesOff)
         #expect(issuesOff.selectedCount == 0)
     }
 
