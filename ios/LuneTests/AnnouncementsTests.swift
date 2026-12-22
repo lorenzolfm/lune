@@ -316,9 +316,11 @@ struct AnnouncementBusTests {
 
 @MainActor
 private final class PendingSleeps {
+    private typealias Waiter = CheckedContinuation<Void, Error>
+
     private struct Entry {
         let id: UInt64
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: Waiter
     }
 
     private var entries: [Entry] = []
@@ -331,7 +333,7 @@ private final class PendingSleeps {
         nextID &+= 1
         let id = nextID
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: Waiter) in
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
                 } else {

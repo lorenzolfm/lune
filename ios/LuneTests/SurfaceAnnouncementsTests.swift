@@ -198,27 +198,11 @@ struct SurfaceAnnouncementsTests {
                 == Spoken("Not sent: offline", .high))
     }
 
-    @Test func aCancelledSendKeepsTheDraftAndTellsItsOutcome() async {
+    @Test func aSendTellsItsOutcome() async {
         let outbox = Outbox()
         let blank = await outbox.send { _ in }
         #expect(blank == .skipped)
         outbox.typed = "hello"
-
-        let (entered, enter) = AsyncStream<Void>.makeStream()
-        let task = Task {
-            await outbox.send { _ in
-                enter.yield()
-                try await Task.sleep(for: .seconds(600))
-            }
-        }
-        for await _ in entered { break }
-        #expect(outbox.locked)
-        task.cancel()
-        let cancelled = await task.value
-
-        #expect(cancelled == .cancelled)
-        #expect(outbox.outgoing == .typing)
-        #expect(outbox.typed == "hello")
 
         let failed = await outbox.send { _ in throw SendFailureError() }
         #expect(failed == .failed)

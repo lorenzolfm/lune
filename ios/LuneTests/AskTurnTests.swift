@@ -93,8 +93,9 @@ struct AskTurnTests {
         for await _ in entered { break }
         #expect(outbox.locked)
         sending.cancel()
-        await sending.value
+        let outcome = await sending.value
 
+        #expect(outcome == .cancelled)
         #expect(outbox.outgoing == .typing)
         #expect(outbox.typed == "keep me")
         #expect(outbox.ready)
@@ -115,10 +116,10 @@ struct AskTurnTests {
 
     @Test func listenerCancelAllCancelsActiveSendingAndListeningTasks() async {
         let listener = AskListener()
-        let listeningTask = Task {
+        let listeningTask = Task<Void, Never> {
             try? await Task.sleep(for: .seconds(600))
         }
-        let sendingTask = Task {
+        let sendingTask = Task<Void, Never> {
             try? await Task.sleep(for: .seconds(600))
         }
         listener.listening = listeningTask

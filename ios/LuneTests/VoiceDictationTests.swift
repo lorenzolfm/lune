@@ -199,7 +199,8 @@ struct VoiceDictationTests {
         #expect(dictation.notice == nil)
 
         releaseSend.signal()
-        await sendTask.value
+        let outcome = await sendTask.value
+        #expect(outcome == .sent)
     }
 
     @Test func stopDuringInFlightStartFollowedByRestartKeepsNewSessionActive() async {
