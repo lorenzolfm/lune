@@ -277,7 +277,7 @@ fn count_word(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_space = true;
     for ch in text.chars() {
@@ -297,7 +297,7 @@ fn one_line(text: &str) -> String {
     out
 }
 
-fn clamp_line(text: &str, max_bytes: usize) -> String {
+pub(crate) fn clamp_line(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }

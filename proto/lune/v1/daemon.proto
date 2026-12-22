@@ -451,6 +451,13 @@ message Host {
   repeated Need needs = 16;
   optional RestartNotice restart_notice = 17;
   repeated AutomationSummary automations = 18;
+  repeated LaunchWarning launch_warnings = 19;
+}
+
+message LaunchWarning {
+  uint32 pid = 1;
+  uint64 number = 2;
+  string text = 3;
 }
 
 message RestartNotice {
@@ -505,6 +512,7 @@ message Remote {
     repeated Need needs = 11;
     optional RestartNotice restart_notice = 12;
     repeated AutomationSummary automations = 13;
+    repeated LaunchWarning launch_warnings = 14;
   }
 
   message Unreached {

@@ -40,6 +40,7 @@ pub mod issues;
 pub mod journal;
 mod keeps;
 pub mod keys;
+pub mod launch_warnings;
 mod layouts;
 pub mod links;
 pub mod log;

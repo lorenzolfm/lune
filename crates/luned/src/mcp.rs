@@ -468,7 +468,35 @@ pub struct ResolvedServer {
 pub struct PreparedMcp {
     pub args: Vec<String>,
     pub artifact: Option<PathBuf>,
-    pub warning: Option<String>,
+    pub skipped: Vec<SkippedServer>,
+    pub unsupported: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedServer {
+    pub name: ServerName,
+    pub reason: String,
+}
+
+#[must_use]
+pub fn skipped_warning(harness: Harness, skipped: &[SkippedServer]) -> Option<String> {
+    assert!(skipped.len() <= SERVERS_MAX);
+    let opens = format!("{} opens without", harness.program());
+    match skipped {
+        [] => None,
+        [SkippedServer { name, reason }] => Some(format!("{opens} MCP server {name}: {reason}")),
+        many => {
+            let each: Vec<String> = many
+                .iter()
+                .map(|SkippedServer { name, reason }| format!("{name} ({reason})"))
+                .collect();
+            Some(format!(
+                "{opens} {} MCP servers: {}",
+                many.len(),
+                each.join(", ")
+            ))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1216,14 +1244,11 @@ fn apply_transport_override(
 }
 
 pub fn expand_env_refs(
-    server_name: &ServerName,
     input: &str,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
     if input.len() > EXPANDED_VALUE_BYTES_MAX {
-        return Err(format!(
-            "mcp server {server_name:?}: value exceeds {EXPANDED_VALUE_BYTES_MAX} bytes"
-        ));
+        return Err(format!("value exceeds {EXPANDED_VALUE_BYTES_MAX} bytes"));
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -1232,24 +1257,20 @@ pub fn expand_env_refs(
         if bytes[index] == b'$' && index + 1 < bytes.len() && bytes[index + 1] == b'{' {
             let start = index + 2;
             let Some(rel_end) = input[start..].find('}') else {
-                return Err(format!(
-                    "mcp server {server_name:?}: unclosed environment variable reference"
-                ));
+                return Err("unclosed environment variable reference".to_owned());
             };
             let var_name = &input[start..start + rel_end];
             if !is_valid_env_var_name(var_name) {
-                return Err(format!(
-                    "mcp server {server_name:?}: invalid environment variable name {var_name:?}"
-                ));
+                return Err(
+                    "a ${...} reference does not hold an environment variable name".to_owned(),
+                );
             }
             let Some(value) = lookup(var_name) else {
-                return Err(format!(
-                    "mcp server {server_name:?}: missing environment variable {var_name}"
-                ));
+                return Err(format!("missing environment variable {var_name}"));
             };
             if out.len().saturating_add(value.len()) > EXPANDED_VALUE_BYTES_MAX {
                 return Err(format!(
-                    "mcp server {server_name:?}: expanded value exceeds {EXPANDED_VALUE_BYTES_MAX} bytes"
+                    "expanded value exceeds {EXPANDED_VALUE_BYTES_MAX} bytes"
                 ));
             }
             out.push_str(&value);
@@ -1261,7 +1282,7 @@ pub fn expand_env_refs(
                 .expect("index is on a UTF-8 char boundary");
             if out.len().saturating_add(ch.len_utf8()) > EXPANDED_VALUE_BYTES_MAX {
                 return Err(format!(
-                    "mcp server {server_name:?}: expanded value exceeds {EXPANDED_VALUE_BYTES_MAX} bytes"
+                    "expanded value exceeds {EXPANDED_VALUE_BYTES_MAX} bytes"
                 ));
             }
             out.push(ch);
@@ -1293,36 +1314,35 @@ fn contains_env_ref_syntax(input: &str) -> bool {
 }
 
 pub fn expand_transport(
-    server_name: &ServerName,
     transport: &McpTransport,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<McpTransport, String> {
     match transport {
         McpTransport::Stdio { command, args, env } => {
-            let expanded_command = expand_env_refs(server_name, command.as_str(), lookup)?;
-            let validated_command = ServerCommand::parse(&expanded_command)
-                .map_err(|why| format!("mcp server {server_name:?}: expanded {why}"))?;
+            let expanded_command = expand_env_refs(command.as_str(), lookup)?;
+            let validated_command =
+                ServerCommand::parse(&expanded_command).map_err(|why| format!("expanded {why}"))?;
             let mut expanded_args = Vec::with_capacity(args.len());
             for arg in args {
-                expanded_args.push(expand_env_refs(server_name, arg, lookup)?);
+                expanded_args.push(expand_env_refs(arg, lookup)?);
             }
             let mut expanded_env = BTreeMap::new();
             for (key, value) in env {
-                expanded_env.insert(key.clone(), expand_env_refs(server_name, value, lookup)?);
+                expanded_env.insert(key.clone(), expand_env_refs(value, lookup)?);
             }
             McpTransport::stdio(validated_command, expanded_args, expanded_env)
-                .map_err(|why| format!("mcp server {server_name:?}: expanded {why}"))
+                .map_err(|why| format!("expanded {why}"))
         }
         McpTransport::Http { url, headers } => {
-            let expanded_url = expand_env_refs(server_name, url.as_str(), lookup)?;
-            let validated_url = ServerUrl::parse(&expanded_url)
-                .map_err(|why| format!("mcp server {server_name:?}: expanded {why}"))?;
+            let expanded_url = expand_env_refs(url.as_str(), lookup)?;
+            let validated_url =
+                ServerUrl::parse(&expanded_url).map_err(|why| format!("expanded {why}"))?;
             let mut expanded_headers = BTreeMap::new();
             for (key, value) in headers {
-                expanded_headers.insert(key.clone(), expand_env_refs(server_name, value, lookup)?);
+                expanded_headers.insert(key.clone(), expand_env_refs(value, lookup)?);
             }
             McpTransport::http(validated_url, expanded_headers)
-                .map_err(|why| format!("mcp server {server_name:?}: expanded {why}"))
+                .map_err(|why| format!("expanded {why}"))
         }
     }
 }
@@ -1500,27 +1520,30 @@ pub fn prepare_from_registry(
             .servers
             .keys()
             .any(|name| registry.server_targets_harness(name, harness, project));
-        let warning = targets_harness.then(|| {
+        let unsupported = targets_harness.then(|| {
             format!(
                 "mcp: skipping launch injection for {}: {why}",
                 harness.program()
             )
         });
         return Ok(PreparedMcp {
-            args: Vec::new(),
-            artifact: None,
-            warning,
+            unsupported,
+            ..PreparedMcp::default()
         });
     }
     let selected = registry.resolve_for_harness(harness, project);
-    if selected.is_empty() {
-        return Ok(PreparedMcp::default());
-    }
+    let selected_count = selected.len();
     match harness {
         Harness::ClaudeCode => {
-            let mut expanded = Vec::with_capacity(selected.len());
-            for (name, transport) in &selected {
-                expanded.push((name.clone(), expand_transport(name, transport, lookup)?));
+            let (expanded, skipped) = split_prepared(selected, |name, transport| {
+                Ok((name.clone(), expand_transport(transport, lookup)?))
+            });
+            assert_eq!(expanded.len() + skipped.len(), selected_count);
+            if expanded.is_empty() {
+                return Ok(PreparedMcp {
+                    skipped,
+                    ..PreparedMcp::default()
+                });
             }
             let json = render_mcp_servers_json(&expanded);
             let path = write_ephemeral_file(runtime_dir, "claude", launch_id, &json)?;
@@ -1529,16 +1552,20 @@ pub fn prepare_from_registry(
             Ok(PreparedMcp {
                 args: vec!["--mcp-config".to_owned(), path_str],
                 artifact: Some(path),
-                warning: None,
+                skipped,
+                unsupported: None,
             })
         }
         Harness::Codex => {
-            let args = prepare_codex_args(&selected, lookup)?;
-            assert_eq!(args.len(), selected.len() * 2);
+            let (prepared, skipped) = split_prepared(selected, |name, transport| {
+                prepare_codex_server(name, transport, lookup)
+            });
+            assert_eq!(prepared.len() + skipped.len(), selected_count);
             Ok(PreparedMcp {
-                args,
+                args: prepared.into_iter().flatten().collect(),
                 artifact: None,
-                warning: None,
+                skipped,
+                unsupported: None,
             })
         }
         Harness::Antigravity | Harness::Pi => {
@@ -1547,23 +1574,37 @@ pub fn prepare_from_registry(
     }
 }
 
-fn prepare_codex_args(
-    servers: &[(ServerName, McpTransport)],
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<Vec<String>, String> {
-    let mut args = Vec::with_capacity(servers.len() * 2);
-    for (name, transport) in servers {
-        if name.as_str().contains('.') {
-            return Err(format!(
-                "mcp server {name:?}: codex --config does not support '.' in server names; rename it or add \"codex\" to deny"
-            ));
+fn split_prepared<T>(
+    selected: Vec<(ServerName, McpTransport)>,
+    prepare: impl Fn(&ServerName, &McpTransport) -> Result<T, String>,
+) -> (Vec<T>, Vec<SkippedServer>) {
+    let mut prepared = Vec::with_capacity(selected.len());
+    let mut skipped = Vec::new();
+    for (name, transport) in selected {
+        match prepare(&name, &transport) {
+            Ok(server) => prepared.push(server),
+            Err(reason) => skipped.push(SkippedServer { name, reason }),
         }
-        let inline = render_codex_inline_table(name, transport, lookup)?;
-        args.push("--config".to_owned());
-        args.push(format!("mcp_servers.{}={inline}", name.as_str()));
     }
-    assert_eq!(args.len(), servers.len() * 2);
-    Ok(args)
+    (prepared, skipped)
+}
+
+fn prepare_codex_server(
+    name: &ServerName,
+    transport: &McpTransport,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<[String; 2], String> {
+    if name.as_str().contains('.') {
+        return Err(
+            "codex --config does not support '.' in server names; rename it or add \"codex\" to deny"
+                .to_owned(),
+        );
+    }
+    let inline = render_codex_inline_table(transport, lookup)?;
+    Ok([
+        "--config".to_owned(),
+        format!("mcp_servers.{}={inline}", name.as_str()),
+    ])
 }
 
 fn path_to_utf8(path: &Path) -> Result<String, String> {
@@ -1634,16 +1675,15 @@ fn codex_toml_key(name: &str) -> String {
 }
 
 fn render_codex_inline_table(
-    server_name: &ServerName,
     transport: &McpTransport,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
     let mut parts = Vec::new();
     match transport {
         McpTransport::Stdio { command, args, env } => {
-            let expanded_command = expand_env_refs(server_name, command.as_str(), lookup)?;
-            let validated_command = ServerCommand::parse(&expanded_command)
-                .map_err(|why| format!("mcp server {server_name:?}: expanded {why}"))?;
+            let expanded_command = expand_env_refs(command.as_str(), lookup)?;
+            let validated_command =
+                ServerCommand::parse(&expanded_command).map_err(|why| format!("expanded {why}"))?;
             parts.push(format!(
                 "command={}",
                 Value::String(validated_command.as_str().to_owned())
@@ -1651,7 +1691,7 @@ fn render_codex_inline_table(
             if !args.is_empty() {
                 let mut items = Vec::with_capacity(args.len());
                 for arg in args {
-                    let expanded_arg = expand_env_refs(server_name, arg, lookup)?;
+                    let expanded_arg = expand_env_refs(arg, lookup)?;
                     items.push(Value::String(expanded_arg).to_string());
                 }
                 parts.push(format!("args=[{}]", items.join(",")));
@@ -1663,14 +1703,12 @@ fn render_codex_inline_table(
                     && var_name == key
                 {
                     if lookup(var_name).is_none() {
-                        return Err(format!(
-                            "mcp server {server_name:?}: missing environment variable {var_name}"
-                        ));
+                        return Err(format!("missing environment variable {var_name}"));
                     }
                     forwarded_env_vars.push(Value::String(var_name.to_owned()).to_string());
                 } else if contains_env_ref_syntax(value) {
                     return Err(format!(
-                        "mcp server {server_name:?}: codex cannot inject env var {key:?} with placeholder syntax without exposing secrets in process argv; use matching key = \"${{{key}}}\" or add \"codex\" to deny"
+                        "codex cannot inject env var {key:?} with placeholder syntax without exposing secrets in process argv; use matching key = \"${{{key}}}\" or add \"codex\" to deny"
                     ));
                 } else {
                     literal_env.push(format!(
@@ -1688,9 +1726,9 @@ fn render_codex_inline_table(
             }
         }
         McpTransport::Http { url, headers } => {
-            let expanded_url = expand_env_refs(server_name, url.as_str(), lookup)?;
-            let validated_url = ServerUrl::parse(&expanded_url)
-                .map_err(|why| format!("mcp server {server_name:?}: expanded {why}"))?;
+            let expanded_url = expand_env_refs(url.as_str(), lookup)?;
+            let validated_url =
+                ServerUrl::parse(&expanded_url).map_err(|why| format!("expanded {why}"))?;
             parts.push(format!(
                 "url={}",
                 Value::String(validated_url.as_str().to_owned())
@@ -1704,21 +1742,15 @@ fn render_codex_inline_table(
                     && let Some(var_name) = exact_env_ref(token_expr)
                 {
                     if bearer_var.is_some() {
-                        return Err(format!(
-                            "mcp server {server_name:?}: duplicate Authorization bearer header"
-                        ));
+                        return Err("duplicate Authorization bearer header".to_owned());
                     }
                     if lookup(var_name).is_none() {
-                        return Err(format!(
-                            "mcp server {server_name:?}: missing environment variable {var_name}"
-                        ));
+                        return Err(format!("missing environment variable {var_name}"));
                     }
                     bearer_var = Some(var_name.to_owned());
                 } else if let Some(var_name) = exact_env_ref(value) {
                     if lookup(var_name).is_none() {
-                        return Err(format!(
-                            "mcp server {server_name:?}: missing environment variable {var_name}"
-                        ));
+                        return Err(format!("missing environment variable {var_name}"));
                     }
                     env_headers.push(format!(
                         "{}={}",
@@ -1727,7 +1759,7 @@ fn render_codex_inline_table(
                     ));
                 } else if contains_env_ref_syntax(value) {
                     return Err(format!(
-                        "mcp server {server_name:?}: codex cannot inject header {key:?} with interpolated placeholder without exposing secrets in process argv; use \"Bearer ${{VAR}}\" for Authorization, \"${{VAR}}\" for a header, or add \"codex\" to deny"
+                        "codex cannot inject header {key:?} with interpolated placeholder without exposing secrets in process argv; use \"Bearer ${{VAR}}\" for Authorization, \"${{VAR}}\" for a header, or add \"codex\" to deny"
                     ));
                 } else {
                     literal_headers.push(format!(
@@ -2525,26 +2557,26 @@ url = "https://example.com"
 
     #[test]
     fn env_expansion_replaces_vars_and_revalidates_without_leaking_values() {
-        let name = server_name("github");
         let lookup = |var: &str| match var {
             "SECRET_A" => Some("super-secret-value".to_owned()),
             "BAD_HOST" => Some("evil.com\r\nX-Injected: 1".to_owned()),
             _ => None,
         };
-        let expanded = expand_env_refs(&name, "Bearer ${SECRET_A}", &lookup).unwrap();
+        let expanded = expand_env_refs("Bearer ${SECRET_A}", &lookup).unwrap();
         assert_eq!(expanded, "Bearer super-secret-value");
 
-        let err = expand_env_refs(&name, "Bearer ${MISSING_TOKEN}", &lookup).unwrap_err();
-        assert!(err.contains("github"), "{err}");
-        assert!(err.contains("MISSING_TOKEN"), "{err}");
-        assert!(!err.contains("super-secret-value"), "{err}");
+        let err = expand_env_refs("Bearer ${MISSING_TOKEN}", &lookup).unwrap_err();
+        assert_eq!(err, "missing environment variable MISSING_TOKEN");
+
+        let err = expand_env_refs("${TOKEN:-super-secret-default}", &lookup).unwrap_err();
+        assert!(!err.contains("super-secret-default"), "{err}");
 
         let http = McpTransport::http(
             ServerUrl::parse("https://${BAD_HOST}/mcp").unwrap(),
             BTreeMap::new(),
         )
         .unwrap();
-        assert!(expand_transport(&name, &http, &lookup).is_err());
+        assert!(expand_transport(&http, &lookup).is_err());
     }
 
     #[test]
@@ -2614,13 +2646,13 @@ headers = { Authorization = "Bearer ${LIN_TOKEN}", X-Key = "${API_KEY}", X-Stati
         .unwrap();
         assert_eq!(agy.args, Vec::<String>::new());
         assert!(agy.artifact.is_none());
-        assert!(agy.warning.is_some());
+        assert!(agy.unsupported.is_some());
 
         let pi = prepare_from_registry(&parsed.registry, Harness::Pi, None, dir.path(), 3, &lookup)
             .unwrap();
         assert_eq!(pi.args, Vec::<String>::new());
         assert!(pi.artifact.is_none());
-        assert!(pi.warning.is_some());
+        assert!(pi.unsupported.is_some());
 
         let codex = prepare_from_registry(
             &parsed.registry,
@@ -2648,49 +2680,122 @@ headers = { Authorization = "Bearer ${LIN_TOKEN}", X-Key = "${API_KEY}", X-Stati
     }
 
     #[test]
-    fn codex_rejects_dotted_server_names_and_secret_leaking_placeholders() {
+    fn codex_skips_dotted_server_names_and_secret_leaking_placeholders() {
         let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let lookup = |_: &str| Some("super-secret".to_owned());
+        let parsed = parse(
+            r#"
+[mcp.servers.api]
+url = "https://example.com/mcp"
+headers = { X-Auth = "Token ${TOK}" }
 
-        let dotted = parse("[mcp.servers.\"my.srv\"]\ncommand = \"echo\"\n");
-        let err = prepare_from_registry(
-            &dotted.registry,
+[mcp.servers.gh]
+command = "echo"
+env = { TOKEN = "${GH_TOKEN}" }
+
+[mcp.servers.good]
+command = "echo"
+
+[mcp.servers."my.srv"]
+command = "echo"
+"#,
+        );
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        let codex = prepare_from_registry(
+            &parsed.registry,
             Harness::Codex,
             None,
             dir.path(),
             1,
             &lookup,
         )
-        .unwrap_err();
-        assert!(err.contains("my.srv"), "{err}");
-
-        let mismatched_env =
-            parse("[mcp.servers.gh]\ncommand = \"echo\"\nenv = { TOKEN = \"${GH_TOKEN}\" }\n");
-        let err = prepare_from_registry(
-            &mismatched_env.registry,
-            Harness::Codex,
-            None,
-            dir.path(),
-            2,
-            &lookup,
-        )
-        .unwrap_err();
-        assert!(!err.contains("super-secret"), "{err}");
-
-        let interpolated_header = parse(
-            "[mcp.servers.api]\nurl = \"https://example.com/mcp\"\nheaders = { X-Auth = \"Token ${TOK}\" }\n",
+        .unwrap();
+        assert_eq!(
+            codex.args,
+            ["--config", "mcp_servers.good={command=\"echo\"}"]
         );
-        let err = prepare_from_registry(
-            &interpolated_header.registry,
-            Harness::Codex,
-            None,
-            dir.path(),
-            3,
-            &lookup,
-        )
-        .unwrap_err();
-        assert!(!err.contains("super-secret"), "{err}");
+        let names: Vec<&str> = codex.skipped.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(names, ["api", "gh", "my.srv"]);
+        let warning = skipped_warning(Harness::Codex, &codex.skipped).unwrap();
+        assert!(!warning.contains("super-secret"), "{warning}");
+    }
+
+    const GOOD_AND_BROKEN: &str = r#"
+[mcp.servers.broken]
+command = "broken-mcp"
+args = ["${SET}", "${UNSET}"]
+
+[mcp.servers.first]
+command = "first-mcp"
+
+[mcp.servers.last]
+url = "https://example.com/mcp"
+"#;
+
+    const ALL_BROKEN: &str = r#"
+[mcp.servers.one]
+command = "one-mcp"
+args = ["${UNSET}"]
+
+[mcp.servers.two]
+url = "https://${SET}/mcp"
+"#;
+
+    fn prepared(config: &str, harness: Harness, runtime_dir: &Path) -> PreparedMcp {
+        let parsed = parse(config);
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        let lookup = |name: &str| (name == "SET").then(|| "super secret".to_owned());
+        prepare_from_registry(&parsed.registry, harness, None, runtime_dir, 1, &lookup).unwrap()
+    }
+
+    #[test]
+    fn one_broken_server_is_skipped_and_the_others_are_injected() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let claude = prepared(GOOD_AND_BROKEN, Harness::ClaudeCode, dir.path());
+        let file = claude.artifact.as_ref().unwrap();
+        let json: JsonValue = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        let servers: Vec<&String> = json["mcpServers"].as_object().unwrap().keys().collect();
+        assert_eq!(servers, ["first", "last"]);
+        assert_eq!(
+            skipped_warning(Harness::ClaudeCode, &claude.skipped).unwrap(),
+            "claude opens without MCP server broken: missing environment variable UNSET"
+        );
+
+        let codex = prepared(GOOD_AND_BROKEN, Harness::Codex, dir.path());
+        assert_eq!(
+            codex.args,
+            [
+                "--config",
+                "mcp_servers.first={command=\"first-mcp\"}",
+                "--config",
+                "mcp_servers.last={url=\"https://example.com/mcp\"}",
+            ]
+        );
+        assert_eq!(
+            skipped_warning(Harness::Codex, &codex.skipped).unwrap(),
+            "codex opens without MCP server broken: missing environment variable UNSET"
+        );
+    }
+
+    #[test]
+    fn when_every_server_is_broken_nothing_is_injected_and_each_is_named() {
+        for harness in [Harness::ClaudeCode, Harness::Codex] {
+            let dir = tempfile::tempdir().unwrap();
+            let all = prepared(ALL_BROKEN, harness, dir.path());
+            assert_eq!(all.args, Vec::<String>::new());
+            assert_eq!(all.artifact, None);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+            assert_eq!(
+                skipped_warning(harness, &all.skipped).unwrap(),
+                format!(
+                    "{} opens without 2 MCP servers: one (missing environment variable UNSET), \
+                     two (expanded url must not contain spaces or control characters)",
+                    harness.program()
+                )
+            );
+        }
     }
 
     #[test]

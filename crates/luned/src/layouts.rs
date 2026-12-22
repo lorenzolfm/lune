@@ -3113,9 +3113,8 @@ impl Layouts {
         mut runs: RunsOwned,
         inner: Size,
     ) -> Result<Pending<MakeCall, Opening>, String> {
-        if let Err(error) = self.inject_mcp(terminal, &mut runs) {
-            self.unopened(terminal);
-            return Err(error);
+        if let RunsOwned::Command { program, args, .. } = &mut runs {
+            self.inject_mcp(terminal, program, args);
         }
         let Some(call) = self.make(terminal, cwd.clone(), runs, inner) else {
             self.unopened(terminal);
@@ -3127,45 +3126,52 @@ impl Layouts {
         })
     }
 
-    fn inject_mcp(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) -> Result<(), String> {
-        if self.mcp_runtime == McpRuntime::Disabled {
-            return Ok(());
-        }
-        let RunsOwned::Command { program, args, .. } = runs else {
-            return Ok(());
-        };
-        self.inject_mcp_into_args(terminal, program, args)
-    }
-
-    fn inject_mcp_into_args(
+    fn inject_mcp(
         &mut self,
         terminal: TerminalViewId,
         program: &str,
         args: &mut Vec<String>,
-    ) -> Result<(), String> {
+    ) -> bool {
         if self.mcp_runtime == McpRuntime::Disabled {
-            return Ok(());
+            return false;
         }
         let Some(harness) = crate::mcp::harness_from_program(program) else {
-            return Ok(());
+            return false;
         };
         if crate::mcp::should_skip_injection(harness, args) {
-            return Ok(());
+            return false;
         }
         let project = self.project_name_for(terminal);
-        let runtime_dir = crate::folder::find().map_err(|error| error.to_string())?;
-        let prepared = crate::mcp::prepare_for_launch(
-            harness,
-            project.as_deref(),
-            &runtime_dir,
-            terminal.view().get(),
-        )?;
-        if let Some(warning) = prepared.warning {
-            log::say(&warning);
+        let prepared = crate::folder::find()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime_dir| {
+                crate::mcp::prepare_for_launch(
+                    harness,
+                    project.as_deref(),
+                    &runtime_dir,
+                    terminal.view().get(),
+                )
+            });
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let program = harness.program();
+                self.warn_of_launch(
+                    terminal,
+                    format!("{program} opens without its MCP servers: {error}"),
+                );
+                return false;
+            }
+        };
+        if let Some(unsupported) = prepared.unsupported {
+            log::say(&unsupported);
+        }
+        if let Some(skipped) = crate::mcp::skipped_warning(harness, &prepared.skipped) {
+            self.warn_of_launch(terminal, skipped);
         }
         if prepared.args.is_empty() {
             assert!(prepared.artifact.is_none());
-            return Ok(());
+            return false;
         }
         lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
         if let Some(artifact) = prepared.artifact
@@ -3173,7 +3179,14 @@ impl Layouts {
         {
             crate::mcp::remove_ephemeral_file(&previous);
         }
-        Ok(())
+        true
+    }
+
+    fn warn_of_launch(&self, terminal: TerminalViewId, warning: String) {
+        log::say(&format!("terminal {terminal}: {warning}"));
+        if self.core.send(Core::LaunchWarning(warning)).is_err() {
+            log::say("layouts could not tell core of a launch warning");
+        }
     }
 
     fn refresh_mcp_for_resume(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) {
@@ -3194,10 +3207,7 @@ impl Layouts {
                 if let Some(harness) = crate::mcp::harness_from_program(program) {
                     let _ = crate::mcp::strip_ephemeral_mcp_args(harness, args, &runtime_dir);
                 }
-                if let Err(error) = self.inject_mcp_into_args(terminal, program, args) {
-                    self.troubles
-                        .say(format!("mcp on resume of {terminal}: {error}"));
-                }
+                self.inject_mcp(terminal, program, args);
             }
             RunsOwned::ResumeInShell { argv, .. } => {
                 let program = argv.program().to_owned();
@@ -3205,14 +3215,7 @@ impl Layouts {
                 let stripped = crate::mcp::harness_from_program(&program).is_some_and(|harness| {
                     crate::mcp::strip_ephemeral_mcp_args(harness, &mut args, &runtime_dir)
                 });
-                let injected = match self.inject_mcp_into_args(terminal, &program, &mut args) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        self.troubles
-                            .say(format!("mcp on resume of {terminal}: {error}"));
-                        false
-                    }
-                };
+                let injected = self.inject_mcp(terminal, &program, &mut args);
                 if stripped || injected {
                     let mut words = Vec::with_capacity(1 + args.len());
                     words.push(program);

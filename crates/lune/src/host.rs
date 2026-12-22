@@ -3590,7 +3590,8 @@ pub struct App {
     reviving: Reviving,
     alerts: Alerts,
     desktop: Desktop,
-    seen_restart_notices: HashMap<Machine, (u32, u64)>,
+    seen_restart_notices: SeenNumbers,
+    seen_launch_warnings: SeenNumbers,
     heard_orchestrator_ends: HashMap<(Machine, ViewId), SystemTime>,
     flow_states: Option<FlowStates>,
     watched_review_ready: Option<WatchedReviewStates>,
@@ -6301,7 +6302,8 @@ impl App {
             reviving: Reviving::Idle,
             alerts: Alerts::new(focused),
             desktop,
-            seen_restart_notices: HashMap::new(),
+            seen_restart_notices: SeenNumbers::default(),
+            seen_launch_warnings: SeenNumbers::default(),
             heard_orchestrator_ends: HashMap::new(),
             flow_states: None,
             watched_review_ready: None,
@@ -7676,12 +7678,14 @@ impl App {
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
                 let restart_notices = collect_restart_notices(&host);
+                let launch_warnings = collect_launch_warnings(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 if self.sidebar.showing() == Showing::Flows {
                     self.ask_overnight_queue(now.steady, false);
                 }
                 changed |= self.hear_restart_notices(restart_notices);
+                changed |= self.hear_launch_warnings(launch_warnings);
                 changed |= self.hear_orchestrator_ends(now.system);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
@@ -12280,41 +12284,52 @@ impl App {
                 continue;
             }
             let key = (notice.pid, notice.number);
-            if self.seen_restart_notices.get(&machine) == Some(&key) {
+            if self.seen_restart_notices.last(&machine) == Some(key) {
                 continue;
             }
-            if !self.seen_restart_notices.contains_key(&machine)
-                && self.seen_restart_notices.len() > luned::HOSTS_MAX
-                && let Some(evict) = self
-                    .seen_restart_notices
-                    .keys()
-                    .find(|candidate| {
-                        **candidate != Machine::Local && !current_machines.contains(*candidate)
-                    })
-                    .or_else(|| {
-                        self.seen_restart_notices
-                            .keys()
-                            .find(|candidate| **candidate != Machine::Local)
-                    })
-                    .or_else(|| self.seen_restart_notices.keys().next())
-                    .cloned()
-            {
-                self.seen_restart_notices.remove(&evict);
-            }
-            let text = match machine.destination() {
-                Some(destination) => format!("{destination}: {}", notice.text),
-                None => notice.text,
-            };
             let level = if notice.warn {
                 Level::Warn
             } else {
                 Level::Info
             };
-            self.seen_restart_notices.insert(machine, key);
+            let text = said_on(&machine, notice.text);
+            self.seen_restart_notices
+                .mark(machine, key, &current_machines);
             self.sidebar.notify(level, text);
             changed = true;
         }
-        assert!(self.seen_restart_notices.len() <= luned::HOSTS_MAX + 1);
+        changed
+    }
+
+    fn hear_launch_warnings(
+        &mut self,
+        warnings: Vec<(Machine, luned::api::LaunchWarning)>,
+    ) -> bool {
+        let current_machines: HashSet<Machine> = warnings
+            .iter()
+            .map(|(machine, _)| machine.clone())
+            .collect();
+        let mut changed = false;
+        for (machine, warning) in warnings {
+            if warning.pid == 0 || warning.number == 0 || warning.text.trim().is_empty() {
+                continue;
+            }
+            let seen = self
+                .seen_launch_warnings
+                .last(&machine)
+                .is_some_and(|(pid, number)| pid == warning.pid && number >= warning.number);
+            if seen {
+                continue;
+            }
+            let text = said_on(&machine, warning.text);
+            self.seen_launch_warnings.mark(
+                machine,
+                (warning.pid, warning.number),
+                &current_machines,
+            );
+            self.sidebar.notify(Level::Warn, text);
+            changed = true;
+        }
         changed
     }
 
@@ -17050,28 +17065,80 @@ fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
     }
 }
 
-fn collect_restart_notices(host: &luned::api::Host) -> Vec<(Machine, luned::api::RestartNotice)> {
+#[derive(Debug, Default)]
+struct SeenNumbers(HashMap<Machine, (u32, u64)>);
+
+impl SeenNumbers {
+    fn last(&self, machine: &Machine) -> Option<(u32, u64)> {
+        self.0.get(machine).copied()
+    }
+
+    fn mark(&mut self, machine: Machine, key: (u32, u64), current: &HashSet<Machine>) {
+        if !self.0.contains_key(&machine)
+            && self.0.len() > luned::HOSTS_MAX
+            && let Some(evict) = self
+                .0
+                .keys()
+                .find(|candidate| **candidate != Machine::Local && !current.contains(*candidate))
+                .or_else(|| {
+                    self.0
+                        .keys()
+                        .find(|candidate| **candidate != Machine::Local)
+                })
+                .or_else(|| self.0.keys().next())
+                .cloned()
+        {
+            self.0.remove(&evict);
+        }
+        self.0.insert(machine, key);
+        assert!(self.0.len() <= luned::HOSTS_MAX + 1);
+    }
+}
+
+fn said_on(machine: &Machine, text: String) -> String {
+    match machine.destination() {
+        Some(destination) => format!("{destination}: {text}"),
+        None => text,
+    }
+}
+
+fn reached_hosts(
+    host: &luned::api::Host,
+) -> impl Iterator<Item = (Machine, &luned::api::remote::Host)> {
     use luned::api::remote::Reached;
 
-    let mut out = Vec::new();
-    if let Some(notice) = &host.restart_notice {
-        out.push((Machine::Local, notice.clone()));
-    }
     let named = crate::machines::named_once(&host.remotes);
-    for (remote, destination) in host.remotes.iter().zip(named) {
-        let Some(destination) = destination else {
-            continue;
-        };
-        if let Some(Reached::Host(remote_host)) = &remote.reached
-            && let Some(notice) = &remote_host.restart_notice
-        {
-            out.push((Machine::Remote(destination), notice.clone()));
-        }
-        if out.len() > luned::HOSTS_MAX {
-            break;
-        }
-    }
-    out
+    host.remotes
+        .iter()
+        .zip(named)
+        .filter_map(|(remote, destination)| {
+            let destination = destination?;
+            let Some(Reached::Host(remote_host)) = &remote.reached else {
+                return None;
+            };
+            Some((Machine::Remote(destination), remote_host))
+        })
+        .take(luned::HOSTS_MAX)
+}
+
+fn collect_restart_notices(host: &luned::api::Host) -> Vec<(Machine, luned::api::RestartNotice)> {
+    let here = host.restart_notice.iter().cloned();
+    let far = reached_hosts(host)
+        .filter_map(|(machine, far)| Some((machine, far.restart_notice.clone()?)));
+    here.map(|notice| (Machine::Local, notice))
+        .chain(far)
+        .collect()
+}
+
+fn collect_launch_warnings(host: &luned::api::Host) -> Vec<(Machine, luned::api::LaunchWarning)> {
+    let here = host.launch_warnings.iter().cloned();
+    let far = reached_hosts(host).flat_map(|(machine, far)| {
+        let warnings = far.launch_warnings.iter().cloned();
+        warnings.map(move |warning| (machine.clone(), warning))
+    });
+    here.map(|warning| (Machine::Local, warning))
+        .chain(far)
+        .collect()
 }
 
 #[cfg(test)]
@@ -34810,6 +34877,66 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         app.handle_at(Event::Daemon(Ok(zero_number)), now);
         assert_eq!(app.sidebar.notices().toasts().len(), 2);
+    }
+
+    #[test]
+    fn launch_warnings_from_every_host_are_each_shown_once() {
+        fn warning(pid: u32, number: u64, text: &str) -> luned::api::LaunchWarning {
+            luned::api::LaunchWarning {
+                pid,
+                number,
+                text: text.to_owned(),
+            }
+        }
+        fn heard(
+            seq: u64,
+            here: Vec<luned::api::LaunchWarning>,
+            far: Vec<luned::api::LaunchWarning>,
+        ) -> Host {
+            Host {
+                version: Some(luned::api::Version { pid: 42, seq }),
+                launch_warnings: here,
+                remotes: vec![luned::api::Remote {
+                    destination: "far".to_owned(),
+                    reached: Some(luned::api::remote::Reached::Host(
+                        luned::api::remote::Host {
+                            launch_warnings: far,
+                            ..luned::api::remote::Host::default()
+                        },
+                    )),
+                }],
+                ..Host::default()
+            }
+        }
+        fn warned(app: &App) -> Vec<String> {
+            let mut texts: Vec<String> = app
+                .sidebar
+                .notices()
+                .toasts()
+                .filter(|notice| notice.level() == Level::Warn)
+                .map(|notice| notice.text().to_owned())
+                .collect();
+            texts.sort();
+            texts
+        }
+
+        let mut app = App::new(120, 30);
+        let now = Moment::now();
+        let (one, two) = (warning(42, 1, "one"), warning(42, 2, "two"));
+        let far = warning(7, 1, "three");
+        let first = heard(1, vec![one, two.clone()], vec![far.clone()]);
+        app.handle_at(Event::Daemon(Ok(first)), now);
+        assert_eq!(warned(&app), ["far: three", "one", "two"]);
+
+        let dismissed = App::new(120, 30);
+        app.sidebar = dismissed.sidebar;
+        let second = heard(2, vec![two, warning(42, 3, "four")], vec![far]);
+        app.handle_at(Event::Daemon(Ok(second)), now);
+        assert_eq!(warned(&app), ["four"]);
+
+        let restarted = heard(3, vec![warning(43, 1, "five")], Vec::new());
+        app.handle_at(Event::Daemon(Ok(restarted)), now);
+        assert_eq!(warned(&app), ["five", "four"]);
     }
 
     #[test]
