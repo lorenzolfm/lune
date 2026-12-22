@@ -1320,6 +1320,35 @@ impl VisualCursor {
         Ok(Some(self.commit_move(self.viewport, found)))
     }
 
+    pub(crate) fn land(
+        &mut self,
+        read: Self,
+        moved: Option<MoveOutcome>,
+    ) -> Result<Option<MoveOutcome>, RowError> {
+        self.assert_invariants();
+        read.assert_invariants();
+        let kept = self.viewport.scrollback();
+        if read.viewport.size() != self.viewport.size() || read.viewport.scrollback() > kept {
+            return Err(RowError::StaleSnapshot);
+        }
+        let target = read.pos();
+        self.search = read.search;
+        let Some(moved) = moved else {
+            return Ok(None);
+        };
+        assert_eq!(moved.pos(), target);
+        let candidate = if moved.scroll().is_none() {
+            self.viewport
+        } else if read.viewport.scrolled_back() == 0 {
+            self.viewport.with_back(0)
+        } else {
+            self.viewport.with_back(kept - read.viewport.viewport_top())
+        };
+        let landed = self.commit_move(candidate, target);
+        assert_eq!(landed.pos(), target);
+        Ok(Some(landed))
+    }
+
     pub fn jump_to_screen(&mut self, at: ScreenPos) -> MoveOutcome {
         self.assert_invariants();
         let target = self.viewport.from_screen_pos(at);

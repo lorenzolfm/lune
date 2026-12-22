@@ -35827,7 +35827,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             to_loop.send(key_event(KeyCode::Esc)).unwrap();
             let () = lune_waits::heard("Esc cancelled in-flight visual read", &cancel_rx);
 
-            mock_for_feeder.gate.as_ref().unwrap().notify_waiters();
+            mock_for_feeder.let_through(1);
             lune_waits::apart(const { lune_waits::Gap::of(Duration::from_millis(50)) });
             done_for_feeder.store(true, std::sync::atomic::Ordering::Release);
         });
