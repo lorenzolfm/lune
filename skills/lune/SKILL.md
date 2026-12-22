@@ -50,7 +50,7 @@ lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|co
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|hold|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--clear] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -172,7 +172,10 @@ lune update [--mux]
   it. Pass `--land-after <PR URL | #N | worktree dir>` to hold before land until
   that pull request merges or that flow lands, releasing automatically on merge
   and pausing with a clear reason if it closes unmerged or aborts. Both require
-  a flow with a land stage and persist across a `luned` restart. `[running_flows]` in `config.toml` caps the
+  a flow with a land stage and persist across a `luned` restart. `lune flow hold
+  [<why>]` (or `--hold`, `--land-after`, `--clear`) arms, updates, or clears the
+  land hold on an active flow before landing begins; clearing a `held` flow
+  releases it into land. `[running_flows]` in `config.toml` caps the
   flows that run at once: `machine_max` on this machine and `project_max` in
   one project (each unlimited unless set). `flow start` and `start --ship` past either cap queue the flow, which
   shows as `queued` with its place in the queue and runs no agent; luned starts

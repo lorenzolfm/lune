@@ -847,13 +847,13 @@ impl Action {
                 Domain::Ship,
                 'm',
                 "Hold before land…",
-                &["hold", "land", "pause", "wait", "reason", "edit", "flow"],
+                &["pause", "wait", "reason", "edit", "flow"],
             ),
             Action::FlowClearHold => sub(
                 Domain::Ship,
                 'c',
                 "Clear land hold",
-                &["hold", "land", "clear", "unhold", "remove", "flow"],
+                &["unhold", "remove", "release", "flow"],
             ),
             Action::FlowAutoRest => sub(
                 Domain::Ship,
