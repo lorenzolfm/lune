@@ -1,9 +1,11 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -22,7 +24,7 @@ use luned::keys::SingleKeyShortcuts;
 use luned::log;
 use luned::mux::own::api::{self, typed};
 use luned::mux::own::frames::{Copied, Cursor, CursorShape, Frame};
-use luned::mux::own::server::{RowsReader, Terminals};
+use luned::mux::own::server::RowsReader;
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen, Viewer};
 use luned::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
@@ -32,6 +34,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use tokio::sync::watch;
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -45,7 +48,7 @@ use crate::attached::{
 use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
 use crate::fuzzy::SingleLine;
-use crate::host::{Event, Events, RuntimeFolder, no_service};
+use crate::host::{Event, Events, RuntimeFolder, ToLoop, no_service};
 use crate::icons;
 use crate::machines::Machine;
 use crate::menu::{self, PaneKey};
@@ -63,7 +66,7 @@ use crate::statusbar::ForeignSize;
 use crate::visual::{
     self, BorderBounds, BorderStatus, CACHED_PAGES_MAX, FlashOutcome, Motion, MoveOutcome,
     PageFetch, PagedRows, RowError, RowSource, SEARCH_QUERY_BYTES_MAX, ScreenPos, ScreenRows,
-    SearchQuery, SelectionKind, TEXT_FLASH_KEY, TextFlash, Viewport, VisualCursor,
+    ScreenSnapshot, SearchQuery, SelectionKind, TEXT_FLASH_KEY, TextFlash, Viewport, VisualCursor,
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
@@ -246,6 +249,101 @@ pub enum VisualKeyed {
     Tab(Order),
 }
 
+pub struct VisualReadDone {
+    request_id: u64,
+    result: VisualReadResult,
+}
+
+enum VisualReadResult {
+    Found {
+        cursor: VisualCursor,
+        found: ReadFound,
+    },
+    Failed(String),
+}
+
+enum ReadFound {
+    Move(Option<MoveOutcome>),
+    Yank(Option<String>),
+}
+
+enum VisualReadOp {
+    Motion(Motion),
+    SearchForward(SearchQuery),
+    SearchStep { forward: bool },
+    Yank,
+}
+
+impl VisualReadOp {
+    fn read(
+        &self,
+        cursor: &mut VisualCursor,
+        source: &dyn RowSource,
+    ) -> Result<ReadFound, RowError> {
+        match self {
+            Self::Motion(motion) => cursor
+                .motion(*motion, source)
+                .map(|moved| ReadFound::Move(Some(moved))),
+            Self::SearchForward(query) => cursor.search_forward(query, source).map(ReadFound::Move),
+            Self::SearchStep { forward: true } => cursor.search_next(source).map(ReadFound::Move),
+            Self::SearchStep { forward: false } => cursor.search_prev(source).map(ReadFound::Move),
+            Self::Yank => cursor.selected_text(source).map(ReadFound::Yank),
+        }
+    }
+}
+
+struct VisualReadRequest {
+    id: u64,
+    socket: PathBuf,
+    cursor: VisualCursor,
+    screen: ScreenSnapshot,
+    stale: StaleRead,
+    cache_generation: u64,
+    op: VisualReadOp,
+}
+
+static NEXT_VISUAL_READ_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_visual_read_id() -> u64 {
+    let id = NEXT_VISUAL_READ_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(id > 0, "visual read request ids are positive and monotonic");
+    id
+}
+
+struct VisualReadWorker {
+    latest: Arc<Mutex<Option<VisualReadRequest>>>,
+    signal: watch::Sender<u64>,
+}
+
+impl VisualReadWorker {
+    fn spawn(number: u64, terminal: TerminalKey, events: ToLoop) -> Self {
+        let latest: Arc<Mutex<Option<VisualReadRequest>>> = Arc::new(Mutex::new(None));
+        let (signal, signal_rx) = watch::channel(0u64);
+        let latest_for_worker = Arc::clone(&latest);
+        let _task = luned::tasks::shared().spawn_blocking(move || {
+            run_visual_worker(number, terminal, &events, &latest_for_worker, signal_rx);
+        });
+        Self { latest, signal }
+    }
+
+    fn submit(&self, request: VisualReadRequest) {
+        let id = request.id;
+        self.replace(Some(request), id);
+    }
+
+    fn cancel(&self, generation: u64) {
+        self.replace(None, generation);
+    }
+
+    fn replace(&self, request: Option<VisualReadRequest>, generation: u64) {
+        let mut slot = self.latest.lock().expect(VISUAL_READ_SLOT);
+        *slot = request;
+        let _ = self.signal.send(generation);
+    }
+}
+
+const VISUAL_READ_SLOT: &str = "no thread panics while it holds the visual read slot";
+
 type MuxFetch = Box<dyn Fn(u32, ReadRowsCount, Option<u64>) -> Result<PageFetch, String>>;
 
 type MuxPages = PagedRows<MuxFetch>;
@@ -423,8 +521,13 @@ struct VisualExitOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadPlan<'a> {
     ScreenOnly,
-    PagedOnly { socket: &'a Path },
-    PagedThenScreen { socket: &'a Path },
+    Paged { socket: &'a Path, stale: StaleRead },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaleRead {
+    Refuse,
+    ReadScreen,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -445,7 +548,9 @@ struct VisualSession {
     cursor: VisualCursor,
     pending_scroll: Option<PendingScroll>,
     input: VisualInput,
-    pages: Option<MuxPages>,
+    cache_generation: u64,
+    pending_read: Option<u64>,
+    worker: Option<VisualReadWorker>,
 }
 
 impl VisualSession {
@@ -459,7 +564,9 @@ impl VisualSession {
             cursor: VisualCursor::enter(viewport, at),
             pending_scroll: None,
             input: VisualInput::Idle,
-            pages: None,
+            cache_generation: 0,
+            pending_read: None,
+            worker: None,
         };
         assert!(!session.is_selecting());
         assert!(!session.is_typing());
@@ -478,9 +585,72 @@ impl VisualSession {
         )
     }
 
+    fn invalidate_pages(&mut self) {
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+    }
+
+    fn cancel_pending_read(&mut self) -> bool {
+        let had = self.pending_read.take().is_some();
+        if had && let Some(worker) = &self.worker {
+            worker.cancel(next_visual_read_id());
+        }
+        had
+    }
+
+    fn dispatch_read(
+        &mut self,
+        number: u64,
+        events: &Events,
+        socket: &Path,
+        screen: &Screen,
+        stale: StaleRead,
+        op: VisualReadOp,
+    ) {
+        let request_id = next_visual_read_id();
+        self.pending_read = Some(request_id);
+        let worker = self.worker.get_or_insert_with(|| {
+            VisualReadWorker::spawn(number, self.terminal, events.to_loop())
+        });
+        worker.submit(VisualReadRequest {
+            id: request_id,
+            socket: socket.to_path_buf(),
+            cursor: self.cursor.clone(),
+            screen: ScreenSnapshot::from_screen(screen),
+            stale,
+            cache_generation: self.cache_generation,
+            op,
+        });
+    }
+
+    fn commit(
+        &mut self,
+        found: Result<ReadFound, String>,
+    ) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
+        match found {
+            Ok(ReadFound::Move(moved)) => {
+                let scroll = moved
+                    .and_then(|moved| self.note_scroll(moved))
+                    .map(|scroll| (self.terminal, scroll));
+                (VisualKeyed::Changed, scroll)
+            }
+            Ok(ReadFound::Yank(Some(text))) => {
+                self.cursor.clear_selection();
+                assert!(!self.is_selecting());
+                let keyed = match Excerpt::of(text) {
+                    Some(excerpt) => VisualKeyed::Copied(excerpt),
+                    None => VisualKeyed::NothingToCopy,
+                };
+                (keyed, None)
+            }
+            Ok(ReadFound::Yank(None)) => (VisualKeyed::Ignored, None),
+            Err(why) => (VisualKeyed::Note(why), None),
+        }
+    }
+
     fn cancel_input(&mut self) -> bool {
+        let cancelled_read = self.cancel_pending_read();
         if matches!(self.input, VisualInput::Idle) {
-            return false;
+            return cancelled_read;
         }
         self.input = VisualInput::Idle;
         assert!(!self.is_typing());
@@ -491,7 +661,8 @@ impl VisualSession {
         let screen_viewport = Viewport::of_screen(screen);
         if applied == Applied::Resized || screen_viewport.size() != self.cursor.viewport().size() {
             self.pending_scroll = None;
-            self.pages = None;
+            self.invalidate_pages();
+            let _ = self.cancel_pending_read();
             if matches!(self.input, VisualInput::Flashing(_)) {
                 self.input = VisualInput::Idle;
             }
@@ -503,15 +674,12 @@ impl VisualSession {
         let cursor_viewport = self.cursor.viewport();
         let content_mutated_in_place =
             applied == Applied::Kept && previous_back == Some(screen_viewport.scrolled_back());
-        let pages_diverged = self
-            .pages
-            .as_ref()
-            .is_some_and(|pages| !pages.matches_screen(screen));
+        let shows_live_rows = screen_viewport.viewport_bottom() >= screen_viewport.scrollback();
         if screen_viewport.scrollback() != cursor_viewport.scrollback()
             || content_mutated_in_place
-            || pages_diverged
+            || shows_live_rows
         {
-            self.pages = None;
+            self.invalidate_pages();
         }
         if screen_viewport.scrollback() < cursor_viewport.scrollback() {
             self.pending_scroll = None;
@@ -4364,6 +4532,50 @@ impl Viewed {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_test_mux_socket(&mut self, socket: PathBuf) -> u64 {
+        self.watchers += 1;
+        let (number, watcher, events) = (self.number, self.watchers, self.events.to_loop());
+        let showing = self.layout.wanted();
+        let told = move |seen| {
+            drop(events.send(Event::Seen {
+                number,
+                watcher,
+                seen,
+            }));
+        };
+        let viewer = viewer::start(
+            Reach::Mux {
+                socket: socket.clone(),
+                runs_in: None,
+            },
+            self.greeting,
+            told,
+        );
+        viewer.show(showing.clone());
+        self.watcher = Some(Watcher {
+            number: watcher,
+            viewer,
+            showing,
+            mux_socket: Some(socket),
+        });
+        watcher
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visual_cursor_pos(&self) -> Option<crate::visual::Pos> {
+        self.layout
+            .active_visual()
+            .map(|visual| visual.cursor.pos())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_visual_read(&self) -> bool {
+        self.layout
+            .active_visual()
+            .is_some_and(|visual| visual.pending_read.is_some())
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_unsent_keys(&mut self) -> Vec<api::Key> {
         self.layout
             .take_unsent(Some(()), Instant::now())
@@ -4539,6 +4751,8 @@ impl Viewed {
                         return VisualKeyed::Changed;
                     };
                     let mut active = ActiveVisual {
+                        number: self.number,
+                        events: &self.events,
                         session,
                         screen,
                         mux_socket,
@@ -4562,6 +4776,7 @@ impl Viewed {
             return VisualKeyed::Ignored;
         };
         if !session.is_typing() && go_pressed {
+            let _ = session.cancel_pending_read();
             assert!(
                 self.layout.accepts_go_prefix(),
                 "an active visual session belongs to a terminal view"
@@ -4570,6 +4785,8 @@ impl Viewed {
             return VisualKeyed::Changed;
         }
         let mut active = ActiveVisual {
+            number: self.number,
+            events: &self.events,
             session,
             screen,
             mux_socket,
@@ -4580,9 +4797,48 @@ impl Viewed {
         }
         keyed
     }
+
+    #[must_use]
+    pub fn visual_read_done(&mut self, done: VisualReadDone) -> VisualKeyed {
+        let focused = self.layout.focused_key();
+        let Some(session) = self.layout.visual.as_mut() else {
+            return VisualKeyed::Ignored;
+        };
+        if session.pending_read != Some(done.request_id) {
+            return VisualKeyed::Ignored;
+        }
+        session.pending_read = None;
+        if focused != Some(session.terminal) {
+            return VisualKeyed::Ignored;
+        }
+        let found = match done.result {
+            VisualReadResult::Found {
+                cursor,
+                found: ReadFound::Move(moved),
+            } => session
+                .cursor
+                .land(cursor, moved)
+                .map(ReadFound::Move)
+                .map_err(|error| visual_read_failure(&error)),
+            VisualReadResult::Found {
+                found: ReadFound::Yank(text),
+                ..
+            } => Ok(ReadFound::Yank(text)),
+            VisualReadResult::Failed(why) => Err(why),
+        };
+        let (keyed, scroll) = session.commit(found);
+        if let Some((terminal, scroll)) = scroll {
+            self.type_in(terminal, typed::Event::Scroll(scroll));
+        }
+        keyed
+    }
 }
 
+const SCROLLBACK_CHANGED: &str = "scrollback changed while reading; try again";
+
 struct ActiveVisual<'a> {
+    number: u64,
+    events: &'a Events,
     session: &'a mut VisualSession,
     screen: &'a Screen,
     mux_socket: Option<&'a Path>,
@@ -4602,6 +4858,7 @@ impl<'a> ActiveVisual<'a> {
                     (VisualKeyed::Changed, None)
                 }
                 FlashOutcome::Jump(at) => {
+                    let _ = self.session.cancel_pending_read();
                     let outcome = self.session.cursor.jump_to_screen(at);
                     assert_eq!(
                         outcome.scroll_event(),
@@ -4667,27 +4924,35 @@ impl<'a> ActiveVisual<'a> {
             PaneKey::Shortcut('n') => self.search_step(true),
             PaneKey::Shortcut('N') => self.search_step(false),
             PaneKey::Shortcut('/') if pressed => {
+                let _ = self.session.cancel_pending_read();
                 self.session.input = VisualInput::Searching(SingleLine::new());
                 (VisualKeyed::Changed, None)
             }
             PaneKey::Shortcut('v') if pressed => {
+                let _ = self.session.cancel_pending_read();
                 self.session.cursor.toggle_selection(SelectionKind::Char);
                 (VisualKeyed::Changed, None)
             }
             PaneKey::Shortcut('V') if pressed => {
+                let _ = self.session.cancel_pending_read();
                 self.session.cursor.toggle_selection(SelectionKind::Line);
                 (VisualKeyed::Changed, None)
             }
-            PaneKey::Shortcut('y') if pressed => (self.yank(), None),
+            PaneKey::Shortcut('y') if pressed => self.yank(),
             PaneKey::Shortcut(TEXT_FLASH_KEY) if pressed => {
+                let _ = self.session.cancel_pending_read();
                 let flash = TextFlash::from_screen(self.screen, self.session.cursor.screen_pos());
                 self.session.input = VisualInput::Flashing(flash);
                 (VisualKeyed::Changed, None)
             }
             PaneKey::Bare(KeyCode::Esc) if pressed => {
+                let cancelled_read = self.session.cancel_pending_read();
                 if self.session.is_selecting() {
                     self.session.cursor.clear_selection();
                     assert!(!self.session.is_selecting());
+                    return (VisualKeyed::Changed, None);
+                }
+                if cancelled_read {
                     return (VisualKeyed::Changed, None);
                 }
                 (VisualKeyed::Ignored, None)
@@ -4716,14 +4981,14 @@ impl<'a> ActiveVisual<'a> {
         let plan = if prefer_screen {
             ReadPlan::ScreenOnly
         } else if let Some(socket) = self.mux_socket {
-            ReadPlan::PagedThenScreen { socket }
+            ReadPlan::Paged {
+                socket,
+                stale: StaleRead::ReadScreen,
+            }
         } else {
             ReadPlan::ScreenOnly
         };
-        let result = self.apply_read(plan, |cursor, source| {
-            cursor.motion(motion, source).map(Some)
-        });
-        self.commit_move(result)
+        self.read(plan, VisualReadOp::Motion(motion))
     }
 
     fn search_forward(
@@ -4731,8 +4996,7 @@ impl<'a> ActiveVisual<'a> {
         query: &SearchQuery,
     ) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
         let plan = self.scrollback_read_plan();
-        let result = self.apply_read(plan, |cursor, source| cursor.search_forward(query, source));
-        self.commit_move(result)
+        self.read(plan, VisualReadOp::SearchForward(query.clone()))
     }
 
     fn search_step(&mut self, forward: bool) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
@@ -4740,19 +5004,12 @@ impl<'a> ActiveVisual<'a> {
             return (VisualKeyed::Ignored, None);
         }
         let plan = self.scrollback_read_plan();
-        let result = self.apply_read(plan, |cursor, source| {
-            if forward {
-                cursor.search_next(source)
-            } else {
-                cursor.search_prev(source)
-            }
-        });
-        self.commit_move(result)
+        self.read(plan, VisualReadOp::SearchStep { forward })
     }
 
-    fn yank(&mut self) -> VisualKeyed {
+    fn yank(&mut self) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
         let Some(selection) = self.session.cursor.selection() else {
-            return VisualKeyed::Ignored;
+            return (VisualKeyed::Ignored, None);
         };
         let screen_viewport = Viewport::of_screen(self.screen);
         let range = selection.row_range();
@@ -4761,24 +5018,47 @@ impl<'a> ActiveVisual<'a> {
         let plan = if on_screen {
             ReadPlan::ScreenOnly
         } else if let Some(socket) = self.mux_socket {
-            ReadPlan::PagedOnly { socket }
+            ReadPlan::Paged {
+                socket,
+                stale: StaleRead::Refuse,
+            }
         } else {
-            return VisualKeyed::Note(
-                "off-screen scrollback copy is only available on local terminals".to_owned(),
+            let _ = self.session.cancel_pending_read();
+            return (
+                VisualKeyed::Note(
+                    "off-screen scrollback copy is only available on local terminals".to_owned(),
+                ),
+                None,
             );
         };
-        let result = self.apply_read(plan, |cursor, source| cursor.selected_text(source));
-        match result {
-            Ok(Some(text)) => {
-                self.session.cursor.clear_selection();
-                assert!(!self.session.is_selecting());
-                match Excerpt::of(text) {
-                    Some(excerpt) => VisualKeyed::Copied(excerpt),
-                    None => VisualKeyed::NothingToCopy,
-                }
+        self.read(plan, VisualReadOp::Yank)
+    }
+
+    fn read(
+        &mut self,
+        plan: ReadPlan<'a>,
+        op: VisualReadOp,
+    ) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
+        match plan {
+            ReadPlan::ScreenOnly => {
+                let _ = self.session.cancel_pending_read();
+                let rows = ScreenRows::new(self.screen);
+                let found = op
+                    .read(&mut self.session.cursor, &rows)
+                    .map_err(|error| error.to_string());
+                self.session.commit(found)
             }
-            Ok(None) => VisualKeyed::Ignored,
-            Err(why) => VisualKeyed::Note(why),
+            ReadPlan::Paged { socket, stale } => {
+                self.session.dispatch_read(
+                    self.number,
+                    self.events,
+                    socket,
+                    self.screen,
+                    stale,
+                    op,
+                );
+                (VisualKeyed::Changed, None)
+            }
         }
     }
 
@@ -4786,34 +5066,12 @@ impl<'a> ActiveVisual<'a> {
         if self.session.cursor.viewport().scrollback() == 0 {
             ReadPlan::ScreenOnly
         } else if let Some(socket) = self.mux_socket {
-            ReadPlan::PagedOnly { socket }
+            ReadPlan::Paged {
+                socket,
+                stale: StaleRead::Refuse,
+            }
         } else {
             ReadPlan::ScreenOnly
-        }
-    }
-
-    fn apply_read<T>(
-        &mut self,
-        plan: ReadPlan<'a>,
-        operation: impl FnMut(&mut VisualCursor, &dyn RowSource) -> Result<T, RowError>,
-    ) -> Result<T, String> {
-        run_visual_read(self.session, self.screen, plan, operation)
-    }
-
-    fn commit_move(
-        &mut self,
-        result: Result<Option<MoveOutcome>, String>,
-    ) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
-        match result {
-            Ok(Some(outcome)) => {
-                let scroll = self
-                    .session
-                    .note_scroll(outcome)
-                    .map(|scroll| (self.session.terminal, scroll));
-                (VisualKeyed::Changed, scroll)
-            }
-            Ok(None) => (VisualKeyed::Changed, None),
-            Err(why) => (VisualKeyed::Note(why), None),
         }
     }
 }
@@ -4822,74 +5080,203 @@ fn screen_has_row(viewport: Viewport, row: u32) -> bool {
     row >= viewport.viewport_top() && row <= viewport.viewport_bottom()
 }
 
-fn ensure_mux_pages<'a>(
-    slot: &'a mut Option<MuxPages>,
-    terminal: TerminalKey,
-    socket: &Path,
-    viewport: Viewport,
-    screen: &Screen,
-) -> &'a MuxPages {
-    let reuse = slot.as_ref().is_some_and(|cached| {
-        cached.viewport().size() == viewport.size()
-            && cached.viewport().scrollback() == viewport.scrollback()
-            && cached.matches_screen(screen)
-    });
-    if !reuse {
-        *slot = None;
-    }
-    let pages = slot.get_or_insert_with(|| {
-        let socket_path = socket.to_path_buf();
-        let reader: RefCell<Option<RowsReader>> = RefCell::new(None);
-        let fetch: MuxFetch = Box::new(move |from, count, expected_epoch| {
-            let mut slot = reader.borrow_mut();
-            let connected = match slot.as_ref() {
-                Some(existing) => existing,
-                None => slot.insert(
-                    Terminals::rows_reader_at(&socket_path)
-                        .map_err(|failure| failure.to_string())?,
-                ),
-            };
-            match connected.read_rows(terminal, from, count, expected_epoch) {
-                Ok(outcome) => Ok(PageFetch::from_rows_outcome(outcome)),
-                Err(failure) => {
-                    *slot = None;
-                    Err(failure.to_string())
-                }
-            }
-        });
-        PagedRows::new(viewport, ReadRowsCount::MAX, fetch)
-    });
-    assert_eq!(pages.viewport().size(), viewport.size());
-    assert_eq!(pages.viewport().scrollback(), viewport.scrollback());
-    pages
+struct WorkerPages {
+    cache_generation: u64,
+    pages: MuxPages,
 }
 
-fn run_visual_read<T>(
-    visual: &mut VisualSession,
-    screen: &Screen,
-    plan: ReadPlan<'_>,
-    mut operation: impl FnMut(&mut VisualCursor, &dyn RowSource) -> Result<T, RowError>,
-) -> Result<T, String> {
-    let (socket, fallback_to_screen) = match plan {
-        ReadPlan::ScreenOnly => {
-            let rows = ScreenRows::new(screen);
-            return operation(&mut visual.cursor, &rows).map_err(|error| error.to_string());
+struct VisualWorkerState {
+    terminal: TerminalKey,
+    socket: Option<PathBuf>,
+    reader: Rc<RefCell<Option<RowsReader>>>,
+    pages: Option<WorkerPages>,
+    active_id: Rc<Cell<u64>>,
+    cancelled: Rc<Cell<bool>>,
+    signal_rx: Rc<RefCell<watch::Receiver<u64>>>,
+}
+
+impl VisualWorkerState {
+    fn new(terminal: TerminalKey, signal_rx: watch::Receiver<u64>) -> Self {
+        Self {
+            terminal,
+            socket: None,
+            reader: Rc::new(RefCell::new(None)),
+            pages: None,
+            active_id: Rc::new(Cell::new(0)),
+            cancelled: Rc::new(Cell::new(false)),
+            signal_rx: Rc::new(RefCell::new(signal_rx)),
         }
-        ReadPlan::PagedOnly { socket } => (socket, false),
-        ReadPlan::PagedThenScreen { socket } => (socket, true),
-    };
-    let initial_viewport = visual.cursor.viewport();
-    let (outcome, should_drop_pages) = {
-        let pages = ensure_mux_pages(
-            &mut visual.pages,
-            visual.terminal,
-            socket,
-            initial_viewport,
-            screen,
+    }
+
+    fn is_cancelled(&self, expected_id: u64) -> bool {
+        self.cancelled.get() || *self.signal_rx.borrow().borrow() != expected_id
+    }
+
+    fn execute(&mut self, request: VisualReadRequest) -> Option<VisualReadDone> {
+        let request_id = request.id;
+        self.active_id.set(request_id);
+        self.cancelled.set(false);
+        if *self.signal_rx.borrow_mut().borrow_and_update() != request_id {
+            return None;
+        }
+        if self.socket.as_deref() != Some(request.socket.as_path()) {
+            *self.reader.borrow_mut() = None;
+            self.pages = None;
+            self.socket = Some(request.socket.clone());
+        }
+        let initial_viewport = request.cursor.viewport();
+        let terminal = self.terminal;
+        let socket_path = request.socket;
+        let cache_generation = request.cache_generation;
+        let reader = Rc::clone(&self.reader);
+        let active_id = Rc::clone(&self.active_id);
+        let cancelled = Rc::clone(&self.cancelled);
+        let signal_rx = Rc::clone(&self.signal_rx);
+        let mut pages_slot = self
+            .pages
+            .take()
+            .filter(|held| held.cache_generation == cache_generation)
+            .map(|held| held.pages);
+        let mut cursor = request.cursor;
+        let make_pages = move || {
+            let fetch_socket = socket_path.clone();
+            let fetch: MuxFetch = Box::new(move |from, count, expected_epoch| {
+                let expected_id = active_id.get();
+                let mut rx = signal_rx.borrow_mut();
+                if *rx.borrow_and_update() != expected_id {
+                    cancelled.set(true);
+                    return Err(String::new());
+                }
+                let handle = luned::tasks::shared();
+                let mut reader_slot = reader.borrow_mut();
+                handle.block_on(async {
+                    if reader_slot.is_none() {
+                        let connected = tokio::select! {
+                            biased;
+                            _ = rx.changed() => {
+                                cancelled.set(true);
+                                return Err(String::new());
+                            }
+                            connected = RowsReader::connect_at(&fetch_socket) => connected,
+                        };
+                        match connected {
+                            Ok(fresh) => {
+                                *reader_slot = Some(fresh);
+                            }
+                            Err(failure) => return Err(failure.to_string()),
+                        }
+                    }
+                    let connected = reader_slot.as_ref().expect("rows reader connected");
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = rx.changed() => {
+                            cancelled.set(true);
+                            return Err(String::new());
+                        }
+                        outcome = connected.read_rows_async(terminal, from, count, expected_epoch) => {
+                            outcome
+                        }
+                    };
+                    match outcome {
+                        Ok(outcome) => Ok(PageFetch::from_rows_outcome(outcome)),
+                        Err(failure) => {
+                            *reader_slot = None;
+                            Err(failure.to_string())
+                        }
+                    }
+                })
+            });
+            PagedRows::new(initial_viewport, ReadRowsCount::MAX, fetch)
+        };
+
+        let result = run_paged_read(
+            &mut pages_slot,
+            make_pages,
+            &mut cursor,
+            &request.screen,
+            request.stale,
+            || self.is_cancelled(request_id),
+            |cursor, source| request.op.read(cursor, source),
         );
+
+        self.pages = pages_slot.map(|pages| WorkerPages {
+            cache_generation,
+            pages,
+        });
+
+        let result = result?;
+        if self.is_cancelled(request_id) {
+            return None;
+        }
+        let result = match result {
+            Ok(found) => VisualReadResult::Found { cursor, found },
+            Err(why) => VisualReadResult::Failed(why),
+        };
+        Some(VisualReadDone { request_id, result })
+    }
+}
+
+fn run_visual_worker(
+    number: u64,
+    terminal: TerminalKey,
+    events: &ToLoop,
+    latest: &Mutex<Option<VisualReadRequest>>,
+    signal_rx: watch::Receiver<u64>,
+) {
+    let handle = luned::tasks::shared();
+    let mut state = VisualWorkerState::new(terminal, signal_rx);
+    loop {
+        let next = latest.lock().expect(VISUAL_READ_SLOT).take();
+        let Some(request) = next else {
+            let mut rx = state.signal_rx.borrow_mut();
+            if handle.block_on(rx.changed()).is_err() {
+                break;
+            }
+            continue;
+        };
+        if let Some(done) = state.execute(request) {
+            events.deliver(Event::VisualRead { number, read: done });
+        }
+    }
+}
+
+fn visual_read_failure(error: &RowError) -> String {
+    match error {
+        RowError::StaleSnapshot => SCROLLBACK_CHANGED.to_owned(),
+        RowError::BudgetExceeded | RowError::Read(_) => {
+            format!("could not read scrollback: {error}")
+        }
+    }
+}
+
+fn run_paged_read<T>(
+    pages_slot: &mut Option<MuxPages>,
+    make_pages: impl FnOnce() -> MuxPages,
+    cursor: &mut VisualCursor,
+    screen: &ScreenSnapshot,
+    stale: StaleRead,
+    is_cancelled: impl Fn() -> bool,
+    mut operation: impl FnMut(&mut VisualCursor, &dyn RowSource) -> Result<T, RowError>,
+) -> Option<Result<T, String>> {
+    let initial_viewport = cursor.viewport();
+    let reuse = pages_slot.as_ref().is_some_and(|cached| {
+        cached.viewport().size() == initial_viewport.size()
+            && cached.viewport().scrollback() == initial_viewport.scrollback()
+            && cached.matches_snapshot(screen)
+    });
+    if !reuse {
+        *pages_slot = None;
+    }
+    let (outcome, should_drop_pages) = {
+        let pages = pages_slot.get_or_insert_with(make_pages);
+        assert_eq!(pages.viewport().size(), initial_viewport.size());
+        assert_eq!(pages.viewport().scrollback(), initial_viewport.scrollback());
         let had_epoch_before = pages.epoch().is_some();
         let budgeted = pages.with_budget(VISUAL_READ_PAGES_PER_KEY_MAX);
-        let first = operation(&mut visual.cursor, &budgeted);
+        let first = operation(cursor, &budgeted);
+        if is_cancelled() {
+            return None;
+        }
         let remaining_budget = budgeted.remaining();
         match first {
             Ok(value) => (Ok(value), false),
@@ -4899,7 +5286,11 @@ fn run_visual_read<T>(
                     remaining_budget < VISUAL_READ_PAGES_PER_KEY_MAX.saturating_sub(1);
                 if had_epoch_before || fetched_multiple {
                     let retry_budgeted = pages.with_budget(remaining_budget);
-                    match operation(&mut visual.cursor, &retry_budgeted) {
+                    let second = operation(cursor, &retry_budgeted);
+                    if is_cancelled() {
+                        return None;
+                    }
+                    match second {
                         Ok(value) => (Ok(value), false),
                         Err(error) => (Err(error), true),
                     }
@@ -4911,27 +5302,20 @@ fn run_visual_read<T>(
         }
     };
     if should_drop_pages {
-        visual.pages = None;
+        *pages_slot = None;
     }
-    match outcome {
+    let result = match outcome {
         Ok(value) => Ok(value),
-        Err(RowError::StaleSnapshot) if fallback_to_screen => {
-            let rows = ScreenRows::new(screen);
-            operation(&mut visual.cursor, &rows).map_err(|error| error.to_string())
+        Err(RowError::StaleSnapshot) if stale == StaleRead::ReadScreen => {
+            operation(cursor, screen).map_err(|error| error.to_string())
         }
-        Err(RowError::StaleSnapshot) => {
-            Err("scrollback changed while reading; try again".to_owned())
-        }
-        Err(RowError::BudgetExceeded) => Err(format!(
-            "could not read scrollback: {}",
-            RowError::BudgetExceeded
-        )),
-        Err(RowError::Read(why)) => Err(format!("could not read scrollback: {why}")),
-    }
+        Err(error) => Err(visual_read_failure(&error)),
+    };
+    Some(result)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::num::{NonZeroU16, NonZeroU32};
 
     use crossterm::event::{KeyModifiers, MouseButton};
@@ -7623,37 +8007,31 @@ diff --git a/src/lib.rs b/src/lib.rs
             "entering visual clears stale mouse selection"
         );
 
-        let dummy_pages = |viewport: Viewport| {
-            PagedRows::new(
-                viewport,
-                ReadRowsCount::MAX,
-                Box::new(|_from, _count, _epoch| Ok(PageFetch::Changed)) as MuxFetch,
-            )
-        };
-        let initial_vp = layout.visual.as_ref().unwrap().cursor.viewport();
-        layout.visual.as_mut().unwrap().pages = Some(dummy_pages(initial_vp));
+        let initial_generation = layout.visual.as_ref().unwrap().cache_generation;
 
         assert_eq!(
             layout.framed(frame_at(
                 &["older 01", "older 02", "older 03"],
-                Scrollback::new(10, 2).unwrap()
+                Scrollback::new(10, 3).unwrap()
             )),
             Ok(true)
         );
-        assert!(
-            layout.visual.as_ref().unwrap().pages.is_some(),
+        assert_eq!(
+            layout.visual.as_ref().unwrap().cache_generation,
+            initial_generation,
             "pure scroll frame keeps cached pages warm"
         );
 
         assert_eq!(
             layout.framed(frame_at(
                 &["edited01", "older 02", "older 03"],
-                Scrollback::new(10, 2).unwrap()
+                Scrollback::new(10, 3).unwrap()
             )),
             Ok(true)
         );
-        assert!(
-            layout.visual.as_ref().unwrap().pages.is_none(),
+        assert_ne!(
+            layout.visual.as_ref().unwrap().cache_generation,
+            initial_generation,
             "in-place screen mutation invalidates cached pages even when scrollback count is unchanged"
         );
 
@@ -7723,7 +8101,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             ) as MuxFetch,
         );
         assert!(pages.row(0).unwrap().is_some(), "populate page 0 cache");
-        layout.visual.as_mut().unwrap().pages = Some(pages);
 
         assert_eq!(
             layout.framed(frame_at(
@@ -7733,9 +8110,10 @@ diff --git a/src/lib.rs b/src/lib.rs
             Ok(true)
         );
         assert!(
-            layout.visual.as_ref().unwrap().pages.is_some(),
+            pages.matches_snapshot(&ScreenSnapshot::from_screen(&layout.screens[&key(1)])),
             "matching scroll frame keeps cached pages warm"
         );
+        let scrolled_generation = layout.visual.as_ref().unwrap().cache_generation;
 
         assert_eq!(
             layout.framed(frame_at(
@@ -7745,8 +8123,20 @@ diff --git a/src/lib.rs b/src/lib.rs
             Ok(true)
         );
         assert!(
-            layout.visual.as_ref().unwrap().pages.is_none(),
+            !pages.matches_snapshot(&ScreenSnapshot::from_screen(&layout.screens[&key(1)])),
             "scrolling back to mutated rows invalidates diverged cached pages"
+        );
+        assert_eq!(
+            layout.framed(frame_at(
+                &["hist 005", "hist 006", "hist 007"],
+                Scrollback::new(10, 5).unwrap()
+            )),
+            Ok(true)
+        );
+        assert_ne!(
+            layout.visual.as_ref().unwrap().cache_generation,
+            scrolled_generation,
+            "live rows seen in passing invalidate cached pages after scrolling away again"
         );
     }
 
@@ -7788,6 +8178,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let session = layout.visual.as_mut().unwrap();
         let screen = &layout.screens[&key(1)];
+        let snapshot = ScreenSnapshot::from_screen(screen);
         let row_labels: Vec<String> = (0..13u32).map(|row| format!("line {row:03}")).collect();
         let row_refs: Vec<&str> = row_labels.iter().map(String::as_str).collect();
         let all_rows: Vec<VisualRow> = lines(&row_refs).iter().map(VisualRow::from_line).collect();
@@ -7842,16 +8233,18 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(pages.row(0).unwrap().is_some());
         epoch_state.set(2);
         calls.set(0);
-        session.pages = Some(pages);
+        let mut pages_slot = Some(pages);
 
-        let copied = run_visual_read(
-            session,
-            screen,
-            ReadPlan::PagedOnly {
-                socket: Path::new("/unused"),
-            },
+        let copied = run_paged_read(
+            &mut pages_slot,
+            || unreachable!("warm pages are reused"),
+            &mut session.cursor,
+            &snapshot,
+            StaleRead::Refuse,
+            || false,
             |cursor, source| cursor.selected_text(source),
         )
+        .unwrap()
         .expect("epoch-bump retry succeeds without truncating selection");
         assert_eq!(copied.as_deref(), Some("line 009\nline 010"));
         assert_eq!(
@@ -7880,16 +8273,18 @@ diff --git a/src/lib.rs b/src/lib.rs
                 },
             ) as MuxFetch,
         );
-        session.pages = Some(cold_pages);
+        let mut cold_slot = Some(cold_pages);
 
-        let err = run_visual_read(
-            session,
-            screen,
-            ReadPlan::PagedOnly {
-                socket: Path::new("/unused"),
-            },
+        let err = run_paged_read(
+            &mut cold_slot,
+            || unreachable!("provided cold pages are used"),
+            &mut session.cursor,
+            &snapshot,
+            StaleRead::Refuse,
+            || false,
             |cursor, source| cursor.selected_text(source),
         )
+        .unwrap()
         .unwrap_err();
         assert_eq!(err, "scrollback changed while reading; try again");
         assert_eq!(
@@ -8764,6 +9159,879 @@ diff --git a/src/lib.rs b/src/lib.rs
             Some("no pane to the left or right to resize")
         );
         assert_eq!(viewed.stretch_pane(Towards::Down, Growth::Grow), None);
+    }
+
+    type RowGenerator = Arc<dyn Fn(u32) -> String + Send + Sync>;
+
+    pub(crate) struct DelayedMockMux {
+        pub(crate) socket: PathBuf,
+        pub(crate) read_calls: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) inflight_entered: Arc<tokio::sync::Notify>,
+        pub(crate) gate: Option<Arc<tokio::sync::Semaphore>>,
+        show_connected: Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
+        frame_tx: tokio::sync::broadcast::Sender<api::ToViewer>,
+        _dir: tempfile::TempDir,
+        _task: luned::tasks::AbortOnDrop<()>,
+    }
+
+    struct DelayedMuxService {
+        delay: Option<lune_waits::Gap>,
+        columns: u16,
+        viewport_rows: u16,
+        scrollback: u32,
+        epoch: u64,
+        row_text: RowGenerator,
+        read_calls: Arc<std::sync::atomic::AtomicUsize>,
+        inflight_entered: Arc<tokio::sync::Notify>,
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+        show_connected: Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
+        frame_tx: tokio::sync::broadcast::Sender<api::ToViewer>,
+    }
+
+    fn mock_api_line(text: &str, columns: u16) -> api::Line {
+        let mut glyphs = Vec::with_capacity(usize::from(columns));
+        let mut col = 0u16;
+        for ch in text.chars() {
+            if col >= columns {
+                break;
+            }
+            let shows = if ch == ' ' {
+                api::glyph::Shows::Blank(api::Blank {})
+            } else {
+                api::glyph::Shows::Narrow(api::Narrow {
+                    grapheme: ch.to_string(),
+                })
+            };
+            glyphs.push(api::Glyph {
+                shows: Some(shows),
+                style: None,
+            });
+            col += 1;
+        }
+        while col < columns {
+            glyphs.push(api::Glyph {
+                shows: Some(api::glyph::Shows::Blank(api::Blank {})),
+                style: None,
+            });
+            col += 1;
+        }
+        api::Line {
+            glyphs,
+            ending: api::Ending::Here.into(),
+        }
+    }
+
+    #[tonic::async_trait]
+    impl lune_mux::api::mux_server::Mux for DelayedMuxService {
+        async fn dump(
+            &self,
+            _: tonic::Request<api::DumpRequest>,
+        ) -> Result<tonic::Response<api::DumpResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        async fn look(
+            &self,
+            _: tonic::Request<api::LookRequest>,
+        ) -> Result<tonic::Response<api::Looked>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        async fn read_rows(
+            &self,
+            request: tonic::Request<api::ReadRowsRequest>,
+        ) -> Result<tonic::Response<api::ReadRowsResponse>, tonic::Status> {
+            let req = request.into_inner();
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inflight_entered.notify_one();
+            if let Some(gate) = &self.gate {
+                gate.acquire()
+                    .await
+                    .expect("the mock's gate is never closed")
+                    .forget();
+            }
+            if let Some(gap) = self.delay {
+                lune_waits::apart_since(gap, lune_waits::Began::now()).await;
+            }
+            if req.expected_epoch.is_some_and(|want| want != self.epoch) {
+                return Err(tonic::Status::aborted("epoch changed"));
+            }
+            let from = req.from.unwrap_or(0);
+            let total_rows = self.scrollback + u32::from(self.viewport_rows);
+            let end = from.saturating_add(req.count).min(total_rows);
+            let mut api_lines = Vec::with_capacity(usize::try_from(end - from).unwrap());
+            for row in from..end {
+                let text = (self.row_text)(row);
+                api_lines.push(mock_api_line(&text, self.columns));
+            }
+            Ok(tonic::Response::new(api::ReadRowsResponse {
+                size: Some(api::Size {
+                    columns: u32::from(self.columns),
+                    rows: u32::from(self.viewport_rows),
+                }),
+                scrollback: self.scrollback,
+                from,
+                lines: api_lines,
+                epoch: self.epoch,
+            }))
+        }
+
+        async fn press(
+            &self,
+            _: tonic::Request<api::PressRequest>,
+        ) -> Result<tonic::Response<api::PressResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        async fn list(
+            &self,
+            _: tonic::Request<api::ListRequest>,
+        ) -> Result<tonic::Response<api::Listing>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        type WatchStream = std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = Result<api::Watched, tonic::Status>> + Send>,
+        >;
+
+        async fn watch(
+            &self,
+            _: tonic::Request<api::WatchRequest>,
+        ) -> Result<tonic::Response<Self::WatchStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        async fn new_terminal(
+            &self,
+            _: tonic::Request<api::NewTerminalRequest>,
+        ) -> Result<tonic::Response<api::NewTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        async fn close_terminal(
+            &self,
+            _: tonic::Request<api::CloseTerminalRequest>,
+        ) -> Result<tonic::Response<api::CloseTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        async fn size_terminal(
+            &self,
+            _: tonic::Request<api::SizeTerminalRequest>,
+        ) -> Result<tonic::Response<api::SizeTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        async fn tag_terminal(
+            &self,
+            _: tonic::Request<api::TagTerminalRequest>,
+        ) -> Result<tonic::Response<api::TagTerminalResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+
+        type ShowStream = std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = Result<api::ToViewer, tonic::Status>> + Send>,
+        >;
+
+        async fn show(
+            &self,
+            request: tonic::Request<tonic::Streaming<api::FromViewer>>,
+        ) -> Result<tonic::Response<Self::ShowStream>, tonic::Status> {
+            let mut heard = request.into_inner();
+            let mut rx = self.frame_tx.subscribe();
+            self.show_connected.0.store(true, Ordering::Release);
+            self.show_connected.1.notify_waiters();
+            let (tx, out) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        item = rx.recv() => match item {
+                            Ok(item) => {
+                                if tx.send(Ok(item)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        },
+                        incoming = heard.message() => match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        },
+                    }
+                }
+            });
+            Ok(tonic::Response::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(out),
+            )))
+        }
+
+        async fn info(
+            &self,
+            _: tonic::Request<api::InfoRequest>,
+        ) -> Result<tonic::Response<api::InfoResponse>, tonic::Status> {
+            Ok(tonic::Response::new(api::InfoResponse {
+                version: lune_protocol::release::VERSION.to_owned(),
+                built: None,
+                protocol: Some(lune_protocol::PROTOCOL),
+                protocol_min: Some(lune_protocol::PROTOCOL_MIN),
+            }))
+        }
+    }
+
+    impl DelayedMockMux {
+        pub(crate) fn start(
+            delay: Option<lune_waits::Gap>,
+            columns: u16,
+            viewport_rows: u16,
+            scrollback: u32,
+            gated: bool,
+            row_text: RowGenerator,
+        ) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("mux.sock");
+            let read_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let inflight_entered = Arc::new(tokio::sync::Notify::new());
+            let gate = gated.then(|| Arc::new(tokio::sync::Semaphore::new(0)));
+            let show_connected = Arc::new((
+                std::sync::atomic::AtomicBool::new(false),
+                tokio::sync::Notify::new(),
+            ));
+            let (frame_tx, _) = tokio::sync::broadcast::channel(16);
+            let service = DelayedMuxService {
+                delay,
+                columns,
+                viewport_rows,
+                scrollback,
+                epoch: 1,
+                row_text,
+                read_calls: Arc::clone(&read_calls),
+                inflight_entered: Arc::clone(&inflight_entered),
+                gate: gate.clone(),
+                show_connected: Arc::clone(&show_connected),
+                frame_tx: frame_tx.clone(),
+            };
+            let handle = luned::tasks::shared();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let socket_for_server = socket.clone();
+            let task = handle.spawn(async move {
+                let listener = tokio::net::UnixListener::bind(&socket_for_server).unwrap();
+                let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+                let _ = ready_tx.send(());
+                let _ = tonic::transport::Server::builder()
+                    .add_service(lune_mux::api::mux_server::MuxServer::new(service))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            let () = lune_waits::heard("mock mux listener bound", &ready_rx);
+            Self {
+                socket,
+                read_calls,
+                inflight_entered,
+                gate,
+                show_connected,
+                frame_tx,
+                _dir: dir,
+                _task: luned::tasks::AbortOnDrop::new(task),
+            }
+        }
+
+        pub(crate) fn let_through(&self, reads: usize) {
+            self.gate
+                .as_ref()
+                .expect("a gated mock mux")
+                .add_permits(reads);
+        }
+
+        pub(crate) fn wait_show_connected(&self) {
+            if self.show_connected.0.load(Ordering::Acquire) {
+                return;
+            }
+            let connected = Arc::clone(&self.show_connected);
+            luned::tasks::shared().block_on(async move {
+                let notified = connected.1.notified();
+                if connected.0.load(Ordering::Acquire) {
+                    return;
+                }
+                lune_waits::awaited("viewer show stream connected to mock mux", notified).await;
+            });
+        }
+
+        pub(crate) fn push_frame(
+            &self,
+            terminal: TerminalKey,
+            columns: u16,
+            rows: &[&str],
+            scrollback: u32,
+        ) {
+            let api_lines = rows.iter().map(|row| mock_api_line(row, columns)).collect();
+            let frame = api::Frame {
+                terminal: Some(terminal.said()),
+                size: Some(api::Size {
+                    columns: u32::from(columns),
+                    rows: u32::try_from(rows.len()).unwrap(),
+                }),
+                rows: Some(api::frame::Rows::Whole(api::Whole { lines: api_lines })),
+                cursor: None,
+                clusters: false,
+                mouse_tracking: false,
+                scrolled_back: 0,
+                scrollback,
+            };
+            let _ = self.frame_tx.send(api::ToViewer {
+                event: Some(api::to_viewer::Event::Frame(frame)),
+            });
+        }
+    }
+
+    fn wait_visual_read_event(inbox: &crate::host::Heard, what: &str) -> VisualReadDone {
+        inbox.wait_first(lune_waits::Patience::begun(), what, |event| match event {
+            Event::VisualRead { read, .. } => Some(read),
+            _ => None,
+        })
+    }
+
+    fn viewed_with_scrollback_terminal(
+        socket: PathBuf,
+        screen_rows: &[&str],
+        scrollback: luned::mux::own::frames::Scrollback,
+    ) -> (Viewed, crate::host::Heard, tempfile::TempDir) {
+        use show_response::laid::Shown as Said;
+        let dir = tempfile::tempdir().unwrap();
+        let served = dir.path().join("served");
+        luned::folder::make(&served).unwrap();
+        let (events, inbox) = crate::host::events();
+        let size = layout_size(NonZeroU16::new(24).unwrap(), NonZeroU16::new(6).unwrap());
+        let greeting = Greeting {
+            foreground: None,
+            background: None,
+        };
+        let (mut viewed, shown) = Viewed::start(
+            1,
+            RuntimeFolder::new(served),
+            Machine::Local,
+            worktree(1),
+            size,
+            greeting,
+            None,
+            &events,
+        );
+        shown.unwrap();
+        viewed.watched_at = Some(Instant::now());
+        let laid = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![
+                    view(11, (0, 0, 24, 6), Some(1)),
+                    view(12, (0, 0, 24, 6), Some(2)),
+                ],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                owns_size: None,
+                tabs: tab_each(&[11, 12]),
+            })
+            .unwrap(),
+            heard: Echoed::Through(AskNumber::HELLO),
+        };
+        assert!(matches!(viewed.heard(laid), Heeded::Changed));
+        let screen_lines: Vec<Line> = screen_rows
+            .iter()
+            .map(|row| {
+                let glyphs: Vec<Glyph> = row
+                    .chars()
+                    .map(|ch| {
+                        if ch == ' ' {
+                            Glyph {
+                                shows: Shows::Blank,
+                                style: frames::Style::PLAIN,
+                            }
+                        } else {
+                            narrow(&ch.to_string())
+                        }
+                    })
+                    .collect();
+                Line::new(
+                    glyphs,
+                    Ending::Here,
+                    side(u16::try_from(row.len()).unwrap()),
+                )
+                .unwrap()
+            })
+            .collect();
+        let columns = side(u16::try_from(screen_rows[0].len()).unwrap());
+        let size = frames::Size {
+            columns,
+            rows: side(u16::try_from(screen_lines.len()).unwrap()),
+        };
+        let frame = Frame::new(
+            key(1),
+            size,
+            Rows::Whole(screen_lines),
+            Some(Cursor {
+                row: 0,
+                column: 0,
+                shape: CursorShape::Block,
+                blinking: false,
+            }),
+            false,
+        )
+        .unwrap()
+        .with_scrollback(scrollback);
+        assert_eq!(viewed.layout.framed(frame), Ok(true));
+        let _ = viewed.set_test_mux_socket(socket);
+        assert!(viewed.sync_visual(VisualSync::Active));
+        (viewed, inbox, dir)
+    }
+
+    #[test]
+    fn visual_key_dispatches_cold_offscreen_motion_search_step_and_yank_without_blocking() {
+        use luned::mux::own::frames::Scrollback;
+
+        let scrollback = 600u32;
+        let viewport_rows = 3u16;
+        let columns = 16u16;
+        let mock = DelayedMockMux::start(
+            None,
+            columns,
+            viewport_rows,
+            scrollback,
+            true,
+            Arc::new(move |row| match row {
+                10 => "needle first    ".to_owned(),
+                25 => "needle second   ".to_owned(),
+                599 => "prevword end    ".to_owned(),
+                _ => format!("row {row:05}       "),
+            }),
+        );
+        let screen_rows = ["row 00600       ", "row 00601       ", "row 00602       "];
+        let (mut viewed, inbox, _dir) = viewed_with_scrollback_terminal(
+            mock.socket.clone(),
+            &screen_rows,
+            Scrollback::new(scrollback, 0).unwrap(),
+        );
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.has_pending_visual_read());
+        mock.let_through(1);
+        let done = wait_visual_read_event(&inbox, "motion read finishes on background worker");
+        assert!(matches!(
+            viewed.visual_read_done(done),
+            VisualKeyed::Changed
+        ));
+        assert!(!viewed.has_pending_visual_read());
+        assert_eq!(viewed.visual_cursor_pos().unwrap().row, 599);
+
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('/'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        for ch in "needle".chars() {
+            assert!(matches!(
+                viewed.visual_key(
+                    &press(KeyCode::Char(ch), KeyModifiers::NONE),
+                    SingleKeyShortcuts::Enabled,
+                ),
+                VisualKeyed::Changed
+            ));
+        }
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Enter, KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.has_pending_visual_read());
+        mock.let_through(1);
+        let done = wait_visual_read_event(&inbox, "search_forward finishes on background worker");
+        assert!(matches!(
+            viewed.visual_read_done(done),
+            VisualKeyed::Changed
+        ));
+        assert_eq!(viewed.visual_cursor_pos().unwrap().row, 10);
+
+        let calls_before_step = mock.read_calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('n'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.has_pending_visual_read());
+        let done = wait_visual_read_event(&inbox, "search_step finishes on background worker");
+        assert!(matches!(
+            viewed.visual_read_done(done),
+            VisualKeyed::Changed
+        ));
+        assert_eq!(viewed.visual_cursor_pos().unwrap().row, 25);
+        assert_eq!(
+            mock.read_calls.load(Ordering::SeqCst),
+            calls_before_step,
+            "warm PageCache on worker serves repeated search step without extra RPCs"
+        );
+
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('V'), KeyModifiers::SHIFT),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('y'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.has_pending_visual_read());
+        let done = wait_visual_read_event(&inbox, "yank finishes on background worker");
+        match viewed.visual_read_done(done) {
+            VisualKeyed::Copied(excerpt) => assert_eq!(excerpt.to_string(), "needle second"),
+            other => panic!(
+                "expected Copied excerpt, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert!(!viewed.visual_selecting());
+    }
+
+    #[test]
+    fn visual_read_stale_results_dropped_after_pane_switch_resize_visual_exit_and_supersede() {
+        use luned::mux::own::frames::Scrollback;
+        use show_response::laid::Shown as Said;
+
+        let scrollback = 600u32;
+        let mock = DelayedMockMux::start(
+            Some(const { lune_waits::Gap::of(Duration::from_millis(20)) }),
+            16,
+            3,
+            scrollback,
+            false,
+            Arc::new(|row| match row {
+                10 => "needle target   ".to_owned(),
+                _ => format!("row {row:05}       "),
+            }),
+        );
+        let screen_rows = ["row 00600       ", "row 00601       ", "row 00602       "];
+        let (mut viewed, inbox, _dir) = viewed_with_scrollback_terminal(
+            mock.socket.clone(),
+            &screen_rows,
+            Scrollback::new(scrollback, 0).unwrap(),
+        );
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        let start_search = |viewed: &mut Viewed| {
+            let _ = viewed.visual_key(
+                &press(KeyCode::Char('/'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled,
+            );
+            for ch in "needle".chars() {
+                let _ = viewed.visual_key(
+                    &press(KeyCode::Char(ch), KeyModifiers::NONE),
+                    SingleKeyShortcuts::Enabled,
+                );
+            }
+            assert!(matches!(
+                viewed.visual_key(
+                    &press(KeyCode::Enter, KeyModifiers::NONE),
+                    SingleKeyShortcuts::Enabled,
+                ),
+                VisualKeyed::Changed
+            ));
+        };
+
+        start_search(&mut viewed);
+        let stale_done = wait_visual_read_event(&inbox, "superseded search read finishes");
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('j'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        let pos_after_j = viewed.visual_cursor_pos().unwrap();
+        assert!(matches!(
+            viewed.visual_read_done(stale_done),
+            VisualKeyed::Ignored
+        ));
+        assert_eq!(
+            viewed.visual_cursor_pos().unwrap(),
+            pos_after_j,
+            "result superseded by newer keystroke must be dropped"
+        );
+
+        start_search(&mut viewed);
+        let esc_done = wait_visual_read_event(&inbox, "cancelled search read finishes");
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Esc, KeyModifiers::NONE),
+                SingleKeyShortcuts::Enabled,
+            ),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.visual_read_done(esc_done),
+            VisualKeyed::Ignored
+        ));
+        assert_eq!(viewed.visual_cursor_pos().unwrap(), pos_after_j);
+
+        start_search(&mut viewed);
+        let resize_done = wait_visual_read_event(&inbox, "resized search read finishes");
+        let resized_frame = whole(
+            1,
+            &["resized row 1       ", "resized row 2       "],
+            Some(Cursor {
+                row: 0,
+                column: 0,
+                shape: CursorShape::Block,
+                blinking: false,
+            }),
+        )
+        .with_scrollback(Scrollback::new(scrollback, 0).unwrap());
+        assert_eq!(viewed.layout.framed(resized_frame), Ok(true));
+        let pos_after_resize = viewed.visual_cursor_pos().unwrap();
+        assert!(matches!(
+            viewed.visual_read_done(resize_done),
+            VisualKeyed::Ignored
+        ));
+        assert_eq!(
+            viewed.visual_cursor_pos().unwrap(),
+            pos_after_resize,
+            "result arriving after resize must be dropped"
+        );
+
+        let restore_frame = whole(
+            1,
+            &screen_rows,
+            Some(Cursor {
+                row: 0,
+                column: 0,
+                shape: CursorShape::Block,
+                blinking: false,
+            }),
+        )
+        .with_scrollback(Scrollback::new(scrollback, 0).unwrap());
+        assert_eq!(viewed.layout.framed(restore_frame), Ok(true));
+        start_search(&mut viewed);
+        let exit_done = wait_visual_read_event(&inbox, "visual exit search read finishes");
+        assert!(viewed.sync_visual(VisualSync::Inactive(VisualExit::KeepScroll)));
+        assert!(matches!(
+            viewed.visual_read_done(exit_done),
+            VisualKeyed::Ignored
+        ));
+        assert!(viewed.visual_cursor_pos().is_none());
+
+        assert!(viewed.sync_visual(VisualSync::Active));
+        start_search(&mut viewed);
+        let pane_done = wait_visual_read_event(&inbox, "pane switch search read finishes");
+        let switched_pane = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![
+                    view(11, (0, 0, 24, 6), Some(1)),
+                    view(12, (0, 0, 24, 6), Some(2)),
+                ],
+                shown: Some(Said::Tiled(12)),
+                version: None,
+                owns_size: None,
+                tabs: tab_each(&[11, 12]),
+            })
+            .unwrap(),
+            heard: Echoed::Unnumbered,
+        };
+        assert!(matches!(viewed.heard(switched_pane), Heeded::Changed));
+        assert!(matches!(
+            viewed.visual_read_done(pane_done),
+            VisualKeyed::Ignored
+        ));
+    }
+
+    #[test]
+    fn a_search_reads_a_whole_budget_of_pages_on_the_worker() {
+        use luned::mux::own::frames::Scrollback;
+
+        let scrollback = 32_768u32;
+        let needle_page = VISUAL_READ_PAGES_PER_KEY_MAX - 2;
+        let needle_row = needle_page * ReadRowsCount::MAX.get();
+        let mock = DelayedMockMux::start(
+            None,
+            16,
+            3,
+            scrollback,
+            false,
+            Arc::new(move |row| {
+                if row == needle_row {
+                    "deepneedle      ".to_owned()
+                } else {
+                    format!("row {row:05}       ")
+                }
+            }),
+        );
+        let (mut viewed, inbox, _dir) = viewed_with_scrollback_terminal(
+            mock.socket.clone(),
+            &["row 32768       ", "row 32769       ", "row 32770       "],
+            Scrollback::new(scrollback, 0).unwrap(),
+        );
+        search(&mut viewed, "deepneedle");
+        let done = wait_visual_read_event(&inbox, "a budget of pages is searched on the worker");
+        assert!(matches!(
+            viewed.visual_read_done(done),
+            VisualKeyed::Changed
+        ));
+        assert_eq!(viewed.visual_cursor_pos().unwrap().row, needle_row);
+        assert_eq!(
+            mock.read_calls.load(Ordering::SeqCst),
+            usize::try_from(VISUAL_READ_PAGES_PER_KEY_MAX).unwrap()
+        );
+    }
+
+    fn search(viewed: &mut Viewed, query: &str) {
+        let codes = std::iter::once(KeyCode::Char('/'))
+            .chain(query.chars().map(KeyCode::Char))
+            .chain(std::iter::once(KeyCode::Enter));
+        for code in codes {
+            assert!(matches!(
+                viewed.visual_key(
+                    &KeyEvent::new(code, KeyModifiers::NONE),
+                    SingleKeyShortcuts::Enabled,
+                ),
+                VisualKeyed::Changed
+            ));
+        }
+        assert!(viewed.has_pending_visual_read());
+    }
+
+    #[test]
+    fn a_search_lands_on_its_row_after_the_view_moves_during_the_read() {
+        use luned::mux::own::frames::Scrollback;
+
+        let mock = DelayedMockMux::start(
+            None,
+            16,
+            3,
+            600,
+            false,
+            Arc::new(|row| match row {
+                10 => "needle          ".to_owned(),
+                _ => format!("row {row:05}       "),
+            }),
+        );
+        let screen_rows = ["row 00600       ", "row 00601       ", "row 00602       "];
+        for (kept, back) in [(605, 0), (605, 100), (600, 100)] {
+            let (mut viewed, inbox, _dir) = viewed_with_scrollback_terminal(
+                mock.socket.clone(),
+                &screen_rows,
+                Scrollback::new(600, 0).unwrap(),
+            );
+            search(&mut viewed, "needle");
+            let done = wait_visual_read_event(&inbox, "the search is read");
+            let frame = |scrollback| whole(1, &screen_rows, None).with_scrollback(scrollback);
+            let moved = Scrollback::new(kept, back).unwrap();
+            assert_eq!(viewed.layout.framed(frame(moved)), Ok(true));
+            assert!(matches!(
+                viewed.visual_read_done(done),
+                VisualKeyed::Changed
+            ));
+            let session = viewed.layout.visual.as_ref().unwrap();
+            assert_eq!(session.cursor.pos().row, 10);
+            assert_eq!(session.cursor.viewport().scrollback(), kept);
+            let asked_back = session.pending_scroll.unwrap().target_back;
+            assert_eq!(asked_back, kept - 10);
+            let landed = Scrollback::new(kept, asked_back).unwrap();
+            assert_eq!(viewed.layout.framed(frame(landed)), Ok(true));
+            assert_eq!(viewed.visual_cursor_pos().unwrap().row, 10);
+        }
+    }
+
+    #[test]
+    fn a_search_is_refused_after_scrollback_is_cleared_during_the_read() {
+        use luned::mux::own::frames::Scrollback;
+
+        let mock = DelayedMockMux::start(
+            None,
+            16,
+            3,
+            600,
+            false,
+            Arc::new(|row| match row {
+                10 => "needle          ".to_owned(),
+                _ => format!("row {row:05}       "),
+            }),
+        );
+        let screen_rows = ["row 00600       ", "row 00601       ", "row 00602       "];
+        let (mut viewed, inbox, _dir) = viewed_with_scrollback_terminal(
+            mock.socket.clone(),
+            &screen_rows,
+            Scrollback::new(600, 0).unwrap(),
+        );
+        search(&mut viewed, "needle");
+        let done = wait_visual_read_event(&inbox, "the search is read");
+        let cleared = whole(1, &screen_rows, None).with_scrollback(Scrollback::new(0, 0).unwrap());
+        assert_eq!(viewed.layout.framed(cleared), Ok(true));
+        let before = viewed.visual_cursor_pos();
+        match viewed.visual_read_done(done) {
+            VisualKeyed::Note(why) => assert_eq!(why, SCROLLBACK_CHANGED),
+            _ => panic!("a read of cleared rows is refused"),
+        }
+        assert_eq!(viewed.visual_cursor_pos(), before);
+        assert!(!viewed.has_pending_visual_read());
+    }
+
+    #[test]
+    fn visual_read_worker_submit_never_loses_first_request_before_signal() {
+        use luned::mux::own::frames::Scrollback;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_socket = dir.path().join("missing.sock");
+        let frame = whole(
+            1,
+            &["row 00100       ", "row 00101       ", "row 00102       "],
+            None,
+        )
+        .with_scrollback(Scrollback::new(100, 0).unwrap());
+        let mut screens = BTreeMap::new();
+        Screen::apply(&mut screens, frame).unwrap();
+        let screen = screens.get(&key(1)).unwrap();
+        let viewport = Viewport::of_screen(screen);
+        let cursor = VisualCursor::enter(viewport, None);
+        for iter in 0..256u32 {
+            let (events, inbox) = crate::host::events();
+            let worker = VisualReadWorker::spawn(1, key(1), events.to_loop());
+            for _ in 0..(iter % 64) {
+                std::hint::spin_loop();
+            }
+            let id = next_visual_read_id();
+            worker.submit(VisualReadRequest {
+                id,
+                socket: missing_socket.clone(),
+                cursor: cursor.clone(),
+                screen: ScreenSnapshot::from_screen(screen),
+                stale: StaleRead::Refuse,
+                cache_generation: 0,
+                op: VisualReadOp::Motion(Motion::HalfPageUp),
+            });
+            let done = wait_visual_read_event(&inbox, "worker delivers submitted request");
+            assert_eq!(done.request_id, id);
+        }
     }
 
     #[test]

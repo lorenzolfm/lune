@@ -517,8 +517,8 @@ where
     }
 
     #[must_use]
-    pub(crate) fn matches_screen(&self, screen: &Screen) -> bool {
-        let viewport = Viewport::of_screen(screen);
+    pub(crate) fn matches_snapshot(&self, snapshot: &ScreenSnapshot) -> bool {
+        let viewport = snapshot.viewport;
         if viewport.size() != self.viewport.size()
             || viewport.scrollback() != self.viewport.scrollback()
         {
@@ -527,12 +527,12 @@ where
         let cache = self.cache.borrow();
         let page_size = self.page_size.get();
         let top = viewport.viewport_top();
-        for (offset_row, live) in screen.lines().iter().enumerate() {
+        for (offset_row, live) in snapshot.rows.iter().enumerate() {
             let row = top + u32::try_from(offset_row).expect("screen row index fits in u32");
             let page_index = row / page_size;
             let offset = usize::try_from(row % page_size).expect("u32 fits in usize");
             if let Some(cached) = cache.get_ref(page_index, offset)
-                && !cached.matches_attached_row(live)
+                && cached != live
             {
                 return false;
             }
@@ -679,6 +679,38 @@ impl RowSource for ScreenRows<'_> {
             return Ok(None);
         };
         Ok(Some(Cow::Owned(VisualRow::from_attached_row(line))))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenSnapshot {
+    viewport: Viewport,
+    rows: Vec<VisualRow>,
+}
+
+impl ScreenSnapshot {
+    #[must_use]
+    pub(crate) fn from_screen(screen: &Screen) -> Self {
+        let rows = screen
+            .lines()
+            .iter()
+            .map(VisualRow::from_attached_row)
+            .collect();
+        Self {
+            viewport: Viewport::of_screen(screen),
+            rows,
+        }
+    }
+}
+
+impl RowSource for ScreenSnapshot {
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+        let top = self.viewport.viewport_top();
+        let Some(offset) = row.checked_sub(top) else {
+            return Ok(None);
+        };
+        let index = usize::try_from(offset).expect("u32 fits in usize");
+        Ok(self.rows.get(index).map(Cow::Borrowed))
     }
 }
 
@@ -1286,6 +1318,35 @@ impl VisualCursor {
             return Ok(None);
         };
         Ok(Some(self.commit_move(self.viewport, found)))
+    }
+
+    pub(crate) fn land(
+        &mut self,
+        read: Self,
+        moved: Option<MoveOutcome>,
+    ) -> Result<Option<MoveOutcome>, RowError> {
+        self.assert_invariants();
+        read.assert_invariants();
+        let kept = self.viewport.scrollback();
+        if read.viewport.size() != self.viewport.size() || read.viewport.scrollback() > kept {
+            return Err(RowError::StaleSnapshot);
+        }
+        let target = read.pos();
+        self.search = read.search;
+        let Some(moved) = moved else {
+            return Ok(None);
+        };
+        assert_eq!(moved.pos(), target);
+        let candidate = if moved.scroll().is_none() {
+            self.viewport
+        } else if read.viewport.scrolled_back() == 0 {
+            self.viewport.with_back(0)
+        } else {
+            self.viewport.with_back(kept - read.viewport.viewport_top())
+        };
+        let landed = self.commit_move(candidate, target);
+        assert_eq!(landed.pos(), target);
+        Ok(Some(landed))
     }
 
     pub fn jump_to_screen(&mut self, at: ScreenPos) -> MoveOutcome {
