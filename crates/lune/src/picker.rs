@@ -3938,7 +3938,12 @@ impl Picker {
         area
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let area = match &self.mode {
             Mode::Commands { .. } => Picker::compact(over),
@@ -3953,6 +3958,7 @@ impl Picker {
                     spots: Spots::default(),
                 },
                 cadence,
+                None,
             );
         };
         framed(buffer, area, TITLE, "", Vec::new());
@@ -3981,7 +3987,7 @@ impl Picker {
                     }
                     ChainTarget::Named(name) => there(name, on),
                 };
-                let spots = self.draw_prompt_chain(buffer, &layout, prompt, &aimed);
+                let (spots, cursor) = self.draw_prompt_chain(buffer, &layout, prompt, &aimed);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -3989,11 +3995,12 @@ impl Picker {
                         spots,
                     },
                     cadence,
+                    cursor,
                 );
             }
             DrawStage::Skills { skills } => {
                 let aimed = self.aimed_at();
-                let spots = self.draw_skills_chain(buffer, &layout, skills, &aimed);
+                let (spots, cursor) = self.draw_skills_chain(buffer, &layout, skills, &aimed);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4001,11 +4008,12 @@ impl Picker {
                         spots,
                     },
                     cadence,
+                    cursor,
                 );
             }
             DrawStage::FlowSkills { skills } => {
                 let aimed = self.aimed_at();
-                let spots = self.draw_flow_skills(buffer, &layout, skills, &aimed);
+                let (spots, cursor) = self.draw_flow_skills(buffer, &layout, skills, &aimed);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4013,6 +4021,7 @@ impl Picker {
                         spots,
                     },
                     cadence,
+                    cursor,
                 );
             }
             DrawStage::CloseAsk { scope, asks } => {
@@ -4025,6 +4034,7 @@ impl Picker {
                     &aimed,
                     |size| menu::wrap(asks, size.columns, Style::new().fg(NAME)),
                 );
+                let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4032,6 +4042,7 @@ impl Picker {
                         spots,
                     },
                     cadence,
+                    cursor,
                 );
             }
             DrawStage::Swept { swept } => {
@@ -4043,6 +4054,7 @@ impl Picker {
                     swept.repository_name(),
                     |size| swept.lines(size),
                 );
+                let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4050,6 +4062,7 @@ impl Picker {
                         spots,
                     },
                     cadence,
+                    cursor,
                 );
             }
             DrawStage::Waiting { wait } => {
@@ -4066,6 +4079,7 @@ impl Picker {
                     right,
                     |size| menu::waiting(&doing, size.columns, Style::new().fg(NAME), frame),
                 );
+                let cursor = crate::cursor::navigation_on_row(buffer, inner_area, inner_area.y);
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -4073,6 +4087,7 @@ impl Picker {
                         spots,
                     },
                     cadence,
+                    cursor,
                 );
             }
             DrawStage::List { active, error } => (active, error),
@@ -4094,7 +4109,8 @@ impl Picker {
         if let Some(preview) = layout.preview {
             cadence.merge(self.draw_preview(buffer, preview, wall));
         }
-        let prompt = self.prompt(active, usize::from(layout.input.width.saturating_sub(2)));
+        let (prompt, cursor_col) =
+            self.prompt(active, usize::from(layout.input.width.saturating_sub(2)));
         let title = match active {
             ActiveList::PickWorktreeProject { .. } | ActiveList::PickIssueProject { .. } => {
                 "Project".to_owned()
@@ -4112,7 +4128,14 @@ impl Picker {
         let input_right = self
             .palette_uses_agent()
             .then(|| agents::name(self.palette.agent.harness()));
-        draw_input(buffer, &layout, &title, input_right.unwrap_or(""), prompt);
+        let cursor = draw_input(
+            buffer,
+            &layout,
+            &title,
+            input_right.unwrap_or(""),
+            prompt,
+            cursor_col,
+        );
         spots.extend(self.draw_help(buffer, layout.help));
         (
             Drawn::Picker {
@@ -4121,6 +4144,7 @@ impl Picker {
                 spots,
             },
             cadence,
+            cursor,
         )
     }
 
@@ -4354,7 +4378,7 @@ impl Picker {
         layout: &Layout,
         prompt: &Prompt,
         aimed: &str,
-    ) -> Spots<Pick> {
+    ) -> (Spots<Pick>, Option<crate::cursor::CursorPlacement>) {
         if let Some(full) = layout.full {
             let inner = usize::from(full.width.saturating_sub(2));
             let harness_error = prompt.harness_error(self.palette.agent.harness());
@@ -4372,7 +4396,7 @@ impl Picker {
             );
         }
         let width = usize::from(layout.input.width.saturating_sub(2));
-        let line = typed(
+        let (line, cursor_col) = typed(
             prompt.typed(),
             PromptRight::Enter(Cow::Borrowed(prompt.enter())),
             width,
@@ -4382,8 +4406,8 @@ impl Picker {
         } else {
             ""
         };
-        draw_input(buffer, layout, aimed, right, line);
-        self.draw_help(buffer, layout.help)
+        let cursor = draw_input(buffer, layout, aimed, right, line, cursor_col);
+        (self.draw_help(buffer, layout.help), cursor)
     }
 
     fn draw_skills_chain(
@@ -4392,7 +4416,7 @@ impl Picker {
         layout: &Layout,
         skills: &SkillsChain,
         aimed: &str,
-    ) -> Spots<Pick> {
+    ) -> (Spots<Pick>, Option<crate::cursor::CursorPlacement>) {
         let mut spots = Spots::default();
         let search = skills.search();
         if let Some(full) = layout.full {
@@ -4420,11 +4444,11 @@ impl Picker {
             | skills::Listing::NoMatch => PromptRight::None,
         };
         let width = usize::from(layout.input.width.saturating_sub(2));
-        let prompt = typed(skills.typed(), right_hint, width);
+        let (prompt, cursor_col) = typed(skills.typed(), right_hint, width);
         let right = agents::name(self.palette.agent.harness());
-        draw_input(buffer, layout, aimed, right, prompt);
+        let cursor = draw_input(buffer, layout, aimed, right, prompt, cursor_col);
         spots.extend(self.draw_help(buffer, layout.help));
-        spots
+        (spots, cursor)
     }
 
     fn draw_flow_skills(
@@ -4433,7 +4457,7 @@ impl Picker {
         layout: &Layout,
         skills: &FlowSkillsState,
         aimed: &str,
-    ) -> Spots<Pick> {
+    ) -> (Spots<Pick>, Option<crate::cursor::CursorPlacement>) {
         let mut spots = Spots::default();
         let search = &skills.search;
         if let Some(full) = layout.full {
@@ -4479,11 +4503,11 @@ impl Picker {
             PromptRight::Enter(Cow::Borrowed(skills.enter_label()))
         };
         let width = usize::from(layout.input.width.saturating_sub(2));
-        let prompt = typed(search.term(), right_hint, width);
+        let (prompt, cursor_col) = typed(search.term(), right_hint, width);
         let right = agents::name(self.palette.agent.harness());
-        draw_input(buffer, layout, aimed, right, prompt);
+        let cursor = draw_input(buffer, layout, aimed, right, prompt, cursor_col);
         spots.extend(self.draw_help(buffer, layout.help));
-        spots
+        (spots, cursor)
     }
 
     fn picks(&self) -> bool {
@@ -7096,7 +7120,7 @@ impl Picker {
         }
     }
 
-    fn prompt(&self, active: ActiveList<'_>, width: usize) -> Line<'static> {
+    fn prompt(&self, active: ActiveList<'_>, width: usize) -> (Line<'static>, u16) {
         let action = match active {
             ActiveList::PickWorktreeProject { rows, term } => {
                 let action = match rows.selected() {
@@ -7994,15 +8018,17 @@ enum PromptRight<'a> {
     Error(Cow<'a, str>),
 }
 
-fn typed(input: &str, action: PromptRight<'_>, width: usize) -> Line<'static> {
-    let mut spans = sidebar::query(input, width).spans;
+fn typed(input: &str, action: PromptRight<'_>, width: usize) -> (Line<'static>, u16) {
+    let (query_line, cursor_col) = sidebar::query(input, width);
+    let mut spans = query_line.spans;
     let used: usize = spans.iter().map(|span| span.content.width()).sum();
+    let reserved = used.max(usize::from(cursor_col) + 1);
     let shown = match action {
         PromptRight::Enter(action) => Some((format!("<ENTER> {action}"), Style::new().fg(NAME))),
         PromptRight::Error(why) => Some((why.into_owned(), Style::new().fg(ERROR))),
         PromptRight::None => None,
     };
-    let room = width.saturating_sub(used + 2);
+    let room = width.saturating_sub(reserved + 2);
     if let Some((action, style)) = shown
         && room >= MIN_ACTION
     {
@@ -8012,7 +8038,7 @@ fn typed(input: &str, action: PromptRight<'_>, width: usize) -> Line<'static> {
         ));
         spans.push(Span::styled(action, style));
     }
-    Line::from(spans)
+    (Line::from(spans), cursor_col)
 }
 
 fn framed(buffer: &mut Buffer, area: Rect, title: &str, right: &str, mut lines: Vec<Line<'_>>) {
@@ -8027,12 +8053,22 @@ fn draw_input(
     title: &str,
     right: &str,
     prompt: Line<'static>,
-) {
+    cursor_col: u16,
+) -> Option<crate::cursor::CursorPlacement> {
     let input = layout.input;
     if layout.bordered {
         framed(buffer, input, title, right, vec![prompt]);
+        let inner = input.inner(Margin::new(1, 1));
+        crate::cursor::CursorPlacement::text_input(
+            ratatui::layout::Position::new(inner.x.saturating_add(cursor_col), inner.y),
+            inner,
+        )
     } else {
         buffer.set_line(input.x, input.y, &prompt, input.width);
+        crate::cursor::CursorPlacement::text_input(
+            ratatui::layout::Position::new(input.x.saturating_add(cursor_col), input.y),
+            input,
+        )
     }
 }
 
@@ -8995,7 +9031,7 @@ mod tests {
     fn clicks(picker: &Picker, key: &str) -> (Vec<(String, Option<Pick>)>, Option<Pick>) {
         let over = Rect::new(0, 0, 200, 50);
         let mut buffer = Buffer::empty(over);
-        let (drawn, _) = picker.draw(&mut buffer, over, now());
+        let (drawn, _, _) = picker.draw(&mut buffer, over, now());
         assert_eq!(drawn.boxed(), Some(Picker::area(over)));
         let pick = |at| {
             drawn.at(at).map(|hit| match hit {
@@ -12256,7 +12292,7 @@ mod tests {
         });
         let area = Rect::new(0, 0, 200, 50);
         let mut buffer = Buffer::empty(area);
-        let (Drawn::Picker { spots, .. }, _) = picker.draw(&mut buffer, area, UNIX_EPOCH) else {
+        let (Drawn::Picker { spots, .. }, _, _) = picker.draw(&mut buffer, area, UNIX_EPOCH) else {
             panic!("palette draws a picker");
         };
         let tigerstyle = skills::Name::new("tigerstyle".to_owned()).unwrap();
@@ -12922,7 +12958,7 @@ mod tests {
         );
         assert!(picker.awaits(menu));
         let mut buffer = Buffer::empty(Rect::new(0, 0, 200, 50));
-        let (_, cadence) = picker.draw(&mut buffer, Rect::new(0, 0, 200, 50), UNIX_EPOCH);
+        let (_, cadence, _) = picker.draw(&mut buffer, Rect::new(0, 0, 200, 50), UNIX_EPOCH);
         assert!(cadence.spinning(), "waiting palette spins");
         let shown = said(&picker);
         assert!(shown.contains("─ Delete merged ─"), "{shown}");

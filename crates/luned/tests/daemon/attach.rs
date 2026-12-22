@@ -95,13 +95,37 @@ enum Side {
     Right,
 }
 
+fn sidebar_edge(window: &Window) -> Option<usize> {
+    window
+        .screen()
+        .first()
+        .and_then(|line| line.chars().position(|it| it == '╮'))
+}
+
+fn cursor_in_sidebar(window: &Window) -> bool {
+    let Some((_, column)) = window.cursor() else {
+        return false;
+    };
+    sidebar_edge(window).is_some_and(|edge| column < edge)
+}
+
+fn cursor_in_view(window: &Window) -> bool {
+    let Some((_, column)) = window.cursor() else {
+        return false;
+    };
+    sidebar_edge(window).is_some_and(|edge| column > edge)
+}
+
 fn side(window: &Window, split: usize) -> Option<Side> {
-    window.cursor().map(|(_, column)| {
-        if column >= split {
-            Side::Right
-        } else {
-            Side::Left
-        }
+    let (_, column) = window.cursor()?;
+    let edge = sidebar_edge(window)?;
+    if column <= edge {
+        return None;
+    }
+    Some(if column >= split {
+        Side::Right
+    } else {
+        Side::Left
     })
 }
 
@@ -731,13 +755,13 @@ fn ctrl_h_and_ctrl_l_at_the_edge_go_to_the_worktree_beside_or_ctrl_h_to_the_side
         window.shows("docs").then_some(())
     });
     eventually("the view has the keys", || {
-        window.cursor().is_some().then_some(())
+        cursor_in_view(&window).then_some(())
     });
     let used = |id: u64| used(&owned, id);
     window.send(&format!("{NORMAL}{RIGHT}{LEFT}"));
     eventually(
         "Ctrl h past the first worktree gives the sidebar the keys",
-        || window.cursor().is_none().then_some(()),
+        || cursor_in_sidebar(&window).then_some(()),
     );
     assert!(
         used(second).is_none(),
@@ -776,7 +800,7 @@ fn an_edge_answered_after_the_keys_went_and_came_back_leaves_them_with_the_view(
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     eventually("the view has the keys", || {
-        window.cursor().is_some().then_some(())
+        cursor_in_view(&window).then_some(())
     });
     let stalled = owned.stall_daemon();
     let empty_sidebar = (35, 10);
@@ -785,11 +809,11 @@ fn an_edge_answered_after_the_keys_went_and_came_back_leaves_them_with_the_view(
     let click_view = [mouse(0, view_spot, 'M'), mouse(0, view_spot, 'm')].concat();
     window.send(&format!("{NORMAL}{RIGHT}{LEFT}{click_sidebar}"));
     eventually("clicking the sidebar gives it the keys", || {
-        window.cursor().is_none().then_some(())
+        cursor_in_sidebar(&window).then_some(())
     });
     window.send(&click_view);
     eventually("clicking the view gives it the keys again", || {
-        window.cursor().is_some().then_some(())
+        cursor_in_view(&window).then_some(())
     });
     drop(stalled);
     window.send(TYPED);
@@ -798,7 +822,7 @@ fn an_edge_answered_after_the_keys_went_and_came_back_leaves_them_with_the_view(
     });
     lune_waits::never(
         "the edge of a step asked before Ctrl a gives the sidebar the keys",
-        || window.cursor().is_none().then_some(()),
+        || cursor_in_sidebar(&window).then_some(()),
     );
 }
 
@@ -823,7 +847,7 @@ fn an_edge_answered_after_a_click_on_another_view_leaves_the_keys_with_the_view(
     });
     lune_waits::never(
         "the edge of a step asked before the click gives the sidebar the keys",
-        || window.cursor().is_none().then_some(()),
+        || cursor_in_sidebar(&window).then_some(()),
     );
 }
 
@@ -887,7 +911,7 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
         || {
             (used(first) > used(second)
                 && seam(&window) == Some(split)
-                && window.cursor().is_none())
+                && cursor_in_sidebar(&window))
             .then_some(())
         },
     );
@@ -904,7 +928,7 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
     );
     click(&mut window, left);
     eventually("a click on a view's row keeps focus in the sidebar", || {
-        window.cursor().is_none().then_some(())
+        cursor_in_sidebar(&window).then_some(())
     });
     window.send("i");
     eventually("i on a view's row enters Insert on it", || {
@@ -921,7 +945,7 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
         || {
             (used(first) > used(second)
                 && seam(&window) == Some(split)
-                && window.cursor().is_none())
+                && cursor_in_sidebar(&window))
             .then_some(())
         },
     );
@@ -949,7 +973,7 @@ fn a_click_on_a_project_s_row_goes_to_its_home_and_one_on_a_worktree_s_back() {
         window.shows("docs").then_some(())
     });
     eventually("the view has the keys", || {
-        window.cursor().is_some().then_some(())
+        cursor_in_view(&window).then_some(())
     });
     let used = |id: u64| used(&owned, id);
     window.send(&format!("{NORMAL}{RIGHT}{RIGHT}"));
@@ -1599,7 +1623,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
 
     window.send(NORMAL);
     eventually("Esc enters NORMAL in the sidebar", || {
-        (window.shows(&mode("NORMAL")) && window.shows("? keys") && window.cursor().is_none())
+        (window.shows(&mode("NORMAL")) && window.shows("? keys") && cursor_in_sidebar(&window))
             .then_some(())
     });
     window.send("\r");
@@ -1612,7 +1636,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     );
     window.send(NORMAL);
     eventually("Esc returns to the sidebar in NORMAL", || {
-        (window.shows(&mode("NORMAL")) && window.shows("? keys") && window.cursor().is_none())
+        (window.shows(&mode("NORMAL")) && window.shows("? keys") && cursor_in_sidebar(&window))
             .then_some(())
     });
     window.send(&format!("{CTRL_W}l"));
@@ -1622,7 +1646,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
             (seated_view_row(&window) == Some(left_row)
                 && window.shows(&mode("NORMAL"))
                 && !window.shows("? keys")
-                && window.cursor().is_none())
+                && side(&window, split) == Some(Side::Left))
             .then_some(())
         },
     );
@@ -1633,7 +1657,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
             (seated_view_row(&window) == Some(right_row)
                 && window.shows(&mode("NORMAL"))
                 && !window.shows("? keys")
-                && window.cursor().is_none())
+                && side(&window, split) == Some(Side::Right))
             .then_some(())
         },
     );
@@ -1708,7 +1732,11 @@ fn file_issue_picks_project_warns_on_org_and_reviews_before_filing() {
     eventually_showing(
         "Esc from review returns to typing keeping the words",
         || {
-            if window.shows("› red button_") && window.shows("<ENTER> - Draft") {
+            if window.shows("› red button")
+                && !window.shows("› red button_")
+                && window.shows("<ENTER> - Draft")
+                && cursor_in_view(&window)
+            {
                 Ok(())
             } else {
                 Err(window.screen().join("\n"))

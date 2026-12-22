@@ -698,7 +698,21 @@ impl VisualSession {
         self.cursor.selection()
     }
 
-    fn draw_overlay(&self, buffer: &mut Buffer, bounds: OverlayBounds, pending_go: bool) {
+    fn typed_column(&self) -> Option<u16> {
+        let column = match &self.input {
+            VisualInput::Idle => return None,
+            VisualInput::Searching(query) => " /".width() + query.as_str().width(),
+            VisualInput::Flashing(flash) => " S:".width() + flash.typed().width(),
+        };
+        Some(u16::try_from(column).unwrap_or(u16::MAX))
+    }
+
+    fn draw_overlay(
+        &self,
+        buffer: &mut Buffer,
+        bounds: OverlayBounds,
+        pending_go: bool,
+    ) -> Option<crate::cursor::CursorPlacement> {
         assert_eq!(
             buffer.area.intersection(bounds.screen),
             bounds.screen,
@@ -713,7 +727,7 @@ impl VisualSession {
             !(pending_go && self.is_typing()),
             "pending g cannot coexist with visual search or flash"
         );
-        visual::draw_cursor_cell_cropped(
+        let cursor_cell = visual::draw_cursor_cell_cropped(
             buffer,
             bounds.screen,
             self.cursor.screen_pos(),
@@ -732,7 +746,7 @@ impl VisualSession {
         }
         let prompt: Option<Cow<'static, str>> = match &self.input {
             VisualInput::Idle => pending_go.then_some(Cow::Borrowed(" g… ")),
-            VisualInput::Searching(query) => Some(Cow::Owned(format!(" /{}_ ", query.as_str()))),
+            VisualInput::Searching(query) => Some(Cow::Owned(format!(" /{} ", query.as_str()))),
             VisualInput::Flashing(flash) => {
                 let typed = flash.typed();
                 if typed.is_empty() {
@@ -749,10 +763,11 @@ impl VisualSession {
         let viewport = self.cursor.viewport();
         let scroll = (viewport.scrolled_back() > 0)
             .then(|| format!(" [{}/{}] ", viewport.scrolled_back(), viewport.scrollback()));
+        let mut prompt_area = None;
         if (prompt.is_some() || scroll.is_some())
             && let Some(outer) = bounds.border_outer
         {
-            visual::draw_border_status(
+            prompt_area = visual::draw_border_status(
                 buffer,
                 BorderBounds {
                     views: bounds.views,
@@ -764,6 +779,12 @@ impl VisualSession {
                 },
             );
         }
+        let typing = self.typed_column().zip(prompt_area);
+        typing
+            .and_then(|(column, prompt_area)| {
+                crate::cursor::CursorPlacement::text_input_at(prompt_area, 0, column)
+            })
+            .or_else(|| crate::cursor::CursorPlacement::navigation_row(cursor_cell?, bounds.screen))
     }
 }
 
@@ -2208,7 +2229,7 @@ impl Layout {
         clean: Clean<'_>,
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
-    ) -> (Option<Position>, Vec<RibbonOverlay>) {
+    ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
         self.draw_with_shortcuts(clean, hover, kitty_cell_px, SingleKeyShortcuts::Enabled)
     }
 
@@ -2218,7 +2239,7 @@ impl Layout {
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
         shortcuts: SingleKeyShortcuts,
-    ) -> (Option<Position>, Vec<RibbonOverlay>) {
+    ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
         let (buffer, area) = clean.into_buffer();
         if area.is_empty() {
             return (None, Vec::new());
@@ -2380,10 +2401,12 @@ impl Layout {
                             highlight,
                         );
                         if mine_live {
-                            cursor = drawn;
+                            cursor = drawn.and_then(|pos| {
+                                crate::cursor::CursorPlacement::terminal(pos, seen)
+                            });
                         }
                         if let Some(visual) = visual {
-                            visual.draw_overlay(
+                            cursor = visual.draw_overlay(
                                 buffer,
                                 OverlayBounds {
                                     screen: seen,
@@ -2426,6 +2449,9 @@ impl Layout {
                     );
                     let style = Style::new().fg(moonlight::MUTE);
                     buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
+                    if mine {
+                        cursor = crate::cursor::navigation_on_row(buffer, seen, seen.y);
+                    }
                     continue;
                 }
                 Found::Welcome => {
@@ -2434,6 +2460,9 @@ impl Layout {
                     let lines = WELCOME.into_iter().chain([keys.as_str()]);
                     for (line, y) in lines.zip(seen.top()..seen.bottom()) {
                         buffer.set_stringn(seen.x, y, line, usize::from(seen.width), style);
+                    }
+                    if mine {
+                        cursor = crate::cursor::navigation_on_row(buffer, seen, seen.y);
                     }
                     continue;
                 }
@@ -2445,29 +2474,42 @@ impl Layout {
                         review_slot = review_slot.saturating_add(1);
                         KittyTarget { cell_px, image_id }
                     });
-                    if let Some(pane) = self.reviews.get_mut(&view_id)
-                        && let Some(overlay) =
-                            pane.draw_with_shortcuts(buffer, seen, mine, kitty, shortcuts)
-                    {
-                        overlays.push(overlay);
+                    if let Some(pane) = self.reviews.get_mut(&view_id) {
+                        let (overlay, review_cursor) =
+                            pane.draw_with_shortcuts(buffer, seen, mine, kitty, shortcuts);
+                        if let Some(overlay) = overlay {
+                            overlays.push(overlay);
+                        }
+                        if mine {
+                            cursor = review_cursor;
+                        }
                     }
                     continue;
                 }
                 Found::Findings => {
                     if let Some(pane) = self.findings.get_mut(&view_id) {
-                        pane.draw(buffer, seen, shortcuts);
+                        let findings_cursor = pane.draw(buffer, seen, shortcuts);
+                        if mine {
+                            cursor = findings_cursor;
+                        }
                     }
                     continue;
                 }
                 Found::Dashboard => {
                     if let Some(pane) = self.dashboards.get_mut(&view_id) {
-                        pane.draw(buffer, seen, mine, shortcuts);
+                        let dash_cursor = pane.draw(buffer, seen, mine, shortcuts);
+                        if mine {
+                            cursor = dash_cursor;
+                        }
                     }
                     continue;
                 }
             };
             let style = Style::new().fg(moonlight::MUTE);
             buffer.set_stringn(seen.x, seen.y, &said, usize::from(seen.width), style);
+            if mine {
+                cursor = crate::cursor::navigation_on_row(buffer, seen, seen.y);
+            }
             if mine
                 && self.go_prefix == GoPrefix::Pending
                 && let Some(outer) = border_outer
@@ -2477,7 +2519,7 @@ impl Layout {
         }
         if let Some(at) = cursor {
             assert!(
-                views.contains(at),
+                views.contains(at.position),
                 "a drawn cursor lies inside the layout's views"
             );
         }
@@ -4576,7 +4618,7 @@ impl Viewed {
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
         shortcuts: SingleKeyShortcuts,
-    ) -> (Option<Position>, Vec<RibbonOverlay>) {
+    ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
         self.layout
             .draw_with_shortcuts(clean, hover, kitty_cell_px, shortcuts)
     }
@@ -5646,7 +5688,7 @@ pub(crate) mod tests {
         );
         moonlight::assert_buffer_contrast(&buffer, "split views");
         assert_eq!(row(&buffer, 5, 2, 24), " ".repeat(22));
-        assert_eq!(cursor, Some(Position::new(5, 3)));
+        assert_eq!(cursor.map(|c| c.position), Some(Position::new(5, 3)));
         let mut small = Buffer::empty(Rect::new(0, 0, 14, 3));
         assert_eq!(
             layout
@@ -5655,7 +5697,8 @@ pub(crate) mod tests {
                     None,
                     None
                 )
-                .0,
+                .0
+                .map(|c| c.position),
             Some(Position::new(3, 2))
         );
         assert_eq!(row(&small, 1, 0, 14), "│abcdefgh││qrs");
@@ -6226,7 +6269,7 @@ pub(crate) mod tests {
         );
         assert_eq!(row(&buffer, 2, 1, 9), format!("{row0_lead}bcdefgh"));
         assert_eq!(row(&buffer, 3, 1, 9), format!("{updated_lead}RSTUVWX"));
-        assert_eq!(cursor_at, Some(Position::new(4, 3)));
+        assert_eq!(cursor_at.map(|c| c.position), Some(Position::new(4, 3)));
     }
 
     #[test]
@@ -7841,6 +7884,44 @@ diff --git a/src/lib.rs b/src/lib.rs
             BTreeSet::from([key(1), key(2)]),
             "all visible panes in a tiled layout remain watched"
         );
+    }
+
+    #[test]
+    fn hardware_cursor_follows_the_visual_cursor_and_its_search_prompt() {
+        use crate::cursor::CursorRole;
+
+        let mut layout = Layout::new(worktree(1), None);
+        assert_eq!(
+            layout.laid_out(laid_on(1, view(11, (0, 0, 20, 4), Some(1)))),
+            LaidOut::Shown
+        );
+        let rows = ["alpha beta", "gamma beta", "delta beta"];
+        assert_eq!(layout.framed(whole(1, &rows, None)), Ok(true));
+        assert!(layout.set_visual_active(true));
+        let up = layout
+            .visual
+            .as_mut()
+            .expect("visual session opened")
+            .cursor
+            .motion(Motion::Up, &ScreenRows::new(&layout.screens[&key(1)]));
+        assert!(up.is_ok());
+
+        let area = Rect::new(0, 0, 20, 6);
+        let mut buffer = Buffer::empty(area);
+        let (placed, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
+        let placed = placed.expect("the visual cursor is on screen");
+        assert_eq!(placed.role, CursorRole::NavigationRow);
+        assert_eq!(buffer[placed.position].bg, moonlight::ACCENT);
+
+        let mut query = SingleLine::new();
+        assert!(query.push_str("be"));
+        layout.visual.as_mut().unwrap().input = VisualInput::Searching(query);
+        let mut buffer = Buffer::empty(area);
+        let (placed, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
+        let placed = placed.expect("the search prompt has a caret");
+        assert_eq!(placed.role, CursorRole::TextInput);
+        let Position { x, y } = placed.position;
+        assert_eq!(row(&buffer, y, x - 3, x + 1), "/be ");
     }
 
     #[test]
@@ -10090,7 +10171,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         let mut buffer = Buffer::empty(area);
         let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
         let cursor = cursor.expect("cropped layout keeps focused cursor in sight");
-        assert!(Rect::new(0, 1, 22, 5).contains(cursor), "{cursor:?}");
+        assert!(
+            Rect::new(0, 1, 22, 5).contains(cursor.position),
+            "{cursor:?}"
+        );
 
         let bar = row(&buffer, 0, 0, 22);
         assert!(bar.contains("other size"), "{bar}");
@@ -10102,7 +10186,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             (1 + 32) - crop.offset_x,
             TAB_BAR_ROWS + ((1 + 8) - crop.offset_y),
         );
-        assert_eq!(cursor, expected_cursor);
+        assert_eq!(cursor.position, expected_cursor);
 
         let url_col = 20u16;
         let url_row = 8u16;
@@ -10206,7 +10290,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let area = Rect::new(0, 0, 40, 10);
         let mut buffer = Buffer::empty(area);
         let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
-        assert_eq!(cursor, Some(Position::new(4, 2)));
+        assert_eq!(cursor.map(|c| c.position), Some(Position::new(4, 2)));
         assert_eq!(row(&buffer, 2, 20, 40), " ".repeat(20));
         assert_eq!(row(&buffer, 6, 0, 40), " ".repeat(40));
         assert!(row(&buffer, 0, 0, 40).contains("other size · type to take"));

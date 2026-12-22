@@ -1398,10 +1398,15 @@ impl DiffPanel {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, shortcuts: SingleKeyShortcuts) {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<crate::cursor::CursorPlacement> {
         self.last_area = area;
         if area.is_empty() {
-            return;
+            return None;
         }
         let border_style = Style::new().fg(ACCENT);
         for y in area.top()..area.bottom() {
@@ -1409,7 +1414,7 @@ impl DiffPanel {
         }
         let inner = inner_rect(area);
         if inner.is_empty() {
-            return;
+            return None;
         }
         for y in inner.top()..inner.bottom() {
             fill_row(buffer, Rect::new(inner.x, y, inner.width, 1), Style::new());
@@ -1434,6 +1439,7 @@ impl DiffPanel {
             self.ensure_comment_cache(cache_width);
         }
         let comment_cache = self.comment_cache.as_ref();
+        let mut active_cursor: Option<crate::cursor::CursorPlacement> = None;
         let footer_mode = match &mut self.state {
             PanelState::Loading => {
                 draw_loading_header(buffer, header, &self.label);
@@ -1478,7 +1484,16 @@ impl DiffPanel {
                         );
                         rows.keep_visible(loaded.diff.patch(), comments, content_body);
                         if !content_body.is_empty() {
-                            draw_rows(buffer, content_body, loaded.diff.patch(), rows, comments);
+                            let active_y = draw_rows(
+                                buffer,
+                                content_body,
+                                loaded.diff.patch(),
+                                rows,
+                                comments,
+                            );
+                            active_cursor = active_y.and_then(|y| {
+                                crate::cursor::navigation_on_row(buffer, content_body, y)
+                            });
                         }
                         rows.is_selecting()
                     }
@@ -1496,8 +1511,9 @@ impl DiffPanel {
             draw_footer(buffer, footer, footer_mode, shortcuts);
         }
         if let Some(panel_editor) = &mut self.editor {
-            panel_editor.draw(buffer, inner);
+            return panel_editor.draw(buffer, inner);
         }
+        active_cursor.or_else(|| crate::cursor::navigation_on_row(buffer, inner, header.y))
     }
 
     fn content_body(&self) -> Rect {
@@ -2562,15 +2578,19 @@ fn draw_rows(
     patch: &Patch,
     rows: &populated::Rows,
     comments: &CommentCache,
-) {
+) -> Option<u16> {
     let width = usize::from(body.width);
     let selection = rows.selection_range();
     let mut y = body.top();
+    let mut active_y = None;
     for (row_index, &row) in rows.rows().iter().enumerate().skip(rows.scroll()) {
         if y >= body.bottom() {
             break;
         }
         let active = row_index == rows.cursor();
+        if active {
+            active_y = Some(y);
+        }
         let selected = selection
             .as_ref()
             .is_some_and(|range| range.contains(&row_index));
@@ -2771,6 +2791,7 @@ fn draw_rows(
         }
     }
     assert!(y <= body.bottom(), "drawn rows never overflow body");
+    active_y
 }
 
 fn truncated_row_text(width: usize) -> &'static str {
@@ -4764,6 +4785,42 @@ new mode 100755\n";
             DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert!(panel.comments().is_empty());
+    }
+
+    #[test]
+    fn hardware_cursor_stays_on_the_active_row_below_a_comment() {
+        let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
+--- a/src/app.rs\n\
++++ b/src/app.rs\n\
+@@ -1,2 +1,2 @@\n\
+ fn run() {\n\
+-    old();\n\
++    new();\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        let area = Rect::new(0, 0, 72, 20);
+        panel.resize(area);
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+        for code in ['j', 'j', 'c'] {
+            assert_eq!(panel.key(&key(KeyCode::Char(code))), DiffPanelAction::None);
+        }
+        assert!(panel.paste("name the caller"));
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(panel.key(&save), DiffPanelAction::None);
+
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        let mut buffer = Buffer::empty(area);
+        let cursor = panel
+            .draw(&mut buffer, area, SingleKeyShortcuts::Enabled)
+            .expect("a row is active");
+        let y = cursor.position.y;
+        let row_at =
+            |y: u16| -> String { (0..area.width).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert!(
+            row_at(y - 1).contains("name the caller"),
+            "{}",
+            row_at(y - 1)
+        );
+        assert!(row_at(y).contains("new();"), "{}", row_at(y));
     }
 
     #[test]

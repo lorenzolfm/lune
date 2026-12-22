@@ -1741,6 +1741,18 @@ impl ReviewPane {
         self.display_scroll = self.display_scroll.min(scroll_max);
     }
 
+    fn focused_display_row(&self, viewer: &Viewer) -> usize {
+        let boxed = self
+            .cached_plan
+            .as_ref()
+            .filter(|(_, plan)| !plan.boxes.is_empty())
+            .and_then(|(_, plan)| plan.diff_to_display.get(viewer.cursor()));
+        match boxed {
+            Some(row) => row.saturating_sub(self.display_scroll),
+            None => viewer.cursor().saturating_sub(viewer.scroll()),
+        }
+    }
+
     fn search_key(&mut self, key: &KeyEvent, body: Rect) -> ReviewAction {
         let viewport = usize::from(body.height).max(1);
         let PaneState::Loaded { viewer, .. } = &mut self.state else {
@@ -1939,7 +1951,10 @@ impl ReviewPane {
         area: Rect,
         focused: bool,
         kitty: Option<KittyTarget>,
-    ) -> Option<RibbonOverlay> {
+    ) -> (
+        Option<RibbonOverlay>,
+        Option<crate::cursor::CursorPlacement>,
+    ) {
         self.draw_with_shortcuts(buffer, area, focused, kitty, SingleKeyShortcuts::Enabled)
     }
 
@@ -1950,10 +1965,13 @@ impl ReviewPane {
         focused: bool,
         kitty: Option<KittyTarget>,
         shortcuts: SingleKeyShortcuts,
-    ) -> Option<RibbonOverlay> {
+    ) -> (
+        Option<RibbonOverlay>,
+        Option<crate::cursor::CursorPlacement>,
+    ) {
         self.last_area = area;
         if area.is_empty() {
-            return None;
+            return (None, None);
         }
         let header = Rect::new(area.x, area.y, area.width, 1);
         let footer_y = area.bottom().saturating_sub(1);
@@ -2134,25 +2152,48 @@ impl ReviewPane {
             draw_selected_finding_strip(buffer, strip_area, finding, off_diff);
         }
 
-        if has_footer {
+        let search_cursor = if has_footer {
             let findings_context = self.findings_context();
             draw_hints(
                 buffer,
                 footer,
                 HintMode::of(&self.state, findings_context),
                 shortcuts,
-            );
-        }
+            )
+        } else {
+            None
+        };
 
-        if let Some(local) = &mut self.local_editor {
-            local.draw(buffer, area);
+        let editor_cursor = if let Some(local) = &mut self.local_editor {
+            local.draw(buffer, area)
         } else if let FindingsState::Loaded(state) = &mut self.findings
             && let Some(editor) = &mut state.editor
         {
-            editor.draw(buffer, area);
-        }
+            editor.draw(buffer, area)
+        } else {
+            None
+        };
 
-        overlay
+        let pane_cursor = editor_cursor
+            .or(search_cursor)
+            .or_else(|| match &self.state {
+                PaneState::Loaded { viewer, .. } => {
+                    if viewer.is_tree_focused() && !tree_area.is_empty() {
+                        let row = viewer.tree_cursor().saturating_sub(self.tree_scroll);
+                        crate::cursor::navigation_at(buffer, tree_area, row)
+                    } else if !diff_area.is_empty() {
+                        let row = self.focused_display_row(viewer);
+                        crate::cursor::navigation_at(buffer, diff_area, row)
+                    } else {
+                        crate::cursor::navigation_on_row(buffer, area, header.y)
+                    }
+                }
+                PaneState::Loading | PaneState::Failed { .. } => {
+                    crate::cursor::navigation_on_row(buffer, area, header.y)
+                }
+            });
+
+        (overlay, pane_cursor)
     }
 
     fn sync_geometry(&mut self, area: Rect) -> (Rect, Rect, bool) {
@@ -2772,18 +2813,21 @@ impl<'a> HintMode<'a> {
     }
 }
 
-fn draw_hints(buffer: &mut Buffer, area: Rect, mode: HintMode<'_>, shortcuts: SingleKeyShortcuts) {
+fn draw_hints(
+    buffer: &mut Buffer,
+    area: Rect,
+    mode: HintMode<'_>,
+    shortcuts: SingleKeyShortcuts,
+) -> Option<crate::cursor::CursorPlacement> {
     assert_eq!(area.height, 1, "review hints bar occupies one row");
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
     let (text, fg) = match mode {
         HintMode::SearchEditing { query, found } => {
-            draw_search_hint(buffer, area, bg, query, "_", found);
-            return;
+            return draw_search_hint(buffer, area, bg, query, true, found);
         }
         HintMode::SearchCommitted { query, found } => {
-            draw_search_hint(buffer, area, bg, query, "", found);
-            return;
+            return draw_search_hint(buffer, area, bg, query, false, found);
         }
         HintMode::Loading | HintMode::Failed => (" r reload · dd close", moonlight::MUTE),
         HintMode::Tree => (
@@ -2820,6 +2864,7 @@ fn draw_hints(buffer: &mut Buffer, area: Rect, mode: HintMode<'_>, shortcuts: Si
         usize::from(area.width),
         Style::new().fg(fg).bg(bg),
     );
+    None
 }
 
 fn draw_search_hint(
@@ -2827,9 +2872,9 @@ fn draw_search_hint(
     area: Rect,
     bg: Color,
     query: &str,
-    cursor: &str,
+    editing: bool,
     found: Option<&SearchMatches>,
-) {
+) -> Option<crate::cursor::CursorPlacement> {
     let count = match found {
         None => "0 matches".to_owned(),
         Some(matches) => format!("{}/{}", matches.current_index() + 1, matches.count()),
@@ -2842,16 +2887,22 @@ fn draw_search_hint(
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!("{query}{cursor}"),
-            Style::new().fg(moonlight::TEXT).bg(bg),
-        ),
+        Span::styled(query, Style::new().fg(moonlight::TEXT).bg(bg)),
         Span::styled(
             format!("  ({count})"),
             Style::new().fg(moonlight::MUTE).bg(bg),
         ),
     ]);
     buffer.set_line(area.x, area.y, &line, area.width);
+    editing
+        .then(|| {
+            let col = u16::try_from(2 + query.width()).unwrap_or(u16::MAX);
+            crate::cursor::CursorPlacement::text_input(
+                ratatui::layout::Position::new(area.x.saturating_add(col), area.y),
+                area,
+            )
+        })
+        .flatten()
 }
 
 fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, focused: bool) {
@@ -4353,14 +4404,14 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let area = Rect::new(0, 0, 110, 10);
         let mut buf = Buffer::empty(area);
-        let none = pane.draw(&mut buf, area, true, None);
+        let (none, _) = pane.draw(&mut buf, area, true, None);
         assert!(none.is_none());
         let header: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(header.contains("main → feat"), "{header}");
         assert!(header.contains("+1 -1"), "{header}");
 
         let mut buf_kitty = Buffer::empty(area);
-        let overlay = pane.draw(&mut buf_kitty, area, true, Some(kitty()));
+        let (overlay, _) = pane.draw(&mut buf_kitty, area, true, Some(kitty()));
         let overlay = overlay.expect("split review emits kitty ribbon overlay");
         assert_eq!(overlay.rect.width.get(), GUTTER_COLS);
         let mut wire = Vec::new();
@@ -4371,6 +4422,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let second = pane
             .draw(&mut buf_kitty, area, true, Some(kitty()))
+            .0
             .expect("cached overlay reuses rasterized image");
         assert!(Arc::ptr_eq(&overlay.image, &second.image));
     }
@@ -5000,6 +5052,39 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             "transient disconnect must not destroy an open diff finding draft"
         );
         assert!(pane.has_modal());
+    }
+
+    #[test]
+    fn hardware_cursor_stays_on_the_active_row_below_a_comment_box() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, true, None);
+        let press = |pane: &mut ReviewPane, code| pane.key(&KeyEvent::from(code));
+        let marked_row = |pane: &mut ReviewPane| {
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = pane.draw(&mut buffer, area, true, None);
+            let y = cursor.expect("a loaded review has a cursor").position.y;
+            (0..area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        for _ in 0..8 {
+            if marked_row(&mut pane).contains("let x = 1;") {
+                break;
+            }
+            press(&mut pane, KeyCode::Char('j'));
+        }
+        assert!(marked_row(&mut pane).contains("let x = 1;"));
+        press(&mut pane, KeyCode::Char('c'));
+        assert!(pane.paste("why one?"));
+        pane.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!pane.is_capturing_keys());
+
+        press(&mut pane, KeyCode::Char('j'));
+        let row = marked_row(&mut pane);
+        assert!(row.contains("let x = 2;"), "{row}");
     }
 
     #[test]
@@ -6047,7 +6132,12 @@ diff --git a/src/lib.rs b/src/lib.rs
         let mut plain_pane = ReviewPane::loading();
         assert!(plain_pane.loaded(Ok(loaded_diff(patch)), rev(1)));
         let mut plain_buf1 = Buffer::empty(area);
-        assert!(plain_pane.draw(&mut plain_buf1, area, true, None).is_none());
+        assert!(
+            plain_pane
+                .draw(&mut plain_buf1, area, true, None)
+                .0
+                .is_none()
+        );
         let plain_pair_offset = {
             let PaneState::Loaded { ref viewer, .. } = plain_pane.state else {
                 panic!("expected loaded pane");
@@ -6072,7 +6162,12 @@ diff --git a/src/lib.rs b/src/lib.rs
                 bg: None,
             };
         let mut plain_buf2 = Buffer::empty(area);
-        assert!(plain_pane.draw(&mut plain_buf2, area, true, None).is_none());
+        assert!(
+            plain_pane
+                .draw(&mut plain_buf2, area, true, None)
+                .0
+                .is_none()
+        );
         assert_eq!(
             plain_pane.cached_ribbon_cells.as_ref().unwrap().1.rows[plain_pair_offset][0].glyph,
             'Y'

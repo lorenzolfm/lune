@@ -380,10 +380,15 @@ impl Dictation {
         Some(since)
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, now: Moment) -> Cadence {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        now: Moment,
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = brief::room(over) else {
-            return cadence;
+            return (cadence, None);
         };
         let ((mut lines, keys, right), spinner) = match &self.stage {
             Stage::Confirm(_) => (confirm(inner), None),
@@ -437,7 +442,9 @@ impl Dictation {
         {
             cadence.every_second(since, now.steady);
         }
-        cadence
+        let content_area = crate::cursor::box_content(area);
+        let cursor = crate::cursor::navigation_on_row(buffer, content_area, content_area.y);
+        (cadence, cursor)
     }
 }
 

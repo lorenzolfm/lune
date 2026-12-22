@@ -409,10 +409,15 @@ impl ReviewPost {
         }
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        over: Rect,
+        wall: SystemTime,
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = brief::room(over) else {
-            return cadence;
+            return (cadence, None);
         };
         let dim = Style::new().add_modifier(Modifier::DIM);
         let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
@@ -607,11 +612,15 @@ impl ReviewPost {
 
         lines.push(Line::default());
         lines.push(menu::keys_line(inner, &keys));
-        brief::boxed(buffer, over, TITLE, &right, &lines);
+        let box_area = brief::boxed(buffer, over, TITLE, &right, &lines);
         if spinner_visible {
             cadence.spin();
         }
-        cadence
+        let cursor = box_area.and_then(|area| {
+            let content_area = crate::cursor::box_content(area);
+            crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
+        });
+        (cadence, cursor)
     }
 }
 
