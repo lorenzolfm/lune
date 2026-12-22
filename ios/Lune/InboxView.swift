@@ -23,11 +23,16 @@ struct InboxView: View {
         .toolbar {
             if model.machines.count > 1 {
                 let machine = shown(in: model)
+                let reaches = model.machines.map(MachineReach.init)
+                let selectedReach = machine.flatMap { name in
+                    reaches.first { $0.name == name }
+                }
                 Menu {
                     Picker("Machine", selection: $only) {
                         Text("Every machine").tag(String?.none)
-                        ForEach(model.machines, id: \.name) { machine in
-                            Text(machine.name).tag(String?.some(machine.name))
+                        ForEach(reaches, id: \.name) { reach in
+                            Label(reach.pickerTitle, systemImage: reach.reached.pickerSymbol)
+                                .tag(String?.some(reach.name))
                         }
                     }
                 } label: {
@@ -38,7 +43,12 @@ struct InboxView: View {
                             : "line.3.horizontal.decrease.circle.fill")
                 }
                 .accessibilityValue(
-                    machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
+                    selectedReach.map {
+                        Text(
+                            verbatim: MachineReachability.selectorAccessibilityValue(
+                                host: $0.name, away: $0.away?.status))
+                    } ?? Text("Every machine")
+                )
             }
         }
         .sheet(item: $asking) { place in

@@ -118,13 +118,26 @@ struct ChatHistory {
     private(set) var recent: [ChatThread] = []
     var full = false
 
-    mutating func pick(_ machine: String, _ harness: Harness) {
+    mutating func pick(_ machine: String, _ harness: Harness, carryDraft: Bool = false) {
         if current?.machine == machine && current?.harness == harness { return }
+        let next = targetThread(for: machine, harness: harness)
+        guard carryDraft, let source = current, !source.busy, next.outbox.typed.isEmpty,
+            let draft = source.outbox.takeDraft()
+        else {
+            show(next)
+            return
+        }
+        show(next)
+        let holder = current === next ? next : source
+        holder.outbox.typed = draft
+    }
+
+    private func targetThread(for machine: String, harness: Harness) -> ChatThread {
         let freshOnly = current?.turns.isEmpty == true
         let existing = recent.first {
             $0.machine == machine && $0.harness == harness && (!freshOnly || $0.unsent)
         }
-        show(existing ?? ChatThread(machine: machine, harness: harness))
+        return existing ?? ChatThread(machine: machine, harness: harness)
     }
 
     mutating func show(_ next: ChatThread) {
