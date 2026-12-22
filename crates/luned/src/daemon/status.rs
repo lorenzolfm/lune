@@ -1363,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn rebase_file_issue_prune_and_show_clients_branch_identically_on_mapped_codes() {
+    fn rebase_create_issue_prune_and_show_clients_branch_identically_on_mapped_codes() {
         let rebased_refused = [
             Status::from(Unrebased::Refused("dirty".to_owned())),
             Status::from(InvalidRequest::new("bad branch")),
@@ -1412,7 +1412,7 @@ mod tests {
             Status::from(UnsentBridge(BridgeError::InvalidDestination(
                 "bad".to_owned(),
             ))),
-            Status::from(unserved("FileIssue")),
+            Status::from(unserved("CreateIssue")),
         ];
         for status in filed_refused {
             assert_eq!(

@@ -15,6 +15,7 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::GitHubIssuePage;
 use lune_protocol::program_status::Title;
 use luned::flows::review_store::SavedReview;
+use luned::keys::SingleKeyShortcuts;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -1226,7 +1227,9 @@ pub enum FlowGroup {
     NeedsYou,
     Running,
     Landing,
+    Waiting,
     Queued,
+    Paused,
     Overnight,
     Done,
 }
@@ -1245,6 +1248,7 @@ pub struct FlowEntry {
     pub stage: String,
     pub badge: String,
     pub detail: Option<String>,
+    pub limit_resets_at: Option<SystemTime>,
     pub status: FlowStatus,
     pub landing: bool,
     pub since: Option<SystemTime>,
@@ -1283,18 +1287,22 @@ impl Entry for FlowEntry {
     }
 
     fn group(&self) -> FlowGroup {
-        match self.status {
-            FlowStatus::Paused { .. }
-            | FlowStatus::WaitingInteractive
-            | FlowStatus::Held { .. }
-            | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
+        let group = match self.status {
+            FlowStatus::Paused { .. } if self.status.needs_you() => FlowGroup::NeedsYou,
+            FlowStatus::Paused { .. } if self.status.waits_for_limit() => FlowGroup::Waiting,
+            FlowStatus::Paused { .. } => FlowGroup::Paused,
+            FlowStatus::WaitingInteractive | FlowStatus::Held { .. } | FlowStatus::ConfirmMerge => {
+                FlowGroup::NeedsYou
+            }
             FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => FlowGroup::Done,
             FlowStatus::Queued => FlowGroup::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
                 FlowGroup::Landing
             }
             FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowGroup::Running,
-        }
+        };
+        assert_eq!(group == FlowGroup::NeedsYou, self.waits());
+        group
     }
 
     fn heading(group: FlowGroup) -> Option<&'static str> {
@@ -1302,7 +1310,9 @@ impl Entry for FlowEntry {
             FlowGroup::NeedsYou => "Needs you",
             FlowGroup::Running => "Running",
             FlowGroup::Landing => "Landing",
+            FlowGroup::Waiting => "Waiting",
             FlowGroup::Queued => "Queued",
+            FlowGroup::Paused => "Paused",
             FlowGroup::Overnight => "Overnight queue",
             FlowGroup::Done => "Done today",
         })
@@ -1338,10 +1348,24 @@ impl Entry for FlowEntry {
         indent.push_span(Span::raw(" ".repeat(gap)));
         assert!(indent.width() >= DETAIL_INDENT);
         lines.extend(pieced(pieces, DOT, indent, width));
-        if matches!(self.status, FlowStatus::Queued | FlowStatus::Held { .. })
-            && let Some(detail) = self.detail.as_deref()
+        let shows_detail = matches!(self.status, FlowStatus::Queued | FlowStatus::Held { .. })
+            || self.status.waits_for_limit()
+            || matches!(
+                self.status,
+                FlowStatus::Paused {
+                    notice_dismissed: false,
+                    ..
+                }
+            );
+        if shows_detail
+            && let Some(detail) = crate::local_time::flow_reset_detail(
+                self.status,
+                self.limit_resets_at,
+                self.detail.as_deref(),
+                wall,
+            )
         {
-            lines.extend(detail_lines(detail, width));
+            lines.extend(detail_lines(&detail, width));
         }
         lines
     }
@@ -1402,10 +1426,13 @@ impl OvernightOrderEntry {
             width,
         );
         let mute = Style::new().fg(moonlight::MUTE);
-        let pieces = vec![
+        let mut pieces = vec![
             Piece::kept(label.to_owned(), style),
             Piece::shed(self.night.clone(), mute),
         ];
+        if let Some(machine) = self.on.destination() {
+            pieces.push(Piece::shed(machine.to_string(), mute));
+        }
         lines.extend(pieced(
             pieces,
             DOT,
@@ -1471,11 +1498,15 @@ impl OvernightQueueView {
     }
 
     #[must_use]
-    pub fn header(&self) -> Vec<String> {
+    fn status_lines(&self, on: &Machine) -> Vec<String> {
         let mut lines = Vec::new();
+        let label = on.destination().map_or_else(
+            || "Overnight".to_owned(),
+            |dest| format!("Overnight ({dest})"),
+        );
         match &self.limits {
             Ok(limits) if !self.orders.is_empty() => lines.push(format!(
-                "Overnight {}–{} · {} GiB floor (+{} GiB/build) · {}% min",
+                "{label} {}–{} · {} GiB floor (+{} GiB/build) · {}% min",
                 limits.from,
                 limits.until,
                 limits.free_gib,
@@ -1483,22 +1514,61 @@ impl OvernightQueueView {
                 limits.min_percent
             )),
             Ok(_) => {}
-            Err(why) => lines.push(format!("Overnight stopped: {why}")),
+            Err(why) => lines.push(format!("{label} stopped: {why}")),
         }
+        let notice_prefix = on
+            .destination()
+            .map_or_else(|| "notice".to_owned(), |dest| format!("{dest} notice"));
         lines.extend(
             self.notices
                 .iter()
-                .map(|notice| format!("notice: {notice}")),
+                .map(|notice| format!("{notice_prefix}: {notice}")),
         );
-        if self.orders.iter().any(OvernightOrderEntry::waits) {
-            lines.push(format!(
-                "Del remove order · {CLEAR_LEFT_ORDERS} clear orders that need you"
-            ));
-        } else if !self.orders.is_empty() {
-            lines.push("Del remove order".to_owned());
-        }
         lines
     }
+}
+
+#[must_use]
+pub fn overnight_headers(
+    queues: &[(Machine, OvernightQueueView)],
+    shortcuts: SingleKeyShortcuts,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut any_orders = false;
+    let mut any_waits = false;
+    for (on, queue) in queues {
+        assert!(
+            queue.orders.iter().all(|order| order.on == *on),
+            "overnight orders match their queue machine"
+        );
+        lines.extend(queue.status_lines(on));
+        if !queue.orders.is_empty() {
+            any_orders = true;
+        }
+        if queue.orders.iter().any(OvernightOrderEntry::waits) {
+            any_waits = true;
+        }
+    }
+    if any_waits {
+        assert!(any_orders);
+        match shortcuts {
+            SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => {
+                let clear = crate::menu::single_key_label(
+                    crate::menu::Label::char(CLEAR_LEFT_ORDERS),
+                    shortcuts,
+                );
+                lines.push(format!(
+                    "Enter open · Space menu · Del remove · {clear} clear orders that need you"
+                ));
+            }
+            SingleKeyShortcuts::Disabled => {
+                lines.push("Enter open · Space menu · Del remove order".to_owned());
+            }
+        }
+    } else if any_orders {
+        lines.push("Enter open · Space menu · Del remove order".to_owned());
+    }
+    lines
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1754,6 +1824,7 @@ mod tests {
             stage: "review".to_owned(),
             badge: "2/3 review".to_owned(),
             detail: None,
+            limit_resets_at: None,
             status,
             landing: false,
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(since)),
@@ -1766,6 +1837,77 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
         }
+    }
+
+    #[test]
+    fn limit_waits_and_dismissed_pauses_leave_needs_you_and_show_reset_detail() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut quota = flow(
+            1,
+            "quota-wait",
+            FlowStatus::Paused {
+                reason: PauseReason::AgentQuotaLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            100,
+        );
+        quota.detail = Some("waiting for agent quota until 18:20 UTC".to_owned());
+        quota.limit_resets_at = Some(wall + Duration::from_secs(3600));
+
+        let mut github = flow(
+            2,
+            "github-wait",
+            FlowStatus::Paused {
+                reason: PauseReason::GitHubRateLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            110,
+        );
+        github.detail = Some("waiting for GitHub's rate limit until 19:00 UTC".to_owned());
+
+        let mut dismissed = flow(
+            3,
+            "dismissed-pause",
+            FlowStatus::Paused {
+                reason: PauseReason::StepFailed,
+                taken_over: false,
+                notice_dismissed: true,
+            },
+            120,
+        );
+        dismissed.detail = Some("step failed".to_owned());
+
+        let mut actionable = flow(4, "needs-action", paused(), 130);
+        actionable.detail = Some("paused by user".to_owned());
+
+        assert_eq!(quota.group(), FlowGroup::Waiting);
+        assert!(!quota.waits());
+        assert_eq!(github.group(), FlowGroup::Waiting);
+        assert!(!github.waits());
+        assert_eq!(dismissed.group(), FlowGroup::Paused);
+        assert!(!dismissed.waits());
+        assert_eq!(actionable.group(), FlowGroup::NeedsYou);
+        assert!(actionable.waits());
+
+        let quota_text = text(&quota.lines(80, wall)).join("\n");
+        assert!(
+            quota_text.contains("waiting for agent quota until"),
+            "{quota_text}"
+        );
+        let github_text = text(&github.lines(80, wall)).join("\n");
+        assert!(
+            github_text.contains("waiting for GitHub's rate limit until 19:00 UTC"),
+            "{github_text}"
+        );
+        let actionable_text = text(&actionable.lines(80, wall)).join("\n");
+        assert!(
+            actionable_text.contains("paused by user"),
+            "{actionable_text}"
+        );
+        let dismissed_text = text(&dismissed.lines(80, wall)).join("\n");
+        assert!(!dismissed_text.contains("step failed"), "{dismissed_text}");
     }
 
     fn review(number: u64, stage: ReviewStage, modified: u64) -> SavedReview {
@@ -2130,7 +2272,10 @@ mod tests {
     fn overnight_sheet(view: &OvernightQueueView, flows: Vec<FlowEntry>) -> Sheet<FlowItem> {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let mut sheet = Sheet::default();
-        sheet.set_header(view.header());
+        sheet.set_header(overnight_headers(
+            &[(Machine::Local, view.clone())],
+            SingleKeyShortcuts::Enabled,
+        ));
         sheet.set(sorted_flow_items(flows, view.orders.clone(), wall));
         sheet
     }
@@ -2140,7 +2285,7 @@ mod tests {
         let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let sheet = overnight_sheet(&view, vec![flow(1, "active-wt", FlowStatus::Running, 3540)]);
-        let rendered = text(&sheet.render_viewport(64, 40, wall, "").lines).join("\n");
+        let rendered = text(&sheet.render_viewport(72, 40, wall, "").lines).join("\n");
         for said in [
             "10 GiB floor (+20 GiB/build)",
             "notice: brief_at invalid",
@@ -2148,7 +2293,7 @@ mod tests {
             "o/r #11",
             "low disk",
             "o/r #12",
-            "Del remove order",
+            "Enter open · Space menu · Del remove",
             "P clear orders that need you",
         ] {
             assert!(rendered.contains(said), "{said} in {rendered}");
@@ -2162,7 +2307,10 @@ mod tests {
         response.orders.clear();
         response.notices.clear();
         let quiet = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
-        assert_eq!(quiet.header(), Vec::<String>::new());
+        assert_eq!(
+            overnight_headers(&[(Machine::Local, quiet)], SingleKeyShortcuts::Enabled),
+            Vec::<String>::new()
+        );
 
         response.admission = Some(Admission::Stopped("bad settings".to_owned()));
         let stopped = OvernightQueueView::of_api(&Machine::Local, response.clone()).unwrap();
@@ -2181,22 +2329,46 @@ mod tests {
     }
 
     #[test]
+    fn overnight_queue_header_adapts_clear_hint_to_single_key_shortcuts_mode() {
+        let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        let queues = [(Machine::Local, view)];
+        assert_eq!(
+            overnight_headers(&queues, SingleKeyShortcuts::Enabled)
+                .last()
+                .map(String::as_str),
+            Some("Enter open · Space menu · Del remove · P clear orders that need you")
+        );
+        assert_eq!(
+            overnight_headers(&queues, SingleKeyShortcuts::Alt)
+                .last()
+                .map(String::as_str),
+            Some("Enter open · Space menu · Del remove · Alt P clear orders that need you")
+        );
+        assert_eq!(
+            overnight_headers(&queues, SingleKeyShortcuts::Disabled)
+                .last()
+                .map(String::as_str),
+            Some("Enter open · Space menu · Del remove order")
+        );
+    }
+
+    #[test]
     fn a_header_scrolls_with_its_sheet_and_comes_back_with_the_first_entry() {
         let view = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         let mut sheet = overnight_sheet(&view, Vec::new());
-        let header = sheet.geometry_at(64).header.len();
+        let header = sheet.geometry_at(72).header.len();
         assert_eq!(header, 4);
-        assert!(sheet.pick(0, 64).is_none(), "the header picks no order");
+        assert!(sheet.pick(0, 72).is_none(), "the header picks no order");
         sheet.end(true);
-        sheet.reveal(64, 8, true);
+        sheet.reveal(72, 8, true);
         assert!(sheet.top() > 0);
         sheet.end(false);
-        sheet.reveal(64, 8, true);
+        sheet.reveal(72, 8, true);
         assert_eq!(sheet.top(), 0);
         for room in 1..8 {
-            sheet.reveal(64, room, true);
-            let shown = sheet.render_viewport(64, room, wall, "");
+            sheet.reveal(72, room, true);
+            let shown = sheet.render_viewport(72, room, wall, "");
             let lit = shown.lit.unwrap();
             assert!(
                 lit.start < shown.top + room,
@@ -2205,6 +2377,36 @@ mod tests {
             );
             assert!(lit.end > shown.top, "room={room} top={}", shown.top);
         }
+    }
+
+    #[test]
+    fn overnight_headers_label_remote_machines_and_combine_hints() {
+        let local = OvernightQueueView::of_api(&Machine::Local, overnight_response()).unwrap();
+        let remote_machine = Machine::Remote("box".parse().unwrap());
+        let remote = OvernightQueueView::of_api(&remote_machine, overnight_response()).unwrap();
+        let headers = overnight_headers(
+            &[(Machine::Local, local), (remote_machine, remote)],
+            SingleKeyShortcuts::Enabled,
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.starts_with("Overnight 22:00"))
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.starts_with("Overnight (box) 22:00"))
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|line| line == "box notice: brief_at\ninvalid")
+        );
+        assert_eq!(
+            headers.last().map(String::as_str),
+            Some("Enter open · Space menu · Del remove · P clear orders that need you")
+        );
     }
 
     fn orchestrator(id: u64, name: &str, last_pass: Option<u64>) -> OrchestratorEntry {

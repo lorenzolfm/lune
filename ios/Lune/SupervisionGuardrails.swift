@@ -134,6 +134,42 @@ struct DestructiveConfirmation {
             action: action
         )
     }
+
+    static func removeOvernightOrder(
+        _ label: String, on machine: String, action: @escaping () -> Void
+    ) -> Self {
+        assert(!label.isEmpty)
+        assert(!machine.isEmpty)
+        let title = "Remove \(label)?"
+        let actionTitle = "Remove order"
+        assert(!title.isEmpty)
+        assert(!actionTitle.isEmpty)
+        return Self(
+            title: title,
+            actionTitle: actionTitle,
+            message: "This removes \(label) from the overnight queue on \(machine).",
+            action: action
+        )
+    }
+
+    static func clearOvernightOrders(
+        count: Int, on machine: String, action: @escaping () -> Void
+    ) -> Self {
+        assert(count > 0)
+        assert(!machine.isEmpty)
+        let noun = count == 1 ? "order" : "orders"
+        let title = "Clear \(count) \(noun) on \(machine)?"
+        let actionTitle = "Clear orders that need you"
+        assert(!title.isEmpty)
+        assert(!actionTitle.isEmpty)
+        return Self(
+            title: title,
+            actionTitle: actionTitle,
+            message:
+                "This removes \(count) overnight \(noun) that need you from \(machine).",
+            action: action
+        )
+    }
 }
 
 struct ActionFailure: Equatable {

@@ -269,7 +269,9 @@ private struct WorktreeHeader: View {
                         .font(Palette.Typography.metadata)
                         .textCase(nil)
                 }
-                if let flow = worktree.flow.active, flow.showsDetail, let detail = flow.detail {
+                if let flow = worktree.flow.active, flow.showsDetail,
+                    let detail = flow.displayDetail
+                {
                     Text(detail)
                         .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.flow(flow.state))
@@ -289,10 +291,10 @@ private struct WorktreeHeader: View {
                     .textCase(nil)
             }
             Menu {
-                if let flow = worktree.flow.active, !flow.controls.isEmpty {
+                if let flow = worktree.flow.active, flow.hasMenuActions {
                     Section("Flow") {
                         FlowControlButtons(
-                            controls: flow.controls,
+                            flow: flow,
                             disabled: busy != nil
                         ) { control, harness in
                             performFlow(.control(control, harness: harness, flow: flow))

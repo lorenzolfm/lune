@@ -20,7 +20,7 @@ use luned::api::remote::unreached::{self, Stopped};
 use luned::api::remote::{self, Reached};
 use luned::api::{
     self, AskRequest, AskReviewRequest, BuildsRequest, ClientWaiter, CloneRepositoryRequest,
-    CreateIssueRequest, DaemonStanding, DraftIssueRequest, FileIssueRequest, HardwareRequest,
+    CreateIssueRequest, DaemonStanding, DraftIssueRequest, HardwareRequest,
     IssueRepositoriesRequest, IssueRepository, KeepChecksRequest, KeepImageRequest,
     ListContentsRequest, ListGithubRepositoriesRequest, ListRepositoriesRequest, ListSkillsRequest,
     NewProjectRequest, On, PasteRequest, PrintedFile as File, TranscriptEndsRequest,
@@ -1620,7 +1620,7 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
                 destination: destination.to_owned(),
             })
         };
-        let file = |on, dir: &Path, words: &str| FileIssueRequest {
+        let draft = |on, dir: &Path, words: &str| DraftIssueRequest {
             on,
             dir: dir.display().to_string(),
             words: words.to_owned(),
@@ -1656,13 +1656,7 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
             .into_inner();
         assert_eq!(with_user.gh_user.as_deref(), Some("me"));
         let drafted = daemon
-            .draft_issue(DraftIssueRequest {
-                on: on("far"),
-                dir: dir.display().to_string(),
-                words: " a red button ".to_owned(),
-                repository: "o/n".to_owned(),
-                harness: None,
-            })
+            .draft_issue(draft(on("far"), &dir, " a red button "))
             .await
             .unwrap()
             .into_inner()
@@ -1675,58 +1669,6 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
         assert_eq!(drafted.body(), "It is red.\nToo red.");
         assert_eq!(drafted.label(), Some("bug"));
         assert_eq!(far.gh.created(), None);
-        fs::remove_file(far.home.path().join("wrote")).unwrap();
-        let created_from_draft = daemon
-            .create_issue(CreateIssueRequest {
-                on: on("far"),
-                dir: dir.display().to_string(),
-                repository: "o/n".to_owned(),
-                title: drafted.title().to_owned(),
-                body: drafted.body().to_owned(),
-                label: drafted.label().map(str::to_owned),
-            })
-            .await
-            .unwrap()
-            .into_inner()
-            .message()
-            .await
-            .unwrap()
-            .unwrap();
-        let created_from_draft = Filed::of(created_from_draft).unwrap();
-        assert_eq!(
-            (
-                created_from_draft.number().get().get(),
-                created_from_draft.title()
-            ),
-            (360, "A red button")
-        );
-        assert!(!far.home.path().join("wrote").exists());
-        assert!(far.gh.created().is_some());
-        fs::remove_file(far.bin().join("pulls/created")).unwrap();
-        fs::remove_file(far.bin().join("pulls/listed")).unwrap();
-        let relative = IssueRepositoriesRequest {
-            on: on("far"),
-            dir: "w".to_owned(),
-        };
-        let relative = daemon.issue_repositories(relative).await.unwrap_err();
-        assert_eq!(relative.code(), Code::InvalidArgument, "{relative:?}");
-
-        let filed = daemon
-            .file_issue(file(on("far"), &dir, " a red button "))
-            .await;
-        let filed = filed
-            .unwrap()
-            .into_inner()
-            .message()
-            .await
-            .unwrap()
-            .unwrap();
-        let filed = Filed::of(filed).unwrap();
-        assert_eq!(
-            (filed.number().get().get(), filed.title()),
-            (360, "A red button")
-        );
-        assert_eq!(filed.link().url(), "https://github.com/o/n/issues/360");
         let wrote = fs::read_to_string(far.home.path().join("wrote")).unwrap();
         let wrote: Vec<&str> = wrote.lines().collect();
         let cwd = format!("cwd={there}");
@@ -1763,16 +1705,39 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
             let rule = serde_json::Value::from(rule);
             assert!(denied.contains(&rule), "{rule} in {denied:?}");
         }
+        fs::remove_file(far.home.path().join("wrote")).unwrap();
+        let create = CreateIssueRequest {
+            on: on("far"),
+            dir: dir.display().to_string(),
+            repository: "o/n".to_owned(),
+            title: drafted.title().to_owned(),
+            body: drafted.body().to_owned(),
+            label: drafted.label().map(str::to_owned),
+        };
+        let filed = daemon.create_issue(create.clone()).await;
+        let filed = filed
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap()
+            .unwrap();
+        let filed = Filed::of(filed).unwrap();
+        assert_eq!(
+            (filed.number().get().get(), filed.title()),
+            (360, "A red button")
+        );
+        assert_eq!(filed.link().url(), "https://github.com/o/n/issues/360");
         let asked =
             "issue create --title A red button --body-file - --repo github.com/o/n --label bug";
         let created = [there.as_str(), asked, "It is red.", "Too red."].map(str::to_owned);
         assert_eq!(far.gh.created(), Some(created.to_vec()));
         assert_eq!(here.gh.created(), None);
 
+        assert!(!far.home.path().join("wrote").exists());
+
         far.gh.refuse_issues("could not add label: 'bug' not found");
-        let refused = daemon
-            .file_issue(file(on("far"), &dir, "a red button"))
-            .await;
+        let refused = daemon.create_issue(create.clone()).await;
         let refused = refused.unwrap().into_inner().message().await.unwrap_err();
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
         assert_eq!(
@@ -1781,29 +1746,21 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
         );
         far.gh
             .refuse_issues("HTTP 502: Bad Gateway (https://api.github.com/graphql)");
-        let lost = daemon
-            .file_issue(file(on("far"), &dir, "a red button"))
-            .await;
+        let lost = daemon.create_issue(create.clone()).await;
         let lost = lost.unwrap().into_inner().message().await.unwrap_err();
         assert_eq!(lost.code(), Code::Aborted, "{lost:?}");
         assert_eq!(
             lost.message(),
             "gh: HTTP 502: Bad Gateway (https://api.github.com/graphql)"
         );
-        far.gh.refuse_issues("could not add label: 'bug' not found");
-
         far.gh.say_on_create("Created it\n");
-        let unread = daemon
-            .file_issue(file(on("far"), &dir, "a red button"))
-            .await;
+        let unread = daemon.create_issue(create).await;
         let unread = unread.unwrap().into_inner().message().await.unwrap_err();
         assert_eq!(unread.code(), Code::Aborted, "{unread:?}");
         assert_eq!(unread.message(), r#"gh said "Created it", no issue's page"#);
-        fs::remove_file(far.bin().join("pulls/create-says")).unwrap();
-
         fs::remove_file(far.bin().join("pulls/created")).unwrap();
         let unwritten = daemon
-            .file_issue(file(on("far"), &dir, "please-fail"))
+            .draft_issue(draft(on("far"), &dir, "please-fail"))
             .await;
         let unwritten = unwritten.unwrap().into_inner().message().await.unwrap_err();
         assert_eq!(unwritten.code(), Code::FailedPrecondition, "{unwritten:?}");
@@ -1814,7 +1771,7 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
         far.gh
             .refuse_lists("none of the git remotes here point to a known GitHub host");
         let unlisted = daemon
-            .file_issue(file(on("far"), &dir, "a red button"))
+            .draft_issue(draft(on("far"), &dir, "a red button"))
             .await;
         let unlisted = unlisted.unwrap().into_inner().message().await.unwrap_err();
         assert_eq!(unlisted.code(), Code::FailedPrecondition, "{unlisted:?}");
@@ -1826,27 +1783,33 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
         );
         assert!(!far.home.path().join("wrote").exists());
 
+        let relative = IssueRepositoriesRequest {
+            on: on("far"),
+            dir: "w".to_owned(),
+        };
+        let relative = daemon.issue_repositories(relative).await.unwrap_err();
+        assert_eq!(relative.code(), Code::InvalidArgument, "{relative:?}");
         let invalid =
             |status: Status| assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
         invalid(
             daemon
-                .file_issue(file(on("far"), Path::new("w"), "x"))
+                .draft_issue(draft(on("far"), Path::new("w"), "x"))
                 .await
                 .unwrap_err(),
         );
         invalid(
             daemon
-                .file_issue(file(on("far"), &dir, " "))
+                .draft_issue(draft(on("far"), &dir, " "))
                 .await
                 .unwrap_err(),
         );
-        let unnamed = FileIssueRequest {
+        let unnamed = DraftIssueRequest {
             repository: String::new(),
-            ..file(on("far"), &dir, "x")
+            ..draft(on("far"), &dir, "x")
         };
-        invalid(daemon.file_issue(unnamed).await.unwrap_err());
+        invalid(daemon.draft_issue(unnamed).await.unwrap_err());
         let nowhere = daemon
-            .file_issue(file(on("nowhere"), &dir, "x"))
+            .draft_issue(draft(on("nowhere"), &dir, "x"))
             .await
             .unwrap_err();
         assert_eq!(nowhere.code(), Code::FailedPrecondition, "{nowhere:?}");

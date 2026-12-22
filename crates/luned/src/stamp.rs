@@ -51,7 +51,7 @@ impl Stamp {
 }
 
 #[cfg(test)]
-pub(super) fn rewritten_with_its_old_times(path: &Path, bytes: &[u8]) {
+pub(crate) fn rewritten_with_its_old_times(path: &Path, bytes: &[u8]) {
     let before = fs::metadata(path).unwrap();
     assert_eq!(before.len(), u64::try_from(bytes.len()).unwrap());
     let changed = |meta: &Metadata| (meta.ctime(), meta.ctime_nsec());

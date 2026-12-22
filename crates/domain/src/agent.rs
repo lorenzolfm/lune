@@ -734,6 +734,11 @@ impl FlowHarness {
         self.harness().skip_permissions()
     }
 
+    #[must_use]
+    pub const fn allowed_for_overnight(self) -> bool {
+        matches!(self, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
+    }
+
     const fn is(self, other: FlowHarness) -> bool {
         self as u8 == other as u8
     }

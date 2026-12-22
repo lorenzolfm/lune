@@ -30,11 +30,13 @@ pub struct FlowRow {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub limit_resets_at: Option<SystemTime>,
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
     pub step_limits: Option<StepLimits>,
     pub landing: bool,
+    pub overnight: bool,
     pub since: Option<SystemTime>,
 }
 
@@ -113,6 +115,24 @@ impl FlowRow {
                     .ok_or_else(|| format!("flow since {secs}s is past what a clock reads"))?,
             ),
         };
+        let limit_resets_at = match &said.status {
+            Some(api::flow_summary::Status::Paused(paused)) => match paused.limit_resets_at_secs {
+                Some(secs) => {
+                    if !status.waits_for_limit() {
+                        return Err("only a limit-waiting flow carries a reset time".to_owned());
+                    }
+                    Some(
+                        SystemTime::UNIX_EPOCH
+                            .checked_add(std::time::Duration::from_secs(secs))
+                            .ok_or_else(|| {
+                                format!("flow limit reset {secs}s is past what a clock reads")
+                            })?,
+                    )
+                }
+                None => None,
+            },
+            _ => None,
+        };
         let row = FlowRow {
             harness: Harness::said(Some(said.harness)).ok(),
             harness_next: said
@@ -127,14 +147,17 @@ impl FlowRow {
             badge: said.badge.clone(),
             status,
             detail: said.detail.clone(),
+            limit_resets_at,
             active_view,
             resume_session,
             controls,
             step_limits,
             landing: said.landing,
+            overnight: said.overnight,
             since,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
+        assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
         Ok(row)
     }
 
@@ -166,6 +189,21 @@ impl FlowRow {
     #[must_use]
     pub fn has_control(&self, control: FlowControl) -> bool {
         self.controls.contains(&control)
+    }
+
+    #[must_use]
+    pub const fn allows_harness(&self, harness: FlowHarness) -> bool {
+        !self.overnight || harness.allowed_for_overnight()
+    }
+
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self.status, FlowStatus::Paused { .. })
+    }
+
+    #[must_use]
+    pub fn can_switch_active_harness(&self) -> bool {
+        !self.is_finished() && !self.is_paused()
     }
 
     #[must_use]
@@ -1446,6 +1484,7 @@ mod tests {
             effort: None,
             step_limits: None,
             landing: false,
+            overnight: false,
             since_secs: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
@@ -1515,6 +1554,7 @@ mod tests {
             reason: api::FlowPauseReason::DirtyTree.into(),
             taken_over: false,
             notice_dismissed: false,
+            limit_resets_at_secs: None,
         }));
         let row = FlowRow::of_api(&paused).unwrap();
         assert_eq!(row.status.pause_reason(), Some(PauseReason::DirtyTree));
@@ -1559,6 +1599,7 @@ mod tests {
             reason: api::FlowPauseReason::DirtyTree.into(),
             taken_over: true,
             notice_dismissed: false,
+            limit_resets_at_secs: None,
         }));
         let row = FlowRow::of_api(&paused_taken_over).unwrap();
         assert!(row.status.is_taken_over());
@@ -1586,6 +1627,7 @@ mod tests {
                 reason: api::FlowPauseReason::DirtyTree.into(),
                 taken_over: false,
                 notice_dismissed: true,
+                limit_resets_at_secs: None,
             }));
         assert!(FlowRow::of_api(&dismissed_with_dismiss).is_err());
 
@@ -1594,6 +1636,7 @@ mod tests {
             reason: api::FlowPauseReason::DirtyTree.into(),
             taken_over: false,
             notice_dismissed: true,
+            limit_resets_at_secs: None,
         }));
         let row = FlowRow::of_api(&paused_dismissed).unwrap();
         assert!(row.status.is_notice_dismissed());
@@ -1605,6 +1648,7 @@ mod tests {
             reason: api::FlowPauseReason::StepFailed.into(),
             taken_over: true,
             notice_dismissed: true,
+            limit_resets_at_secs: None,
         }));
         let structured_row = FlowRow::of_api(&structured).unwrap();
         assert_eq!(
@@ -1622,8 +1666,40 @@ mod tests {
                 reason: api::FlowPauseReason::Unspecified.into(),
                 taken_over: false,
                 notice_dismissed: false,
+                limit_resets_at_secs: None,
             }));
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
+
+        let mut limit_waiting = valid();
+        limit_waiting.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::AgentQuotaLimited.into(),
+            taken_over: false,
+            notice_dismissed: false,
+            limit_resets_at_secs: Some(1_700_000_000),
+        }));
+        let limit_row = FlowRow::of_api(&limit_waiting).unwrap();
+        assert_eq!(
+            limit_row.limit_resets_at,
+            Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        );
+
+        let mut limit_taken_over = valid();
+        limit_taken_over.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::AgentQuotaLimited.into(),
+            taken_over: true,
+            notice_dismissed: false,
+            limit_resets_at_secs: Some(1_700_000_000),
+        }));
+        assert!(FlowRow::of_api(&limit_taken_over).is_err());
+
+        let mut dirty_with_reset = valid();
+        dirty_with_reset.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: false,
+            limit_resets_at_secs: Some(1_700_000_000),
+        }));
+        assert!(FlowRow::of_api(&dirty_with_reset).is_err());
 
         let mut stopping_take_over = valid();
         stopping_take_over.status = Some(api::flow_summary::Status::StoppingTakeOver(()));
@@ -2030,5 +2106,57 @@ mod tests {
         summary.harness_next = Some(api::Harness::Unspecified.into());
         let unspecified = FlowRow::of_api(&summary).unwrap();
         assert_eq!(unspecified.harness_next, None);
+    }
+
+    #[test]
+    fn flow_row_maps_overnight_and_harness_eligibility() {
+        let mut summary = api::FlowSummary {
+            worktree: 10,
+            harness: api::Harness::ClaudeCode.into(),
+            flow_name: "pr".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            overnight: true,
+            ..api::FlowSummary::default()
+        };
+        let overnight = FlowRow::of_api(&summary).unwrap();
+        assert!(overnight.overnight);
+        assert!(overnight.can_switch_active_harness());
+        assert!(overnight.allows_harness(FlowHarness::ClaudeCode));
+        assert!(overnight.allows_harness(FlowHarness::Antigravity));
+        assert!(!overnight.allows_harness(FlowHarness::Pi));
+        assert!(!overnight.allows_harness(FlowHarness::Codex));
+
+        summary.overnight = false;
+        let regular = FlowRow::of_api(&summary).unwrap();
+        assert!(!regular.overnight);
+        for harness in FlowHarness::ALL {
+            assert!(regular.allows_harness(harness));
+        }
+
+        summary.status = Some(api::flow_summary::Status::Merged(()));
+        let finished = FlowRow::of_api(&summary).unwrap();
+        assert!(!finished.is_paused());
+        assert!(!finished.can_switch_active_harness());
+
+        for reason in [
+            api::FlowPauseReason::UserPaused,
+            api::FlowPauseReason::AgentQuotaLimited,
+            api::FlowPauseReason::GithubRateLimited,
+        ] {
+            summary.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: reason.into(),
+                taken_over: false,
+                notice_dismissed: false,
+                limit_resets_at_secs: None,
+            }));
+            let paused = FlowRow::of_api(&summary).unwrap();
+            assert!(paused.is_paused());
+            assert!(!paused.can_switch_active_harness());
+        }
     }
 }

@@ -238,7 +238,7 @@ pub enum Command {
         argv: Argv,
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
-    ShowShipLogs(Vec<WorktreeId>),
+    ShowShipLogs(BTreeSet<WorktreeId>),
     CanRemoveMergedWorktree {
         worktree: WorktreeId,
         folder: Dir,
@@ -870,11 +870,20 @@ pub fn start(
         agent_restart_wave,
         continue_workers: Arc::new(AtomicUsize::new(0)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+        ship_logs_wanted: BTreeSet::new(),
         trust,
+        mcp_runtime: McpRuntime::System,
+        mcp_artifacts: BTreeMap::new(),
     };
     let thread = thread::Builder::new().name("layouts".to_owned());
     thread.spawn(move || run(layouts, &commands, sweep))?;
     Ok(send)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpRuntime {
+    System,
+    Disabled,
 }
 
 struct Layouts {
@@ -913,7 +922,21 @@ struct Layouts {
     agent_restart_wave: Option<AgentRestartWave>,
     continue_workers: Arc<AtomicUsize>,
     closed_views: VecDeque<ClosedView>,
+    ship_logs_wanted: BTreeSet<WorktreeId>,
     trust: crate::trust::TrustStore,
+    mcp_runtime: McpRuntime,
+    mcp_artifacts: BTreeMap<TerminalViewId, std::path::PathBuf>,
+}
+
+impl Drop for Layouts {
+    fn drop(&mut self) {
+        let paths: Vec<std::path::PathBuf> = std::mem::take(&mut self.mcp_artifacts)
+            .into_values()
+            .collect();
+        for path in paths {
+            crate::mcp::remove_ephemeral_file(&path);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1735,6 +1758,7 @@ fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
         layouts.rehome_spotted();
         if swept.elapsed() >= sweep {
             layouts.sweep_runs_and_sleep();
+            layouts.reconcile_ship_logs();
             layouts.rehome_due();
             layouts.flushed();
             swept = Instant::now();
@@ -1948,13 +1972,9 @@ impl Layouts {
                 self.replace(replaces, opened, answer);
             }
             Command::ShowShipLogs(worktrees) => {
-                for worktree in worktrees {
-                    if let Err(why) = self.ship_log(worktree) {
-                        self.troubles.say(format!(
-                            "worktree {worktree} does not show its ship's log: {why}"
-                        ));
-                    }
-                }
+                assert!(worktrees.len() <= lune_domain::flows::FLOWS_MAX);
+                self.ship_logs_wanted = worktrees;
+                self.reconcile_ship_logs();
             }
             Command::CanRemoveMergedWorktree {
                 worktree,
@@ -2718,6 +2738,19 @@ impl Layouts {
         if let Some(removed) = self.known.remove(&terminal) {
             removed.close_hold();
         }
+        let still_held = self
+            .store
+            .projects()
+            .is_some_and(|projects| projects.holding_terminal(terminal.view()).is_some());
+        if !still_held {
+            self.cleanup_mcp_artifact(terminal);
+        }
+    }
+
+    fn cleanup_mcp_artifact(&mut self, terminal: TerminalViewId) {
+        if let Some(path) = self.mcp_artifacts.remove(&terminal) {
+            crate::mcp::remove_ephemeral_file(&path);
+        }
     }
 
     fn retain_known(&mut self, mut keep: impl FnMut(&TerminalViewId, &Known) -> bool) {
@@ -3077,9 +3110,13 @@ impl Layouts {
         &mut self,
         terminal: TerminalViewId,
         cwd: &Dir,
-        runs: RunsOwned,
+        mut runs: RunsOwned,
         inner: Size,
     ) -> Result<Pending<MakeCall, Opening>, String> {
+        if let Err(error) = self.inject_mcp(terminal, &mut runs) {
+            self.unopened(terminal);
+            return Err(error);
+        }
         let Some(call) = self.make(terminal, cwd.clone(), runs, inner) else {
             self.unopened(terminal);
             return Err(calls::UNCALLED.to_owned());
@@ -3088,6 +3125,116 @@ impl Layouts {
             call,
             then: Opening { terminal, inner },
         })
+    }
+
+    fn inject_mcp(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) -> Result<(), String> {
+        if self.mcp_runtime == McpRuntime::Disabled {
+            return Ok(());
+        }
+        let RunsOwned::Command { program, args, .. } = runs else {
+            return Ok(());
+        };
+        self.inject_mcp_into_args(terminal, program, args)
+    }
+
+    fn inject_mcp_into_args(
+        &mut self,
+        terminal: TerminalViewId,
+        program: &str,
+        args: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if self.mcp_runtime == McpRuntime::Disabled {
+            return Ok(());
+        }
+        let Some(harness) = crate::mcp::harness_from_program(program) else {
+            return Ok(());
+        };
+        if crate::mcp::should_skip_injection(harness, args) {
+            return Ok(());
+        }
+        let project = self.project_name_for(terminal);
+        let runtime_dir = crate::folder::find().map_err(|error| error.to_string())?;
+        let prepared = crate::mcp::prepare_for_launch(
+            harness,
+            project.as_deref(),
+            &runtime_dir,
+            terminal.view().get(),
+        )?;
+        if let Some(warning) = prepared.warning {
+            log::say(&warning);
+        }
+        if prepared.args.is_empty() {
+            assert!(prepared.artifact.is_none());
+            return Ok(());
+        }
+        lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
+        if let Some(artifact) = prepared.artifact
+            && let Some(previous) = self.mcp_artifacts.insert(terminal, artifact)
+        {
+            crate::mcp::remove_ephemeral_file(&previous);
+        }
+        Ok(())
+    }
+
+    fn refresh_mcp_for_resume(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) {
+        if self.mcp_runtime == McpRuntime::Disabled {
+            return;
+        }
+        let runtime_dir = match crate::folder::find() {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.troubles
+                    .say(format!("mcp runtime dir on resume of {terminal}: {error}"));
+                return;
+            }
+        };
+        match runs {
+            RunsOwned::Shell(_) => {}
+            RunsOwned::Command { program, args, .. } => {
+                if let Some(harness) = crate::mcp::harness_from_program(program) {
+                    let _ = crate::mcp::strip_ephemeral_mcp_args(harness, args, &runtime_dir);
+                }
+                if let Err(error) = self.inject_mcp_into_args(terminal, program, args) {
+                    self.troubles
+                        .say(format!("mcp on resume of {terminal}: {error}"));
+                }
+            }
+            RunsOwned::ResumeInShell { argv, .. } => {
+                let program = argv.program().to_owned();
+                let mut args = argv.args().to_vec();
+                let stripped = crate::mcp::harness_from_program(&program).is_some_and(|harness| {
+                    crate::mcp::strip_ephemeral_mcp_args(harness, &mut args, &runtime_dir)
+                });
+                let injected = match self.inject_mcp_into_args(terminal, &program, &mut args) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.troubles
+                            .say(format!("mcp on resume of {terminal}: {error}"));
+                        false
+                    }
+                };
+                if stripped || injected {
+                    let mut words = Vec::with_capacity(1 + args.len());
+                    words.push(program);
+                    words.extend(args);
+                    match ResumeArgv::parse(words) {
+                        Ok(updated) => *argv = updated,
+                        Err(error) => {
+                            self.cleanup_mcp_artifact(terminal);
+                            self.troubles
+                                .say(format!("mcp argv on resume of {terminal}: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn project_name_for(&self, terminal: TerminalViewId) -> Option<String> {
+        let projects = self.store.projects()?;
+        let (worktree, _) = projects.holding_terminal(terminal.view())?;
+        let (project, _) = projects.find(worktree.id())?;
+        Some(project.name().as_str().to_owned())
     }
 
     fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) -> Option<Dir> {
@@ -3182,6 +3329,7 @@ impl Layouts {
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
+        self.cleanup_mcp_artifact(terminal);
         match self.holding(terminal) {
             Holding::Held => {}
             Holding::Unheld => {
@@ -3860,6 +4008,16 @@ impl Layouts {
         self.restore_attempts.settled(log.view());
         self.make_log(log);
         Ok(log.view())
+    }
+
+    fn reconcile_ship_logs(&mut self) {
+        for worktree in self.ship_logs_wanted.clone() {
+            if let Err(why) = self.ship_log(worktree) {
+                self.troubles.say(format!(
+                    "worktree {worktree} does not show its ship's log: {why}"
+                ));
+            }
+        }
     }
 
     fn ship_log(&mut self, worktree: WorktreeId) -> Result<TerminalViewId, String> {
@@ -5569,7 +5727,7 @@ impl Layouts {
             }
         };
         let cwd = spawn_folder.clone();
-        let opened = match opened {
+        let mut opened = match opened {
             SavedOpen::Shell => RunsOwned::Shell(self.shell.clone()),
             SavedOpen::Root(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
@@ -5582,6 +5740,7 @@ impl Layouts {
                 argv,
             },
         };
+        self.refresh_mcp_for_resume(terminal, &mut opened);
         let forget_home = changed_folder || spawn_folder != *folder;
         let ran = (*runs != Runs::Shell).then_some(AftercareRan::Shell {
             folder: spawn_folder,
@@ -10800,7 +10959,10 @@ mod tests {
             agent_restart_wave: None,
             continue_workers: Arc::new(AtomicUsize::new(0)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+            ship_logs_wanted: BTreeSet::new(),
             trust: crate::trust::TrustStore::disabled(),
+            mcp_runtime: McpRuntime::Disabled,
+            mcp_artifacts: BTreeMap::new(),
         }
     }
 
@@ -10981,7 +11143,7 @@ mod tests {
         let worktree = prepare_ship(&mut layouts, spot);
         let log = lone_log(&layouts, worktree);
         assert!(layouts.awaiting.making.is_empty());
-        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
         log_made(&mut layouts, log, mux_key(1));
         log_runs(&mut layouts, mux_key(1), "_ship");
         assert!(!layouts.step_running(log.view()));
@@ -11032,7 +11194,7 @@ mod tests {
         let spot = Spot::in_clone(root, listed, Some(branch));
         let worktree = prepare_ship(&mut layouts, spot);
         let log = lone_log(&layouts, worktree);
-        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
         log_made(&mut layouts, log, mux_key(1));
         log_runs(&mut layouts, mux_key(1), "_step");
         let (beside, _opened) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
@@ -11051,10 +11213,60 @@ mod tests {
             Ok(crate::flows::Command::TerminalExited { view, .. }) if view == log.view()
         ));
 
-        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
         let layout = layouts.layout(worktree).unwrap();
         assert_eq!(layout.len(), 2);
         assert_ne!(layout.ship_log().unwrap().id(), log);
+    }
+
+    #[test]
+    fn closing_a_ship_log_restores_on_layouts_sweep_without_repeated_show_ship_logs() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        layouts.looked = true;
+        let root = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(scratch.path().join("topic")).unwrap();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(root, listed, Some(branch));
+        let worktree = prepare_ship(&mut layouts, spot);
+        let log = lone_log(&layouts, worktree);
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([worktree])));
+        assert_eq!(layouts.ship_logs_wanted, BTreeSet::from([worktree]));
+        log_made(&mut layouts, log, mux_key(1));
+        log_runs(&mut layouts, mux_key(1), "_step");
+        let (beside, _opened) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
+        log_made(&mut layouts, beside, mux_key(2));
+
+        let Ok(Closes::Later(closing)) = layouts.close(log.view()) else {
+            panic!("a log that runs closes once lune-mux closes it");
+        };
+        layouts.awaits_closed(closing.call, closing.then, Asker::Flow);
+        let (&call, _) = layouts.awaiting.closing.first_key_value().unwrap();
+        layouts.heard_answer(Answer::Closed(call, Ok(true)));
+        assert!(layouts.layout(worktree).unwrap().ship_log().is_none());
+
+        layouts.reconcile_ship_logs();
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 2);
+        let replacement = layout.ship_log().unwrap().id();
+        assert_ne!(replacement, log);
+
+        layouts.heard(Command::ShowShipLogs(BTreeSet::new()));
+        assert!(layouts.ship_logs_wanted.is_empty());
+        log_made(&mut layouts, replacement, mux_key(3));
+        log_runs(&mut layouts, mux_key(3), "_step");
+        let Ok(Closes::Later(closing)) = layouts.close(replacement.view()) else {
+            panic!("a running replacement log closes once lune-mux closes it");
+        };
+        layouts.awaits_closed(closing.call, closing.then, Asker::Flow);
+        let (&call, _) = layouts.awaiting.closing.first_key_value().unwrap();
+        layouts.heard_answer(Answer::Closed(call, Ok(true)));
+        assert!(layouts.layout(worktree).unwrap().ship_log().is_none());
+        layouts.reconcile_ship_logs();
+        assert!(layouts.layout(worktree).unwrap().ship_log().is_none());
     }
 
     #[test]
@@ -11083,7 +11295,7 @@ mod tests {
         log_ships(&mut layouts.store, &BTreeMap::from([(stepping, step)]));
         assert_eq!(lone_log(&layouts, stepping).view(), step);
 
-        layouts.heard(Command::ShowShipLogs(vec![idle, stepping]));
+        layouts.heard(Command::ShowShipLogs(BTreeSet::from([idle, stepping])));
         let layout = layouts.layout(idle).unwrap();
         assert_eq!(layout.len(), 2, "a view the user has open stays");
         assert_eq!(layout.last_focus(), Some(shell));

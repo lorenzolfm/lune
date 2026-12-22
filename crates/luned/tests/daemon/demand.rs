@@ -1238,6 +1238,55 @@ impl Daemon for StandIn {
         Err(Status::unimplemented(""))
     }
 
+    async fn create_automation(
+        &self,
+        _: Request<api::CreateAutomationRequest>,
+    ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in creates no automation"))
+    }
+
+    async fn list_automations(
+        &self,
+        _: Request<api::ListAutomationsRequest>,
+    ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no automations"))
+    }
+
+    async fn show_automation(
+        &self,
+        _: Request<api::ShowAutomationRequest>,
+    ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in shows no automation"))
+    }
+
+    async fn update_automation(
+        &self,
+        _: Request<api::UpdateAutomationRequest>,
+    ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in updates no automation"))
+    }
+
+    async fn remove_automation(
+        &self,
+        _: Request<api::RemoveAutomationRequest>,
+    ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+        Err(Status::unimplemented("a stand-in removes no automation"))
+    }
+
+    async fn run_automation_now(
+        &self,
+        _: Request<api::RunAutomationNowRequest>,
+    ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+        Err(Status::unimplemented("a stand-in runs no automation"))
+    }
+
+    async fn list_automation_runs(
+        &self,
+        _: Request<api::ListAutomationRunsRequest>,
+    ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no automation runs"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,

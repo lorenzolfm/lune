@@ -291,6 +291,7 @@ pub enum Shortcut {
     History,
     ReadAloud,
     ControlAloud(aloud::Control),
+    Dictate,
     Collapse,
     Swap,
     Grow,
@@ -388,6 +389,7 @@ actions! {
     FlowResumeWithHarness,
     FlowRetryStep,
     FlowRetryStepWithHarness,
+    FlowSwitchHarness,
     FlowSkipStep,
     FlowPause,
     FlowDismissNotice,
@@ -860,6 +862,12 @@ impl Action {
                 "Retry step with harness…",
                 &["rerun", "again", "switch", "agent", "flow"],
             ),
+            Action::FlowSwitchHarness => sub(
+                Domain::Ship,
+                'h',
+                "Switch harness…",
+                &["agent", "provider", "swap", "flow"],
+            ),
             Action::FlowSkipStep => {
                 sub(Domain::Ship, 's', "Skip step", &["bypass", "next", "flow"])
             }
@@ -867,7 +875,7 @@ impl Action {
                 Domain::Ship,
                 'z',
                 "Pause",
-                &["halt", "stop", "hold", "flow"],
+                &["halt", "stop", "hold", "cancel", "auto-resume", "flow"],
             ),
             Action::FlowDismissNotice => sub(
                 Domain::Ship,
@@ -1449,11 +1457,13 @@ impl Action {
                 PALETTE,
                 ChordScope::Anywhere,
             ),
-            Action::Dictate => scoped(
-                "Hold to dictate",
-                &["voice", "speech"],
+            Action::Dictate => sub_chord(
+                Domain::Voice,
+                'd',
                 dictation::KEY,
                 ChordScope::Unlocked,
+                "Dictate",
+                &["voice", "speech"],
             ),
         }
     }
@@ -1488,15 +1498,6 @@ impl Action {
             Action::FlowTakeOver => Some(FlowControl::TakeOver),
             Action::FlowDismissNotice => Some(FlowControl::DismissNotice),
             Action::FlowAbort => Some(FlowControl::Abort),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn flow_control_with_harness(self) -> Option<FlowControl> {
-        match self {
-            Action::FlowResumeWithHarness => Some(FlowControl::Resume),
-            Action::FlowRetryStepWithHarness => Some(FlowControl::RetryStep),
             _ => None,
         }
     }
@@ -1544,6 +1545,7 @@ impl Action {
             Action::ReadFaster => Some(Shortcut::ControlAloud(Control::Speed(Change::Faster))),
             Action::ReadSlower => Some(Shortcut::ControlAloud(Control::Speed(Change::Slower))),
             Action::NormalSpeed => Some(Shortcut::ControlAloud(Control::Speed(Change::Normal))),
+            Action::Dictate => Some(Shortcut::Dictate),
             Action::Collapse => Some(Shortcut::Collapse),
             Action::Swap => Some(Shortcut::Swap),
             Action::Grow => Some(Shortcut::Grow),

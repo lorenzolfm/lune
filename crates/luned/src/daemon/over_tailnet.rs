@@ -256,13 +256,8 @@ impl Daemon for OverTailnet {
 
     async fn file_issue(
         &self,
-        mut request: Request<FileIssueRequest>,
+        request: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
-        let req = request.get_mut();
-        req.dir = self
-            .served_dir("FileIssue", req.on.as_ref(), &req.dir)
-            .await?
-            .into();
         Daemon::file_issue(&*self.0, request).await
     }
 
@@ -439,6 +434,55 @@ impl Daemon for OverTailnet {
         _: Request<api::DumpTerminalRequest>,
     ) -> Result<Response<api::DumpTerminalResponse>, Status> {
         Err(unserved("DumpTerminal").into())
+    }
+
+    async fn create_automation(
+        &self,
+        _: Request<api::CreateAutomationRequest>,
+    ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+        Err(unserved("CreateAutomation").into())
+    }
+
+    async fn list_automations(
+        &self,
+        _: Request<api::ListAutomationsRequest>,
+    ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+        Err(unserved("ListAutomations").into())
+    }
+
+    async fn show_automation(
+        &self,
+        _: Request<api::ShowAutomationRequest>,
+    ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+        Err(unserved("ShowAutomation").into())
+    }
+
+    async fn update_automation(
+        &self,
+        _: Request<api::UpdateAutomationRequest>,
+    ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+        Err(unserved("UpdateAutomation").into())
+    }
+
+    async fn remove_automation(
+        &self,
+        _: Request<api::RemoveAutomationRequest>,
+    ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+        Err(unserved("RemoveAutomation").into())
+    }
+
+    async fn run_automation_now(
+        &self,
+        _: Request<api::RunAutomationNowRequest>,
+    ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+        Err(unserved("RunAutomationNow").into())
+    }
+
+    async fn list_automation_runs(
+        &self,
+        _: Request<api::ListAutomationRunsRequest>,
+    ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+        Err(unserved("ListAutomationRuns").into())
     }
 
     async fn list_work(
@@ -1066,6 +1110,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
@@ -1544,6 +1589,28 @@ mod tests {
                     watched.message()
                 );
             }
+            for request in [
+                api::FileIssueRequest::default(),
+                api::FileIssueRequest {
+                    on: Some(api::On {
+                        destination: "far".to_owned(),
+                    }),
+                    dir: "/unregistered".to_owned(),
+                    words: "bug".to_owned(),
+                    repository: "owner/repo".to_owned(),
+                    harness: None,
+                },
+            ] {
+                #[expect(deprecated, reason = "tests the retired FileIssue RPC")]
+                let filed = device.file_issue(request).await.unwrap_err();
+                assert_eq!(filed.code(), Code::Unimplemented);
+                assert!(
+                    filed.message().contains("DraftIssue")
+                        && filed.message().contains("CreateIssue"),
+                    "unexpected message: {}",
+                    filed.message()
+                );
+            }
             let watched_changes = device
                 .watch_changes(api::WatchChangesRequest {
                     after: None,
@@ -1855,6 +1922,48 @@ mod tests {
                 &self,
                 _: Request<api::ListSavedReviewsRequest>,
             ) -> Result<Response<api::ListSavedReviewsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn create_automation(
+                &self,
+                _: Request<api::CreateAutomationRequest>,
+            ) -> Result<Response<api::CreateAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_automations(
+                &self,
+                _: Request<api::ListAutomationsRequest>,
+            ) -> Result<Response<api::ListAutomationsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn show_automation(
+                &self,
+                _: Request<api::ShowAutomationRequest>,
+            ) -> Result<Response<api::ShowAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_automation(
+                &self,
+                _: Request<api::UpdateAutomationRequest>,
+            ) -> Result<Response<api::UpdateAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn remove_automation(
+                &self,
+                _: Request<api::RemoveAutomationRequest>,
+            ) -> Result<Response<api::RemoveAutomationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn run_automation_now(
+                &self,
+                _: Request<api::RunAutomationNowRequest>,
+            ) -> Result<Response<api::RunAutomationNowResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_automation_runs(
+                &self,
+                _: Request<api::ListAutomationRunsRequest>,
+            ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(
@@ -2224,6 +2333,7 @@ mod tests {
                     flows,
                     review_watch,
                     orchestrators,
+                    automations: mpsc::sync_channel(1).0,
                     talk: crate::talk::TalkHandle::disconnected(),
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
@@ -2402,6 +2512,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),
@@ -2681,6 +2792,7 @@ mod tests {
                     flows,
                     review_watch,
                     orchestrators,
+                    automations: mpsc::sync_channel(1).0,
                     talk: crate::talk::TalkHandle::disconnected(),
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
@@ -2778,18 +2890,6 @@ mod tests {
                     .code(),
                 Code::PermissionDenied
             );
-            assert_eq!(
-                device
-                    .file_issue(api::FileIssueRequest {
-                        on: None,
-                        dir: unreg_repo.clone(),
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap_err()
-                    .code(),
-                Code::PermissionDenied
-            );
 
             let local_repos = local_client
                 .issue_repositories(api::IssueRepositoriesRequest {
@@ -2880,19 +2980,6 @@ mod tests {
                     Code::PermissionDenied,
                     "rebase for {denied_dir}"
                 );
-                assert_eq!(
-                    device
-                        .file_issue(api::FileIssueRequest {
-                            on: None,
-                            dir: denied_dir.clone(),
-                            ..Default::default()
-                        })
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    Code::PermissionDenied,
-                    "file_issue for {denied_dir}"
-                );
             }
 
             let repos = device
@@ -2935,16 +3022,6 @@ mod tests {
                 .await;
             assert!(rebase.is_ok(), "rebase should pass guard: {rebase:?}");
 
-            let file_issue = device
-                .file_issue(api::FileIssueRequest {
-                    on: None,
-                    dir: reg_repo.clone(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(file_issue.code(), Code::InvalidArgument);
-
             core.send(Command::Projects {
                 projects: Err("projects unavailable".to_owned()),
                 revision: Revision::default(),
@@ -2973,8 +3050,7 @@ mod tests {
         use std::time::Duration;
 
         use crate::api::{
-            FileIssueRequest, IssueRepositoriesRequest, On, PruneRequest, PrunesRequest,
-            RebaseRequest,
+            IssueRepositoriesRequest, On, PruneRequest, PrunesRequest, RebaseRequest,
         };
         use crate::client::{Older, Within};
         use crate::core::{self, Command, Wakes};
@@ -3079,6 +3155,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),
@@ -3163,20 +3240,6 @@ mod tests {
                         .code(),
                     Code::PermissionDenied
                 );
-                assert_eq!(
-                    device
-                        .file_issue(FileIssueRequest {
-                            on: on_far(),
-                            dir: denied_dir.to_owned(),
-                            words: "bug".to_owned(),
-                            repository: "owner/repo".to_owned(),
-                            harness: None,
-                        })
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    Code::PermissionDenied
-                );
             }
             assert_eq!(
                 device
@@ -3224,18 +3287,8 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                device
-                    .file_issue(FileIssueRequest {
-                        on: on_far(),
-                        dir: allowed_dir.to_owned(),
-                        words: "bug".to_owned(),
-                        repository: "owner/repo".to_owned(),
-                        harness: None,
-                    })
-                    .await
-                    .unwrap();
             }
-            assert_eq!(calls.load(Ordering::SeqCst), 10);
+            assert_eq!(calls.load(Ordering::SeqCst), 8);
 
             device
                 .ask(api::AskRequest {
@@ -3246,7 +3299,7 @@ mod tests {
                 })
                 .await
                 .expect("a chat runs no tools, so it crosses the bridge");
-            assert_eq!(calls.load(Ordering::SeqCst), 11);
+            assert_eq!(calls.load(Ordering::SeqCst), 9);
 
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {
@@ -3349,6 +3402,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                automations: mpsc::sync_channel(1).0,
                 talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher: crate::git::Refresher::disconnected(),

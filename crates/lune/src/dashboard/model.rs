@@ -120,6 +120,7 @@ pub struct FlowLine {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub limit_resets_at: Option<SystemTime>,
     pub since: Option<SystemTime>,
     pub jump: Jump,
 }
@@ -205,6 +206,46 @@ pub enum Reach {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationLine {
+    pub id: String,
+    pub name: String,
+    pub project: String,
+    pub schedule_label: String,
+    pub timezone: String,
+    pub paused: bool,
+    pub next_run_at: Option<SystemTime>,
+    pub last_run_at: Option<SystemTime>,
+    pub last_run_status: api::AutomationRunStatus,
+    pub recent_statuses: Vec<api::AutomationRunStatus>,
+}
+
+impl AutomationLine {
+    fn of(summary: &api::AutomationSummary) -> AutomationLine {
+        AutomationLine {
+            id: sanitize_inline(&summary.id),
+            name: sanitize_inline(&summary.name),
+            project: sanitize_inline(&summary.project),
+            schedule_label: sanitize_inline(&summary.schedule_label),
+            timezone: sanitize_inline(&summary.timezone),
+            paused: summary.paused,
+            next_run_at: summary
+                .next_run_at
+                .and_then(|ts| SystemTime::try_from(ts).ok()),
+            last_run_at: summary
+                .last_run_at
+                .and_then(|ts| SystemTime::try_from(ts).ok()),
+            last_run_status: api::AutomationRunStatus::try_from(summary.last_run_status)
+                .unwrap_or(api::AutomationRunStatus::Unspecified),
+            recent_statuses: summary
+                .recent_statuses
+                .iter()
+                .filter_map(|&raw| api::AutomationRunStatus::try_from(raw).ok())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineWork {
     pub on: Machine,
     pub name: String,
@@ -214,6 +255,7 @@ pub struct MachineWork {
     pub pulls: Vec<PullLine>,
     pub reviews: Vec<ReviewLine>,
     pub asks: Vec<AskLine>,
+    pub automations: Vec<AutomationLine>,
 }
 
 impl MachineWork {
@@ -299,6 +341,7 @@ struct Held<'a> {
     pulls: &'a [api::PullRequest],
     watched: &'a [api::WatchedReview],
     needs: &'a [api::Need],
+    automations: &'a [api::AutomationSummary],
 }
 
 impl Work {
@@ -331,6 +374,7 @@ impl Work {
                 pulls: &host.pull_requests,
                 watched: &host.watched_reviews,
                 needs: &host.needs,
+                automations: &host.automations,
             },
             projected,
         )];
@@ -349,6 +393,7 @@ impl Work {
                 pulls: &[],
                 watched: &[],
                 needs: &[],
+                automations: &[],
             };
             let work = match &remote.reached {
                 Some(api::remote::Reached::Here(())) => continue,
@@ -358,6 +403,7 @@ impl Work {
                         pulls: &far.pull_requests,
                         watched: &far.watched_reviews,
                         needs: &far.needs,
+                        automations: &far.automations,
                     };
                     machine_work(&on, name, Reach::Reached, &held, projected)
                 }
@@ -477,6 +523,7 @@ fn machine_work(
     let asks = lune_protocol::needs::open(held.needs)
         .map(|(id, need)| AskLine::of(on, id, need, projects))
         .collect();
+    let automations = held.automations.iter().map(AutomationLine::of).collect();
     MachineWork {
         on: on.clone(),
         name,
@@ -486,6 +533,7 @@ fn machine_work(
         pulls,
         reviews,
         asks,
+        automations,
     }
 }
 
@@ -627,6 +675,7 @@ fn flow_line(
         badge: sanitize_inline(&flow.badge),
         status: flow.status,
         detail: flow.detail.as_deref().map(sanitize_inline),
+        limit_resets_at: flow.limit_resets_at,
         since: flow.since,
         jump,
     }
@@ -812,6 +861,7 @@ pub(super) struct NeedsItem<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum QuietFlowStatus {
     Running,
+    Waiting,
     Queued,
     Held,
     Paused,
@@ -881,12 +931,19 @@ pub(super) struct SummaryCounts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AutomationItem<'a> {
+    pub automation: &'a AutomationLine,
+    pub machine: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BoardView<'a> {
     pub wall: SystemTime,
     pub many_machines: bool,
     pub summary: SummaryCounts,
     pub needs: Vec<NeedsItem<'a>>,
     pub flows: Vec<FlowItem<'a>>,
+    pub automations: Vec<AutomationItem<'a>>,
     pub agents: Vec<AgentItem<'a>>,
     pub pulls: Vec<PullItem<'a>>,
     pub usage: UsageView,
@@ -898,6 +955,7 @@ impl<'a> BoardView<'a> {
         let many_machines = board.machines.len() > 1;
         let mut needs = Vec::new();
         let mut flows = Vec::new();
+        let mut automations = Vec::new();
         let mut agents = Vec::new();
         let mut pulls = Vec::new();
         let mut machines = Vec::with_capacity(board.machines.len());
@@ -997,7 +1055,7 @@ impl<'a> BoardView<'a> {
                         reason,
                         taken_over,
                         notice_dismissed: false,
-                    } => {
+                    } if flow.status.needs_you() => {
                         needs_flows += 1;
                         let detail = flow_detail(flow);
                         let short = if taken_over {
@@ -1072,6 +1130,13 @@ impl<'a> BoardView<'a> {
                         status: QuietFlowStatus::Running,
                         machine: machine_name,
                     }),
+                    FlowStatus::Paused { .. } if flow.status.waits_for_limit() => {
+                        flows.push(FlowItem {
+                            flow,
+                            status: QuietFlowStatus::Waiting,
+                            machine: machine_name,
+                        });
+                    }
                     FlowStatus::Queued => flows.push(FlowItem {
                         flow,
                         status: QuietFlowStatus::Queued,
@@ -1084,10 +1149,7 @@ impl<'a> BoardView<'a> {
                         status: QuietFlowStatus::Held,
                         machine: machine_name,
                     }),
-                    FlowStatus::Paused {
-                        notice_dismissed: true,
-                        ..
-                    } => flows.push(FlowItem {
+                    FlowStatus::Paused { .. } => flows.push(FlowItem {
                         flow,
                         status: QuietFlowStatus::Paused,
                         machine: machine_name,
@@ -1155,6 +1217,13 @@ impl<'a> BoardView<'a> {
                     machine: if many_machines { machine_name } else { "" },
                 });
             }
+
+            for automation in &machine.automations {
+                automations.push(AutomationItem {
+                    automation,
+                    machine: machine_name,
+                });
+            }
         }
 
         assert_eq!(
@@ -1192,6 +1261,25 @@ impl<'a> BoardView<'a> {
                 .then_with(|| left.flow.name.cmp(&right.flow.name))
                 .then_with(|| left.flow.place.project.cmp(&right.flow.place.project))
                 .then_with(|| left.flow.place.worktree.cmp(&right.flow.place.worktree))
+                .then_with(|| left.machine.cmp(right.machine))
+        });
+
+        automations.sort_by(|left, right| {
+            left.automation
+                .paused
+                .cmp(&right.automation.paused)
+                .then_with(|| {
+                    left.automation
+                        .next_run_at
+                        .is_none()
+                        .cmp(&right.automation.next_run_at.is_none())
+                })
+                .then_with(|| {
+                    left.automation
+                        .next_run_at
+                        .cmp(&right.automation.next_run_at)
+                })
+                .then_with(|| left.automation.name.cmp(&right.automation.name))
                 .then_with(|| left.machine.cmp(right.machine))
         });
 
@@ -1251,6 +1339,7 @@ impl<'a> BoardView<'a> {
             summary,
             needs,
             flows,
+            automations,
             agents,
             pulls,
             usage,
