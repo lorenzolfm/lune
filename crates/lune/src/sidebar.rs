@@ -40,7 +40,7 @@ use luned::accessibility::ToastTiming;
 #[cfg(test)]
 use luned::api::Status;
 #[cfg(test)]
-use luned::api::agent::Status as Reported;
+use luned::api::agent::ReportedStatus;
 use luned::api::remote::unreached::Stopped;
 use luned::api::remote::{self, Reached};
 use luned::api::{self, Agent, Host, Saying, UnreadFile};
@@ -4286,6 +4286,7 @@ pub struct SidebarState {
     told: told::Told<Topic>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
+    remote_reader: bool,
     hands_free: bool,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
@@ -5272,6 +5273,10 @@ impl Sidebar {
         self.edit_if(|state| state.aloud(shown))
     }
 
+    pub fn remote_reader(&mut self, remote: bool) {
+        self.edit_without_layout(|state| state.remote_reader = remote);
+    }
+
     pub fn hands_free(&mut self, on: bool) {
         self.edit_without_layout(|state| state.hands_free = on);
     }
@@ -5693,6 +5698,7 @@ impl SidebarState {
             told: told::Told::default(),
             image_going: None,
             aloud: None,
+            remote_reader: false,
             hands_free: false,
             making: BTreeMap::new(),
             making_here: None,
@@ -10060,16 +10066,18 @@ impl SidebarState {
     }
 
     fn open_menu(&mut self) -> Asked {
+        let context = self
+            .row_context()
+            .with_hands_free(self.hands_free)
+            .with_aloud_active(self.aloud.is_some() || self.remote_reader);
         if self.showing == Showing::Flows
             && let Some(order) = self.flows.lit().and_then(FlowItem::overnight).cloned()
         {
-            let context = self.row_context().with_hands_free(self.hands_free);
             let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
                 InteractiveMenu::overnight_order(number, context, order)
             });
             return Asked::Nothing;
         }
-        let context = self.row_context().with_hands_free(self.hands_free);
         self.open_menu_for(context);
         Asked::Nothing
     }
@@ -15933,12 +15941,21 @@ mod tests {
     }
 
     fn agent(session: &str, view: u32, status: Status, name: Option<&str>) -> Agent {
+        let reported_status = match status {
+            Status::Busy => Some(ReportedStatus::Working(())),
+            Status::Idle => Some(ReportedStatus::Idle(())),
+            Status::Stopped => Some(ReportedStatus::Stopped(())),
+            Status::Done => Some(ReportedStatus::Done(api::DoneStatus::default())),
+            Status::Waiting => Some(ReportedStatus::Blocked(api::BlockedStatus::default())),
+            Status::Error => Some(ReportedStatus::Error(api::ErrorStatus::default())),
+            Status::Shell => Some(ReportedStatus::Shell(())),
+            Status::Unspecified => None,
+        };
         Agent {
             pid: view,
             harness: Some(Harness::ClaudeCode.into()),
             session_id: Some(format!("id-{view}")),
             cwd: "/w/lune/main".to_owned(),
-            status: Some(Reported::KnownStatus(status.into())),
             status_since: Some(Timestamp {
                 seconds: 100,
                 nanos: 0,
@@ -15953,7 +15970,7 @@ mod tests {
             }),
             entrypoint: Some("cli".to_owned()),
             terminal: Some(in_named(session, view)),
-            waiting_for: None,
+            reported_status,
             topic: None,
             ..Agent::default()
         }
@@ -16095,6 +16112,7 @@ mod tests {
             github_budget: None,
             needs: Vec::new(),
             restart_notice: None,
+            automations: Vec::new(),
         }
     }
 
@@ -18413,7 +18431,7 @@ mod tests {
     fn a_word_an_agent_says_is_marked_in_the_one_column_a_mark_takes() {
         let words = ["compacting", "ßa", "日本", "\u{301}a"];
         let says = |view: u32, word: &str| Agent {
-            status: Some(Reported::OtherStatus(word.to_owned())),
+            reported_status: Some(ReportedStatus::OtherReportedStatus(word.to_owned())),
             ..agent("s", view, Status::Idle, Some("x"))
         };
         let mut sidebar = fresh();
@@ -22205,7 +22223,7 @@ mod tests {
             " v f  Voice: Read faster",
             " v l  Voice: Read slower",
             " v n  Voice: Normal reading speed",
-            " Alt r           Hold to dictate (Normal, Insert)",
+            " Alt r           Voice: Dictate (Normal, Insert)",
             " Ctrl u  Half-page up",
             " Ctrl d  Half-page down",
             " v       Visual select by character",
@@ -25913,6 +25931,7 @@ mod tests {
             watched_reviews: Vec::new(),
             needs: Vec::new(),
             restart_notice: None,
+            automations: Vec::new(),
         })
     }
 
@@ -27941,6 +27960,7 @@ mod tests {
         let _ = sidebar.aloud(Some(aloud::Shown::Reading {
             whose,
             text,
+            speed: aloud::Percent::parse("125").unwrap(),
             paused: false,
         }));
         let rows = marked(&mut sidebar);
@@ -27950,6 +27970,7 @@ mod tests {
             "what is read aloud marks no project's row: {rows:#?}"
         );
         assert!(rows[0].contains("nixos · the tests pass"), "{rows:#?}");
+        assert!(rows[0].contains("1.25x"), "{rows:#?}");
 
         let _ = sidebar.aloud(None);
         assert_eq!(marked(&mut sidebar), [""; 0]);
@@ -27962,6 +27983,7 @@ mod tests {
             Some(aloud::Shown::Reading {
                 whose,
                 text,
+                speed: aloud::Percent::NORMAL,
                 paused,
             })
         };
@@ -28026,6 +28048,7 @@ mod tests {
                 marked(aloud::Shown::Reading {
                     whose,
                     text,
+                    speed: aloud::Percent::NORMAL,
                     paused
                 }),
                 paused
@@ -28832,6 +28855,7 @@ mod tests {
         let _ = sidebar.aloud(Some(aloud::Shown::Reading {
             whose: aloud::Whose::Selection,
             text: "reading aloud".to_owned(),
+            speed: aloud::Percent::NORMAL,
             paused: false,
         }));
         let tall_stop = Position::new(tall.right() - 3, tall.bottom() - 3);
@@ -32760,11 +32784,11 @@ mod tests {
         let mut sidebar = fresh();
         let mut host = orchestrator_host();
         for (agent, status) in host.agents.iter_mut().zip([
-            Reported::KnownStatus(Status::Stopped.into()),
-            Reported::KnownStatus(Status::Done.into()),
-            Reported::OtherStatus("indexing".to_owned()),
+            ReportedStatus::Stopped(()),
+            ReportedStatus::Done(api::DoneStatus::default()),
+            ReportedStatus::OtherReportedStatus("indexing".to_owned()),
         ]) {
-            agent.status = Some(status);
+            agent.reported_status = Some(status);
         }
         sidebar.hear(host);
         sidebar.show_section(Showing::Orchestrators, test_wall());

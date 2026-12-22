@@ -2,9 +2,8 @@ pub mod config;
 pub mod push;
 pub mod queue;
 pub mod schedule;
-mod stamp;
 pub mod store;
-pub mod tz;
+pub use crate::tz;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -35,10 +34,10 @@ use crate::tasks;
 use crate::transcripts::{self, SessionId};
 use crate::watch::Troubles;
 
+use crate::stamp::Stamp;
 use config::CachedConfig;
 use push::{NoopTransport, PushDeduper, PushTransport};
 use schedule::{BriefFinish, BriefTrigger, Now, Scheduler};
-use stamp::Stamp;
 use store::{PreparedBrief, ProactiveStore, load_brief, save_brief};
 
 pub use schedule::AWAY;

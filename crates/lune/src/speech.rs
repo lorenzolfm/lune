@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::thread;
 
+use luned::accessibility::SpeechTiming as ConfiguredTiming;
 use luned::log;
 
 use crate::brief::Asking;
@@ -9,7 +10,7 @@ use crate::due::Due;
 use crate::host::{Event, Events, ToLoop};
 use crate::jobs;
 use crate::models::{self, Pin};
-use crate::voiced::{self, Ears, Echo, Ends, SpeechFile, Voiced};
+use crate::voiced::{self, Ears, Echo, Ends, SpeechFile, SpeechTiming, Voiced};
 
 const PINS: [Pin; 1] = [Pin {
     file: "parakeet-unified-en-0.6b-Q8_0.gguf",
@@ -51,6 +52,7 @@ pub struct Speech {
 struct Job {
     number: NonZeroU64,
     ends: Ends,
+    timing: SpeechTiming,
     events: ToLoop,
     stop: Receiver<()>,
     ended: Due<String>,
@@ -69,7 +71,13 @@ impl Speech {
         Speech { jobs, voiced, echo }
     }
 
-    pub fn listen(&mut self, number: NonZeroU64, ends: Ends, events: &Events) -> Listening {
+    pub fn listen(
+        &mut self,
+        number: NonZeroU64,
+        ends: Ends,
+        timing: ConfiguredTiming,
+        events: &Events,
+    ) -> Listening {
         let (listening, stop) = Listening::new();
         let ended = Due::new(events, move |ended| Event::Spoken {
             number,
@@ -78,6 +86,7 @@ impl Speech {
         let job = Job {
             number,
             ends,
+            timing: voiced::speech_timing(timing),
             events: events.to_loop(),
             stop,
             ended,
@@ -118,6 +127,7 @@ fn listen(voiced: Voiced, echo: &Echo, ears: &mut Option<Ears>, job: Job) {
     let Job {
         number,
         ends,
+        timing,
         events,
         stop,
         ended,
@@ -127,10 +137,10 @@ fn listen(voiced: Voiced, echo: &Echo, ears: &mut Option<Ears>, job: Job) {
         let _ = events.send(Event::Spoken { number, spoken });
     };
     let heard = match ears {
-        Some(ears) => ears.hear(&stop, ends, &said),
+        Some(ears) => ears.hear(&stop, ends, timing, &said),
         None => PINS[0].path().and_then(SpeechFile::new).and_then(|model| {
             ears.insert(voiced::ears(voiced, model, echo.clone()))
-                .hear(&stop, ends, &said)
+                .hear(&stop, ends, timing, &said)
         }),
     };
     ended.pay(heard);

@@ -1834,18 +1834,34 @@ mod tests {
     }
 
     fn agent(pid: u32, status: api::Status, since: i64, terminal: Option<u32>) -> api::Agent {
+        let reported_status = match status {
+            api::Status::Busy => Some(api::agent::ReportedStatus::Working(())),
+            api::Status::Idle => Some(api::agent::ReportedStatus::Idle(())),
+            api::Status::Stopped => Some(api::agent::ReportedStatus::Stopped(())),
+            api::Status::Done => Some(api::agent::ReportedStatus::Done(api::DoneStatus {
+                message: None,
+            })),
+            api::Status::Waiting => Some(api::agent::ReportedStatus::Blocked(api::BlockedStatus {
+                reason: Some(api::blocked_status::Reason::Known(
+                    api::WaitingFor::PermissionPrompt.into(),
+                )),
+                message: None,
+            })),
+            api::Status::Error => Some(api::agent::ReportedStatus::Error(api::ErrorStatus {
+                message: None,
+            })),
+            api::Status::Shell => Some(api::agent::ReportedStatus::Shell(())),
+            api::Status::Unspecified => None,
+        };
         api::Agent {
             pid,
             cwd: format!("/w/lune/agent-{pid}"),
-            status: Some(api::agent::Status::KnownStatus(status.into())),
             status_since: Some(Timestamp {
                 seconds: since,
                 nanos: 0,
             }),
             terminal: terminal.map(key),
-            waiting_for: (status == api::Status::Waiting).then_some(
-                api::agent::WaitingFor::KnownWaitingFor(api::WaitingFor::PermissionPrompt.into()),
-            ),
+            reported_status,
             ..api::Agent::default()
         }
     }

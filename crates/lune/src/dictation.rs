@@ -126,6 +126,12 @@ pub enum Stopping {
     Sends,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    HoldOrTap,
+    Toggle,
+}
+
 #[derive(Debug)]
 struct Hearing {
     key: Key,
@@ -169,13 +175,12 @@ impl Dictation {
         listening: Listening,
         skills: Skills,
         stopping: Stopping,
-        releases: bool,
+        trigger: Trigger,
         now: Instant,
     ) -> Self {
-        let key = if releases {
-            Key::Down(now)
-        } else {
-            Key::Tapped
+        let key = match trigger {
+            Trigger::HoldOrTap => Key::Down(now),
+            Trigger::Toggle => Key::Tapped,
         };
         let hearing = Hearing {
             key,
@@ -620,8 +625,13 @@ mod tests {
         at: Instant,
     ) -> (Dictation, Receiver<()>) {
         let (listening, stop) = Listening::new();
+        let trigger = if releases {
+            Trigger::HoldOrTap
+        } else {
+            Trigger::Toggle
+        };
         (
-            Dictation::hearing(NonZeroU64::MIN, listening, skills, stopping, releases, at),
+            Dictation::hearing(NonZeroU64::MIN, listening, skills, stopping, trigger, at),
             stop,
         )
     }
@@ -1165,6 +1175,35 @@ mod tests {
         assert_eq!(
             dictation.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), at),
             Keyed::Close
+        );
+    }
+
+    #[test]
+    fn toggle_mode_ignores_late_release_and_shows_explicit_toggle_hints() {
+        let at = Instant::now();
+        let (listening, stop) = Listening::new();
+        let mut dictation = Dictation::hearing(
+            NonZeroU64::MIN,
+            listening,
+            Skills::Found(Vec::new()),
+            Stopping::Writes,
+            Trigger::Toggle,
+            at,
+        );
+        dictation.spoken(Spoken::Listening, at);
+        assert_eq!(
+            dictation.key(&alt_r(KeyEventKind::Release), at + TAP + TAP),
+            Keyed::Nothing
+        );
+        assert!(stop.try_recv().is_err());
+        let lines = shown(&dictation, 70, 9, at);
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("<Alt r> - Write")
+                    && line.contains("<ENTER> - Write and send")
+                    && line.contains("<ESC> - Cancel")
+            }),
+            "{lines:?}"
         );
     }
 }

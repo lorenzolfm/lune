@@ -340,6 +340,10 @@ impl v1::Name {
 mod tests {
     use super::v1::{Agent, Status, StatusRung, agent::Status as Reported};
 
+    #[expect(
+        deprecated,
+        reason = "tests legacy status fallback for older PROTOCOL = 1 daemons"
+    )]
     fn with_status(status: Status, rung: Option<StatusRung>) -> Agent {
         Agent {
             status: Some(Reported::KnownStatus(status.into())),

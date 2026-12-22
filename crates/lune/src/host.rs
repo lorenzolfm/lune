@@ -3538,6 +3538,8 @@ pub struct App {
     left_insert: Option<LeftInsert>,
     esc_again: luned::accessibility::EscAgainPolicy,
     motion: Motion,
+    dictation_mode: luned::accessibility::DictationMode,
+    speech_timing: luned::accessibility::SpeechTiming,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -6091,6 +6093,8 @@ impl App {
             left_insert: None,
             esc_again: luned::accessibility::EscAgainPolicy::DEFAULT,
             motion: Motion::Full,
+            dictation_mode: luned::accessibility::DictationMode::Auto,
+            speech_timing: luned::accessibility::SpeechTiming::DEFAULT,
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -8592,6 +8596,8 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
+        self.sidebar
+            .remote_reader(matches!(self.desktop.reader(), Reader::Another(_)));
         self.sidebar.aloud(self.aloud_shown())
     }
 
@@ -9978,7 +9984,8 @@ impl App {
         }
     }
 
-    fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
+    fn run_shortcut(&mut self, shortcut: Shortcut, now: Moment) {
+        let wall = now.system;
         match shortcut {
             Shortcut::Revive => self.revive_view(),
             Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
@@ -9990,6 +9997,14 @@ impl App {
             }
             Shortcut::ControlAloud(control) => {
                 let _ = self.control_aloud(control);
+            }
+            Shortcut::Dictate => {
+                if !self.dictate_toggle(now) {
+                    self.sidebar.notify(
+                        Level::Info,
+                        "focus an unlocked terminal to dictate".to_owned(),
+                    );
+                }
             }
             Shortcut::Collapse => self.toggle_collapse(wall),
             Shortcut::Swap => self.swap_focus(wall),
@@ -10044,7 +10059,9 @@ impl App {
             .map_or(menu::PaneLayout::Single, Viewed::pane_layout);
         context
             .with_hands_free(self.hands_free.talk.on())
+            .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
+            .with_aloud_active(self.aloud_active())
     }
 
     fn palette(&self) -> Palette {
@@ -10858,6 +10875,8 @@ impl App {
         let config = setting.config();
         self.esc_again = config.esc_again;
         self.motion = Motion::of_reduced(config.reduced_motion);
+        self.dictation_mode = config.dictation_mode;
+        self.speech_timing = config.speech_timing;
         self.sidebar.set_toast_timing(config.toast_timing);
         if let Some(why) = setting.warning() {
             self.sidebar.notify(Level::Warn, why.to_owned());
@@ -11273,7 +11292,7 @@ impl App {
             Hit::Menu(..) => {}
             Hit::Aloud(button) => {
                 if let Some(aloud) = &mut self.aloud {
-                    aloud.press(button);
+                    let _ = aloud.press(button);
                 }
             }
         }
@@ -11839,7 +11858,7 @@ impl App {
                 self.queue_effect(Effect::Checks { menu, on, page });
             }
             Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),
-            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
+            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, now),
             Asked::Brief(brief) => {
                 let number = self.next_brief();
                 let harness = self.sidebar.kept_harness();
@@ -13897,7 +13916,7 @@ impl App {
             }
             Picked::Shortcut(shortcut) => {
                 self.give(self.pane.side(), None, wall);
-                self.run_shortcut(shortcut, wall);
+                self.run_shortcut(shortcut, now);
             }
             Picked::Menu {
                 context,
@@ -14061,19 +14080,20 @@ impl App {
         self.queue_effect(Effect::InspectReviewPost(inspecting));
     }
 
+    fn has_session_dictation_target(&self) -> bool {
+        matches!(
+            self.pane.side(),
+            SplitSide::Session(_) | SplitSide::Collapsed(_)
+        ) && self.overlay() == PanelOverlay::None
+            && self.right_insert_target().is_some()
+            && !self.is_focused_view_locked()
+    }
+
     fn take_dictation_target(&mut self) -> Option<Where> {
-        let waiting_on_session = self.overlay() == PanelOverlay::None
-            && matches!(
-                (self.holder(), self.pane.side()),
-                (
-                    Holder::Sidebar(Holding::Afloat),
-                    SplitSide::Session(_) | SplitSide::Collapsed(_)
-                )
-            )
+        let waiting_on_session = matches!(self.holder(), Holder::Sidebar(Holding::Afloat))
             && self.sidebar.floating_waits();
         let on_session = (matches!(self.holder(), Holder::Terminal(_)) || waiting_on_session)
-            && self.right_insert_target().is_some()
-            && !self.is_focused_view_locked();
+            && self.has_session_dictation_target();
         match self.over.take() {
             None if on_session => {
                 if waiting_on_session {
@@ -14105,7 +14125,23 @@ impl App {
         }
     }
 
+    fn dictation_trigger(&self) -> dictation::Trigger {
+        if self.releases && self.dictation_mode == luned::accessibility::DictationMode::Auto {
+            dictation::Trigger::HoldOrTap
+        } else {
+            dictation::Trigger::Toggle
+        }
+    }
+
     fn dictate(&mut self, now: Moment) -> bool {
+        self.dictate_with_trigger(now, self.dictation_trigger())
+    }
+
+    fn dictate_toggle(&mut self, now: Moment) -> bool {
+        self.dictate_with_trigger(now, dictation::Trigger::Toggle)
+    }
+
+    fn dictate_with_trigger(&mut self, now: Moment, trigger: dictation::Trigger) -> bool {
         let Some(under) = self.take_dictation_target() else {
             return false;
         };
@@ -14133,15 +14169,13 @@ impl App {
                 let speech = self
                     .speech
                     .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
-                let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
-                Dictation::hearing(
+                let listening = speech.listen(
                     number,
-                    listening,
-                    skills,
-                    stopping,
-                    self.releases,
-                    now.steady,
-                )
+                    voiced::Ends::Asked,
+                    self.speech_timing,
+                    &self.events,
+                );
+                Dictation::hearing(number, listening, skills, stopping, trigger, now.steady)
             }
             Ok(voiced) => {
                 if let Some(fetch) = &mut self.fetching {
@@ -14208,6 +14242,11 @@ impl App {
 
     fn aloud_shown(&self) -> Option<aloud::Shown> {
         self.aloud.as_ref().and_then(Aloud::shown)
+    }
+
+    fn aloud_active(&self) -> bool {
+        self.aloud.as_ref().is_some_and(Aloud::active)
+            || matches!(self.desktop.reader(), Reader::Another(_))
     }
 
     fn nameable(&self, number: NonZeroU64, under: &Where) -> Skills {
@@ -14343,33 +14382,62 @@ impl App {
     fn control_reader(&mut self, voiced: Voiced, control: Control, from: Option<u64>) -> bool {
         let aloud = self.aloud(voiced);
         match control {
-            Control::Toggle => aloud.toggle(),
-            Control::Stop => aloud.press(aloud::Button::Stop),
-            Control::Speed(change) => {
-                let percent = aloud.speed.change(change);
-                let saved = self.state_folder.as_ref().map_or_else(
-                    || Err(state::Unset.to_string()),
-                    |folder| percent.keep(folder),
-                );
+            Control::Hush => {
+                let _ = aloud.press(aloud::Button::Stop);
+            }
+            Control::Toggle | Control::Stop => {
+                let changed = if control == Control::Toggle {
+                    aloud.toggle()
+                } else {
+                    aloud.press(aloud::Button::Stop)
+                };
+                if changed {
+                    return false;
+                }
                 if let Some(from) = from {
-                    let reply = match saved {
-                        Ok(()) => peers::FromVoiceHolder::Speed(percent),
-                        Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
-                    };
-                    self.desktop.voice_reply(from, reply);
-                }
-                if let Err(why) = saved {
-                    self.sidebar.notify(
-                        Level::Warn,
-                        format!("{}, could not save: {why}", percent.notice()),
-                    );
-                    return true;
-                }
-                if from.is_none() {
-                    self.sidebar.notify(Level::Info, percent.notice());
+                    self.desktop
+                        .voice_reply(from, peers::FromVoiceHolder::NothingPlaying);
+                } else {
+                    self.sidebar
+                        .notify(Level::Info, aloud::NothingPlaying.to_string());
                     return true;
                 }
             }
+            Control::Speed(change) => match aloud.speed.change(change) {
+                aloud::Changed::To(percent) => {
+                    let saved = self.state_folder.as_ref().map_or_else(
+                        || Err(state::Unset.to_string()),
+                        |folder| percent.keep(folder),
+                    );
+                    if let Some(from) = from {
+                        let reply = match saved {
+                            Ok(()) => peers::FromVoiceHolder::Speed(percent),
+                            Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
+                        };
+                        self.desktop.voice_reply(from, reply);
+                    }
+                    if let Err(why) = saved {
+                        self.sidebar.notify(
+                            Level::Warn,
+                            format!("{}, could not save: {why}", percent.notice()),
+                        );
+                        return true;
+                    }
+                    if from.is_none() {
+                        self.sidebar.notify(Level::Info, percent.notice());
+                        return true;
+                    }
+                }
+                aloud::Changed::AtBound(bound) => {
+                    if let Some(from) = from {
+                        self.desktop
+                            .voice_reply(from, peers::FromVoiceHolder::SpeedBound(bound));
+                    } else {
+                        self.sidebar.notify(Level::Info, bound.notice());
+                        return true;
+                    }
+                }
+            },
         }
         false
     }
@@ -14380,10 +14448,10 @@ impl App {
                 if let Some(aloud) = &mut self.aloud
                     && aloud.shown().is_some()
                 {
-                    aloud.press(aloud::Button::Stop);
+                    let _ = aloud.press(aloud::Button::Stop);
                 }
             }
-            Reader::Another(holder) => holder.control(Control::Stop),
+            Reader::Another(holder) => holder.control(Control::Hush),
             Reader::Nobody(_) => {}
         }
     }
@@ -14708,7 +14776,7 @@ impl App {
         } else {
             voiced::Ends::Paused
         };
-        let listening = speech.listen(number, ends, &self.events);
+        let listening = speech.listen(number, ends, self.speech_timing, &self.events);
         Some(Ear {
             number,
             mic,
@@ -16939,7 +17007,7 @@ mod tests {
     }
 
     fn busy_host(views: u32, topic: &str) -> Host {
-        use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=views)
             .map(|id| api::Terminal {
@@ -16977,7 +17045,7 @@ mod tests {
             pid: views,
             harness: Some(Harness::ClaudeCode.into()),
             cwd: "/w/lune".to_owned(),
-            status: Some(Reported::KnownStatus(Status::Busy.into())),
+            reported_status: Some(ReportedStatus::Working(())),
             status_since: None,
             terminal: Some(api::TerminalKey { id: views, made_at }),
             topic: Some(topic.to_owned()),
@@ -17339,7 +17407,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            true,
+            dictation::Trigger::HoldOrTap,
             now.steady,
         );
         app.over = Some(Over::Dictation(dictation, Where::Session(None)));
@@ -19845,7 +19913,7 @@ mod tests {
 
     #[test]
     fn a_worktree_view_s_titles_follow_its_agy_agent_from_auto_title_to_live_topics() {
-        use luned::api::{self, Harness, NameSource, Status, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, NameSource, agent::ReportedStatus, projects};
 
         let (mut terminal, written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
@@ -19897,7 +19965,7 @@ mod tests {
                 pid: 42,
                 harness: Some(Harness::Antigravity.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(Status::Idle.into())),
+                reported_status: Some(ReportedStatus::Idle(())),
                 terminal: Some(api::TerminalKey { id: 1, made_at }),
                 name: Some(api::Name {
                     text: "Initial agy title".to_owned(),
@@ -20674,7 +20742,7 @@ mod tests {
             listening,
             Skills::Found(Vec::new()),
             dictation::Stopping::Writes,
-            false,
+            dictation::Trigger::Toggle,
             now.steady,
         );
         app.give(
@@ -26945,7 +27013,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 30,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: talk.to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            reported_status: Some(api::agent::ReportedStatus::Idle(())),
             terminal: Some(api::TerminalKey { id: 30, made_at }),
             topic: Some("the morning brief".to_owned()),
             telemetry: Some(api::AgentTelemetry {
@@ -27343,6 +27411,140 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let mut reply = String::new();
         peer.read_to_string(&mut reply).unwrap();
         assert_eq!(reply, "speed-unsaved 125\n");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn idle_controls_and_speed_bounds_report_notices_while_hush_stays_quiet() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        assert!(!app.context().aloud_active());
+
+        app.hush();
+        assert_eq!(app.sidebar.notices().newest(), None);
+
+        assert!(app.control_aloud(Control::Toggle));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+        assert!(app.control_aloud(Control::Stop));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("nothing is reading aloud")
+        );
+
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 0.75x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Slower)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at minimum (0.75x)")
+        );
+
+        app.state_folder = Some(state::Folder::at(state.path().to_owned()));
+        for _ in 0..5 {
+            assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        }
+        assert_eq!(app.sidebar.notices().newest(), Some("Reading speed 2x"));
+        app.state_folder = None;
+        assert!(app.control_aloud(Control::Speed(aloud::Change::Faster)));
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("Reading speed already at maximum (2x)")
+        );
+
+        let _quiet = app.aloud.as_mut().unwrap().test_reading();
+        assert!(app.context().aloud_active());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_hears_idle_control_and_speed_bound_replies() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        let (holder, mut peer) = UnixStream::pair().unwrap();
+        let voiced = voiced::VOICE.unwrap();
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peer(
+                voiced,
+                1,
+                peers::VoicePeered::Came(holder),
+            )),
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Hush,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Toggle,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Stop,
+            },
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        app.state_folder = None;
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Slower),
+            },
+            now,
+        );
+        assert_eq!(app.sidebar.notices().newest(), None);
+        drop(app);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).unwrap();
+        assert_eq!(
+            reply,
+            "nothing-playing\nnothing-playing\nspeed 75\nspeed-bound 75\n"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_window_keeps_aloud_active_for_remote_voice_controls() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, _holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        assert!(matches!(app.desktop.reader(), Reader::Another(_)));
+        assert!(app.context().aloud_active());
     }
 
     #[cfg(feature = "voice")]
@@ -28007,7 +28209,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -28055,7 +28257,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                         peers.heard(number, peered);
                     }
                     Event::ControlAloud {
-                        control: Control::Stop,
+                        control: Control::Hush,
                         ..
                     } => stopped = true,
                     _ => {}
@@ -28183,7 +28385,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
             pid: 7,
             harness: Some(api::Harness::ClaudeCode.into()),
             cwd: "/w/lune-issue-7".to_owned(),
-            status: Some(api::agent::Status::KnownStatus(api::Status::Waiting.into())),
+            reported_status: Some(api::agent::ReportedStatus::Blocked(
+                api::BlockedStatus::default(),
+            )),
             terminal: Some(api::TerminalKey { id: 3, made_at }),
             topic: Some("asks first".to_owned()),
             ..api::Agent::default()
@@ -33472,6 +33676,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 )),
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
@@ -33500,6 +33705,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 esc_again: luned::accessibility::EscAgainPolicy::Unlimited,
                 toast_timing: luned::accessibility::ToastTiming::DEFAULT,
                 reduced_motion: false,
+                ..luned::accessibility::AccessibilityConfig::default()
             },
         ));
         app.give(SplitSide::Session(ViewMode::Insert), None, too_late.system);
@@ -33513,6 +33719,87 @@ diff --git a/src/lib.rs b/src/lib.rs
             vec![esc],
             "unlimited esc_again forwards Escape after 30 s"
         );
+    }
+
+    #[test]
+    fn accessibility_applies_dictation_mode_and_speech_timing() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        app.releases = true;
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Auto
+        );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::HoldOrTap);
+        assert_eq!(
+            app.speech_timing,
+            luned::accessibility::SpeechTiming::DEFAULT
+        );
+
+        let timing = luned::accessibility::SpeechTiming::DEFAULT
+            .with_pause_ms(Some(15_000))
+            .expect("15s pause is valid")
+            .with_unspoken_s(None)
+            .expect("unlimited unspoken is valid")
+            .with_max_turn_s(Some(3_000))
+            .expect("50m max turn is valid");
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                dictation_mode: luned::accessibility::DictationMode::Toggle,
+                speech_timing: timing,
+                ..luned::accessibility::AccessibilityConfig::default()
+            },
+        ));
+        assert_eq!(
+            app.dictation_mode,
+            luned::accessibility::DictationMode::Toggle
+        );
+        assert_eq!(app.dictation_trigger(), dictation::Trigger::Toggle);
+        assert_eq!(app.speech_timing, timing);
+
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11), (2, 12)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while sidebar has focus"
+        );
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(app.over.is_none());
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("focus an unlocked terminal to dictate")
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert!(
+            app.context().fits(crate::actions::Action::Dictate),
+            "dictate is offered on an unlocked terminal"
+        );
+
+        let locked = app.focused_terminal_view().expect("focused terminal");
+        assert_eq!(app.locked.try_lock(locked.clone()), LockOutcome::Locked);
+        assert!(
+            !app.context().fits(crate::actions::Action::Dictate),
+            "dictate is hidden while focused terminal is locked"
+        );
+        assert!(app.locked.unlock(&locked));
+
+        app.run_shortcut(Shortcut::Dictate, now);
+        assert!(matches!(app.over, Some(Over::Dictation(..))));
     }
 
     #[test]
@@ -33671,7 +33958,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             assert_eq!(app.window_move(), WindowMove::Idle);
         }
 
-        app.run_shortcut(Shortcut::Swap, now.system);
+        app.run_shortcut(Shortcut::Swap, now);
         assert!(
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
@@ -33957,7 +34244,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         status: luned::api::Status,
         duplicate_topics: bool,
     ) -> Host {
-        use luned::api::{self, Harness, agent::Status as Reported, projects};
+        use luned::api::{self, Harness, Status, agent::ReportedStatus, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
             .map(|id| api::Terminal {
@@ -33991,12 +34278,22 @@ diff --git a/src/lib.rs b/src/lib.rs
             projects: vec![project],
             version: None,
         };
+        let reported_status = match status {
+            Status::Busy => Some(ReportedStatus::Working(())),
+            Status::Idle => Some(ReportedStatus::Idle(())),
+            Status::Stopped => Some(ReportedStatus::Stopped(())),
+            Status::Done => Some(ReportedStatus::Done(api::DoneStatus::default())),
+            Status::Waiting => Some(ReportedStatus::Blocked(api::BlockedStatus::default())),
+            Status::Error => Some(ReportedStatus::Error(api::ErrorStatus::default())),
+            Status::Shell => Some(ReportedStatus::Shell(())),
+            Status::Unspecified => None,
+        };
         let agents = (1..=agent_count)
             .map(|id| api::Agent {
                 pid: id,
                 harness: Some(Harness::ClaudeCode.into()),
                 cwd: "/w/lune".to_owned(),
-                status: Some(Reported::KnownStatus(status.into())),
+                reported_status: reported_status.clone(),
                 status_since: None,
                 terminal: Some(api::TerminalKey { id, made_at }),
                 topic: Some(if duplicate_topics {
@@ -34779,7 +35076,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::WidenSidebar, now.system);
+        app.run_shortcut(Shortcut::WidenSidebar, now);
         assert_eq!(app.width.columns(), initial + crate::width::STEP);
         assert!(
             app.take_effects()
@@ -34787,7 +35084,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::KeepWidth))
         );
 
-        app.run_shortcut(Shortcut::NarrowSidebar, now.system);
+        app.run_shortcut(Shortcut::NarrowSidebar, now);
         assert_eq!(app.width.columns(), initial);
         assert!(
             app.take_effects()

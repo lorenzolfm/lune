@@ -2245,7 +2245,9 @@ pub struct Context {
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
     hands_free: bool,
+    can_dictate: bool,
     pane_layout: PaneLayout,
+    aloud_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2529,7 +2531,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2542,7 +2546,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2563,7 +2569,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2586,7 +2594,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2611,7 +2621,9 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
@@ -2636,13 +2648,21 @@ impl Context {
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
             hands_free: false,
+            can_dictate: false,
             pane_layout: PaneLayout::Single,
+            aloud_active: false,
         }
     }
 
     #[must_use]
     pub fn with_hands_free(mut self, hands_free: bool) -> Context {
         self.hands_free = hands_free;
+        self
+    }
+
+    #[must_use]
+    pub fn with_dictation_target(mut self, can_dictate: bool) -> Context {
+        self.can_dictate = can_dictate;
         self
     }
 
@@ -2656,6 +2676,18 @@ impl Context {
     #[must_use]
     pub fn hands_free(&self) -> bool {
         self.hands_free
+    }
+
+    #[must_use]
+    pub fn with_aloud_active(mut self, aloud_active: bool) -> Context {
+        self.aloud_active = aloud_active;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn aloud_active(&self) -> bool {
+        self.aloud_active
     }
 
     #[must_use]
@@ -3175,12 +3207,19 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud
-            | Action::PauseAloud
-            | Action::StopAloud
-            | Action::ReadFaster
-            | Action::ReadSlower
-            | Action::NormalSpeed => {
+            Action::ReadAloud | Action::ReadFaster | Action::ReadSlower | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
+            Action::PauseAloud | Action::StopAloud => {
+                if !self.aloud_active {
+                    return None;
+                }
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
+            Action::Dictate => {
+                if !self.can_dictate {
+                    return None;
+                }
                 Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
             }
             Action::ShowTabs => {
@@ -3256,8 +3295,7 @@ impl Context {
             | Action::NormalMode
             | Action::LockMode
             | Action::Menu
-            | Action::Palette
-            | Action::Dictate => return None,
+            | Action::Palette => return None,
         };
         Some(offer)
     }
@@ -7461,7 +7499,7 @@ impl AllKeys {
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
             chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
-            chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
+            chord_row(crate::dictation::KEY, "Voice: Dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
         let visual = named_pane(&VISUAL_KEYS);
@@ -8737,6 +8775,7 @@ mod tests {
         let contexts = [
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
+            own_view().with_dictation_target(true),
             view_row(),
             agent_view,
             sleeping_view,
@@ -8747,6 +8786,7 @@ mod tests {
             open_pr_ctx,
             project_on(Machine::Local),
             Context::of_machine(vps, Origin::Sidebar),
+            Context::of_machine(Machine::Local, Origin::Views).with_aloud_active(true),
             view_context_arranged(Machine::Local, row(), Some(Grouped::Panes)),
         ];
         for action in Action::ALL
@@ -12944,6 +12984,23 @@ mod tests {
     }
 
     #[test]
+    fn voice_menu_hides_pause_and_stop_when_aloud_is_idle() {
+        let idle = Context::of_machine(Machine::Local, Origin::Views);
+        assert!(!idle.aloud_active());
+        assert!(idle.offer(Action::ReadAloud).is_some());
+        assert!(idle.offer(Action::ReadFaster).is_some());
+        assert!(idle.offer(Action::ReadSlower).is_some());
+        assert!(idle.offer(Action::NormalSpeed).is_some());
+        assert!(idle.offer(Action::PauseAloud).is_none());
+        assert!(idle.offer(Action::StopAloud).is_none());
+
+        let active = idle.with_aloud_active(true);
+        assert!(active.aloud_active());
+        assert!(active.offer(Action::PauseAloud).is_some());
+        assert!(active.offer(Action::StopAloud).is_some());
+    }
+
+    #[test]
     fn all_keys_reflects_single_key_shortcuts_mode() {
         let rendered = |mode: SingleKeyShortcuts| -> String {
             AllKeys::rows(80, mode)
@@ -13450,6 +13507,32 @@ mod tests {
             Done::PruneOvernightQueues {
                 machines: vec![Machine::Local, remote],
             }
+        );
+    }
+
+    #[test]
+    fn dictate_is_offered_in_voice_menu_only_when_a_dictation_target_exists() {
+        let without_target = view_row();
+        assert!(without_target.offer(Action::Dictate).is_none());
+        let (menu, _) = stays(opened(without_target, Some('v')));
+        let hidden = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(
+            !hidden.iter().any(|line| line.contains(" d  Dictate")),
+            "{hidden:?}"
+        );
+
+        let context = view_row().with_dictation_target(true);
+        assert_eq!(context.action_label(Action::Dictate), "Dictate");
+        let (menu, wants) = stays(opened(context, Some('v')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        let lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(
+            lines.iter().any(|line| line.contains(" d  Dictate")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            closed(menu.key(&char('d'))),
+            Done::Shortcut(Shortcut::Dictate)
         );
     }
 }
