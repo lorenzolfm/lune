@@ -12249,6 +12249,7 @@ mod tests {
         let _ = h
             .actor
             .registry
+            .change()
             .start_at(
                 wt(1),
                 spec,
