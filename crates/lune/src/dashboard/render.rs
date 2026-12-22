@@ -3,6 +3,7 @@ use std::time::SystemTime;
 
 use lune_domain::agent::{FlowHarness, Harness};
 use luned::api::AutomationRunStatus;
+use luned::keys::SingleKeyShortcuts;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -11,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::statusbar;
-use crate::{icons, moonlight, sidebar};
+use crate::{icons, menu, moonlight, sidebar};
 
 use super::Section;
 use super::model::{
@@ -673,6 +674,7 @@ pub(super) fn draw_frame(
     buffer: &mut Buffer,
     area: Rect,
     pane_focused: bool,
+    shortcuts: SingleKeyShortcuts,
 ) -> Option<NeedTarget> {
     if area.is_empty() {
         return None;
@@ -692,7 +694,7 @@ pub(super) fn draw_frame(
         return None;
     }
     if area.height == 2 {
-        draw_footer(buffer, area, false);
+        draw_footer(buffer, area, false, shortcuts);
         return None;
     }
 
@@ -708,7 +710,7 @@ pub(super) fn draw_frame(
             pane_focused,
         ),
     };
-    draw_footer(buffer, area, visible.is_some());
+    draw_footer(buffer, area, visible.is_some(), shortcuts);
     visible
 }
 
@@ -779,7 +781,7 @@ fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
-fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool) {
+fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool, shortcuts: SingleKeyShortcuts) {
     let width = usize::from(area.width);
     let y = area.y + area.height - 1;
     let wide = width >= 90;
@@ -793,14 +795,17 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool) {
         ("?", " keys", true),
     ];
     let mut spans = vec![Span::raw(" ")];
-    for (key, desc, show) in items {
+    for (keys, desc, show) in items {
         if !show {
             continue;
         }
+        let Some(keys) = menu::pane_keys(keys, shortcuts) else {
+            continue;
+        };
         if spans.len() > 1 {
             spans.push(Span::styled(" · ", mute()));
         }
-        spans.push(Span::styled(key, text()));
+        spans.push(Span::styled(keys, text()));
         spans.push(Span::styled(desc, mute()));
     }
     let line = Line::from(spans);

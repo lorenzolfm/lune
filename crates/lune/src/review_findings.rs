@@ -28,7 +28,7 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::brief::{self, BoxRoom};
 use crate::machines::Machine;
-use crate::menu::{self, Hint};
+use crate::menu::{self, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned, RemoteReviewError};
 use crate::sidebar::{self, ACCENT};
@@ -341,16 +341,37 @@ fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -
     (out, truncated)
 }
 
+const PICK_FIRST: [(char, &str); 1] = [('x', "on findings to pick them first")];
 pub const COMMENT_DELETED_NOTICE: &str = "comment deleted — press u to undo";
 pub const COMMENT_RESTORED_NOTICE: &str = "comment restored";
 pub const WORKTREE_COMMENTS_LIMIT_NOTICE: &str =
     "Worktree limit reached. Send or delete notes in another worktree first.";
 
 #[must_use]
-pub fn comment_buffer_full_notice() -> String {
-    format!(
-        "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or d to delete"
-    )
+pub const fn comment_deleted_notice(shortcuts: SingleKeyShortcuts) -> &'static str {
+    match shortcuts {
+        SingleKeyShortcuts::Enabled => COMMENT_DELETED_NOTICE,
+        SingleKeyShortcuts::Alt => "comment deleted — press Alt z to undo",
+        SingleKeyShortcuts::Disabled => "comment deleted",
+    }
+}
+
+#[must_use]
+pub fn comment_buffer_full_notice(shortcuts: SingleKeyShortcuts) -> String {
+    let presses = menu::press_hint(&[('S', "to send"), ('d', "to delete")], shortcuts);
+    format!("comment buffer reached {LOCAL_COMMENTS_MAX} comment limit{presses}")
+}
+
+#[must_use]
+pub fn no_findings_picked_notice(shortcuts: SingleKeyShortcuts) -> String {
+    let presses = menu::press_hint(&PICK_FIRST, shortcuts);
+    format!("No findings picked{presses}")
+}
+
+#[must_use]
+pub fn nothing_picked_notice(shortcuts: SingleKeyShortcuts) -> String {
+    let presses = menu::press_hint(&PICK_FIRST, shortcuts);
+    format!("No findings or replies picked{presses}")
 }
 
 #[derive(Debug)]
@@ -1115,7 +1136,7 @@ impl FindingsUnavailableReason {
                 reviewed_head,
                 diff_head,
             } => Some(format!(
-                "Diff HEAD {} moved past reviewed {} — press F to open findings",
+                "Diff HEAD {} moved past reviewed {}",
                 short_sha(diff_head),
                 short_sha(reviewed_head),
             )),
@@ -1844,6 +1865,14 @@ impl FindingsPane {
             }
         }
 
+        self.browse_key(PaneKey::of(key, shortcuts), shortcuts)
+    }
+
+    fn browse_key(&mut self, pane_key: PaneKey, shortcuts: SingleKeyShortcuts) -> FindingsAction {
+        let FindingsPaneState::Loaded(view) = &mut self.state else {
+            return FindingsAction::None;
+        };
+        assert!(view.editor.is_none(), "an open editor takes every key");
         let items = selectable_items(&view.loaded.report);
         let len = items.len();
         if len > 0 {
@@ -1851,12 +1880,9 @@ impl FindingsPane {
         } else {
             view.cursor = 0;
         }
-        let bare = key.modifiers.is_empty();
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        let shortcut = menu::pane_shortcut_char(key, shortcuts);
 
-        match (key.code, shortcut) {
-            (KeyCode::Down, _) if bare => {
+        match pane_key {
+            PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
                 if len > 0 {
                     view.cursor = (view.cursor + 1).min(len - 1);
                     view.follow_cursor = true;
@@ -1866,17 +1892,7 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            (_, Some('j')) => {
-                if len > 0 {
-                    view.cursor = (view.cursor + 1).min(len - 1);
-                    view.follow_cursor = true;
-                } else {
-                    view.scroll = view.scroll.saturating_add(1);
-                    view.follow_cursor = false;
-                }
-                FindingsAction::Redraw
-            }
-            (KeyCode::Up, _) if bare => {
+            PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
                 if view.cursor > 0 {
                     view.cursor -= 1;
                     view.follow_cursor = true;
@@ -1886,17 +1902,7 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            (_, Some('k')) => {
-                if view.cursor > 0 {
-                    view.cursor -= 1;
-                    view.follow_cursor = true;
-                } else {
-                    view.scroll = view.scroll.saturating_sub(1);
-                    view.follow_cursor = false;
-                }
-                FindingsAction::Redraw
-            }
-            (KeyCode::Char('d'), _) if ctrl => {
+            PaneKey::Ctrl('d') => {
                 if len > 0 {
                     view.cursor = view.cursor.saturating_add(5).min(len - 1);
                     view.follow_cursor = true;
@@ -1906,7 +1912,7 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            (KeyCode::Char('u'), _) if ctrl => {
+            PaneKey::Ctrl('u') => {
                 if view.cursor > 0 {
                     view.cursor = view.cursor.saturating_sub(5);
                     view.follow_cursor = true;
@@ -1916,7 +1922,7 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            (KeyCode::PageDown, _) if bare => {
+            PaneKey::Bare(KeyCode::PageDown) => {
                 if len > 0 {
                     view.cursor = view.cursor.saturating_add(10).min(len - 1);
                     view.follow_cursor = true;
@@ -1926,7 +1932,7 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            (KeyCode::PageUp, _) if bare => {
+            PaneKey::Bare(KeyCode::PageUp) => {
                 if view.cursor > 0 {
                     view.cursor = view.cursor.saturating_sub(10);
                     view.follow_cursor = true;
@@ -1936,19 +1942,13 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            (KeyCode::Home, _) if bare => {
+            PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
                 view.cursor = 0;
                 view.scroll = 0;
                 view.follow_cursor = false;
                 FindingsAction::Redraw
             }
-            (_, Some('g')) => {
-                view.cursor = 0;
-                view.scroll = 0;
-                view.follow_cursor = false;
-                FindingsAction::Redraw
-            }
-            (KeyCode::End, _) if bare => {
+            PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => {
                 if len > 0 {
                     view.cursor = len - 1;
                     view.follow_cursor = true;
@@ -1958,17 +1958,7 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            (_, Some('G')) => {
-                if len > 0 {
-                    view.cursor = len - 1;
-                    view.follow_cursor = true;
-                } else {
-                    view.scroll = usize::MAX;
-                    view.follow_cursor = false;
-                }
-                FindingsAction::Redraw
-            }
-            (_, Some('x')) => match items.get(view.cursor) {
+            PaneKey::Shortcut('x') => match items.get(view.cursor) {
                 None => FindingsAction::None,
                 Some(SelectableItem::DraftAck) => {
                     let Some(ack) = view.loaded.report.draft_ack().cloned() else {
@@ -2053,7 +2043,7 @@ impl FindingsPane {
                     }))
                 }
             },
-            (_, Some('t')) => {
+            PaneKey::Shortcut('t') => {
                 if !matches!(items.get(view.cursor), Some(SelectableItem::DraftAck)) {
                     return FindingsAction::None;
                 }
@@ -2076,7 +2066,7 @@ impl FindingsPane {
                     keep_visible: false,
                 }))
             }
-            (_, Some('e' | 'i')) => match items.get(view.cursor) {
+            PaneKey::Shortcut('e' | 'i') => match items.get(view.cursor) {
                 None => FindingsAction::None,
                 Some(SelectableItem::DraftAck) => {
                     let Some(ack) = view.loaded.report.draft_ack() else {
@@ -2130,7 +2120,7 @@ impl FindingsPane {
                     FindingsAction::Redraw
                 }
             },
-            (KeyCode::Enter, _) if bare => match items.get(view.cursor) {
+            PaneKey::Bare(KeyCode::Enter) => match items.get(view.cursor) {
                 Some(SelectableItem::Finding(idx)) => {
                     let finding_id = view.loaded.report.findings()[*idx].id().clone();
                     FindingsAction::JumpToDiff {
@@ -2155,7 +2145,7 @@ impl FindingsPane {
                 }
                 Some(SelectableItem::ThreadReply(_)) | None => FindingsAction::None,
             },
-            (_, Some('a')) => {
+            PaneKey::Shortcut('a') => {
                 let picked_ids: Vec<FindingId> = view
                     .loaded
                     .report
@@ -2164,10 +2154,7 @@ impl FindingsPane {
                     .collect();
                 if view.loaded.report.mode().is_own_pr() {
                     if picked_ids.is_empty() {
-                        return FindingsAction::Notice(
-                            "No findings picked — press x on findings to pick them first"
-                                .to_owned(),
-                        );
+                        return FindingsAction::Notice(no_findings_picked_notice(shortcuts));
                     }
                     return FindingsAction::StartFix {
                         pr: view.pr.clone(),
@@ -2190,12 +2177,10 @@ impl FindingsPane {
                         pr: view.pr.clone(),
                     }
                 } else {
-                    FindingsAction::Notice(
-                        "No findings or replies picked — press x to pick them first".to_owned(),
-                    )
+                    FindingsAction::Notice(nothing_picked_notice(shortcuts))
                 }
             }
-            (_, Some('f')) => match items.get(view.cursor) {
+            PaneKey::Shortcut('f') => match items.get(view.cursor) {
                 Some(SelectableItem::Finding(idx)) => {
                     let finding_id = view.loaded.report.findings()[*idx].id().clone();
                     let finding = match view.loaded.report.check_finding_fileable(&finding_id) {
@@ -2236,22 +2221,26 @@ impl FindingsPane {
     }
 
     #[must_use]
-    pub fn run_command(&mut self, command: crate::review::ReviewCommand) -> FindingsAction {
-        let code = match command {
-            crate::review::ReviewCommand::NextFinding => KeyCode::Char('j'),
-            crate::review::ReviewCommand::PrevFinding => KeyCode::Char('k'),
-            crate::review::ReviewCommand::EditDraft => KeyCode::Char('e'),
-            crate::review::ReviewCommand::TogglePick => KeyCode::Char('x'),
-            crate::review::ReviewCommand::ActOnPicked => KeyCode::Char('a'),
-            crate::review::ReviewCommand::FileFollowUp => KeyCode::Char('f'),
+    pub fn run_command(
+        &mut self,
+        command: crate::review::ReviewCommand,
+        shortcuts: SingleKeyShortcuts,
+    ) -> FindingsAction {
+        if self.is_capturing_keys() {
+            return FindingsAction::None;
+        }
+        let shortcut = match command {
+            crate::review::ReviewCommand::NextFinding => 'j',
+            crate::review::ReviewCommand::PrevFinding => 'k',
+            crate::review::ReviewCommand::EditDraft => 'e',
+            crate::review::ReviewCommand::TogglePick => 'x',
+            crate::review::ReviewCommand::ActOnPicked => 'a',
+            crate::review::ReviewCommand::FileFollowUp => 'f',
         };
-        self.key(
-            &KeyEvent::new(code, KeyModifiers::NONE),
-            SingleKeyShortcuts::Enabled,
-        )
+        self.browse_key(PaneKey::Shortcut(shortcut), shortcuts)
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, shortcuts: SingleKeyShortcuts) {
         if area.is_empty() {
             return;
         }
@@ -2269,7 +2258,7 @@ impl FindingsPane {
                 draw_unavailable_pane(buffer, area, reason);
             }
             FindingsPaneState::Loaded(view) => {
-                draw_loaded_pane(buffer, area, view);
+                draw_loaded_pane(buffer, area, view, shortcuts);
                 if let Some(editor) = view.editor.as_mut() {
                     editor.draw(buffer, area);
                 }
@@ -2325,7 +2314,12 @@ fn draw_unavailable_pane(buffer: &mut Buffer, area: Rect, reason: &FindingsUnava
     }
 }
 
-fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsView) {
+fn draw_loaded_pane(
+    buffer: &mut Buffer,
+    area: Rect,
+    view: &mut LoadedFindingsView,
+    shortcuts: SingleKeyShortcuts,
+) {
     let width = usize::from(area.width);
     let height = usize::from(area.height);
     if width < 8 || height < 4 {
@@ -2456,7 +2450,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
         if active {
             selected_start_row = rows.len();
         }
-        rows.push(format_draft_ack_row(head, ack, active, width));
+        rows.push(format_draft_ack_row(head, ack, active, width, shortcuts));
         if let Some(note) = ack.note_str() {
             let bg = row_bg(active);
             let body_fg = if ack.is_posted() {
@@ -2624,15 +2618,18 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
         .findings()
         .iter()
         .any(|finding| finding.tag() == FindingTag::FollowUp && !finding.is_terminal());
-    let mut footer_hints: Vec<(Hint, &str)> = vec![
-        (Hint::Char('x'), "Pick"),
-        (Hint::Char('e'), "Edit"),
-        (Hint::Enter, "Diff"),
-        (Hint::Char('a'), &action_label),
-    ];
-    if has_unfiled_followups {
-        footer_hints.push((Hint::Char('f'), "File issue"));
-    }
+    let shortcut = |plain| menu::pane_hint(plain, shortcuts);
+    let file = has_unfiled_followups.then(|| shortcut('f')).flatten();
+    let footer_hints: Vec<(Hint, &str)> = [
+        (shortcut('x'), "Pick"),
+        (shortcut('e'), "Edit"),
+        (Some(Hint::Enter), "Diff"),
+        (shortcut('a'), action_label.as_str()),
+        (file, "File issue"),
+    ]
+    .into_iter()
+    .filter_map(|(hint, does)| Some((hint?, does)))
+    .collect();
     let footer = menu::keys_line(width, &footer_hints);
     let footer_y = area.bottom().saturating_sub(1);
     footer.render(Rect::new(area.x, footer_y, area.width, 1), buffer);
@@ -2658,6 +2655,7 @@ fn format_draft_ack_row(
     ack: &DraftAck,
     active: bool,
     width: usize,
+    shortcuts: SingleKeyShortcuts,
 ) -> Line<'static> {
     let bg = if active {
         moonlight::LIFTED
@@ -2673,15 +2671,13 @@ fn format_draft_ack_row(
     let line = format!(" {} {}", ack.kind().tag(), short_sha(head));
     let mut status_badges = Vec::new();
     if ack.is_posted() {
-        status_badges.push((" [posted]", moonlight::GREEN));
+        status_badges.push((Cow::Borrowed(" [posted]"), moonlight::GREEN));
     } else {
-        status_badges.push((
-            " [ready — press a to ACK, t to toggle utACK]",
-            moonlight::GREEN,
-        ));
+        let presses = menu::press_hint(&[('a', "to ACK"), ('t', "to toggle utACK")], shortcuts);
+        status_badges.push((Cow::Owned(format!(" [ready{presses}]")), moonlight::GREEN));
     }
     if ack.is_edited() {
-        status_badges.push((" [edited]", moonlight::CYAN));
+        status_badges.push((Cow::Borrowed(" [edited]"), moonlight::CYAN));
     }
     let mut spans = vec![
         Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
@@ -3540,7 +3536,7 @@ mod tests {
 
         let area = Rect::new(0, 0, 100, 24);
         let mut buf = Buffer::empty(area);
-        pane.draw(&mut buf, area);
+        pane.draw(&mut buf, area, SingleKeyShortcuts::Enabled);
         let screen: String = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -3935,7 +3931,7 @@ mod tests {
         let draw_text = |pane: &mut FindingsPane| {
             let area = Rect::new(0, 0, 110, 24);
             let mut buf = Buffer::empty(area);
-            pane.draw(&mut buf, area);
+            pane.draw(&mut buf, area, SingleKeyShortcuts::Enabled);
             (0..area.height)
                 .map(|y| {
                     (0..area.width)
@@ -4047,7 +4043,7 @@ mod tests {
         assert!(sync_from_disk(&mut pane, target, false));
         let area = Rect::new(0, 0, 110, 24);
         let mut buffer = Buffer::empty(area);
-        pane.draw(&mut buffer, area);
+        pane.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
         moonlight::assert_buffer_contrast(&buffer, "review_findings loaded pane");
     }
 

@@ -105,7 +105,7 @@ use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
-use crate::menu::{self, Choice, MenuId, Origin, Rename};
+use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename};
 use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
@@ -10123,7 +10123,7 @@ impl App {
                 Right::Making(shown) => {
                     let failed = matches!(self.sidebar.making(shown.menu), Some(Shown::Unmade(_)));
                     let leaves = matches!(key.code(), KeyCode::Esc | KeyCode::Enter)
-                        || menu::pane_shortcut_char(key.event(), shortcuts) == Some('q');
+                        || PaneKey::of(key.event(), shortcuts) == PaneKey::Shortcut('q');
                     if failed && leaves {
                         leave_making = true;
                     }
@@ -11576,9 +11576,10 @@ impl App {
                 self.review(asking, &on, worktree, view, wall);
             }
             Asked::ReviewCommand(command) => {
+                let shortcuts = self.sidebar.single_key_shortcuts();
                 let action = self
                     .pane
-                    .with_viewed_mut(|viewed| viewed.review_command(command))
+                    .with_viewed_mut(|viewed| viewed.review_command(command, shortcuts))
                     .unwrap_or(ReviewAction::None);
                 let _ = self.handle_review_action(action, wall);
             }
@@ -12448,10 +12449,12 @@ impl App {
         let state = self.worktree_comments.get_mut(&(on.clone(), worktree));
         let Some(state) = state.filter(|state| state.current.same_snapshot(batch.snapshot()))
         else {
-            self.sidebar.notify(
-                Level::Warn,
-                "comments changed — press S to send again".to_owned(),
+            let presses = menu::press_hint(
+                &[('S', "to send again")],
+                self.sidebar.single_key_shortcuts(),
             );
+            self.sidebar
+                .notify(Level::Warn, format!("comments changed{presses}"));
             return;
         };
         if state.sending.is_some() {
@@ -16120,13 +16123,16 @@ impl App {
         let hover = self.pointer.filter(uncovered).map(spot);
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
+        let shortcuts = self.sidebar.single_key_shortcuts();
         let mut views_clean = Some(views_clean);
         let (cursor, overlays) = self
             .pane
             .with_right_mut(|right| {
                 let views_clean = views_clean.take().expect("draw uses views_clean once");
                 match right {
-                    Right::Worktree(shown) => shown.draw(views_clean, hover, kitty_cell_px),
+                    Right::Worktree(shown) => {
+                        shown.draw(views_clean, hover, kitty_cell_px, shortcuts)
+                    }
                     Right::Home(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
                         let home = self.homes.shown_mut(shown);
@@ -16178,7 +16184,8 @@ impl App {
             }
         }
         if let Some(open) = &mut self.diff_panel {
-            open.panel.draw(buffer, diff_area);
+            open.panel
+                .draw(buffer, diff_area, self.sidebar.single_key_shortcuts());
         }
         let beside = match &mut self.log {
             Some(open) => {
@@ -35634,8 +35641,8 @@ diff --git a/src/lib.rs b/src/lib.rs
                 let plain = KeyEvent::from(KeyCode::Char(c));
                 for mode in [SingleKeyShortcuts::Disabled, SingleKeyShortcuts::Alt] {
                     assert_eq!(
-                        menu::pane_shortcut_char(&plain, mode),
-                        None,
+                        PaneKey::of(&plain, mode),
+                        PaneKey::Other,
                         "{pane_name} {mode:?} {c}"
                     );
                 }
@@ -35645,7 +35652,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     KeyModifiers::ALT
                 };
                 let alt = KeyEvent::new(KeyCode::Char(c), mods);
-                if let Some(mapped) = menu::pane_shortcut_char(&alt, SingleKeyShortcuts::Alt)
+                if let PaneKey::Shortcut(mapped) = PaneKey::of(&alt, SingleKeyShortcuts::Alt)
                     && expected.contains(&mapped)
                 {
                     let chord = (alt.code, alt.modifiers);

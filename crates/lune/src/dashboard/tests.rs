@@ -85,7 +85,7 @@ fn press(code: KeyCode) -> KeyEvent {
 fn screen_buffer(pane: &mut DashboardPane, width: u16, height: u16, focused: bool) -> Buffer {
     let area = Rect::new(0, 0, width, height);
     let mut buffer = Buffer::empty(area);
-    pane.draw(&mut buffer, area, focused);
+    pane.draw(&mut buffer, area, focused, SingleKeyShortcuts::Enabled);
     buffer
 }
 
@@ -1624,12 +1624,12 @@ fn cached_plan_reuses_plan_on_steady_frames_and_wide_navigation_and_rebuilds_on_
     assert_eq!(plan_identity(&pane).and_then(|(key, _)| key), None);
 
     let mut wide_buf = Buffer::empty(wide_area);
-    pane.draw(&mut wide_buf, wide_area, true);
+    pane.draw(&mut wide_buf, wide_area, true, SingleKeyShortcuts::Enabled);
     let wide_id = plan_identity(&pane).expect("wide plan cached");
     assert!(wide_id.0.is_some());
 
     pane.show(Arc::clone(&board));
-    pane.draw(&mut wide_buf, wide_area, true);
+    pane.draw(&mut wide_buf, wide_area, true, SingleKeyShortcuts::Enabled);
     assert_eq!(plan_identity(&pane), Some(wide_id));
 
     for key in [
@@ -1644,7 +1644,7 @@ fn cached_plan_reuses_plan_on_steady_frames_and_wide_navigation_and_rebuilds_on_
         press(KeyCode::Char('g')),
     ] {
         let _ = pane.key(&key, SingleKeyShortcuts::Enabled);
-        pane.draw(&mut wide_buf, wide_area, true);
+        pane.draw(&mut wide_buf, wide_area, true, SingleKeyShortcuts::Enabled);
         assert_eq!(
             plan_identity(&pane),
             Some(wide_id),
@@ -1653,21 +1653,36 @@ fn cached_plan_reuses_plan_on_steady_frames_and_wide_navigation_and_rebuilds_on_
     }
 
     wheel(&mut pane, MouseEventKind::ScrollDown, 4, 4);
-    pane.draw(&mut wide_buf, wide_area, true);
+    pane.draw(&mut wide_buf, wide_area, true, SingleKeyShortcuts::Enabled);
     assert_eq!(plan_identity(&pane), Some(wide_id));
 
     let mut shifted_wide_buf = Buffer::empty(shifted_wide);
-    pane.draw(&mut shifted_wide_buf, shifted_wide, true);
+    pane.draw(
+        &mut shifted_wide_buf,
+        shifted_wide,
+        true,
+        SingleKeyShortcuts::Enabled,
+    );
     let shifted_wide_id = plan_identity(&pane).expect("shifted wide plan cached");
     assert_ne!(shifted_wide_id.0, wide_id.0);
 
     let mut narrow_buf = Buffer::empty(narrow_area);
-    pane.draw(&mut narrow_buf, narrow_area, true);
+    pane.draw(
+        &mut narrow_buf,
+        narrow_area,
+        true,
+        SingleKeyShortcuts::Enabled,
+    );
     let narrow_id = plan_identity(&pane).expect("narrow plan cached");
     assert_ne!(narrow_id.0, shifted_wide_id.0);
 
     let mut shifted_narrow_buf = Buffer::empty(shifted_narrow);
-    pane.draw(&mut shifted_narrow_buf, shifted_narrow, true);
+    pane.draw(
+        &mut shifted_narrow_buf,
+        shifted_narrow,
+        true,
+        SingleKeyShortcuts::Enabled,
+    );
     assert_eq!(
         plan_identity(&pane),
         Some(narrow_id),
@@ -2463,6 +2478,23 @@ fn dashboard_respects_single_key_shortcuts_modes() {
     let mut pane = DashboardPane::default();
     pane.show(Arc::new(fixture));
     let _ = screen(&mut pane, 120, 40);
+
+    let area = Rect::new(0, 0, 120, 40);
+    for (mode, footer) in [
+        (
+            SingleKeyShortcuts::Alt,
+            "Alt j/k move · Enter open · Alt R resolve · Alt g/G first/last · Alt ? keys",
+        ),
+        (
+            SingleKeyShortcuts::Disabled,
+            "Tab next section · Shift-Tab back · Enter open  ",
+        ),
+    ] {
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, true, mode);
+        let shown: String = (0..area.width).map(|x| buffer[(x, 39)].symbol()).collect();
+        assert!(shown.contains(footer), "{mode:?}: {shown}");
+    }
 
     for ch in ['j', 'k', 'g', 'G', 'r'] {
         assert_eq!(

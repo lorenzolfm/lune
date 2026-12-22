@@ -35,6 +35,7 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
+use crate::actions::Action;
 use crate::attached::{
     Applied, Clean, Pointer, Screen, ScreenHighlight, Selection, Spot, TAB_BAR_ROWS, TAB_PAD,
     TabSpan, below_bar, border_cropped, draw_screen_cropped, draw_tab_spans, key_said, link,
@@ -47,7 +48,7 @@ use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, RuntimeFolder, no_service};
 use crate::icons;
 use crate::machines::Machine;
-use crate::menu;
+use crate::menu::{self, PaneKey};
 use crate::moonlight;
 use crate::review::{
     self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewFindingsContext, ReviewPane,
@@ -75,12 +76,15 @@ const UNTITLED: &str = "terminal";
 
 const WELCOME_TAB: &str = "welcome";
 
-const WELCOME: [&str; 4] = [
-    "Welcome",
-    "",
-    "This view runs no terminal.",
-    "d d  close it   Ctrl hjkl  another view",
-];
+const WELCOME: [&str; 3] = ["Welcome", "", "This view runs no terminal."];
+
+fn welcome_keys(shortcuts: SingleKeyShortcuts) -> String {
+    let close = menu::close_chord_label(shortcuts).map_or_else(
+        || "Close it from the sidebar".to_owned(),
+        |chord| format!("{chord}  close it"),
+    );
+    format!("{close}   Ctrl hjkl  another view")
+}
 
 const PHONE_TITLE: &str = "Phone";
 
@@ -1083,7 +1087,12 @@ impl Layout {
         }
     }
 
-    fn closes(&mut self, key: &KeyEvent, input: u64) -> Option<ViewId> {
+    fn closes(
+        &mut self,
+        key: &KeyEvent,
+        input: u64,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<ViewId> {
         assert!(
             matches!(
                 self.focused_kind(),
@@ -1097,21 +1106,24 @@ impl Layout {
         );
         let focused = self.focused().expect("the view handling d d is focused");
         let closing = std::mem::replace(&mut self.closing, Closing::Unarmed);
-        let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
-        if !pressed || key.code != KeyCode::Char(CLOSE) {
+        if key.kind != KeyEventKind::Press {
             return None;
         }
+        let leads = PaneKey::of(key, shortcuts) == PaneKey::Shortcut(CLOSE);
+        let follows = leads || (key.modifiers.is_empty() && key.code == KeyCode::Char(CLOSE));
         let next = |armed: u64| armed.checked_add(1) == Some(input);
         let twice =
             matches!(closing, Closing::Armed { view, input } if view == focused && next(input));
-        if twice {
+        if twice && follows {
             self.closing = Closing::Closed;
             return Some(focused);
         }
-        self.closing = Closing::Armed {
-            view: focused,
-            input,
-        };
+        if leads {
+            self.closing = Closing::Armed {
+                view: focused,
+                input,
+            };
+        }
         None
     }
 
@@ -2065,11 +2077,22 @@ impl Layout {
         link(screen, at).map(|(span, _)| span)
     }
 
+    #[cfg(test)]
     fn draw(
         &mut self,
         clean: Clean<'_>,
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
+    ) -> (Option<Position>, Vec<RibbonOverlay>) {
+        self.draw_with_shortcuts(clean, hover, kitty_cell_px, SingleKeyShortcuts::Enabled)
+    }
+
+    fn draw_with_shortcuts(
+        &mut self,
+        clean: Clean<'_>,
+        hover: Option<Spot>,
+        kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Option<Position>, Vec<RibbonOverlay>) {
         let (buffer, area) = clean.into_buffer();
         if area.is_empty() {
@@ -2270,8 +2293,10 @@ impl Layout {
                         .to_owned(),
                 ),
                 Found::Sleeping { harness } => {
+                    let close = menu::close_chord_label(shortcuts)
+                        .unwrap_or_else(|| menu::space_keys(Action::CloseTerminal));
                     let message = format!(
-                        "sleeping ({}) — Enter to wake · d d to close",
+                        "sleeping ({}) — Enter to wake · {close} to close",
                         harness.program()
                     );
                     let style = Style::new().fg(moonlight::MUTE);
@@ -2280,7 +2305,9 @@ impl Layout {
                 }
                 Found::Welcome => {
                     let style = Style::new().fg(if mine { colour } else { moonlight::MUTE });
-                    for (line, y) in WELCOME.iter().zip(seen.top()..seen.bottom()) {
+                    let keys = welcome_keys(shortcuts);
+                    let lines = WELCOME.into_iter().chain([keys.as_str()]);
+                    for (line, y) in lines.zip(seen.top()..seen.bottom()) {
                         buffer.set_stringn(seen.x, y, line, usize::from(seen.width), style);
                     }
                     continue;
@@ -2294,7 +2321,8 @@ impl Layout {
                         KittyTarget { cell_px, image_id }
                     });
                     if let Some(pane) = self.reviews.get_mut(&view_id)
-                        && let Some(overlay) = pane.draw(buffer, seen, mine, kitty)
+                        && let Some(overlay) =
+                            pane.draw_with_shortcuts(buffer, seen, mine, kitty, shortcuts)
                     {
                         overlays.push(overlay);
                     }
@@ -2302,13 +2330,13 @@ impl Layout {
                 }
                 Found::Findings => {
                     if let Some(pane) = self.findings.get_mut(&view_id) {
-                        pane.draw(buffer, seen);
+                        pane.draw(buffer, seen, shortcuts);
                     }
                     continue;
                 }
                 Found::Dashboard => {
                     if let Some(pane) = self.dashboards.get_mut(&view_id) {
-                        pane.draw(buffer, seen, mine);
+                        pane.draw(buffer, seen, mine, shortcuts);
                     }
                     continue;
                 }
@@ -3364,12 +3392,16 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn review_command(&mut self, command: ReviewCommand) -> ReviewAction {
+    pub fn review_command(
+        &mut self,
+        command: ReviewCommand,
+        shortcuts: SingleKeyShortcuts,
+    ) -> ReviewAction {
         let Some(view) = self.layout.focused() else {
             return ReviewAction::None;
         };
         if let Some(pane) = self.layout.findings.get_mut(&view) {
-            return match pane.run_command(command) {
+            return match pane.run_command(command, shortcuts) {
                 FindingsAction::None | FindingsAction::Redraw => ReviewAction::None,
                 FindingsAction::Mutate(mutation) => ReviewAction::MutateFindings(mutation),
                 FindingsAction::Notice(message) => ReviewAction::Notice(message),
@@ -3409,7 +3441,9 @@ impl Viewed {
         self.layout
             .reviews
             .get_mut(&view)
-            .map_or(ReviewAction::None, |pane| pane.run_command(command))
+            .map_or(ReviewAction::None, |pane| {
+                pane.run_command(command, shortcuts)
+            })
     }
 
     #[must_use]
@@ -4110,18 +4144,18 @@ impl Viewed {
         if self.layout.focused_kind() == FocusedKind::Sleeping {
             let heeded = self
                 .layout
-                .closes(key, input)
+                .closes(key, input, shortcuts)
                 .map_or(plain, Heeded::CloseSleeping);
             return (heeded, ReviewAction::None);
         }
         if self.layout.welcomes() {
-            if let Some(view) = self.layout.closes(key, input) {
+            if let Some(view) = self.layout.closes(key, input, shortcuts) {
                 self.ask_focus(FocusAsked::Close(view));
             }
             return (plain, ReviewAction::None);
         }
         if self.layout.showing_dashboard() {
-            if let Some(view) = self.layout.closes(key, input) {
+            if let Some(view) = self.layout.closes(key, input, shortcuts) {
                 self.ask_focus(FocusAsked::Close(view));
                 return (plain, ReviewAction::None);
             }
@@ -4150,7 +4184,7 @@ impl Viewed {
                 .is_some_and(FindingsPane::is_capturing_keys);
             if capturing {
                 self.layout.disarm_close();
-            } else if let Some(closed) = self.layout.closes(key, input) {
+            } else if let Some(closed) = self.layout.closes(key, input, shortcuts) {
                 self.ask_focus(FocusAsked::Close(closed));
                 return (plain, ReviewAction::None);
             }
@@ -4224,7 +4258,7 @@ impl Viewed {
                 .is_some_and(ReviewPane::is_capturing_keys);
             if searching {
                 self.layout.disarm_close();
-            } else if let Some(closed) = self.layout.closes(key, input) {
+            } else if let Some(closed) = self.layout.closes(key, input, shortcuts) {
                 self.ask_focus(FocusAsked::Close(closed));
                 return (plain, ReviewAction::None);
             }
@@ -4372,8 +4406,10 @@ impl Viewed {
         clean: Clean<'_>,
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
+        shortcuts: SingleKeyShortcuts,
     ) -> (Option<Position>, Vec<RibbonOverlay>) {
-        self.layout.draw(clean, hover, kitty_cell_px)
+        self.layout
+            .draw_with_shortcuts(clean, hover, kitty_cell_px, shortcuts)
     }
 
     #[must_use]
@@ -4475,7 +4511,7 @@ impl Viewed {
             };
         }
         let pressed = key.kind == KeyEventKind::Press;
-        let go_pressed = pressed && menu::pane_shortcut_char(key, shortcuts) == Some('g');
+        let go_pressed = pressed && PaneKey::of(key, shortcuts) == PaneKey::Shortcut('g');
         let Some((session, screen)) = self.layout.ensure_active_visual() else {
             if go_pressed && self.layout.accepts_go_prefix() {
                 self.layout.go_prefix = GoPrefix::Pending;
@@ -4575,45 +4611,38 @@ impl<'a> ActiveVisual<'a> {
         shortcuts: SingleKeyShortcuts,
     ) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
         assert_ne!(key.kind, KeyEventKind::Release);
-        let bare = key.modifiers.is_empty();
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let pressed = key.kind == KeyEventKind::Press;
-        let shortcut = menu::pane_shortcut_char(key, shortcuts);
-        match (key.code, shortcut) {
-            (KeyCode::Left, _) if bare => self.motion(Motion::Left),
-            (_, Some('h')) => self.motion(Motion::Left),
-            (KeyCode::Down, _) if bare => self.motion(Motion::Down),
-            (_, Some('j')) => self.motion(Motion::Down),
-            (KeyCode::Up, _) if bare => self.motion(Motion::Up),
-            (_, Some('k')) => self.motion(Motion::Up),
-            (KeyCode::Right, _) if bare => self.motion(Motion::Right),
-            (_, Some('l')) => self.motion(Motion::Right),
-            (_, Some('w')) => self.motion(Motion::WordNext),
-            (_, Some('b')) => self.motion(Motion::WordPrev),
-            (KeyCode::Char('u'), _) if ctrl => self.motion(Motion::HalfPageUp),
-            (KeyCode::Char('d'), _) if ctrl => self.motion(Motion::HalfPageDown),
-            (_, Some('G')) if pressed => self.motion(Motion::Bottom),
-            (_, Some('n')) => self.search_step(true),
-            (_, Some('N')) => self.search_step(false),
-            (_, Some('/')) if pressed => {
+        match PaneKey::of(key, shortcuts) {
+            PaneKey::Bare(KeyCode::Left) | PaneKey::Shortcut('h') => self.motion(Motion::Left),
+            PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => self.motion(Motion::Down),
+            PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => self.motion(Motion::Up),
+            PaneKey::Bare(KeyCode::Right) | PaneKey::Shortcut('l') => self.motion(Motion::Right),
+            PaneKey::Shortcut('w') => self.motion(Motion::WordNext),
+            PaneKey::Shortcut('b') => self.motion(Motion::WordPrev),
+            PaneKey::Ctrl('u') => self.motion(Motion::HalfPageUp),
+            PaneKey::Ctrl('d') => self.motion(Motion::HalfPageDown),
+            PaneKey::Shortcut('G') if pressed => self.motion(Motion::Bottom),
+            PaneKey::Shortcut('n') => self.search_step(true),
+            PaneKey::Shortcut('N') => self.search_step(false),
+            PaneKey::Shortcut('/') if pressed => {
                 self.session.input = VisualInput::Searching(SingleLine::new());
                 (VisualKeyed::Changed, None)
             }
-            (_, Some('v')) if pressed => {
+            PaneKey::Shortcut('v') if pressed => {
                 self.session.cursor.toggle_selection(SelectionKind::Char);
                 (VisualKeyed::Changed, None)
             }
-            (_, Some('V')) if pressed => {
+            PaneKey::Shortcut('V') if pressed => {
                 self.session.cursor.toggle_selection(SelectionKind::Line);
                 (VisualKeyed::Changed, None)
             }
-            (_, Some('y')) if pressed => (self.yank(), None),
-            (_, Some(TEXT_FLASH_KEY)) if pressed => {
+            PaneKey::Shortcut('y') if pressed => (self.yank(), None),
+            PaneKey::Shortcut(TEXT_FLASH_KEY) if pressed => {
                 let flash = TextFlash::from_screen(self.screen, self.session.cursor.screen_pos());
                 self.session.input = VisualInput::Flashing(flash);
                 (VisualKeyed::Changed, None)
             }
-            (KeyCode::Esc, _) if bare && pressed => {
+            PaneKey::Bare(KeyCode::Esc) if pressed => {
                 if self.session.is_selecting() {
                     self.session.cursor.clear_selection();
                     assert!(!self.session.is_selecting());
@@ -5736,30 +5765,80 @@ mod tests {
         let typed = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let d = typed(KeyCode::Char(CLOSE));
         let welcome = Some(ViewId::of(12).unwrap());
-        assert_eq!(layout.closes(&d, 1), None);
-        assert_eq!(layout.closes(&d, 2), welcome, "d d closes it, by its id");
-        assert_eq!(layout.closes(&d, 3), None);
-        assert_eq!(layout.closes(&typed(KeyCode::Char('x')), 4), None);
+        assert_eq!(layout.closes(&d, 1, SingleKeyShortcuts::Enabled), None);
         assert_eq!(
-            layout.closes(&d, 5),
+            layout.closes(&d, 2, SingleKeyShortcuts::Enabled),
+            welcome,
+            "d d closes it, by its id"
+        );
+        assert_eq!(layout.closes(&d, 3, SingleKeyShortcuts::Enabled), None);
+        assert_eq!(
+            layout.closes(&typed(KeyCode::Char('x')), 4, SingleKeyShortcuts::Enabled),
+            None
+        );
+        assert_eq!(
+            layout.closes(&d, 5, SingleKeyShortcuts::Enabled),
             None,
             "another key between the two starts over"
         );
         let ctrl_d = KeyEvent::new(KeyCode::Char(CLOSE), KeyModifiers::CONTROL);
-        assert_eq!(layout.closes(&ctrl_d, 6), None);
-        assert_eq!(layout.closes(&d, 7), None, "Ctrl d is no d");
+        assert_eq!(layout.closes(&ctrl_d, 6, SingleKeyShortcuts::Enabled), None);
+        assert_eq!(
+            layout.closes(&d, 7, SingleKeyShortcuts::Enabled),
+            None,
+            "Ctrl d is no d"
+        );
         assert_eq!(layout.laid_out(laid(views(), 11, false)), LaidOut::Shown);
         assert_eq!(layout.laid_out(laid(views(), 12, false)), LaidOut::Shown);
         assert_eq!(
-            layout.closes(&d, 8),
+            layout.closes(&d, 8, SingleKeyShortcuts::Enabled),
             None,
             "a focus gone elsewhere and back starts over"
         );
-        assert_eq!(layout.closes(&d, 9), welcome);
-        assert_eq!(layout.closes(&d, 10), None);
+        assert_eq!(layout.closes(&d, 9, SingleKeyShortcuts::Enabled), welcome);
+        assert_eq!(layout.closes(&d, 10, SingleKeyShortcuts::Enabled), None);
         let elsewhere = "an input lune takes itself between the two starts over";
-        assert_eq!(layout.closes(&d, 12), None, "{elsewhere}");
-        assert_eq!(layout.closes(&d, 13), welcome);
+        assert_eq!(
+            layout.closes(&d, 12, SingleKeyShortcuts::Enabled),
+            None,
+            "{elsewhere}"
+        );
+        assert_eq!(layout.closes(&d, 13, SingleKeyShortcuts::Enabled), welcome);
+    }
+
+    #[test]
+    fn the_close_chord_follows_the_single_key_shortcuts_mode() {
+        use show_response::view::Found as Said;
+        let mut said = view(12, (0, 0, 20, 4), None);
+        said.found = Some(Said::Welcome(()));
+        let mut layout = Layout::new(worktree(1), None);
+        assert_eq!(layout.laid_out(laid(vec![said], 12, false)), LaidOut::Shown);
+        let welcome = Some(ViewId::of(12).unwrap());
+        let bare = KeyEvent::new(KeyCode::Char(CLOSE), KeyModifiers::NONE);
+        let alt = KeyEvent::new(KeyCode::Char(CLOSE), KeyModifiers::ALT);
+
+        let disabled = SingleKeyShortcuts::Disabled;
+        for (input, key) in (1..).zip([bare, bare, alt, alt, bare]) {
+            assert_eq!(layout.closes(&key, input, disabled), None, "{key:?}");
+        }
+        let in_alt = SingleKeyShortcuts::Alt;
+        assert_eq!(layout.closes(&bare, 6, in_alt), None);
+        assert_eq!(layout.closes(&bare, 7, in_alt), None, "bare d never leads");
+        assert_eq!(layout.closes(&alt, 8, in_alt), None);
+        assert_eq!(layout.closes(&bare, 9, in_alt), welcome, "Alt d then d");
+        assert_eq!(layout.closes(&alt, 10, in_alt), None);
+        assert_eq!(layout.closes(&alt, 11, in_alt), welcome, "Alt d Alt d");
+
+        for (mode, expected) in [
+            (SingleKeyShortcuts::Enabled, "d d  close it"),
+            (SingleKeyShortcuts::Alt, "Alt d d  close it"),
+            (SingleKeyShortcuts::Disabled, "Close it from the sidebar"),
+        ] {
+            assert_eq!(
+                welcome_keys(mode),
+                format!("{expected}   Ctrl hjkl  another view")
+            );
+        }
     }
 
     #[test]
@@ -5772,13 +5851,20 @@ mod tests {
         layout.laid_out(laid(views(), 12, false));
         let kind = |kind| KeyEvent::new_with_kind(KeyCode::Char(CLOSE), KeyModifiers::NONE, kind);
         let (d, held) = (kind(KeyEventKind::Press), kind(KeyEventKind::Repeat));
-        assert_eq!(layout.closes(&d, 1), None);
+        assert_eq!(layout.closes(&d, 1, SingleKeyShortcuts::Enabled), None);
         for input in 2..6 {
             assert!(!layout.held_after_close(&held));
-            assert_eq!(layout.closes(&held, input), None, "a held d is no d d");
+            assert_eq!(
+                layout.closes(&held, input, SingleKeyShortcuts::Enabled),
+                None,
+                "a held d is no d d"
+            );
         }
-        assert_eq!(layout.closes(&d, 6), None);
-        assert_eq!(layout.closes(&d, 7), Some(ViewId::of(12).unwrap()));
+        assert_eq!(layout.closes(&d, 6, SingleKeyShortcuts::Enabled), None);
+        assert_eq!(
+            layout.closes(&d, 7, SingleKeyShortcuts::Enabled),
+            Some(ViewId::of(12).unwrap())
+        );
         assert_eq!(
             layout.laid_out(laid(vec![view(11, (0, 0, 20, 4), Some(1))], 11, false)),
             LaidOut::Shown,
@@ -6138,15 +6224,15 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let kind = |kind| KeyEvent::new_with_kind(KeyCode::Char(CLOSE), KeyModifiers::NONE, kind);
         let (d, held) = (kind(KeyEventKind::Press), kind(KeyEventKind::Repeat));
-        assert_eq!(layout.closes(&d, 1), None);
+        assert_eq!(layout.closes(&d, 1, SingleKeyShortcuts::Enabled), None);
         assert_eq!(
-            layout.closes(&held, 2),
+            layout.closes(&held, 2, SingleKeyShortcuts::Enabled),
             None,
             "holding d does not close a review pane"
         );
-        assert_eq!(layout.closes(&d, 3), None);
+        assert_eq!(layout.closes(&d, 3, SingleKeyShortcuts::Enabled), None);
         assert_eq!(
-            layout.closes(&d, 4),
+            layout.closes(&d, 4, SingleKeyShortcuts::Enabled),
             Some(terminal(12)),
             "d d closes the review pane"
         );
@@ -7139,12 +7225,15 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let d = KeyEvent::new(KeyCode::Char(CLOSE), KeyModifiers::NONE);
         assert_eq!(layout.laid_out(sleeping()), LaidOut::Shown);
-        assert_eq!(layout.closes(&d, 1), None);
+        assert_eq!(layout.closes(&d, 1, SingleKeyShortcuts::Enabled), None);
         let live = laid(vec![view(11, (0, 0, 20, 4), Some(1))], 11, false);
         assert_eq!(layout.laid_out(live), LaidOut::Shown);
         assert_eq!(layout.laid_out(sleeping()), LaidOut::Shown);
-        assert_eq!(layout.closes(&d, 2), None);
-        assert_eq!(layout.closes(&d, 3), Some(terminal(11)));
+        assert_eq!(layout.closes(&d, 2, SingleKeyShortcuts::Enabled), None);
+        assert_eq!(
+            layout.closes(&d, 3, SingleKeyShortcuts::Enabled),
+            Some(terminal(11))
+        );
     }
 
     #[test]
@@ -7831,7 +7920,12 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(viewed.visual_pending_go());
         let area = Rect::new(0, 0, 24, 7);
         let mut buffer = Buffer::empty(area);
-        let _ = viewed.draw(Clean::of_empty(&mut buffer, area), None, None);
+        let _ = viewed.draw(
+            Clean::of_empty(&mut buffer, area),
+            None,
+            None,
+            SingleKeyShortcuts::Enabled,
+        );
         let rendered: String = (0..area.height)
             .map(|row| {
                 (0..area.width)
