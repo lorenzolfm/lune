@@ -25,11 +25,11 @@ use crate::api::{
     OpenForwardResponse, PasteRequest, PostPullAckRequest, PostReviewCommentsRequest, PruneRequest,
     PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
-    SearchSessionsResponse, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
-    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest,
-    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    SearchSessionsResponse, SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, StartFlowRequest, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest, UnwatchReviewResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
@@ -827,6 +827,13 @@ impl Daemon for OverTailnet {
         request: Request<SetFlowLimitsRequest>,
     ) -> Result<Response<SetFlowLimitsResponse>, Status> {
         Daemon::set_flow_limits(&*self.0, request).await
+    }
+
+    async fn set_flow_hold(
+        &self,
+        request: Request<SetFlowHoldRequest>,
+    ) -> Result<Response<SetFlowHoldResponse>, Status> {
+        Daemon::set_flow_hold(&*self.0, request).await
     }
 
     async fn report_flow_step(
@@ -1729,10 +1736,10 @@ mod tests {
             ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
             MakeWorktreeRequest, PasteRequest, PostPullAckRequest, PruneRequest, PrunesRequest,
             ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-            SearchSessionsRequest, SearchSessionsResponse, SetFlowLimitsRequest,
-            SetFlowLimitsResponse, StartFlowRequest, StartReviewFixFlowRequest,
-            StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
-            WaitingResponse,
+            SearchSessionsRequest, SearchSessionsResponse, SetFlowHoldRequest, SetFlowHoldResponse,
+            SetFlowLimitsRequest, SetFlowLimitsResponse, StartFlowRequest,
+            StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
+            TranscriptEndsResponse, WaitingRequest, WaitingResponse,
         };
         use crate::mux::own::api::{self as mux, ToViewer, to_viewer};
 
@@ -2311,6 +2318,12 @@ mod tests {
                 &self,
                 _: Request<SetFlowLimitsRequest>,
             ) -> Result<Response<SetFlowLimitsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn set_flow_hold(
+                &self,
+                _: Request<SetFlowHoldRequest>,
+            ) -> Result<Response<SetFlowHoldResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn report_flow_step(

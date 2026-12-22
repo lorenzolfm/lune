@@ -93,11 +93,20 @@ extension Luned {
     }
 
     func startFlow(
-        on machine: String, worktree: UInt64, interactive: Bool, prompt: String? = nil
+        on machine: String, worktree: UInt64, interactive: Bool, prompt: String? = nil,
+        landHold: LandHold = .unheld
     ) async throws -> Flow {
         let (core, far) = try route(to: machine)
         return try await core.startFlow(
-            on: far, worktree: worktree, interactive: interactive, prompt: prompt)
+            on: far, worktree: worktree, interactive: interactive, prompt: prompt,
+            landHold: landHold)
+    }
+
+    func setFlowHold(
+        on machine: String, worktree: UInt64, landHold: LandHold
+    ) async throws -> Flow {
+        let (core, far) = try route(to: machine)
+        return try await core.setFlowHold(on: far, worktree: worktree, landHold: landHold)
     }
 
     func controlFlow(

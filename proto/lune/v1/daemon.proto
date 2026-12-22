@@ -58,6 +58,7 @@ service Daemon {
   rpc StartReviewFixFlow(StartReviewFixFlowRequest) returns (FlowStateResponse);
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
   rpc SetFlowLimits(SetFlowLimitsRequest) returns (SetFlowLimitsResponse);
+  rpc SetFlowHold(SetFlowHoldRequest) returns (SetFlowHoldResponse);
   rpc ReportFlowStep(ReportFlowStepRequest) returns (ReportFlowStepResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
@@ -1901,6 +1902,8 @@ message FlowSummary {
   optional string effort = 33;
   optional Harness harness_next = 34;
   bool overnight = 36;
+  optional string pending_land_hold = 37;
+  bool land_hold_editable = 38;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -1987,6 +1990,25 @@ message SetFlowLimitsRequest {
 }
 
 message SetFlowLimitsResponse {
+  FlowSummary flow = 1;
+}
+
+message SetFlowHoldRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  oneof hold {
+    google.protobuf.Empty clear = 3;
+    ManualHold manual = 4;
+    string after_pr_url = 5;
+    fixed64 after_worktree = 6;
+    uint32 after_pr_number = 7;
+  }
+  message ManualHold {
+    optional string reason = 1;
+  }
+}
+
+message SetFlowHoldResponse {
   FlowSummary flow = 1;
 }
 

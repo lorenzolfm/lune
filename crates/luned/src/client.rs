@@ -1566,6 +1566,17 @@ impl Shared {
         .await
     }
 
+    pub async fn set_flow_hold(
+        &self,
+        answer: Answer,
+        request: api::SetFlowHoldRequest,
+    ) -> Result<api::SetFlowHoldResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.set_flow_hold(request).await
+        })
+        .await
+    }
+
     pub async fn report_flow_step(
         &self,
         answer: Answer,
@@ -3303,6 +3314,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::SetFlowLimitsRequest>,
         ) -> Result<GrpcResponse<api::SetFlowLimitsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn set_flow_hold(
+            &self,
+            _: GrpcRequest<api::SetFlowHoldRequest>,
+        ) -> Result<GrpcResponse<api::SetFlowHoldResponse>, Status> {
             Err(unserved())
         }
 

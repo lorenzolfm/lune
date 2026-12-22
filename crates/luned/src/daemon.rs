@@ -77,13 +77,13 @@ use crate::api::{
     PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
     RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
-    SearchSessionsResponse, SendInputRequest, SetFlowLimitsRequest, SetFlowLimitsResponse,
-    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WaitingResponse, WatchReviewRequest,
+    SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest, SetFlowHoldResponse,
+    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest,
+    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
+    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
+    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -3483,9 +3483,7 @@ impl Daemon for Host {
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
         use api::start_flow_request::{Entry, held_start};
-        use lune_domain::flows::{
-            FlowLabel, HoldReason, LandAfter, LandHold, NAME_BYTES_MAX, PrState, StartLandHold,
-        };
+        use lune_domain::flows::{HoldReason, StartLandHold};
         use lune_protocol::github::PullPage;
         let StartFlowRequest {
             on,
@@ -3618,133 +3616,14 @@ impl Daemon for Host {
                     return Err(PreconditionFailed::new(why).into());
                 }
             };
-            let reject_if_own_pr = |pr: &PullPage| -> Result<(), DaemonError> {
-                if matches!(parsed_entry, FlowEntry::PullRequest)
-                    && let Ok(flows::ops::PrPoll::Found(own)) = flows::ops::poll_pr_checked(
-                        &folder.dir,
-                        "flows::land_after",
-                        Some(github::client().pr_cache_ttl()),
-                    )
-                    && own.url.same_repository(pr)
-                    && own.url.number() == pr.number()
-                {
-                    return Err(PreconditionFailed::new(
-                        "a flow cannot land after its own pull request",
-                    )
-                    .into());
-                }
-                Ok(())
+            let own_pr = match parsed_entry {
+                FlowEntry::PullRequest => OwnPr::Read,
+                FlowEntry::Implement { .. } => OwnPr::NotOpened,
             };
-            let land_hold = match parsed_hold {
-                None => None,
-                Some(StartLandHold::Manual(reason)) => Some(LandHold::Manual { reason }),
-                Some(StartLandHold::AfterPr(pr)) => {
-                    reject_if_own_pr(&pr)?;
-                    Some(LandHold::After(LandAfter::PullRequest { pr }))
-                }
-                Some(StartLandHold::AfterPrNumber(number)) => {
-                    let pr = github::pull_page_of_number(&folder.dir, number)
-                        .map_err(PreconditionFailed::new)?;
-                    reject_if_own_pr(&pr)?;
-                    Some(LandHold::After(LandAfter::PullRequest { pr }))
-                }
-                Some(StartLandHold::AfterWorktree(after_wt)) => {
-                    if after_wt == worktree_id {
-                        return Err(
-                            PreconditionFailed::new("a flow cannot land after itself").into()
-                        );
-                    }
-                    let after_folder = worktree_folder(&layouts, after_wt)?;
-                    let state = flows::ask(&flows, |answer| flows::Command::LandAfterWorktree {
-                        worktree: after_wt,
-                        answer,
-                    })?;
-                    match state {
-                        flows::LandAfterWorktreeState::Merged => None,
-                        flows::LandAfterWorktreeState::ActiveNonLanding => {
-                            return Err(PreconditionFailed::new(format!(
-                                "worktree {} runs a flow that does not land",
-                                after_folder.dir
-                            ))
-                            .into());
-                        }
-                        flows::LandAfterWorktreeState::ActiveLanding => {
-                            let raw_name = after_folder
-                                .dir
-                                .as_path()
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or_else(|| after_folder.dir.as_str())
-                                .trim();
-                            let cleaned: String =
-                                raw_name.chars().filter(|c| !c.is_control()).collect();
-                            let end = cleaned.floor_char_boundary(cleaned.len().min(NAME_BYTES_MAX));
-                            let label_text = cleaned[..end].trim();
-                            let label = FlowLabel::parse(
-                                "worktree",
-                                if label_text.is_empty() {
-                                    "worktree"
-                                } else {
-                                    label_text
-                                },
-                            )
-                            .map_err(PreconditionFailed::new)?;
-                            Some(LandHold::After(LandAfter::Worktree {
-                                worktree: after_wt,
-                                label,
-                            }))
-                        }
-                        flows::LandAfterWorktreeState::NoActiveFlow => {
-                            match flows::ops::poll_pr_checked(
-                                &after_folder.dir,
-                                "flows::land_after",
-                                None,
-                            ) {
-                                Ok(flows::ops::PrPoll::Found(pr)) => match pr.state {
-                                    PrState::Merged => None,
-                                    PrState::Closed => {
-                                        return Err(PreconditionFailed::new(format!(
-                                            "{} is already closed without merging",
-                                            pr.url.url()
-                                        ))
-                                        .into());
-                                    }
-                                    PrState::Open | PrState::Draft => {
-                                        reject_if_own_pr(&pr.url)?;
-                                        Some(LandHold::After(LandAfter::PullRequest { pr: pr.url }))
-                                    }
-                                },
-                                Ok(
-                                    flows::ops::PrPoll::NoPullRequest | flows::ops::PrPoll::Detached,
-                                ) => {
-                                    return Err(PreconditionFailed::new(format!(
-                                        "worktree {} has no active flow or pull request to land after",
-                                        after_folder.dir
-                                    ))
-                                    .into());
-                                }
-                                Ok(
-                                    flows::ops::PrPoll::Moved
-                                    | flows::ops::PrPoll::UnreadableSelector { .. },
-                                ) => {
-                                    return Err(PreconditionFailed::new(format!(
-                                        "cannot read pull request for worktree {}",
-                                        after_folder.dir
-                                    ))
-                                    .into());
-                                }
-                                Err(why) => {
-                                    return Err(PreconditionFailed::new(format!(
-                                        "cannot check pull request on {}: {why}",
-                                        after_folder.dir
-                                    ))
-                                    .into());
-                                }
-                            }
-                        }
-                    }
-                }
-            };
+            let land_hold = parsed_hold
+                .map(|hold| resolve_land_hold(&layouts, &flows, worktree_id, &folder, own_pr, hold))
+                .transpose()?
+                .flatten();
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -4011,6 +3890,79 @@ impl Daemon for Host {
         })
         .await??;
         Ok(Response::new(SetFlowLimitsResponse {
+            flow: Some(updated),
+        }))
+    }
+
+    async fn set_flow_hold(
+        &self,
+        request: Request<SetFlowHoldRequest>,
+    ) -> Result<Response<SetFlowHoldResponse>, Status> {
+        use lune_domain::flows::{HoldReason, StartLandHold};
+        use lune_protocol::github::PullPage;
+        let SetFlowHoldRequest { on, worktree, hold } = request.into_inner();
+        let worktree_id = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let parsed_hold = match hold.as_ref() {
+            Some(api::set_flow_hold_request::Hold::Clear(())) => None,
+            Some(api::set_flow_hold_request::Hold::Manual(manual)) => {
+                let reason = manual
+                    .reason
+                    .as_deref()
+                    .map(HoldReason::parse)
+                    .transpose()
+                    .map_err(InvalidRequest::new)?;
+                Some(StartLandHold::Manual(reason))
+            }
+            Some(api::set_flow_hold_request::Hold::AfterPrUrl(url)) => {
+                let pr = PullPage::parse(url).map_err(InvalidRequest::new)?;
+                Some(StartLandHold::AfterPr(pr))
+            }
+            Some(api::set_flow_hold_request::Hold::AfterPrNumber(raw)) => {
+                let number = std::num::NonZeroU32::new(*raw)
+                    .ok_or_else(|| InvalidRequest::new("pull request number must be positive"))?;
+                Some(StartLandHold::AfterPrNumber(number))
+            }
+            Some(api::set_flow_hold_request::Hold::AfterWorktree(raw)) => {
+                let after = layouts::id("worktree", *raw)
+                    .map(WorktreeId::new)
+                    .map_err(InvalidRequest::new)?;
+                Some(StartLandHold::AfterWorktree(after))
+            }
+            None => {
+                return Err(InvalidRequest::new("set flow hold request is missing hold").into());
+            }
+        };
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .set_flow_hold(SetFlowHoldRequest {
+                    on: None,
+                    worktree,
+                    hold,
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let updated = blocking(move || -> Result<_, DaemonError> {
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            let land_hold = parsed_hold
+                .map(|hold| {
+                    resolve_land_hold(&layouts, &flows, worktree_id, &folder, OwnPr::Read, hold)
+                })
+                .transpose()?
+                .flatten();
+            let result = flows::ask(&flows, |answer| flows::Command::SetHold {
+                worktree: worktree_id,
+                folder,
+                hold: land_hold,
+                answer,
+            })?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(SetFlowHoldResponse {
             flow: Some(updated),
         }))
     }
@@ -4784,6 +4736,143 @@ fn clone_target(
         answer,
     })?;
     target.map_err(|why| PreconditionFailed::new(why).into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnPr {
+    Read,
+    NotOpened,
+}
+
+fn resolve_land_hold(
+    layouts: &SyncSender<layouts::Command>,
+    flows: &SyncSender<flows::Command>,
+    worktree_id: WorktreeId,
+    folder: &Rooted,
+    own_pr: OwnPr,
+    hold: lune_domain::flows::StartLandHold,
+) -> Result<Option<lune_domain::flows::LandHold>, DaemonError> {
+    use lune_domain::flows::{
+        FlowLabel, LandAfter, LandHold, NAME_BYTES_MAX, PrState, StartLandHold,
+    };
+    use lune_protocol::github::PullPage;
+    let reject_if_own_pr = |pr: &PullPage| -> Result<(), DaemonError> {
+        if own_pr == OwnPr::Read
+            && let Ok(flows::ops::PrPoll::Found(own)) = flows::ops::poll_pr_checked(
+                &folder.dir,
+                "flows::land_after",
+                Some(github::client().pr_cache_ttl()),
+            )
+            && own.url.same_repository(pr)
+            && own.url.number() == pr.number()
+        {
+            return Err(
+                PreconditionFailed::new("a flow cannot land after its own pull request").into(),
+            );
+        }
+        Ok(())
+    };
+    Ok(match hold {
+        StartLandHold::Manual(reason) => Some(LandHold::Manual { reason }),
+        StartLandHold::AfterPr(pr) => {
+            reject_if_own_pr(&pr)?;
+            Some(LandHold::After(LandAfter::PullRequest { pr }))
+        }
+        StartLandHold::AfterPrNumber(number) => {
+            let pr = github::pull_page_of_number(&folder.dir, number)
+                .map_err(PreconditionFailed::new)?;
+            reject_if_own_pr(&pr)?;
+            Some(LandHold::After(LandAfter::PullRequest { pr }))
+        }
+        StartLandHold::AfterWorktree(after_wt) => {
+            if after_wt == worktree_id {
+                return Err(PreconditionFailed::new("a flow cannot land after itself").into());
+            }
+            let after_folder = worktree_folder(layouts, after_wt)?;
+            let state = flows::ask(flows, |answer| flows::Command::LandAfterWorktree {
+                worktree: after_wt,
+                answer,
+            })?;
+            match state {
+                flows::LandAfterWorktreeState::Merged => None,
+                flows::LandAfterWorktreeState::ActiveNonLanding => {
+                    return Err(PreconditionFailed::new(format!(
+                        "worktree {} runs a flow that does not land",
+                        after_folder.dir
+                    ))
+                    .into());
+                }
+                flows::LandAfterWorktreeState::ActiveLanding => {
+                    let raw_name = after_folder
+                        .dir
+                        .as_path()
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_else(|| after_folder.dir.as_str())
+                        .trim();
+                    let cleaned: String = raw_name.chars().filter(|c| !c.is_control()).collect();
+                    let end = cleaned.floor_char_boundary(cleaned.len().min(NAME_BYTES_MAX));
+                    let label_text = cleaned[..end].trim();
+                    let label = FlowLabel::parse(
+                        "worktree",
+                        if label_text.is_empty() {
+                            "worktree"
+                        } else {
+                            label_text
+                        },
+                    )
+                    .map_err(PreconditionFailed::new)?;
+                    Some(LandHold::After(LandAfter::Worktree {
+                        worktree: after_wt,
+                        label,
+                    }))
+                }
+                flows::LandAfterWorktreeState::NoActiveFlow => {
+                    match flows::ops::poll_pr_checked(&after_folder.dir, "flows::land_after", None)
+                    {
+                        Ok(flows::ops::PrPoll::Found(pr)) => match pr.state {
+                            PrState::Merged => None,
+                            PrState::Closed => {
+                                return Err(PreconditionFailed::new(format!(
+                                    "{} is already closed without merging",
+                                    pr.url.url()
+                                ))
+                                .into());
+                            }
+                            PrState::Open | PrState::Draft => {
+                                reject_if_own_pr(&pr.url)?;
+                                Some(LandHold::After(LandAfter::PullRequest { pr: pr.url }))
+                            }
+                        },
+                        Ok(flows::ops::PrPoll::NoPullRequest | flows::ops::PrPoll::Detached) => {
+                            return Err(PreconditionFailed::new(format!(
+                                "worktree {} has no active flow or pull request to land after",
+                                after_folder.dir
+                            ))
+                            .into());
+                        }
+                        Ok(
+                            flows::ops::PrPoll::Moved
+                            | flows::ops::PrPoll::UnreadableSelector { .. },
+                        ) => {
+                            return Err(PreconditionFailed::new(format!(
+                                "cannot read pull request for worktree {}",
+                                after_folder.dir
+                            ))
+                            .into());
+                        }
+                        Err(why) => {
+                            return Err(PreconditionFailed::new(format!(
+                                "cannot check pull request on {}: {why}",
+                                after_folder.dir
+                            ))
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn worktree_folder(

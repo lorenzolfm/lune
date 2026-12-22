@@ -38,6 +38,8 @@ pub struct FlowRow {
     pub step_limits: Option<StepLimits>,
     pub landing: bool,
     pub overnight: bool,
+    pub pending_land_hold: Option<String>,
+    pub land_hold_editable: bool,
     pub since: Option<SystemTime>,
 }
 
@@ -57,6 +59,11 @@ impl FlowRow {
         let bounded = [
             ("badge", Some(&said.badge), BADGE_BYTES_MAX),
             ("detail", said.detail.as_ref(), REASON_BYTES_MAX),
+            (
+                "pending land hold",
+                said.pending_land_hold.as_ref(),
+                REASON_BYTES_MAX,
+            ),
             ("awaiting_idle", awaiting_idle, REASON_BYTES_MAX),
         ];
         for (field, text, bytes_max) in bounded {
@@ -163,12 +170,29 @@ impl FlowRow {
             step_limits,
             landing: said.landing,
             overnight: said.overnight,
+            pending_land_hold: said
+                .pending_land_hold
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+            land_hold_editable: said.land_hold_editable,
             since,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
         assert!(row.awaiting_idle.is_none() || row.is_paused());
         Ok(row)
+    }
+
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        matches!(self.status, FlowStatus::Held { .. })
+    }
+
+    #[must_use]
+    pub fn has_land_hold(&self) -> bool {
+        self.is_held() || self.pending_land_hold.is_some()
     }
 
     #[must_use]
@@ -1495,6 +1519,8 @@ mod tests {
             step_limits: None,
             landing: false,
             overnight: false,
+            pending_land_hold: None,
+            land_hold_editable: false,
             since_secs: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
@@ -1549,6 +1575,27 @@ mod tests {
         let mut missing_status = valid();
         missing_status.status = None;
         assert!(FlowRow::of_api(&missing_status).is_err());
+
+        let mut with_hold = valid();
+        with_hold.pending_land_hold = Some("wait for QA".to_owned());
+        assert_eq!(
+            FlowRow::of_api(&with_hold)
+                .unwrap()
+                .pending_land_hold
+                .as_deref(),
+            Some("wait for QA")
+        );
+
+        let mut blank_hold = valid();
+        blank_hold.pending_land_hold = Some("   ".to_owned());
+        assert_eq!(
+            FlowRow::of_api(&blank_hold).unwrap().pending_land_hold,
+            None
+        );
+
+        let mut huge_hold = valid();
+        huge_hold.pending_land_hold = Some("a".repeat(5000));
+        assert!(FlowRow::of_api(&huge_hold).is_err());
 
         let mut zero_view = valid();
         zero_view.active_view = Some(0);

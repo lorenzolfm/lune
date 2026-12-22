@@ -101,16 +101,30 @@ struct FlowsView: View {
                             ForEach(rows, id: \.seat) { entry in
                                 FlowRow(
                                     entry: entry, now: clock.date,
-                                    busy: flowCoordinator.isBusy(entry.seat)
-                                ) { control, harness in
-                                    flowCoordinator.request(
-                                        control,
-                                        harness: harness,
-                                        on: FlowControlTarget(entry: entry),
-                                        in: luned,
-                                        feedback: flowFeedback(failureTitle: "Couldn’t update flow")
-                                    )
-                                }
+                                    busy: flowCoordinator.isBusy(entry.seat),
+                                    perform: { control, harness in
+                                        flowCoordinator.request(
+                                            control,
+                                            harness: harness,
+                                            on: FlowControlTarget(entry: entry),
+                                            in: luned,
+                                            feedback: flowFeedback(
+                                                failureTitle: "Couldn’t update flow")
+                                        )
+                                    },
+                                    onEditHold: {
+                                        flowCoordinator.beginHoldEdit(
+                                            on: FlowControlTarget(entry: entry))
+                                    },
+                                    onClearHold: {
+                                        flowCoordinator.clearHold(
+                                            of: FlowControlTarget(entry: entry),
+                                            in: luned,
+                                            feedback: flowFeedback(
+                                                failureTitle: "Couldn’t update flow")
+                                        )
+                                    }
+                                )
                             }
                         } header: {
                             InboxSectionHeader(
@@ -221,6 +235,8 @@ private struct FlowRow: View {
     let now: Date
     let busy: Bool
     let perform: (FlowControl, Harness?) -> Void
+    let onEditHold: () -> Void
+    let onClearHold: () -> Void
     @Environment(Luned.self) private var luned
 
     var body: some View {
@@ -253,33 +269,31 @@ private struct FlowRow: View {
                     flow: entry.flow,
                     label: "Flow actions for \(entry.worktreeName)",
                     disabled: busy,
-                    perform: perform
+                    perform: perform,
+                    onEditHold: onEditHold,
+                    onClearHold: onClearHold
                 )
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            ForEach(swipeControls, id: \.self) { control in
+            ForEach(entry.flow.swipeControls, id: \.self) { control in
                 Button(
                     control.title(for: entry.flow.state),
-                    systemImage: control.systemImage
+                    systemImage: control.systemImage(for: entry.flow.state)
                 ) { perform(control, nil) }
                 .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
                 .disabled(busy)
             }
         }
         .contextMenu {
-            FlowControlButtons(flow: entry.flow, disabled: busy, perform: perform)
+            FlowControlButtons(
+                flow: entry.flow,
+                disabled: busy,
+                perform: perform,
+                onEditHold: onEditHold,
+                onClearHold: onClearHold
+            )
         }
-    }
-
-    private var swipeControls: [FlowControl] {
-        let priority: [FlowControl] = [.pause, .resume, .takeOver]
-        let offered = entry.flow.controls
-        let others = offered.filter { !priority.contains($0) && !$0.isDestructive }
-        let swipe = Array((priority.filter(offered.contains) + others).prefix(3))
-        assert(Set(swipe).count == swipe.count)
-        assert(swipe.allSatisfy { !$0.isDestructive && offered.contains($0) })
-        return swipe
     }
 
     private var row: some View {
@@ -320,6 +334,12 @@ private struct FlowRow: View {
                 Text(detail)
                     .font(Palette.Typography.rowSubtitle)
                     .foregroundStyle(Palette.mute)
+                    .adaptiveLineLimit(2)
+            }
+            if let holdLine = flow.pendingLandHoldLine {
+                Label(holdLine, systemImage: "hand.raised")
+                    .font(Palette.Typography.metadata)
+                    .foregroundStyle(Palette.flow(.held(noticeDismissed: false)))
                     .adaptiveLineLimit(2)
             }
             if let waiting = flow.awaitingIdleText {

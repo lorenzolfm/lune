@@ -422,6 +422,14 @@ pub struct Flow {
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
     pub overnight: bool,
+    pub pending_land_hold: Option<String>,
+    pub land_hold_editable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum LandHold {
+    Unheld,
+    Manual { reason: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -1359,6 +1367,13 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     {
         return Err("flow detail exceeds limit".to_owned());
     }
+    if said
+        .pending_land_hold
+        .as_ref()
+        .is_some_and(|hold| hold.len() > lune_domain::flows::REASON_BYTES_MAX)
+    {
+        return Err("flow pending land hold exceeds limit".to_owned());
+    }
     let paused = match &said.status {
         Some(api::flow_summary::Status::Paused(paused)) => Some(paused),
         _ => None,
@@ -1436,6 +1451,12 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
+    let pending_land_hold = said
+        .pending_land_hold
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
     let awaiting_idle = awaiting_idle
         .map(str::trim)
         .filter(|text| !text.is_empty())
@@ -1493,6 +1514,8 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         controls,
         interactive,
         overnight: said.overnight,
+        pending_land_hold,
+        land_hold_editable: said.land_hold_editable,
     })
 }
 
@@ -1958,6 +1981,8 @@ mod tests {
             step_limits: None,
             landing: false,
             overnight: false,
+            pending_land_hold: None,
+            land_hold_editable: false,
             since_secs: None,
         }
     }
@@ -3254,6 +3279,8 @@ mod tests {
             step_limits: None,
             landing: false,
             overnight: false,
+            pending_land_hold: None,
+            land_hold_editable: false,
             since_secs: None,
         };
         let confirming = flow_of(
@@ -3287,6 +3314,21 @@ mod tests {
 
         let missing_status = summary(None);
         assert!(flow_of(5, &missing_status).is_err());
+
+        let mut with_hold = summary(Some(api::flow_summary::Status::Running(())));
+        with_hold.pending_land_hold = Some("  wait for release  ".to_owned());
+        assert_eq!(
+            flow_of(5, &with_hold).unwrap().pending_land_hold.as_deref(),
+            Some("wait for release")
+        );
+
+        let mut blank_hold = summary(Some(api::flow_summary::Status::Running(())));
+        blank_hold.pending_land_hold = Some("   ".to_owned());
+        assert_eq!(flow_of(5, &blank_hold).unwrap().pending_land_hold, None);
+
+        let mut oversized_hold = summary(Some(api::flow_summary::Status::Running(())));
+        oversized_hold.pending_land_hold = Some("h".repeat(5000));
+        assert!(flow_of(5, &oversized_hold).is_err());
 
         let mut running_with_dismiss = summary(Some(api::flow_summary::Status::Running(())));
         running_with_dismiss

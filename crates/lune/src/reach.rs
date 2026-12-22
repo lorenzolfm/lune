@@ -782,6 +782,16 @@ impl Luned {
         Ok(reply.flow)
     }
 
+    pub fn set_flow_hold(
+        &mut self,
+        mut request: luned::api::SetFlowHoldRequest,
+    ) -> Result<Option<FlowSummary>, String> {
+        request.on = self.asked_on();
+        let reply = self
+            .ask(|daemon, patience| async move { daemon.set_flow_hold(patience, request).await })?;
+        Ok(reply.flow)
+    }
+
     pub fn start_orchestrator(
         &mut self,
         target: &Target,

@@ -3118,6 +3118,11 @@ pub enum Asked {
         control: FlowControl,
         harness: Option<FlowHarness>,
     },
+    SetFlowHold {
+        on: Machine,
+        worktree: WorktreeId,
+        hold: Option<Box<lune_domain::flows::StartLandHold>>,
+    },
     RemoveOvernightOrder {
         on: Machine,
         issue: GitHubIssuePage,
@@ -11274,6 +11279,7 @@ impl SidebarState {
                 control,
                 harness,
             },
+            Done::SetFlowHold { on, worktree, hold } => Asked::SetFlowHold { on, worktree, hold },
             Done::RemoveOvernightOrder { on, issue } => Asked::RemoveOvernightOrder { on, issue },
             Done::RemoveOvernightOrders { on, issues } => {
                 Asked::RemoveOvernightOrders { on, issues }
@@ -15351,7 +15357,7 @@ fn under_worktree(
 }
 
 fn flow_line_text(flow: &FlowRow) -> String {
-    if flow.status.is_taken_over() {
+    let base = if flow.status.is_taken_over() {
         match flow.stage_skills.as_ref() {
             Some(skills) if skills.is_single() => {
                 format!(
@@ -15381,6 +15387,10 @@ fn flow_line_text(flow: &FlowRow) -> String {
         format!("{} · {why}", flow.badge)
     } else {
         flow.badge.clone()
+    };
+    match flow.pending_land_hold.as_deref() {
+        Some(hold) if !flow.is_held() => format!("{base} · hold: {hold}"),
+        Some(_) | None => base,
     }
 }
 
@@ -23378,6 +23388,8 @@ mod tests {
             landing: false,
             overnight: false,
             since: None,
+            pending_land_hold: None,
+            land_hold_editable: false,
         };
         let mut sidebar = own_two_sessions();
         sidebar.edit(|state| {
@@ -23554,11 +23566,26 @@ mod tests {
             landing: false,
             overnight: false,
             since: None,
+            pending_land_hold: None,
+            land_hold_editable: false,
         };
         assert_eq!(
             flow_line_text(&taken),
             "3/5 illegal-states · skill make-illegal-states-unrepresentable"
         );
+        let mut held_pending = taken.clone();
+        held_pending.pending_land_hold = Some("wait for QA".to_owned());
+        assert_eq!(
+            flow_line_text(&held_pending),
+            "3/5 illegal-states · skill make-illegal-states-unrepresentable · hold: wait for QA"
+        );
+        let mut already_held = held_pending.clone();
+        already_held.status = FlowStatus::Held {
+            notice_dismissed: false,
+        };
+        already_held.badge = "held".to_owned();
+        already_held.detail = Some("wait for QA".to_owned());
+        assert_eq!(flow_line_text(&already_held), "held · wait for QA");
         let mut multi_skill = taken.clone();
         multi_skill.stage_skills = Some(
             ReviewSkills::parse(
@@ -32157,6 +32184,8 @@ mod tests {
             landing: false,
             overnight: false,
             since: None,
+            pending_land_hold: None,
+            land_hold_editable: false,
         }
     }
 

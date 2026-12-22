@@ -27,7 +27,9 @@ struct FlowControlsTests {
             limitResetsAt: nil,
             controls: controls,
             interactive: false,
-            overnight: overnight)
+            overnight: overnight,
+            pendingLandHold: nil,
+            landHoldEditable: false)
     }
 
     private func pausedFlow(
@@ -50,7 +52,9 @@ struct FlowControlsTests {
             limitResetsAt: nil,
             controls: controls,
             interactive: false,
-            overnight: false)
+            overnight: false,
+            pendingLandHold: nil,
+            landHoldEditable: false)
     }
 
     @Test func activeNonDoneFlowsAllowHarnessSwitchingWithoutPausedControls() {

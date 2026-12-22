@@ -54,7 +54,7 @@ extension Flow {
     }
 
     var hasMenuActions: Bool {
-        !controls.isEmpty || canSwitchHarness || awaitingIdleMenuText != nil
+        !controls.isEmpty || canSwitchHarness || landHoldEditable || awaitingIdleMenuText != nil
     }
 
     var switchHarnessControl: FlowControl? {
@@ -182,6 +182,8 @@ struct FlowControlFeedback {
 final class FlowControlCoordinator {
     private(set) var busy: Set<WorktreeSeat> = []
     private(set) var pendingAbort: FlowControlTarget?
+    private(set) var pendingReleaseHold: FlowControlTarget?
+    private(set) var pendingHoldEdit: FlowControlTarget?
 
     func isBusy(_ seat: WorktreeSeat) -> Bool {
         busy.contains(seat)
@@ -201,6 +203,8 @@ final class FlowControlCoordinator {
         feedback.onSensory(.impact(weight: .light))
         if control == .abort {
             pendingAbort = target
+        } else if control == .advance, target.flow.isHeld {
+            pendingReleaseHold = target
         } else {
             execute(control, harness: harness, on: target, in: luned, feedback: feedback)
         }
@@ -216,6 +220,72 @@ final class FlowControlCoordinator {
         feedback: FlowControlFeedback
     ) {
         execute(.abort, on: target, in: luned, feedback: feedback)
+    }
+
+    func dismissReleaseHold() {
+        pendingReleaseHold = nil
+    }
+
+    func confirmReleaseHold(
+        of target: FlowControlTarget,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        pendingReleaseHold = nil
+        execute(.advance, on: target, in: luned, feedback: feedback)
+    }
+
+    func beginHoldEdit(on target: FlowControlTarget) {
+        guard !busy.contains(target.seat), target.flow.landHoldEditable else { return }
+        pendingHoldEdit = target
+    }
+
+    func dismissHoldEdit() {
+        pendingHoldEdit = nil
+    }
+
+    func submitHoldEdit(
+        of target: FlowControlTarget,
+        reason: String,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        pendingHoldEdit = nil
+        runBusy(
+            on: target.seat,
+            sensory: .impact(weight: .light),
+            busyAnnouncement: Spoken("Updating land hold on \(target.worktreeName)…", .low),
+            feedback: feedback,
+            operation: {
+                _ = try await luned.setFlowHold(
+                    on: target.seat.machine,
+                    worktree: target.seat.worktree,
+                    landHold: .manual(reason: reason)
+                )
+                return Spoken("Updated land hold on \(target.worktreeName)")
+            }
+        )
+    }
+
+    func clearHold(
+        of target: FlowControlTarget,
+        in luned: Luned,
+        feedback: FlowControlFeedback
+    ) {
+        runBusy(
+            on: target.seat,
+            sensory: .impact(weight: .light),
+            busyAnnouncement: Spoken("Clearing land hold on \(target.worktreeName)…", .low),
+            feedback: feedback,
+            operation: {
+                _ = try await luned.setFlowHold(
+                    on: target.seat.machine,
+                    worktree: target.seat.worktree,
+                    landHold: .unheld
+                )
+                return Spoken("Cleared land hold on \(target.worktreeName)")
+            }
+        )
     }
 
     private func execute(
@@ -300,93 +370,5 @@ final class FlowControlCoordinator {
                 feedback.onSensory(.error)
             }
         }
-    }
-}
-
-struct FlowControlButtons: View {
-    let flow: Flow
-    let disabled: Bool
-    let perform: (FlowControl, Harness?) -> Void
-
-    var body: some View {
-        if let waiting = flow.awaitingIdleMenuText {
-            Button(waiting, systemImage: "clock") {}
-                .disabled(true)
-        }
-        ForEach(flow.controls, id: \.self) { control in
-            let title = control.title(for: flow.state)
-            Button(
-                title,
-                systemImage: control.systemImage,
-                role: control.isDestructive ? .destructive : nil
-            ) {
-                perform(control, nil)
-            }
-            .disabled(disabled)
-        }
-        if let switchControl = flow.switchHarnessControl {
-            Menu("Switch harness", systemImage: "arrow.triangle.2.circlepath") {
-                ForEach(flow.harnessOptions, id: \.harness) { option in
-                    Button {
-                        perform(switchControl, option.harness)
-                    } label: {
-                        Label(option.title, image: "harness-\(option.harness.program)")
-                    }
-                    .disabled(disabled || !option.isEnabled)
-                }
-            }
-            .disabled(disabled)
-        }
-    }
-}
-
-struct FlowControlMenu: View {
-    let flow: Flow
-    let label: String
-    let disabled: Bool
-    let perform: (FlowControl, Harness?) -> Void
-
-    var body: some View {
-        Menu {
-            FlowControlButtons(flow: flow, disabled: disabled, perform: perform)
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .accessibilityLabel(label)
-                .touchTarget()
-        }
-        .buttonStyle(.borderless)
-    }
-}
-
-private struct FlowAbortConfirmationModifier: ViewModifier {
-    let coordinator: FlowControlCoordinator
-    let feedback: FlowControlFeedback
-    @Environment(Luned.self) private var luned
-
-    func body(content: Content) -> some View {
-        content.confirmationDialog(
-            "Abort flow on \(coordinator.pendingAbort?.worktreeName ?? "this worktree")?",
-            isPresented: Binding(
-                get: { coordinator.pendingAbort != nil },
-                set: { if !$0 { coordinator.dismissAbort() } }
-            ),
-            titleVisibility: .visible,
-            presenting: coordinator.pendingAbort
-        ) { target in
-            Button(FlowControl.abort.title, role: .destructive) {
-                coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
-            }
-        } message: { target in
-            Text("This stops the active flow on \(target.worktreeName).")
-        }
-    }
-}
-
-extension View {
-    func flowAbortConfirmation(
-        _ coordinator: FlowControlCoordinator,
-        feedback: FlowControlFeedback
-    ) -> some View {
-        modifier(FlowAbortConfirmationModifier(coordinator: coordinator, feedback: feedback))
     }
 }

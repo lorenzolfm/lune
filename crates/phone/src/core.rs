@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use lune_domain::flows::{HoldReason, StartLandHold, set_hold_request};
+use lune_domain::projects::WorktreeId;
 use lune_domain::rows::FlowRow;
 use lune_protocol::copy::ServiceState;
 use lune_protocol::turn::{SessionId, Turn};
@@ -24,7 +26,7 @@ use tower::service_fn;
 use crate::api::change_projects_request::{Change, CloseView, CloseWorktree};
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
-use crate::model::{Flow, FlowControl, Harness, Telling, TerminalKey, flow_of};
+use crate::model::{Flow, FlowControl, Harness, LandHold, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
 use crate::verbs::{
@@ -806,6 +808,7 @@ impl Core {
         worktree: u64,
         interactive: bool,
         prompt: Option<String>,
+        land_hold: LandHold,
     ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
         let mode = if interactive {
@@ -813,9 +816,23 @@ impl Core {
         } else {
             api::FlowMode::Unattended
         };
-        let entry = match prompt {
-            Some(words) => api::start_flow_request::Entry::ImplementPrompt(words),
-            None => api::start_flow_request::Entry::PullRequest(()),
+        let entry = match (land_hold, prompt) {
+            (LandHold::Manual { reason }, implement_prompt) => {
+                let reason = hold_reason(reason.as_deref())
+                    .map_err(Unanswered::refused)?
+                    .map(|why| why.as_str().to_owned());
+                api::start_flow_request::Entry::HeldStart(api::start_flow_request::HeldStart {
+                    implement_prompt,
+                    effort: None,
+                    hold: Some(api::start_flow_request::held_start::Hold::Manual(
+                        api::start_flow_request::ManualHold { reason },
+                    )),
+                })
+            }
+            (LandHold::Unheld, Some(words)) => {
+                api::start_flow_request::Entry::ImplementPrompt(words)
+            }
+            (LandHold::Unheld, None) => api::start_flow_request::Entry::PullRequest(()),
         };
         let request = api::StartFlowRequest {
             on: self::on(on),
@@ -836,6 +853,38 @@ impl Core {
                 .flow
                 .as_ref()
                 .ok_or_else(|| Unanswered::unread("luned started no flow"))?;
+            flow_of(worktree, said).map_err(Unanswered::unread)
+        })
+        .await
+    }
+
+    pub async fn set_flow_hold(
+        &self,
+        on: Option<String>,
+        worktree: u64,
+        land_hold: LandHold,
+    ) -> Result<Flow, Unanswered> {
+        let rpc = self.rpc.clone();
+        let hold = match land_hold {
+            LandHold::Unheld => None,
+            LandHold::Manual { reason } => Some(StartLandHold::Manual(
+                hold_reason(reason.as_deref()).map_err(Unanswered::refused)?,
+            )),
+        };
+        let owner =
+            WorktreeId::of(worktree).ok_or_else(|| Unanswered::refused("worktree has id 0"))?;
+        let mut request = set_hold_request(owner, hold.as_ref());
+        request.on = self::on(on);
+        self.on_runtime(async move {
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.set_flow_hold(request).await
+                })
+                .await?;
+            let said = reply
+                .flow
+                .as_ref()
+                .ok_or_else(|| Unanswered::unread("luned returned no flow"))?;
             flow_of(worktree, said).map_err(Unanswered::unread)
         })
         .await
@@ -1422,6 +1471,14 @@ impl Drop for Asking {
     fn drop(&mut self) {
         self.talked().end(self.turn, Ending::Unread);
     }
+}
+
+fn hold_reason(typed: Option<&str>) -> Result<Option<HoldReason>, String> {
+    typed
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(HoldReason::parse)
+        .transpose()
 }
 
 fn control_flow_request(

@@ -20,7 +20,9 @@ struct FlowDetailVisibilityTests {
             limitResetsAt: nil,
             controls: [],
             interactive: false,
-            overnight: false)
+            overnight: false,
+            pendingLandHold: nil,
+            landHoldEditable: false)
     }
 
     @Test func dismissedHeldAndPausedNoticesHideDetail() {

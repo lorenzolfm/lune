@@ -14,6 +14,7 @@ struct ProjectView: View {
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: ActionFailure?
     @State private var queuedFlow: String?
+    @State private var heldStartWorktree: Worktree?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -110,7 +111,15 @@ struct ProjectView: View {
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
-            feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
+            feedback: flowFeedback(failureTitle: "Couldn’t update flow")
+        )
+        .modifier(
+            StartHeldFlowAlert(worktree: $heldStartWorktree) { target, interactive, reason in
+                performFlow(
+                    .start(interactive: interactive, landHold: .manual(reason: reason)),
+                    in: target
+                )
+            }
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
@@ -154,7 +163,7 @@ struct ProjectView: View {
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
         guard !closings.contains(worktree.id) else { return }
         switch action {
-        case .start(let interactive):
+        case .start(let interactive, let landHold):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
             let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
             let name = worktree.name
@@ -165,7 +174,8 @@ struct ProjectView: View {
                 feedback: flowFeedback(failureTitle: "Couldn’t start flow"),
                 operation: {
                     let flow = try await luned.startFlow(
-                        on: seat.machine, worktree: worktree.id, interactive: interactive)
+                        on: seat.machine, worktree: worktree.id, interactive: interactive,
+                        landHold: landHold)
                     if case .queued = flow.state {
                         queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
                         return nil
@@ -173,10 +183,21 @@ struct ProjectView: View {
                     return Spoken.startedFlow(worktree: name, interactive: interactive)
                 }
             )
+        case .startHeld:
+            heldStartWorktree = worktree
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
                 control, harness: harness, on: target, in: luned,
+                feedback: flowFeedback(failureTitle: "Couldn’t update flow")
+            )
+        case .editHold(let flow):
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.beginHoldEdit(on: target)
+        case .clearHold(let flow):
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.clearHold(
+                of: target, in: luned,
                 feedback: flowFeedback(failureTitle: "Couldn’t update flow")
             )
         }
@@ -234,99 +255,6 @@ enum WorktreeBusy: Equatable {
         switch self {
         case .closing: "Closing…"
         case .updatingFlow: "Updating…"
-        }
-    }
-}
-
-private enum ProjectFlowAction {
-    case start(interactive: Bool)
-    case control(FlowControl, harness: Harness?, flow: Flow)
-}
-
-private struct WorktreeHeader: View {
-    let worktree: Worktree
-    let ask: () -> Void
-    let busy: WorktreeBusy?
-    let performFlow: (ProjectFlowAction) -> Void
-    let close: () -> Void
-
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                AdaptiveStack(spacing: Palette.Spacing.inline) {
-                    Text(worktree.name)
-                        .font(Palette.Typography.rowTitle)
-                        .textCase(nil)
-                    if let badge = badgeOf(tally: worktree.tally, folded: false) {
-                        BadgeMark(badge: badge)
-                    }
-                }
-                if let flow = worktree.flow.active {
-                    FlowBadge(flow: flow)
-                }
-                let caption = [worktree.checkout?.words, worktree.seen.words].compactMap { $0 }
-                if !caption.isEmpty {
-                    Text(caption.joined(separator: " · "))
-                        .font(Palette.Typography.metadata)
-                        .textCase(nil)
-                }
-                if let flow = worktree.flow.active, flow.showsDetail,
-                    let detail = flow.displayDetail
-                {
-                    Text(detail)
-                        .font(Palette.Typography.metadata)
-                        .foregroundStyle(Palette.flow(flow.state))
-                        .textCase(nil)
-                        .adaptiveLineLimit(2)
-                } else if let why = worktree.flow.unread {
-                    Label(why, systemImage: "exclamationmark.triangle")
-                        .font(Palette.Typography.metadata)
-                        .foregroundStyle(Palette.mute)
-                        .textCase(nil)
-                        .adaptiveLineLimit(2)
-                }
-                if let waiting = worktree.flow.active?.awaitingIdleText {
-                    InlineBusyLabel(waiting, announces: false)
-                        .textCase(nil)
-                }
-            }
-            Spacer()
-            if let busy {
-                InlineBusyLabel(busy.label, announces: false)
-                    .textCase(nil)
-            }
-            Menu {
-                if let flow = worktree.flow.active, flow.hasMenuActions {
-                    Section("Flow") {
-                        FlowControlButtons(
-                            flow: flow,
-                            disabled: busy != nil
-                        ) { control, harness in
-                            performFlow(.control(control, harness: harness, flow: flow))
-                        }
-                    }
-                }
-                if worktree.flow.canStartNew {
-                    Section("Flow") {
-                        Button("Start PR flow (auto)", systemImage: "bolt") {
-                            performFlow(.start(interactive: false))
-                        }
-                        .disabled(busy != nil)
-                        Button("Start PR flow (interactive)", systemImage: "play.circle") {
-                            performFlow(.start(interactive: true))
-                        }
-                        .disabled(busy != nil)
-                    }
-                }
-                Button("Ask here", systemImage: "bubble.left", action: ask)
-                    .disabled(busy == .closing)
-                Button("Close worktree", systemImage: "xmark", role: .destructive, action: close)
-                    .disabled(busy != nil)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .accessibilityLabel("Worktree actions")
-                    .touchTarget()
-            }
         }
     }
 }

@@ -380,9 +380,12 @@ actions! {
     ShipFromLink,
     FlowStartPrAuto,
     FlowStartPrInteractive,
+    FlowStartPrHeld,
     FlowStartPromptAuto,
     FlowStartPromptInteractive,
     FlowAdvance,
+    FlowSetHold,
+    FlowClearHold,
     FlowAutoRest,
     FlowTakeOver,
     FlowResume,
@@ -814,6 +817,12 @@ impl Action {
                 "PR (interactive)",
                 &["manual", "pipeline", "flow"],
             ),
+            Action::FlowStartPrHeld => sub(
+                Domain::Ship,
+                'H',
+                "PR (held)…",
+                &["hold", "land", "pause", "wait", "unattended", "flow"],
+            ),
             Action::FlowStartPromptAuto => sub(
                 Domain::Ship,
                 'p',
@@ -830,7 +839,21 @@ impl Action {
                 Domain::Ship,
                 'n',
                 "Advance",
-                &["next", "stage", "continue", "merge"],
+                &[
+                    "next", "stage", "continue", "merge", "release", "hold", "land",
+                ],
+            ),
+            Action::FlowSetHold => sub(
+                Domain::Ship,
+                'm',
+                "Hold before land…",
+                &["pause", "wait", "reason", "edit", "flow"],
+            ),
+            Action::FlowClearHold => sub(
+                Domain::Ship,
+                'c',
+                "Clear land hold",
+                &["unhold", "remove", "release", "flow"],
             ),
             Action::FlowAutoRest => sub(
                 Domain::Ship,
