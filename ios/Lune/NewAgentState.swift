@@ -33,9 +33,23 @@ struct NewAgentDestinationView: View {
     }
 }
 
+enum NewAgentReach: Equatable {
+    case reached
+    case reaching
+    case offline
+
+    init(_ machine: Machine?) {
+        switch machine?.reached {
+        case .reached: self = .reached
+        case .reaching: self = .reaching
+        case .unreached, nil: self = .offline
+        }
+    }
+}
+
 struct NewAgentLaunchState: Equatable {
     let machine: String
-    let isMachineOffline: Bool
+    let reach: NewAgentReach
     let hasBranch: Bool
     let hasPrompt: Bool
     let isLocked: Bool
@@ -43,26 +57,23 @@ struct NewAgentLaunchState: Equatable {
 
     init(
         machine: String,
-        targetMachine: Machine?,
+        reach: NewAgentReach,
         branch: String,
         prompt: String,
         isLocked: Bool,
         isLanded: Bool
     ) {
+        precondition(!machine.isEmpty, "machine name must not be empty")
         self.machine = machine
-        self.isMachineOffline = !Self.isReached(targetMachine)
+        self.reach = reach
         self.hasBranch = !branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.hasPrompt = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.isLocked = isLocked
         self.isLanded = isLanded
     }
 
-    static func isReached(_ targetMachine: Machine?) -> Bool {
-        targetMachine?.reached.isReached ?? false
-    }
-
     var ready: Bool {
-        !isLanded && !isMachineOffline && hasBranch
+        !isLanded && reach == .reached && hasBranch
     }
 
     var canStart: Bool {
@@ -70,14 +81,19 @@ struct NewAgentLaunchState: Equatable {
     }
 
     var canDictate: Bool {
-        !isLanded && !isLocked && !isMachineOffline
+        !isLanded && !isLocked && reach == .reached
     }
 
     var bottomBarHint: String? {
         guard !isLanded, !isLocked else { return nil }
-        if isMachineOffline {
-            return "\(machine) is offline. Reconnect to start."
+        switch reach {
+        case .reached: return missingFieldHint
+        case .reaching: return "Reaching \(machine)…"
+        case .offline: return "\(machine) is offline. Reconnect to start."
         }
+    }
+
+    private var missingFieldHint: String? {
         switch (hasBranch, hasPrompt) {
         case (false, false):
             return "Enter a branch name and prompt to start."
@@ -94,15 +110,19 @@ struct NewAgentLaunchState: Equatable {
 enum NewAgentHandoffStatus: Equatable {
     case ready(NewAgentDestination)
     case waiting
+    case reaching(machine: String)
     case offline(machine: String)
 
-    init(destination: NewAgentDestination?, machine: String, isMachineOffline: Bool) {
+    init(destination: NewAgentDestination?, machine: String, reach: NewAgentReach) {
+        precondition(!machine.isEmpty, "machine name must not be empty")
         if let destination {
             self = .ready(destination)
-        } else if isMachineOffline {
-            self = .offline(machine: machine)
         } else {
-            self = .waiting
+            switch reach {
+            case .reached: self = .waiting
+            case .reaching: self = .reaching(machine: machine)
+            case .offline: self = .offline(machine: machine)
+            }
         }
     }
 
@@ -110,12 +130,11 @@ enum NewAgentHandoffStatus: Equatable {
         if case .ready(let destination) = self { destination } else { nil }
     }
 
-    var showsPendingSection: Bool {
-        if case .ready = self { false } else { true }
-    }
-
     var showsProgress: Bool {
-        if case .waiting = self { true } else { false }
+        switch self {
+        case .waiting, .reaching: true
+        case .ready, .offline: false
+        }
     }
 
     var statusMessage: String? {
@@ -124,8 +143,10 @@ enum NewAgentHandoffStatus: Equatable {
             nil
         case .waiting:
             "Waiting for the terminal to appear…"
+        case .reaching(let machine):
+            "Reaching \(machine)…"
         case .offline(let machine):
-            "\(machine) is offline. Refresh once it reconnects to open the terminal."
+            "\(machine) is offline. Refresh to try reaching it again."
         }
     }
 }
@@ -149,12 +170,9 @@ struct NewAgentHandoffSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Button(action: onRefresh) {
-                    Label(
-                        isRefreshing ? "Refreshing…" : "Refresh",
-                        systemImage: "arrow.clockwise"
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .touchTarget()
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .touchTarget()
                 }
                 .disabled(isRefreshing)
             }

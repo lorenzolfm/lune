@@ -22,7 +22,6 @@ struct NewAgentView: View {
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
     @State private var landed: Landed?
-    @State private var isRefreshingHandoff = false
     @State private var refreshTask: Task<Void, Never>?
     @FocusState private var focusedField: Field?
 
@@ -55,7 +54,6 @@ struct NewAgentView: View {
             dictation.stop()
             refreshTask?.cancel()
             refreshTask = nil
-            isRefreshingHandoff = false
         }
         .onChange(of: focusedField) { _, focused in
             if focused != nil {
@@ -67,8 +65,8 @@ struct NewAgentView: View {
                 dictation.stop()
             }
         }
-        .onChange(of: isMachineOffline) { _, offline in
-            if offline {
+        .onChange(of: reach) { _, now in
+            if now != .reached {
                 dictation.stop()
             }
         }
@@ -204,7 +202,7 @@ struct NewAgentView: View {
         }
         NewAgentHandoffSection(
             handoff: handoffStatus(for: landed),
-            isRefreshing: isRefreshingHandoff,
+            isRefreshing: refreshTask != nil,
             onRefresh: refreshHandoff
         )
     }
@@ -289,14 +287,14 @@ extension NewAgentView {
         luned.model?.machines.first { $0.name == machine }
     }
 
-    private var isMachineOffline: Bool {
-        !NewAgentLaunchState.isReached(targetMachine)
+    private var reach: NewAgentReach {
+        NewAgentReach(targetMachine)
     }
 
     private var launchState: NewAgentLaunchState {
         NewAgentLaunchState(
             machine: machine,
-            targetMachine: targetMachine,
+            reach: reach,
             branch: branch,
             prompt: outbox.typed,
             isLocked: outbox.locked,
@@ -316,20 +314,16 @@ extension NewAgentView {
         NewAgentHandoffStatus(
             destination: handoffDestination(for: landed),
             machine: machine,
-            isMachineOffline: isMachineOffline
+            reach: reach
         )
     }
 
     private func refreshHandoff() {
-        guard !isRefreshingHandoff else { return }
-        isRefreshingHandoff = true
-        refreshTask?.cancel()
+        guard refreshTask == nil else { return }
         refreshTask = Task {
             await luned.refresh()
-            if !Task.isCancelled {
-                isRefreshingHandoff = false
-                refreshTask = nil
-            }
+            guard !Task.isCancelled else { return }
+            refreshTask = nil
         }
     }
 

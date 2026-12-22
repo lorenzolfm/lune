@@ -19,41 +19,48 @@ nonisolated private func targetMachineState(
 
 @MainActor
 struct NewAgentStateTests {
-    @Test func launchStateBlocksStartRetryAndDictationWhileOfflineOrMissing() {
+    @Test func reachTellsReachingFromOfflineAndCountsAMissingMachineAsOffline() {
         let offline = targetMachineState(
             reached: .unreached(why: Explained("offline"), since: nil))
-        let reaching = targetMachineState(reached: .reaching)
 
-        for machine in [offline, reaching, nil] as [Machine?] {
+        #expect(NewAgentReach(targetMachineState(reached: .reached)) == .reached)
+        #expect(NewAgentReach(targetMachineState(reached: .reaching)) == .reaching)
+        #expect(NewAgentReach(offline) == .offline)
+        #expect(NewAgentReach(nil) == .offline)
+    }
+
+    @Test func launchStateBlocksStartRetryAndDictationWhileReachingOrOffline() {
+        let hints: [(NewAgentReach, String)] = [
+            (.reaching, "Reaching vps…"),
+            (.offline, "vps is offline. Reconnect to start."),
+        ]
+
+        for (reach, hint) in hints {
             let state = NewAgentLaunchState(
                 machine: "vps",
-                targetMachine: machine,
+                reach: reach,
                 branch: "fix-bug",
                 prompt: "Investigate the crash",
                 isLocked: false,
                 isLanded: false
             )
 
-            #expect(state.isMachineOffline)
             #expect(!state.ready)
             #expect(!state.canStart)
             #expect(!state.canDictate)
-            #expect(state.bottomBarHint == "vps is offline. Reconnect to start.")
+            #expect(state.bottomBarHint == hint)
         }
     }
 
     @Test func launchStateShowsMissingFieldHintsWhenOnlineAndAllowsLaunchWhenReady() {
-        let online = targetMachineState(reached: .reached)
-
         let empty = NewAgentLaunchState(
             machine: "vps",
-            targetMachine: online,
+            reach: .reached,
             branch: "   ",
             prompt: "\n",
             isLocked: false,
             isLanded: false
         )
-        #expect(!empty.isMachineOffline)
         #expect(!empty.ready)
         #expect(!empty.canStart)
         #expect(empty.canDictate)
@@ -61,7 +68,7 @@ struct NewAgentStateTests {
 
         let promptOnly = NewAgentLaunchState(
             machine: "vps",
-            targetMachine: online,
+            reach: .reached,
             branch: "",
             prompt: "Run tests",
             isLocked: false,
@@ -74,7 +81,7 @@ struct NewAgentStateTests {
 
         let branchOnly = NewAgentLaunchState(
             machine: "vps",
-            targetMachine: online,
+            reach: .reached,
             branch: "fix-bug",
             prompt: "",
             isLocked: false,
@@ -87,7 +94,7 @@ struct NewAgentStateTests {
 
         let ready = NewAgentLaunchState(
             machine: "vps",
-            targetMachine: online,
+            reach: .reached,
             branch: "fix-bug",
             prompt: "Run tests",
             isLocked: false,
@@ -100,13 +107,9 @@ struct NewAgentStateTests {
     }
 
     @Test func launchStateGatesDictationAndHidesHintsWhileLockedOrLanded() {
-        let online = targetMachineState(reached: .reached)
-        let offline = targetMachineState(
-            reached: .unreached(why: Explained("offline"), since: nil))
-
         let lockedOnline = NewAgentLaunchState(
             machine: "vps",
-            targetMachine: online,
+            reach: .reached,
             branch: "fix-bug",
             prompt: "Run tests",
             isLocked: true,
@@ -119,7 +122,7 @@ struct NewAgentStateTests {
 
         let lockedOffline = NewAgentLaunchState(
             machine: "vps",
-            targetMachine: offline,
+            reach: .offline,
             branch: "fix-bug",
             prompt: "Run tests",
             isLocked: true,
@@ -132,7 +135,7 @@ struct NewAgentStateTests {
 
         let landedOnline = NewAgentLaunchState(
             machine: "vps",
-            targetMachine: online,
+            reach: .reached,
             branch: "fix-bug",
             prompt: "Run tests",
             isLocked: false,
@@ -144,41 +147,47 @@ struct NewAgentStateTests {
         #expect(landedOnline.bottomBarHint == nil)
     }
 
-    @Test func handoffStatusDistinguishesWaitingOfflineAndReadyDestinations() {
+    @Test func handoffStatusDistinguishesWaitingReachingOfflineAndReadyDestinations() {
         let waiting = NewAgentHandoffStatus(
             destination: nil,
             machine: "vps",
-            isMachineOffline: false
+            reach: .reached
         )
         #expect(waiting == .waiting)
         #expect(waiting.destination == nil)
-        #expect(waiting.showsPendingSection)
         #expect(waiting.showsProgress)
         #expect(waiting.statusMessage == "Waiting for the terminal to appear…")
 
         let offline = NewAgentHandoffStatus(
             destination: nil,
             machine: "vps",
-            isMachineOffline: true
+            reach: .offline
         )
         #expect(offline == .offline(machine: "vps"))
         #expect(offline.destination == nil)
-        #expect(offline.showsPendingSection)
         #expect(!offline.showsProgress)
         #expect(
-            offline.statusMessage
-                == "vps is offline. Refresh once it reconnects to open the terminal.")
+            offline.statusMessage == "vps is offline. Refresh to try reaching it again.")
+
+        let reaching = NewAgentHandoffStatus(
+            destination: nil,
+            machine: "vps",
+            reach: .reaching
+        )
+        #expect(reaching == .reaching(machine: "vps"))
+        #expect(reaching.destination == nil)
+        #expect(reaching.showsProgress)
+        #expect(reaching.statusMessage == "Reaching vps…")
 
         let key = FakeTerminalKey(machine: "vps", visitKey: "1-100")
         let agentDestination = NewAgentDestination.agent(key)
         let readyAgent = NewAgentHandoffStatus(
             destination: agentDestination,
             machine: "vps",
-            isMachineOffline: false
+            reach: .reached
         )
         #expect(readyAgent == .ready(agentDestination))
         #expect(readyAgent.destination == agentDestination)
-        #expect(!readyAgent.showsPendingSection)
         #expect(!readyAgent.showsProgress)
         #expect(readyAgent.statusMessage == nil)
 
@@ -187,11 +196,10 @@ struct NewAgentStateTests {
         let readyWhileOffline = NewAgentHandoffStatus(
             destination: terminalDestination,
             machine: "vps",
-            isMachineOffline: true
+            reach: .offline
         )
         #expect(readyWhileOffline == .ready(terminalDestination))
         #expect(readyWhileOffline.destination == terminalDestination)
-        #expect(!readyWhileOffline.showsPendingSection)
         #expect(!readyWhileOffline.showsProgress)
         #expect(readyWhileOffline.statusMessage == nil)
     }
