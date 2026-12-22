@@ -1359,11 +1359,12 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     {
         return Err("flow detail exceeds limit".to_owned());
     }
-    if said
-        .awaiting_idle
-        .as_ref()
-        .is_some_and(|why| why.len() > lune_domain::flows::REASON_BYTES_MAX)
-    {
+    let paused = match &said.status {
+        Some(api::flow_summary::Status::Paused(paused)) => Some(paused),
+        _ => None,
+    };
+    let awaiting_idle = paused.and_then(|paused| paused.awaiting_idle.as_deref());
+    if awaiting_idle.is_some_and(|why| why.len() > lune_domain::flows::REASON_BYTES_MAX) {
         return Err("flow awaiting_idle exceeds limit".to_owned());
     }
     if let Some(limits) = said.step_limits.as_ref() {
@@ -1435,9 +1436,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
-    let awaiting_idle = said
-        .awaiting_idle
-        .as_deref()
+    let awaiting_idle = awaiting_idle
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
@@ -1939,7 +1938,6 @@ mod tests {
             stage_label: "illegal-states".to_owned(),
             badge: "paused".to_owned(),
             detail: Some("working tree has uncommitted changes".to_owned()),
-            awaiting_idle: None,
             active_view: Some(109),
             resume_session: Some("sess-123".to_owned()),
             controls: vec![
@@ -1954,6 +1952,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             })),
             effort: None,
             step_limits: None,
@@ -2184,6 +2183,7 @@ mod tests {
                     taken_over: false,
                     notice_dismissed: false,
                     limit_resets_at_secs: None,
+                    awaiting_idle: None,
                 }),
             ),
             flowing(2, "old", 12, api::flow_summary::Status::ConfirmMerge(())),
@@ -2297,6 +2297,7 @@ mod tests {
                     taken_over: false,
                     notice_dismissed: false,
                     limit_resets_at_secs: None,
+                    awaiting_idle: None,
                 }),
                 false,
             ),
@@ -2469,6 +2470,7 @@ mod tests {
                 taken_over,
                 notice_dismissed: false,
                 limit_resets_at_secs: (!taken_over).then_some(1_700_000_000),
+                awaiting_idle: None,
             }));
             summary
                 .controls
@@ -2489,6 +2491,7 @@ mod tests {
                 taken_over: true,
                 notice_dismissed: false,
                 limit_resets_at_secs: Some(1_700_000_000),
+                awaiting_idle: None,
             }));
         assert!(flow_of(5, &taken_over_with_reset).is_err());
 
@@ -2498,6 +2501,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             limit_resets_at_secs: Some(1_700_000_000),
+            awaiting_idle: None,
         }));
         assert!(flow_of(5, &dirty_with_reset).is_err());
 
@@ -2518,6 +2522,7 @@ mod tests {
                     taken_over: false,
                     notice_dismissed: true,
                     limit_resets_at_secs: Some(1_700_000_000),
+                    awaiting_idle: None,
                 }));
             let parsed = flow_of(5, &dismissed_wait).unwrap();
             assert_eq!(parsed.state, expected);
@@ -2544,6 +2549,7 @@ mod tests {
                 taken_over,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }));
             summary.controls = vec![
                 api::FlowControl::RetryStep.into(),
@@ -3238,7 +3244,6 @@ mod tests {
             stage_label: "land".to_owned(),
             badge: "4/4 merge?".to_owned(),
             detail: None,
-            awaiting_idle: None,
             active_view: None,
             resume_session: None,
             controls: vec![api::FlowControl::Advance.into()],
@@ -3260,19 +3265,25 @@ mod tests {
         assert_eq!(confirming.progress, "4/4 merge?");
         assert_eq!(confirming.awaiting_idle, None);
 
-        let mut settling = paused(5);
-        settling.awaiting_idle = Some("  current step is still ending  ".to_owned());
-        let mapped = flow_of(5, &settling).unwrap();
+        let awaiting = |why: &str| {
+            let mut settling = paused(5);
+            settling.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::UserPaused.into(),
+                taken_over: false,
+                notice_dismissed: false,
+                limit_resets_at_secs: None,
+                awaiting_idle: Some(why.to_owned()),
+            }));
+            flow_of(5, &settling).map(|flow| flow.awaiting_idle)
+        };
         assert_eq!(
-            mapped.awaiting_idle.as_deref(),
+            awaiting("  current step is still ending  ")
+                .unwrap()
+                .as_deref(),
             Some("current step is still ending")
         );
-
-        settling.awaiting_idle = Some("   ".to_owned());
-        assert_eq!(flow_of(5, &settling).unwrap().awaiting_idle, None);
-
-        settling.awaiting_idle = Some("w".repeat(lune_domain::flows::REASON_BYTES_MAX + 1));
-        assert!(flow_of(5, &settling).is_err());
+        assert_eq!(awaiting("   ").unwrap(), None);
+        assert!(awaiting(&"w".repeat(lune_domain::flows::REASON_BYTES_MAX + 1)).is_err());
 
         let missing_status = summary(None);
         assert!(flow_of(5, &missing_status).is_err());
@@ -3319,6 +3330,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: true,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }));
         assert!(flow_of(5, &dismissed_with_dismiss).is_err());
 
@@ -3328,6 +3340,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: true,
             limit_resets_at_secs: None,
+            awaiting_idle: None,
         }));
         let parsed_dismissed = flow_of(5, &dismissed).unwrap();
         assert_eq!(
@@ -3344,6 +3357,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             },
         )));
         assert!(flow_of(5, &structured_unspecified).is_err());
@@ -3371,6 +3385,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: Some(1_700_000_000),
+                awaiting_idle: None,
             },
         )));
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];

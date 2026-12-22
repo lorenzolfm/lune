@@ -1841,6 +1841,7 @@ message FlowPausedStatus {
   bool taken_over = 2;
   bool notice_dismissed = 3;
   optional uint64 limit_resets_at_secs = 4;
+  optional string awaiting_idle = 5;
 }
 
 message FlowHeldStatus {
@@ -1885,7 +1886,6 @@ message FlowSummary {
   optional string effort = 33;
   optional Harness harness_next = 34;
   bool overnight = 36;
-  optional string awaiting_idle = 37;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }

@@ -21031,7 +21031,6 @@ mod tests {
                 stage_label: stage_label.to_owned(),
                 badge: "paused".to_owned(),
                 detail: Some("paused".to_owned()),
-                awaiting_idle: None,
                 active_view: None,
                 resume_session: None,
                 controls: vec![luned::api::FlowControl::Resume.into()],
@@ -21045,6 +21044,7 @@ mod tests {
                         taken_over: true,
                         notice_dismissed: false,
                         limit_resets_at_secs: None,
+                        awaiting_idle: None,
                     },
                 )),
                 effort: None,
@@ -21087,6 +21087,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             },
         ));
         assert!(take_over_notice(&not_taken).is_err());

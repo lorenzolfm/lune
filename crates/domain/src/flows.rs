@@ -5063,6 +5063,11 @@ impl PauseState {
         self.paused_view().is_some_and(PausedView::is_taken_over)
     }
 
+    #[must_use]
+    pub fn leaves_step_to_the_user(&self) -> bool {
+        self.holds_paused_view() || self.waits_for_the_user()
+    }
+
     const fn waits_for_the_user(&self) -> bool {
         matches!(
             &self.body,
@@ -6303,18 +6308,23 @@ impl FlowStatus {
     }
 
     #[must_use]
-    pub const fn to_api_status(self) -> api::flow_summary::Status {
-        self.to_api_status_with_reset(None)
+    pub fn to_api_status(self) -> api::flow_summary::Status {
+        self.to_api_status_with_waits(None, None)
     }
 
     #[must_use]
-    pub const fn to_api_status_with_reset(
+    pub fn to_api_status_with_waits(
         self,
         limit_resets_at_secs: Option<u64>,
+        awaiting_idle: Option<&str>,
     ) -> api::flow_summary::Status {
         assert!(
             limit_resets_at_secs.is_none() || self.waits_for_limit(),
             "only a limit-waiting pause carries a reset timestamp"
+        );
+        assert!(
+            awaiting_idle.is_none() || matches!(self, FlowStatus::Paused { .. }),
+            "only a paused flow awaits idle"
         );
         match self {
             FlowStatus::Queued => api::flow_summary::Status::Queued(()),
@@ -6334,6 +6344,7 @@ impl FlowStatus {
                 taken_over,
                 notice_dismissed,
                 limit_resets_at_secs,
+                awaiting_idle: awaiting_idle.map(str::to_owned),
             }),
             FlowStatus::Merged => api::flow_summary::Status::Merged(()),
             FlowStatus::PrOpen => api::flow_summary::Status::PrOpen(()),
@@ -6603,6 +6614,10 @@ impl FlowSummary {
 
     #[must_use]
     pub fn awaiting_idle(mut self, why: &str) -> FlowSummary {
+        assert!(
+            matches!(self.status, FlowStatus::Paused { .. }),
+            "only a paused flow awaits idle"
+        );
         let why = why.trim();
         assert!(!why.is_empty(), "a busy wait says what it waits for");
         self.controls.retain(|control| !control.awaits_idle());
@@ -8404,7 +8419,7 @@ impl FlowRun {
     pub fn log_view(&self) -> Option<ViewId> {
         let for_the_user = match &self.phase {
             FlowPhase::WaitingInteractive { .. } | FlowPhase::OpeningInteractive { .. } => true,
-            FlowPhase::Paused(paused) => paused.holds_paused_view() || paused.waits_for_the_user(),
+            FlowPhase::Paused(paused) => paused.leaves_step_to_the_user(),
             _ => false,
         };
         let steps_print = self.mode == FlowMode::Unattended || self.landing();
@@ -24673,6 +24688,11 @@ mod tests {
             .unwrap();
         let mut base = registry.summary(wt(1)).unwrap();
         base.controls = FlowControl::ALL.to_vec();
+        base.status = FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: false,
+        };
         let pause_detail = "x".repeat(REASON_BYTES_MAX);
         base.detail = Some(pause_detail.clone());
         let busy = base

@@ -49,14 +49,15 @@ impl FlowRow {
         if said.badge.trim().is_empty() {
             return Err("flow has an empty badge".to_owned());
         }
+        let paused = match &said.status {
+            Some(api::flow_summary::Status::Paused(paused)) => Some(paused),
+            _ => None,
+        };
+        let awaiting_idle = paused.and_then(|paused| paused.awaiting_idle.as_ref());
         let bounded = [
             ("badge", Some(&said.badge), BADGE_BYTES_MAX),
             ("detail", said.detail.as_ref(), REASON_BYTES_MAX),
-            (
-                "awaiting_idle",
-                said.awaiting_idle.as_ref(),
-                REASON_BYTES_MAX,
-            ),
+            ("awaiting_idle", awaiting_idle, REASON_BYTES_MAX),
         ];
         for (field, text, bytes_max) in bounded {
             if let Some(text) = text
@@ -121,28 +122,23 @@ impl FlowRow {
                     .ok_or_else(|| format!("flow since {secs}s is past what a clock reads"))?,
             ),
         };
-        let limit_resets_at = match &said.status {
-            Some(api::flow_summary::Status::Paused(paused)) => match paused.limit_resets_at_secs {
-                Some(secs) => {
-                    if !status.waits_for_limit() {
-                        return Err("only a limit-waiting flow carries a reset time".to_owned());
-                    }
-                    Some(
-                        SystemTime::UNIX_EPOCH
-                            .checked_add(std::time::Duration::from_secs(secs))
-                            .ok_or_else(|| {
-                                format!("flow limit reset {secs}s is past what a clock reads")
-                            })?,
-                    )
+        let limit_resets_at = match paused.and_then(|paused| paused.limit_resets_at_secs) {
+            Some(secs) => {
+                if !status.waits_for_limit() {
+                    return Err("only a limit-waiting flow carries a reset time".to_owned());
                 }
-                None => None,
-            },
-            _ => None,
+                Some(
+                    SystemTime::UNIX_EPOCH
+                        .checked_add(std::time::Duration::from_secs(secs))
+                        .ok_or_else(|| {
+                            format!("flow limit reset {secs}s is past what a clock reads")
+                        })?,
+                )
+            }
+            None => None,
         };
-        let awaiting_idle = said
-            .awaiting_idle
-            .as_deref()
-            .map(str::trim)
+        let awaiting_idle = awaiting_idle
+            .map(|text| text.trim())
             .filter(|text| !text.is_empty())
             .map(str::to_owned);
         let row = FlowRow {
@@ -171,6 +167,7 @@ impl FlowRow {
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
+        assert!(row.awaiting_idle.is_none() || row.is_paused());
         Ok(row)
     }
 
@@ -1485,7 +1482,6 @@ mod tests {
             stage_label: "tigerstyle".to_owned(),
             badge: "2/4 tigerstyle".to_owned(),
             detail: None,
-            awaiting_idle: None,
             active_view: Some(21),
             resume_session: None,
             controls: vec![
@@ -1530,20 +1526,25 @@ mod tests {
         bad_mode.mode = api::FlowMode::Unspecified.into();
         assert!(FlowRow::of_api(&bad_mode).is_err());
 
-        let mut settling = valid();
-        settling.awaiting_idle = Some("  current step is still ending  ".to_owned());
+        let awaiting = |why: &str| {
+            let mut paused = valid();
+            paused.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::UserPaused.into(),
+                taken_over: false,
+                notice_dismissed: false,
+                limit_resets_at_secs: None,
+                awaiting_idle: Some(why.to_owned()),
+            }));
+            FlowRow::of_api(&paused).map(|row| row.awaiting_idle)
+        };
         assert_eq!(
-            FlowRow::of_api(&settling).unwrap().awaiting_idle.as_deref(),
+            awaiting("  current step is still ending  ")
+                .unwrap()
+                .as_deref(),
             Some("current step is still ending")
         );
-
-        let mut blank_wait = valid();
-        blank_wait.awaiting_idle = Some("   ".to_owned());
-        assert_eq!(FlowRow::of_api(&blank_wait).unwrap().awaiting_idle, None);
-
-        let mut long_wait = valid();
-        long_wait.awaiting_idle = Some("x".repeat(REASON_BYTES_MAX + 1));
-        assert!(FlowRow::of_api(&long_wait).is_err());
+        assert_eq!(awaiting("   ").unwrap(), None);
+        assert!(awaiting(&"x".repeat(REASON_BYTES_MAX + 1)).is_err());
 
         let mut missing_status = valid();
         missing_status.status = None;
@@ -1584,6 +1585,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             limit_resets_at_secs: None,
+            awaiting_idle: None,
         }));
         let row = FlowRow::of_api(&paused).unwrap();
         assert_eq!(row.status.pause_reason(), Some(PauseReason::DirtyTree));
@@ -1629,6 +1631,7 @@ mod tests {
             taken_over: true,
             notice_dismissed: false,
             limit_resets_at_secs: None,
+            awaiting_idle: None,
         }));
         let row = FlowRow::of_api(&paused_taken_over).unwrap();
         assert!(row.status.is_taken_over());
@@ -1657,6 +1660,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: true,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }));
         assert!(FlowRow::of_api(&dismissed_with_dismiss).is_err());
 
@@ -1666,6 +1670,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: true,
             limit_resets_at_secs: None,
+            awaiting_idle: None,
         }));
         let row = FlowRow::of_api(&paused_dismissed).unwrap();
         assert!(row.status.is_notice_dismissed());
@@ -1678,6 +1683,7 @@ mod tests {
             taken_over: true,
             notice_dismissed: true,
             limit_resets_at_secs: None,
+            awaiting_idle: None,
         }));
         let structured_row = FlowRow::of_api(&structured).unwrap();
         assert_eq!(
@@ -1696,6 +1702,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }));
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
 
@@ -1705,6 +1712,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             limit_resets_at_secs: Some(1_700_000_000),
+            awaiting_idle: None,
         }));
         let limit_row = FlowRow::of_api(&limit_waiting).unwrap();
         assert_eq!(
@@ -1718,6 +1726,7 @@ mod tests {
             taken_over: true,
             notice_dismissed: false,
             limit_resets_at_secs: Some(1_700_000_000),
+            awaiting_idle: None,
         }));
         assert!(FlowRow::of_api(&limit_taken_over).is_err());
 
@@ -1727,6 +1736,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             limit_resets_at_secs: Some(1_700_000_000),
+            awaiting_idle: None,
         }));
         assert!(FlowRow::of_api(&dirty_with_reset).is_err());
 
@@ -2182,6 +2192,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: false,
                 limit_resets_at_secs: None,
+                awaiting_idle: None,
             }));
             let paused = FlowRow::of_api(&summary).unwrap();
             assert!(paused.is_paused());

@@ -120,6 +120,7 @@ pub struct FlowLine {
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
+    pub awaiting_idle: Option<String>,
     pub limit_resets_at: Option<SystemTime>,
     pub since: Option<SystemTime>,
     pub jump: Jump,
@@ -628,6 +629,7 @@ fn flow_line(
         badge: sanitize_inline(&flow.badge),
         status: flow.status,
         detail: flow.detail.as_deref().map(sanitize_inline),
+        awaiting_idle: flow.awaiting_idle.as_deref().map(sanitize_inline),
         limit_resets_at: flow.limit_resets_at,
         since: flow.since,
         jump,
@@ -1009,12 +1011,16 @@ impl<'a> BoardView<'a> {
                             reason.label()
                         };
                         let wide_reason = detail.unwrap_or(short);
+                        let wait = flow
+                            .awaiting_idle
+                            .as_deref()
+                            .map_or_else(String::new, |why| format!(" · {why}"));
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!(
-                                "paused at {} {}: {wide_reason}",
+                                "paused at {} {}: {wide_reason}{wait}",
                                 flow.step, flow.stage
                             ),
                             why_narrow: format!("paused {} {}: {short}", flow.step, flow.stage),

@@ -206,7 +206,8 @@ pub enum ControlRefused {
 enum BusyWait {
     Opening,
     NetworkRetry,
-    StepRunning(ViewId),
+    StepEnding(ViewId),
+    StepWithUser(ViewId),
 }
 
 impl BusyWait {
@@ -214,7 +215,9 @@ impl BusyWait {
         match self {
             BusyWait::Opening => ControlRefused::Said(STEP_OPENING_REFUSAL.to_owned()),
             BusyWait::NetworkRetry => ControlRefused::Said(NETWORK_RETRY_REFUSAL.to_owned()),
-            BusyWait::StepRunning(view) => ControlRefused::StepRunning(view),
+            BusyWait::StepEnding(view) | BusyWait::StepWithUser(view) => {
+                ControlRefused::StepRunning(view)
+            }
         }
     }
 
@@ -222,7 +225,8 @@ impl BusyWait {
         match self {
             BusyWait::Opening => "a step is still opening",
             BusyWait::NetworkRetry => "a network retry is still in flight",
-            BusyWait::StepRunning(_) => "current step is still ending",
+            BusyWait::StepEnding(_) => "current step is still ending",
+            BusyWait::StepWithUser(_) => "current step runs until you end it",
         }
     }
 }
@@ -1677,11 +1681,15 @@ impl Actor {
         if self.network_retry_in_flight.contains_key(&worktree) {
             return Some(BusyWait::NetworkRetry);
         }
-        if matches!(run.phase(), FlowPhase::Paused(_))
+        if let FlowPhase::Paused(paused) = run.phase()
             && let Some(view) = run.active_view()
             && self.step_running(view)
         {
-            return Some(BusyWait::StepRunning(view));
+            return Some(if paused.leaves_step_to_the_user() {
+                BusyWait::StepWithUser(view)
+            } else {
+                BusyWait::StepEnding(view)
+            });
         }
         None
     }
@@ -6306,7 +6314,6 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         stage_label: summary.stage_label.as_str().to_owned(),
         badge: summary.badge.clone(),
         detail: summary.detail.clone(),
-        awaiting_idle: summary.awaiting_idle.clone(),
         active_view: summary.active_view.map(ViewId::get),
         resume_session: summary
             .resume_session
@@ -6330,11 +6337,10 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .stage_skills
             .as_ref()
             .map_or_else(Vec::new, lune_domain::flows::ReviewSkills::to_api),
-        status: Some(
-            summary
-                .status
-                .to_api_status_with_reset(summary.limit_resets_at_secs),
-        ),
+        status: Some(summary.status.to_api_status_with_waits(
+            summary.limit_resets_at_secs,
+            summary.awaiting_idle.as_deref(),
+        )),
         step_limits: Some(summary.step_limits.to_api()),
         landing: summary.landing,
         overnight: summary.overnight,
@@ -6353,6 +6359,13 @@ mod tests {
     };
 
     use super::*;
+
+    fn wait_said(said: &api::FlowSummary) -> Option<&str> {
+        let Some(api::flow_summary::Status::Paused(paused)) = &said.status else {
+            panic!("the flow is paused: {said:?}");
+        };
+        paused.awaiting_idle.as_deref()
+    }
 
     fn log_of(worktree: WorktreeId) -> ViewId {
         view(400 + worktree.get())
@@ -7306,16 +7319,8 @@ mod tests {
             "pause withholds resume while the step still runs: {paused_summary:?}"
         );
         assert_eq!(
-            paused_summary.awaiting_idle.as_deref(),
+            wait_said(&paused_summary),
             Some("current step is still ending")
-        );
-        assert!(
-            paused_summary
-                .awaiting_idle
-                .as_deref()
-                .is_none_or(|note| !note.contains("view ")),
-            "{:?}",
-            paused_summary.awaiting_idle
         );
         let listed_while_running = &h.actor.summaries()[&wt(1)];
         assert!(!listed_while_running.controls.contains(&FlowControl::Resume));
@@ -8030,12 +8035,35 @@ mod tests {
             "the take-over shows the stopped step"
         );
         assert_eq!(paused.paused_view(), Some(PausedView::TakenOver(step_view)));
+        h.step_running.store(true, Ordering::SeqCst);
+        assert_eq!(
+            h.actor.summaries()[&wt(1)].awaiting_idle.as_deref(),
+            Some("current step runs until you end it")
+        );
         let (layouts, commands) = mpsc::sync_channel(4);
         h.actor.layouts = layouts;
         h.actor
             .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
             .unwrap();
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_paused_interactive_step_waits_for_the_user_to_end_it() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Interactive);
+        h.open_the_step();
+        h.step_running.store(true, Ordering::SeqCst);
+        let paused = h
+            .actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wait_said(&paused),
+            Some("current step runs until you end it")
+        );
     }
 
     #[test]
@@ -11375,7 +11403,7 @@ mod tests {
             "pause withholds resume while a network retry is in flight: {paused_summary:?}"
         );
         assert_eq!(
-            paused_summary.awaiting_idle.as_deref(),
+            wait_said(&paused_summary),
             Some("a network retry is still in flight")
         );
         let listed_while_retrying = &h.actor.summaries()[&wt(1)];

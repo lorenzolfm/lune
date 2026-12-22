@@ -15285,13 +15285,7 @@ fn flow_line_text(flow: &FlowRow) -> String {
             .filter(|detail| !detail.is_empty())
     {
         format!("{} · {detail}", flow.badge)
-    } else if matches!(flow.status, FlowStatus::Paused { .. })
-        && let Some(why) = flow
-            .awaiting_idle
-            .as_deref()
-            .map(str::trim)
-            .filter(|why| !why.is_empty())
-    {
+    } else if let Some(why) = flow.awaiting_idle.as_deref() {
         format!("{} · {why}", flow.badge)
     } else {
         flow.badge.clone()

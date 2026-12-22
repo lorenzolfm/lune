@@ -669,8 +669,6 @@ fn domain_tree(context: &Context) -> Vec<RootEntry> {
                     .worktree_flow()
                     .and_then(|(_, flow)| flow)
                     .and_then(|flow| flow.awaiting_idle.as_deref())
-                    .map(str::trim)
-                    .filter(|why| !why.is_empty())
                     .map(|why| format!("Recovery unavailable: {why}"))
             })
             .flatten();
