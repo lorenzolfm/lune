@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::num::NonZeroU64;
@@ -7,13 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError, TrySendError};
 use std::thread;
 
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
 use lune_diff::viewer::{CommentBatch, CommentBuffer, CommentId, CommentSide, LOCAL_COMMENTS_MAX};
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::said::Said;
+use luned::keys::SingleKeyShortcuts;
 use luned::log;
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use ratatui::buffer::Buffer;
@@ -25,11 +25,13 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::actions::DIFF_PANEL;
 use crate::host::{Event, ToLoop};
+use crate::menu::{self, PaneKey};
 use crate::moonlight;
 use crate::review::LoadedDiff;
 use crate::review_findings::{
-    COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, LocalDraft,
-    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display, wrap_box_text,
+    COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, LocalDraft,
+    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, comment_deleted_notice,
+    sanitize_display, wrap_box_text,
 };
 use crate::sidebar::ACCENT;
 
@@ -1082,25 +1084,26 @@ impl DiffPanel {
     #[must_use]
     #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent) -> DiffPanelAction {
-        self.key_with_capacity(key, true)
+        self.key_with_capacity(key, true, SingleKeyShortcuts::Enabled)
     }
 
-    pub fn key_with_capacity(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
+    pub fn key_with_capacity(
+        &mut self,
+        key: &KeyEvent,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> DiffPanelAction {
         if key.kind == KeyEventKind::Release {
             return DiffPanelAction::None;
         }
         if self.editor.is_some() {
-            return self.modal_key(key, has_capacity);
+            return self.modal_key(key, has_capacity, shortcuts);
         }
-        let bare = key.modifiers.is_empty();
-        let shift = key.modifiers == KeyModifiers::SHIFT;
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        if let KeyCode::Char(DIFF_PANEL) = key.code
-            && (bare || shift)
-        {
+        let pane_key = PaneKey::of(key, shortcuts);
+        if pane_key == PaneKey::Shortcut(DIFF_PANEL) {
             return DiffPanelAction::Close;
         }
-        if key.code == KeyCode::Esc && bare {
+        if pane_key == PaneKey::Bare(KeyCode::Esc) {
             if let PanelState::Loaded(loaded) = &mut self.state
                 && let LoadedContent::Populated(rows) = &mut loaded.content
                 && rows.is_selecting()
@@ -1110,14 +1113,14 @@ impl DiffPanel {
             }
             return DiffPanelAction::Close;
         }
-        if key.code == KeyCode::Char('r') && bare && key.kind == KeyEventKind::Press {
+        if pane_key == PaneKey::Shortcut('r') && key.kind == KeyEventKind::Press {
             return DiffPanelAction::Reload;
         }
-        if key.code == KeyCode::Char('C') && (bare || shift) {
+        if pane_key == PaneKey::Shortcut('C') {
             self.editor = CommentDialog::browse(&self.comments);
             return DiffPanelAction::None;
         }
-        if key.code == KeyCode::Char('S') && (shift || bare) && key.kind == KeyEventKind::Press {
+        if pane_key == PaneKey::Shortcut('S') && key.kind == KeyEventKind::Press {
             return self.send_comments();
         }
         let body = self.content_body();
@@ -1144,102 +1147,95 @@ impl DiffPanel {
             return DiffPanelAction::None;
         };
         let patch = loaded.diff.patch();
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down if bare => {
+        match pane_key {
+            PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.move_by(patch, comments, 1, body);
             }
-            KeyCode::Char('k') | KeyCode::Up if bare => {
+            PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.move_by(patch, comments, -1, body);
             }
-            KeyCode::Enter if bare => {
+            PaneKey::Bare(KeyCode::Enter) => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.toggle_fold_at_cursor(patch, comments, body);
             }
-            KeyCode::Char('n') if bare => {
+            PaneKey::Shortcut('n') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.jump_file(patch, comments, true, body);
             }
-            KeyCode::Char('N') if shift || bare => {
+            PaneKey::Shortcut('N') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.jump_file(patch, comments, false, body);
             }
-            KeyCode::PageDown if bare => {
+            PaneKey::Bare(KeyCode::PageDown) => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.move_by(patch, comments, page, body);
             }
-            KeyCode::PageUp if bare => {
+            PaneKey::Bare(KeyCode::PageUp) => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.move_by(patch, comments, -page, body);
             }
-            KeyCode::Char('d') if ctrl => {
+            PaneKey::Ctrl('d') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.move_by(patch, comments, half, body);
             }
-            KeyCode::Char('u') if ctrl => {
+            PaneKey::Ctrl('u') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.move_by(patch, comments, -half, body);
             }
-            KeyCode::Char('g') | KeyCode::Home if bare => {
+            PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.jump_start(patch, comments, body);
             }
-            KeyCode::Char('G') if shift || bare => {
+            PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => {
                 let comments = self
                     .comment_cache
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.jump_end(patch, comments, body);
             }
-            KeyCode::End if bare => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.jump_end(patch, comments, body);
-            }
-            KeyCode::Char('v') if bare => rows.toggle_select(),
-            KeyCode::Char('c') if bare => return self.open_new_comment_editor(),
-            KeyCode::Char('i') if bare => {
+            PaneKey::Shortcut('v') => rows.toggle_select(),
+            PaneKey::Shortcut('c') => return self.open_new_comment_editor(shortcuts),
+            PaneKey::Shortcut('i') => {
                 self.open_edit_comment_at_cursor();
             }
-            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
-                if bare && key.kind == KeyEventKind::Press =>
+            PaneKey::Bare(KeyCode::Delete | KeyCode::Backspace) | PaneKey::Shortcut('d')
+                if key.kind == KeyEventKind::Press =>
             {
-                return self.delete_comment_at_cursor();
+                return self.delete_comment_at_cursor(shortcuts);
             }
-            KeyCode::Char('u') if bare && key.kind == KeyEventKind::Press => {
+            PaneKey::Shortcut('u') if key.kind == KeyEventKind::Press => {
                 return self.undo_delete_comment(has_capacity);
             }
             _ => {}
@@ -1247,7 +1243,12 @@ impl DiffPanel {
         DiffPanelAction::None
     }
 
-    fn modal_key(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
+    fn modal_key(
+        &mut self,
+        key: &KeyEvent,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> DiffPanelAction {
         let editor = self.editor.as_mut().expect("editor holds keys");
         match editor.key(key, &mut self.comments, has_capacity) {
             CommentOutcome::Continue => DiffPanelAction::None,
@@ -1263,7 +1264,7 @@ impl DiffPanel {
             CommentOutcome::Deleted => {
                 self.editor = None;
                 self.keep_visible();
-                DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+                DiffPanelAction::Info(comment_deleted_notice(shortcuts))
             }
             CommentOutcome::Restored => {
                 self.keep_visible();
@@ -1273,9 +1274,9 @@ impl DiffPanel {
         }
     }
 
-    fn open_new_comment_editor(&mut self) -> DiffPanelAction {
+    fn open_new_comment_editor(&mut self, shortcuts: SingleKeyShortcuts) -> DiffPanelAction {
         if self.comments.len() >= LOCAL_COMMENTS_MAX {
-            return DiffPanelAction::Notice(comment_buffer_full_notice());
+            return DiffPanelAction::Notice(comment_buffer_full_notice(shortcuts));
         }
         let PanelState::Loaded(loaded) = &mut self.state else {
             return DiffPanelAction::None;
@@ -1320,13 +1321,13 @@ impl DiffPanel {
         self.editor = Some(CommentDialog::draft(LocalDraft::Edit(comment.clone())));
     }
 
-    fn delete_comment_at_cursor(&mut self) -> DiffPanelAction {
+    fn delete_comment_at_cursor(&mut self, shortcuts: SingleKeyShortcuts) -> DiffPanelAction {
         let Some(id) = self.current_comment_id() else {
             return DiffPanelAction::None;
         };
         if self.comments.delete(id) {
             self.keep_visible();
-            return DiffPanelAction::Info(COMMENT_DELETED_NOTICE);
+            return DiffPanelAction::Info(comment_deleted_notice(shortcuts));
         }
         DiffPanelAction::None
     }
@@ -1397,7 +1398,7 @@ impl DiffPanel {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, shortcuts: SingleKeyShortcuts) {
         self.last_area = area;
         if area.is_empty() {
             return;
@@ -1459,7 +1460,7 @@ impl DiffPanel {
                 );
                 let (banner, content_body) = split_stale_banner(body, loaded.stale.as_deref());
                 if let Some((banner_area, why)) = banner {
-                    draw_stale_banner(buffer, banner_area, why);
+                    draw_stale_banner(buffer, banner_area, why, shortcuts);
                 }
                 let is_selecting = match &mut loaded.content {
                     LoadedContent::Empty => {
@@ -1492,7 +1493,7 @@ impl DiffPanel {
             }
         };
         if has_footer {
-            draw_footer(buffer, footer, footer_mode);
+            draw_footer(buffer, footer, footer_mode, shortcuts);
         }
         if let Some(panel_editor) = &mut self.editor {
             panel_editor.draw(buffer, inner);
@@ -2390,7 +2391,7 @@ fn draw_loaded_header(
     buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
 }
 
-fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str) {
+fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str, shortcuts: SingleKeyShortcuts) {
     assert_eq!(area.height, 1, "stale banner draws into a single row");
     let background = DELETED_BACKGROUND;
     let style = Style::new().fg(moonlight::RED).bg(background);
@@ -2405,16 +2406,17 @@ fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str) {
         !clean.chars().any(char::is_control),
         "sanitized stale banner reason contains no control characters"
     );
-    let compact_retry = " stale · r retry";
+    let suffix = menu::pane_key_label('r', shortcuts)
+        .map_or_else(String::new, |retry| format!(" · {retry} retry"));
+    let compact_retry = format!(" stale{suffix}");
     let text = if clean.is_empty() {
         if compact_retry.width() <= width {
-            compact_retry.to_owned()
+            compact_retry
         } else {
             " stale".to_owned()
         }
     } else {
         let prefix = " stale: ";
-        let suffix = " · r retry";
         let full = format!("{prefix}{clean}{suffix}");
         if full.width() <= width {
             full
@@ -2423,7 +2425,7 @@ fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str) {
             let trimmed = truncate_with_ellipsis(&clean, budget);
             format!("{prefix}{trimmed}{suffix}")
         } else if compact_retry.width() <= width {
-            compact_retry.to_owned()
+            compact_retry
         } else {
             format!("{prefix}{clean}")
         }
@@ -2431,11 +2433,11 @@ fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str) {
     buffer.set_stringn(area.x, area.y, &text, width, style);
 }
 
-fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode) {
+fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: SingleKeyShortcuts) {
     let background = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(background));
     let width = usize::from(area.width);
-    let (tiers, fg): (&[&str], Color) = match mode {
+    let (tiers, fg): (&[&'static str], Color) = match mode {
         FooterMode::Selecting => (
             &[
                 " VISUAL · j/k extend · c comment · Esc clear",
@@ -2502,9 +2504,9 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode) {
     };
     let text = tiers
         .iter()
-        .copied()
+        .map(|tier| menu::pane_hints(tier, shortcuts))
         .find(|tier| tier.width() <= width)
-        .unwrap_or("Esc");
+        .unwrap_or(Cow::Borrowed("Esc"));
     buffer.set_stringn(
         area.x,
         area.y,
@@ -3711,6 +3713,8 @@ fn run_watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review_findings::COMMENT_DELETED_NOTICE;
+    use crossterm::event::KeyModifiers;
     use lune_protocol::diff::ReadDiff;
     use lune_protocol::said::Said;
 
@@ -3758,7 +3762,7 @@ index 3333333..4444444 100644
     fn render_lines(panel: &mut DiffPanel, width: u16, height: u16) -> (Buffer, Vec<String>) {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
         let mut lines = Vec::new();
         for y in 0..height {
             let mut row = String::new();
@@ -4609,7 +4613,10 @@ new mode 100755\n";
         }
         assert!(panel.paste("first only"));
         let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        assert_eq!(panel.key_with_capacity(&save, false), DiffPanelAction::None);
+        assert_eq!(
+            panel.key_with_capacity(&save, false, SingleKeyShortcuts::Enabled),
+            DiffPanelAction::None
+        );
         assert!(panel.is_capturing_keys());
         assert!(panel.comments().is_empty());
         assert_eq!(panel.key(&save), DiffPanelAction::None);
@@ -4788,7 +4795,7 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 16);
         let mut active_buf = Buffer::empty(area);
-        panel.draw(&mut active_buf, area);
+        panel.draw(&mut active_buf, area, SingleKeyShortcuts::Enabled);
         moonlight::Look::Colourless.recolour(&mut active_buf);
         let active_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -4815,7 +4822,7 @@ new mode 100755\n";
 
         assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
         let mut inactive_buf = Buffer::empty(area);
-        panel.draw(&mut inactive_buf, area);
+        panel.draw(&mut inactive_buf, area, SingleKeyShortcuts::Enabled);
         moonlight::Look::Colourless.recolour(&mut inactive_buf);
         let inactive_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -4837,7 +4844,7 @@ new mode 100755\n";
         assert_eq!(panel.key(&key(KeyCode::Char('v'))), DiffPanelAction::None);
         assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
         let mut selected_buf = Buffer::empty(area);
-        panel.draw(&mut selected_buf, area);
+        panel.draw(&mut selected_buf, area, SingleKeyShortcuts::Enabled);
         moonlight::Look::Colourless.recolour(&mut selected_buf);
         let selected_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -5255,16 +5262,139 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 30);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
         let rebuilds_after_first = panel.comment_cache_rebuilds;
 
         for _ in 0..100 {
-            panel.draw(&mut buffer, area);
+            panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
         }
 
         assert_eq!(
             panel.comment_cache_rebuilds, rebuilds_after_first,
             "100 repeated frames with 64 comments must not rebuild comment cache"
+        );
+    }
+
+    #[test]
+    fn diff_panel_respects_single_key_shortcuts_modes_and_preserves_editor_typing() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+
+        for ch in [
+            'D', 'r', 'C', 'S', 'j', 'k', 'n', 'N', 'g', 'G', 'v', 'c', 'i', 'd', 'u',
+        ] {
+            let mods = if ch.is_ascii_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            let ev = KeyEvent::new(KeyCode::Char(ch), mods);
+            assert_eq!(
+                panel.key_with_capacity(&ev, true, SingleKeyShortcuts::Disabled),
+                DiffPanelAction::None,
+                "bare/shifted {ch} suppressed in Disabled mode"
+            );
+            assert_eq!(
+                panel.key_with_capacity(&ev, true, SingleKeyShortcuts::Alt),
+                DiffPanelAction::None,
+                "bare/shifted {ch} suppressed in Alt mode"
+            );
+        }
+        assert!(!panel.is_capturing_keys());
+
+        assert_eq!(
+            panel.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('R'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            DiffPanelAction::Reload
+        );
+        assert_eq!(
+            panel.key_with_capacity(
+                &KeyEvent::new(
+                    KeyCode::Char(DIFF_PANEL),
+                    KeyModifiers::ALT | KeyModifiers::SHIFT
+                ),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            DiffPanelAction::Close
+        );
+
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Down), true, SingleKeyShortcuts::Disabled),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Down), true, SingleKeyShortcuts::Disabled),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            DiffPanelAction::None
+        );
+        assert!(panel.is_capturing_keys(), "Alt+c opens comment editor");
+        for ch in ['h', 'i'] {
+            assert_eq!(
+                panel.key_with_capacity(
+                    &key(KeyCode::Char(ch)),
+                    true,
+                    SingleKeyShortcuts::Disabled
+                ),
+                DiffPanelAction::None
+            );
+        }
+        assert_eq!(
+            panel.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                true,
+                SingleKeyShortcuts::Disabled
+            ),
+            DiffPanelAction::None
+        );
+        assert!(!panel.is_capturing_keys());
+        assert_eq!(panel.comments().len(), 1);
+        assert_eq!(panel.comments().comments()[0].body(), "hi");
+
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Delete), true, SingleKeyShortcuts::Disabled),
+            DiffPanelAction::Info("comment deleted")
+        );
+        assert!(panel.comments().is_empty());
+        assert_eq!(
+            panel.key_with_capacity(
+                &KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
+                true,
+                SingleKeyShortcuts::Alt
+            ),
+            DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(panel.comments().len(), 1);
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Disabled),
+            DiffPanelAction::Close
         );
     }
 }

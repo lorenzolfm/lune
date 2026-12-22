@@ -322,7 +322,7 @@ the view with `Alt l` when the program needs every `Esc`.
 
 ### Single-key shortcuts
 
-To change the Normal-mode shortcuts, set `single_key_shortcuts` in
+To change the Normal-mode shortcuts in the sidebar and on views, set `single_key_shortcuts` in
 `$XDG_CONFIG_HOME/lune/config.toml` (usually `~/.config/lune/config.toml`)
 and restart lune.
 
@@ -332,17 +332,19 @@ single_key_shortcuts = "alt"
 ```
 
 - `"enabled"` is the default. The keys below work as written.
-- `"disabled"` turns off sidebar character shortcuts, flash jump, the dashboard
-  help shortcut and `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`,
-  `Esc`, the `Space` menu or the command palette. Click **Keys** in the sidebar
-  or press `Space ?` there to see the available bindings.
+- `"disabled"` turns off character shortcuts in the sidebar, scrollback, reviews,
+  findings, the diff panel and the dashboard, along with flash jump, `d d` and
+  `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`, `Esc`, the `Space`
+  menu or the command palette. Click **Keys** in the sidebar or press `Space ?`
+  there to see the available bindings.
 - `"alt"` requires Alt for these shortcuts. Press `Alt d` then `d` for a close
   chord. Use `Alt f` to filter projects and `Alt m` to toggle unread so that
-  `Alt p` and `Alt u` remain available for reading aloud.
+  `Alt p` and `Alt u` remain available for reading aloud. On views, use `Alt R`
+  for what `r` does and `Alt z` for what `u` does, so that `Alt r` still dictates.
 
-Text entry, menu choices and keys specific to the focused component, such as
-scrollback navigation and review commands, keep their usual bindings. An
-invalid setting shows a warning and leaves single-key shortcuts enabled.
+Text entry, menu choices, dialogs, the notice log and `Ctrl` keys keep their
+usual bindings. An invalid setting shows a warning and leaves single-key
+shortcuts enabled.
 
 ### Timing and motion
 

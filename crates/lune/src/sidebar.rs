@@ -5025,7 +5025,13 @@ impl Sidebar {
     }
 
     pub fn set_single_key_shortcuts(&mut self, mode: SingleKeyShortcuts) {
-        self.edit_without_layout(|state| state.single_key_shortcuts = mode);
+        self.edit_without_layout(|state| {
+            state.single_key_shortcuts = mode;
+            let overnight = state.overnight_shown();
+            state
+                .flows
+                .set_header(sections::overnight_headers(&overnight, mode));
+        });
     }
 
     pub fn collapse(&mut self, framed: Rect) {
@@ -7276,8 +7282,10 @@ impl SidebarState {
 
     fn reflow(&mut self, wall: SystemTime) {
         let overnight = self.overnight_shown();
-        self.flows
-            .set_header(sections::overnight_headers(&overnight));
+        self.flows.set_header(sections::overnight_headers(
+            &overnight,
+            self.single_key_shortcuts,
+        ));
         let overnight: Vec<_> = overnight
             .into_iter()
             .flat_map(|(_, queue)| queue.orders)

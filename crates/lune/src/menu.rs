@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -794,22 +795,170 @@ pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifier
 
 const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
 
+const PANE_ALT_REMAPS: [(char, char); 2] = [('r', 'R'), ('u', 'z')];
+
+fn alt_char(remaps: &[(char, char)], plain: char) -> char {
+    remaps
+        .iter()
+        .find_map(|&(from, to)| (from == plain).then_some(to))
+        .unwrap_or(plain)
+}
+
+fn plain_char(remaps: &[(char, char)], pressed: char) -> Option<char> {
+    if remaps.iter().any(|&(plain, _)| plain == pressed) {
+        return None;
+    }
+    let remapped = remaps
+        .iter()
+        .find_map(|&(plain, alternate)| (alternate == pressed).then_some(plain));
+    Some(remapped.unwrap_or(pressed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneKey {
+    Shortcut(char),
+    Ctrl(char),
+    Bare(KeyCode),
+    Other,
+}
+
+impl PaneKey {
+    pub(crate) fn of(key: &KeyEvent, mode: SingleKeyShortcuts) -> PaneKey {
+        if key.kind == KeyEventKind::Release {
+            return PaneKey::Other;
+        }
+        match key.code {
+            KeyCode::Char(c) if key.modifiers == KeyModifiers::CONTROL => PaneKey::Ctrl(c),
+            KeyCode::Char(c) => {
+                shortcut_char(c, key.modifiers, mode).map_or(PaneKey::Other, PaneKey::Shortcut)
+            }
+            KeyCode::Tab | KeyCode::BackTab if key.modifiers == KeyModifiers::SHIFT => {
+                PaneKey::Bare(KeyCode::BackTab)
+            }
+            code if key.modifiers.is_empty() => PaneKey::Bare(code),
+            _ => PaneKey::Other,
+        }
+    }
+}
+
+fn shortcut_char(
+    character: char,
+    modifiers: KeyModifiers,
+    mode: SingleKeyShortcuts,
+) -> Option<char> {
+    let held = if character.is_ascii_lowercase() {
+        modifiers
+    } else {
+        modifiers.difference(KeyModifiers::SHIFT)
+    };
+    if held != shortcut_modifiers(mode)? {
+        return None;
+    }
+    match mode {
+        SingleKeyShortcuts::Alt => plain_char(&PANE_ALT_REMAPS, character),
+        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Disabled => Some(character),
+    }
+}
+
+pub(crate) fn pane_hint(plain: char, mode: SingleKeyShortcuts) -> Option<Hint> {
+    match mode {
+        SingleKeyShortcuts::Enabled => Some(Hint::Char(plain)),
+        SingleKeyShortcuts::Alt => Some(Hint::Alt(alt_char(&PANE_ALT_REMAPS, plain))),
+        SingleKeyShortcuts::Disabled => None,
+    }
+}
+
+pub(crate) fn pane_key_label(plain: char, mode: SingleKeyShortcuts) -> Option<String> {
+    shortcut_modifiers(mode)?;
+    Some(pane_single_key_label(Label::char(plain), mode))
+}
+
+pub(crate) fn press_hint(presses: &[(char, &str)], mode: SingleKeyShortcuts) -> String {
+    let spelled: Vec<String> = presses
+        .iter()
+        .filter_map(|(plain, does)| Some(format!("{} {does}", pane_key_label(*plain, mode)?)))
+        .collect();
+    if spelled.is_empty() {
+        String::new()
+    } else {
+        format!(" — press {}", spelled.join(", "))
+    }
+}
+
+pub(crate) fn close_chord_label(mode: SingleKeyShortcuts) -> Option<String> {
+    shortcut_modifiers(mode)?;
+    Some(pane_single_key_label(SidebarChord::Close.label(), mode))
+}
+
+pub(crate) fn pane_keys(keys: &str, mode: SingleKeyShortcuts) -> Option<String> {
+    if mode == SingleKeyShortcuts::Enabled {
+        return Some(keys.to_owned());
+    }
+    if keys == "dd" {
+        return close_chord_label(mode);
+    }
+    let alternatives: Vec<&str> = if keys == "/" {
+        vec![keys]
+    } else {
+        keys.split('/').collect()
+    };
+    let mut spelled = Vec::with_capacity(alternatives.len());
+    let mut alt_said = false;
+    for key in alternatives {
+        let mut characters = key.chars();
+        let (Some(plain), None) = (characters.next(), characters.next()) else {
+            spelled.push(key.to_owned());
+            continue;
+        };
+        if mode == SingleKeyShortcuts::Alt {
+            let pressed = alt_char(&PANE_ALT_REMAPS, plain);
+            spelled.push(if alt_said {
+                pressed.to_string()
+            } else {
+                format!("Alt {pressed}")
+            });
+            alt_said = true;
+        }
+    }
+    (!spelled.is_empty()).then(|| spelled.join("/"))
+}
+
+pub(crate) fn pane_hints(hints: &'static str, mode: SingleKeyShortcuts) -> Cow<'static, str> {
+    if mode == SingleKeyShortcuts::Enabled {
+        return Cow::Borrowed(hints);
+    }
+    let shown: Vec<String> = hints
+        .trim()
+        .split(" · ")
+        .filter_map(|hint| match hint.split_once(' ') {
+            Some((keys, does)) => Some(format!("{} {does}", pane_keys(keys, mode)?)),
+            None => pane_keys(hint, mode),
+        })
+        .collect();
+    if shown.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let before = if hints.starts_with(' ') { " " } else { "" };
+    let after = if hints.ends_with(' ') { " " } else { "" };
+    Cow::Owned(format!("{before}{}{after}", shown.join(" · ")))
+}
+
+pub(crate) fn space_keys(action: Action) -> String {
+    let Placement::Sub { domain, key, .. } = action.placement() else {
+        unreachable!("the action is in a Space menu group")
+    };
+    format!("Space {} {key}", domain.key())
+}
+
 #[must_use]
 pub fn filter_clear_hint(mode: SingleKeyShortcuts) -> String {
     match mode {
         SingleKeyShortcuts::Enabled => format!("{FILTER_PROJECT} clears"),
         SingleKeyShortcuts::Alt => {
-            let key = ALT_REMAPS
-                .into_iter()
-                .find_map(|(plain, alternate)| (plain == FILTER_PROJECT).then_some(alternate))
-                .unwrap_or(FILTER_PROJECT);
-            format!("Alt+{key} clears")
+            format!("Alt+{} clears", alt_char(&ALT_REMAPS, FILTER_PROJECT))
         }
         SingleKeyShortcuts::Disabled => {
-            let Placement::Sub { domain, key, .. } = Action::FilterProject.placement() else {
-                unreachable!("the project filter is in the Space menu")
-            };
-            format!("Space {} {key} clears", domain.key())
+            format!("{} clears", space_keys(Action::FilterProject))
         }
     }
 }
@@ -830,16 +979,10 @@ impl BareKey {
             return None;
         }
         if mode == SingleKeyShortcuts::Alt {
-            for (plain, alternate) in ALT_REMAPS {
-                if character == plain {
-                    return None;
-                }
-                if character == alternate {
-                    character = plain;
-                    break;
-                }
+            character = plain_char(&ALT_REMAPS, character)?;
+            if Top::of(character).is_none() && character != CLEAR_LEFT_ORDERS {
+                return None;
             }
-            Top::of(character)?;
         }
         Some(Self {
             code: KeyCode::Char(character),
@@ -7342,7 +7485,11 @@ const _: () = {
     }
 };
 
-fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+fn format_single_key_label(
+    label: Label,
+    keys: SingleKeyShortcuts,
+    remaps: &[(char, char)],
+) -> String {
     match (label, keys) {
         (Label::Key(KeyCode::Char(' '), KeyModifiers::NONE), _) => label.to_string(),
         (
@@ -7352,20 +7499,27 @@ fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
             SingleKeyShortcuts::Disabled,
         ) => "off".to_owned(),
         (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
-            let key = ALT_REMAPS
-                .into_iter()
-                .find_map(|(plain, alternate)| (c == plain).then_some(alternate))
-                .unwrap_or(c);
-            format!("Alt {key}")
+            format!("Alt {}", alt_char(remaps, c))
         }
         (Label::Two(first, second), SingleKeyShortcuts::Alt) => {
+            let first = alt_char(remaps, first.get());
+            let second = alt_char(remaps, second.get());
             format!("Alt {first} / Alt {second}")
         }
         (Label::Chord(first, second), SingleKeyShortcuts::Alt) => {
+            let first = alt_char(remaps, first.get());
             format!("Alt {first} {second}")
         }
         _ => label.to_string(),
     }
+}
+
+pub(crate) fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    format_single_key_label(label, keys, &ALT_REMAPS)
+}
+
+fn pane_single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    format_single_key_label(label, keys, &PANE_ALT_REMAPS)
 }
 
 impl AllKeys {
@@ -7380,6 +7534,13 @@ impl AllKeys {
         let named_normal = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: single_key_label(*label, keys),
+                does: (*does).to_owned(),
+            };
+            entries.iter().map(row).collect()
+        };
+        let named_pane = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
+            let row = |(label, does): &(Label, &str)| KeysRow {
+                keys: pane_single_key_label(*label, keys),
                 does: (*does).to_owned(),
             };
             entries.iter().map(row).collect()
@@ -7433,9 +7594,9 @@ impl AllKeys {
             chord_row(crate::dictation::KEY, "Voice: Dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
-        let visual = named(&VISUAL_KEYS);
-        let review = named(&REVIEW_KEYS);
-        let dashboard = named(&DASHBOARD_KEYS);
+        let visual = named_pane(&VISUAL_KEYS);
+        let review = named_pane(&REVIEW_KEYS);
+        let dashboard = named_pane(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
@@ -12966,6 +13127,137 @@ mod tests {
         assert!(alt.contains("Alt m"), "{alt}");
         assert!(alt.contains("Alt 1"), "{alt}");
         assert!(alt.contains("Alt ?"), "{alt}");
+        assert!(alt.contains("Alt h / Alt l"), "{alt}");
+        assert!(alt.contains("Alt g t"), "{alt}");
+        assert!(alt.contains("Alt g T"), "{alt}");
+        assert!(alt.contains("Alt ) / Alt ("), "{alt}");
+        assert!(alt.contains("Alt F"), "{alt}");
+        assert!(alt.contains("Alt R"), "{alt}");
+
+        let disabled_groups = AllKeys::groups(SingleKeyShortcuts::Disabled);
+        for group_name in ["Visual", "Review", "Dashboard"] {
+            let rows = &disabled_groups
+                .iter()
+                .find(|(name, _)| *name == group_name)
+                .expect("group exists")
+                .1;
+            assert!(
+                rows.iter().any(|row| row.keys == "off"),
+                "{group_name} shows off in Disabled mode"
+            );
+            for row in rows {
+                let is_single_char = row.keys.chars().count() == 1;
+                assert!(
+                    !is_single_char,
+                    "{group_name} must not show bare char key {:?} in Disabled mode",
+                    row.keys
+                );
+            }
+        }
+        let alt_groups = AllKeys::groups(SingleKeyShortcuts::Alt);
+        let dashboard_rows = &alt_groups
+            .iter()
+            .find(|(name, _)| *name == "Dashboard")
+            .expect("Dashboard group exists")
+            .1;
+        assert!(
+            dashboard_rows
+                .iter()
+                .any(|row| row.keys == "Alt R" && row.does == "Resolve open need"),
+            "Dashboard Resolve open need remaps to Alt R in Alt mode"
+        );
+    }
+
+    #[test]
+    fn pane_key_enforces_mode_and_remaps_voice_collisions() {
+        use SingleKeyShortcuts::{Alt, Disabled, Enabled};
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+        let release = KeyEvent::new_with_kind(KeyCode::Char('j'), NONE, KeyEventKind::Release);
+        assert_eq!(PaneKey::of(&release, Enabled), PaneKey::Other);
+
+        let characters = [
+            ('j', NONE, Enabled, PaneKey::Shortcut('j')),
+            ('j', SHIFT, Enabled, PaneKey::Other),
+            ('G', SHIFT, Enabled, PaneKey::Shortcut('G')),
+            ('j', ALT, Enabled, PaneKey::Other),
+            ('j', NONE, Alt, PaneKey::Other),
+            ('j', ALT, Alt, PaneKey::Shortcut('j')),
+            ('G', ALT.union(SHIFT), Alt, PaneKey::Shortcut('G')),
+            ('r', ALT, Alt, PaneKey::Other),
+            ('R', ALT.union(SHIFT), Alt, PaneKey::Shortcut('r')),
+            ('R', ALT, Alt, PaneKey::Shortcut('r')),
+            ('u', ALT, Alt, PaneKey::Other),
+            ('z', ALT, Alt, PaneKey::Shortcut('u')),
+        ];
+        for (character, modifiers, mode, expected) in characters {
+            let key = KeyEvent::new(KeyCode::Char(character), modifiers);
+            assert_eq!(PaneKey::of(&key, mode), expected, "{key:?} {mode:?}");
+        }
+        for character in ['j', 'G', 'r', 'u', '?', 'R', 'z'] {
+            for modifiers in [NONE, ALT] {
+                let key = KeyEvent::new(KeyCode::Char(character), modifiers);
+                assert_eq!(PaneKey::of(&key, Disabled), PaneKey::Other, "{key:?}");
+            }
+        }
+        let of = |code, modifiers, mode| PaneKey::of(&KeyEvent::new(code, modifiers), mode);
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(of(KeyCode::Char('d'), CONTROL, mode), PaneKey::Ctrl('d'));
+            assert_eq!(of(KeyCode::Down, NONE, mode), PaneKey::Bare(KeyCode::Down));
+            assert_eq!(of(KeyCode::Down, SHIFT, mode), PaneKey::Other);
+            assert_eq!(of(KeyCode::Tab, NONE, mode), PaneKey::Bare(KeyCode::Tab));
+            for code in [KeyCode::Tab, KeyCode::BackTab] {
+                assert_eq!(of(code, SHIFT, mode), PaneKey::Bare(KeyCode::BackTab));
+            }
+        }
+    }
+
+    #[test]
+    fn pane_hints_name_the_keys_each_mode_takes() {
+        use SingleKeyShortcuts::{Alt, Disabled, Enabled};
+        let cases = [
+            (
+                " j/k move · Enter fold · r reload · D/Esc close",
+                " Alt j/k move · Enter fold · Alt R reload · Alt D/Esc close",
+                " Enter fold · Esc close",
+            ),
+            (
+                " VISUAL · c comment · / search · dd close",
+                " VISUAL · Alt c comment · Alt / search · Alt d d close",
+                " VISUAL",
+            ),
+            (
+                " i edit · Del delete ",
+                " Alt i edit · Del delete ",
+                " Del delete ",
+            ),
+            (" r · Esc", " Alt R · Esc", " Esc"),
+            (" r reload · dd close", " Alt R reload · Alt d d close", ""),
+        ];
+        for (enabled, alt, disabled) in cases {
+            assert_eq!(pane_hints(enabled, Enabled), enabled);
+            assert_eq!(pane_hints(enabled, Alt), alt);
+            assert_eq!(pane_hints(enabled, Disabled), disabled);
+        }
+
+        let presses = [('u', "to undo"), ('F', "to edit")];
+        assert_eq!(
+            press_hint(&presses, Enabled),
+            " — press u to undo, F to edit"
+        );
+        assert_eq!(
+            press_hint(&presses, Alt),
+            " — press Alt z to undo, Alt F to edit"
+        );
+        assert_eq!(press_hint(&presses, Disabled), "");
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(
+                crate::review_findings::comment_deleted_notice(mode),
+                format!("comment deleted{}", press_hint(&[('u', "to undo")], mode))
+            );
+        }
     }
 
     #[test]

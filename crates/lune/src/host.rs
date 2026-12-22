@@ -105,7 +105,7 @@ use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
-use crate::menu::{self, Choice, MenuId, Origin, Rename};
+use crate::menu::{self, Choice, MenuId, Origin, PaneKey, Rename};
 use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
@@ -9598,7 +9598,8 @@ impl App {
                         || self
                             .worktree_comments
                             .contains_key(&(open.source.machine(), open.worktree));
-                    let action = open.panel.key_with_capacity(key, has_capacity);
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    let action = open.panel.key_with_capacity(key, has_capacity, shortcuts);
                     let changed = (open.panel.comments().revision() != before)
                         .then(|| open.panel.comments().clone());
                     (open.source.machine(), open.worktree, action, changed)
@@ -9788,7 +9789,11 @@ impl App {
             matches!(self.holder(), Holder::Terminal(_)),
             "visual keys only dispatch when a terminal view holds keys"
         );
-        let Some(keyed) = self.pane.with_viewed_mut(|right| right.visual_key(key)) else {
+        let shortcuts = self.sidebar.single_key_shortcuts();
+        let Some(keyed) = self
+            .pane
+            .with_viewed_mut(|right| right.visual_key(key, shortcuts))
+        else {
             return false;
         };
         match keyed {
@@ -10083,20 +10088,21 @@ impl App {
         let mut home_keyed = home::Keyed::Ignored;
         let inputs = self.inputs;
         let picked = self.sidebar.kept_harness();
+        let shortcuts = self.sidebar.single_key_shortcuts();
         let mut changed_comments = None;
         let (heeded, action) = self
             .pane
             .with_right_mut(|right| match right {
                 Right::Worktree(right) => {
                     if !right.reviews() {
-                        return right.key(key.event(), inputs, true);
+                        return right.key(key.event(), inputs, true, shortcuts);
                     }
                     let before = right.review_comments().map(CommentBuffer::revision);
                     let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
                         || self
                             .worktree_comments
                             .contains_key(&(right.machine().clone(), right.worktree()));
-                    let outcome = right.key(key.event(), inputs, has_capacity);
+                    let outcome = right.key(key.event(), inputs, has_capacity, shortcuts);
                     if let Some(comments) = right.review_comments()
                         && before != Some(comments.revision())
                     {
@@ -10116,10 +10122,8 @@ impl App {
                 }
                 Right::Making(shown) => {
                     let failed = matches!(self.sidebar.making(shown.menu), Some(Shown::Unmade(_)));
-                    let leaves = matches!(
-                        key.code(),
-                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
-                    );
+                    let leaves = matches!(key.code(), KeyCode::Esc | KeyCode::Enter)
+                        || PaneKey::of(key.event(), shortcuts) == PaneKey::Shortcut('q');
                     if failed && leaves {
                         leave_making = true;
                     }
@@ -11572,9 +11576,10 @@ impl App {
                 self.review(asking, &on, worktree, view, wall);
             }
             Asked::ReviewCommand(command) => {
+                let shortcuts = self.sidebar.single_key_shortcuts();
                 let action = self
                     .pane
-                    .with_viewed_mut(|viewed| viewed.review_command(command))
+                    .with_viewed_mut(|viewed| viewed.review_command(command, shortcuts))
                     .unwrap_or(ReviewAction::None);
                 let _ = self.handle_review_action(action, wall);
             }
@@ -12444,10 +12449,12 @@ impl App {
         let state = self.worktree_comments.get_mut(&(on.clone(), worktree));
         let Some(state) = state.filter(|state| state.current.same_snapshot(batch.snapshot()))
         else {
-            self.sidebar.notify(
-                Level::Warn,
-                "comments changed — press S to send again".to_owned(),
+            let presses = menu::press_hint(
+                &[('S', "to send again")],
+                self.sidebar.single_key_shortcuts(),
             );
+            self.sidebar
+                .notify(Level::Warn, format!("comments changed{presses}"));
             return;
         };
         if state.sending.is_some() {
@@ -16116,13 +16123,16 @@ impl App {
         let hover = self.pointer.filter(uncovered).map(spot);
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
+        let shortcuts = self.sidebar.single_key_shortcuts();
         let mut views_clean = Some(views_clean);
         let (cursor, overlays) = self
             .pane
             .with_right_mut(|right| {
                 let views_clean = views_clean.take().expect("draw uses views_clean once");
                 match right {
-                    Right::Worktree(shown) => shown.draw(views_clean, hover, kitty_cell_px),
+                    Right::Worktree(shown) => {
+                        shown.draw(views_clean, hover, kitty_cell_px, shortcuts)
+                    }
                     Right::Home(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
                         let home = self.homes.shown_mut(shown);
@@ -16174,7 +16184,8 @@ impl App {
             }
         }
         if let Some(open) = &mut self.diff_panel {
-            open.panel.draw(buffer, diff_area);
+            open.panel
+                .draw(buffer, diff_area, self.sidebar.single_key_shortcuts());
         }
         let beside = match &mut self.log {
             Some(open) => {
@@ -35668,6 +35679,209 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|notice| notice.level() == Level::Warn
                     && notice.text().contains("single_key_shortcuts")),
             "invalid [keys] config surfaces a warning notice"
+        );
+    }
+
+    #[test]
+    fn alt_pane_shortcuts_cover_every_pane_action_without_shadowing_voice_or_navigation() {
+        let panes: [(&str, &[char]); 6] = [
+            (
+                "diff_panel",
+                &[
+                    crate::actions::DIFF_PANEL,
+                    'r',
+                    'C',
+                    'S',
+                    'j',
+                    'k',
+                    'n',
+                    'N',
+                    'g',
+                    'G',
+                    'v',
+                    'c',
+                    'i',
+                    'd',
+                    'u',
+                ],
+            ),
+            (
+                "review",
+                &[
+                    'r', 'C', 'F', ')', '(', 'i', 'd', 'u', 'x', 'a', 'c', 'S', 'j', 'k', 'g', 'G',
+                    'f', 'm', ']', '[', '}', '{', 's', 'v', '/', 'n', 'N', 'e', '?',
+                ],
+            ),
+            ("dashboard", &['j', 'k', 'g', 'G', 'r']),
+            (
+                "findings",
+                &['j', 'k', 'g', 'G', 'x', 't', 'e', 'i', 'a', 'f'],
+            ),
+            (
+                "visual",
+                &[
+                    'g',
+                    'h',
+                    'j',
+                    'k',
+                    'l',
+                    'w',
+                    'b',
+                    'G',
+                    'n',
+                    'N',
+                    '/',
+                    'v',
+                    'V',
+                    'y',
+                    crate::visual::TEXT_FLASH_KEY,
+                ],
+            ),
+            ("making", &['q']),
+        ];
+
+        for (pane_name, expected) in panes {
+            let mut reached = Vec::new();
+            for c in '!'..='~' {
+                let plain = KeyEvent::from(KeyCode::Char(c));
+                for mode in [SingleKeyShortcuts::Disabled, SingleKeyShortcuts::Alt] {
+                    assert_eq!(
+                        PaneKey::of(&plain, mode),
+                        PaneKey::Other,
+                        "{pane_name} {mode:?} {c}"
+                    );
+                }
+                let mods = if c.is_ascii_uppercase() {
+                    KeyModifiers::ALT | KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::ALT
+                };
+                let alt = KeyEvent::new(KeyCode::Char(c), mods);
+                if let PaneKey::Shortcut(mapped) = PaneKey::of(&alt, SingleKeyShortcuts::Alt)
+                    && expected.contains(&mapped)
+                {
+                    let chord = (alt.code, alt.modifiers);
+                    assert_ne!(chord, aloud::KEY, "{pane_name} {c}");
+                    assert_ne!(chord, dictation::KEY, "{pane_name} {c}");
+                    assert!(normal_always_chord(chord).is_none(), "{pane_name} {c}");
+                    assert!(normal_nav_chord(chord).is_none(), "{pane_name} {c}");
+                    assert!(
+                        !reached.contains(&mapped),
+                        "{pane_name} duplicate Alt mapping for {mapped} via {c}"
+                    );
+                    reached.push(mapped);
+                }
+            }
+            for &ch in expected {
+                assert!(
+                    reached.contains(&ch),
+                    "{pane_name} shortcut {ch} unreachable in Alt mode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_making_respects_single_key_shortcuts_modes() {
+        use crate::menu::Pull;
+
+        let setup_failed = |mode: SingleKeyShortcuts| {
+            let (terminal, _written) = test_terminal(80, 24);
+            let (mut app, _inbox, _state) = test_app(80, 24);
+            let now = Moment::now();
+            app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+            app.sidebar.set_single_key_shortcuts(mode);
+            app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+            app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+            let url = "https://github.com/lorenzolfm/lune/issues/7";
+            let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, now);
+            app.handle_at(
+                Event::Pulled {
+                    menu,
+                    found: Err("gh: no issue".to_owned()),
+                },
+                now,
+            );
+            assert_eq!(making_shown(&app), Some(menu));
+            (app, terminal, menu, now)
+        };
+
+        let (mut app, mut terminal, menu, now) = setup_failed(SingleKeyShortcuts::Disabled);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "bare q does not dismiss failed making in Disabled mode"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "Alt+q does not dismiss failed making in Disabled mode"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            None,
+            "Enter dismisses failed making in Disabled mode"
+        );
+
+        let (mut app, mut terminal, menu, now) = setup_failed(SingleKeyShortcuts::Alt);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "bare q does not dismiss failed making in Alt mode"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            None,
+            "Alt+q dismisses failed making in Alt mode"
+        );
+
+        let (mut app, mut terminal, _menu, now) = setup_failed(SingleKeyShortcuts::Enabled);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            making_shown(&app),
+            None,
+            "bare q dismisses failed making in Enabled mode"
         );
     }
 }
