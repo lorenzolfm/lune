@@ -21648,6 +21648,7 @@ mod tests {
                 overnight: false,
                 since_secs: None,
                 pending_land_hold: None,
+                land_hold_editable: false,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -21822,6 +21823,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
             reason: flows::PauseReason::StepFailed,

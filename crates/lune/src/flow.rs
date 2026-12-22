@@ -1221,11 +1221,11 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
     }
-    if let Some(waiting) = waiting_said(flow) {
-        println!("  {waiting}");
-    }
     if let Some(hold) = &flow.pending_land_hold {
         println!("  land hold: {hold}");
+    }
+    if let Some(waiting) = waiting_said(flow) {
+        println!("  {waiting}");
     }
 }
 
@@ -1264,11 +1264,11 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     if let Some(detail) = &flow.detail {
         println!("detail: {detail}");
     }
-    if let Some(waiting) = waiting_said(flow) {
-        println!("{waiting}");
-    }
     if let Some(hold) = &flow.pending_land_hold {
         println!("land hold: {hold}");
+    }
+    if let Some(waiting) = waiting_said(flow) {
+        println!("{waiting}");
     }
     if let Some(view) = flow.active_view {
         println!("view: {view}");

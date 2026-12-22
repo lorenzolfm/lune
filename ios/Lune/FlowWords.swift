@@ -55,16 +55,6 @@ extension Flow {
         if case .held = state { true } else { false }
     }
 
-    var canEditLandHold: Bool {
-        switch state {
-        case .queued, .running, .waitingInteractive, .held, .paused, .waitingForGithub,
-            .waitingForAgentQuota:
-            true
-        case .landing, .confirmMerge, .merged, .readyToMerge, .reviewed:
-            false
-        }
-    }
-
     var hasLandHold: Bool {
         isHeld || pendingLandHold != nil
     }
@@ -74,12 +64,15 @@ extension Flow {
         return "Hold before land: \(hold)"
     }
 
+    func holdEditMessage(worktree: String) -> String {
+        let pause = "Pause \(worktree) before landing until released."
+        guard let current = isHeld ? detail : pendingLandHold else { return pause }
+        return "\(pause) This replaces the current hold: \(current)"
+    }
+
     var releaseHoldConfirmationDetail: String {
         if let detail, !detail.isEmpty {
             return detail
-        }
-        if let pendingLandHold, !pendingLandHold.isEmpty {
-            return pendingLandHold
         }
         return "Manual hold before land."
     }

@@ -54,8 +54,7 @@ extension Flow {
     }
 
     var hasMenuActions: Bool {
-        !controls.isEmpty || canSwitchHarness || canEditLandHold
-            || awaitingIdleMenuText != nil
+        !controls.isEmpty || canSwitchHarness || landHoldEditable || awaitingIdleMenuText != nil
     }
 
     var switchHarnessControl: FlowControl? {
@@ -237,7 +236,7 @@ final class FlowControlCoordinator {
     }
 
     func beginHoldEdit(on target: FlowControlTarget) {
-        guard !busy.contains(target.seat), target.flow.canEditLandHold else { return }
+        guard !busy.contains(target.seat), target.flow.landHoldEditable else { return }
         pendingHoldEdit = target
     }
 
@@ -247,13 +246,11 @@ final class FlowControlCoordinator {
 
     func submitHoldEdit(
         of target: FlowControlTarget,
-        reason: String?,
+        reason: String,
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
         pendingHoldEdit = nil
-        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = trimmed?.isEmpty == false ? trimmed : nil
         runBusy(
             on: target.seat,
             sensory: .impact(weight: .light),
@@ -263,8 +260,7 @@ final class FlowControlCoordinator {
                 _ = try await luned.setFlowHold(
                     on: target.seat.machine,
                     worktree: target.seat.worktree,
-                    holdBeforeLand: true,
-                    reason: normalized
+                    landHold: .manual(reason: reason)
                 )
                 return Spoken("Updated land hold on \(target.worktreeName)")
             }
@@ -285,8 +281,7 @@ final class FlowControlCoordinator {
                 _ = try await luned.setFlowHold(
                     on: target.seat.machine,
                     worktree: target.seat.worktree,
-                    holdBeforeLand: false,
-                    reason: nil
+                    landHold: .unheld
                 )
                 return Spoken("Cleared land hold on \(target.worktreeName)")
             }

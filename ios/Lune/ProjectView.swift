@@ -116,7 +116,7 @@ struct ProjectView: View {
         .modifier(
             StartHeldFlowAlert(worktree: $heldStartWorktree) { target, interactive, reason in
                 performFlow(
-                    .start(interactive: interactive, holdBeforeLand: true, holdReason: reason),
+                    .start(interactive: interactive, landHold: .manual(reason: reason)),
                     in: target
                 )
             }
@@ -163,12 +163,10 @@ struct ProjectView: View {
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
         guard !closings.contains(worktree.id) else { return }
         switch action {
-        case .start(let interactive, let holdBeforeLand, let holdReason):
+        case .start(let interactive, let landHold):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
             let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
             let name = worktree.name
-            let trimmedReason = holdReason?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedReason = trimmedReason?.isEmpty == false ? trimmedReason : nil
             flowCoordinator.runBusy(
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
@@ -177,7 +175,7 @@ struct ProjectView: View {
                 operation: {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: worktree.id, interactive: interactive,
-                        holdBeforeLand: holdBeforeLand, holdReason: normalizedReason)
+                        landHold: landHold)
                     if case .queued = flow.state {
                         queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
                         return nil

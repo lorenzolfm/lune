@@ -13952,6 +13952,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         }));
         let context = Context::of_worktree(
             Machine::Local,

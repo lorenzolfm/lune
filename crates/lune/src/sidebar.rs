@@ -15388,16 +15388,9 @@ fn flow_line_text(flow: &FlowRow) -> String {
     } else {
         flow.badge.clone()
     };
-    if !matches!(flow.status, FlowStatus::Held { .. })
-        && let Some(hold) = flow
-            .pending_land_hold
-            .as_deref()
-            .map(str::trim)
-            .filter(|hold| !hold.is_empty())
-    {
-        format!("{base} · hold: {hold}")
-    } else {
-        base
+    match flow.pending_land_hold.as_deref() {
+        Some(hold) if !flow.is_held() => format!("{base} · hold: {hold}"),
+        Some(_) | None => base,
     }
 }
 
@@ -23396,6 +23389,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         };
         let mut sidebar = own_two_sessions();
         sidebar.edit(|state| {
@@ -23573,6 +23567,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         };
         assert_eq!(
             flow_line_text(&taken),
@@ -32190,6 +32185,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         }
     }
 

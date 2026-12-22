@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use lune_domain::flows::{HoldReason, StartLandHold, set_hold_request};
+use lune_domain::projects::WorktreeId;
 use lune_domain::rows::FlowRow;
 use lune_protocol::copy::ServiceState;
 use lune_protocol::turn::{SessionId, Turn};
@@ -24,7 +26,7 @@ use tower::service_fn;
 use crate::api::change_projects_request::{Change, CloseView, CloseWorktree};
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
-use crate::model::{Flow, FlowControl, Harness, Telling, TerminalKey, flow_of};
+use crate::model::{Flow, FlowControl, Harness, LandHold, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
 use crate::verbs::{
@@ -806,8 +808,7 @@ impl Core {
         worktree: u64,
         interactive: bool,
         prompt: Option<String>,
-        hold_before_land: bool,
-        hold_reason: Option<String>,
+        land_hold: LandHold,
     ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
         let mode = if interactive {
@@ -815,27 +816,23 @@ impl Core {
         } else {
             api::FlowMode::Unattended
         };
-        let entry = if hold_before_land {
-            let reason = hold_reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(lune_domain::flows::HoldReason::parse)
-                .transpose()
-                .map_err(Unanswered::refused)?
-                .map(|why| why.as_str().to_owned());
-            api::start_flow_request::Entry::HeldStart(api::start_flow_request::HeldStart {
-                implement_prompt: prompt,
-                effort: None,
-                hold: Some(api::start_flow_request::held_start::Hold::Manual(
-                    api::start_flow_request::ManualHold { reason },
-                )),
-            })
-        } else {
-            match prompt {
-                Some(words) => api::start_flow_request::Entry::ImplementPrompt(words),
-                None => api::start_flow_request::Entry::PullRequest(()),
+        let entry = match (land_hold, prompt) {
+            (LandHold::Manual { reason }, implement_prompt) => {
+                let reason = hold_reason(reason.as_deref())
+                    .map_err(Unanswered::refused)?
+                    .map(|why| why.as_str().to_owned());
+                api::start_flow_request::Entry::HeldStart(api::start_flow_request::HeldStart {
+                    implement_prompt,
+                    effort: None,
+                    hold: Some(api::start_flow_request::held_start::Hold::Manual(
+                        api::start_flow_request::ManualHold { reason },
+                    )),
+                })
             }
+            (LandHold::Unheld, Some(words)) => {
+                api::start_flow_request::Entry::ImplementPrompt(words)
+            }
+            (LandHold::Unheld, None) => api::start_flow_request::Entry::PullRequest(()),
         };
         let request = api::StartFlowRequest {
             on: self::on(on),
@@ -865,30 +862,19 @@ impl Core {
         &self,
         on: Option<String>,
         worktree: u64,
-        hold_before_land: bool,
-        reason: Option<String>,
+        land_hold: LandHold,
     ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
-        let hold = if hold_before_land {
-            let parsed = reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(lune_domain::flows::HoldReason::parse)
-                .transpose()
-                .map_err(Unanswered::refused)?
-                .map(|why| why.as_str().to_owned());
-            api::set_flow_hold_request::Hold::Manual(api::set_flow_hold_request::ManualHold {
-                reason: parsed,
-            })
-        } else {
-            api::set_flow_hold_request::Hold::Clear(())
+        let hold = match land_hold {
+            LandHold::Unheld => None,
+            LandHold::Manual { reason } => Some(StartLandHold::Manual(
+                hold_reason(reason.as_deref()).map_err(Unanswered::refused)?,
+            )),
         };
-        let request = api::SetFlowHoldRequest {
-            on: self::on(on),
-            worktree,
-            hold: Some(hold),
-        };
+        let owner =
+            WorktreeId::of(worktree).ok_or_else(|| Unanswered::refused("worktree has id 0"))?;
+        let mut request = set_hold_request(owner, hold.as_ref());
+        request.on = self::on(on);
         self.on_runtime(async move {
             let reply = rpc
                 .unary(Refusals::Changes, |mut daemon| async move {
@@ -1485,6 +1471,14 @@ impl Drop for Asking {
     fn drop(&mut self) {
         self.talked().end(self.turn, Ending::Unread);
     }
+}
+
+fn hold_reason(typed: Option<&str>) -> Result<Option<HoldReason>, String> {
+    typed
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(HoldReason::parse)
+        .transpose()
 }
 
 fn control_flow_request(

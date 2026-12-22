@@ -423,6 +423,13 @@ pub struct Flow {
     pub interactive: bool,
     pub overnight: bool,
     pub pending_land_hold: Option<String>,
+    pub land_hold_editable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum LandHold {
+    Unheld,
+    Manual { reason: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -1360,6 +1367,13 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     {
         return Err("flow detail exceeds limit".to_owned());
     }
+    if said
+        .pending_land_hold
+        .as_ref()
+        .is_some_and(|hold| hold.len() > lune_domain::flows::REASON_BYTES_MAX)
+    {
+        return Err("flow pending land hold exceeds limit".to_owned());
+    }
     let paused = match &said.status {
         Some(api::flow_summary::Status::Paused(paused)) => Some(paused),
         _ => None,
@@ -1367,13 +1381,6 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     let awaiting_idle = paused.and_then(|paused| paused.awaiting_idle.as_deref());
     if awaiting_idle.is_some_and(|why| why.len() > lune_domain::flows::REASON_BYTES_MAX) {
         return Err("flow awaiting_idle exceeds limit".to_owned());
-    }
-    if said
-        .pending_land_hold
-        .as_ref()
-        .is_some_and(|hold| hold.len() > lune_domain::flows::REASON_BYTES_MAX)
-    {
-        return Err("flow pending land hold exceeds limit".to_owned());
     }
     if let Some(limits) = said.step_limits.as_ref() {
         let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
@@ -1444,13 +1451,13 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
-    let awaiting_idle = awaiting_idle
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
     let pending_land_hold = said
         .pending_land_hold
         .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let awaiting_idle = awaiting_idle
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
@@ -1508,6 +1515,7 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         interactive,
         overnight: said.overnight,
         pending_land_hold,
+        land_hold_editable: said.land_hold_editable,
     })
 }
 
@@ -1974,6 +1982,7 @@ mod tests {
             landing: false,
             overnight: false,
             pending_land_hold: None,
+            land_hold_editable: false,
             since_secs: None,
         }
     }
@@ -3271,6 +3280,7 @@ mod tests {
             landing: false,
             overnight: false,
             pending_land_hold: None,
+            land_hold_editable: false,
             since_secs: None,
         };
         let confirming = flow_of(

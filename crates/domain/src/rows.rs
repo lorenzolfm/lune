@@ -39,6 +39,7 @@ pub struct FlowRow {
     pub landing: bool,
     pub overnight: bool,
     pub pending_land_hold: Option<String>,
+    pub land_hold_editable: bool,
     pub since: Option<SystemTime>,
 }
 
@@ -58,12 +59,12 @@ impl FlowRow {
         let bounded = [
             ("badge", Some(&said.badge), BADGE_BYTES_MAX),
             ("detail", said.detail.as_ref(), REASON_BYTES_MAX),
-            ("awaiting_idle", awaiting_idle, REASON_BYTES_MAX),
             (
                 "pending land hold",
                 said.pending_land_hold.as_ref(),
                 REASON_BYTES_MAX,
             ),
+            ("awaiting_idle", awaiting_idle, REASON_BYTES_MAX),
         ];
         for (field, text, bytes_max) in bounded {
             if let Some(text) = text
@@ -175,12 +176,23 @@ impl FlowRow {
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned),
+            land_hold_editable: said.land_hold_editable,
             since,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
         assert!(row.awaiting_idle.is_none() || row.is_paused());
         Ok(row)
+    }
+
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        matches!(self.status, FlowStatus::Held { .. })
+    }
+
+    #[must_use]
+    pub fn has_land_hold(&self) -> bool {
+        self.is_held() || self.pending_land_hold.is_some()
     }
 
     #[must_use]
@@ -1508,6 +1520,7 @@ mod tests {
             landing: false,
             overnight: false,
             pending_land_hold: None,
+            land_hold_editable: false,
             since_secs: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();

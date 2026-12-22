@@ -24,7 +24,7 @@ struct FlowControlButtons: View {
             }
             .disabled(disabled)
         }
-        if flow.canEditLandHold, let onEditHold {
+        if flow.landHoldEditable, let onEditHold {
             Button(
                 flow.hasLandHold ? "Edit land hold…" : "Hold before land…",
                 systemImage: "hand.raised",
@@ -32,7 +32,7 @@ struct FlowControlButtons: View {
             )
             .disabled(disabled)
         }
-        if flow.canEditLandHold, flow.pendingLandHold != nil, let onClearHold {
+        if flow.landHoldEditable, flow.pendingLandHold != nil, let onClearHold {
             Button(
                 "Clear land hold",
                 systemImage: "hand.raised.slash",
@@ -167,12 +167,7 @@ private struct FlowHoldEditModifier: ViewModifier {
                     coordinator.dismissHoldEdit()
                 }
             } message: { target in
-                Text("Pause \(target.worktreeName) before landing until released.")
-            }
-            .onChange(of: coordinator.pendingHoldEdit) { _, target in
-                if let target {
-                    holdReason = target.flow.pendingLandHold ?? target.flow.detail ?? ""
-                }
+                Text(target.flow.holdEditMessage(worktree: target.worktreeName))
             }
     }
 }

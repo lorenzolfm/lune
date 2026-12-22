@@ -336,14 +336,14 @@ private struct FlowRow: View {
                     .foregroundStyle(Palette.mute)
                     .adaptiveLineLimit(2)
             }
-            if let waiting = flow.awaitingIdleText {
-                InlineBusyLabel(waiting, announces: false)
-            }
             if let holdLine = flow.pendingLandHoldLine {
                 Label(holdLine, systemImage: "hand.raised")
                     .font(Palette.Typography.metadata)
                     .foregroundStyle(Palette.flow(.held(noticeDismissed: false)))
                     .adaptiveLineLimit(2)
+            }
+            if let waiting = flow.awaitingIdleText {
+                InlineBusyLabel(waiting, announces: false)
             }
             Text("\(entry.project.name) · \(entry.machine)")
                 .font(Palette.Typography.metadata)

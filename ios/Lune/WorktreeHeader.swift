@@ -2,7 +2,7 @@ import LunePhone
 import SwiftUI
 
 enum ProjectFlowAction {
-    case start(interactive: Bool, holdBeforeLand: Bool = false, holdReason: String? = nil)
+    case start(interactive: Bool, landHold: LandHold = .unheld)
     case startHeld
     case control(FlowControl, harness: Harness?, flow: Flow)
     case editHold(flow: Flow)

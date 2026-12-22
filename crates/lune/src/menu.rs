@@ -1227,6 +1227,7 @@ enum Typing {
     },
     FlowHold {
         worktree: WorktreeId,
+        replaces: bool,
     },
     Link {
         kind: LinkKind,
@@ -1285,9 +1286,13 @@ impl Typing {
             Typing::Rename(Renames::Terminal(_) | Renames::Worktree(_)) => UNRENAME_HINT,
             Typing::Rename(Renames::Project(_)) => RENAME_HINT,
             Typing::FlowPrompt { .. } => SHIP_PROMPT_HINT,
-            Typing::FlowStartPrHeld { .. } | Typing::FlowHold { .. } => {
-                "optional hold reason (leave empty for a manual hold)"
+            Typing::FlowHold { replaces: true, .. } => {
+                "optional reason; a manual hold replaces the current one"
             }
+            Typing::FlowStartPrHeld { .. }
+            | Typing::FlowHold {
+                replaces: false, ..
+            } => "optional reason for a manual hold",
             Typing::Link { kind, .. } => kind.hint(),
         }
     }
@@ -1384,13 +1389,7 @@ impl Typing {
                 }
             }
             Typing::FlowStartPrHeld { worktree } => {
-                let reason = typed.trim();
-                let parsed = if reason.is_empty() {
-                    Ok(None)
-                } else {
-                    lune_domain::flows::HoldReason::parse(reason).map(Some)
-                };
-                match parsed {
+                match named(typed, lune_domain::flows::HoldReason::parse) {
                     Ok(reason) => match FlowHarness::of(harness) {
                         Ok(harness) => Entered::Done(Done::StartFlow {
                             on: on.clone(),
@@ -1411,14 +1410,8 @@ impl Typing {
                     Err(why) => Entered::Wrong(why),
                 }
             }
-            Typing::FlowHold { worktree } => {
-                let reason = typed.trim();
-                let parsed = if reason.is_empty() {
-                    Ok(None)
-                } else {
-                    lune_domain::flows::HoldReason::parse(reason).map(Some)
-                };
-                match parsed {
+            Typing::FlowHold { worktree, .. } => {
+                match named(typed, lune_domain::flows::HoldReason::parse) {
                     Ok(reason) => Entered::Done(Done::SetFlowHold {
                         on: on.clone(),
                         worktree,
@@ -2902,9 +2895,7 @@ impl Context {
                 if self
                     .worktree_flow()
                     .and_then(|(_, flow)| flow)
-                    .is_some_and(|flow| {
-                        matches!(flow.status, lune_domain::flows::FlowStatus::Held { .. })
-                    }) =>
+                    .is_some_and(FlowRow::is_held) =>
             {
                 "Release hold"
             }
@@ -2912,10 +2903,7 @@ impl Context {
                 if self
                     .worktree_flow()
                     .and_then(|(_, flow)| flow)
-                    .is_some_and(|flow| {
-                        flow.pending_land_hold.is_some()
-                            || matches!(flow.status, lune_domain::flows::FlowStatus::Held { .. })
-                    }) =>
+                    .is_some_and(FlowRow::has_land_hold) =>
             {
                 "Edit land hold…"
             }
@@ -3226,24 +3214,16 @@ impl Context {
             }
             Action::FlowSetHold => {
                 let (worktree, flow) = self.worktree_flow()?;
-                let flow = flow.filter(|flow| {
-                    !flow.is_finished()
-                        && !flow.landing
-                        && !matches!(flow.status, lune_domain::flows::FlowStatus::ConfirmMerge)
-                })?;
-                let _ = flow;
-                Offer::Typed(Typing::FlowHold { worktree })
+                let flow = flow.filter(|flow| flow.land_hold_editable)?;
+                Offer::Typed(Typing::FlowHold {
+                    worktree,
+                    replaces: flow.has_land_hold(),
+                })
             }
             Action::FlowClearHold => {
                 let (worktree, flow) = self.worktree_flow()?;
-                let flow = flow.filter(|flow| {
-                    !flow.is_finished()
-                        && !flow.landing
-                        && !matches!(flow.status, lune_domain::flows::FlowStatus::ConfirmMerge)
-                        && flow.pending_land_hold.is_some()
-                })?;
-                let _ = flow;
-                Offer::FlowClearHold(worktree)
+                flow.filter(|flow| flow.land_hold_editable && flow.pending_land_hold.is_some())
+                    .map(|_| Offer::FlowClearHold(worktree))?
             }
             Action::FlowResumeWithHarness | Action::FlowRetryStepWithHarness => {
                 let (worktree, flow) = self.worktree_flow()?;
@@ -8990,6 +8970,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -9019,6 +9000,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: Some("waiting for manual release".to_owned()),
+            land_hold_editable: true,
         }));
         let active_flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -11827,6 +11809,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: true,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));
@@ -11898,6 +11881,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         }));
         let settling_target = Context::of_worktree(
             Machine::Local,
@@ -11962,6 +11946,7 @@ mod tests {
                 overnight: false,
                 since: None,
                 pending_land_hold: None,
+                land_hold_editable: false,
             }));
             Context::of_worktree(
                 Machine::Local,
@@ -11990,6 +11975,11 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let context_for = |status: lune_domain::flows::FlowStatus,
                            pending_land_hold: Option<&str>| {
+            let editable = matches!(
+                status,
+                lune_domain::flows::FlowStatus::Held { .. }
+                    | lune_domain::flows::FlowStatus::Running
+            );
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
@@ -12012,6 +12002,7 @@ mod tests {
                 overnight: false,
                 since: None,
                 pending_land_hold: pending_land_hold.map(str::to_owned),
+                land_hold_editable: editable,
             }));
             Context::of_worktree(
                 Machine::Local,
@@ -12039,7 +12030,13 @@ mod tests {
 
         let confirm_ctx = context_for(lune_domain::flows::FlowStatus::ConfirmMerge, None);
         assert_eq!(confirm_ctx.action_label(Action::FlowAdvance), "Advance");
+        assert!(confirm_ctx.offer(Action::FlowSetHold).is_none());
 
+        let unheld = context_for(lune_domain::flows::FlowStatus::Running, None);
+        assert_eq!(
+            unheld.action_label(Action::FlowSetHold),
+            "Hold before land…"
+        );
         let running_with_hold =
             context_for(lune_domain::flows::FlowStatus::Running, Some("wait for QA"));
         assert_eq!(
@@ -12091,6 +12088,7 @@ mod tests {
             overnight: false,
             since: None,
             pending_land_hold: None,
+            land_hold_editable: false,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));
@@ -12162,6 +12160,7 @@ mod tests {
                 overnight,
                 since: None,
                 pending_land_hold: None,
+                land_hold_editable: false,
             };
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(flow));
@@ -12262,6 +12261,7 @@ mod tests {
                 overnight: false,
                 since: None,
                 pending_land_hold: None,
+                land_hold_editable: false,
             };
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(flow));

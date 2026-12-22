@@ -26,12 +26,12 @@ use lune_domain::flows::{
     FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LandHold,
-    LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
-    PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome, ReportStepEffect, ReviewContext,
-    ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId,
-    ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
-    StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
-    review_stages_for, step_and_skill,
+    LandHoldChange, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
+    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
+    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
+    STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits,
+    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
+    TerminalExit, UnattendedStage, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -2379,29 +2379,40 @@ impl Actor {
         hold: Option<LandHold>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        let now = unix_now_secs();
-        let hold_said = hold.as_ref().map(LandHold::describe_for_start);
-        let effects = match self
-            .registry
-            .change()
-            .set_land_hold(worktree, hold, Some(now))
-        {
-            Ok(effects) => effects,
+        let was_held = self.registry.get(worktree).is_some_and(FlowRun::is_held);
+        let effects = match self.registry.change().set_land_hold(worktree, hold) {
+            Ok(LandHoldChange::Kept(effects)) => effects,
+            Ok(LandHoldChange::Releases) => {
+                let advance = ControlRequest::from_control(FlowControl::Advance);
+                let ControlOutcome::Done(released) =
+                    self.control_request(worktree, advance, worker_tx)
+                else {
+                    unreachable!("only a takeover needs Antigravity's sign-in");
+                };
+                return released
+                    .map_err(|refused| refused.to_string())?
+                    .ok_or_else(|| "flow ended when its land hold was released".to_owned());
+            }
             Err(why) => {
                 self.say(worktree, &format!("land hold refused: {why}"));
                 return Err(why);
             }
         };
         self.dirty = true;
-        match hold_said {
-            Some(said) => self.say(worktree, &format!("land hold updated: {said}")),
-            None => self.say(worktree, "land hold cleared"),
+        if was_held {
+            self.bump_generation(worktree);
         }
         self.dispatch(effects, worker_tx);
         self.flush_dirty();
         let summary = self
             .summary_for(worktree, unix_now_secs())
             .expect("a flow whose land hold just changed is active");
+        let kept = if was_held {
+            summary.detail.as_deref()
+        } else {
+            summary.pending_land_hold.as_deref()
+        };
+        self.say(worktree, &format!("land hold: {}", kept.unwrap_or("none")));
         Ok(summary_to_api(&summary))
     }
 
@@ -6475,6 +6486,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         landing: summary.landing,
         overnight: summary.overnight,
         pending_land_hold: summary.pending_land_hold.clone(),
+        land_hold_editable: summary.land_hold_editable,
         since_secs: None,
     }
 }
@@ -12228,6 +12240,114 @@ mod tests {
     }
 
     #[test]
+    fn set_flow_hold_exposes_pending_hold_and_releases_held_flow_in_actor() {
+        let two_stage = FlowSpec {
+            effort_override: None,
+            name: "ship".to_owned(),
+            stages: vec![
+                StageSpec {
+                    effort: None,
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(lune_domain::flows::ReviewSkills::single(
+                        lune_domain::flows::SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        };
+        let mut h = harnessed(two_stage);
+        let folder = h.folder_at(Revision::default());
+        let started = h
+            .actor
+            .start_flow_with_hold(
+                wt(1),
+                folder,
+                Some("ship"),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(started.pending_land_hold, None);
+
+        let armed = h
+            .actor
+            .set_flow_hold(
+                wt(1),
+                Some(LandHold::Manual {
+                    reason: Some(lune_domain::flows::HoldReason::parse("wait for QA").unwrap()),
+                }),
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(armed.pending_land_hold.as_deref(), Some("wait for QA"));
+
+        let cleared = h.actor.set_flow_hold(wt(1), None, &h.worker_tx).unwrap();
+        assert_eq!(cleared.pending_land_hold, None);
+    }
+
+    #[test]
+    fn clearing_an_active_hold_waits_for_room_and_then_drops_the_old_dependency_check() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        h.known(
+            BTreeMap::from([(wt(1), h.dir()), (wt(2), h.dir())]),
+            revision(1),
+        );
+        h.actor
+            .registry
+            .change()
+            .set_slots(FlowSlots::of(1, 1).unwrap());
+        for (worktree, hold) in [
+            (wt(1), Some(LandHold::Manual { reason: None })),
+            (wt(2), None),
+        ] {
+            let _ = h
+                .actor
+                .registry
+                .change()
+                .start_at_with_hold(
+                    worktree,
+                    spec.clone(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    1000,
+                    hold,
+                )
+                .unwrap();
+        }
+        assert!(h.actor.registry.get(wt(2)).unwrap().holds_slot());
+
+        let refused = h
+            .actor
+            .set_flow_hold(wt(1), None, &h.worker_tx)
+            .unwrap_err();
+        assert!(refused.contains("limit of 1"), "{refused}");
+        assert!(h.actor.registry.get(wt(1)).unwrap().is_held());
+
+        h.actor
+            .registry
+            .change()
+            .set_slots(FlowSlots::of(2, 2).unwrap());
+        let checking = h.actor.current_generation(wt(1));
+        h.actor.pr_poll_in_flight.insert(wt(1), checking);
+        let released = h.actor.set_flow_hold(wt(1), None, &h.worker_tx).unwrap();
+        assert!(released.landing);
+        assert!(!released.land_hold_editable);
+        assert_ne!(h.actor.generation(wt(1)), Some(checking));
+    }
+
+    #[test]
     fn dispatch_poll_worker_rejects_duplicate_in_flight() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec);
@@ -12509,61 +12629,5 @@ mod tests {
         drop(done);
         h.actor.pr_poll_in_flight.remove(&wt(1));
         assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn set_flow_hold_exposes_pending_hold_and_releases_held_flow_in_actor() {
-        let two_stage = FlowSpec {
-            effort_override: None,
-            name: "ship".to_owned(),
-            stages: vec![
-                StageSpec {
-                    effort: None,
-                    label: "review".to_owned(),
-                    kind: StageKind::ReviewSkill(lune_domain::flows::ReviewSkills::single(
-                        lune_domain::flows::SkillName::parse("tigerstyle").unwrap(),
-                    )),
-                },
-                StageSpec {
-                    effort: None,
-                    label: "land".to_owned(),
-                    kind: StageKind::Land,
-                },
-            ],
-            policy: FlowPolicy::default_policy(),
-        };
-        let mut h = harnessed(two_stage);
-        let folder = h.folder_at(Revision::default());
-        let started = h
-            .actor
-            .start_flow_with_hold(
-                wt(1),
-                folder,
-                Some("ship"),
-                FlowMode::Unattended,
-                FlowHarness::ClaudeCode,
-                FlowEntry::PullRequest,
-                &ShipReviewSkills::Default,
-                None,
-                None,
-                &h.worker_tx,
-            )
-            .unwrap();
-        assert_eq!(started.pending_land_hold, None);
-
-        let armed = h
-            .actor
-            .set_flow_hold(
-                wt(1),
-                Some(LandHold::Manual {
-                    reason: Some(lune_domain::flows::HoldReason::parse("wait for QA").unwrap()),
-                }),
-                &h.worker_tx,
-            )
-            .unwrap();
-        assert_eq!(armed.pending_land_hold.as_deref(), Some("wait for QA"));
-
-        let cleared = h.actor.set_flow_hold(wt(1), None, &h.worker_tx).unwrap();
-        assert_eq!(cleared.pending_land_hold, None);
     }
 }
