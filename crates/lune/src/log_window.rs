@@ -171,16 +171,8 @@ impl LogWindow {
             count => format!("{count} notices"),
         };
         menu::boxed(buffer, area, &menu::rule(title, &count, inner), &lines);
-        let content_area = Rect::new(
-            area.x + 1,
-            area.y + 1,
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        );
-        let target_y = content_area
-            .y
-            .saturating_add(u16::try_from(active_row).unwrap_or(u16::MAX));
-        let cursor = crate::cursor::navigation_on_row(buffer, content_area, target_y);
+        let content_area = crate::cursor::box_content(area);
+        let cursor = crate::cursor::navigation_at(buffer, content_area, active_row);
         (cadence, cursor)
     }
 

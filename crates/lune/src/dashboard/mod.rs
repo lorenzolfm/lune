@@ -580,7 +580,7 @@ impl DashboardPane {
             return crate::cursor::navigation_on_row(buffer, area, area.y);
         };
         let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
-        self.nav.visible_need = draw_frame(
+        let drawn = draw_frame(
             plan,
             self.nav.focused,
             &mut self.nav.rows,
@@ -591,13 +591,15 @@ impl DashboardPane {
             focused,
             shortcuts,
         );
+        self.nav.visible_need = drawn.need;
         let idx = self.nav.focused.index();
         self.nav.chosen = chosen_at(
             self.nav.focused,
             plan.sections[idx].rows(),
             self.nav.rows[idx],
         );
-        crate::cursor::navigation_on_row(buffer, area, area.y)
+        let row = drawn.focused_row.unwrap_or(area);
+        crate::cursor::navigation_on_row(buffer, row, row.y)
     }
 }
 

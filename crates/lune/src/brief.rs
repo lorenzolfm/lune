@@ -894,12 +894,7 @@ impl Briefing {
                 )
             }
         };
-        let content_area = Rect::new(
-            box_area.x + 1,
-            box_area.y + 1,
-            box_area.width.saturating_sub(2),
-            box_area.height.saturating_sub(2),
-        );
+        let content_area = crate::cursor::box_content(box_area);
         let cursor = crate::cursor::navigation_on_row(buffer, content_area, content_area.y);
         (cadence, cursor)
     }

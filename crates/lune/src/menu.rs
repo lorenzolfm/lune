@@ -4271,7 +4271,7 @@ impl ModelEdit {
     }
 
     fn shown(&self, columns: usize) -> String {
-        let mut shown = format!("{}▏", self.input);
+        let mut shown = self.input.clone();
         while shown.width() > columns && !shown.is_empty() {
             shown.remove(0);
         }
@@ -4389,17 +4389,21 @@ impl LaunchForm {
         width: usize,
         body: &mut Vec<Line<'static>>,
         spots: &mut Spots<Choice>,
-    ) {
+    ) -> Option<(usize, u16)> {
         let picked = self.choices.picked(harness);
         let default = self.choices.default_of(harness);
         let model = match &self.editing {
-            Some(edit) => edit.shown(launch_option_room("Model", inner)),
+            Some(edit) => edit.shown(launch_option_room("Model", inner).saturating_sub(1)),
             None => picked_or_default(
                 picked.model.as_ref().map(ModelName::as_str),
                 default.model.as_ref().map(ModelName::as_str),
                 launch_option_room("Model", inner),
             ),
         };
+        let text_cursor = self.editing.as_ref().map(|_| {
+            let column = launch_option_lead("Model") + model.width();
+            (body.len(), u16::try_from(column).unwrap_or(u16::MAX))
+        });
         let effort = picked_or_default(
             picked.effort.map(Effort::as_str),
             default.effort.map(Effort::as_str),
@@ -4428,6 +4432,7 @@ impl LaunchForm {
         if let Some(wrong) = self.editing.as_ref().and_then(|edit| edit.wrong.as_ref()) {
             body.extend(wrap(wrong, width, Style::new().fg(moonlight::RED)));
         }
+        text_cursor
     }
 }
 
@@ -4446,8 +4451,12 @@ fn picked_or_default(picked: Option<&str>, default: Option<&str>, room: usize) -
     }
 }
 
+fn launch_option_lead(label: &str) -> usize {
+    " m  : ".len() + label.width()
+}
+
 fn launch_option_room(label: &str, inner: usize) -> usize {
-    inner.saturating_sub(" m  : ".len() + label.width())
+    inner.saturating_sub(launch_option_lead(label))
 }
 
 fn launch_option_line(key: char, label: &str, value: &str, inner: usize) -> Line<'static> {
@@ -4833,12 +4842,7 @@ impl Menu {
     }
 
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         match self {
             Menu::Interactive(menu) => menu.lines(width, room, frame),
             Menu::Waiting(menu) => menu.lines(width, room, frame),
@@ -5695,12 +5699,7 @@ impl InteractiveMenu {
     }
 
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         render_lines(
             self.lists(),
             width,
@@ -5762,7 +5761,8 @@ impl InteractiveMenu {
                 );
                 body.push(agent_line(keys.agent, inner));
                 let harness = keys.agent.harness();
-                keys.launch
+                text_cursor = keys
+                    .launch
                     .render_lines(harness, inner, width, &mut body, &mut spots);
                 let hints: &[(Hint, &str)] = if keys.launch.editing() {
                     &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
@@ -5796,7 +5796,7 @@ impl InteractiveMenu {
                 );
                 body.push(agent_line(Picked::ByYou(*agent), inner));
                 if Pull::launches_agent(work) {
-                    launch.render_lines(*agent, inner, width, &mut body, &mut spots);
+                    text_cursor = launch.render_lines(*agent, inner, width, &mut body, &mut spots);
                 }
                 if let Some(wrong) = wrong {
                     body.extend(wrap(wrong, width, Style::new().fg(moonlight::RED)));
@@ -6099,12 +6099,7 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         render_lines(
             false,
             width,
@@ -6549,12 +6544,7 @@ impl MakingMenu {
 
     #[cfg(test)]
     #[must_use]
-    pub fn lines(
-        &self,
-        width: usize,
-        room: usize,
-        frame: SpinnerFrame,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    pub fn lines(&self, width: usize, room: usize, frame: SpinnerFrame) -> MenuLines {
         let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
         let (title, right) = match &self.stage {
             MakingStage::ResolvingIssue { dir, number, .. } => {
@@ -6811,12 +6801,7 @@ impl PullingMenu {
     }
 }
 
-fn render_lines(
-    lists: bool,
-    width: usize,
-    room: usize,
-    mut shown: Shown,
-) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+fn render_lines(lists: bool, width: usize, room: usize, mut shown: Shown) -> MenuLines {
     let body = room.saturating_sub(2);
     if lists && shown.body.len() > body && body > 0 {
         shown.body.truncate(body - 1);
@@ -6902,6 +6887,13 @@ pub fn says_lines(says: Says<'_>, width: usize) -> Vec<Line<'static>> {
     }
 }
 
+pub type MenuLines = (
+    Vec<Line<'static>>,
+    Spots<Choice>,
+    Option<usize>,
+    Option<(usize, u16)>,
+);
+
 struct Shown {
     title: String,
     right: String,
@@ -6925,11 +6917,7 @@ impl Shown {
         widest.max(4 + self.title.width() + tail)
     }
 
-    fn lines(
-        self,
-        width: usize,
-        room: usize,
-    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+    fn lines(self, width: usize, room: usize) -> MenuLines {
         let Shown {
             title,
             right,
@@ -6938,7 +6926,7 @@ impl Shown {
             spots,
             footer,
             keys,
-            text_cursor: _,
+            text_cursor,
         } = self;
         let mut lines = Vec::with_capacity(room);
         if room >= 2 {
@@ -6950,12 +6938,15 @@ impl Shown {
         let spinner = spinner
             .filter(|at| width > 0 && *at < shown_body)
             .map(|at| ruled + at);
+        let text_cursor = text_cursor
+            .filter(|(row, _)| *row < shown_body)
+            .map(|(row, col)| (ruled + row, col));
         let mut spots = spots.first(shown_body).down(ruled);
         if room >= 1 {
             spots.extend(keys.map(Choice::Key).down(lines.len()));
             lines.push(footer);
         }
-        (lines, spots, spinner)
+        (lines, spots, spinner, text_cursor)
     }
 }
 
@@ -6981,30 +6972,16 @@ fn float(
     } else {
         shown(most, room - 2).takes().clamp(fewest.min(most), most)
     };
-    let shown_box = shown(inner, room - 2);
-    let text_cursor = shown_box.text_cursor;
-    let (lines, spots, spinner) = shown_box.lines(inner, room);
+    let (lines, spots, spinner, text_cursor) = shown(inner, room - 2).lines(inner, room);
     let (rule, rest) = lines.split_first()?;
     let width = u16::try_from(inner + 2).unwrap_or(over.width);
     let height = u16::try_from(lines.len() + 1).unwrap_or(over.height);
     let area = Rect::new(over.right() - width, over.bottom() - height, width, height);
     boxed(buffer, area, rule, rest);
     let inside = Rect::new(area.x + 1, area.y, width - 2, height - 1);
-    let content_area = Rect::new(
-        area.x + 1,
-        area.y + 1,
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
-    );
+    let content_area = crate::cursor::box_content(area);
     let cursor = if let Some((row, col)) = text_cursor {
-        let row = u16::try_from(row).unwrap_or(u16::MAX);
-        crate::cursor::CursorPlacement::text_input(
-            ratatui::layout::Position::new(
-                content_area.x.saturating_add(col),
-                content_area.y.saturating_add(row),
-            ),
-            content_area,
-        )
+        crate::cursor::CursorPlacement::text_input_at(inside, row, col)
     } else {
         crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
     };
@@ -10472,7 +10449,7 @@ mod tests {
         let (mut menu, _) = stays(menu.key(&char('/')));
         menu.found(CLAUDE, first, Ok(skills(&["code-review", "tigerstyle"])));
         let skill = |name: &str| Name::new(name.to_owned()).expect("a name");
-        let (_, spots, _) = menu.lines(31, 6, SpinnerFrame::REST);
+        let (_, spots, _, _) = menu.lines(31, 6, SpinnerFrame::REST);
         assert_eq!(spots.at(Position::new(4, 1)), None);
         assert_eq!(
             spots.at(Position::new(4, 2)),
@@ -11226,7 +11203,7 @@ mod tests {
             " opens it",
             " <ESC> - Close",
         ];
-        let (lines, spots, _) = menu.lines(31, 14, SpinnerFrame::REST);
+        let (lines, spots, _, _) = menu.lines(31, 14, SpinnerFrame::REST);
         assert_eq!(text(&lines), refused);
         assert_eq!(
             spots.at(Position::new(4, 3)),
@@ -13489,6 +13466,25 @@ mod tests {
             assert_eq!(wants, InteractiveWants::Nothing);
             assert!(!next.searching());
             menu = next;
+        }
+    }
+
+    #[test]
+    fn a_typed_model_places_the_hardware_cursor_after_it() {
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        let (menu, _) = stays(menu.key(&char('n')));
+        let (mut menu, _) = stays(menu.key(&char('m')));
+        for typed in ["opus", &"x".repeat(80)] {
+            assert!(menu.paste(typed));
+            let area = Rect::new(0, 0, 60, 20);
+            let mut buffer = Buffer::empty(area);
+            let (_, _, cursor) = menu.draw(&mut buffer, area, UNIX_EPOCH);
+            let cursor = cursor.expect("a typed model has a caret");
+            assert_eq!(cursor.role, crate::cursor::CursorRole::TextInput);
+            let Position { x, y } = cursor.position;
+            let last = typed.chars().next_back().unwrap().to_string();
+            assert_eq!(buffer[(x - 1, y)].symbol(), last);
+            assert_eq!(buffer[(x, y)].symbol(), " ");
         }
     }
 

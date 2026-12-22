@@ -13013,6 +13013,7 @@ impl SidebarState {
                 };
                 let on = lit.as_ref().filter(lights);
                 let background = on.map(|(_, _, background)| *background);
+                let selected = on.is_some_and(|(rows, _, _)| rows.contains(&at));
                 let row_flash = self.flash().map(|session| match FlashRow::of(row) {
                     Some(flash_row) => session.row_lookup(&flash_row.id()),
                     None => flash::RowLookup::Dimmed,
@@ -13053,10 +13054,10 @@ impl SidebarState {
                     .skip(from - first)
                     .take(shown.end - from);
                 for mut drawn_line in on_screen {
+                    if selected && active_line.is_none() {
+                        active_line = Some(HEADER + drawn.len());
+                    }
                     if let Some(background) = background {
-                        if active_line.is_none() {
-                            active_line = Some(HEADER + drawn.len());
-                        }
                         drawn_line = moonlight::line_on(drawn_line, background);
                     }
                     drawn.push(drawn_line);
@@ -13178,19 +13179,9 @@ impl SidebarState {
         }
         let cursor = rendered
             .text_cursor
-            .and_then(|(line, col)| {
-                let row = u16::try_from(line).ok()?;
-                crate::cursor::CursorPlacement::text_input(
-                    Position::new(inner.x.saturating_add(col), inner.y.saturating_add(row)),
-                    inner,
-                )
-            })
+            .and_then(|(line, col)| crate::cursor::CursorPlacement::text_input_at(inner, line, col))
             .or_else(|| {
-                let target_y = rendered
-                    .active_line
-                    .and_then(|line| u16::try_from(line).ok())
-                    .map_or(inner.y, |offset| inner.y.saturating_add(offset));
-                crate::cursor::navigation_on_row(buffer, inner, target_y)
+                crate::cursor::navigation_at(buffer, inner, rendered.active_line.unwrap_or(0))
             });
         (rendered.drawn, rendered.cadence, cursor)
     }
@@ -13399,8 +13390,11 @@ impl SidebarState {
         let mut text_cursor = None;
         let spotted = match self.bottom() {
             Bottom::Menu(menu) => {
-                let (lines, spots, spinner) = menu.lines(width, room, spinner_frame);
+                let (lines, spots, spinner, cursor) = menu.lines(width, room, spinner_frame);
                 let added = notes.extend_bottom(lines, spinner, width);
+                text_cursor = cursor
+                    .filter(|(line, _)| *line < added)
+                    .map(|(line, col)| (above + line, col));
                 SidebarBottom::Menu {
                     number: menu.number(),
                     spots: spots.first(added).down(above),
@@ -22429,6 +22423,44 @@ mod tests {
         let soon = now + Duration::from_millis(1);
         assert!(shows_at(&mut sidebar, soon, "─ !5 "));
         assert_eq!(sidebar.due(soon), None);
+    }
+
+    fn drawn_cursor(sidebar: &mut Sidebar) -> (crate::cursor::CursorPlacement, String) {
+        let framed = Rect::new(0, 0, 34, 24);
+        sidebar.place(framed);
+        let mut buffer = Buffer::empty(framed);
+        let (_, _, cursor) = sidebar.draw(&mut buffer, framed, test_wall());
+        let cursor = cursor.expect("a focused sidebar has a cursor");
+        let y = cursor.position.y;
+        let row = (0..framed.width).map(|x| buffer[(x, y)].symbol()).collect();
+        (cursor, row)
+    }
+
+    #[test]
+    fn hardware_cursor_sits_on_the_lit_view_and_in_the_menu_under_the_rows() {
+        let mut sidebar = searched();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        for named in ["a-p-i-x", "dda-bank-slip", "pix outflow"] {
+            let row = (0..12).find_map(|_| {
+                let (cursor, row) = drawn_cursor(&mut sidebar);
+                assert_eq!(cursor.role, crate::cursor::CursorRole::NavigationRow);
+                let found = row.contains(named);
+                if !found {
+                    sidebar.step(1);
+                }
+                found.then_some(row)
+            });
+            assert!(row.is_some(), "the cursor reaches {named}");
+        }
+
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        step_onto_its_first_view(&mut sidebar);
+        type_in(&mut sidebar, " c/ti");
+        let (cursor, row) = drawn_cursor(&mut sidebar);
+        assert_eq!(cursor.role, crate::cursor::CursorRole::TextInput);
+        assert!(row.contains(" ti "), "{row}");
+        assert_eq!(cursor.position.x, 4, "{row}");
     }
 
     #[test]

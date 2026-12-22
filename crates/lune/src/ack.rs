@@ -26,6 +26,7 @@ use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR};
 
 const TITLE: &str = "ACK pull request";
+const END_MARK: char = '_';
 
 const CHECKING: &str = "Reading pull request head from GitHub…";
 
@@ -693,23 +694,21 @@ impl Ack {
                 body.push(kind_selector(draft.kind));
                 body.push(Line::default());
                 let note_start = body.len();
-                let note_cursor_col = if draft.note.is_empty() {
+                let (note_end_row, note_end_col) = if draft.note.is_empty() {
                     body.extend(menu::wrap("›  (optional note)", inner, dim));
                     (0usize, 3u16)
                 } else {
                     let mut wrapped = brief::paragraphs(
-                        &format!("› {}", draft.note.as_str()),
+                        &format!("› {}{END_MARK}", draft.note.as_str()),
                         inner,
                         Style::new().fg(ACCENT),
                     );
-                    if draft.note.as_str().ends_with('\n') {
-                        wrapped.push(Line::raw(" "));
-                    }
+                    take_end_mark(&mut wrapped);
                     let end = crate::cursor::wrapped_end(&wrapped);
                     body.extend(wrapped);
                     end
                 };
-                let note_body_row = note_start + note_cursor_col.0;
+                let note_body_row = note_start + note_end_row;
                 body.push(Line::default());
                 body.extend(menu::wrap("COMMENT review:", inner, dim));
                 let parsed_note = draft.note.to_ack_note();
@@ -723,7 +722,7 @@ impl Ack {
                 let body_room = content_room.saturating_sub(header_len);
                 let dropped = body.len().saturating_sub(body_room);
                 let note_line = header_len + note_body_row.saturating_sub(dropped);
-                text_cursor = Some((note_line, note_cursor_col.1));
+                text_cursor = Some((note_line, note_end_col));
                 append_fitted(&mut lines, header, body, content_room, Overflow::KeepBottom);
                 (
                     vec![
@@ -785,21 +784,9 @@ impl Ack {
             cadence.spin();
         }
         let cursor = box_area.and_then(|area| {
-            let content_area = Rect::new(
-                area.x + 1,
-                area.y + 1,
-                area.width.saturating_sub(2),
-                area.height.saturating_sub(2),
-            );
+            let content_area = crate::cursor::box_content(area);
             if let Some((row, col)) = text_cursor {
-                let row = u16::try_from(row).unwrap_or(u16::MAX);
-                crate::cursor::CursorPlacement::text_input(
-                    ratatui::layout::Position::new(
-                        content_area.x.saturating_add(col),
-                        content_area.y.saturating_add(row),
-                    ),
-                    content_area,
-                )
+                crate::cursor::CursorPlacement::text_input_at(content_area, row, col)
             } else {
                 crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
             }
@@ -829,6 +816,19 @@ fn kind_selector(kind: AckKind) -> Line<'static> {
         Span::raw("    "),
         Span::styled(format!("[{utack_mark}] utACK (untested)"), utack_style),
     ])
+}
+
+fn take_end_mark(wrapped: &mut [Line<'static>]) {
+    let last = wrapped
+        .last_mut()
+        .and_then(|line| line.spans.last_mut())
+        .expect("a marked note wraps into at least one line");
+    let kept = last
+        .content
+        .strip_suffix(END_MARK)
+        .expect("a wrapped note ends with its mark")
+        .to_owned();
+    last.content = kept.into();
 }
 
 fn append_fitted(
@@ -963,6 +963,24 @@ mod tests {
         let screen = render(&ack);
         assert!(screen.contains("Link yanked"), "{screen}");
         assert_eq!(ack.key(&key(KeyCode::Esc)), Keyed::Close);
+    }
+
+    #[test]
+    fn a_typed_space_moves_the_hardware_cursor() {
+        let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
+        let sha = GitOid::parse(SHA_A).unwrap();
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
+        let area = Rect::new(0, 0, 90, 24);
+        let column = |ack: &Ack| {
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = ack.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+            cursor.expect("a note takes typing").position.x
+        };
+        let empty = column(&ack);
+        for (count, typed) in (1..).zip("ok ".chars()) {
+            assert_eq!(ack.key(&key(KeyCode::Char(typed))), Keyed::Nothing);
+            assert_eq!(column(&ack), empty + count);
+        }
     }
 
     #[test]

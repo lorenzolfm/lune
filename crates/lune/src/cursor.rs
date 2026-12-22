@@ -1,5 +1,5 @@
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Margin, Position, Rect};
 use ratatui::text::Line;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +19,18 @@ impl CursorPlacement {
     #[must_use]
     pub fn text_input(position: Position, within: Rect) -> Option<Self> {
         Self::clamped(position, within, CursorRole::TextInput)
+    }
+
+    #[must_use]
+    pub fn text_input_at(within: Rect, row: usize, column: u16) -> Option<Self> {
+        let row = u16::try_from(row).unwrap_or(u16::MAX);
+        Self::text_input(
+            Position::new(
+                within.x.saturating_add(column),
+                within.y.saturating_add(row),
+            ),
+            within,
+        )
     }
 
     #[must_use]
@@ -88,6 +100,17 @@ pub fn lead_cell(buffer: &Buffer, area: Rect, y: u16) -> Option<Position> {
 pub fn navigation_on_row(buffer: &Buffer, area: Rect, y: u16) -> Option<CursorPlacement> {
     let position = lead_cell(buffer, area, y)?;
     CursorPlacement::navigation_row(position, area)
+}
+
+#[must_use]
+pub fn navigation_at(buffer: &Buffer, area: Rect, row: usize) -> Option<CursorPlacement> {
+    let row = u16::try_from(row).unwrap_or(u16::MAX);
+    navigation_on_row(buffer, area, area.y.saturating_add(row))
+}
+
+#[must_use]
+pub fn box_content(bordered: Rect) -> Rect {
+    bordered.inner(Margin::new(1, 1))
 }
 
 #[must_use]

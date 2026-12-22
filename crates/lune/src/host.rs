@@ -1477,12 +1477,7 @@ impl QuitConfirm {
         let mut lines = warning_lines(self.risk.warning(), inner, room - keys.len());
         lines.extend(keys);
         let box_area = box_room.draw(buffer, "Quit lune?", "", &lines);
-        let content_area = Rect::new(
-            box_area.x + 1,
-            box_area.y + 1,
-            box_area.width.saturating_sub(2),
-            box_area.height.saturating_sub(2),
-        );
+        let content_area = crate::cursor::box_content(box_area);
         crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
     }
 }
@@ -1649,21 +1644,13 @@ impl CommentTargetPicker {
         let noun = if count == 1 { "comment" } else { "comments" };
         let right = format!("{count} {noun}");
         let box_area = box_room.draw(buffer, "Send comments to agent", &right, &lines);
-        let content_area = Rect::new(
-            box_area.x + 1,
-            box_area.y + 1,
-            box_area.width.saturating_sub(2),
-            box_area.height.saturating_sub(2),
-        );
+        let content_area = crate::cursor::box_content(box_area);
         let active_row = if self.targets.is_empty() {
             0
         } else {
             self.cursor.saturating_sub(self.scroll)
         };
-        let target_y = content_area
-            .y
-            .saturating_add(u16::try_from(active_row).unwrap_or(u16::MAX));
-        crate::cursor::navigation_on_row(buffer, content_area, target_y)
+        crate::cursor::navigation_at(buffer, content_area, active_row)
     }
 }
 

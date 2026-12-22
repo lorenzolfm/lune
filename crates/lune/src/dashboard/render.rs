@@ -665,6 +665,12 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
     Span::styled(format!("   {summary}"), mute()).into()
 }
 
+#[derive(Default)]
+pub(super) struct DrawnFrame {
+    pub(super) need: Option<NeedTarget>,
+    pub(super) focused_row: Option<Rect>,
+}
+
 pub(super) fn draw_frame(
     plan: &FramePlan,
     focused: Section,
@@ -675,9 +681,9 @@ pub(super) fn draw_frame(
     area: Rect,
     pane_focused: bool,
     shortcuts: SingleKeyShortcuts,
-) -> Option<NeedTarget> {
+) -> DrawnFrame {
     if area.is_empty() {
-        return None;
+        return DrawnFrame::default();
     }
     assert_eq!(plan.mode, layout_mode(area));
     assert_eq!(plan.body_height, usize::from(area.height.saturating_sub(2)));
@@ -691,14 +697,14 @@ pub(super) fn draw_frame(
     }
     draw_header(&plan.summary, buffer, area);
     if area.height == 1 {
-        return None;
+        return DrawnFrame::default();
     }
     if area.height == 2 {
         draw_footer(buffer, area, false, shortcuts);
-        return None;
+        return DrawnFrame::default();
     }
 
-    let visible = match plan.mode {
+    let drawn = match plan.mode {
         LayoutMode::Wide => draw_wide(plan, focused, rows, box_scroll, buffer, pane_focused),
         LayoutMode::Narrow => draw_narrow(
             plan,
@@ -710,8 +716,8 @@ pub(super) fn draw_frame(
             pane_focused,
         ),
     };
-    draw_footer(buffer, area, visible.is_some(), shortcuts);
-    visible
+    draw_footer(buffer, area, drawn.need.is_some(), shortcuts);
+    drawn
 }
 
 fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
@@ -819,8 +825,8 @@ fn draw_wide(
     box_scroll: &mut [Scroll; 6],
     buffer: &mut Buffer,
     pane_focused: bool,
-) -> Option<NeedTarget> {
-    let mut visible = None;
+) -> DrawnFrame {
+    let mut drawn = DrawnFrame::default();
     for section in Section::ALL {
         let idx = section.index();
         let rect = plan.boxes[idx];
@@ -838,6 +844,9 @@ fn draw_wide(
 
         let inner_w = rect.width.saturating_sub(2);
         let inner_h = usize::from(rect.height.saturating_sub(2));
+        if section == focused {
+            drawn.focused_row = Some(Rect::new(rect.x + 1, rect.y, inner_w, 1));
+        }
         let section_rows = plan.sections[idx].rows();
         if section_rows.is_empty() {
             continue;
@@ -852,14 +861,17 @@ fn draw_wide(
         for (offset, row) in section_rows.iter().enumerate().skip(top).take(inner_h) {
             let y =
                 rect.y + 1 + u16::try_from(offset - top).expect("visible row offset fits in u16");
+            if section == focused && offset == selected {
+                drawn.focused_row = Some(Rect::new(rect.x + 1, y, inner_w, 1));
+            }
             let active = section == focused && offset == selected && row.kind.is_selectable();
             if active && pane_focused {
-                visible = row.kind.need();
+                drawn.need = row.kind.need();
             }
             draw_content_row(buffer, rect.x + 1, y, inner_w, row, active, pane_focused);
         }
     }
-    visible
+    drawn
 }
 
 fn draw_box_border(buffer: &mut Buffer, rect: Rect, title: &str, count: &str, border: Style) {
@@ -929,8 +941,8 @@ fn draw_narrow(
     buffer: &mut Buffer,
     area: Rect,
     pane_focused: bool,
-) -> Option<NeedTarget> {
-    let mut visible = None;
+) -> DrawnFrame {
+    let mut drawn = DrawnFrame::default();
     let body_y = area.y + 1;
     let body_h = plan.body_height;
     assert!(body_h > 0, "draw_narrow requires a non-empty body");
@@ -980,6 +992,9 @@ fn draw_narrow(
 
     for (offset, line) in lines.iter().skip(top).take(body_h).enumerate() {
         let y = body_y + u16::try_from(offset).expect("narrow row offset fits in u16");
+        if top + offset == focused_cursor {
+            drawn.focused_row = Some(Rect::new(area.x, y, area.width, 1));
+        }
         match line {
             NarrowLine::Heading { section, summary } => {
                 let is_focused = pane_focused && *section == focused;
@@ -995,13 +1010,13 @@ fn draw_narrow(
             }
             NarrowLine::Row { row, active } => {
                 if *active && pane_focused {
-                    visible = row.kind.need();
+                    drawn.need = row.kind.need();
                 }
                 draw_content_row(buffer, area.x, y, area.width, row, *active, pane_focused);
             }
         }
     }
-    visible
+    drawn
 }
 
 fn draw_heading_rule(

@@ -617,12 +617,7 @@ impl ReviewPost {
             cadence.spin();
         }
         let cursor = box_area.and_then(|area| {
-            let content_area = Rect::new(
-                area.x + 1,
-                area.y + 1,
-                area.width.saturating_sub(2),
-                area.height.saturating_sub(2),
-            );
+            let content_area = crate::cursor::box_content(area);
             crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
         });
         (cadence, cursor)

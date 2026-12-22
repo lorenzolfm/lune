@@ -523,18 +523,8 @@ impl CommentDialog {
                     &format!("{}/{}", *cursor + 1, snapshot.len()),
                     &lines,
                 );
-                let content_area = Rect::new(
-                    box_area.x + 1,
-                    box_area.y + 1,
-                    box_area.width.saturating_sub(2),
-                    box_area.height.saturating_sub(2),
-                );
-                let active_row = u16::try_from(cursor.saturating_sub(start)).unwrap_or(u16::MAX);
-                crate::cursor::navigation_on_row(
-                    buffer,
-                    content_area,
-                    content_area.y.saturating_add(active_row),
-                )
+                let content_area = crate::cursor::box_content(box_area);
+                crate::cursor::navigation_at(buffer, content_area, *cursor - start)
             }
         }
     }
@@ -1000,21 +990,9 @@ impl DraftEditor {
         }
         lines.extend(footer);
         let box_area = box_room.draw(buffer, title, &right, &lines);
-        let content_area = Rect::new(
-            box_area.x + 1,
-            box_area.y + 1,
-            box_area.width.saturating_sub(2),
-            box_area.height.saturating_sub(2),
-        );
-        let screen_row =
-            u16::try_from(header_len + cursor_row.saturating_sub(self.scroll)).unwrap_or(u16::MAX);
-        crate::cursor::CursorPlacement::text_input(
-            ratatui::layout::Position::new(
-                content_area.x.saturating_add(cursor_col),
-                content_area.y.saturating_add(screen_row),
-            ),
-            content_area,
-        )
+        let content_area = crate::cursor::box_content(box_area);
+        let screen_row = header_len + cursor_row.saturating_sub(self.scroll);
+        crate::cursor::CursorPlacement::text_input_at(content_area, screen_row, cursor_col)
     }
 }
 
@@ -2303,11 +2281,11 @@ impl FindingsPane {
                 crate::cursor::navigation_on_row(buffer, area, area.y)
             }
             FindingsPaneState::Loaded(view) => {
-                draw_loaded_pane(buffer, area, view, shortcuts);
+                let selected_y = draw_loaded_pane(buffer, area, view, shortcuts);
                 if let Some(editor) = view.editor.as_mut() {
                     return editor.draw(buffer, area);
                 }
-                crate::cursor::navigation_on_row(buffer, area, area.y)
+                crate::cursor::navigation_on_row(buffer, area, selected_y.unwrap_or(area.y))
             }
         }
     }
@@ -2365,11 +2343,11 @@ fn draw_loaded_pane(
     area: Rect,
     view: &mut LoadedFindingsView,
     shortcuts: SingleKeyShortcuts,
-) {
+) -> Option<u16> {
     let width = usize::from(area.width);
     let height = usize::from(area.height);
     if width < 8 || height < 4 {
-        return;
+        return None;
     }
     let inner = width.saturating_sub(2);
     let counts = view.loaded.counts();
@@ -2629,6 +2607,13 @@ fn draw_loaded_pane(
     }
     let max_scroll = rows.len().saturating_sub(body_room);
     view.scroll = view.scroll.min(max_scroll);
+    let page = view.scroll..view.scroll + body_room;
+    let selected_row = selected_start_row.max(page.start);
+    let selected_y =
+        (total > 0 && selected_row <= selected_end_row && page.contains(&selected_row))
+            .then(|| u16::try_from(selected_row - page.start).ok())
+            .flatten()
+            .map(|offset| top_y + offset);
 
     for (offset, line) in rows
         .into_iter()
@@ -2679,6 +2664,7 @@ fn draw_loaded_pane(
     let footer = menu::keys_line(width, &footer_hints);
     let footer_y = area.bottom().saturating_sub(1);
     footer.render(Rect::new(area.x, footer_y, area.width, 1), buffer);
+    selected_y
 }
 
 #[must_use]
@@ -3217,21 +3203,13 @@ impl PastReviewsPicker {
         lines.extend(footer);
         let right = format!("{} saved", self.reviews.len());
         let box_area = box_room.draw(buffer, "Past reviews", &right, &lines);
-        let content_area = Rect::new(
-            box_area.x + 1,
-            box_area.y + 1,
-            box_area.width.saturating_sub(2),
-            box_area.height.saturating_sub(2),
-        );
+        let content_area = crate::cursor::box_content(box_area);
         let active_row = if self.loading || self.reviews.is_empty() {
             0
         } else {
             self.cursor.saturating_sub(self.scroll)
         };
-        let target_y = content_area
-            .y
-            .saturating_add(u16::try_from(active_row).unwrap_or(u16::MAX));
-        crate::cursor::navigation_on_row(buffer, content_area, target_y)
+        crate::cursor::navigation_at(buffer, content_area, active_row)
     }
 }
 
@@ -3663,6 +3641,52 @@ mod tests {
 
         let jump = pane.key(&KeyEvent::from(KeyCode::Enter), SingleKeyShortcuts::Enabled);
         assert!(matches!(jump, FindingsAction::JumpToDiff { .. }));
+    }
+
+    #[test]
+    fn hardware_cursor_follows_the_selected_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Adds retry backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":9,"side":"RIGHT","summary":"tighten type","body":"use NonZeroU32"}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Adds retry backoff")).unwrap();
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(
+            &mut pane,
+            FindingsSyncTarget::Available {
+                pr,
+                source: ReviewSource::Local(dir.path().to_path_buf()),
+                head_sha: head.clone(),
+                worktree_head: Some(head),
+            },
+            false,
+        ));
+        for (width, height) in [(100, 24), (100, 6)] {
+            let area = Rect::new(0, 0, width, height);
+            pane.key(
+                &KeyEvent::from(KeyCode::Char('g')),
+                SingleKeyShortcuts::Enabled,
+            );
+            for expected in ["cap shift", "tighten type"] {
+                let mut buffer = Buffer::empty(area);
+                let cursor = pane
+                    .draw(&mut buffer, area, SingleKeyShortcuts::Enabled)
+                    .expect("a finding is selected");
+                let y = cursor.position.y;
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                assert!(row.contains(expected), "{expected}: {row}");
+                pane.key(
+                    &KeyEvent::from(KeyCode::Char('j')),
+                    SingleKeyShortcuts::Enabled,
+                );
+            }
+        }
     }
 
     #[test]

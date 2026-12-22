@@ -1291,28 +1291,11 @@ impl Issue {
             cadence.spin();
         }
         let cursor = box_area.and_then(|area| {
-            let content_area = Rect::new(
-                area.x + 1,
-                area.y + 1,
-                area.width.saturating_sub(2),
-                area.height.saturating_sub(2),
-            );
+            let content_area = crate::cursor::box_content(area);
             if let Some((row, col)) = text_cursor {
-                let row = u16::try_from(row).unwrap_or(u16::MAX);
-                crate::cursor::CursorPlacement::text_input(
-                    ratatui::layout::Position::new(
-                        content_area.x.saturating_add(col),
-                        content_area.y.saturating_add(row),
-                    ),
-                    content_area,
-                )
+                crate::cursor::CursorPlacement::text_input_at(content_area, row, col)
             } else {
-                let row = u16::try_from(active_row).unwrap_or(u16::MAX);
-                crate::cursor::navigation_on_row(
-                    buffer,
-                    content_area,
-                    content_area.y.saturating_add(row),
-                )
+                crate::cursor::navigation_at(buffer, content_area, active_row)
             }
         });
         (cadence, cursor)

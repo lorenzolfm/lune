@@ -520,7 +520,6 @@ struct TalkCache {
 enum BodyTailKey {
     Prompt {
         typed_version: u64,
-        cursor: bool,
     },
     Turning {
         harness: Harness,
@@ -576,7 +575,6 @@ impl LayoutCache {
         turn: Option<&ActiveTurn>,
         inner: usize,
         rows_max: usize,
-        cursor: bool,
         wall: SystemTime,
     ) -> &BodyCache {
         let tail = match turn {
@@ -586,7 +584,6 @@ impl LayoutCache {
             },
             None => BodyTailKey::Prompt {
                 typed_version: typed.version(),
-                cursor,
             },
         };
         let key = BodyCacheKey {
@@ -1367,7 +1364,6 @@ impl Ask {
             self.turn.as_ref(),
             inner,
             body_rows_max,
-            true,
             wall,
         );
         let kept_spinner = body.kept_spinner && inner > 0;
@@ -1430,7 +1426,6 @@ impl Ask {
             self.turn.as_ref(),
             inner,
             body_rows_max,
-            cursor,
             wall,
         );
         let kept_spinner = body.kept_spinner;
@@ -1474,22 +1469,11 @@ fn cursor_placement(
     body: &BodyCache,
     turning: bool,
 ) -> Option<crate::cursor::CursorPlacement> {
-    let content_area = Rect::new(
-        box_area.x + 1,
-        box_area.y + 1,
-        box_area.width.saturating_sub(2),
-        box_area.height.saturating_sub(2),
-    );
+    let content_area = crate::cursor::box_content(box_area);
     if !turning && let Some(last) = body.rows.last() {
-        let row = u16::try_from(body.rows.len() - 1).unwrap_or(u16::MAX);
+        let row = body.rows.len() - 1;
         let col = u16::try_from(last.line.width()).unwrap_or(u16::MAX);
-        return crate::cursor::CursorPlacement::text_input(
-            ratatui::layout::Position::new(
-                content_area.x.saturating_add(col),
-                content_area.y.saturating_add(row),
-            ),
-            content_area,
-        );
+        return crate::cursor::CursorPlacement::text_input_at(content_area, row, col);
     }
     crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
 }
@@ -1588,8 +1572,8 @@ fn build_body(
                 })
                 .collect()
         }
-        BodyTailKey::Prompt { cursor, .. } => {
-            prompt_rows(typed.as_str(), !talk.is_empty(), cursor, key.inner, yours)
+        BodyTailKey::Prompt { .. } => {
+            prompt_rows(typed.as_str(), !talk.is_empty(), key.inner, yours)
         }
     };
     let talk_rows = cached_talk_rows(
@@ -1673,13 +1657,7 @@ fn cached_talk_rows<'a>(
     &cached.rows
 }
 
-fn prompt_rows(
-    typed: &str,
-    after_talk: bool,
-    _cursor: bool,
-    inner: usize,
-    style: Style,
-) -> Vec<BodyRow> {
+fn prompt_rows(typed: &str, after_talk: bool, inner: usize, style: Style) -> Vec<BodyRow> {
     let mut rows = Vec::new();
     if after_talk {
         rows.push(BodyRow {
@@ -3466,12 +3444,8 @@ mod tests {
         ask.draw_docked(&mut docked_buf, docked_area, 10, "", &hints, false, t5);
         assert_eq!(
             ask.layout_stats(),
-            LayoutStats {
-                talk_wraps: after_docked.talk_wraps,
-                body_rebuilds: after_docked.body_rebuilds + 1,
-                page_rebuilds: after_docked.page_rebuilds + 1,
-            },
-            "toggling docked cursor rebuilds body and page without rewrapping talk"
+            after_docked,
+            "toggling docked cursor reuses body and page"
         );
 
         let _ = ask.in_a_turn(Harness::ClaudeCode, Some(2));

@@ -1741,6 +1741,18 @@ impl ReviewPane {
         self.display_scroll = self.display_scroll.min(scroll_max);
     }
 
+    fn focused_display_row(&self, viewer: &Viewer) -> usize {
+        let boxed = self
+            .cached_plan
+            .as_ref()
+            .filter(|(_, plan)| !plan.boxes.is_empty())
+            .and_then(|(_, plan)| plan.diff_to_display.get(viewer.cursor()));
+        match boxed {
+            Some(row) => row.saturating_sub(self.display_scroll),
+            None => viewer.cursor().saturating_sub(viewer.scroll()),
+        }
+    }
+
     fn search_key(&mut self, key: &KeyEvent, body: Rect) -> ReviewAction {
         let viewport = usize::from(body.height).max(1);
         let PaneState::Loaded { viewer, .. } = &mut self.state else {
@@ -2167,22 +2179,11 @@ impl ReviewPane {
             .or_else(|| match &self.state {
                 PaneState::Loaded { viewer, .. } => {
                     if viewer.is_tree_focused() && !tree_area.is_empty() {
-                        let offset =
-                            u16::try_from(viewer.tree_cursor().saturating_sub(self.tree_scroll))
-                                .unwrap_or(u16::MAX);
-                        crate::cursor::navigation_on_row(
-                            buffer,
-                            tree_area,
-                            tree_area.y.saturating_add(offset),
-                        )
+                        let row = viewer.tree_cursor().saturating_sub(self.tree_scroll);
+                        crate::cursor::navigation_at(buffer, tree_area, row)
                     } else if !diff_area.is_empty() {
-                        let offset = u16::try_from(viewer.cursor().saturating_sub(viewer.scroll()))
-                            .unwrap_or(u16::MAX);
-                        crate::cursor::navigation_on_row(
-                            buffer,
-                            diff_area,
-                            diff_area.y.saturating_add(offset),
-                        )
+                        let row = self.focused_display_row(viewer);
+                        crate::cursor::navigation_at(buffer, diff_area, row)
                     } else {
                         crate::cursor::navigation_on_row(buffer, area, header.y)
                     }
@@ -5051,6 +5052,39 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             "transient disconnect must not destroy an open diff finding draft"
         );
         assert!(pane.has_modal());
+    }
+
+    #[test]
+    fn hardware_cursor_stays_on_the_active_row_below_a_comment_box() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, true, None);
+        let press = |pane: &mut ReviewPane, code| pane.key(&KeyEvent::from(code));
+        let marked_row = |pane: &mut ReviewPane| {
+            let mut buffer = Buffer::empty(area);
+            let (_, cursor) = pane.draw(&mut buffer, area, true, None);
+            let y = cursor.expect("a loaded review has a cursor").position.y;
+            (0..area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        for _ in 0..8 {
+            if marked_row(&mut pane).contains("let x = 1;") {
+                break;
+            }
+            press(&mut pane, KeyCode::Char('j'));
+        }
+        assert!(marked_row(&mut pane).contains("let x = 1;"));
+        press(&mut pane, KeyCode::Char('c'));
+        assert!(pane.paste("why one?"));
+        pane.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!pane.is_capturing_keys());
+
+        press(&mut pane, KeyCode::Char('j'));
+        let row = marked_row(&mut pane);
+        assert!(row.contains("let x = 2;"), "{row}");
     }
 
     #[test]
