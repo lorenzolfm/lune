@@ -808,16 +808,16 @@ impl Briefing {
         over: Rect,
         wall: SystemTime,
         reads: bool,
-    ) -> Cadence {
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         let mut cadence = Cadence::default();
         let Some(box_room) = BoxRoom::of(over) else {
-            return cadence;
+            return (cadence, None);
         };
         let (inner, room) = (box_room.inner(), box_room.room());
         let dim = Style::new().add_modifier(Modifier::DIM);
         let offers = reads && self.aloud_unasked();
         let read_key = (Hint::Alt(READ_KEY), "Read aloud");
-        match &mut self.stage {
+        let box_area = match &mut self.stage {
             Stage::Asking {
                 harness,
                 read_once_written,
@@ -842,10 +842,11 @@ impl Briefing {
                     kept_spinner = inner > 0 && spinner.is_some_and(|index| index < kept);
                     lines.extend((lines_room > 0).then(|| Line::styled(" …", dim)));
                 }
-                box_room.draw(buffer, &self.title, "", lines.iter().chain(&footer));
+                let area = box_room.draw(buffer, &self.title, "", lines.iter().chain(&footer));
                 if kept_spinner {
                     cadence.spin();
                 }
+                area
             }
             Stage::Written {
                 written: Written { at, said },
@@ -890,10 +891,12 @@ impl Briefing {
                     &self.title,
                     at.as_deref().unwrap_or(""),
                     cached.lines.iter().chain(&footer),
-                );
+                )
             }
-        }
-        cadence
+        };
+        let content_area = crate::cursor::box_content(box_area);
+        let cursor = crate::cursor::navigation_on_row(buffer, content_area, content_area.y);
+        (cadence, cursor)
     }
 }
 
@@ -1920,17 +1923,17 @@ Its transcript is unknown: its harness names none for it.
             briefing.draw(&mut buffer, area, drawn.system, false)
         };
         assert_eq!(
-            paint(40, 4).wait(drawn, drawn),
+            paint(40, 4).0.wait(drawn, drawn),
             None,
             "height 4 leaves zero body lines"
         );
         assert_eq!(
-            paint(2, 8).wait(drawn, drawn),
+            paint(2, 8).0.wait(drawn, drawn),
             None,
             "zero inner width draws no spinner"
         );
         assert_eq!(
-            paint(40, 5).wait(drawn, drawn),
+            paint(40, 5).0.wait(drawn, drawn),
             Some(sidebar::SPIN),
             "height 5 draws the waiting spinner"
         );

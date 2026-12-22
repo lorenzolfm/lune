@@ -466,13 +466,15 @@ impl CommentDialog {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
         match self {
             Self::Draft(editor) => editor.draw(buffer, area),
             Self::Browse { snapshot, cursor } => {
-                let Some(room) = BoxRoom::of(area) else {
-                    return;
-                };
+                let room = BoxRoom::of(area)?;
                 assert!(*cursor < snapshot.len());
                 let count = room.room().saturating_sub(1).max(1);
                 let start = (*cursor + 1).saturating_sub(count);
@@ -515,12 +517,14 @@ impl CommentDialog {
                     ]
                 };
                 lines.push(menu::keys_line(room.inner(), hints));
-                room.draw(
+                let box_area = room.draw(
                     buffer,
                     "Pending comments",
                     &format!("{}/{}", *cursor + 1, snapshot.len()),
                     &lines,
                 );
+                let content_area = crate::cursor::box_content(box_area);
+                crate::cursor::navigation_at(buffer, content_area, *cursor - start)
             }
         }
     }
@@ -895,14 +899,16 @@ impl DraftEditor {
         assert!(self.text.is_char_boundary(self.cursor));
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = BoxRoom::of(area) else {
-            return;
-        };
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 4 || room < 5 {
-            return;
+            return None;
         }
         let dim = Style::new().fg(moonlight::MUTE);
         let title = match (&self.target, self.purpose) {
@@ -956,7 +962,8 @@ impl DraftEditor {
             header.truncate(keep_header);
         }
         let editor_width = inner.saturating_sub(2).max(1);
-        let (visual_lines, cursor_row) = wrap_editable_lines(&self.text, self.cursor, editor_width);
+        let (visual_lines, cursor_row, cursor_col) =
+            wrap_editable_lines(&self.text, self.cursor, editor_width);
         let editor_room = room
             .saturating_sub(header.len().saturating_add(footer.len()))
             .max(1);
@@ -968,6 +975,7 @@ impl DraftEditor {
         let max_scroll = visual_lines.len().saturating_sub(editor_room);
         self.scroll = self.scroll.min(max_scroll);
 
+        let header_len = header.len();
         let mut lines = header;
         let visible = visual_lines
             .into_iter()
@@ -981,7 +989,10 @@ impl DraftEditor {
             lines.push(Line::raw(" "));
         }
         lines.extend(footer);
-        let _ = box_room.draw(buffer, title, &right, &lines);
+        let box_area = box_room.draw(buffer, title, &right, &lines);
+        let content_area = crate::cursor::box_content(box_area);
+        let screen_row = header_len + cursor_row.saturating_sub(self.scroll);
+        crate::cursor::CursorPlacement::text_input_at(content_area, screen_row, cursor_col)
     }
 }
 
@@ -991,7 +1002,11 @@ fn byte_at_char_col(line: &str, col: usize) -> usize {
         .map_or(line.len(), |(byte, _)| byte)
 }
 
-fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'static>>, usize) {
+fn wrap_editable_lines(
+    text: &str,
+    cursor: usize,
+    width: usize,
+) -> (Vec<Line<'static>>, usize, u16) {
     assert!(text.is_char_boundary(cursor));
     assert!(width > 0);
 
@@ -1003,6 +1018,7 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
 
     let mut out = Vec::new();
     let mut cursor_row = 0usize;
+    let mut cursor_col = 1u16;
     let mut line_start = 0usize;
 
     for logical in text.split('\n') {
@@ -1042,6 +1058,7 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
             if let Some(rel) = cursor_rel {
                 cursor_row = out.len();
                 let before = sanitize_display(&slice[..rel]);
+                cursor_col = u16::try_from(1 + before.width()).unwrap_or(u16::MAX);
                 if !before.is_empty() {
                     spans.push(Span::styled(before, text_style));
                 }
@@ -1074,7 +1091,7 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
 
     assert_ne!(out.len(), 0);
     assert!(cursor_row < out.len());
-    (out, cursor_row)
+    (out, cursor_row, cursor_col)
 }
 
 pub(crate) fn sanitize_display(text: &str) -> String {
@@ -2240,9 +2257,14 @@ impl FindingsPane {
         self.browse_key(PaneKey::Shortcut(shortcut), shortcuts)
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, shortcuts: SingleKeyShortcuts) {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<crate::cursor::CursorPlacement> {
         if area.is_empty() {
-            return;
+            return None;
         }
         let base_style = Style::new().bg(moonlight::INK).fg(moonlight::TEXT);
         for y in area.y..area.bottom() {
@@ -2256,12 +2278,14 @@ impl FindingsPane {
         match &mut self.state {
             FindingsPaneState::Unavailable(reason) => {
                 draw_unavailable_pane(buffer, area, reason);
+                crate::cursor::navigation_on_row(buffer, area, area.y)
             }
             FindingsPaneState::Loaded(view) => {
-                draw_loaded_pane(buffer, area, view, shortcuts);
+                let selected_y = draw_loaded_pane(buffer, area, view, shortcuts);
                 if let Some(editor) = view.editor.as_mut() {
-                    editor.draw(buffer, area);
+                    return editor.draw(buffer, area);
                 }
+                crate::cursor::navigation_on_row(buffer, area, selected_y.unwrap_or(area.y))
             }
         }
     }
@@ -2319,11 +2343,11 @@ fn draw_loaded_pane(
     area: Rect,
     view: &mut LoadedFindingsView,
     shortcuts: SingleKeyShortcuts,
-) {
+) -> Option<u16> {
     let width = usize::from(area.width);
     let height = usize::from(area.height);
     if width < 8 || height < 4 {
-        return;
+        return None;
     }
     let inner = width.saturating_sub(2);
     let counts = view.loaded.counts();
@@ -2583,6 +2607,13 @@ fn draw_loaded_pane(
     }
     let max_scroll = rows.len().saturating_sub(body_room);
     view.scroll = view.scroll.min(max_scroll);
+    let page = view.scroll..view.scroll + body_room;
+    let selected_row = selected_start_row.max(page.start);
+    let selected_y =
+        (total > 0 && selected_row <= selected_end_row && page.contains(&selected_row))
+            .then(|| u16::try_from(selected_row - page.start).ok())
+            .flatten()
+            .map(|offset| top_y + offset);
 
     for (offset, line) in rows
         .into_iter()
@@ -2633,6 +2664,7 @@ fn draw_loaded_pane(
     let footer = menu::keys_line(width, &footer_hints);
     let footer_y = area.bottom().saturating_sub(1);
     footer.render(Rect::new(area.x, footer_y, area.width, 1), buffer);
+    selected_y
 }
 
 #[must_use]
@@ -3066,14 +3098,16 @@ impl PastReviewsPicker {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = BoxRoom::of(area) else {
-            return;
-        };
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+    ) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = BoxRoom::of(area)?;
         let inner = box_room.inner();
         let room = box_room.room();
         if inner < 10 || room < 5 {
-            return;
+            return None;
         }
         let footer = [
             Line::default(),
@@ -3168,7 +3202,14 @@ impl PastReviewsPicker {
         }
         lines.extend(footer);
         let right = format!("{} saved", self.reviews.len());
-        let _ = box_room.draw(buffer, "Past reviews", &right, &lines);
+        let box_area = box_room.draw(buffer, "Past reviews", &right, &lines);
+        let content_area = crate::cursor::box_content(box_area);
+        let active_row = if self.loading || self.reviews.is_empty() {
+            0
+        } else {
+            self.cursor.saturating_sub(self.scroll)
+        };
+        crate::cursor::navigation_at(buffer, content_area, active_row)
     }
 }
 
@@ -3287,7 +3328,7 @@ mod tests {
         assert!(editor.paste(" hi\x1bthere\r\nnext"));
         assert_eq!(editor.text, "start hithere\nnext");
 
-        let (lines, row) = wrap_editable_lines("a\x1bb", 1, 20);
+        let (lines, row, _) = wrap_editable_lines("a\x1bb", 1, 20);
         assert_eq!(row, 0);
         let rendered: String = lines[0]
             .spans
@@ -3600,6 +3641,52 @@ mod tests {
 
         let jump = pane.key(&KeyEvent::from(KeyCode::Enter), SingleKeyShortcuts::Enabled);
         assert!(matches!(jump, FindingsAction::JumpToDiff { .. }));
+    }
+
+    #[test]
+    fn hardware_cursor_follows_the_selected_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Adds retry backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":9,"side":"RIGHT","summary":"tighten type","body":"use NonZeroU32"}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Adds retry backoff")).unwrap();
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(
+            &mut pane,
+            FindingsSyncTarget::Available {
+                pr,
+                source: ReviewSource::Local(dir.path().to_path_buf()),
+                head_sha: head.clone(),
+                worktree_head: Some(head),
+            },
+            false,
+        ));
+        for (width, height) in [(100, 24), (100, 6)] {
+            let area = Rect::new(0, 0, width, height);
+            pane.key(
+                &KeyEvent::from(KeyCode::Char('g')),
+                SingleKeyShortcuts::Enabled,
+            );
+            for expected in ["cap shift", "tighten type"] {
+                let mut buffer = Buffer::empty(area);
+                let cursor = pane
+                    .draw(&mut buffer, area, SingleKeyShortcuts::Enabled)
+                    .expect("a finding is selected");
+                let y = cursor.position.y;
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                assert!(row.contains(expected), "{expected}: {row}");
+                pane.key(
+                    &KeyEvent::from(KeyCode::Char('j')),
+                    SingleKeyShortcuts::Enabled,
+                );
+            }
+        }
     }
 
     #[test]

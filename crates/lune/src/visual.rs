@@ -2289,20 +2289,16 @@ pub(crate) fn draw_cursor_cell_cropped(
     skip_columns: u16,
     skip_rows: u16,
     selecting: bool,
-) {
+) -> Option<Position> {
     assert_eq!(
         buffer.area.intersection(area),
         area,
         "visual cursor is painted inside the buffer"
     );
-    let (Some(row), Some(column)) = (
-        at.row.checked_sub(skip_rows),
-        at.column.checked_sub(skip_columns),
-    ) else {
-        return;
-    };
+    let row = at.row.checked_sub(skip_rows)?;
+    let column = at.column.checked_sub(skip_columns)?;
     if row >= area.height || column >= area.width {
-        return;
+        return None;
     }
     let style = Style::new().fg(moonlight::INK).bg(if selecting {
         moonlight::MAUVE
@@ -2330,6 +2326,7 @@ pub(crate) fn draw_cursor_cell_cropped(
             .expect("trailing wide-glyph spacer lies inside buffer");
         spacer.set_style(style);
     }
+    Some(Position::new(x, y))
 }
 
 fn overwrite_narrow_cell(
@@ -2519,14 +2516,14 @@ pub(crate) fn draw_border_status(
     buffer: &mut Buffer,
     bounds: BorderBounds,
     status: BorderStatus<'_>,
-) {
+) -> Option<Rect> {
     assert_eq!(
         buffer.area.intersection(bounds.views),
         bounds.views,
         "visual border status lies inside the buffer"
     );
     if bounds.outer.height < 2 || bounds.outer.width < 4 {
-        return;
+        return None;
     }
     let bottom = bounds.outer.bottom() - 1;
     let inner_left = bounds.outer.left().saturating_add(1);
@@ -2537,7 +2534,7 @@ pub(crate) fn draw_border_status(
         .min(bounds.views.right())
         .min(buffer.area.right());
     if inner_left >= inner_right || !bounds.views.contains(Position::new(inner_left, bottom)) {
-        return;
+        return None;
     }
     assert!(inner_left < inner_right);
     let mut left_end = inner_left;
@@ -2565,6 +2562,7 @@ pub(crate) fn draw_border_status(
             buffer.set_stringn(x, bottom, scroll, usize::from(scroll_width), style);
         }
     }
+    (left_end > inner_left).then(|| Rect::new(inner_left, bottom, left_end - inner_left, 1))
 }
 
 #[cfg(test)]

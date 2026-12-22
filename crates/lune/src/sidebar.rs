@@ -4576,6 +4576,7 @@ struct NotesAt {
     notes: Notes,
     bottom: SidebarBottom,
     buttons: Spots<aloud::Button>,
+    text_cursor: Option<(usize, u16)>,
 }
 
 struct Rendered {
@@ -4584,6 +4585,8 @@ struct Rendered {
     cuts: Spots<String>,
     drawn: Drawn,
     cadence: Cadence,
+    active_line: Option<usize>,
+    text_cursor: Option<(usize, u16)>,
 }
 
 impl Rendered {
@@ -5658,7 +5661,12 @@ impl Sidebar {
         self.state().scroll_due(steady)
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, framed: Rect, wall: SystemTime) -> (Drawn, Cadence) {
+    pub fn draw(
+        &self,
+        buffer: &mut Buffer,
+        framed: Rect,
+        wall: SystemTime,
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         self.state().draw(buffer, framed, wall)
     }
 }
@@ -12813,7 +12821,12 @@ impl SidebarState {
         self.refresh_flash();
     }
 
-    fn draw(&self, buffer: &mut Buffer, framed: Rect, wall: SystemTime) -> (Drawn, Cadence) {
+    fn draw(
+        &self,
+        buffer: &mut Buffer,
+        framed: Rect,
+        wall: SystemTime,
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let area = framed_rows(framed);
         let drawn = match &self.viewport {
             Viewport::Collapsed {
@@ -12824,7 +12837,8 @@ impl SidebarState {
                     "the sidebar is collapsed for the area it draws into"
                 );
                 self.draw_collapsed_rows(buffer, area);
-                (Drawn::Nothing, Cadence::default())
+                let cursor = crate::cursor::navigation_on_row(buffer, inside(area), area.y);
+                (Drawn::Nothing, Cadence::default(), cursor)
             }
             Viewport::Expanded { laid, moving } => {
                 assert_eq!(
@@ -12864,6 +12878,7 @@ impl SidebarState {
             notes,
             bottom: spotted,
             buttons,
+            text_cursor,
         } = self.notes_at(width, height, spinner_frame);
         let geometry = notes_geometry(area, notes.len());
         let room = geometry.room;
@@ -12920,13 +12935,14 @@ impl SidebarState {
             !matches!(moving, Moving::Swept(sweep, under) if !under.keeps(*sweep, laid)),
             "a stale sweep is cleared before drawing"
         );
-        let (drawn, numbers, cuts, marks, shown) = if let Some(sheet) = self
+        let (drawn, numbers, cuts, marks, shown, active_line) = if let Some(sheet) = self
             .host
             .as_ref()
             .and_then(|_| self.sheet_viewport(width, room, wall))
         {
             let background = if self.keys.held() { LIT } else { RESTING };
             let filled = width.saturating_sub(TRAILING);
+            let mut active_line = None;
             let drawn = sheet
                 .lines
                 .into_iter()
@@ -12935,6 +12951,9 @@ impl SidebarState {
                     let line = sheet.top + offset;
                     if !sheet.lit.as_ref().is_some_and(|lit| lit.contains(&line)) {
                         return drawn_line;
+                    }
+                    if active_line.is_none() {
+                        active_line = Some(HEADER + offset);
                     }
                     let pad = filled.saturating_sub(drawn_line.width());
                     if pad > 0 {
@@ -12958,6 +12977,7 @@ impl SidebarState {
                 Vec::new(),
                 marks,
                 sheet.top..sheet.top + room,
+                active_line,
             )
         } else {
             let shown = top..top + room;
@@ -12965,6 +12985,7 @@ impl SidebarState {
             let mut numbers = Vec::new();
             let mut cuts = Vec::new();
             let mut marks = Vec::with_capacity(count);
+            let mut active_line = None;
             let mut end = 0;
             for placed in self.rows.placed_in(landed.as_deref()) {
                 let at = placed.at;
@@ -12992,6 +13013,7 @@ impl SidebarState {
                 };
                 let on = lit.as_ref().filter(lights);
                 let background = on.map(|(_, _, background)| *background);
+                let selected = on.is_some_and(|(rows, _, _)| rows.contains(&at));
                 let row_flash = self.flash().map(|session| match FlashRow::of(row) {
                     Some(flash_row) => session.row_lookup(&flash_row.id()),
                     None => flash::RowLookup::Dimmed,
@@ -13032,6 +13054,9 @@ impl SidebarState {
                     .skip(from - first)
                     .take(shown.end - from);
                 for mut drawn_line in on_screen {
+                    if selected && active_line.is_none() {
+                        active_line = Some(HEADER + drawn.len());
+                    }
                     if let Some(background) = background {
                         drawn_line = moonlight::line_on(drawn_line, background);
                     }
@@ -13044,7 +13069,7 @@ impl SidebarState {
                 top.min(end.saturating_sub(1)),
                 "the scroll offset is clamped before drawing"
             );
-            (drawn, numbers, cuts, marks, shown)
+            (drawn, numbers, cuts, marks, shown, active_line)
         };
         let notes_visible = height - geometry.notes_from;
         let cadence = if width == 0 {
@@ -13122,12 +13147,17 @@ impl SidebarState {
             numbers: spots.placed(inside),
             bottom: spotted.placed(geometry.notes_from, inside),
         };
+        let text_cursor = text_cursor
+            .filter(|(line, _)| *line < notes_visible)
+            .map(|(line, col)| (geometry.notes_from + line, col));
         Rendered {
             lines,
             joins,
             cuts: cut_spots,
             drawn,
             cadence,
+            active_line,
+            text_cursor,
         }
     }
 
@@ -13137,16 +13167,23 @@ impl SidebarState {
         laid: &Layout,
         moving: &Moving,
         wall: SystemTime,
-    ) -> (Drawn, Cadence) {
+    ) -> (Drawn, Cadence, Option<crate::cursor::CursorPlacement>) {
         let area = laid.area;
         let rendered = self.rendered(laid, moving, wall);
         put(buffer, area, &rendered.lines, self.framing());
-        if let Some(within) = NonEmptyRect::of(inside(area))
+        let inner = inside(area);
+        if let Some(within) = NonEmptyRect::of(inner)
             && let Moving::Sweeping(sweep) | Moving::Swept(sweep, _) = moving
         {
             sweep.draw(buffer, within);
         }
-        (rendered.drawn, rendered.cadence)
+        let cursor = rendered
+            .text_cursor
+            .and_then(|(line, col)| crate::cursor::CursorPlacement::text_input_at(inner, line, col))
+            .or_else(|| {
+                crate::cursor::navigation_at(buffer, inner, rendered.active_line.unwrap_or(0))
+            });
+        (rendered.drawn, rendered.cadence, cursor)
     }
 
     fn draw_collapsed_rows(&self, buffer: &mut Buffer, area: Rect) {
@@ -13350,23 +13387,33 @@ impl SidebarState {
             .saturating_sub(HEADER + 1 + notes.len())
             .min(notes.remaining());
         let above = notes.len();
+        let mut text_cursor = None;
         let spotted = match self.bottom() {
             Bottom::Menu(menu) => {
-                let (lines, spots, spinner) = menu.lines(width, room, spinner_frame);
+                let (lines, spots, spinner, cursor) = menu.lines(width, room, spinner_frame);
                 let added = notes.extend_bottom(lines, spinner, width);
+                text_cursor = cursor
+                    .filter(|(line, _)| *line < added)
+                    .map(|(line, col)| (above + line, col));
                 SidebarBottom::Menu {
                     number: menu.number(),
                     spots: spots.first(added).down(above),
                 }
             }
             Bottom::Search(search) => {
-                let (lines, spots) = self.searching(search, width, room);
+                let (lines, spots, cursor) = self.searching(search, width, room);
                 let added = notes.extend_bottom(lines, None, width);
+                text_cursor = cursor
+                    .filter(|(line, _)| *line < added)
+                    .map(|(line, col)| (above + line, col));
                 SidebarBottom::Keys(Keyed::Search, spots.first(added).down(above))
             }
             Bottom::Flash(session) => {
-                let (lines, spots) = self.flashing(session, width, room);
+                let (lines, spots, cursor) = self.flashing(session, width, room);
                 let added = notes.extend_bottom(lines, None, width);
+                text_cursor = cursor
+                    .filter(|(line, _)| *line < added)
+                    .map(|(line, col)| (above + line, col));
                 SidebarBottom::Keys(Keyed::Flash, spots.first(added).down(above))
             }
             Bottom::Hint => {
@@ -13403,6 +13450,7 @@ impl SidebarState {
             notes,
             bottom: spotted,
             buttons,
+            text_cursor,
         }
     }
 
@@ -13411,7 +13459,7 @@ impl SidebarState {
         search: &Search,
         width: usize,
         room: usize,
-    ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
+    ) -> (Vec<Line<'static>>, Spots<KeyEvent>, Option<(usize, u16)>) {
         let (term, counted) = match search.term() {
             None => ("", String::new()),
             Some(term) => {
@@ -13431,14 +13479,21 @@ impl SidebarState {
         if room >= 2 {
             lines.push(menu::rule(Action::Search.name(), &counted, width));
         }
-        lines.extend((room >= 1).then(|| query(term, width)));
+        let text_cursor = if room >= 1 {
+            let line_idx = lines.len();
+            let (line, col) = query(term, width);
+            lines.push(line);
+            Some((line_idx, col))
+        } else {
+            None
+        };
         if room < 3 || !self.has_keys() {
-            return (lines, Spots::default());
+            return (lines, Spots::default(), text_cursor);
         }
         let (keys, spots) = menu::keyed(width, &[(Hint::Enter, "Go"), (Hint::Esc, "Close")]);
         let at = lines.len();
         lines.push(keys);
-        (lines, spots.down(at))
+        (lines, spots.down(at), text_cursor)
     }
 
     fn flashing(
@@ -13446,7 +13501,7 @@ impl SidebarState {
         session: &flash::Session,
         width: usize,
         room: usize,
-    ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
+    ) -> (Vec<Line<'static>>, Spots<KeyEvent>, Option<(usize, u16)>) {
         let matched = session.matched_count();
         let total = session.total_count();
         let counted = if session.typed().is_empty() && session.lead().is_none() {
@@ -13458,23 +13513,28 @@ impl SidebarState {
         if room >= 2 {
             lines.push(menu::rule("Flash", &counted, width));
         }
-        if room >= 1 {
+        let text_cursor = if room >= 1 {
             let prompt = match session.lead() {
                 Some(lead) if session.typed().is_empty() => format!("[{lead}…]"),
                 Some(lead) => format!("{} [{lead}…]", session.typed()),
                 None => session.typed().to_owned(),
             };
-            lines.push(query(&prompt, width));
-        }
+            let line_idx = lines.len();
+            let (line, col) = query(&prompt, width);
+            lines.push(line);
+            Some((line_idx, col))
+        } else {
+            None
+        };
         if room < 3 || !self.has_keys() {
             assert!(lines.len() <= room.min(3));
-            return (lines, Spots::default());
+            return (lines, Spots::default(), text_cursor);
         }
         let (keys, spots) = flash_hint_line(width);
         let at = lines.len();
         lines.push(keys);
         assert!(lines.len() <= room.min(3));
-        (lines, spots.down(at))
+        (lines, spots.down(at), text_cursor)
     }
 
     fn bottom(&self) -> Bottom<'_> {
@@ -13633,12 +13693,15 @@ fn put(buffer: &mut Buffer, area: Rect, lines: &[Line<'static>], framing: Style)
     }
 }
 
-pub fn query(term: &str, width: usize) -> Line<'static> {
-    let typed = tail(&format!("{term}_"), width.saturating_sub(1));
-    Line::from(vec![
+pub fn query(term: &str, width: usize) -> (Line<'static>, u16) {
+    let text_room = width.saturating_sub(2);
+    let typed = tail(term, text_room);
+    let col = u16::try_from(1 + typed.width()).unwrap_or(u16::MAX);
+    let line = Line::from(vec![
         Span::raw(" "),
         Span::styled(typed, Style::new().fg(ACCENT)),
-    ])
+    ]);
+    (line, col)
 }
 
 fn flash_hint_line(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
@@ -21042,10 +21105,10 @@ mod tests {
         let keys = " <ENTER> - Go, <ESC> - Close";
         type_in(&mut sidebar, "/");
         let rule = format!("─ Search {}", "─".repeat(22));
-        assert_eq!(search_shown(&mut sidebar), [rule.as_str(), " _", keys]);
+        assert_eq!(search_shown(&mut sidebar), [rule.as_str(), "", keys]);
         type_in(&mut sidebar, "pixjh");
         let rule = format!("─ Search {} 0/7 ─", "─".repeat(16));
-        assert_eq!(search_shown(&mut sidebar), [rule.as_str(), " pixjh_", keys]);
+        assert_eq!(search_shown(&mut sidebar), [rule.as_str(), " pixjh", keys]);
         assert_eq!(rows_shown(&mut sidebar), [" no match"]);
         sidebar.key(&backspace, moment(160_000));
         sidebar.key(&backspace, moment(160_000));
@@ -21065,7 +21128,7 @@ mod tests {
         type_in(&mut sidebar, "/a-very-long-search-for-something");
         assert_eq!(
             search_shown(&mut sidebar)[1],
-            " …ry-long-search-for-something_"
+            " …ry-long-search-for-something"
         );
     }
 
@@ -21114,12 +21177,12 @@ mod tests {
         let line = |y: u16| (0..31).map(|x| buffer[(x, y)].symbol()).collect::<String>();
         assert_eq!(
             [line(14).trim_end(), line(15).trim_end()],
-            [rule.as_str(), " pix_"]
+            [rule.as_str(), " pix"]
         );
         let clicked = sidebar.keys_clicked(Keyed::Search, &enter, moment(160_000));
         assert_eq!(clicked, Asked::Nothing);
         sidebar.focus(Keys::Sidebar, test_wall());
-        assert_eq!(search_shown(&mut sidebar)[1], " pix_");
+        assert_eq!(search_shown(&mut sidebar)[1], " pix");
     }
 
     #[test]
@@ -22362,6 +22425,44 @@ mod tests {
         assert_eq!(sidebar.due(soon), None);
     }
 
+    fn drawn_cursor(sidebar: &mut Sidebar) -> (crate::cursor::CursorPlacement, String) {
+        let framed = Rect::new(0, 0, 34, 24);
+        sidebar.place(framed);
+        let mut buffer = Buffer::empty(framed);
+        let (_, _, cursor) = sidebar.draw(&mut buffer, framed, test_wall());
+        let cursor = cursor.expect("a focused sidebar has a cursor");
+        let y = cursor.position.y;
+        let row = (0..framed.width).map(|x| buffer[(x, y)].symbol()).collect();
+        (cursor, row)
+    }
+
+    #[test]
+    fn hardware_cursor_sits_on_the_lit_view_and_in_the_menu_under_the_rows() {
+        let mut sidebar = searched();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        for named in ["a-p-i-x", "dda-bank-slip", "pix outflow"] {
+            let row = (0..12).find_map(|_| {
+                let (cursor, row) = drawn_cursor(&mut sidebar);
+                assert_eq!(cursor.role, crate::cursor::CursorRole::NavigationRow);
+                let found = row.contains(named);
+                if !found {
+                    sidebar.step(1);
+                }
+                found.then_some(row)
+            });
+            assert!(row.is_some(), "the cursor reaches {named}");
+        }
+
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        step_onto_its_first_view(&mut sidebar);
+        type_in(&mut sidebar, " c/ti");
+        let (cursor, row) = drawn_cursor(&mut sidebar);
+        assert_eq!(cursor.role, crate::cursor::CursorRole::TextInput);
+        assert!(row.contains(" ti "), "{row}");
+        assert_eq!(cursor.position.x, 4, "{row}");
+    }
+
     #[test]
     fn a_click_on_a_skill_of_the_menu_under_the_rows_starts_an_agent_on_it() {
         let mut sidebar = two_sessions();
@@ -22404,7 +22505,7 @@ mod tests {
         assert_eq!(
             skills,
             [
-                (" _", None),
+                ("", None),
                 (" /code-review", on("code-review")),
                 (" /tigerstyle", on("tigerstyle")),
                 (" \u{ec82} claude  <TAB>", tab),
@@ -29208,7 +29309,7 @@ mod tests {
         sidebar.collapse(narrow);
         assert!(matches!(sidebar.view(), SidebarView::Collapsed { .. }));
         let mut collapsed_buffer = Buffer::empty(narrow);
-        let (drawn, cadence) = sidebar.draw(&mut collapsed_buffer, narrow, wall);
+        let (drawn, cadence, _) = sidebar.draw(&mut collapsed_buffer, narrow, wall);
         assert!(matches!(drawn, Drawn::Nothing));
         assert_eq!(cadence, Cadence::default());
 
