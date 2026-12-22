@@ -5200,6 +5200,56 @@ impl Actor {
         }
     }
 
+    fn dispatch_poll_worker<F, G>(
+        &mut self,
+        worktree: WorktreeId,
+        worker_tx: &SyncSender<WorkerDone>,
+        thread_name: &str,
+        worker_label: &str,
+        work: F,
+        on_stopped: G,
+    ) -> bool
+    where
+        F: FnOnce() -> WorkerReport + Send + 'static,
+        G: FnOnce() + Send + 'static,
+    {
+        if self.pr_poll_in_flight.contains_key(&worktree) {
+            return false;
+        }
+        let Some(slot) = try_acquire_worker(&self.workers_active) else {
+            return false;
+        };
+        let generation = self.current_generation(worktree);
+        self.pr_poll_in_flight.insert(worktree, generation);
+        let tx = worker_tx.clone();
+        let spawned = thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let report = work();
+                if tx
+                    .send(WorkerDone {
+                        worktree,
+                        generation,
+                        report,
+                        slot: Some(slot),
+                    })
+                    .is_err()
+                {
+                    on_stopped();
+                }
+            });
+        if let Err(error) = spawned {
+            self.pr_poll_in_flight.remove(&worktree);
+            self.say(
+                worktree,
+                &format!("could not spawn {worker_label} worker: {error}"),
+            );
+            false
+        } else {
+            true
+        }
+    }
+
     fn dispatch_limit_read(&mut self, worktree: WorktreeId, worker_tx: &SyncSender<WorkerDone>) {
         if self.pr_poll_in_flight.contains_key(&worktree) {
             return;
@@ -5212,15 +5262,13 @@ impl Actor {
         let Ok(dir) = self.worktree_dir(worktree) else {
             return;
         };
-        let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            return;
-        };
-        let generation = self.current_generation(worktree);
-        self.pr_poll_in_flight.insert(worktree, generation);
-        let tx = worker_tx.clone();
-        let spawned = thread::Builder::new()
-            .name("flow-limit".to_owned())
-            .spawn(move || {
+        let stopped_dir = dir.clone();
+        self.dispatch_poll_worker(
+            worktree,
+            worker_tx,
+            "flow-limit",
+            "rate limit",
+            move || {
                 let quotas = panics::contained(quota::read)
                     .unwrap_or(Err("gh api rate_limit panicked".to_owned()));
                 if let Err(why) = &quotas {
@@ -5235,28 +5283,15 @@ impl Actor {
                     ),
                 );
                 let event = FlowEvent::GitHubLimitRead { resets_at_secs };
-                if tx
-                    .send(WorkerDone {
-                        worktree,
-                        generation,
-                        report: WorkerReport::PrPoll(Some(event)),
-                        slot: Some(slot),
-                    })
-                    .is_err()
-                {
-                    flow_said(
-                        dir.as_str(),
-                        "flows actor stopped before the rate limit was read",
-                    );
-                }
-            });
-        if let Err(error) = spawned {
-            self.pr_poll_in_flight.remove(&worktree);
-            self.say(
-                worktree,
-                &format!("could not spawn rate limit worker: {error}"),
-            );
-        }
+                WorkerReport::PrPoll(Some(event))
+            },
+            move || {
+                flow_said(
+                    stopped_dir.as_str(),
+                    "flows actor stopped before the rate limit was read",
+                );
+            },
+        );
     }
 
     fn dispatch_agent_quota_read(
@@ -5277,16 +5312,14 @@ impl Actor {
         let Ok(dir) = self.worktree_dir(worktree) else {
             return;
         };
-        let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            return;
-        };
-        let generation = self.current_generation(worktree);
-        self.pr_poll_in_flight.insert(worktree, generation);
         let core = self.core.clone();
-        let tx = worker_tx.clone();
-        let spawned = thread::Builder::new()
-            .name("flow-quota".to_owned())
-            .spawn(move || {
+        let stopped_dir = dir.clone();
+        self.dispatch_poll_worker(
+            worktree,
+            worker_tx,
+            "flow-quota",
+            "agent quota",
+            move || {
                 let agents = core::ask(&core, core::Command::List)
                     .map(|listed| listed.agents)
                     .unwrap_or_default();
@@ -5307,28 +5340,15 @@ impl Actor {
                     ),
                 );
                 let event = FlowEvent::AgentQuotaLimitRead { resets_at_secs };
-                if tx
-                    .send(WorkerDone {
-                        worktree,
-                        generation,
-                        report: WorkerReport::PrPoll(Some(event)),
-                        slot: Some(slot),
-                    })
-                    .is_err()
-                {
-                    flow_said(
-                        dir.as_str(),
-                        "flows actor stopped before the agent quota reset was read",
-                    );
-                }
-            });
-        if let Err(error) = spawned {
-            self.pr_poll_in_flight.remove(&worktree);
-            self.say(
-                worktree,
-                &format!("could not spawn agent quota worker: {error}"),
-            );
-        }
+                WorkerReport::PrPoll(Some(event))
+            },
+            move || {
+                flow_said(
+                    stopped_dir.as_str(),
+                    "flows actor stopped before the agent quota reset was read",
+                );
+            },
+        );
     }
 
     fn dispatch_pr_poll(
@@ -5343,41 +5363,28 @@ impl Actor {
         let Ok(dir) = self.worktree_dir(worktree) else {
             return;
         };
-        let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            return;
-        };
-        let generation = self.current_generation(worktree);
-        self.pr_poll_in_flight.insert(worktree, generation);
-        let tx = worker_tx.clone();
-        let spawned = thread::Builder::new()
-            .name("flow-pr".to_owned())
-            .spawn(move || {
+        let stopped_dir = dir.clone();
+        if self.dispatch_poll_worker(
+            worktree,
+            worker_tx,
+            "flow-pr",
+            "PR poll",
+            move || {
                 let polled = panics::contained(|| {
                     ops::poll_pr_checked(&dir, "flows::poll_pr", cache_max_age)
                 })
                 .unwrap_or_else(|Panicked| {
                     Err(github::GitHubError::Failed("PR poll panicked".to_owned()))
                 });
-                let report = pr_poll_report(&dir, polled);
-                if tx
-                    .send(WorkerDone {
-                        worktree,
-                        generation,
-                        report,
-                        slot: Some(slot),
-                    })
-                    .is_err()
-                {
-                    flow_said(dir.as_str(), "flows actor stopped before PR poll finished");
-                }
-            });
-        if let Err(error) = spawned {
-            self.pr_poll_in_flight.remove(&worktree);
-            self.say(
-                worktree,
-                &format!("could not spawn PR poll worker: {error}"),
-            );
-        } else {
+                pr_poll_report(&dir, polled)
+            },
+            move || {
+                flow_said(
+                    stopped_dir.as_str(),
+                    "flows actor stopped before PR poll finished",
+                );
+            },
+        ) {
             self.last_pr_poll.insert(worktree, Instant::now());
         }
     }
@@ -5389,18 +5396,12 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
         cache_max_age: Option<Duration>,
     ) {
-        if self.pr_poll_in_flight.contains_key(&worktree) {
-            return;
-        }
-        let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            return;
-        };
-        let generation = self.current_generation(worktree);
-        self.pr_poll_in_flight.insert(worktree, generation);
-        let tx = worker_tx.clone();
-        let spawned = thread::Builder::new()
-            .name("flow-land-after".to_owned())
-            .spawn(move || {
+        if self.dispatch_poll_worker(
+            worktree,
+            worker_tx,
+            "flow-land-after",
+            "land-after check",
+            move || {
                 let checked = panics::contained(|| {
                     github::pull_state_checked(&pr, "flows::land_after", cache_max_age)
                 })
@@ -5409,7 +5410,7 @@ impl Actor {
                         "land-after PR check panicked".to_owned(),
                     ))
                 });
-                let report = match checked {
+                match checked {
                     Ok(Some(state)) => {
                         WorkerReport::PrPoll(Some(FlowEvent::LandAfterChecked { pr, state }))
                     }
@@ -5422,26 +5423,12 @@ impl Actor {
                         log::say(&format!("land-after check for {} failed: {why}", pr.url()));
                         WorkerReport::PrPoll(None)
                     }
-                };
-                if tx
-                    .send(WorkerDone {
-                        worktree,
-                        generation,
-                        report,
-                        slot: Some(slot),
-                    })
-                    .is_err()
-                {
-                    log::say("flows actor stopped before land-after check finished");
                 }
-            });
-        if let Err(error) = spawned {
-            self.pr_poll_in_flight.remove(&worktree);
-            self.say(
-                worktree,
-                &format!("could not spawn land-after check worker: {error}"),
-            );
-        } else {
+            },
+            || {
+                log::say("flows actor stopped before land-after check finished");
+            },
+        ) {
             self.last_pr_poll.insert(worktree, Instant::now());
         }
     }
@@ -12180,5 +12167,289 @@ mod tests {
                 .unwrap()
                 .is_notice_dismissed()
         );
+    }
+
+    #[test]
+    fn dispatch_poll_worker_rejects_duplicate_in_flight() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        let existing_generation = NonZeroU64::new(7).unwrap();
+        h.actor.pr_poll_in_flight.insert(wt(1), existing_generation);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_worker = Arc::clone(&ran);
+
+        let spawned = h.actor.dispatch_poll_worker(
+            wt(1),
+            &h.worker_tx,
+            "flow-test-dup",
+            "duplicate",
+            move || {
+                ran_in_worker.store(true, Ordering::SeqCst);
+                WorkerReport::PrPoll(None)
+            },
+            || {},
+        );
+
+        assert!(!spawned);
+        assert_eq!(
+            h.actor.pr_poll_in_flight.get(&wt(1)),
+            Some(&existing_generation)
+        );
+        assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(h.worker_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_poll_worker_skips_when_worker_slots_are_exhausted() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        let held_slots: Vec<_> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
+            .collect();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_worker = Arc::clone(&ran);
+
+        let blocked = h.actor.dispatch_poll_worker(
+            wt(1),
+            &h.worker_tx,
+            "flow-test-full",
+            "exhausted",
+            move || {
+                ran_in_worker.store(true, Ordering::SeqCst);
+                WorkerReport::PrPoll(None)
+            },
+            || {},
+        );
+
+        assert!(!blocked);
+        assert!(h.actor.pr_poll_in_flight.is_empty());
+        assert!(!ran.load(Ordering::SeqCst));
+
+        drop(held_slots);
+
+        let spawned = h.actor.dispatch_poll_worker(
+            wt(1),
+            &h.worker_tx,
+            "flow-test-full",
+            "exhausted",
+            || WorkerReport::PrPoll(None),
+            || {},
+        );
+        assert!(spawned);
+        let done = lune_waits::Patience::begun().heard("poll worker reply", &h.worker_rx);
+        drop(done);
+        assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dispatch_poll_worker_delivers_worker_done_and_releases_slot() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let _ = h
+            .actor
+            .registry
+            .change()
+            .start_at(
+                wt(1),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1000,
+            )
+            .unwrap();
+        let expected_generation = h.actor.current_generation(wt(1));
+        assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
+
+        let spawned = h.actor.dispatch_poll_worker(
+            wt(1),
+            &h.worker_tx,
+            "flow-test-ok",
+            "test poll",
+            || {
+                WorkerReport::PrPoll(Some(FlowEvent::GitHubLimitRead {
+                    resets_at_secs: 4242,
+                }))
+            },
+            || {},
+        );
+
+        assert!(spawned);
+        assert_eq!(
+            h.actor.pr_poll_in_flight.get(&wt(1)),
+            Some(&expected_generation)
+        );
+        let done = lune_waits::Patience::begun().heard("poll worker reply", &h.worker_rx);
+        assert_eq!(done.worktree, wt(1));
+        assert_eq!(done.generation, expected_generation);
+        assert!(done.slot.is_some());
+        assert!(matches!(
+            done.report,
+            WorkerReport::PrPoll(Some(FlowEvent::GitHubLimitRead {
+                resets_at_secs: 4242
+            }))
+        ));
+        assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 1);
+
+        h.actor
+            .handle_worker_done_at(done, unix_now_secs(), &h.worker_tx);
+        assert!(h.actor.pr_poll_in_flight.is_empty());
+        assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dispatch_poll_worker_invokes_stopped_callback_and_releases_slot_when_receiver_dropped() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+        drop(closed_rx);
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+
+        let spawned = h.actor.dispatch_poll_worker(
+            wt(1),
+            &closed_tx,
+            "flow-test-stopped",
+            "stopped",
+            || WorkerReport::PrPoll(None),
+            move || {
+                let _ = stopped_tx.send(true);
+            },
+        );
+
+        assert!(spawned);
+        assert!(lune_waits::Patience::begun().heard("stopped callback", &stopped_rx));
+        assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn only_pull_request_checks_put_off_the_next_pr_poll() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const INNER: &str = "LUNE_TEST_POLL_DISPATCHERS";
+        if std::env::var_os(INNER).is_none() {
+            let folder = tempfile::tempdir().unwrap();
+            let bin = folder.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let gh = bin.join("gh");
+            fs::write(
+                &gh,
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                     'api rate_limit') printf '%s\\n' '{\"resources\":{\"core\":{\"limit\":5000,\"remaining\":0,\"reset\":99999999999},\"graphql\":{\"limit\":5000,\"remaining\":5000,\"reset\":1}}}' ;;\n\
+                     'pr view --json state,isDraft,url -- 55') printf '%s\\n' '{\"state\":\"MERGED\",\"isDraft\":false,\"url\":\"https://github.com/acme/repo/pull/55\"}' ;;\n\
+                     *) printf 'unexpected gh args: %s\\n' \"$*\" >&2; exit 2 ;;\n\
+                 esac\n",
+            )
+            .unwrap();
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            let current_path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                std::iter::once(bin).chain(std::env::split_paths(&current_path)),
+            )
+            .unwrap();
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "flows::tests::only_pull_request_checks_put_off_the_next_pr_poll",
+                ])
+                .env("PATH", path)
+                .env("HOME", folder.path())
+                .env("XDG_STATE_HOME", folder.path().join("state"))
+                .env("XDG_DATA_HOME", folder.path().join("data"))
+                .env("XDG_CONFIG_HOME", folder.path().join("config"))
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            let stderr = String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+            assert!(
+                stdout.contains("1 passed"),
+                "stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::said("5-hour limit reached ∙ resets 3pm").encoded(),
+        )
+        .unwrap();
+        h.step_ended(step_view, TerminalExit::Code(1));
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Unread)
+        );
+
+        let patience = lune_waits::Patience::begun();
+
+        h.actor.dispatch_agent_quota_read(wt(1), &h.worker_tx);
+        assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
+        assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
+        let done = patience.heard("agent quota read reply", &h.worker_rx);
+        assert!(matches!(
+            done.report,
+            WorkerReport::PrPoll(Some(FlowEvent::AgentQuotaLimitRead { .. }))
+        ));
+        drop(done);
+        h.actor.pr_poll_in_flight.remove(&wt(1));
+
+        let limit_asked_at_secs = unix_now_secs();
+        h.actor.dispatch_limit_read(wt(1), &h.worker_tx);
+        assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
+        assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
+        let done = patience.heard("limit read reply", &h.worker_rx);
+        let WorkerReport::PrPoll(Some(FlowEvent::GitHubLimitRead { resets_at_secs })) = done.report
+        else {
+            panic!("a limit read reports when the limit resets");
+        };
+        assert!(resets_at_secs >= limit_asked_at_secs + quota::WAIT_SECS_MAX);
+        drop(done.slot);
+        h.actor.pr_poll_in_flight.remove(&wt(1));
+
+        let held_slots: Vec<_> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
+            .collect();
+        h.actor.dispatch_pr_poll(wt(1), &h.worker_tx, None);
+        assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
+        let dep_pr = PullPage::parse("https://github.com/acme/repo/pull/55").unwrap();
+        h.actor
+            .dispatch_land_after_check(wt(1), dep_pr.clone(), &h.worker_tx, None);
+        assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
+        drop(held_slots);
+
+        h.actor.dispatch_pr_poll(wt(1), &h.worker_tx, None);
+        assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
+        assert!(h.actor.last_pr_poll.contains_key(&wt(1)));
+        let done = patience.heard("PR poll reply", &h.worker_rx);
+        drop(done);
+        h.actor.pr_poll_in_flight.remove(&wt(1));
+        h.actor.last_pr_poll.remove(&wt(1));
+
+        h.actor
+            .dispatch_land_after_check(wt(1), dep_pr, &h.worker_tx, None);
+        assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
+        assert!(h.actor.last_pr_poll.contains_key(&wt(1)));
+        let done = patience.heard("land-after check reply", &h.worker_rx);
+        assert!(matches!(
+            done.report,
+            WorkerReport::PrPoll(Some(FlowEvent::LandAfterChecked {
+                state: lune_domain::flows::PrState::Merged,
+                ..
+            }))
+        ));
+        drop(done);
+        h.actor.pr_poll_in_flight.remove(&wt(1));
+        assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
     }
 }
