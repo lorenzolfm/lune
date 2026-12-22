@@ -17056,6 +17056,107 @@ mod tests {
         }
     }
 
+    fn many_projects_host(projects: u32, step: u32) -> Host {
+        use luned::api::{self, projects};
+        const WORKTREES_PER_PROJECT: u32 = 3;
+        const TERMINALS_PER_WORKTREE: u32 = 4;
+        let made_at = Some(prost_types::Timestamp::default());
+        let mut agents = Vec::new();
+        let mut held = Vec::new();
+        for project in 1..=projects {
+            let mut worktrees = Vec::new();
+            for nth in 0..WORKTREES_PER_PROJECT {
+                let worktree = project * WORKTREES_PER_PROJECT + nth;
+                let folder = format!("/w/project-{project}/branch-{nth}");
+                let mut terminals = Vec::new();
+                for slot in 0..TERMINALS_PER_WORKTREE {
+                    let id = worktree * TERMINALS_PER_WORKTREE + slot;
+                    let key = api::TerminalKey { id, made_at };
+                    terminals.push(api::Terminal {
+                        id: u64::from(id),
+                        found: Some(api::terminal::Found::Key(key)),
+                        folder: folder.clone(),
+                        command: Some("claude".to_owned()),
+                        ..api::Terminal::default()
+                    });
+                    agents.push(api::Agent {
+                        pid: id,
+                        harness: Some(api::Harness::ClaudeCode.into()),
+                        cwd: folder.clone(),
+                        reported_status: Some(api::agent::ReportedStatus::Working(())),
+                        terminal: Some(key),
+                        topic: Some(format!("topic {id} at step {step}")),
+                        ..api::Agent::default()
+                    });
+                }
+                worktrees.push(api::Worktree {
+                    id: u64::from(worktree),
+                    name: format!("branch-{nth}"),
+                    folder,
+                    seen: Some(api::worktree::Seen::Unread(())),
+                    terminals,
+                    ..api::Worktree::default()
+                });
+            }
+            held.push(api::Project {
+                id: u64::from(project),
+                name: format!("project-{project}"),
+                dir: format!("/w/project-{project}"),
+                missing: false,
+                holds: Some(api::project::Holds::Clone(api::project::Clone {
+                    worktrees,
+                    listing: None,
+                })),
+            });
+        }
+        Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(projects::Kept {
+                    projects: held,
+                    version: None,
+                })),
+            }),
+            agents,
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "frame time benchmark for a TUI with 40 projects and 480 terminals"]
+    fn tui_frame_benchmark() {
+        const PROJECTS: u32 = 40;
+        const FRAMES: u32 = 500;
+        let (columns, rows) = (200, 60);
+        let (mut terminal, written) = test_terminal(columns, rows);
+        let (mut app, _inbox, _state) = test_app(columns, rows);
+        let start = Moment::now();
+        let mut updates = Vec::new();
+        let mut frames = Vec::new();
+        for step in 0..FRAMES {
+            let offset = Duration::from_millis(100) * step;
+            let now = Moment {
+                steady: start.steady + offset,
+                system: start.system + offset,
+            };
+            let host = many_projects_host(PROJECTS, step);
+            let began = lune_waits::Began::now();
+            app.handle_at(Event::Daemon(Ok(host)), now);
+            app.tick(now);
+            updates.push(began.lasted());
+            app.pacing.mark_dirty();
+            let began = lune_waits::Began::now();
+            assert!(drew(&mut app, &mut terminal, &written, now));
+            frames.push(began.lasted());
+            written.borrow_mut().clear();
+        }
+        for (what, mut samples) in [("host update", updates), ("frame", frames)] {
+            samples.sort_unstable();
+            let p50 = samples[samples.len() / 2];
+            let p95 = samples[samples.len() * 95 / 100];
+            eprintln!("tui bench: {what} ({FRAMES} ops): p50={p50:?} p95={p95:?}");
+        }
+    }
+
     fn swept_host() -> Host {
         use lune_protocol::git::{Changes, GitStatus, Head};
         use lune_protocol::said::Said;
