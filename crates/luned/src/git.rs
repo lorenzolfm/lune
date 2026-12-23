@@ -7203,7 +7203,7 @@ enum RefreshReply {
 
 struct Refresh {
     dir: Dir,
-    done: SyncSender<RefreshReply>,
+    done: Option<SyncSender<RefreshReply>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7234,9 +7234,26 @@ impl Refresher {
         refresher
     }
 
+    #[cfg(test)]
+    pub(crate) fn stalled() -> (Self, PendingRefreshes) {
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, requests) = Self::pair(wake);
+        (refresher, PendingRefreshes { requests, woken })
+    }
+
     #[must_use]
     pub(crate) fn refresh(&self, dir: &Dir) -> RefreshOutcome {
         self.refresh_within(dir, REFRESH_WAIT_MAX)
+    }
+
+    pub(crate) fn nudge(&self, dir: &Dir) {
+        match self.requests.try_send(Refresh {
+            dir: dir.clone(),
+            done: None,
+        }) {
+            Ok(()) | Err(TrySendError::Full(_)) => wake_up(&self.wake),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
     }
 
     fn refresh_within(&self, dir: &Dir, wait: Duration) -> RefreshOutcome {
@@ -7244,7 +7261,7 @@ impl Refresher {
         let (done, waited) = mpsc::sync_channel(1);
         match self.requests.try_send(Refresh {
             dir: dir.clone(),
-            done,
+            done: Some(done),
         }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -7263,6 +7280,25 @@ impl Refresher {
             Err(RecvTimeoutError::Timeout) => RefreshOutcome::TimedOut,
             Err(RecvTimeoutError::Disconnected) => RefreshOutcome::Disconnected,
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct PendingRefreshes {
+    requests: Receiver<Refresh>,
+    woken: Receiver<()>,
+}
+
+#[cfg(test)]
+impl PendingRefreshes {
+    pub(crate) fn recv_nudge(&self) -> Dir {
+        let request = self
+            .requests
+            .try_recv()
+            .expect("nudge request was enqueued before RPC returned");
+        assert!(request.done.is_none());
+        assert_eq!(self.woken.try_recv(), Ok(()));
+        request.dir
     }
 }
 
@@ -7867,6 +7903,7 @@ impl Waiting {
         match &self.plan {
             RefreshPlan::Resolving(_) => false,
             RefreshPlan::Failed => true,
+            RefreshPlan::Matched(_) if self.request.done.is_none() => true,
             RefreshPlan::Matched(dirs) => dirs.iter().all(|dir| self.results.contains_key(dir)),
         }
     }
@@ -8512,6 +8549,9 @@ impl Follow {
             was.rerun(Cause::Forced, begun);
         }
         for (request, plan) in pending.drain(..).zip(plans) {
+            if request.done.is_none() && !matches!(plan, RefreshPlan::Resolving(_)) {
+                continue;
+            }
             self.waiting.push(Waiting {
                 request,
                 plan,
@@ -8532,6 +8572,9 @@ impl Follow {
             });
         self.waiting = left;
         for waiting in done {
+            let Some(ref reply_to) = waiting.request.done else {
+                continue;
+            };
             let reply = if waiting.answered() {
                 refresh_reply(&waiting.plan, &waiting.results)
             } else {
@@ -8539,7 +8582,7 @@ impl Follow {
             };
             assert!(
                 matches!(
-                    waiting.request.done.try_send(reply),
+                    reply_to.try_send(reply),
                     Ok(()) | Err(TrySendError::Disconnected(_))
                 ),
                 "each refresh acknowledges its waiter once"
@@ -12256,7 +12299,10 @@ mod tests {
         let (done, _waited) = mpsc::sync_channel(1);
         refresher
             .requests
-            .try_send(super::Refresh { dir, done })
+            .try_send(super::Refresh {
+                dir,
+                done: Some(done),
+            })
             .unwrap();
         super::wake_up(&wake);
         assert_eq!(handle.join().unwrap(), 1);
@@ -12297,7 +12343,7 @@ mod tests {
                 .requests
                 .try_send(super::Refresh {
                     dir: dir.clone(),
-                    done,
+                    done: Some(done),
                 })
                 .unwrap();
             held.push(waiter);
@@ -12318,6 +12364,159 @@ mod tests {
             "unacknowledged refresh reports TimedOut"
         );
         assert_eq!(woken.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn refresher_nudge_returns_immediately_when_full_or_disconnected() {
+        let dir = Dir::parse("/tmp/lune-nudge-test").unwrap();
+
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, requests) = super::Refresher::pair(wake);
+        drop(requests);
+        refresher.nudge(&dir);
+        assert_eq!(woken.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, requests) = super::Refresher::pair(wake);
+        refresher.nudge(&dir);
+        let queued = lune_waits::heard("nudge enqueues refresh request", &requests);
+        assert_eq!(queued.dir, dir);
+        assert!(queued.done.is_none());
+        assert_eq!(woken.try_recv(), Ok(()));
+
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, _requests) = super::Refresher::pair(wake);
+        for _ in 0..super::REFRESHES_MAX {
+            refresher
+                .requests
+                .try_send(super::Refresh {
+                    dir: dir.clone(),
+                    done: None,
+                })
+                .unwrap();
+        }
+        refresher.nudge(&dir);
+        assert_eq!(woken.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn refresher_nudge_does_not_block_on_stalled_flight_and_publishes_once_unblocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let repo = root.join("repo");
+        let started = root.join("started");
+        let released = root.join("released");
+        fs::create_dir_all(repo.as_path()).unwrap();
+        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+        fs::write(repo.join(".gitattributes").as_path(), "file filter=held\n").unwrap();
+        fs::write(repo.join("file").as_path(), "held\n").unwrap();
+        assert!(git(repo.as_path(), &["add", "."]));
+        assert!(git(repo.as_path(), &["commit", "-q", "-m", "init"]));
+
+        let (wake_git, git_woken) = mpsc::sync_channel(1);
+        let core = core_following(&[&repo]);
+        let refresher =
+            super::follow(core.clone(), wake_git, git_woken, Duration::from_hours(1)).unwrap();
+        lune_waits::eventually("initial branch lands in core", || {
+            (branch_in(&core, &repo).as_deref() == Some("main")).then_some(())
+        });
+
+        let held = format!(
+            ": > '{}'; i=0; while [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; cat",
+            started.display(),
+            released.display()
+        );
+        assert!(git(repo.as_path(), &["config", "filter.held.clean", &held]));
+        let later = SystemTime::now() + Duration::from_mins(1);
+        File::options()
+            .write(true)
+            .open(repo.join("file").as_path())
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        refresher.nudge(&repo_dir);
+        lune_waits::eventually("stalled status flight enters clean filter", || {
+            started.as_path().exists().then_some(())
+        });
+
+        assert!(git(repo.as_path(), &["switch", "-q", "-c", "after-nudge"]));
+        refresher.nudge(&repo_dir);
+        assert!(
+            !released.as_path().exists(),
+            "nudge returns while the status flight is still stalled"
+        );
+
+        fs::write(released.as_path(), "").unwrap();
+        lune_waits::eventually(
+            "forced refresh after nudge publishes updated branch",
+            || (branch_in(&core, &repo).as_deref() == Some("after-nudge")).then_some(()),
+        );
+    }
+
+    #[test]
+    fn wait_for_does_not_retain_resolved_nudges_and_evicts_resolving_nudges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.as_path()).unwrap();
+        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(
+            repo.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"]
+        ));
+
+        let core = core_following(&[&repo]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        follow.forget_stale(&dirs);
+
+        let mut pending = vec![super::Refresh {
+            dir: repo_dir.clone(),
+            done: None,
+        }];
+        follow.wait_for(&dirs, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(follow.waiting.len(), 1);
+        lune_waits::eventually("resolving nudge placement lands", || {
+            assert!(follow.land(&core));
+            matches!(follow.waiting[0].plan, super::RefreshPlan::Matched(_)).then_some(())
+        });
+        follow.answer_waiting();
+        assert!(
+            follow.waiting.is_empty(),
+            "resolved nudge is evicted immediately by answer_waiting"
+        );
+
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        land_all(&mut follow, &core);
+
+        let mut cached_nudge = vec![super::Refresh {
+            dir: repo_dir,
+            done: None,
+        }];
+        follow.wait_for(&dirs, &mut cached_nudge);
+        assert!(cached_nudge.is_empty());
+        assert!(
+            follow.waiting.is_empty(),
+            "already-resolved nudge never occupies a waiting slot"
+        );
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(follow.flights.len(), 1);
+        land_all(&mut follow, &core);
     }
 
     #[test]
@@ -12436,7 +12635,7 @@ mod tests {
         let (done, _waited) = mpsc::sync_channel(1);
         let mut pending = vec![super::Refresh {
             dir: Dir::parse(repo.to_str().unwrap()).unwrap(),
-            done,
+            done: Some(done),
         }];
 
         follow.wait_for(&dirs, &mut pending);
@@ -12525,7 +12724,7 @@ mod tests {
         follow.waiting.push(super::Waiting {
             request: super::Refresh {
                 dir: dir.clone(),
-                done,
+                done: Some(done),
             },
             plan: super::RefreshPlan::Matched(vec![dir]),
             begun: std::time::Instant::now(),

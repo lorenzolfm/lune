@@ -1675,7 +1675,7 @@ impl Daemon for Host {
         let git_refresher = self.git_refresher.clone();
         let files = blocking(move || {
             let files = source_control::stage_at(&dir, &target, change)?;
-            let _ = git_refresher.refresh(&dir);
+            git_refresher.nudge(&dir);
             Ok::<_, String>(files)
         })
         .await?
@@ -1706,7 +1706,7 @@ impl Daemon for Host {
         let git_refresher = self.git_refresher.clone();
         let answer = late(move || {
             let committed = git::commit_changes(&dir, &message, amend)?;
-            let _ = git_refresher.refresh(&dir);
+            git_refresher.nudge(&dir);
             Ok::<_, Uncommitted>(committed.into_api())
         });
         Ok(Response::new(self.counted(answer)))
@@ -1733,7 +1733,7 @@ impl Daemon for Host {
             let outcome = git::push_manually(&dir, &push)
                 .map_err(|rejection| PreconditionFailed::new(rejection.to_string()))?;
             if matches!(outcome, PushOutcome::Pushed { .. }) {
-                let _ = git_refresher.refresh(&dir);
+                git_refresher.nudge(&dir);
                 source_control::forget_pulls(&dir);
             }
             Ok::<_, PreconditionFailed>(outcome.into_api())
@@ -1774,7 +1774,7 @@ impl Daemon for Host {
                 base.as_deref(),
                 draft,
             )?;
-            let _ = git_refresher.refresh(&dir);
+            git_refresher.nudge(&dir);
             source_control::forget_pulls(&dir);
             Ok::<_, Uncreated>(created.to_api())
         });
@@ -6381,5 +6381,113 @@ mod tests {
             assert_eq!(precondition.message(), "automation not found");
         });
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn git_stage_and_git_commit_return_before_delayed_watcher_finishes() {
+        use std::fs;
+        use std::time::{Duration, SystemTime};
+
+        use lune_domain::projects::Dir;
+        use tokio_stream::StreamExt as _;
+
+        use crate::source_control::{self, StageChange, StageTarget};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fs::canonicalize(temp.path()).unwrap();
+        let run_git = |command: &'static str, flags: &[&'static str], names: &[&str]| {
+            let mut cmd = crate::git::Git::at(&repo, command);
+            cmd.args(flags.iter().copied());
+            let ran = if names.is_empty() {
+                cmd.run(Duration::from_secs(10))
+            } else {
+                cmd.named(names.iter().copied())
+                    .run(Duration::from_secs(10))
+            }
+            .expect("git runs");
+            ran.answer()
+                .unwrap_or_else(|why| panic!("git {command} {flags:?} {names:?} failed: {why}"));
+        };
+        run_git("init", &["-q", "-b", "main"], &[]);
+        run_git("config", &["user.name"], &["Lune"]);
+        run_git("config", &["user.email"], &["lune@example.com"]);
+        fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        run_git("add", &[], &["seed.txt"]);
+        run_git("commit", &["-q", "-m", "init"], &[]);
+
+        let core = core::start(Wakes {
+            git: mpsc::sync_channel(1).0,
+            github: mpsc::sync_channel(1).0,
+            projects: mpsc::sync_channel(1).0,
+        })
+        .unwrap();
+        let (git_refresher, pending) = crate::git::Refresher::stalled();
+        let (layouts, _laid) = mpsc::sync_channel(1);
+        let (flows, _flows) = mpsc::sync_channel(1);
+        let (review_watch, _review_watch) = mpsc::sync_channel(1);
+        let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
+        let bridges = Arc::default();
+        let forwards = Arc::new(crate::forwards::Forwards::new(
+            Arc::clone(&bridges),
+            core.clone(),
+            Arc::default(),
+        ));
+        let host = Host {
+            started: SystemTime::now(),
+            machine: None,
+            folders: crate::transcripts::Folders::default(),
+            core,
+            watchers: Arc::default(),
+            bridges,
+            layouts,
+            flows,
+            review_watch,
+            orchestrators,
+            automations: mpsc::sync_channel(1).0,
+            talk: crate::talk::TalkHandle::disconnected(),
+            listings: Arc::default(),
+            git_refresher,
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            hardware: Arc::default(),
+            cloning: Arc::default(),
+            ack_posts: Arc::default(),
+            forwards,
+            sessions: Arc::default(),
+        };
+
+        let dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            fs::write(repo.join("fast.txt"), "one\n").unwrap();
+            let staged = host
+                .git_stage(Request::new(source_control::stage_request(
+                    None,
+                    &dir,
+                    StageTarget::All,
+                    StageChange::Stage,
+                )))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(staged.files.len(), 1);
+            assert_eq!(pending.recv_nudge(), dir);
+
+            let mut commit_stream = host
+                .git_commit(Request::new(source_control::commit_request(
+                    None,
+                    &dir,
+                    "nudge commit".to_owned(),
+                    false,
+                )))
+                .await
+                .unwrap()
+                .into_inner();
+            let committed = commit_stream.next().await.unwrap().unwrap();
+            assert_ne!(committed.oid, "");
+            assert_eq!(pending.recv_nudge(), dir);
+        });
     }
 }
