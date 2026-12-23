@@ -96,7 +96,8 @@ struct FlowsView: View {
                                             on: FlowControlTarget(entry: entry),
                                             in: luned,
                                             feedback: flowFeedback(
-                                                failureTitle: "Couldn’t update flow")
+                                                failureTitle: FlowControlFeedback
+                                                    .updateFailureTitle)
                                         )
                                     },
                                     onEditHold: {
@@ -108,7 +109,8 @@ struct FlowsView: View {
                                             of: FlowControlTarget(entry: entry),
                                             in: luned,
                                             feedback: flowFeedback(
-                                                failureTitle: "Couldn’t update flow")
+                                                failureTitle: FlowControlFeedback
+                                                    .updateFailureTitle)
                                         )
                                     }
                                 )
@@ -192,7 +194,7 @@ struct FlowsView: View {
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
-            feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
+            feedback: flowFeedback(failureTitle: FlowControlFeedback.updateFailureTitle)
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)

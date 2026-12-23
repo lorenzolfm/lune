@@ -119,7 +119,7 @@ struct ProjectView: View {
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
-            feedback: flowFeedback(failureTitle: "Couldn’t update flow")
+            feedback: flowFeedback(failureTitle: FlowControlFeedback.updateFailureTitle)
         )
         .modifier(
             StartHeldFlowAlert(worktree: $heldStartWorktree) { target, interactive, reason in

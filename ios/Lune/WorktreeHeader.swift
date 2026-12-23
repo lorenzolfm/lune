@@ -11,7 +11,7 @@ enum ProjectFlowAction {
     var failureTitle: String {
         switch self {
         case .start, .startHeld: "Couldn’t start flow"
-        case .control, .editHold, .clearHold: "Couldn’t update flow"
+        case .control, .editHold, .clearHold: FlowControlFeedback.updateFailureTitle
         }
     }
 }
