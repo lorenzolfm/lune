@@ -5546,43 +5546,46 @@ mod tests {
         );
     }
 
+    fn host_with(
+        core: mpsc::SyncSender<super::Command>,
+        automations: mpsc::SyncSender<crate::automations::Command>,
+    ) -> Host {
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let (flows, _flows_rx) = mpsc::sync_channel(1);
+        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
+        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
+        let bridges = Arc::default();
+        let forwards = Arc::new(crate::forwards::Forwards::new(
+            Arc::clone(&bridges),
+            core.clone(),
+            Arc::default(),
+        ));
+        Host {
+            started: SystemTime::now(),
+            machine: None,
+            folders: crate::transcripts::Folders::default(),
+            core,
+            watchers: Arc::default(),
+            bridges,
+            layouts,
+            flows,
+            review_watch,
+            orchestrators,
+            automations,
+            talk: crate::talk::TalkHandle::disconnected(),
+            listings: Arc::default(),
+            git_refresher: crate::git::Refresher::disconnected(),
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            hardware: Arc::default(),
+            cloning: Arc::default(),
+            ack_posts: Arc::default(),
+            forwards,
+            sessions: Arc::default(),
+        }
+    }
+
     #[test]
     fn a_watch_timeout_answers_unchanged_only_after_the_core_parked_it() {
-        let host_with = |core: std::sync::mpsc::SyncSender<super::Command>| {
-            let (layouts, _laid) = mpsc::sync_channel(1);
-            let (flows, _flows) = mpsc::sync_channel(1);
-            let (review_watch, _review_watch) = mpsc::sync_channel(1);
-            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
-            let git_refresher = crate::git::Refresher::disconnected();
-            let bridges = Arc::default();
-            let forwards = Arc::new(crate::forwards::Forwards::new(
-                Arc::clone(&bridges),
-                core.clone(),
-                Arc::default(),
-            ));
-            Host {
-                started: SystemTime::now(),
-                machine: None,
-                folders: crate::transcripts::Folders::default(),
-                core,
-                watchers: Arc::default(),
-                bridges,
-                layouts,
-                flows,
-                review_watch,
-                orchestrators,
-                automations: mpsc::sync_channel(1).0,
-                talk: crate::talk::TalkHandle::disconnected(),
-                listings: Arc::default(),
-                git_refresher,
-                ask_sessions: Arc::new(SessionModes::in_memory()),
-                hardware: Arc::default(),
-                cloning: Arc::default(),
-                ack_posts: Arc::default(),
-                forwards,
-                sessions: Arc::default(),
-            }
-        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5596,6 +5599,7 @@ mod tests {
                     projects: wake(),
                 })
                 .unwrap(),
+                mpsc::sync_channel(1).0,
             );
             let first = host
                 .watch_changes(Request::new(WatchChangesRequest {
@@ -5650,7 +5654,7 @@ mod tests {
             assert_eq!(unspecified_standing.code(), Code::InvalidArgument);
 
             let (wedged_tx, _wedged_rx) = mpsc::sync_channel(3);
-            let wedged = host_with(wedged_tx);
+            let wedged = host_with(wedged_tx, mpsc::sync_channel(1).0);
             let asked = Version { pid: 1, seq: 0 };
             let asked_local = LocalVersion { pid: 1, seq: 0 };
 
@@ -5998,41 +6002,8 @@ mod tests {
             self, AnswerRequest, CloneRepositoryRequest, ControlFlowRequest, ListFlowsRequest,
             MakeWorktreeRequest, On, PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
         };
-        use crate::asks::SessionModes;
 
-        let (core, _core_rx) = mpsc::sync_channel(1);
-        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
-        let (flows, _flows_rx) = mpsc::sync_channel(1);
-        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
-        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
-        let bridges = Arc::default();
-        let forwards = Arc::new(crate::forwards::Forwards::new(
-            Arc::clone(&bridges),
-            core.clone(),
-            Arc::default(),
-        ));
-        let host = Host {
-            started: SystemTime::now(),
-            machine: None,
-            folders: crate::transcripts::Folders::default(),
-            core,
-            watchers: Arc::default(),
-            bridges,
-            layouts,
-            flows,
-            review_watch,
-            orchestrators,
-            automations: mpsc::sync_channel(1).0,
-            talk: crate::talk::TalkHandle::disconnected(),
-            listings: Arc::default(),
-            git_refresher: crate::git::Refresher::disconnected(),
-            ask_sessions: Arc::new(SessionModes::in_memory()),
-            hardware: Arc::default(),
-            cloning: Arc::default(),
-            ack_posts: Arc::default(),
-            forwards,
-            sessions: Arc::default(),
-        };
+        let host = host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0);
         let far = || {
             Some(On {
                 destination: "far".to_owned(),
@@ -6178,46 +6149,10 @@ mod tests {
         assert!(PostingAckGuard::try_acquire(&active, key).is_ok());
     }
 
-    fn host_with_automations(automations: mpsc::SyncSender<crate::automations::Command>) -> Host {
-        let (core, _core_rx) = mpsc::sync_channel(1);
-        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
-        let (flows, _flows_rx) = mpsc::sync_channel(1);
-        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
-        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
-        let bridges = Arc::default();
-        let forwards = Arc::new(crate::forwards::Forwards::new(
-            Arc::clone(&bridges),
-            core.clone(),
-            Arc::default(),
-        ));
-        Host {
-            started: SystemTime::now(),
-            machine: None,
-            folders: crate::transcripts::Folders::default(),
-            core,
-            watchers: Arc::default(),
-            bridges,
-            layouts,
-            flows,
-            review_watch,
-            orchestrators,
-            automations,
-            talk: crate::talk::TalkHandle::disconnected(),
-            listings: Arc::default(),
-            git_refresher: crate::git::Refresher::disconnected(),
-            ask_sessions: Arc::new(SessionModes::in_memory()),
-            hardware: Arc::default(),
-            cloning: Arc::default(),
-            ack_posts: Arc::default(),
-            forwards,
-            sessions: Arc::default(),
-        }
-    }
-
     #[test]
     fn ask_automations_returns_actor_reply() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let host = host_with_automations(tx);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
         let responder = std::thread::spawn(move || {
             let command = rx.recv().unwrap();
             match command {
@@ -6244,7 +6179,7 @@ mod tests {
     fn ask_automations_reports_stopped_actor_as_failed_precondition() {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
-        let host = host_with_automations(tx);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -6258,7 +6193,7 @@ mod tests {
     #[test]
     fn ask_automations_maps_domain_errors_to_tonic_statuses() {
         let (tx, rx) = mpsc::sync_channel(2);
-        let host = host_with_automations(tx);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
         let responder = std::thread::spawn(move || {
             match rx.recv().unwrap() {
                 crate::automations::Command::Remove { target, answer } => {
