@@ -5179,6 +5179,13 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn free_agent(&self, on: &Machine, worktree: WorktreeId) -> Option<WorktreeAgent> {
+        self.worktree_agents(on, worktree)
+            .into_iter()
+            .find(|agent| agent.send_warning().is_none())
+    }
+
+    #[must_use]
     pub fn status_bar(
         &self,
         target: &RightTarget,

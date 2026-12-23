@@ -80,7 +80,7 @@ pub fn commit(
             println!("{} {}", short_sha(&committed.oid), committed.summary);
             ExitCode::SUCCESS
         }
-        Err(why) => failed(&why),
+        Err(why) => failed(&why.to_string()),
     }
 }
 

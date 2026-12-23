@@ -25,7 +25,7 @@ use crate::api::{
 use crate::git;
 pub use crate::git::{
     Committed, Divergence, FileState, ManualPush, Operation, PushOutcome, StageChange, StagePaths,
-    StageTarget, WorktreeFile, WorktreeStatus,
+    StageTarget, Uncommitted, WorktreeFile, WorktreeStatus,
 };
 use crate::github::{self, RepositoryName};
 use crate::headless::{self, AnswerWith, NonEmpty, OneAnswer};
@@ -244,6 +244,17 @@ impl Committed {
             oid: GitOid::parse(&api.oid)?,
             summary: api.summary,
         })
+    }
+}
+
+impl Uncommitted {
+    #[must_use]
+    pub fn of(why: String, code: Code) -> Self {
+        if code == Code::Aborted {
+            Uncommitted::Rejected(why)
+        } else {
+            Uncommitted::Other(why)
+        }
     }
 }
 
@@ -990,7 +1001,45 @@ mod tests {
         std::fs::write(work.join("c.txt"), "three\n").expect("write c");
         staging(&dir, "c.txt", StageChange::Stage);
         let err = git::commit_changes(&dir, "Should fail hook", false).expect_err("hook must fail");
-        assert!(err.contains("hook lint failure"), "unexpected error: {err}");
+        assert!(
+            matches!(&err, Uncommitted::Rejected(why) if why.contains("hook lint failure")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_commit_is_rejected_by_its_hook_alone_whatever_the_hook_says() {
+        let (_root, dir, _bare) = init_repo_with_remote();
+        let work = dir.as_path();
+        run_git(work, "config", &["core.hooksPath", ".git/hooks"], &[]);
+        let hook = work.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().expect("a parent")).expect("hooks dir");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho ran >>.git/hook-ran\necho 'nothing to commit'\nexit 1\n",
+        )
+        .expect("write hook");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        std::fs::write(work.join("c.txt"), "three\n").expect("write c");
+        let tried = |amend| git::commit_changes(&dir, "Try", amend).expect_err("no commit is made");
+
+        let unstaged = tried(false);
+        assert!(
+            matches!(&unstaged, Uncommitted::Other(why) if why.contains("nothing is staged")),
+            "{unstaged:?}"
+        );
+        assert!(
+            !work.join(".git/hook-ran").exists(),
+            "no hook runs with nothing staged"
+        );
+        let amended = tried(true);
+        assert!(matches!(amended, Uncommitted::Rejected(_)), "{amended:?}");
+        staging(&dir, "c.txt", StageChange::Stage);
+        let staged = tried(false);
+        assert!(matches!(staged, Uncommitted::Rejected(_)), "{staged:?}");
     }
 
     #[test]
@@ -1009,7 +1058,10 @@ mod tests {
             assert_eq!(status.in_progress, Some(expected));
             let commit_err =
                 git::commit_changes(&dir, "blocked", false).expect_err("commit blocked");
-            assert!(commit_err.contains(&expected.to_string()), "{commit_err}");
+            assert!(
+                matches!(&commit_err, Uncommitted::Other(why) if why.contains(&expected.to_string())),
+                "{commit_err:?}"
+            );
             let push_err = push(&dir).expect_err("push blocked");
             assert!(push_err.contains(&expected.to_string()), "{push_err}");
             std::fs::remove_file(&path).expect("remove marker");
@@ -1201,7 +1253,9 @@ mod tests {
         }
         std::fs::write(work.join("c.txt"), "three\n").expect("write");
         stage_all(&dir);
-        let why = git::commit_changes(&dir, "fails", false).expect_err("the hook fails");
+        let why = git::commit_changes(&dir, "fails", false)
+            .expect_err("the hook fails")
+            .to_string();
         assert!(why.ends_with("the cause"), "{why}");
         assert!(why.len() < 5 * 1024, "{} bytes", why.len());
     }
