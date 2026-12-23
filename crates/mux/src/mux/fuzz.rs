@@ -115,7 +115,6 @@ enum Op {
     CloseTerminal,
     Lost,
     SizeTerminal,
-    TagTerminal,
     Titled,
     Looked,
     ProgramStatuses,
@@ -150,7 +149,6 @@ const OP_WEIGHTS: &[Op] = &[
     Op::Lost,
     Op::SizeTerminal,
     Op::SizeTerminal,
-    Op::TagTerminal,
     Op::Titled,
     Op::Looked,
     Op::ProgramStatuses,
@@ -731,24 +729,6 @@ impl Harness {
         }
     }
 
-    fn op_tag_terminal(&mut self, rng: &mut Rng) {
-        let key = self.pick_terminal_key(rng);
-        let tag = fuzz_tag(rng);
-        let result = self.mux.tag_terminal(key, tag.clone());
-        if self.ended.is_none()
-            && let Some(OracleSlot::Placed(placed)) = self.slots.get_mut(&key.id)
-            && placed.key == key
-        {
-            result.expect("placed terminal tags");
-            placed.tag = tag;
-        } else {
-            assert_eq!(
-                result.expect_err("unplaced terminal refuses tag").code(),
-                Code::NotFound
-            );
-        }
-    }
-
     fn op_titled(&mut self, rng: &mut Rng) {
         let id = self.pick_terminal_id(rng);
         let update = match rng.next_usize(3) {
@@ -1255,7 +1235,6 @@ impl Harness {
             Op::CloseTerminal => self.op_close_terminal(rng),
             Op::Lost => self.op_lost(rng),
             Op::SizeTerminal => self.op_size_terminal(rng),
-            Op::TagTerminal => self.op_tag_terminal(rng),
             Op::Titled => self.op_titled(rng),
             Op::Looked => self.op_looked(rng),
             Op::ProgramStatuses => self.op_program_statuses(rng),
@@ -1284,7 +1263,6 @@ fn op_name(op: Op) -> &'static str {
         Op::CloseTerminal => "CloseTerminal",
         Op::Lost => "Lost",
         Op::SizeTerminal => "SizeTerminal",
-        Op::TagTerminal => "TagTerminal",
         Op::Titled => "Titled",
         Op::Looked => "Looked",
         Op::ProgramStatuses => "ProgramStatuses",
