@@ -194,4 +194,40 @@ struct OfflineRecoveryTests {
         #expect(unreached.pickerTitle == "box · Offline")
         #expect(unreached.reached.pickerSymbol == "wifi.exclamationmark")
     }
+
+    @Test func anIdleComposerOnlyDraftsUntilItsMachineIsReached() {
+        for away in [reach("mac", reached: .reaching), reach("mac", reached: offline), nil] {
+            #expect(ComposerAccess(busy: false, reach: away) == .draftOnly)
+        }
+        #expect(ComposerAccess(busy: false, reach: reach("mac")) == .full)
+    }
+
+    @Test func aBusyComposerIsLockedWhateverItsMachineReach() {
+        let reaches = [
+            reach("mac"), reach("mac", reached: .reaching), reach("mac", reached: offline), nil,
+        ]
+        for reach in reaches {
+            #expect(ComposerAccess(busy: true, reach: reach) == .locked)
+        }
+    }
+
+    @Test func draftingKeepsDictationButNotSending() {
+        #expect(ComposerAccess.full.canSend && ComposerAccess.full.canDictate)
+        #expect(!ComposerAccess.draftOnly.canSend && ComposerAccess.draftOnly.canDictate)
+        #expect(!ComposerAccess.locked.canSend && !ComposerAccess.locked.canDictate)
+    }
+
+    @Test func aChatDoesNotSendToAMachineThatIsNotReached() async throws {
+        let away = emptyMachine("mac", reached: offline)
+        try await withLuned(watching: "mac", machines: [away]) { luned in
+            let thread = ChatThread(machine: "mac", harness: .claudeCode)
+            thread.outbox.typed = "ship the fix"
+
+            thread.send(using: luned, announcements: AnnouncementBus(deliver: { _ in }))
+
+            #expect(!thread.busy)
+            #expect(thread.outbox.typed == "ship the fix")
+            #expect(thread.outbox.outgoing == .typing)
+        }
+    }
 }

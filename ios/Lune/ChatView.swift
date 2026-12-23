@@ -171,7 +171,7 @@ private struct ChatTranscript: View {
                         ChatExchange(
                             turn: turn,
                             harness: thread.harness,
-                            retry: thread.busy ? nil : { retry(turn) },
+                            retry: access.canSend ? { retry(turn) } : nil,
                             edit: thread.busy ? nil : { edit(turn.words) }
                         )
                     }
@@ -229,8 +229,10 @@ private struct ChatTranscript: View {
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: thread.outbox, dictation: dictation,
-                prompt: "Message \(thread.harness.title)", enabled: !thread.busy, typing: $typing,
+                prompt: "Message \(thread.harness.title)",
+                access: access, typing: $typing,
                 send: {
+                    guard access.canSend else { return }
                     dictation.stop()
                     dictation.clearNotice()
                     if GCKeyboard.coalesced == nil { typing = false }
@@ -261,8 +263,10 @@ private struct ChatTranscript: View {
         }
     }
 
-    private var activeMachine: MachineReach? {
-        machines.first { $0.name == thread.machine }
+    private var activeMachine: MachineReach? { machines.first { $0.name == thread.machine } }
+
+    private var access: ComposerAccess {
+        ComposerAccess(busy: thread.busy, reach: activeMachine)
     }
 
     private var switchAction: HostSwitchAction? {
@@ -286,6 +290,7 @@ private struct ChatTranscript: View {
     }
 
     private func retry(_ turn: AskTurn) {
+        guard access.canSend else { return }
         dictation.stop()
         dictation.clearNotice()
         if GCKeyboard.coalesced == nil { typing = false }
