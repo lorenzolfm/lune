@@ -7,6 +7,7 @@ struct WorkView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @State private var listing: Listing?
+    @State private var filteredWork: FilteredWork?
     @State private var request = Request.idle
     @State private var tackling: Marked?
     @State private var searchText = ""
@@ -25,8 +26,8 @@ struct WorkView: View {
     }
 
     private var searchAnnouncement: Spoken? {
-        guard let listing, listing.hasSelectableItems else { return nil }
-        return listing.filtered(by: searchText)?.searchSpoken
+        guard hasSelectableItems else { return nil }
+        return filteredWork?.searchSpoken
     }
 
     var body: some View {
@@ -71,6 +72,13 @@ struct WorkView: View {
                 settles: AnnouncementBus.busySettle
             )
             .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle)
+            .onChange(of: searchText) { _, next in
+                if let listing, listing.hasSelectableItems {
+                    filteredWork = listing.filtered(by: next)
+                } else {
+                    filteredWork = nil
+                }
+            }
             .refreshable { await load() }
             .task { await load() }
     }
@@ -88,19 +96,19 @@ struct WorkView: View {
                     Section {
                         emptyState(for: current.listed)
                     }
-                } else if let filtered = current.filtered(by: searchText) {
+                } else if let filtered = filteredWork {
                     if case .filtered(let query) = filtered.mode, !filtered.hasMatches {
                         Section {
                             ContentUnavailableView.search(text: query)
                         }
                     } else {
                         issuesSection(
-                            filtered.issues,
+                            filtered.preparedIssues,
                             isFiltering: filtered.isFiltering,
                             current: current
                         )
                         pullsSection(
-                            filtered.pulls,
+                            filtered.preparedPulls,
                             morePulls: filtered.morePulls,
                             isFiltering: filtered.isFiltering,
                             current: current
@@ -139,21 +147,21 @@ struct WorkView: View {
     }
 
     private func issuesSection(
-        _ open: Issues,
+        _ open: PreparedIssues,
         isFiltering: Bool,
         current: Listing
     ) -> some View {
         Section("Issues") {
             switch open {
             case .open(let shown, let more):
-                ForEach(shown, id: \.number) { issue in
+                ForEach(shown, id: \.rawID) { item in
                     Marking(
-                        label: issue.number.label(),
-                        title: issue.title,
+                        label: item.label,
+                        title: item.issue.title,
                         subtitle: nil,
-                        badges: issue.badges,
-                        isMarked: current.isSelected(issue: issue.number),
-                        toggle: { _ = listing?.toggle(issue: issue.number) }
+                        badges: item.badges,
+                        isMarked: current.isSelected(issueID: item.rawID),
+                        toggle: { _ = listing?.toggle(issueID: item.rawID) }
                     )
                 }
                 if shown.isEmpty {
@@ -176,21 +184,20 @@ struct WorkView: View {
     }
 
     private func pullsSection(
-        _ shownPulls: [LunePhone.Pull],
+        _ shownPulls: [PreparedPull],
         morePulls: Bool,
         isFiltering: Bool,
         current: Listing
     ) -> some View {
         Section("Pull requests") {
-            ForEach(shownPulls, id: \.number) { pull in
-                let author = pull.author.map { " by \($0)" } ?? ""
+            ForEach(shownPulls, id: \.rawID) { item in
                 Marking(
-                    label: pull.number.label(),
-                    title: pull.title,
-                    subtitle: "\(pull.branch)\(author)",
-                    badges: pull.badges,
-                    isMarked: current.isSelected(pull: pull.number),
-                    toggle: { _ = listing?.toggle(pull: pull.number) }
+                    label: item.label,
+                    title: item.pull.title,
+                    subtitle: item.subtitle,
+                    badges: item.badges,
+                    isMarked: current.isSelected(pullID: item.rawID),
+                    toggle: { _ = listing?.toggle(pullID: item.rawID) }
                 )
             }
             if shownPulls.isEmpty {
@@ -222,6 +229,9 @@ struct WorkView: View {
             listing = updated
             if !updated.hasSelectableItems {
                 searchText = ""
+                filteredWork = nil
+            } else {
+                filteredWork = updated.filtered(by: searchText)
             }
             request = .idle
         } catch {
@@ -326,73 +336,5 @@ private struct Marking: View {
         .accessibilitySelected(isMarked)
         .foregroundStyle(.primary)
         .sensoryFeedback(.selection, trigger: isMarked)
-    }
-}
-
-private struct BadgeWrapLayout: Layout {
-    let spacing: CGFloat
-
-    init(spacing: CGFloat) {
-        precondition(spacing >= 0, "badge wrap spacing must be non-negative")
-        self.spacing = spacing
-    }
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) -> CGSize {
-        let arranged = arrange(subviews: subviews, proposedWidth: proposal.width)
-        assert(arranged.size.width >= 0, "badge wrap width must be non-negative")
-        assert(arranged.size.height >= 0, "badge wrap height must be non-negative")
-        return arranged.size
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) {
-        let arranged = arrange(subviews: subviews, proposedWidth: bounds.width)
-        assert(arranged.frames.count == subviews.count, "every badge must receive a frame")
-        for (subview, frame) in zip(subviews, arranged.frames) {
-            subview.place(
-                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
-                proposal: ProposedViewSize(frame.size)
-            )
-        }
-    }
-
-    private func arrange(
-        subviews: Subviews,
-        proposedWidth: CGFloat?
-    ) -> (frames: [CGRect], size: CGSize) {
-        let maxWidth = proposedWidth ?? .infinity
-        let itemProposal = ProposedViewSize(width: proposedWidth, height: nil)
-        var frames: [CGRect] = []
-        frames.reserveCapacity(subviews.count)
-        var lineWidth: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var totalHeight: CGFloat = 0
-        var maxLineWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(itemProposal)
-            if lineWidth > 0, lineWidth + spacing + size.width > maxWidth {
-                totalHeight += lineHeight + spacing
-                maxLineWidth = max(maxLineWidth, lineWidth)
-                lineWidth = 0
-                lineHeight = 0
-            }
-            let originX = lineWidth == 0 ? 0 : lineWidth + spacing
-            frames.append(CGRect(origin: CGPoint(x: originX, y: totalHeight), size: size))
-            lineWidth = originX + size.width
-            lineHeight = max(lineHeight, size.height)
-        }
-        maxLineWidth = max(maxLineWidth, lineWidth)
-        totalHeight += lineHeight
-        let width = proposedWidth.map { min(maxLineWidth, $0) } ?? maxLineWidth
-        return (frames, CGSize(width: max(0, width), height: max(0, totalHeight)))
     }
 }

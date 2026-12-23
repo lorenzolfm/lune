@@ -3,8 +3,13 @@ import Testing
 
 @testable import Lune
 
-private nonisolated final class FakeIssueNumber: IssueNumber, @unchecked Sendable {
+nonisolated final class FakeIssueNumber: IssueNumber, @unchecked Sendable {
     private let value: UInt32
+    private let rawCallCount = LockedBox<Int>(0)
+    private let labelCallCount = LockedBox<Int>(0)
+
+    var rawCalls: Int { rawCallCount.withLock { $0 } }
+    var labelCalls: Int { labelCallCount.withLock { $0 } }
 
     init(_ value: UInt32) {
         self.value = value
@@ -16,13 +21,24 @@ private nonisolated final class FakeIssueNumber: IssueNumber, @unchecked Sendabl
         super.init(unsafeFromHandle: handle)
     }
 
-    override func raw() -> UInt32 { value }
+    override func raw() -> UInt32 {
+        rawCallCount.withLock { $0 += 1 }
+        return value
+    }
 
-    override func label() -> String { "#\(value)" }
+    override func label() -> String {
+        labelCallCount.withLock { $0 += 1 }
+        return "#\(value)"
+    }
 }
 
-private nonisolated final class FakePullNumber: PullNumber, @unchecked Sendable {
+nonisolated final class FakePullNumber: PullNumber, @unchecked Sendable {
     private let value: UInt32
+    private let rawCallCount = LockedBox<Int>(0)
+    private let labelCallCount = LockedBox<Int>(0)
+
+    var rawCalls: Int { rawCallCount.withLock { $0 } }
+    var labelCalls: Int { labelCallCount.withLock { $0 } }
 
     init(_ value: UInt32) {
         self.value = value
@@ -34,9 +50,15 @@ private nonisolated final class FakePullNumber: PullNumber, @unchecked Sendable 
         super.init(unsafeFromHandle: handle)
     }
 
-    override func raw() -> UInt32 { value }
+    override func raw() -> UInt32 {
+        rawCallCount.withLock { $0 += 1 }
+        return value
+    }
 
-    override func label() -> String { "!\(value)" }
+    override func label() -> String {
+        labelCallCount.withLock { $0 += 1 }
+        return "!\(value)"
+    }
 }
 
 @MainActor
