@@ -1,6 +1,68 @@
+import LunePhone
 import SwiftUI
 
+enum WorkBadgeTone {
+    case conflict
+    case draft
+    case label
+
+    var foreground: Color {
+        switch self {
+        case .conflict: Palette.red
+        case .draft: Palette.yellow
+        case .label: Palette.textOnLifted
+        }
+    }
+
+    var background: Color {
+        switch self {
+        case .conflict: Palette.red.opacity(0.16)
+        case .draft: Palette.yellow.opacity(0.16)
+        case .label: Palette.lifted
+        }
+    }
+}
+
+struct WorkBadge: Identifiable {
+    let id: String
+    let text: String
+    let tone: WorkBadgeTone
+}
+
+extension Issue {
+    var badges: [WorkBadge] {
+        labels.enumerated().map { index, label in
+            WorkBadge(id: "label-\(index)-\(label)", text: label, tone: .label)
+        }
+    }
+}
+
+extension LunePhone.Pull {
+    var badges: [WorkBadge] {
+        var result: [WorkBadge] = []
+        if mergeability == .conflicting {
+            result.append(WorkBadge(id: "conflict", text: "conflicts", tone: .conflict))
+        }
+        if draft {
+            result.append(WorkBadge(id: "draft", text: "draft", tone: .draft))
+        }
+        return result
+    }
+}
+
 struct BadgeWrapLayout: Layout {
+    struct Arrangement {
+        let proposedWidth: CGFloat?
+        let frames: [CGRect]
+        let size: CGSize
+
+        func fits(count: Int, width: CGFloat?) -> Bool {
+            frames.count == count && (proposedWidth == width || size.width == width)
+        }
+    }
+
+    typealias Cache = Arrangement?
+
     let spacing: CGFloat
 
     init(spacing: CGFloat) {
@@ -8,12 +70,26 @@ struct BadgeWrapLayout: Layout {
         self.spacing = spacing
     }
 
+    func makeCache(subviews: Subviews) -> Cache {
+        nil
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache = nil
+    }
+
     func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) -> CGSize {
-        let arranged = arrange(subviews: subviews, proposedWidth: proposal.width)
+        let arranged = arranged(
+            count: subviews.count,
+            proposedWidth: proposal.width,
+            cache: &cache
+        ) { index, itemProposal in
+            subviews[index].sizeThatFits(itemProposal)
+        }
         assert(arranged.size.width >= 0, "badge wrap width must be non-negative")
         assert(arranged.size.height >= 0, "badge wrap height must be non-negative")
         return arranged.size
@@ -23,9 +99,15 @@ struct BadgeWrapLayout: Layout {
         in bounds: CGRect,
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) {
-        let arranged = arrange(subviews: subviews, proposedWidth: bounds.width)
+        let arranged = arranged(
+            count: subviews.count,
+            proposedWidth: bounds.width,
+            cache: &cache
+        ) { index, itemProposal in
+            subviews[index].sizeThatFits(itemProposal)
+        }
         assert(arranged.frames.count == subviews.count, "every badge must receive a frame")
         for (subview, frame) in zip(subviews, arranged.frames) {
             subview.place(
@@ -35,21 +117,36 @@ struct BadgeWrapLayout: Layout {
         }
     }
 
+    func arranged(
+        count: Int,
+        proposedWidth: CGFloat?,
+        cache: inout Cache,
+        measure: (Int, ProposedViewSize) -> CGSize
+    ) -> Arrangement {
+        if let cache, cache.fits(count: count, width: proposedWidth) {
+            return cache
+        }
+        let result = arrange(count: count, proposedWidth: proposedWidth, measure: measure)
+        cache = result
+        return result
+    }
+
     private func arrange(
-        subviews: Subviews,
-        proposedWidth: CGFloat?
-    ) -> (frames: [CGRect], size: CGSize) {
+        count: Int,
+        proposedWidth: CGFloat?,
+        measure: (Int, ProposedViewSize) -> CGSize
+    ) -> Arrangement {
         let maxWidth = proposedWidth ?? .infinity
         let itemProposal = ProposedViewSize(width: proposedWidth, height: nil)
         var frames: [CGRect] = []
-        frames.reserveCapacity(subviews.count)
+        frames.reserveCapacity(count)
         var lineWidth: CGFloat = 0
         var lineHeight: CGFloat = 0
         var totalHeight: CGFloat = 0
         var maxLineWidth: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(itemProposal)
+        for index in 0..<count {
+            let size = measure(index, itemProposal)
             if lineWidth > 0, lineWidth + spacing + size.width > maxWidth {
                 totalHeight += lineHeight + spacing
                 maxLineWidth = max(maxLineWidth, lineWidth)
@@ -64,6 +161,10 @@ struct BadgeWrapLayout: Layout {
         maxLineWidth = max(maxLineWidth, lineWidth)
         totalHeight += lineHeight
         let width = proposedWidth.map { min(maxLineWidth, $0) } ?? maxLineWidth
-        return (frames, CGSize(width: max(0, width), height: max(0, totalHeight)))
+        return Arrangement(
+            proposedWidth: proposedWidth,
+            frames: frames,
+            size: CGSize(width: max(0, width), height: max(0, totalHeight))
+        )
     }
 }

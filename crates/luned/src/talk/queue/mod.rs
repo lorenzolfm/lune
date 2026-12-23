@@ -54,9 +54,9 @@ pub struct OvernightQueueSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AddOutcome {
-    pub added: Vec<GitHubIssuePage>,
-    pub skipped: Vec<GitHubIssuePage>,
+struct AddOutcome {
+    added: Vec<GitHubIssuePage>,
+    skipped: Vec<GitHubIssuePage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,7 +316,7 @@ fn add_in(
     })
 }
 
-pub fn add_orders(repo: &str, numbers: &[NonZeroU32]) -> Result<AddOutcome, String> {
+fn add_orders(repo: &str, numbers: &[NonZeroU32]) -> Result<AddOutcome, String> {
     if numbers.is_empty() || numbers.len() > ORDERS_MAX {
         return Err(format!("supply 1..={ORDERS_MAX} issue numbers"));
     }

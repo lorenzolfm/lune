@@ -9,7 +9,6 @@ struct WorkView: View {
     @State private var listing: Listing?
     @State private var request = Request.idle
     @State private var tackling: Marked?
-    @State private var searchText = ""
 
     private enum Request {
         case idle
@@ -33,8 +32,12 @@ struct WorkView: View {
     }
 
     private var searchAnnouncement: Spoken? {
-        guard let listing, listing.hasSelectableItems else { return nil }
-        return listing.filtered(by: searchText)?.searchSpoken
+        guard hasSelectableItems else { return nil }
+        return listing?.shown?.searchSpoken
+    }
+
+    private var searchText: Binding<String> {
+        Binding(get: { listing?.query ?? "" }, set: { listing?.query = $0 })
     }
 
     var body: some View {
@@ -43,7 +46,7 @@ struct WorkView: View {
             .navigationBarTitleDisplayMode(.inline)
             .searchableWhen(
                 hasSelectableItems,
-                text: $searchText,
+                text: searchText,
                 prompt: "Filter issues and pull requests"
             )
             .toolbar {
@@ -120,7 +123,7 @@ struct WorkView: View {
                     Section {
                         emptyState(for: current.listed)
                     }
-                } else if let filtered = current.filtered(by: searchText) {
+                } else if let filtered = current.shown {
                     if case .filtered(let query) = filtered.mode, !filtered.hasMatches {
                         Section {
                             ContentUnavailableView.search(text: query)
@@ -171,21 +174,21 @@ struct WorkView: View {
     }
 
     private func issuesSection(
-        _ open: Issues,
+        _ open: PreparedIssues,
         isFiltering: Bool,
         current: Listing
     ) -> some View {
         Section("Issues") {
             switch open {
             case .open(let shown, let more):
-                ForEach(shown, id: \.number) { issue in
+                ForEach(shown, id: \.rawID) { item in
                     Marking(
-                        label: issue.number.label(),
-                        title: issue.title,
+                        label: item.label,
+                        title: item.issue.title,
                         subtitle: nil,
-                        badges: issue.badges,
-                        isMarked: current.isSelected(issue: issue.number),
-                        toggle: { _ = listing?.toggle(issue: issue.number) }
+                        badges: item.badges,
+                        isMarked: current.isSelected(issueID: item.rawID),
+                        toggle: { _ = listing?.toggle(issueID: item.rawID) }
                     )
                 }
                 if shown.isEmpty {
@@ -208,21 +211,20 @@ struct WorkView: View {
     }
 
     private func pullsSection(
-        _ shownPulls: [LunePhone.Pull],
+        _ shownPulls: [PreparedPull],
         morePulls: Bool,
         isFiltering: Bool,
         current: Listing
     ) -> some View {
         Section("Pull requests") {
-            ForEach(shownPulls, id: \.number) { pull in
-                let author = pull.author.map { " by \($0)" } ?? ""
+            ForEach(shownPulls, id: \.rawID) { item in
                 Marking(
-                    label: pull.number.label(),
-                    title: pull.title,
-                    subtitle: "\(pull.branch)\(author)",
-                    badges: pull.badges,
-                    isMarked: current.isSelected(pull: pull.number),
-                    toggle: { _ = listing?.toggle(pull: pull.number) }
+                    label: item.label,
+                    title: item.pull.title,
+                    subtitle: item.subtitle,
+                    badges: item.badges,
+                    isMarked: current.isSelected(pullID: item.rawID),
+                    toggle: { _ = listing?.toggle(pullID: item.rawID) }
                 )
             }
             if shownPulls.isEmpty {
@@ -250,11 +252,7 @@ struct WorkView: View {
                 request = .idle
                 return
             }
-            let updated = Listing(listed, keeping: listing)
-            listing = updated
-            if !updated.hasSelectableItems {
-                searchText = ""
-            }
+            listing = Listing(listed, keeping: listing)
             request = .idle
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else {

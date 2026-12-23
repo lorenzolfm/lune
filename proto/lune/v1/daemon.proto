@@ -83,7 +83,9 @@ service Daemon {
   rpc ListNeeds(ListNeedsRequest) returns (ListNeedsResponse);
   rpc TalkBrief(TalkBriefRequest) returns (TalkBriefResponse);
   rpc ListOvernightQueue(ListOvernightQueueRequest) returns (ListOvernightQueueResponse);
-  rpc AddOvernightQueue(AddOvernightQueueRequest) returns (AddOvernightQueueResponse);
+  rpc AddOvernightQueue(AddOvernightQueueRequest) returns (AddOvernightQueueResponse) {
+    option deprecated = true;
+  }
   rpc RemoveOvernightQueue(RemoveOvernightQueueRequest) returns (RemoveOvernightQueueResponse);
   rpc PruneOvernightQueue(PruneOvernightQueueRequest) returns (PruneOvernightQueueResponse);
   rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
@@ -2663,15 +2665,13 @@ message ListOvernightQueueResponse {
 }
 
 message AddOvernightQueueRequest {
-  On on = 1;
-  string repo = 2;
-  repeated uint32 issues = 3;
+  reserved 1 to 3;
+  reserved "on", "repo", "issues";
 }
 
 message AddOvernightQueueResponse {
-  repeated string added = 1;
-  repeated string skipped = 2;
-  ListOvernightQueueResponse queue = 3;
+  reserved 1 to 3;
+  reserved "added", "skipped", "queue";
 }
 
 message RemoveOvernightQueueRequest {

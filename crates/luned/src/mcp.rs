@@ -577,11 +577,6 @@ pub fn load_from(path: &Path) -> LoadedMcp {
     }
 }
 
-pub fn load_strict(path: &Path) -> Result<LoadedMcp, String> {
-    let table = load_raw_toml(path)?;
-    Ok(parse_table(&table))
-}
-
 fn parse_harness_set(keys: &[String], context: &str) -> Result<HarnessSet, String> {
     if keys.len() > HARNESS_LIST_MAX {
         return Err(format!("{context}: exceeds {HARNESS_LIST_MAX} entries"));
