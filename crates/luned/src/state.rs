@@ -73,6 +73,18 @@ const fn is_single_file_name_prefix(prefix: &str) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteDurability {
+    Durable,
+    Ephemeral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParentDirPolicy {
+    Private0700,
+    Standard,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PrivateFileError {
     Changed(String),
@@ -163,23 +175,24 @@ enum OpenDirError {
     Io(rustix::io::Errno),
 }
 
-fn open_private_dir(dir: &Path, our_uid: u32) -> Result<OwnedFd, OpenDirError> {
+fn open_dir(dir: &Path, policy: ParentDirPolicy, our_uid: u32) -> Result<OwnedFd, OpenDirError> {
     assert!(!dir.as_os_str().is_empty());
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match rustix::fs::open(dir, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Err(OpenDirError::NotFound),
-        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)
+            if policy == ParentDirPolicy::Private0700 =>
+        {
             return Err(OpenDirError::NotPrivate);
         }
         Err(error) => return Err(OpenDirError::Io(error)),
     };
     let stat = rustix::fs::fstat(&fd).map_err(OpenDirError::Io)?;
     assert_eq!(FileType::from_raw_mode(stat.st_mode), FileType::Directory);
-    if stat.st_uid != our_uid {
-        return Err(OpenDirError::NotPrivate);
-    }
-    if stat.st_mode & 0o077 != 0 {
+    if policy == ParentDirPolicy::Private0700
+        && (stat.st_uid != our_uid || stat.st_mode & 0o077 != 0)
+    {
         return Err(OpenDirError::NotPrivate);
     }
     Ok(fd)
@@ -277,7 +290,7 @@ pub(crate) fn check_unchanged(
     }
     let parts = split_private_path(path, spec.label()).map_err(PrivateFileError::Io)?;
     let our_uid = rustix::process::getuid().as_raw();
-    let dir_fd = match open_private_dir(parts.dir, our_uid) {
+    let dir_fd = match open_dir(parts.dir, ParentDirPolicy::Private0700, our_uid) {
         Ok(fd) => fd,
         Err(OpenDirError::NotFound) => {
             return match written {
@@ -352,9 +365,34 @@ pub(crate) fn check_unchanged(
 }
 
 pub(crate) fn read_private(path: &Path, spec: PrivateFileSpec) -> Result<Option<Vec<u8>>, String> {
+    read_private_with_policy_for_uid(
+        path,
+        spec,
+        ParentDirPolicy::Private0700,
+        rustix::process::getuid().as_raw(),
+    )
+}
+
+pub(crate) fn read_private_in_standard_dir(
+    path: &Path,
+    spec: PrivateFileSpec,
+) -> Result<Option<Vec<u8>>, String> {
+    read_private_with_policy_for_uid(
+        path,
+        spec,
+        ParentDirPolicy::Standard,
+        rustix::process::getuid().as_raw(),
+    )
+}
+
+fn read_private_with_policy_for_uid(
+    path: &Path,
+    spec: PrivateFileSpec,
+    policy: ParentDirPolicy,
+    our_uid: u32,
+) -> Result<Option<Vec<u8>>, String> {
     let parts = split_private_path(path, spec.label())?;
-    let our_uid = rustix::process::getuid().as_raw();
-    let dir_fd = match open_private_dir(parts.dir, our_uid) {
+    let dir_fd = match open_dir(parts.dir, policy, our_uid) {
         Ok(fd) => fd,
         Err(OpenDirError::NotFound) => return Ok(None),
         Err(OpenDirError::NotPrivate) => {
@@ -399,6 +437,31 @@ pub(crate) fn read_private(path: &Path, spec: PrivateFileSpec) -> Result<Option<
 }
 
 pub(crate) fn write_private(path: &Path, payload: &[u8], spec: PrivateFileSpec) -> io::Result<()> {
+    write_private_with_policy(
+        path,
+        payload,
+        spec,
+        ParentDirPolicy::Private0700,
+        WriteDurability::Durable,
+    )
+}
+
+pub(crate) fn write_private_in_standard_dir(
+    path: &Path,
+    payload: &[u8],
+    spec: PrivateFileSpec,
+    durability: WriteDurability,
+) -> io::Result<()> {
+    write_private_with_policy(path, payload, spec, ParentDirPolicy::Standard, durability)
+}
+
+fn write_private_with_policy(
+    path: &Path,
+    payload: &[u8],
+    spec: PrivateFileSpec,
+    policy: ParentDirPolicy,
+    durability: WriteDurability,
+) -> io::Result<()> {
     let parts = split_private_path(path, spec.label()).map_err(io::Error::other)?;
     if payload.len() > spec.bytes_max() {
         return Err(io::Error::other(format!(
@@ -409,20 +472,27 @@ pub(crate) fn write_private(path: &Path, payload: &[u8], spec: PrivateFileSpec) 
         )));
     }
     assert!(payload.len() <= spec.bytes_max());
-    if let Some(parent) = parts
-        .dir
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    match DirBuilder::new().mode(0o700).create(parts.dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+    match policy {
+        ParentDirPolicy::Private0700 => {
+            if let Some(parent) = parts
+                .dir
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent)?;
+            }
+            match DirBuilder::new().mode(0o700).create(parts.dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        ParentDirPolicy::Standard => {
+            fs::create_dir_all(parts.dir)?;
+        }
     }
     let our_uid = rustix::process::getuid().as_raw();
-    let dir_fd = match open_private_dir(parts.dir, our_uid) {
+    let dir_fd = match open_dir(parts.dir, policy, our_uid) {
         Ok(fd) => fd,
         Err(OpenDirError::NotFound) => return Err(io::Error::from(ErrorKind::NotFound)),
         Err(OpenDirError::NotPrivate) => {
@@ -447,7 +517,10 @@ pub(crate) fn write_private(path: &Path, payload: &[u8], spec: PrivateFileSpec) 
     )
     .map_err(io::Error::from)?;
     let mut file = File::from(tmp_fd);
-    let wrote = file.write_all(payload).and_then(|()| file.sync_all());
+    let wrote = match durability {
+        WriteDurability::Durable => file.write_all(payload).and_then(|()| file.sync_all()),
+        WriteDurability::Ephemeral => file.write_all(payload).and_then(|()| file.flush()),
+    };
     drop(file);
     if let Err(error) = wrote {
         remove_temp_file(&dir_fd, parts.dir, &tmp_name);
@@ -457,7 +530,9 @@ pub(crate) fn write_private(path: &Path, payload: &[u8], spec: PrivateFileSpec) 
         remove_temp_file(&dir_fd, parts.dir, &tmp_name);
         return Err(io::Error::from(error));
     }
-    if let Err(error) = rustix::fs::fsync(&dir_fd) {
+    if durability == WriteDurability::Durable
+        && let Err(error) = rustix::fs::fsync(&dir_fd)
+    {
         log::say(&format!(
             "{}: {}, and so a crash may take back the change kept",
             parts.dir.display(),
@@ -701,5 +776,122 @@ mod tests {
                 "expected panic for ({label:?}, {prefix:?}, {bytes_max})"
             );
         }
+    }
+
+    #[test]
+    fn standard_dir_supports_0755_parent_with_durable_and_ephemeral_0600_writes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let standard_dir = scratch.path().join("state");
+        fs::create_dir(&standard_dir).unwrap();
+        fs::set_permissions(&standard_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let durable_file = standard_dir.join("durable.json");
+        assert_eq!(
+            read_private_in_standard_dir(&durable_file, SPEC).unwrap(),
+            None
+        );
+
+        write_private_in_standard_dir(
+            &durable_file,
+            br#"{"durable":true}"#,
+            SPEC,
+            WriteDurability::Durable,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&standard_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&durable_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            read_private_in_standard_dir(&durable_file, SPEC).unwrap(),
+            Some(br#"{"durable":true}"#.to_vec())
+        );
+
+        let ephemeral_file = standard_dir.join("ephemeral.json");
+        write_private_in_standard_dir(
+            &ephemeral_file,
+            br#"{"ephemeral":true}"#,
+            SPEC,
+            WriteDurability::Ephemeral,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&ephemeral_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            read_private_in_standard_dir(&ephemeral_file, SPEC).unwrap(),
+            Some(br#"{"ephemeral":true}"#.to_vec())
+        );
+    }
+
+    #[test]
+    fn standard_dir_rejects_symlinks_fifos_wrong_owner_wide_modes_and_oversized_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let standard_dir = scratch.path().join("state");
+        fs::create_dir(&standard_dir).unwrap();
+        fs::set_permissions(&standard_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let file = standard_dir.join("data.json");
+        write_private_in_standard_dir(&file, b"kept", SPEC, WriteDurability::Durable).unwrap();
+
+        let wrong_uid = rustix::process::getuid().as_raw().wrapping_add(1);
+        let err =
+            read_private_with_policy_for_uid(&file, SPEC, ParentDirPolicy::Standard, wrong_uid)
+                .unwrap_err();
+        assert!(err.contains("owned by another user"), "{err}");
+
+        let wide_file = standard_dir.join("wide.json");
+        fs::write(&wide_file, b"wide").unwrap();
+        fs::set_permissions(&wide_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_private_in_standard_dir(&wide_file, SPEC).unwrap_err();
+        assert!(err.contains("accessible to other users"), "{err}");
+
+        let oversized = vec![b'x'; SPEC.bytes_max() + 1];
+        let oversized_file = standard_dir.join("oversized.json");
+        fs::write(&oversized_file, &oversized).unwrap();
+        fs::set_permissions(&oversized_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = read_private_in_standard_dir(&oversized_file, SPEC).unwrap_err();
+        assert!(err.contains("exceeds 32 bytes"), "{err}");
+        let err = write_private_in_standard_dir(
+            &oversized_file,
+            &oversized,
+            SPEC,
+            WriteDurability::Durable,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("over 32"), "{err}");
+
+        let link_file = standard_dir.join("link.json");
+        symlink(&file, &link_file).unwrap();
+        let err = read_private_in_standard_dir(&link_file, SPEC).unwrap_err();
+        assert!(err.contains("is not a regular file"), "{err}");
+
+        let link_dir = scratch.path().join("link_dir");
+        symlink(&standard_dir, &link_dir).unwrap();
+        assert!(read_private_in_standard_dir(&link_dir.join("data.json"), SPEC).is_err());
+        assert!(
+            write_private_in_standard_dir(
+                &link_dir.join("data.json"),
+                b"new",
+                SPEC,
+                WriteDurability::Ephemeral,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"kept");
+
+        let fifo = standard_dir.join("pipe.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = read_private_in_standard_dir(&fifo, SPEC).unwrap_err();
+        assert!(err.contains("is not a regular file"), "{err}");
     }
 }

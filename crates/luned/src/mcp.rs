@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use toml::Value;
 
-use crate::config_file::{OwnerPolicy, config_path, read_config_file};
+use crate::config_file::{CONFIG_BYTES_MAX, OwnerPolicy, config_path, read_config_file};
 use crate::log;
+use crate::state::{self, PrivateFileSpec, WriteDurability};
 
 const SERVERS_MAX: usize = 64;
 const PROJECTS_MAX: usize = 128;
@@ -22,8 +23,13 @@ const MAP_ENTRIES_MAX: usize = 64;
 const HARNESS_LIST_MAX: usize = 16;
 const NAME_BYTES_MAX: usize = 128;
 const EXPANDED_VALUE_BYTES_MAX: usize = 16 * 1024;
+const EPHEMERAL_CONFIG_BYTES_MAX: usize = 4 * 1024 * 1024;
 const MCP_DIR: &str = "mcp";
 const PRIVATE_FILE_MODE: u32 = 0o600;
+const EPHEMERAL_FILE_SPEC: PrivateFileSpec =
+    PrivateFileSpec::new("ephemeral mcp config", ".mcp", EPHEMERAL_CONFIG_BYTES_MAX);
+const CONFIG_TOML_SPEC: PrivateFileSpec =
+    PrivateFileSpec::new("mcp config", ".config", CONFIG_BYTES_MAX);
 
 const _: () = assert!(SERVERS_MAX > 0);
 const _: () = assert!(PROJECTS_MAX > 0);
@@ -1796,44 +1802,19 @@ fn write_ephemeral_file(
     let final_path = dir
         .path()
         .join(format!("{harness_prefix}-{launch_id}-{pid}-{seq}.json"));
-    let tmp_path = dir
-        .path()
-        .join(format!(".{harness_prefix}-{launch_id}-{pid}-{seq}.tmp"));
-    write_private_atomic(&tmp_path, &final_path, content.as_bytes(), false).map_err(|error| {
+    state::write_private_in_standard_dir(
+        &final_path,
+        content.as_bytes(),
+        EPHEMERAL_FILE_SPEC,
+        WriteDurability::Ephemeral,
+    )
+    .map_err(|error| {
         format!(
             "could not write ephemeral mcp config {}: {error}",
             final_path.display()
         )
     })?;
     Ok(final_path)
-}
-
-fn write_private_atomic(
-    tmp_path: &Path,
-    final_path: &Path,
-    bytes: &[u8],
-    sync_to_disk: bool,
-) -> io::Result<()> {
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(PRIVATE_FILE_MODE)
-            .open(tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-        if sync_to_disk {
-            file.sync_all()?;
-        }
-        fs::rename(tmp_path, final_path)?;
-        Ok(())
-    })();
-    if let Err(error) = write_res {
-        let _ = fs::remove_file(tmp_path);
-        return Err(error);
-    }
-    Ok(())
 }
 
 pub fn remove_ephemeral_file(path: &Path) {
@@ -1891,16 +1872,15 @@ fn load_raw_toml(path: &Path) -> Result<toml::Table, String> {
 }
 
 fn write_raw_toml(path: &Path, table: &toml::Table) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    }
     let rendered =
         toml::to_string_pretty(table).map_err(|error| format!("could not format toml: {error}"))?;
-    let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
-    write_private_atomic(&tmp, path, rendered.as_bytes(), true)
-        .map_err(|error| format!("could not write {}: {error}", path.display()))
+    state::write_private_in_standard_dir(
+        path,
+        rendered.as_bytes(),
+        CONFIG_TOML_SPEC,
+        WriteDurability::Durable,
+    )
+    .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
 fn ensure_subtable<'a>(
@@ -2417,6 +2397,8 @@ fn parse_codex_transport(table: &toml::Table) -> Option<McpTransport> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     fn server_name(raw: &str) -> ServerName {

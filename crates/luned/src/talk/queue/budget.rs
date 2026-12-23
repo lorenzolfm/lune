@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::QueueLimits;
-use crate::talk::store::{read_private_file, write_private_atomic};
+use crate::state::{self, PrivateFileSpec, WriteDurability};
 use crate::{api, log, program};
 
 const GIB: u64 = 1 << 30;
@@ -20,6 +20,8 @@ pub(super) const PER_BUILD_GIB: u32 = 20;
 const PER_BUILD: u64 = (PER_BUILD_GIB as u64) * GIB;
 const CLAUDE_USAGE_FILE: &str = "claude-usage.json";
 const CLAUDE_USAGE_BYTES_MAX: usize = 64 * 1024;
+const CLAUDE_USAGE_SPEC: PrivateFileSpec =
+    PrivateFileSpec::new("claude usage cache", ".talk", CLAUDE_USAGE_BYTES_MAX);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,11 +100,12 @@ fn write_windows(path: &Path, windows: &[UsageWindow]) -> Result<(), String> {
     let bytes =
         serde_json::to_vec(&CachedClaudeUsage { windows }).map_err(|error| error.to_string())?;
     assert!(bytes.len() <= CLAUDE_USAGE_BYTES_MAX);
-    write_private_atomic(path, &bytes)
+    state::write_private_in_standard_dir(path, &bytes, CLAUDE_USAGE_SPEC, WriteDurability::Durable)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn read_windows(path: &Path) -> Result<Vec<UsageWindow>, String> {
-    let Some(bytes) = read_private_file(path, CLAUDE_USAGE_BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(path, CLAUDE_USAGE_SPEC)? else {
         return Ok(Vec::new());
     };
     let invalid = |why: &str| format!("{}: {why}", path.display());
@@ -483,7 +486,13 @@ mod tests {
             r#"{"windows":[{"label":"5h","used_permille":1001,"resets_at_unix_secs":1}]}"#,
             r#"{"windows":[{"label":"","used_permille":1,"resets_at_unix_secs":1}]}"#,
         ] {
-            write_private_atomic(&path, invalid.as_bytes()).unwrap();
+            state::write_private_in_standard_dir(
+                &path,
+                invalid.as_bytes(),
+                CLAUDE_USAGE_SPEC,
+                WriteDurability::Durable,
+            )
+            .unwrap();
             assert!(read_windows(&path).is_err(), "{invalid}");
         }
         let reset = NOW + Duration::from_hours(2);
