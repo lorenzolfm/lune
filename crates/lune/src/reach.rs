@@ -174,6 +174,49 @@ impl Luned {
         })
     }
 
+    pub fn at_wanted(
+        folder: &Path,
+        on: &Machine,
+        patience: Answer,
+        wanted: &Wanted,
+    ) -> Option<Result<Luned, String>> {
+        if !wanted.still() {
+            return None;
+        }
+        let tasks = luned::tasks::shared();
+        let wait = patience.waits();
+        let reached = tasks.block_on(async {
+            let mut given_up = pin!(wanted.given_up());
+            let mut connect = pin!(tokio::time::timeout(wait, daemon::running(folder)));
+            std::future::poll_fn(|cx| {
+                if given_up.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                if let Poll::Ready(done) = connect.as_mut().poll(cx) {
+                    return Poll::Ready(Some(done));
+                }
+                Poll::Pending
+            })
+            .await
+        })?;
+        let daemon = match reached {
+            Ok(Ok(daemon)) => daemon,
+            Ok(Err(why)) => return Some(Err(why.into())),
+            Err(_) => {
+                return Some(Err(format!(
+                    "luned did not answer in {}s",
+                    wait.as_secs_f32()
+                )));
+            }
+        };
+        Some(Ok(Luned {
+            tasks,
+            daemon,
+            on: on.clone(),
+            patience,
+        }))
+    }
+
     pub fn at_remote_review(
         folder: &Path,
         on: &Machine,
@@ -261,7 +304,8 @@ impl Luned {
         query: String,
         scope: &SessionScope,
         limit: u32,
-    ) -> Result<SessionsPage, String> {
+        wanted: &Wanted,
+    ) -> Option<Result<SessionsPage, String>> {
         let (on, scope) = (self.asked_on(), Some(scope.to_api()));
         if query.trim().is_empty() {
             let request = ListSessionsRequest {
@@ -270,10 +314,12 @@ impl Luned {
                 harness: None,
                 limit,
             };
-            let listed = self.ask(|daemon, patience| async move {
+            let listed = self.ask_wanted(wanted, |daemon, patience| async move {
                 daemon.list_sessions(patience, request).await
             })?;
-            return Ok(SessionsPage::of_api(listed.sessions, listed.truncated));
+            return Some(
+                listed.map(|listed| SessionsPage::of_api(listed.sessions, listed.truncated)),
+            );
         }
         let request = SearchSessionsRequest {
             on,
@@ -282,11 +328,10 @@ impl Luned {
             harness: None,
             limit,
         };
-        let found =
-            self.ask(
-                |daemon, patience| async move { daemon.search_sessions(patience, request).await },
-            )?;
-        Ok(SessionsPage::of_api(found.sessions, found.truncated))
+        let found = self.ask_wanted(wanted, |daemon, patience| async move {
+            daemon.search_sessions(patience, request).await
+        })?;
+        Some(found.map(|found| SessionsPage::of_api(found.sessions, found.truncated)))
     }
 
     pub fn hardware(&mut self) -> Result<Use, String> {
@@ -1140,6 +1185,22 @@ impl Luned {
             .map_err(|unasked| unasked.said(on))
     }
 
+    fn ask_wanted<T, F>(
+        &mut self,
+        wanted: &Wanted,
+        asked: impl FnOnce(Shared, Answer) -> F,
+    ) -> Option<Result<T, String>>
+    where
+        F: Future<Output = Result<T, Unasked>>,
+    {
+        if !wanted.still() {
+            return None;
+        }
+        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
+        self.tasks
+            .block_on(unary_wanted(on, wanted, asked(daemon, patience)))
+    }
+
     fn ask_review<T, F>(
         &mut self,
         asked: impl FnOnce(Shared, Answer) -> F,
@@ -1152,6 +1213,32 @@ impl Luned {
             .block_on(asked(daemon, patience))
             .map_err(|unasked| classify_review_unasked(on, &unasked))
     }
+}
+
+async fn unary_wanted<T, F>(
+    on: Option<&Destination>,
+    wanted: &Wanted,
+    asking: F,
+) -> Option<Result<T, String>>
+where
+    F: Future<Output = Result<T, Unasked>>,
+{
+    if !wanted.still() {
+        return None;
+    }
+    let mut given_up = pin!(wanted.given_up());
+    let mut ask = pin!(asking);
+    let done = std::future::poll_fn(|cx| {
+        if given_up.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(done) = ask.as_mut().poll(cx) {
+            return Poll::Ready(Some(done));
+        }
+        Poll::Pending
+    })
+    .await?;
+    Some(done.map_err(|unasked| unasked.said(on)))
 }
 
 async fn answer_wanted<T, S, F>(
@@ -1893,6 +1980,62 @@ mod tests {
                 Ok(stream)
             }));
         assert_eq!(cancel_beats_ready_and_deadline, None);
+    }
+
+    #[test]
+    fn unary_wanted_cancels_pre_cancelled_and_in_flight_requests_and_drops_future() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let on: Destination = "nixos".parse().unwrap();
+
+        let (cancel, wanted) = luned::program::cancel();
+        cancel.give_up();
+        let polled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&polled);
+        let pre_cancelled = runtime.block_on(unary_wanted(Some(&on), &wanted, async move {
+            seen.store(true, Ordering::SeqCst);
+            Ok::<_, Unasked>(42u32)
+        }));
+        assert_eq!(pre_cancelled, None);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        let (cancel, wanted) = luned::program::cancel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mark_dropped = Arc::clone(&dropped);
+        let in_flight = runtime.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let ask = unary_wanted::<u32, _>(Some(&on), &wanted, async move {
+                let _flag = DropFlag(mark_dropped);
+                let _ = tx.send(());
+                std::future::pending().await
+            });
+            let give_up = async move {
+                let _ = rx.await;
+                cancel.give_up();
+            };
+            let (result, ()) = tokio::join!(ask, give_up);
+            result
+        });
+        assert_eq!(in_flight, None);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let delivered = runtime.block_on(unary_wanted(Some(&on), &Wanted::always(), async {
+            Ok::<_, Unasked>(7u32)
+        }));
+        assert_eq!(delivered, Some(Ok(7)));
     }
 
     #[test]

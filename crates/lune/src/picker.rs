@@ -31,6 +31,7 @@ use luned::files::{
 };
 use luned::links::{self, Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
+use luned::program::{self, Cancel};
 use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
@@ -51,6 +52,7 @@ use crate::flow::FlowStart;
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
 use crate::host::{Event, Events, no_service};
 use crate::issue;
+use crate::jobs::Job;
 use crate::machines::Machine;
 use crate::menu::{
     self, Chain, ChainOffer, ChainTarget, Context, Done, Focus, Hint, MenuId, Origin, PanelSize,
@@ -74,6 +76,8 @@ use crate::worktrees::Folder;
 const TITLE: &str = "lune";
 
 const HISTORY_LIMIT: u32 = 100;
+
+const SESSIONS_DEBOUNCE: Duration = Duration::from_millis(150);
 
 const PREVIEW_DELAY: Duration = Duration::from_millis(200);
 
@@ -724,13 +728,32 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
     }
 }
 
+pub struct SessionsJob {
+    #[expect(
+        dead_code,
+        reason = "held so dropping SessionsJob cancels the in-flight session RPC without blocking"
+    )]
+    cancel: Cancel,
+    #[expect(
+        dead_code,
+        reason = "held to track the active session search background job"
+    )]
+    job: Job,
+}
+
+pub enum Asked {
+    Immediate(Heard),
+    Background,
+    Sessions(SessionsJob),
+}
+
 pub fn ask(
     number: u64,
     ask: Ask,
     projected: &Projected,
     luned: Option<&Path>,
     events: &Events,
-) -> Option<Heard> {
+) -> Asked {
     if matches!(
         ask,
         Ask::Repositories { .. }
@@ -743,13 +766,46 @@ pub fn ask(
             | Ask::FilePreview { .. }
     ) && luned.is_none()
     {
-        return Some(refused_heard(ask, no_service()));
+        return Asked::Immediate(refused_heard(ask, no_service()));
     }
     let slot = match crate::jobs::try_slot() {
         Ok(slot) => slot,
-        Err(busy) => return Some(refused_heard(ask, busy.to_string())),
+        Err(busy) => return Asked::Immediate(refused_heard(ask, busy.to_string())),
     };
     let fallback = ask.clone();
+    if let Ask::Sessions { ask: ask_id, about } = ask {
+        let luned = luned
+            .expect("sessions ask requires a luned folder")
+            .to_owned();
+        let (cancel, wanted) = program::cancel();
+        let job = slot.run_due(
+            events,
+            move |heard: Result<Heard, String>| {
+                let heard = heard.unwrap_or_else(|why| refused_heard(fallback, why));
+                Event::Picker { number, heard }
+            },
+            move |due| {
+                let SessionsAsk { on, scope, query } = about;
+                let Some(connected) = Luned::at_wanted(&luned, &on, reach::ANSWER, &wanted) else {
+                    due.forgone();
+                    return;
+                };
+                let found = match connected {
+                    Ok(mut client) => {
+                        let Some(found) = client.sessions(query, &scope, HISTORY_LIMIT, &wanted)
+                        else {
+                            due.forgone();
+                            return;
+                        };
+                        found
+                    }
+                    Err(why) => Err(why),
+                };
+                due.pay(Ok(Heard::Sessions { ask: ask_id, found }));
+            },
+        );
+        return Asked::Sessions(SessionsJob { cancel, job });
+    }
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
         Ask::Peek { on, project, asked } => {
             let terminal = match asked {
@@ -844,17 +900,7 @@ pub fn ask(
                 }
             })
         }
-        Ask::Sessions { ask, about } => {
-            let luned = luned
-                .expect("sessions ask requires a luned folder")
-                .to_owned();
-            Box::new(move || {
-                let SessionsAsk { on, scope, query } = about;
-                let found = Luned::at(&luned, &on, reach::ANSWER)
-                    .and_then(|mut client| client.sessions(query, &scope, HISTORY_LIMIT));
-                Heard::Sessions { ask, found }
-            })
-        }
+        Ask::Sessions { .. } => unreachable!("Ask::Sessions is handled before generic picker asks"),
         Ask::WorktreeFiles { on, worktree, ask } => {
             let luned = luned
                 .expect("worktree files ask requires a luned folder")
@@ -897,7 +943,7 @@ pub fn ask(
             due.pay(Ok(hear()));
         },
     );
-    None
+    Asked::Background
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2347,6 +2393,7 @@ pub struct Picker {
     github_lookups_sent: u64,
     history_lookup: HistoryLookup,
     history_asks_sent: u64,
+    history_debounce: Option<Instant>,
     files_lookup: FilesLookup,
     files_asks_sent: u64,
     worktrees: Rows,
@@ -2461,6 +2508,7 @@ impl Picker {
             github_lookups_sent: 0,
             history_lookup: HistoryLookup::Idle,
             history_asks_sent: 0,
+            history_debounce: None,
             files_lookup: FilesLookup::Idle,
             files_asks_sent: 0,
             worktrees: Rows::default(),
@@ -2663,13 +2711,20 @@ impl Picker {
     }
 
     fn ask_sessions(&mut self) {
+        self.history_debounce = None;
         let Some(wanted) = self.sessions_wanted() else {
             return;
         };
         match &self.history_lookup {
-            HistoryLookup::Asking { .. } => return,
-            HistoryLookup::Listed { about, .. } if *about == wanted => return,
-            HistoryLookup::Listed { .. } | HistoryLookup::Failed(_) | HistoryLookup::Idle => {}
+            HistoryLookup::Asking { about, .. } | HistoryLookup::Listed { about, .. }
+                if *about == wanted =>
+            {
+                return;
+            }
+            HistoryLookup::Asking { .. }
+            | HistoryLookup::Listed { .. }
+            | HistoryLookup::Failed(_)
+            | HistoryLookup::Idle => {}
         }
         self.history_asks_sent += 1;
         self.history_lookup = HistoryLookup::Asking {
@@ -2695,7 +2750,7 @@ impl Picker {
             Err(why) => HistoryLookup::Failed(why),
         };
         self.dirty.mark_history(true);
-        if superseded {
+        if superseded && self.history_debounce.is_none() {
             self.ask_sessions();
         }
         self.rebuild_active_if_dirty();
@@ -4196,7 +4251,7 @@ impl Picker {
         }
     }
 
-    pub fn due(&self) -> Option<Instant> {
+    fn preview_due(&self) -> Option<Instant> {
         let (preview, since) = self.wanted.as_ref()?;
         let asked = match preview {
             Preview::Screen(looked) => self.peeks.contains_key(looked),
@@ -4206,8 +4261,26 @@ impl Picker {
         (!asked).then(|| *since + PREVIEW_DELAY)
     }
 
+    fn history_debounce_due(&self) -> Option<Instant> {
+        self.sessions_wanted()?;
+        self.history_debounce
+    }
+
+    pub fn due(&self) -> Option<Instant> {
+        match (self.preview_due(), self.history_debounce_due()) {
+            (Some(preview), Some(history)) => Some(preview.min(history)),
+            (Some(due), None) | (None, Some(due)) => Some(due),
+            (None, None) => None,
+        }
+    }
+
     pub fn ticked(&mut self, now: Instant) {
-        if self.due().is_none_or(|due| now < due) {
+        if self.history_debounce_due().is_some_and(|due| now >= due) {
+            self.ask_sessions();
+            self.rebuild_active_if_dirty();
+            self.follow();
+        }
+        if self.preview_due().is_none_or(|due| now < due) {
             return;
         }
         let Some((preview, _)) = self.wanted.clone() else {
@@ -5794,7 +5867,15 @@ impl Picker {
 
     fn edit_term(&mut self, edit: impl FnOnce(&mut SingleLine<TYPED_BYTES_MAX>) -> bool) {
         if edit(&mut self.term) {
-            self.ask_sessions();
+            if self.sessions_wanted().is_some() {
+                if self.term.as_str().trim().is_empty() {
+                    self.ask_sessions();
+                } else {
+                    self.history_debounce = Some(Instant::now() + SESSIONS_DEBOUNCE);
+                }
+            } else {
+                self.history_debounce = None;
+            }
             self.rebuild(true);
         }
     }
@@ -7327,6 +7408,9 @@ impl Picker {
 
     fn empty(&self, active: ActiveList<'_>) -> String {
         if matches!(active, ActiveList::History { .. }) {
+            if self.history_debounce.is_some() {
+                return "searching sessions…".to_owned();
+            }
             match self.history_lookup {
                 HistoryLookup::Asking { .. } => return "searching sessions…".to_owned(),
                 HistoryLookup::Failed(_) => return "no sessions read".to_owned(),
@@ -15092,7 +15176,7 @@ mod tests {
     }
 
     #[test]
-    fn history_asks_one_search_at_a_time_and_shows_only_the_last_wanted() {
+    fn history_supersedes_in_flight_search_and_ignores_stale_responses() {
         let mut picker = Picker::open(1, List::History, works(), Machine::Local, at_host());
         let (opened, about) = sessions_asked(&mut picker).unwrap();
         assert_eq!(
@@ -15104,8 +15188,15 @@ mod tests {
             }
         );
         typed(&mut picker, "pick");
-        control(&mut picker, 's');
         assert_eq!(sessions_asked(&mut picker), None);
+        control(&mut picker, 's');
+        let (asked, about) = sessions_asked(&mut picker).unwrap();
+        assert_ne!(asked, opened);
+        assert_eq!(
+            (&about.scope, about.query.as_str()),
+            (&SessionScope::Project(directory("/home/you/lune")), "pick")
+        );
+        assert_eq!(picker.due(), None);
         assert!(said(&picker).contains("searching sessions…"));
         let stale = Ok(page(vec![summary(PAST, None)]));
         let heard = Heard::Sessions {
@@ -15114,11 +15205,7 @@ mod tests {
         };
         picker.heard(heard);
         assert_eq!(list(&picker).0, ["searching sessions…"]);
-        let (asked, about) = sessions_asked(&mut picker).unwrap();
-        assert_eq!(
-            (&about.scope, about.query.as_str()),
-            (&SessionScope::Project(directory("/home/you/lune")), "pick")
-        );
+        assert_eq!(sessions_asked(&mut picker), None);
         let found = Ok(page(vec![summary(PAST, None)]));
         picker.heard(Heard::Sessions { ask: asked, found });
         assert_eq!(sessions_asked(&mut picker), None);
@@ -15129,6 +15216,117 @@ mod tests {
             SessionScope::All
         );
         assert!(!said(&picker).contains("Fix session picker"));
+    }
+
+    #[test]
+    fn history_debounces_five_keystrokes_and_preserves_displayed_rows() {
+        let mut picker = history_of(works(), vec![summary(PAST, None)]);
+        assert!(said(&picker).contains("Fix session picker"));
+        assert_eq!(picker.due(), None);
+
+        for c in "picke".chars() {
+            press(&mut picker, KeyCode::Char(c));
+            assert_eq!(sessions_asked(&mut picker), None);
+            assert!(
+                said(&picker).contains("Fix session picker"),
+                "displayed rows stay visible while waiting for debounce"
+            );
+        }
+
+        let due = picker.due().expect("debounce timer is scheduled");
+        picker.ticked(due.checked_sub(Duration::from_millis(1)).unwrap());
+        assert_eq!(sessions_asked(&mut picker), None);
+        assert!(said(&picker).contains("Fix session picker"));
+
+        picker.ticked(due);
+        assert_eq!(picker.due(), None);
+        let (ask, about) = sessions_asked(&mut picker).expect("one debounced search is emitted");
+        assert_eq!(about.query, "picke");
+        assert_eq!(list(&picker).0, ["searching sessions…"]);
+
+        picker.heard(Heard::Sessions {
+            ask,
+            found: Ok(page(vec![summary(PAST, None)])),
+        });
+        assert!(said(&picker).contains("Fix session picker"));
+    }
+
+    #[test]
+    fn history_dispatches_immediately_on_open_switch_scope_and_clear() {
+        let mut picker = Picker::open(1, List::Worktrees, works(), Machine::Local, at_host());
+        assert_eq!(sessions_asked(&mut picker), None);
+
+        press(&mut picker, KeyCode::Tab);
+        press(&mut picker, KeyCode::Tab);
+        press(&mut picker, KeyCode::Tab);
+        let (switched, about) =
+            sessions_asked(&mut picker).expect("switching to History dispatches immediately");
+        assert_eq!(about.query, "");
+        picker.heard(Heard::Sessions {
+            ask: switched,
+            found: Ok(page(vec![summary(PAST, None)])),
+        });
+
+        press(&mut picker, KeyCode::Char('p'));
+        assert_eq!(sessions_asked(&mut picker), None);
+        assert!(picker.due().is_some());
+
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.due(), None);
+        assert_eq!(
+            sessions_asked(&mut picker),
+            None,
+            "returning to the already-listed empty query avoids a redundant RPC"
+        );
+
+        typed(&mut picker, "pi");
+        let due = picker.due().unwrap();
+        picker.ticked(due);
+        let (searched, _) = sessions_asked(&mut picker).unwrap();
+        picker.heard(Heard::Sessions {
+            ask: searched,
+            found: Ok(page(vec![summary(PAST, None)])),
+        });
+
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(sessions_asked(&mut picker), None);
+        assert!(picker.due().is_some());
+
+        press(&mut picker, KeyCode::Backspace);
+        assert_eq!(picker.due(), None);
+        let (_, cleared) =
+            sessions_asked(&mut picker).expect("clearing query to empty dispatches immediately");
+        assert_eq!(cleared.query, "");
+    }
+
+    #[test]
+    fn history_supersedes_in_flight_search_after_debounce_expires() {
+        let mut picker = history_of(works(), vec![summary(PAST, None)]);
+        press(&mut picker, KeyCode::Char('p'));
+        let due = picker.due().unwrap();
+        picker.ticked(due);
+        let (first, first_about) = sessions_asked(&mut picker).unwrap();
+        assert_eq!(first_about.query, "p");
+
+        typed(&mut picker, "icker");
+        assert_eq!(sessions_asked(&mut picker), None);
+        let due = picker.due().unwrap();
+        picker.ticked(due);
+        let (second, second_about) = sessions_asked(&mut picker).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(second_about.query, "picker");
+
+        picker.heard(Heard::Sessions {
+            ask: first,
+            found: Ok(page(Vec::new())),
+        });
+        assert_eq!(list(&picker).0, ["searching sessions…"]);
+
+        picker.heard(Heard::Sessions {
+            ask: second,
+            found: Ok(page(vec![summary(PAST, None)])),
+        });
+        assert!(said(&picker).contains("Fix session picker"));
     }
 
     #[test]

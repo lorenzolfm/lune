@@ -4165,6 +4165,7 @@ struct Runner {
     issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
     ack_inspect: Option<(AckId, Asking)>,
     review_post_inspect: Option<(ReviewPostId, Asking)>,
+    sessions: Option<(u64, u64, picker::SessionsJob)>,
     #[cfg_attr(
         not(test),
         expect(
@@ -4198,6 +4199,7 @@ impl Runner {
             issue_draft: None,
             ack_inspect: None,
             review_post_inspect: None,
+            sessions: None,
             watch,
             _watching: watching,
             diff_panel_watch: None,
@@ -4280,6 +4282,18 @@ impl Runner {
                     .is_some_and(|(held_number, _)| held_number == number) =>
             {
                 self.review_post_inspect = None;
+            }
+            Event::Picker {
+                number,
+                heard: picker::Heard::Sessions { ask, .. },
+            } if self
+                .sessions
+                .as_ref()
+                .is_some_and(|(held_number, held_ask, _)| {
+                    held_number == number && held_ask == ask
+                }) =>
+            {
+                self.sessions = None;
             }
             _ => {}
         }
@@ -5144,9 +5158,23 @@ impl Runner {
                 }));
             }
             Effect::Picker { number, ask } => {
+                let sessions_ask = match &ask {
+                    picker::Ask::Sessions { ask, .. } => {
+                        self.sessions = None;
+                        Some(*ask)
+                    }
+                    _ => None,
+                };
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
-                if let Some(heard) = picker::ask(number, ask, &app.projected, luned, &self.events) {
-                    app.apply_at(Event::Picker { number, heard }, now);
+                match picker::ask(number, ask, &app.projected, luned, &self.events) {
+                    picker::Asked::Immediate(heard) => {
+                        app.apply_at(Event::Picker { number, heard }, now);
+                    }
+                    picker::Asked::Background => {}
+                    picker::Asked::Sessions(job) => {
+                        let ask = sessions_ask.expect("sessions job comes from Ask::Sessions");
+                        self.sessions = Some((number, ask, job));
+                    }
                 }
             }
             Effect::Work {
@@ -9554,8 +9582,7 @@ impl App {
         if let Some(Over::Picker(picker)) = &mut self.over {
             picker.ticked(now);
         }
-        self.ask_picker();
-        let mut dirty = false;
+        let mut dirty = self.ask_picker();
         let outcome = self
             .pane
             .with_right_mut(|right| match right {
@@ -9944,8 +9971,8 @@ impl App {
         }
     }
 
-    fn ask_picker(&mut self) {
-        let asks = if let Some(Over::Picker(picker)) = &mut self.over {
+    fn ask_picker(&mut self) -> bool {
+        let asks: Vec<Effect> = if let Some(Over::Picker(picker)) = &mut self.over {
             let number = picker.number();
             picker
                 .asks()
@@ -9955,14 +9982,16 @@ impl App {
         } else {
             Vec::new()
         };
+        let asked = !asks.is_empty();
         for effect in asks {
             self.queue_effect(effect);
         }
+        asked
     }
 
     #[must_use]
     fn settle(&mut self) -> bool {
-        self.ask_picker();
+        let _ = self.ask_picker();
         let tabs_changed = self.sync_tabs();
         if tabs_changed {
             let _ = self.sync_flash_tiles(self.layout().views);
@@ -20341,7 +20370,7 @@ mod tests {
             );
             assert!(matches!(
                 picker_refused,
-                Some(picker::Heard::Listed { listed: Err(_), .. })
+                picker::Asked::Immediate(picker::Heard::Listed { listed: Err(_), .. })
             ));
             let first_ask = skills::AskId::first();
             let skills_refused = picker::ask(
@@ -20358,7 +20387,7 @@ mod tests {
             );
             assert!(matches!(
                 skills_refused,
-                Some(picker::Heard::Skills {
+                picker::Asked::Immediate(picker::Heard::Skills {
                     agent: agents::Harness::ClaudeCode,
                     ask,
                     skills: Err(_),

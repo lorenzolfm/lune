@@ -1416,7 +1416,9 @@ impl Daemon for Host {
             return daemon.list_sessions(asked).await;
         }
         let page = self
-            .indexed(move |index, folders, context| index.list_sessions(folders, context, &parsed))
+            .indexed(move |index, folders, context, cancelled| {
+                index.list_sessions_cancellable(folders, context, &parsed, cancelled)
+            })
             .await?;
         Ok(Response::new(ListSessionsResponse {
             sessions: page.to_api(),
@@ -1435,8 +1437,8 @@ impl Daemon for Host {
             return daemon.search_sessions(asked).await;
         }
         let page = self
-            .indexed(move |index, folders, context| {
-                index.search_sessions(folders, context, &parsed)
+            .indexed(move |index, folders, context, cancelled| {
+                index.search_sessions_cancellable(folders, context, &parsed, cancelled)
             })
             .await?;
         Ok(Response::new(SearchSessionsResponse {
@@ -4899,6 +4901,14 @@ fn terminal_named(
     Ok((key, asked))
 }
 
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Host {
     async fn indexed(
         &self,
@@ -4906,6 +4916,7 @@ impl Host {
             &sessions::SessionIndex,
             &transcripts::Folders,
             &sessions::ProjectContext,
+            &AtomicBool,
         ) -> sessions::SessionsPage
         + Send
         + 'static,
@@ -4913,7 +4924,18 @@ impl Host {
         let context = self.session_context().await?;
         let folders = self.folders.clone();
         let index = Arc::clone(&self.sessions);
-        let page = blocking(move || read(&index, &folders, &context)).await?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+        let page = blocking(move || {
+            if cancelled.load(Ordering::Relaxed) {
+                return sessions::SessionsPage {
+                    sessions: Vec::new(),
+                    truncated: true,
+                };
+            }
+            read(&index, &folders, &context, &cancelled)
+        })
+        .await?;
         Ok(page)
     }
 
@@ -6238,6 +6260,19 @@ mod tests {
 
         drop(guard);
         assert!(PostingAckGuard::try_acquire(&active, key).is_ok());
+    }
+
+    #[test]
+    fn cancel_on_drop_sets_atomic_flag_when_dropped() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::CancelOnDrop;
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = CancelOnDrop(Arc::clone(&cancelled));
+        assert!(!cancelled.load(Ordering::Relaxed));
+        drop(guard);
+        assert!(cancelled.load(Ordering::Relaxed));
     }
 
     #[test]
