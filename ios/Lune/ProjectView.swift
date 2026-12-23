@@ -20,9 +20,16 @@ struct ProjectView: View {
     var body: some View {
         let project = luned.project(at: seat)
         let machine = luned.model?.machines.first { $0.name == seat.machine }
+        let reached = luned.isMachineReached(seat.machine)
+        let hasCachedContent =
+            project.map { $0.orchestrator != nil || !$0.holds.worktrees.isEmpty } ?? false
         MoonList {
             if let machine {
-                OfflineMachinesSection(machines: [machine])
+                OfflineMachinesSection(
+                    machines: [machine],
+                    staleFooter: MachineReachability.projectStaleFooter(
+                        hasCachedContent: hasCachedContent)
+                )
             }
             if let project {
                 if let why = project.holds.unlisted {
@@ -56,6 +63,7 @@ struct ProjectView: View {
                                     title: worktree.name)
                             },
                             busy: worktreeBusy(for: worktree),
+                            reached: reached,
                             performFlow: { performFlow($0, in: worktree) },
                             close: { confirmClose(worktree) })
                     }
@@ -125,15 +133,23 @@ struct ProjectView: View {
         .sensoryCue(sensory)
         .announceOfflineMachines(machine.map { [$0] } ?? [])
     }
+}
 
+extension ProjectView {
     private func confirmClose(_ worktree: Worktree) {
-        guard worktreeBusy(for: worktree) == nil else { return }
+        guard worktreeBusy(for: worktree) == nil, luned.isMachineReached(seat.machine) else {
+            return
+        }
         confirmation = DestructiveConfirmation.closeWorktree(worktree.name) {
             close(worktree)
         }
     }
 
     private func close(_ worktree: Worktree) {
+        if let blocked = luned.blockedReason(on: seat.machine) {
+            fail("Couldn’t close worktree", detail: blocked)
+            return
+        }
         let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
         guard !flowCoordinator.isBusy(worktreeSeat), closings.insert(worktree.id).inserted else {
             return
@@ -162,6 +178,8 @@ struct ProjectView: View {
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
         guard !closings.contains(worktree.id) else { return }
+        let feedback = flowFeedback(failureTitle: action.failureTitle)
+        guard feedback.confirmReached(seat.machine, in: luned) else { return }
         switch action {
         case .start(let interactive, let landHold):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
@@ -171,7 +189,7 @@ struct ProjectView: View {
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
                 busyAnnouncement: Spoken.startingFlow(worktree: name, interactive: interactive),
-                feedback: flowFeedback(failureTitle: "Couldn’t start flow"),
+                feedback: feedback,
                 operation: {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: worktree.id, interactive: interactive,
@@ -188,18 +206,13 @@ struct ProjectView: View {
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
-                control, harness: harness, on: target, in: luned,
-                feedback: flowFeedback(failureTitle: "Couldn’t update flow")
-            )
+                control, harness: harness, on: target, in: luned, feedback: feedback)
         case .editHold(let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.beginHoldEdit(on: target)
         case .clearHold(let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
-            flowCoordinator.clearHold(
-                of: target, in: luned,
-                feedback: flowFeedback(failureTitle: "Couldn’t update flow")
-            )
+            flowCoordinator.clearHold(of: target, in: luned, feedback: feedback)
         }
     }
 

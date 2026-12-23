@@ -110,8 +110,18 @@ private struct InboxList: View {
         let needs = model.needs.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
+        let awayNames = Set(away.map(\.name))
+        let hasStaleNeeds = needs.contains { awayNames.contains($0.machine) }
+        let hasStaleAgents =
+            waiting.contains { awayNames.contains($0.machine) }
+            || others.contains { awayNames.contains($0.machine) }
         MoonList {
-            OfflineMachinesSection(machines: away)
+            OfflineMachinesSection(
+                machines: away,
+                staleFooter: MachineReachability.inboxStaleFooter(
+                    hasStaleNeeds: hasStaleNeeds,
+                    hasStaleAgents: hasStaleAgents)
+            )
             if !needs.isEmpty {
                 Section {
                     ForEach(needs, id: \.identity) { need in

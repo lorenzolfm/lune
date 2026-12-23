@@ -125,7 +125,7 @@ struct SurfaceAnnouncementsTests {
         #expect(!bus.isFrontmost(tab))
     }
 
-    @Test func filteredWorkSpeaksSearchCountsAndZeroResults() {
+    @Test func filteredWorkSpeaksSearchCountsAndZeroResults() throws {
         let issue1 = LunePhone.Issue(number: StubIssueNumber(1), title: "Dark mode", labels: [])
         let issue2 = LunePhone.Issue(number: StubIssueNumber(2), title: "Dark theme", labels: [])
         let pull1 = LunePhone.Pull(
@@ -135,34 +135,28 @@ struct SurfaceAnnouncementsTests {
             number: StubPullNumber(11), title: "More dark", draft: true, branch: "more",
             author: nil, mergeability: .mergeable)
 
-        let unfiltered = FilteredWork(
-            issues: .open(issues: [issue1], more: false), pulls: [pull1], morePulls: false,
-            mode: .unfiltered)
-        #expect(unfiltered.searchSpoken == nil)
+        func spoken(_ query: String, issues: Issues, pulls: [LunePhone.Pull]) throws -> Spoken? {
+            let listing = Listing(
+                .work(issues: issues, pulls: pulls, morePulls: false), keeping: nil)
+            return try #require(listing.filtered(by: query)).searchSpoken
+        }
+        let oneOpen = Issues.open(issues: [issue1], more: false)
+        let twoOpen = Issues.open(issues: [issue1, issue2], more: false)
 
-        let none = FilteredWork(
-            issues: .open(issues: [], more: false), pulls: [], morePulls: false,
-            mode: .filtered(query: "missing"))
-        #expect(none.searchSpoken == Spoken("No results for missing"))
-
-        let oneIssue = FilteredWork(
-            issues: .open(issues: [issue1], more: false), pulls: [], morePulls: false,
-            mode: .filtered(query: "dark"))
-        #expect(oneIssue.searchSpoken == Spoken("1 issue matching dark"))
-
-        let twoIssuesOnePull = FilteredWork(
-            issues: .open(issues: [issue1, issue2], more: false), pulls: [pull1], morePulls: false,
-            mode: .filtered(query: "dark"))
-        #expect(twoIssuesOnePull.searchSpoken == Spoken("2 issues, 1 pull request matching dark"))
-
-        let twoPullsOff = FilteredWork(
-            issues: .off, pulls: [pull1, pull2], morePulls: false,
-            mode: .filtered(query: "dark"))
-        #expect(twoPullsOff.searchSpoken == Spoken("2 pull requests matching dark"))
-
-        let zeroOff = FilteredWork(
-            issues: .off, pulls: [], morePulls: false, mode: .filtered(query: "none"))
-        #expect(zeroOff.searchSpoken == Spoken("No results for none"))
+        #expect(try spoken("", issues: oneOpen, pulls: [pull1]) == nil)
+        #expect(
+            try spoken("missing", issues: oneOpen, pulls: [pull1])
+                == Spoken("No results for missing"))
+        #expect(
+            try spoken("dark", issues: oneOpen, pulls: []) == Spoken("1 issue matching dark"))
+        #expect(
+            try spoken("dark", issues: twoOpen, pulls: [pull1])
+                == Spoken("2 issues, 1 pull request matching dark"))
+        #expect(
+            try spoken("dark", issues: .off, pulls: [pull1, pull2])
+                == Spoken("2 pull requests matching dark"))
+        #expect(
+            try spoken("none", issues: .off, pulls: []) == Spoken("No results for none"))
     }
 
     @Test func machineEditsSpeakAddedRemovedAndReorderedWords() throws {

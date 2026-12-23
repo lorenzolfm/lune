@@ -2283,44 +2283,11 @@ impl Daemon for Host {
 
     async fn add_overnight_queue(
         &self,
-        request: Request<api::AddOvernightQueueRequest>,
+        _: Request<api::AddOvernightQueueRequest>,
     ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
-        let api::AddOvernightQueueRequest { on, repo, issues } = request.into_inner();
-        if let Some(mut daemon) = self.bridged(on).await? {
-            return daemon
-                .add_overnight_queue(api::AddOvernightQueueRequest {
-                    on: None,
-                    repo,
-                    issues,
-                })
-                .await;
-        }
-        let mut numbers = Vec::with_capacity(issues.len());
-        for raw in issues {
-            let number = std::num::NonZeroU32::new(raw)
-                .ok_or_else(|| Status::invalid_argument("issue numbers must be positive"))?;
-            numbers.push(number);
-        }
-        let (outcome, snapshot) = blocking(move || {
-            let outcome = talk::queue::add_orders(&repo, &numbers)?;
-            let snapshot = talk::queue::snapshot()?;
-            Ok::<_, String>((outcome, snapshot))
-        })
-        .await?
-        .map_err(PreconditionFailed::new)?;
-        Ok(Response::new(api::AddOvernightQueueResponse {
-            added: outcome
-                .added
-                .into_iter()
-                .map(|issue| issue.url().to_owned())
-                .collect(),
-            skipped: outcome
-                .skipped
-                .into_iter()
-                .map(|issue| issue.url().to_owned())
-                .collect(),
-            queue: Some(overnight_queue_to_api(snapshot)),
-        }))
+        Err(Status::unimplemented(
+            "AddOvernightQueue is retired; use `lune talk queue add` on the machine instead",
+        ))
     }
 
     async fn remove_overnight_queue(
@@ -5790,6 +5757,17 @@ mod tests {
                     && retired_file_issue.message().contains("CreateIssue"),
                 "unexpected message: {}",
                 retired_file_issue.message()
+            );
+
+            let retired_add = host
+                .add_overnight_queue(Request::new(api::AddOvernightQueueRequest {}))
+                .await
+                .unwrap_err();
+            assert_eq!(retired_add.code(), Code::Unimplemented);
+            assert!(
+                retired_add.message().contains("lune talk queue add"),
+                "unexpected message: {}",
+                retired_add.message()
             );
         });
     }

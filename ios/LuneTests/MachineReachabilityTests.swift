@@ -241,3 +241,81 @@ struct MachineReachabilityTests {
         #expect(outbox.typed == "follow-up while sent")
     }
 }
+
+extension MachineReachabilityTests {
+    @Test func indexedModelAndLunedLookupMachineReachability() async throws {
+        let machines = [
+            emptyMachine("mac", reached: .reached),
+            emptyMachine("linux", reached: offline),
+            emptyMachine("box", reached: .reaching),
+            emptyMachine("linux", reached: .reached),
+        ]
+        let model = Model(
+            machines: machines, inbox: [], flows: [], needs: [], subscriptions: [])
+        let indexed = IndexedModel(model)
+
+        #expect(indexed.reached("mac") == .reached)
+        #expect(indexed.reached("linux") == offline)
+        #expect(indexed.reached("box") == .reaching)
+        #expect(indexed.reached("unknown") == nil)
+
+        try await withLuned(watching: "mac", machines: machines) { luned in
+            #expect(luned.isMachineReached("mac"))
+            #expect(!luned.isMachineReached("linux"))
+            #expect(!luned.isMachineReached("box"))
+            #expect(!luned.isMachineReached("unknown"))
+            #expect(luned.blockedReason(on: "mac") == nil)
+            #expect(luned.blockedReason(on: "linux")?.contains("linux is offline") == true)
+            #expect(luned.blockedReason(on: "box")?.contains("reaching box") == true)
+            #expect(luned.blockedReason(on: "unknown")?.contains("no longer shows") == true)
+
+            luned.remove("mac")
+            #expect(!luned.isMachineReached("mac"))
+        }
+    }
+
+    @Test func canMutateRequiresReachedAndNotBusy() {
+        #expect(MachineReachability.canMutate(reached: true))
+        #expect(MachineReachability.canMutate(reached: true, busy: false))
+        #expect(!MachineReachability.canMutate(reached: true, busy: true))
+        #expect(!MachineReachability.canMutate(reached: false, busy: false))
+        #expect(!MachineReachability.canMutate(reached: false, busy: true))
+    }
+
+    @Test func staleFootersCoverFlowsProjectAndInbox() {
+        #expect(
+            MachineReachability.flowsStaleFooter(hasStaleFlows: false, hasStaleOvernight: false)
+                == nil)
+        #expect(
+            MachineReachability.flowsStaleFooter(hasStaleFlows: true, hasStaleOvernight: false)
+                == "Flows from offline machines may be out of date until they reconnect.")
+        #expect(
+            MachineReachability.flowsStaleFooter(hasStaleFlows: false, hasStaleOvernight: true)
+                == "Overnight queues from offline machines may be out of date until they reconnect."
+        )
+        #expect(
+            MachineReachability.flowsStaleFooter(hasStaleFlows: true, hasStaleOvernight: true)
+                == "Flows and overnight queues from offline machines may be out of date until they reconnect."
+        )
+
+        #expect(MachineReachability.projectStaleFooter(hasCachedContent: false) == nil)
+        #expect(
+            MachineReachability.projectStaleFooter(hasCachedContent: true)
+                == "Worktrees and views shown here may be out of date until this machine reconnects."
+        )
+
+        #expect(
+            MachineReachability.inboxStaleFooter(hasStaleNeeds: false, hasStaleAgents: false)
+                == nil)
+        #expect(
+            MachineReachability.inboxStaleFooter(hasStaleNeeds: true, hasStaleAgents: false)
+                == "Needs from offline machines may be out of date until they reconnect.")
+        #expect(
+            MachineReachability.inboxStaleFooter(hasStaleNeeds: false, hasStaleAgents: true)
+                == "Agents from offline machines may be out of date until they reconnect.")
+        #expect(
+            MachineReachability.inboxStaleFooter(hasStaleNeeds: true, hasStaleAgents: true)
+                == "Needs and agents from offline machines may be out of date until they reconnect."
+        )
+    }
+}

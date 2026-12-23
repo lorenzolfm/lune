@@ -127,6 +127,7 @@ final class OvernightQueueCoordinator {
         _ order: OvernightOrder, on machine: String, in luned: Luned, feedback: FlowControlFeedback
     ) {
         guard order.canRemove else { return }
+        guard feedback.confirmReached(machine, in: luned) else { return }
         let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
         guard busyOrders.insert(key).inserted else { return }
         Task {
@@ -136,11 +137,19 @@ final class OvernightQueueCoordinator {
     }
 
     func prune(on machine: String, in luned: Luned, feedback: FlowControlFeedback) {
+        guard feedback.confirmReached(machine, in: luned) else { return }
         guard pruningMachines.insert(machine).inserted else { return }
         Task {
             defer { pruningMachines.remove(machine) }
             await apply(.clearNeedingYou, on: machine, in: luned, feedback: feedback)
         }
+    }
+
+    func reloadIfReached(
+        on machine: String, in luned: Luned, announcements: AnnouncementBus
+    ) async {
+        guard luned.isMachineReached(machine) else { return }
+        await load(on: machine, in: luned, announcements: announcements, force: true)
     }
 
     private func apply(
@@ -164,7 +173,7 @@ final class OvernightQueueCoordinator {
             changes[machine, default: 0] += 1
             feedback.onFailure(reason(error))
             feedback.onSensory(.error)
-            await load(on: machine, in: luned, announcements: feedback.announcements, force: true)
+            await reloadIfReached(on: machine, in: luned, announcements: feedback.announcements)
         }
     }
 

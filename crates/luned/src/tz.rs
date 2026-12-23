@@ -189,11 +189,6 @@ impl TimeOfDay {
     }
 
     #[must_use]
-    pub const fn minutes_since_midnight(self) -> u16 {
-        (self.hour as u16) * 60 + (self.minute as u16)
-    }
-
-    #[must_use]
     pub const fn seconds_since_midnight(self) -> i64 {
         (self.hour as i64) * SECONDS_PER_HOUR + (self.minute as i64) * SECONDS_PER_MINUTE
     }

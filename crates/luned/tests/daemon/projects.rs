@@ -592,6 +592,10 @@ fn a_worktree_whose_first_terminal_does_not_start_is_not_made_nor_a_project_made
     let unopened = format!("{two} is two's worktree, and it is not opened: ");
     assert!(said.starts_with(&unopened), "{said}");
     assert!(said.contains("no terminal opens in worktree"), "{said}");
+    assert!(
+        said.contains("lune-mux: it did not answer in 4s"),
+        "a terminal is given longer to start than a question to be answered: {said}"
+    );
     let opens = Some(running(&FIRST));
     let add = AddWorktree {
         project: lune,

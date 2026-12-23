@@ -288,11 +288,6 @@ impl GitHubError {
             GitHubError::Failed(_) => None,
         }
     }
-
-    #[must_use]
-    pub fn is_rate_limited(&self) -> bool {
-        self.rate_limited().is_some()
-    }
 }
 
 impl fmt::Display for GitHubError {

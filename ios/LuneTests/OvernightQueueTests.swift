@@ -51,21 +51,6 @@ struct OvernightQueueTests {
         #expect(bulk.actionTitle == "Clear orders that need you")
     }
 
-    @Test func offlineStaleFooterCoversCachedOvernightQueuesWithoutActiveFlows() {
-        #expect(staleOfflineFooter(hasStaleFlows: false, hasStaleOvernight: false) == nil)
-        #expect(
-            staleOfflineFooter(hasStaleFlows: true, hasStaleOvernight: false)
-                == "Flows from offline machines may be out of date until they reconnect.")
-        #expect(
-            staleOfflineFooter(hasStaleFlows: false, hasStaleOvernight: true)
-                == "Overnight queues from offline machines may be out of date until they reconnect."
-        )
-        #expect(
-            staleOfflineFooter(hasStaleFlows: true, hasStaleOvernight: true)
-                == "Flows and overnight queues from offline machines may be out of date until they reconnect."
-        )
-    }
-
     @Test func overnightOrderCanRemoveAndIssueURLValidation() {
         let valid = OvernightOrder(
             issueUrl: "https://github.com/o/r/issues/7",
@@ -96,6 +81,70 @@ struct OvernightQueueTests {
         )
         #expect(httpOnly.canRemove)
         #expect(httpOnly.issueURL == nil)
+    }
+
+    @Test func coordinatorRejectsRemoveAndPruneWhenHostIsOffline() async throws {
+        let offline = Reached.unreached(why: Explained("offline"), since: nil)
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: offline)]
+        ) { luned in
+            let coordinator = OvernightQueueCoordinator()
+            var failures: [String] = []
+            let feedback = FlowControlFeedback(
+                announcements: AnnouncementBus(),
+                onSensory: { _ in },
+                onFailure: { failures.append($0) }
+            )
+            let order = OvernightOrder(
+                issueUrl: "https://github.com/o/r/issues/7",
+                repository: "o/r",
+                issueNumber: 7,
+                night: "2026-06-01",
+                state: .queued
+            )
+
+            coordinator.remove(order, on: "nixos", in: luned, feedback: feedback)
+            coordinator.prune(on: "nixos", in: luned, feedback: feedback)
+
+            #expect(failures.count == 2)
+            #expect(failures.allSatisfy { $0.contains("nixos is offline") })
+            #expect(coordinator.busyOrders.isEmpty)
+            #expect(coordinator.pruningMachines.isEmpty)
+            #expect(coordinator.errors["nixos"] == nil)
+        }
+    }
+
+    @Test func coordinatorSkipsForcedReloadAfterFailureWhenHostIsUnreachable() async throws {
+        let offline = Reached.unreached(why: Explained("offline"), since: nil)
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: offline)]
+        ) { offlineLuned in
+            let offlineCoordinator = OvernightQueueCoordinator()
+            await offlineCoordinator.reloadIfReached(
+                on: "nixos", in: offlineLuned, announcements: AnnouncementBus())
+            #expect(offlineCoordinator.errors["nixos"] == nil)
+            #expect(offlineCoordinator.loading.isEmpty)
+        }
+
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: .reaching)]
+        ) { reachingLuned in
+            let reachingCoordinator = OvernightQueueCoordinator()
+            await reachingCoordinator.reloadIfReached(
+                on: "nixos", in: reachingLuned, announcements: AnnouncementBus())
+            #expect(reachingCoordinator.errors["nixos"] == nil)
+            #expect(reachingCoordinator.loading.isEmpty)
+        }
+
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: .reached)]
+        ) { onlineLuned in
+            let onlineCoordinator = OvernightQueueCoordinator()
+            await onlineCoordinator.reloadIfReached(
+                on: "nixos", in: onlineLuned, announcements: AnnouncementBus())
+            #expect(onlineCoordinator.errors["nixos"] != nil)
+            #expect(onlineCoordinator.loading.isEmpty)
+        }
     }
 }
 

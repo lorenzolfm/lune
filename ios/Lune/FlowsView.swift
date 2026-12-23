@@ -28,19 +28,6 @@ extension FlowState {
     }
 }
 
-func staleOfflineFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {
-    switch (hasStaleFlows, hasStaleOvernight) {
-    case (true, true):
-        "Flows and overnight queues from offline machines may be out of date until they reconnect."
-    case (true, false):
-        "Flows from offline machines may be out of date until they reconnect."
-    case (false, true):
-        "Overnight queues from offline machines may be out of date until they reconnect."
-    case (false, false):
-        nil
-    }
-}
-
 enum OvernightQueueRefresh: Equatable {
     case idle
     case load([String])
@@ -90,7 +77,7 @@ struct FlowsView: View {
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
-                    staleFooter: staleOfflineFooter(
+                    staleFooter: MachineReachability.flowsStaleFooter(
                         hasStaleFlows: hasStaleFlows,
                         hasStaleOvernight: hasStaleOvernight)
                 )
@@ -154,12 +141,17 @@ struct FlowsView: View {
                 OvernightQueueSection(
                     entries: overnight,
                     failures: overnightFailures,
+                    reachedMachines: Set(reachedMachines),
                     loadingMachines: overnightCoordinator.loading,
                     busyOrders: overnightCoordinator.busyOrders,
                     pruningMachines: overnightCoordinator.pruningMachines,
                     onRemove: { machine, order in
                         let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
-                        guard order.canRemove, !overnightCoordinator.busyOrders.contains(key) else {
+                        guard order.canRemove,
+                            MachineReachability.canMutate(
+                                reached: luned.isMachineReached(machine),
+                                busy: overnightCoordinator.busyOrders.contains(key))
+                        else {
                             return
                         }
                         confirmation = .removeOvernightOrder(
@@ -176,7 +168,10 @@ struct FlowsView: View {
                         }
                     },
                     onPrune: { machine, count in
-                        guard count > 0, !overnightCoordinator.pruningMachines.contains(machine)
+                        guard count > 0,
+                            MachineReachability.canMutate(
+                                reached: luned.isMachineReached(machine),
+                                busy: overnightCoordinator.pruningMachines.contains(machine))
                         else { return }
                         confirmation = .clearOvernightOrders(count: count, on: machine) {
                             overnightCoordinator.prune(
@@ -268,6 +263,8 @@ private struct FlowRow: View {
     @Environment(Luned.self) private var luned
 
     var body: some View {
+        let actionsDisabled = !MachineReachability.canMutate(
+            reached: luned.isMachineReached(entry.machine), busy: busy)
         HStack {
             Group {
                 if let target = entry.terminal {
@@ -296,7 +293,7 @@ private struct FlowRow: View {
                 FlowControlMenu(
                     flow: entry.flow,
                     label: "Flow actions for \(entry.worktreeName)",
-                    disabled: busy,
+                    disabled: actionsDisabled,
                     perform: perform,
                     onEditHold: onEditHold,
                     onClearHold: onClearHold
@@ -310,13 +307,13 @@ private struct FlowRow: View {
                     systemImage: control.systemImage(for: entry.flow.state)
                 ) { perform(control, nil) }
                 .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
-                .disabled(busy)
+                .disabled(actionsDisabled)
             }
         }
         .contextMenu {
             FlowControlButtons(
                 flow: entry.flow,
-                disabled: busy,
+                disabled: actionsDisabled,
                 perform: perform,
                 onEditHold: onEditHold,
                 onClearHold: onClearHold

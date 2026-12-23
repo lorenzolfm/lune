@@ -31,7 +31,7 @@ struct ViewRow: View {
                     Button("Close", systemImage: "xmark", role: .destructive) {
                         confirmClose(terminal)
                     }
-                    .disabled(closing)
+                    .disabled(!canClose(terminal))
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .accessibilityLabel("Actions for \(view.title)")
@@ -46,7 +46,7 @@ struct ViewRow: View {
                     confirmClose(terminal)
                 }
                 .tint(Palette.fillRed)
-                .disabled(closing)
+                .disabled(!canClose(terminal))
             }
         }
         .contextMenu {
@@ -54,14 +54,19 @@ struct ViewRow: View {
                 Button("Close", systemImage: "xmark", role: .destructive) {
                     confirmClose(terminal)
                 }
-                .disabled(closing)
+                .disabled(!canClose(terminal))
             }
         }
         .destructiveConfirmation($confirmation)
     }
 
+    private func canClose(_ terminal: TerminalKey) -> Bool {
+        MachineReachability.canMutate(
+            reached: luned.isMachineReached(terminal.terminalID.machine), busy: closing)
+    }
+
     private func confirmClose(_ terminal: TerminalKey) {
-        guard !closing else { return }
+        guard canClose(terminal) else { return }
         confirmation = DestructiveConfirmation.closeView(view.title) {
             close(terminal)
         }
@@ -69,6 +74,11 @@ struct ViewRow: View {
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
+        if let blocked = luned.blockedReason(on: terminal.terminalID.machine) {
+            failed = ActionFailure("Couldn’t close \(view.title)", detail: blocked)
+            sensory.fire(.error)
+            return
+        }
         let title = view.title
         sensory.fire(.warning)
         closing = true
