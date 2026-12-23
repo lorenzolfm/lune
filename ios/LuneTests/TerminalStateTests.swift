@@ -112,4 +112,76 @@ struct TerminalStateTests {
             return
         }
     }
+
+    @Test func lifecycleGatesViewingAndSizeHoldingOnActiveTabAndForegroundScene() {
+        let active = TerminalLifecycle(isActive: true, isSceneActive: true)
+        let hidden = TerminalLifecycle(isActive: false, isSceneActive: true)
+        let backgrounded = TerminalLifecycle(isActive: true, isSceneActive: false)
+        let hiddenAndBackgrounded = TerminalLifecycle(isActive: false, isSceneActive: false)
+
+        #expect(active.isForegroundActive)
+        #expect(!hidden.isForegroundActive)
+        #expect(!backgrounded.isForegroundActive)
+        #expect(!hiddenAndBackgrounded.isForegroundActive)
+
+        let activeViewing = active.viewing(opens: 1)
+        let hiddenViewing = hidden.viewing(opens: 1)
+        let backgroundedViewing = backgrounded.viewing(opens: 1)
+
+        #expect(activeViewing.shouldStream)
+        #expect(!hiddenViewing.shouldStream)
+        #expect(!backgroundedViewing.shouldStream)
+        #expect(activeViewing != hiddenViewing)
+        #expect(activeViewing != backgroundedViewing)
+
+        let activeHolding = active.sizeHolding(
+            opens: 1, sizeMode: .wantPhone, isShown: true, hasViewport: true)
+        let hiddenHolding = hidden.sizeHolding(
+            opens: 1, sizeMode: .wantPhone, isShown: true, hasViewport: true)
+        let backgroundedHolding = backgrounded.sizeHolding(
+            opens: 1, sizeMode: .wantPhone, isShown: true, hasViewport: true)
+
+        #expect(activeHolding.shouldHold)
+        #expect(!hiddenHolding.shouldHold)
+        #expect(!backgroundedHolding.shouldHold)
+        #expect(activeHolding != hiddenHolding)
+        #expect(activeHolding != backgroundedHolding)
+    }
+
+    @Test func lifecyclePreservesDesktopSizeModeAndReadinessChecksAcrossTabReturn() {
+        let active = TerminalLifecycle(isActive: true, isSceneActive: true)
+        let desktopHolding = active.sizeHolding(
+            opens: 2, sizeMode: .desktop, isShown: true, hasViewport: true)
+        let notShownHolding = active.sizeHolding(
+            opens: 2, sizeMode: .wantPhone, isShown: false, hasViewport: true)
+        let missingViewportHolding = active.sizeHolding(
+            opens: 2, sizeMode: .wantPhone, isShown: true, hasViewport: false)
+        let readyPhoneHolding = active.sizeHolding(
+            opens: 2, sizeMode: .wantPhone, isShown: true, hasViewport: true)
+
+        #expect(!desktopHolding.shouldHold)
+        #expect(!notShownHolding.shouldHold)
+        #expect(!missingViewportHolding.shouldHold)
+        #expect(readyPhoneHolding.shouldHold)
+    }
+
+    @Test func lifecycleGatesRouteReconnectRetriesOnActiveTabAndScene() {
+        let grid = sampleGrid()
+        let active = TerminalLifecycle(isActive: true, isSceneActive: true)
+        let hidden = TerminalLifecycle(isActive: false, isSceneActive: true)
+        let backgrounded = TerminalLifecycle(isActive: true, isSceneActive: false)
+
+        #expect(active.shouldRetry(routeReached: true, seeing: .paused(grid)))
+        #expect(active.shouldRetry(routeReached: true, seeing: .ended("lost", last: grid)))
+        #expect(active.shouldRetry(routeReached: true, seeing: .opening))
+        #expect(!active.shouldRetry(routeReached: false, seeing: .paused(grid)))
+        #expect(!active.shouldRetry(routeReached: true, seeing: .closed))
+
+        #expect(!hidden.shouldRetry(routeReached: true, seeing: .paused(grid)))
+        #expect(!hidden.shouldRetry(routeReached: true, seeing: .ended("lost", last: grid)))
+        #expect(!hidden.shouldRetry(routeReached: true, seeing: .opening))
+
+        #expect(!backgrounded.shouldRetry(routeReached: true, seeing: .paused(grid)))
+        #expect(!backgrounded.shouldRetry(routeReached: true, seeing: .ended("lost", last: grid)))
+    }
 }

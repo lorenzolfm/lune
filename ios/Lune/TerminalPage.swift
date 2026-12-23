@@ -7,18 +7,6 @@ struct TerminalPlace: Hashable {
     let title: String
 }
 
-private struct Viewing: Equatable {
-    let opens: UInt64
-    let active: Bool
-}
-
-private struct SizeHolding: Equatable {
-    let opens: UInt64
-    let active: Bool
-    let wanted: Bool
-    let ready: Bool
-}
-
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
@@ -49,6 +37,10 @@ struct TerminalContent: View {
     @State private var failed: String?
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
+
+    private var lifecycle: TerminalLifecycle {
+        TerminalLifecycle(isActive: isActive, isSceneActive: phase == .active)
+    }
 
     private var font: TerminalFont {
         TerminalFont(dynamicTypeSize: dynamicTypeSize)
@@ -94,15 +86,15 @@ struct TerminalContent: View {
                 resizeHold(hold, to: updated)
             }
             .onChange(of: luned.reachedRoute(to: terminal)) { _, route in
-                if route != nil, phase == .active, seeing.awaitsFrames {
+                if lifecycle.shouldRetry(routeReached: route != nil, seeing: seeing) {
                     retry()
                 }
             }
-            .task(id: Viewing(opens: opens, active: phase == .active)) { await show() }
+            .task(id: lifecycle.viewing(opens: opens)) { await show() }
             .task(
-                id: SizeHolding(
-                    opens: opens, active: phase == .active, wanted: sizeMode.wantsPhone,
-                    ready: isShown && viewport != nil)
+                id: lifecycle.sizeHolding(
+                    opens: opens, sizeMode: sizeMode, isShown: isShown, hasViewport: viewport != nil
+                )
             ) { await holdSize() }
     }
 
@@ -175,7 +167,7 @@ extension TerminalContent {
     }
 
     private func holdSize() async {
-        guard phase == .active, sizeMode.wantsPhone, isShown, let cells = viewport
+        guard lifecycle.isForegroundActive, sizeMode.wantsPhone, isShown, let cells = viewport
         else { return }
         guard let hold = openSizeHold(cells) else { return }
         sizeMode = .opening(hold)
@@ -242,7 +234,7 @@ extension TerminalContent {
     }
 
     private func show() async {
-        guard phase == .active else { return }
+        guard lifecycle.isForegroundActive else { return }
         if case .closed = seeing { return }
         let view: TerminalView
         do {

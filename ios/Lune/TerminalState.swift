@@ -1,6 +1,50 @@
 import Accessibility
 import LunePhone
 
+struct TerminalViewing: Equatable {
+    let opens: UInt64
+    let active: Bool
+
+    var shouldStream: Bool { active }
+}
+
+struct TerminalSizeHolding: Equatable {
+    let opens: UInt64
+    let active: Bool
+    let wanted: Bool
+    let ready: Bool
+
+    var shouldHold: Bool { active && wanted && ready }
+}
+
+struct TerminalLifecycle: Equatable {
+    let isActive: Bool
+    let isSceneActive: Bool
+
+    var isForegroundActive: Bool { isActive && isSceneActive }
+
+    func viewing(opens: UInt64) -> TerminalViewing {
+        TerminalViewing(opens: opens, active: isForegroundActive)
+    }
+
+    func sizeHolding(
+        opens: UInt64,
+        sizeMode: SizeMode,
+        isShown: Bool,
+        hasViewport: Bool
+    ) -> TerminalSizeHolding {
+        TerminalSizeHolding(
+            opens: opens,
+            active: isForegroundActive,
+            wanted: sizeMode.wantsPhone,
+            ready: isShown && hasViewport)
+    }
+
+    func shouldRetry(routeReached: Bool, seeing: Seeing) -> Bool {
+        routeReached && isForegroundActive && seeing.awaitsFrames
+    }
+}
+
 enum Seeing {
     case opening
     case shown(TerminalGrid, through: TerminalView)
