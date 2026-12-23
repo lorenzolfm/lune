@@ -1235,6 +1235,39 @@ impl McpRegistry {
         enabled
     }
 
+    fn effective_harness_rules(
+        server: &McpServerConfig,
+        server_override: Option<&ProjectServerOverride>,
+    ) -> (Option<HarnessSet>, HarnessSet) {
+        let mut allow = server.allow;
+        let mut deny = server.deny;
+        if let Some(override_entry) = server_override {
+            if let Some(override_allow) = override_entry.allow {
+                allow = Some(override_allow);
+            }
+            if let Some(override_deny) = override_entry.deny {
+                deny = override_deny;
+            }
+        }
+        (allow, deny)
+    }
+
+    fn allows_harness(
+        &self,
+        harness: Harness,
+        allow: Option<HarnessSet>,
+        deny: HarnessSet,
+    ) -> bool {
+        let allowed_globally = self
+            .defaults
+            .allow_harnesses
+            .is_none_or(|set| set.contains(harness))
+            && !self.defaults.deny_harnesses.contains(harness);
+        let allowed_server =
+            allow.is_none_or(|set| set.contains(harness)) && !deny.contains(harness);
+        allowed_globally && allowed_server
+    }
+
     fn server_targets_harness(
         &self,
         name: &ServerName,
@@ -1247,26 +1280,11 @@ impl McpRegistry {
         if !self.base_enabled_for(name, project) {
             return false;
         }
-        let mut allow = server.allow;
-        let mut deny = server.deny;
-        if let Some(rules) = project.and_then(|project_name| self.projects.get(project_name))
-            && let Some(server_override) = rules.servers.get(name)
-        {
-            if let Some(override_allow) = server_override.allow {
-                allow = Some(override_allow);
-            }
-            if let Some(override_deny) = server_override.deny {
-                deny = override_deny;
-            }
-        }
-        let allowed_globally = self
-            .defaults
-            .allow_harnesses
-            .is_none_or(|set| set.contains(harness))
-            && !self.defaults.deny_harnesses.contains(harness);
-        let allowed_server =
-            allow.is_none_or(|set| set.contains(harness)) && !deny.contains(harness);
-        allowed_globally && allowed_server
+        let server_override = project
+            .and_then(|project_name| self.projects.get(project_name))
+            .and_then(|rules| rules.servers.get(name));
+        let (allow, deny) = Self::effective_harness_rules(server, server_override);
+        self.allows_harness(harness, allow, deny)
     }
 
     #[must_use]
@@ -1277,36 +1295,23 @@ impl McpRegistry {
             let base_enabled = self.base_enabled_for(name, project);
             let mut source = ResolutionSource::Global;
             let mut transport = server.transport.clone();
-            let mut allow = server.allow;
-            let mut deny = server.deny;
+            let server_override = project_rules.and_then(|rules| rules.servers.get(name));
 
             if let (Some(project_name), Some(rules)) = (project, project_rules) {
                 if rules.enable.contains(name) || rules.disable.contains(name) {
                     source = ResolutionSource::Project(project_name.clone());
                 }
-                if let Some(server_override) = rules.servers.get(name) {
+                if let Some(override_entry) = server_override {
                     source = ResolutionSource::Project(project_name.clone());
-                    if let Some(override_allow) = server_override.allow {
-                        allow = Some(override_allow);
-                    }
-                    if let Some(override_deny) = server_override.deny {
-                        deny = override_deny;
-                    }
-                    transport = apply_transport_override(&transport, &server_override.transport);
+                    transport = apply_transport_override(&transport, &override_entry.transport);
                 }
             }
+            let (allow, deny) = Self::effective_harness_rules(server, server_override);
 
             let mut harnesses = HarnessSet::new();
             for harness in Harness::ALL {
                 let supported = matches!(launch_injection(harness), LaunchInjection::Supported);
-                let allowed_globally = self
-                    .defaults
-                    .allow_harnesses
-                    .is_none_or(|set| set.contains(harness))
-                    && !self.defaults.deny_harnesses.contains(harness);
-                let allowed_server =
-                    allow.is_none_or(|set| set.contains(harness)) && !deny.contains(harness);
-                if supported && base_enabled && allowed_globally && allowed_server {
+                if supported && base_enabled && self.allows_harness(harness, allow, deny) {
                     harnesses.insert(harness);
                 }
             }
@@ -2680,126 +2685,37 @@ pub fn discover_native(
     Ok(found)
 }
 
-fn discover_claude_json(path: &Path) -> Result<Vec<DiscoveredServer>, String> {
+fn read_non_empty_config(path: &Path) -> Result<Option<String>, String> {
     let content = match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(content)) => content,
-        Ok(None) => return Ok(Vec::new()),
+        Ok(None) => return Ok(None),
         Err(error) => return Err(error.format_with_path(path)),
     };
     if content.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let root: JsonValue =
-        serde_json::from_str(&content).map_err(|error| format!("{}: {error}", path.display()))?;
-    let Some(servers) = root.get("mcpServers").and_then(JsonValue::as_object) else {
-        return Ok(Vec::new());
-    };
+    Ok(Some(content))
+}
+
+fn collect_discovered_servers<'a, V: 'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a V)>,
+    origin: ImportOrigin,
+    mut parse_entry: impl FnMut(&'a V) -> Option<(McpTransport, Option<bool>)>,
+) -> Vec<DiscoveredServer> {
     let mut discovered = Vec::new();
-    for (raw_name, val) in servers {
+    for (raw_name, value) in entries {
         if discovered.len() >= SERVERS_MAX {
             break;
         }
         let Ok(name) = ServerName::parse(raw_name) else {
             continue;
         };
-        let Some(object) = val.as_object() else {
-            continue;
-        };
-        let Some(transport) = parse_json_transport(object) else {
+        let Some((transport, enabled)) = parse_entry(value) else {
             continue;
         };
         discovered.push(DiscoveredServer {
             name,
-            origin: ImportOrigin::Claude,
-            config: McpServerConfig {
-                transport,
-                enabled: Some(true),
-                allow: None,
-                deny: HarnessSet::new(),
-            },
-        });
-    }
-    assert!(discovered.len() <= SERVERS_MAX);
-    Ok(discovered)
-}
-
-fn parse_json_transport(object: &JsonMap<String, JsonValue>) -> Option<McpTransport> {
-    if let Some(raw_command) = object.get("command").and_then(JsonValue::as_str) {
-        let command = ServerCommand::parse(raw_command).ok()?;
-        let args = match object.get("args") {
-            None => Vec::new(),
-            Some(value) => {
-                let items = value.as_array()?;
-                let mut parsed = Vec::with_capacity(items.len());
-                for item in items {
-                    parsed.push(item.as_str()?.to_owned());
-                }
-                parsed
-            }
-        };
-        let env = match object.get("env") {
-            None => BTreeMap::new(),
-            Some(value) => {
-                let map = value.as_object()?;
-                let mut parsed = BTreeMap::new();
-                for (key, entry) in map {
-                    parsed.insert(key.clone(), entry.as_str()?.to_owned());
-                }
-                parsed
-            }
-        };
-        return McpTransport::stdio(command, args, env).ok();
-    }
-    if let Some(raw_url) = object.get("url").and_then(JsonValue::as_str) {
-        let url = ServerUrl::parse(raw_url).ok()?;
-        let headers = match object.get("headers") {
-            None => BTreeMap::new(),
-            Some(value) => {
-                let map = value.as_object()?;
-                let mut parsed = BTreeMap::new();
-                for (key, entry) in map {
-                    parsed.insert(key.clone(), entry.as_str()?.to_owned());
-                }
-                parsed
-            }
-        };
-        return McpTransport::http(url, headers).ok();
-    }
-    None
-}
-
-fn discover_codex_toml(path: &Path) -> Result<Vec<DiscoveredServer>, String> {
-    let content = match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
-        Ok(Some(content)) => content,
-        Ok(None) => return Ok(Vec::new()),
-        Err(error) => return Err(error.format_with_path(path)),
-    };
-    if content.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let root: toml::Table =
-        toml::from_str(&content).map_err(|error| format!("{}: {error}", path.display()))?;
-    let Some(servers) = root.get("mcp_servers").and_then(Value::as_table) else {
-        return Ok(Vec::new());
-    };
-    let mut discovered = Vec::new();
-    for (raw_name, val) in servers {
-        if discovered.len() >= SERVERS_MAX {
-            break;
-        }
-        let Ok(name) = ServerName::parse(raw_name) else {
-            continue;
-        };
-        let Some(table) = val.as_table() else {
-            continue;
-        };
-        let Some(transport) = parse_codex_transport(table) else {
-            continue;
-        };
-        let enabled = table.get("enabled").and_then(Value::as_bool);
-        discovered.push(DiscoveredServer {
-            name,
-            origin: ImportOrigin::Codex,
+            origin,
             config: McpServerConfig {
                 transport,
                 enabled,
@@ -2809,34 +2725,121 @@ fn discover_codex_toml(path: &Path) -> Result<Vec<DiscoveredServer>, String> {
         });
     }
     assert!(discovered.len() <= SERVERS_MAX);
-    Ok(discovered)
+    discovered
+}
+
+fn parse_string_array<V>(
+    value: Option<&V>,
+    as_array: impl FnOnce(&V) -> Option<&Vec<V>>,
+    as_str: impl Fn(&V) -> Option<&str>,
+) -> Option<Vec<String>> {
+    let Some(value) = value else {
+        return Some(Vec::new());
+    };
+    let items = as_array(value)?;
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        parsed.push(as_str(item)?.to_owned());
+    }
+    Some(parsed)
+}
+
+fn extend_string_map<'a, V: 'a, I>(
+    target: &mut BTreeMap<String, String>,
+    value: Option<&'a V>,
+    as_map: impl FnOnce(&'a V) -> Option<I>,
+    as_str: impl Fn(&'a V) -> Option<&'a str>,
+) -> Option<()>
+where
+    I: IntoIterator<Item = (&'a String, &'a V)>,
+{
+    let Some(value) = value else {
+        return Some(());
+    };
+    for (key, entry) in as_map(value)? {
+        target.insert(key.clone(), as_str(entry)?.to_owned());
+    }
+    Some(())
+}
+
+fn parse_string_map<'a, V: 'a, I>(
+    value: Option<&'a V>,
+    as_map: impl FnOnce(&'a V) -> Option<I>,
+    as_str: impl Fn(&'a V) -> Option<&'a str>,
+) -> Option<BTreeMap<String, String>>
+where
+    I: IntoIterator<Item = (&'a String, &'a V)>,
+{
+    let mut parsed = BTreeMap::new();
+    extend_string_map(&mut parsed, value, as_map, as_str)?;
+    Some(parsed)
+}
+
+fn discover_claude_json(path: &Path) -> Result<Vec<DiscoveredServer>, String> {
+    let Some(content) = read_non_empty_config(path)? else {
+        return Ok(Vec::new());
+    };
+    let root: JsonValue =
+        serde_json::from_str(&content).map_err(|error| format!("{}: {error}", path.display()))?;
+    let Some(servers) = root.get("mcpServers").and_then(JsonValue::as_object) else {
+        return Ok(Vec::new());
+    };
+    Ok(collect_discovered_servers(
+        servers,
+        ImportOrigin::Claude,
+        |value| {
+            let object = value.as_object()?;
+            let transport = parse_json_transport(object)?;
+            Some((transport, Some(true)))
+        },
+    ))
+}
+
+fn parse_json_transport(object: &JsonMap<String, JsonValue>) -> Option<McpTransport> {
+    if let Some(raw_command) = object.get("command").and_then(JsonValue::as_str) {
+        let command = ServerCommand::parse(raw_command).ok()?;
+        let args = parse_string_array(object.get("args"), JsonValue::as_array, JsonValue::as_str)?;
+        let env = parse_string_map(object.get("env"), JsonValue::as_object, JsonValue::as_str)?;
+        return McpTransport::stdio(command, args, env).ok();
+    }
+    if let Some(raw_url) = object.get("url").and_then(JsonValue::as_str) {
+        let url = ServerUrl::parse(raw_url).ok()?;
+        let headers = parse_string_map(
+            object.get("headers"),
+            JsonValue::as_object,
+            JsonValue::as_str,
+        )?;
+        return McpTransport::http(url, headers).ok();
+    }
+    None
+}
+
+fn discover_codex_toml(path: &Path) -> Result<Vec<DiscoveredServer>, String> {
+    let Some(content) = read_non_empty_config(path)? else {
+        return Ok(Vec::new());
+    };
+    let root: toml::Table =
+        toml::from_str(&content).map_err(|error| format!("{}: {error}", path.display()))?;
+    let Some(servers) = root.get("mcp_servers").and_then(Value::as_table) else {
+        return Ok(Vec::new());
+    };
+    Ok(collect_discovered_servers(
+        servers,
+        ImportOrigin::Codex,
+        |value| {
+            let table = value.as_table()?;
+            let transport = parse_codex_transport(table)?;
+            let enabled = table.get("enabled").and_then(Value::as_bool);
+            Some((transport, enabled))
+        },
+    ))
 }
 
 fn parse_codex_transport(table: &toml::Table) -> Option<McpTransport> {
     if let Some(raw_command) = table.get("command").and_then(Value::as_str) {
         let command = ServerCommand::parse(raw_command).ok()?;
-        let args = match table.get("args") {
-            None => Vec::new(),
-            Some(value) => {
-                let items = value.as_array()?;
-                let mut parsed = Vec::with_capacity(items.len());
-                for item in items {
-                    parsed.push(item.as_str()?.to_owned());
-                }
-                parsed
-            }
-        };
-        let mut env = match table.get("env") {
-            None => BTreeMap::new(),
-            Some(value) => {
-                let map = value.as_table()?;
-                let mut parsed = BTreeMap::new();
-                for (key, entry) in map {
-                    parsed.insert(key.clone(), entry.as_str()?.to_owned());
-                }
-                parsed
-            }
-        };
+        let args = parse_string_array(table.get("args"), Value::as_array, Value::as_str)?;
+        let mut env = parse_string_map(table.get("env"), Value::as_table, Value::as_str)?;
         if let Some(env_vars) = table.get("env_vars") {
             let items = env_vars.as_array()?;
             for item in items {
@@ -2854,12 +2857,7 @@ fn parse_codex_transport(table: &toml::Table) -> Option<McpTransport> {
         let url = ServerUrl::parse(raw_url).ok()?;
         let mut headers = BTreeMap::new();
         for key in ["http_headers", "headers"] {
-            if let Some(value) = table.get(key) {
-                let map = value.as_table()?;
-                for (header_key, entry) in map {
-                    headers.insert(header_key.clone(), entry.as_str()?.to_owned());
-                }
-            }
+            extend_string_map(&mut headers, table.get(key), Value::as_table, Value::as_str)?;
         }
         if let Some(value) = table.get("env_http_headers") {
             let map = value.as_table()?;
@@ -3593,5 +3591,171 @@ command = "npx"
         let warnings = loaded.registry.unsupported_harness_warnings(None);
         assert!(warnings.iter().any(|w| w.contains("pi:")));
         assert!(warnings.iter().any(|w| w.contains("agy:")));
+    }
+
+    #[test]
+    fn project_allow_and_deny_overrides_control_unsupported_harness_warnings() {
+        let parsed = parse(
+            r#"
+[mcp.servers.github]
+command = "gh-mcp"
+allow = ["claude"]
+
+[mcp.servers.linear]
+url = "https://mcp.linear.app/mcp"
+
+[mcp.projects.allow_pi]
+disable = ["linear"]
+
+[mcp.projects.allow_pi.servers.github]
+allow = ["claude", "pi"]
+
+[mcp.projects.deny_pi.servers.linear]
+deny = ["pi"]
+"#,
+        );
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        let dir = tempfile::tempdir().unwrap();
+        let lookup = |_: &str| None;
+
+        let global_pi =
+            prepare_from_registry(&parsed.registry, Harness::Pi, None, dir.path(), 1, &lookup)
+                .unwrap();
+        assert!(global_pi.unsupported.is_some());
+
+        let deny_pi = project_name("deny_pi");
+        let denied = prepare_from_registry(
+            &parsed.registry,
+            Harness::Pi,
+            Some(&deny_pi),
+            dir.path(),
+            2,
+            &lookup,
+        )
+        .unwrap();
+        assert_eq!(denied.unsupported, None);
+
+        let allow_pi = project_name("allow_pi");
+        let allowed = prepare_from_registry(
+            &parsed.registry,
+            Harness::Pi,
+            Some(&allow_pi),
+            dir.path(),
+            3,
+            &lookup,
+        )
+        .unwrap();
+        assert!(allowed.unsupported.is_some());
+        assert_eq!(
+            parsed
+                .registry
+                .resolve_for_harness(Harness::Pi, Some(&allow_pi)),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn discover_native_handles_empty_missing_malformed_and_non_string_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_claude = dir.path().join("missing.json");
+        let missing_codex = dir.path().join("missing.toml");
+        assert_eq!(
+            discover_native(
+                ImportSource::All,
+                Some(&missing_claude),
+                Some(&missing_codex)
+            )
+            .unwrap(),
+            Vec::new()
+        );
+
+        let empty_claude = dir.path().join("empty.json");
+        let empty_codex = dir.path().join("empty.toml");
+        fs::write(&empty_claude, "   \n\t ").unwrap();
+        fs::set_permissions(&empty_claude, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&empty_codex, "\n  ").unwrap();
+        fs::set_permissions(&empty_codex, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            discover_native(ImportSource::All, Some(&empty_claude), Some(&empty_codex)).unwrap(),
+            Vec::new()
+        );
+
+        let bad_claude = dir.path().join("bad.json");
+        fs::write(&bad_claude, "{not json").unwrap();
+        fs::set_permissions(&bad_claude, fs::Permissions::from_mode(0o600)).unwrap();
+        let claude_err =
+            discover_native(ImportSource::Claude, Some(&bad_claude), None).unwrap_err();
+        assert!(claude_err.contains(&bad_claude.display().to_string()));
+
+        let bad_codex = dir.path().join("bad.toml");
+        fs::write(&bad_codex, "[mcp_servers\n").unwrap();
+        fs::set_permissions(&bad_codex, fs::Permissions::from_mode(0o600)).unwrap();
+        let codex_err = discover_native(ImportSource::Codex, None, Some(&bad_codex)).unwrap_err();
+        assert!(codex_err.contains(&bad_codex.display().to_string()));
+
+        let mixed_claude = dir.path().join("mixed.json");
+        fs::write(
+            &mixed_claude,
+            r#"{
+  "mcpServers": {
+    "bad_args": { "command": "npx", "args": [123] },
+    "bad_env": { "command": "npx", "env": { "A": 1 } },
+    "bad_headers": { "url": "https://example.com/mcp", "headers": { "X": false } },
+    "good": { "command": "npx", "args": ["-y"] }
+  }
+}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mixed_claude, fs::Permissions::from_mode(0o600)).unwrap();
+        let claude_found =
+            discover_native(ImportSource::Claude, Some(&mixed_claude), None).unwrap();
+        assert_eq!(claude_found.len(), 1);
+        assert_eq!(claude_found[0].name.as_str(), "good");
+        assert_eq!(claude_found[0].config.enabled, Some(true));
+
+        let mixed_codex = dir.path().join("mixed.toml");
+        fs::write(
+            &mixed_codex,
+            r#"
+[mcp_servers.bad_args]
+command = "pg-mcp"
+args = [1]
+
+[mcp_servers.bad_env]
+command = "pg-mcp"
+env = { A = 2 }
+
+[mcp_servers.bad_headers]
+url = "https://example.com/mcp"
+http_headers = { X = 3 }
+
+[mcp_servers.precedence]
+url = "https://example.com/mcp"
+enabled = false
+http_headers = { X-Order = "first", Authorization = "Basic a" }
+headers = { X-Order = "second" }
+env_http_headers = { X-Order = "ENV_VAL" }
+bearer_token_env_var = "BEARER_TOK"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mixed_codex, fs::Permissions::from_mode(0o600)).unwrap();
+        let codex_found = discover_native(ImportSource::Codex, None, Some(&mixed_codex)).unwrap();
+        assert_eq!(codex_found.len(), 1);
+        assert_eq!(codex_found[0].name.as_str(), "precedence");
+        assert_eq!(codex_found[0].config.enabled, Some(false));
+        match &codex_found[0].config.transport {
+            McpTransport::Http { headers, .. } => {
+                assert_eq!(
+                    headers.get("X-Order").map(String::as_str),
+                    Some("${ENV_VAL}")
+                );
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer ${BEARER_TOK}")
+                );
+            }
+            McpTransport::Stdio { .. } => panic!("expected http"),
+        }
     }
 }
