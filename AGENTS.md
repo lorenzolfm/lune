@@ -42,7 +42,7 @@ docker build site
 ```
 
 - `node --check site/app.js` verifies JavaScript syntax in `site/app.js`.
-- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks local asset URLs, runs the app’s startup assertions, and clicks each mode tab.
+- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks the markup, every local asset and font URL, text and focus contrast, and that all text shows without JavaScript. It then runs the app: with reduced motion, in short landscape windows, scrolling down and back up on wide and narrow screens, and with each copy button.
 - To check a document root you already have, pass its path. For example, `node site/validate.js site` checks the working tree without building an image.
 - `docker build site` validates the static site container image build without pushing.
 
@@ -62,11 +62,11 @@ nix build -L -f nix/garimpo.nix smoke && ./result/bin/check-garimpo-images
 
 ## Platform Validation
 
-Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux`. Garimpo skips drafts. If a pull request or a push to `main` changes what the iOS app is built from, the `ios` step in `ci.toml` also builds the simulator app. Pushes to `main` also build `packages.x86_64-linux.luned` in `package-linux`, and run the `macos` step (`packages.aarch64-darwin.tests` and `packages.aarch64-darwin.luned`). Both Mac steps run on one Mac that takes one job at a time, so a pull request that needs `ios` stays pending while that Mac is asleep or offline. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
+Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux`. Garimpo skips drafts. If a pull request or a push to `main` changes what the iOS app is built from, the `ios` step in `ci.toml` also builds the simulator app. Pushes to `main` also build `packages.x86_64-linux.luned` in `package-linux`, run every macOS test (`packages.aarch64-darwin.tests`) in `macos`, and build `packages.aarch64-darwin.luned` in `package-macos` once those tests pass. All three Mac steps run on one Mac that takes one job at a time, so a pull request that needs `ios` stays pending while that Mac is asleep or offline. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
 
 No pull request check builds the daemon for macOS or runs the iOS tests, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
 
-- Run `nix build .#packages.<system>.tests` (for example `nix build .#packages.aarch64-darwin.tests` or `nix build .#packages.aarch64-linux.tests`) to build and run every test for your platform. It holds the `cargo-tests-*` checks: `cargo-tests-1` and `cargo-tests-2` each run half of the tests from one shared build, which also runs the doctests, and `cargo-tests-voiceless` runs the `lune` library's tests without default features.
+- Run `nix build .#packages.<system>.tests` (for example `nix build .#packages.aarch64-darwin.tests` or `nix build .#packages.aarch64-linux.tests`) to build and run every test for your platform. It holds the `cargo-tests-*` checks: `cargo-tests-1` and `cargo-tests-2` each run half of the tests from one shared build, which also runs the doctests, and `cargo-tests-voiceless` runs the `lune` library's tests without default features. On macOS `cargo-tests-1` runs all of them, as the Mac builds one derivation at a time.
 - Run `dev ios` on macOS to verify the iOS simulator build locally.
 - Run `dev ci` to inspect `garimpo / all`, and on `main` the release build too.
 - `when.paths` of the `ios` step in `ci.toml` lists what the app is built from. `nix/ios-inputs.nix` takes the crates from the Cargo manifests and holds the other inputs. `dev lint` and the `ios-inputs` check name each path to add to or remove from `ci.toml`. Add a new input that isn't a crate to both files by hand.
@@ -78,5 +78,5 @@ No pull request check builds the daemon for macOS or runs the iOS tests, and no 
 - **No comments in source files**: Comments are forbidden in Rust (including `#[doc = ...]`), Nix (including `#` comments inside indented `'' ... ''` bash strings), Swift, TypeScript, JavaScript, Proto, TOML, YAML (including workflow `run:` blocks), Dockerfile, Fish, TLA+, CSS, HTML, JSON, and VHS tapes. Express intent through names, types, and tests.
 - **No standalone shell scripts**: Standalone `*.sh` and `*.bash` files are rejected, except the root `install.sh`, which must run without Nix. Other shell scripts must live inline in `.nix` files via `pkgs.writeShellApplication`.
 - **No rule suppressions**: `ast-grep-ignore` directives anywhere in checked files fail the check.
-- **Every tracked non-skipped file must have a matching rule**: Only `LICENSE`, `*.lock`, `*.md`, `*.png`, `*.svg`, and `*.webp` are skipped.
+- **Every tracked non-skipped file must have a matching rule**: Only `LICENSE`, `*.lock`, `*.md`, `*.png`, `*.svg`, `*.webp`, and `*.woff2` are skipped.
 - **Flake input parity**: Do not add new inputs to `flake.nix` without keeping exact 1:1 parity between `flake.lock` nodes and direct `flake.nix` inputs.

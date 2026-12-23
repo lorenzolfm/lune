@@ -96,6 +96,26 @@ struct SurfaceAnnouncementsTests {
         #expect(outages.heard([reach("mac", .reached), reach("linux", offline)]).isEmpty)
     }
 
+    @Test func filteredOutagesTrackHiddenMachinesWithoutFalseAlerts() {
+        let macOffline = [reach("mac", offline), reach("linux", .reached)]
+        let bothOffline = [reach("mac", offline), reach("linux", offline)]
+        let bothOnline = [reach("mac", .reached), reach("linux", .reached)]
+        let linuxOffline = [reach("mac", .reached), reach("linux", offline)]
+        var outages = MachineOutages(macOffline)
+
+        #expect(outages.heard(macOffline, only: "linux").isEmpty)
+        #expect(outages.heard(macOffline, only: nil).isEmpty)
+        #expect(outages.heard(macOffline, only: "mac").isEmpty)
+
+        #expect(outages.heard(bothOffline, only: "mac").isEmpty)
+        #expect(outages.heard(bothOffline, only: nil).isEmpty)
+        #expect(outages.heard(macOffline, only: nil) == [Spoken("linux is back online")])
+
+        #expect(outages.heard(bothOnline, only: "linux").isEmpty)
+        #expect(outages.heard(linuxOffline, only: "linux") == [Spoken("linux is offline", .high)])
+        #expect(outages.heard(bothOnline, only: "linux") == [Spoken("linux is back online")])
+    }
+
     @Test func aRetriedMachineSpeaksWhetherItCameBack() {
         var outages = MachineOutages([reach("mac", .reaching)])
         #expect(outages.heard([reach("mac", .reached)]).isEmpty)
@@ -123,6 +143,60 @@ struct SurfaceAnnouncementsTests {
         bus.uncover(tab)
         bus.close(tab)
         #expect(!bus.isFrontmost(tab))
+    }
+
+    @Test func treeViewAndProjectViewHandoffSuppressesDuplicateOfflineAlerts() {
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let treeSurface = UUID()
+        let projectSurface = UUID()
+        let macOffline = Spoken("mac is offline", .high)
+        let macOnline = Spoken("mac is back online")
+        var treeOutages = MachineOutages([reach("mac", .reached), reach("linux", .reached)])
+
+        bus.uncover(treeSurface)
+        #expect(bus.isFrontmost(treeSurface))
+
+        for spoken in treeOutages.heard([reach("mac", offline), reach("linux", .reached)])
+        where bus.isFrontmost(treeSurface) {
+            bus.post(spoken)
+        }
+        #expect(delivered == [macOffline])
+
+        var projectOutages = MachineOutages([reach("mac", offline)])
+        bus.uncover(projectSurface)
+        #expect(bus.isFrontmost(projectSurface))
+        #expect(!bus.isFrontmost(treeSurface))
+
+        for spoken in treeOutages.heard([reach("mac", .reached), reach("linux", .reached)])
+        where bus.isFrontmost(treeSurface) {
+            bus.post(spoken)
+        }
+        for spoken in projectOutages.heard([reach("mac", .reached)])
+        where bus.isFrontmost(projectSurface) {
+            bus.post(spoken)
+        }
+        #expect(delivered == [macOffline, macOnline])
+
+        bus.close(projectSurface)
+        #expect(bus.isFrontmost(treeSurface))
+
+        for spoken in treeOutages.heard([reach("mac", offline), reach("linux", .reached)])
+        where bus.isFrontmost(treeSurface) {
+            bus.post(spoken)
+        }
+        #expect(delivered == [macOffline, macOnline, macOffline])
+    }
+
+    @Test func worktreeHeaderMenuAccessibilityLabelIncludesTrimmedNameOrFallsBack() {
+        #expect(
+            WorktreeHeader.menuAccessibilityLabel(for: "feature-login")
+                == "Worktree actions for feature-login")
+        #expect(
+            WorktreeHeader.menuAccessibilityLabel(for: "  fix-ci \n")
+                == "Worktree actions for fix-ci")
+        #expect(WorktreeHeader.menuAccessibilityLabel(for: "") == "Worktree actions")
+        #expect(WorktreeHeader.menuAccessibilityLabel(for: "   \t\n ") == "Worktree actions")
     }
 
     @Test func filteredWorkSpeaksSearchCountsAndZeroResults() throws {
@@ -204,6 +278,82 @@ struct SurfaceAnnouncementsTests {
         let sent = await outbox.send { _ in }
         #expect(sent == .sent)
         #expect(outbox.typed.isEmpty)
+    }
+
+    private let offline = Reached.unreached(why: Explained("offline"), since: nil)
+
+    private func reach(_ name: String, _ reached: Reached) -> MachineReach {
+        MachineReach(name: name, via: name, reached: reached)
+    }
+}
+
+@MainActor
+struct ReachabilityAnnouncementsTests {
+    @Test func activeSurfaceOwnershipTracksInactiveMountModeToggleAndSheetPresentation() {
+        let bus = AnnouncementBus(deliver: { _ in })
+        let inbox = UUID()
+        let summary = UUID()
+        let askSheet = UUID()
+
+        bus.uncover(inbox)
+        #expect(bus.isFrontmost(inbox))
+
+        bus.setActive(false, surface: summary)
+        #expect(bus.isFrontmost(inbox))
+        #expect(!bus.isFrontmost(summary))
+
+        bus.setActive(true, surface: summary)
+        #expect(bus.isFrontmost(summary))
+        #expect(!bus.isFrontmost(inbox))
+
+        bus.uncover(askSheet)
+        #expect(bus.isFrontmost(askSheet))
+        #expect(!bus.isFrontmost(summary))
+
+        bus.close(askSheet)
+        #expect(bus.isFrontmost(summary))
+
+        bus.setActive(false, surface: summary)
+        #expect(!bus.isFrontmost(summary))
+        #expect(bus.isFrontmost(inbox))
+
+        bus.setActive(true, surface: summary)
+        #expect(bus.isFrontmost(summary))
+
+        bus.close(summary)
+        #expect(!bus.isFrontmost(summary))
+        #expect(bus.isFrontmost(inbox))
+    }
+
+    @Test func machineReachMapsWatchedReachHostAndStatus() {
+        let watched = Reach(
+            id: 1, host: "desktop",
+            wire: .refused(why: Explained("timeout"), last: nil, since: nil))
+        let mapped = MachineReach(watched)
+
+        #expect(mapped.name == "desktop")
+        #expect(mapped.via == "desktop")
+        #expect(mapped.reached == .unreached(why: Explained("timeout"), since: nil))
+    }
+
+    @Test func watchedHostEditsStaySilentWhileDisconnectRetryAndRecoverySpeak() {
+        var outages = MachineOutages([reach("desktop", .reached)])
+
+        #expect(outages.heard([reach("desktop", .reached), reach("mac", .reaching)]).isEmpty)
+        #expect(outages.heard([reach("desktop", .reached), reach("mac", .reached)]).isEmpty)
+        #expect(outages.heard([reach("mac", .reached), reach("desktop", .reached)]).isEmpty)
+        #expect(
+            outages.heard([reach("mac", .reached), reach("desktop", offline)])
+                == [Spoken("desktop is offline", .high)])
+        #expect(outages.heard([reach("desktop", offline), reach("mac", .reached)]).isEmpty)
+        #expect(outages.heard([reach("desktop", .reaching), reach("mac", .reached)]).isEmpty)
+        #expect(
+            outages.heard([reach("desktop", .reached), reach("mac", .reached)])
+                == [Spoken("desktop is back online")])
+        #expect(
+            outages.heard([reach("desktop", .reached), reach("mac", offline)])
+                == [Spoken("mac is offline", .high)])
+        #expect(outages.heard([reach("desktop", .reached)]).isEmpty)
     }
 
     private let offline = Reached.unreached(why: Explained("offline"), since: nil)

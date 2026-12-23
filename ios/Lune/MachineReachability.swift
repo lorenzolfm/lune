@@ -74,6 +74,10 @@ struct MachineReach: Equatable {
         self.init(name: machine.name, via: machine.at.via, reached: machine.reached)
     }
 
+    init(_ reach: Reach) {
+        self.init(name: reach.host, via: reach.host, reached: reach.reached)
+    }
+
     var isReached: Bool { reached.isReached }
 
     var away: AwayMachine? {
@@ -171,6 +175,51 @@ enum MachineReachability {
             parts.append(status)
         }
         return parts.joined(separator: ", ")
+    }
+
+    static func canMutate(reached: Bool, busy: Bool = false) -> Bool {
+        reached && !busy
+    }
+
+    static func blockedReason(machine: String, reached: Reached?) -> String? {
+        switch reached {
+        case .reached: nil
+        case .reaching: "Still reaching \(machine). Try again when it connects."
+        case .unreached: "\(machine) is offline. Try again when it reconnects."
+        case nil: "The phone no longer shows \(machine)."
+        }
+    }
+
+    static func flowsStaleFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {
+        switch (hasStaleFlows, hasStaleOvernight) {
+        case (true, true):
+            "Flows and overnight queues from offline machines may be out of date until they reconnect."
+        case (true, false):
+            "Flows from offline machines may be out of date until they reconnect."
+        case (false, true):
+            "Overnight queues from offline machines may be out of date until they reconnect."
+        case (false, false):
+            nil
+        }
+    }
+
+    static func projectStaleFooter(hasCachedContent: Bool) -> String? {
+        hasCachedContent
+            ? "Worktrees and views shown here may be out of date until this machine reconnects."
+            : nil
+    }
+
+    static func inboxStaleFooter(hasStaleNeeds: Bool, hasStaleAgents: Bool) -> String? {
+        switch (hasStaleNeeds, hasStaleAgents) {
+        case (true, true):
+            "Needs and agents from offline machines may be out of date until they reconnect."
+        case (true, false):
+            "Needs from offline machines may be out of date until they reconnect."
+        case (false, true):
+            "Agents from offline machines may be out of date until they reconnect."
+        case (false, false):
+            nil
+        }
     }
 }
 
@@ -277,12 +326,16 @@ struct OfflineHostBanner: View {
         switchAction == nil && away.status.isUnreached
     }
 
+    var reachWords: ReachWords {
+        ReachWords(reached: away.status.reached, via: away.via, showsRetry: false)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
             Label(away.name, systemImage: away.status.indicatorSymbol)
                 .font(Palette.Typography.rowTitle)
                 .foregroundStyle(Palette.text)
-            ReachWords(reached: away.status.reached, via: away.via)
+            reachWords
                 .font(Palette.Typography.rowSubtitle)
             if let switchAction {
                 let buttonTitle = "Switch to \(switchAction.target)"

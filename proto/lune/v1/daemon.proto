@@ -74,6 +74,7 @@ service Daemon {
   rpc PostReviewComments(PostReviewCommentsRequest) returns (stream PostReviewCommentsResponse);
   rpc WatchReview(WatchReviewRequest) returns (google.protobuf.Empty);
   rpc UnwatchReview(UnwatchReviewRequest) returns (UnwatchReviewResponse);
+  rpc SetReviewHidden(SetReviewHiddenRequest) returns (SetReviewHiddenResponse);
   rpc StartOrchestrator(StartOrchestratorRequest) returns (StartOrchestratorResponse);
   rpc StopOrchestrator(StopOrchestratorRequest) returns (StopOrchestratorResponse);
   rpc ListOrchestrators(ListOrchestratorsRequest) returns (ListOrchestratorsResponse);
@@ -90,6 +91,7 @@ service Daemon {
   rpc PruneOvernightQueue(PruneOvernightQueueRequest) returns (PruneOvernightQueueResponse);
   rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
   rpc OpenTerminal(OpenTerminalRequest) returns (OpenTerminalResponse);
+  rpc UpdateAskView(UpdateAskViewRequest) returns (UpdateAskViewResponse);
   rpc FocusView(FocusViewRequest) returns (google.protobuf.Empty);
   rpc SendInput(SendInputRequest) returns (google.protobuf.Empty);
   rpc DumpTerminal(DumpTerminalRequest) returns (DumpTerminalResponse);
@@ -1136,6 +1138,7 @@ message Terminal {
   optional TerminalRole role = 17;
   optional OrchestratorStatus orchestrator = 18;
   optional bool ship_log = 19;
+  optional AskViewInfo ask = 20;
 
   message Running {
     TerminalKey key = 1;
@@ -2433,6 +2436,7 @@ message WatchedReview {
   optional string worktree_dir = 3;
   WatchedReviewState state = 4;
   optional WatchedReviewStep ready_step = 5;
+  bool hidden = 6;
 }
 
 message WatchReviewRequest {
@@ -2449,6 +2453,23 @@ message UnwatchReviewRequest {
 
 message UnwatchReviewResponse {
   bool removed = 1;
+}
+
+message SetReviewHiddenRequest {
+  On on = 1;
+  string url = 2;
+  bool hidden = 3;
+}
+
+enum SetReviewHiddenOutcome {
+  SET_REVIEW_HIDDEN_OUTCOME_UNSPECIFIED = 0;
+  SET_REVIEW_HIDDEN_OUTCOME_CHANGED = 1;
+  SET_REVIEW_HIDDEN_OUTCOME_UNCHANGED = 2;
+  SET_REVIEW_HIDDEN_OUTCOME_NOT_WATCHED = 3;
+}
+
+message SetReviewHiddenResponse {
+  SetReviewHiddenOutcome outcome = 1;
 }
 
 enum TerminalRole {
@@ -2595,6 +2616,7 @@ message OpenTerminalRequest {
   TerminalKey beside_terminal = 4;
   Opens opens = 5;
   optional string name = 6;
+  optional AskOpen ask = 7;
 
   enum Placement {
     PLACEMENT_UNSPECIFIED = 0;
@@ -2602,6 +2624,64 @@ message OpenTerminalRequest {
     PLACEMENT_SPLIT_RIGHT = 2;
     PLACEMENT_SPLIT_DOWN = 3;
   }
+
+  message AskOpen {
+    TerminalKey caller = 1;
+    string why = 2;
+    bool keep = 3;
+  }
+}
+
+enum AskViewState {
+  ASK_VIEW_STATE_UNSPECIFIED = 0;
+  ASK_VIEW_STATE_RUNNING = 1;
+  ASK_VIEW_STATE_CLOSING = 2;
+  ASK_VIEW_STATE_KEPT = 3;
+  ASK_VIEW_STATE_WAITING_ON_USER = 4;
+  ASK_VIEW_STATE_FAILED = 5;
+  ASK_VIEW_STATE_UNANSWERED = 6;
+  ASK_VIEW_STATE_TAKEN_OVER = 7;
+}
+
+message AskViewInfo {
+  string opened_by = 1;
+  string why = 2;
+  AskViewState state = 3;
+  bool keep = 4;
+}
+
+message UpdateAskViewRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  oneof action {
+    StartTurn start_turn = 3;
+    google.protobuf.Empty prompt_sent = 4;
+    FinishTurn finish_turn = 5;
+    google.protobuf.Empty close = 6;
+  }
+
+  message StartTurn {
+    bool keep = 1;
+    optional string why = 2;
+  }
+
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_ANSWERED = 1;
+    OUTCOME_WAITING_ON_USER = 2;
+    OUTCOME_FAILED = 3;
+    OUTCOME_UNANSWERED = 4;
+  }
+
+  message FinishTurn {
+    Outcome outcome = 1;
+  }
+}
+
+message UpdateAskViewResponse {
+  optional AskViewInfo ask = 1;
+  bool closed = 2;
+  optional uint32 close_in_secs = 3;
 }
 
 message OpenTerminalResponse {

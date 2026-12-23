@@ -44,8 +44,9 @@ gh pr view          # the pull request of the branch you run on
 ## Commands
 
 ```sh
-lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
-lune ask --to <key> ["<follow-up>"] | --wait
+lune ask claude [--chrome] [--keep] [--timeout-secs <secs>] ["<brief>"]
+lune ask --to <key> [--keep] ["<follow-up>"] | --wait [--keep]
+lune ask --close <key>
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--model <model>] [--permission-mode <supervised|auto-accept-edits|auto|full-access>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
@@ -55,7 +56,7 @@ lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune commit --message "<message>" [--amend] [--all] [--dir <dir>] [--on <machine>] [<path>...]
-lune push [--force-with-lease] [--on <machine>] [<dir>]
+lune push [--force-with-lease] [--dir <dir>] [--on <machine>] [<dir>]
 lune pr --title "<title>" [--body "<body>"] [--base <branch>] [--draft] [--dir <dir>] [--on <machine>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
@@ -228,8 +229,8 @@ lune update [--mux]
 - `push` pushes the worktree's branch through luned with lease safety and
   stale-remote protection. When a locally rewritten branch needs
   `--force-with-lease`, it pushes nothing and exits 4; re-run with
-  `--force-with-lease` only after confirming. Pass `--on <machine>` and `<dir>`
-  for a remote worktree.
+  `--force-with-lease` only after confirming. Pass `--dir` and `--on <machine>`
+  for a remote worktree; `<dir>` works in place of `--dir`, but not beside it.
 - `pr` creates a GitHub pull request for the worktree's branch through luned
   with `--title` (and optional `--body`, `--base`, `--draft`, `--dir`, and
   `--on <machine>`), printing the created pull request URL and exiting 4 if the
@@ -551,16 +552,21 @@ PR's worktree.
 When a task needs what only Claude Code has, its browser (`--chrome`, through
 the user's Chrome) or its artifacts, and you are another agent, hand it over
 with `lune ask` instead of asking the user to carry it there and back. Run in a
-terminal of lune's, it opens `claude` in a new view of your worktree, beside the
-view focused last, types your brief there, waits for its turn to end, and prints the last thing it
+terminal of lune's, it opens `claude` in a new background view of your worktree,
+types your brief there, waits for its turn to end, and prints the last thing it
 said on stdout. The user sees the view in the sidebar, and can watch it work or
-take over.
+take over. Once it answers, lune closes the view by itself after a short grace
+(the answer stays where `lune ask` printed it, and the transcript stays on disk)
+unless `--keep` was passed, the user focused or typed in it, or the turn waits
+on the user (exit 6), failed or was stopped (exit 7), or went unanswered
+(exit 8).
 
 ```sh
 lune ask claude --chrome "Open https://example.com/pricing and bring back the price of each plan, as a list"
-lune ask claude < brief.md                          # a long brief, on stdin
+lune ask claude --keep < brief.md                   # keep the view open for `--to` follow-ups
 lune ask --to 12@1765000000123 "Now the yearly prices"   # the same session, one more turn
 lune ask --to 12@1765000000123 --wait               # type nothing: wait for its turn to end, and print its answer
+lune ask --close 12@1765000000123                   # close a kept ask view once done (spares views the user took over)
 ```
 
 - Claude Code starts with none of your context. Write a brief that stands on
@@ -568,6 +574,9 @@ lune ask --to 12@1765000000123 --wait               # type nothing: wait for its
   and what to bring back, in what shape. Ask for the link of each artifact it
   publishes and the path of each file it writes: only its last message comes
   back, and lune tells it so.
+- Pass `--keep` when you plan to continue the session with `--to`, and close it
+  with `lune ask --close <key>` once you are done. The sidebar marks kept ask
+  views (`kept`) separately from ones waiting on the user (`waiting`).
 - stderr names the terminal the view runs in, and the key to ask it by
   (`--to 12@1765000000123`): pass that key whole, so lune refuses a terminal
   made again since under the same number. `--to 12` names it by its number

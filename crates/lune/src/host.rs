@@ -401,10 +401,6 @@ pub enum Event {
         worktree: WorktreeId,
         answer: SourceControlAnswer,
     },
-    CommitFixSent {
-        label: String,
-        result: Result<(), String>,
-    },
     Briefed {
         number: BriefId,
         written: Written,
@@ -3066,6 +3062,11 @@ enum Effect {
     InspectReviewPost(review_post::Inspecting),
     CancelInspectReviewPost(ReviewPostId),
     PostReviewComments(review_post::Submitting),
+    SetReviewHidden {
+        on: Machine,
+        page: GitHubPullPage,
+        hidden: bool,
+    },
     UnwatchReview {
         on: Machine,
         page: GitHubPullPage,
@@ -3095,12 +3096,6 @@ enum Effect {
         worktree: WorktreeId,
         dir: Dir,
         ask: SourceControlAsk,
-    },
-    SendCommitFix {
-        on: Machine,
-        key: TerminalKey,
-        label: String,
-        prompt: String,
     },
     SyncReviewFindings {
         generation: NonZeroU64,
@@ -4667,6 +4662,67 @@ impl Runner {
                     }
                 }
             }
+            Effect::SetReviewHidden { on, page, hidden } => {
+                let verb = if hidden { "hide" } else { "show" };
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("{verb}: {why}"), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("{verb}: {busy}"), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                let kind = if hidden {
+                    ActionKind::HideReview
+                } else {
+                    ActionKind::UnhideReview
+                };
+                self.keep_change(slot.run(move || {
+                    let result = caught(kind, || {
+                        Luned::at(&luned, &on, reach::ANSWER)?.set_review_hidden(&page, hidden)
+                    });
+                    let target = format!("{}#{}", page.repository(), page.number().get());
+                    match result {
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::Changed) => {
+                            let message = if hidden {
+                                format!("hid {target} (still watching)")
+                            } else {
+                                format!("showing {target}")
+                            };
+                            let note =
+                                Said::new(message).expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::Unchanged) => {
+                            let message = if hidden {
+                                format!("{target} is already hidden")
+                            } else {
+                                format!("{target} is already visible")
+                            };
+                            let note =
+                                Said::new(message).expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::NotWatched) => {
+                            let note = Said::new(format!("{target} is not being watched"))
+                                .expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note = Said::new(format!("{verb} {target}: {why}"))
+                                .expect("set review hidden error notice is non-empty");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }));
+            }
             Effect::UnwatchReview { on, page } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned.to_owned(),
@@ -4761,14 +4817,6 @@ impl Runner {
                 dir,
                 ask,
             } => self.perform_source_control(app, on, worktree, dir, ask, now),
-            Effect::SendCommitFix {
-                on,
-                key,
-                label,
-                prompt,
-            } => {
-                self.perform_send_commit_fix(app, on, key, label, prompt, now);
-            }
             Effect::SyncReviewFindings {
                 generation,
                 state_dir,
@@ -5323,49 +5371,6 @@ impl Runner {
                 worktree,
                 answer,
             });
-        });
-    }
-
-    fn perform_send_commit_fix(
-        &self,
-        app: &mut App,
-        on: Machine,
-        key: TerminalKey,
-        label: String,
-        prompt: String,
-        now: Moment,
-    ) {
-        let luned = match self.luned() {
-            Ok(luned) => luned.to_owned(),
-            Err(why) => {
-                app.apply_at(
-                    Event::CommitFixSent {
-                        label,
-                        result: Err(why),
-                    },
-                    now,
-                );
-                return;
-            }
-        };
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                app.apply_at(
-                    Event::CommitFixSent {
-                        label,
-                        result: Err(busy.to_string()),
-                    },
-                    now,
-                );
-                return;
-            }
-        };
-        let events = self.events.to_loop();
-        slot.run(move || {
-            let result = Luned::at(&luned, &on, reach::ANSWER)
-                .and_then(|mut client| client.typed(key, &prompt));
-            events.deliver(Event::CommitFixSent { label, result });
         });
     }
 
@@ -6660,6 +6665,10 @@ impl App {
             Effect::PostReviewComments(submitting) => {
                 self.apply_at(submitting.into_refused(why), now);
             }
+            Effect::SetReviewHidden { hidden, .. } => {
+                let verb = if hidden { "hide" } else { "show" };
+                self.notice_at(Level::Error, format!("{verb}: {why}"), now);
+            }
             Effect::UnwatchReview { .. } => {
                 self.notice_at(Level::Error, format!("unwatch: {why}"), now);
             }
@@ -6694,13 +6703,6 @@ impl App {
                     on,
                     worktree,
                     answer: ask.unsent(why),
-                },
-                now,
-            ),
-            Effect::SendCommitFix { label, .. } => self.apply_at(
-                Event::CommitFixSent {
-                    label,
-                    result: Err(why),
                 },
                 now,
             ),
@@ -7499,19 +7501,6 @@ impl App {
                 worktree,
                 answer,
             } => self.source_control_answered(&on, worktree, answer),
-            Event::CommitFixSent { label, result } => {
-                match result {
-                    Ok(()) => {
-                        self.sidebar
-                            .notify(Level::Info, format!("sent the commit failure to {label}"));
-                    }
-                    Err(why) => {
-                        self.sidebar
-                            .notify(Level::Error, format!("send to {label}: {why}"));
-                    }
-                }
-                true
-            }
             Event::DiffPanelChanged { worktree } => {
                 if self.diff_panel.as_ref().is_some_and(|panel| {
                     matches!(panel.source, PanelSource::Local { .. }) && panel.worktree == worktree
@@ -7687,7 +7676,11 @@ impl App {
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_launch_warnings(launch_warnings);
                 changed |= self.hear_orchestrator_ends(now.system);
-                reviewed_worktrees.extend(self.check_watched_review_transitions());
+                let (ready_worktrees, any_ready_review) = self.check_watched_review_transitions();
+                reviewed_worktrees.extend(ready_worktrees);
+                if any_ready_review && self.sidebar.showing() == Showing::Reviews {
+                    self.ask_reviews(now.steady, true);
+                }
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
                     let mut refetch_ports = None;
@@ -9859,7 +9852,7 @@ impl App {
                         self.ask_source_control(&on, worktree, ask, now);
                     }
                     DiffPanelAction::FixCommitWithAgent(why) => {
-                        self.fix_commit_with_agent(on, worktree, &why);
+                        self.fix_commit_with_agent(&on, worktree, &why, now);
                     }
                 }
                 true
@@ -12137,6 +12130,9 @@ impl App {
             Asked::PostReviewComments { on, page, dir } => {
                 self.open_review_post(on, page, dir, wall);
             }
+            Asked::SetReviewHidden { on, page, hidden } => {
+                self.queue_effect(Effect::SetReviewHidden { on, page, hidden });
+            }
             Asked::UnwatchReview { on, page } => {
                 self.queue_effect(Effect::UnwatchReview { on, page });
             }
@@ -12395,18 +12391,21 @@ impl App {
         reviewed
     }
 
-    fn check_watched_review_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
+    fn check_watched_review_transitions(&mut self) -> (Vec<(Machine, WorktreeId)>, bool) {
         let mut current = WatchedReviewStates::new();
         let mut newly_ready = Vec::new();
+        let mut any_newly_ready = false;
         for (machine, worktree_id, row) in self.sidebar.watched_reviews_ready() {
             let Some((head, step)) = row.ready_step() else {
                 continue;
             };
             let key = (machine.clone(), row.pr.url().to_owned());
             let next = (head.clone(), step);
-            if let Some(previous) = self.watched_review_ready.as_ref()
+            if !row.hidden
+                && let Some(previous) = self.watched_review_ready.as_ref()
                 && previous.get(&key) != Some(&next)
             {
+                any_newly_ready = true;
                 let notice = next.1.notice_text(&row.pr);
                 self.sidebar.notify(Level::Info, notice.clone());
                 self.desktop.tell(Told::flow(
@@ -12421,7 +12420,7 @@ impl App {
             current.insert(key, next);
         }
         self.watched_review_ready = Some(current);
-        newly_ready
+        (newly_ready, any_newly_ready)
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
@@ -12980,27 +12979,31 @@ impl App {
         }
     }
 
-    fn fix_commit_with_agent(&mut self, on: Machine, worktree: WorktreeId, why: &str) {
-        let agents = self.sidebar.worktree_agents(&on, worktree);
-        let Some(target) = agents
-            .into_iter()
-            .find(|agent| agent.send_warning().is_none())
-        else {
+    fn fix_commit_with_agent(
+        &mut self,
+        on: &Machine,
+        worktree: WorktreeId,
+        why: &str,
+        now: Moment,
+    ) {
+        let Some(agent) = self.sidebar.free_agent(on, worktree) else {
             self.sidebar.notify(
                 Level::Warn,
                 "no agent in this worktree is free to fix the commit".to_owned(),
             );
             return;
         };
-        self.queue_effect(Effect::SendCommitFix {
-            on,
-            key: target.key,
-            label: target.label,
-            prompt: format!(
-                "`git commit` failed in this worktree. Fix the cause without bypassing the git \
-                 hooks, and leave the commit to me:\n\n{why}\n"
-            ),
-        });
+        let prompt = format!(
+            "`git commit` failed in this worktree. Fix the cause without bypassing the git \
+             hooks, and leave the commit to me:\n\n{why}\n"
+        );
+        let handed = self
+            .source_control_of(on, worktree)
+            .expect("the drawer that asked for the fix is open")
+            .hand_off(agent.key, agent.label, prompt);
+        if let DrawerAction::Ask(ask) = handed {
+            self.ask_source_control(on, worktree, ask, now);
+        }
     }
 
     fn review_sync_busy(&mut self, generation: NonZeroU64) {
@@ -16617,10 +16620,15 @@ impl App {
                 }
             }
         }
-        let diff_cursor = self
-            .diff_panel
-            .as_mut()
-            .and_then(|open| open.panel.draw(buffer, diff_area, shortcuts));
+        let diff_cursor = self.diff_panel.as_mut().and_then(|open| {
+            let has_free_agent = open.panel.is_capturing_keys()
+                && self
+                    .sidebar
+                    .free_agent(&open.source.machine(), open.worktree)
+                    .is_some();
+            open.panel
+                .draw(buffer, diff_area, shortcuts, has_free_agent)
+        });
         let (beside, log_cursor) = match &mut self.log {
             Some(open) => {
                 let (log_cadence, log_cursor) =
@@ -22206,6 +22214,7 @@ mod tests {
                     last_reviewed_head: head.clone(),
                     state: WatchedReviewState::Quiet.into(),
                     ready_step: None,
+                    hidden: false,
                 }],
                 ..remote::Host::default()
             })),
@@ -24508,6 +24517,111 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.close_diff_panel(now.system);
         let late = SourceControlAnswer::Status(Err("late".to_owned()));
         assert!(!answered(&mut app, late), "a closed panel drops its status");
+    }
+
+    #[test]
+    fn a_commit_error_stays_open_until_a_free_agent_is_sent_it() {
+        let (mut app, _inbox, _state) = test_app(160, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let _ = app.take_effects();
+
+        app.follow(
+            Asked::SourceControl {
+                on: Machine::Local,
+                worktree,
+                intent: SourceControlIntent::Commit,
+            },
+            now,
+        );
+        let _ = app.take_effects();
+        let status = luned::source_control::WorktreeStatus {
+            branch: Some("work".to_owned()),
+            base_branch: None,
+            upstream: None,
+            files: vec![luned::source_control::WorktreeFile {
+                path: "a.txt".to_owned(),
+                state: luned::source_control::FileState::Staged,
+            }],
+            in_progress: None,
+        };
+        assert!(app.source_control_answered(
+            &Machine::Local,
+            worktree,
+            SourceControlAnswer::Status(Ok(status)),
+        ));
+
+        for ch in "Keep commit".chars() {
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::from(KeyCode::Char(ch)))),
+                now,
+            );
+        }
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.handle_at(Event::Input(Input::Key(ctrl_s)), now);
+        let _ = app.take_effects();
+
+        assert!(app.source_control_answered(
+            &Machine::Local,
+            worktree,
+            SourceControlAnswer::Committed(Err(luned::source_control::Uncommitted::Rejected(
+                "hook: clippy".to_owned(),
+            ))),
+        ));
+        let screen = |app: &mut App| painted_text(&painted_buffer(app, 160, 30, now)).join("\n");
+        let screen_busy = screen(&mut app);
+        assert!(screen_busy.contains("hook: clippy"), "{screen_busy}");
+        assert!(!screen_busy.contains("Fix with agent"), "{screen_busy}");
+
+        let ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let fix_asked = |app: &mut App| {
+            app.handle_at(Event::Input(Input::Key(ctrl_f)), now);
+            app.take_effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::SourceControl {
+                        ask: ask @ SourceControlAsk::FixCommit { .. },
+                        ..
+                    } => Some(ask),
+                    _ => None,
+                })
+        };
+        assert_eq!(fix_asked(&mut app), None);
+        let screen_after_reject = screen(&mut app);
+        assert!(
+            screen_after_reject.contains("hook: clippy"),
+            "{screen_after_reject}"
+        );
+
+        let mut free_host = busy_host(2, "work");
+        free_host.agents[0].reported_status = Some(luned::api::agent::ReportedStatus::Idle(()));
+        app.handle_at(Event::Daemon(Ok(free_host)), now);
+        let screen_free = screen(&mut app);
+        assert!(screen_free.contains("Fix with agent"), "{screen_free}");
+
+        let ask = fix_asked(&mut app).expect("a free agent is asked");
+        assert!(
+            matches!(&ask, SourceControlAsk::FixCommit { prompt, .. } if prompt.contains("hook: clippy")),
+            "{ask:?}"
+        );
+        assert_eq!(fix_asked(&mut app), None, "one fix is sent at a time");
+        let unsent = ask.unsent("the agent shows a menu".to_owned());
+        assert!(app.source_control_answered(&Machine::Local, worktree, unsent));
+        let screen_unsent = screen(&mut app);
+        assert!(screen_unsent.contains("hook: clippy"), "{screen_unsent}");
+
+        assert!(fix_asked(&mut app).is_some(), "the fix can be sent again");
+        let sent = SourceControlAnswer::FixSent {
+            label: "claude".to_owned(),
+            sent: Ok(()),
+        };
+        assert!(app.source_control_answered(&Machine::Local, worktree, sent));
+        assert!(
+            !app.source_control_of(&Machine::Local, worktree)
+                .unwrap()
+                .has_modal()
+        );
     }
 
     #[test]
@@ -32314,6 +32428,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                             },
                         )),
                     }),
+                    hidden: false,
                 }],
             ))),
             now,
@@ -32335,6 +32450,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                         head_sha: sha_b.clone(),
                         kind: Some(luned::api::watched_review_step::Kind::Ack(())),
                     }),
+                    hidden: false,
                 }],
             ))),
             now,
@@ -32432,6 +32548,92 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             other => panic!("expected PostAck, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn manual_unhide_of_ready_review_does_not_re_notify_while_new_cycle_does() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let pr_url = "https://github.com/cashubtc/cdk/pull/2736";
+
+        app.sidebar.show_section(Showing::Reviews, now.system);
+
+        let make_host = |seq: u64, watched: Vec<luned::api::WatchedReview>| luned::api::Host {
+            version: Some(luned::api::Version { pid: 1, seq }),
+            watched_reviews: watched,
+            ..luned::api::Host::default()
+        };
+        let ready_row = |head: &str, hidden: bool| luned::api::WatchedReview {
+            pr_url: pr_url.to_owned(),
+            last_reviewed_head: head.to_owned(),
+            worktree_dir: None,
+            state: luned::api::WatchedReviewState::Ready.into(),
+            ready_step: Some(luned::api::WatchedReviewStep {
+                head_sha: head.to_owned(),
+                kind: Some(luned::api::watched_review_step::Kind::Ack(())),
+            }),
+            hidden,
+        };
+
+        app.handle_at(Event::Daemon(Ok(make_host(1, Vec::new()))), now);
+        app.take_effects();
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(2, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
+        app.reviews_listing.in_flight = false;
+
+        app.sidebar.notify(
+            Level::Info,
+            "hid cashubtc/cdk#2736 (still watching)".to_owned(),
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(3, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.sidebar
+            .notify(Level::Info, "showing cashubtc/cdk#2736".to_owned());
+        app.handle_at(
+            Event::Daemon(Ok(make_host(4, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("showing cashubtc/cdk#2736")
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(5, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(6, vec![ready_row(&sha_b, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
     }
 
     const ON_A_REVIEW_PR: &str = "https://github.com/lorenzolfm/lune/pull/42";

@@ -115,6 +115,11 @@ lune start <pull request link> --ship --harness <claude|agy|pi|codex>
 - An issue too big for one pull request: split it into issues first (`gh issue
   create`: Why, Scope, Acceptance, in short plain sentences), then ship the
   parts in order.
+- When you hand a task to another agent with `lune ask` (for example `lune ask
+  claude --chrome`), leave off `--keep` for one-shot tasks so lune closes the
+  view once it answers. Pass `--keep` only when you plan to continue that
+  session with `lune ask --to <key>`, and close it with `lune ask --close <key>`
+  once you are done so finished views do not pile up.
 
 ## 4. Note
 

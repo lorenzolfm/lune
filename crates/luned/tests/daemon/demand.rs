@@ -1128,6 +1128,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in watches no reviews"))
     }
 
+    async fn set_review_hidden(
+        &self,
+        _: Request<api::SetReviewHiddenRequest>,
+    ) -> Result<Response<api::SetReviewHiddenResponse>, Status> {
+        Err(Status::unimplemented("a stand-in watches no reviews"))
+    }
+
     async fn start_orchestrator(
         &self,
         _: Request<api::StartOrchestratorRequest>,
@@ -1193,6 +1200,13 @@ impl Daemon for StandIn {
         _: Request<api::OpenTerminalRequest>,
     ) -> Result<Response<api::OpenTerminalResponse>, Status> {
         Err(Status::unimplemented("a stand-in opens no terminal"))
+    }
+
+    async fn update_ask_view(
+        &self,
+        _: Request<api::UpdateAskViewRequest>,
+    ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
+        Err(Status::unimplemented("a stand-in updates no ask view"))
     }
 
     async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {

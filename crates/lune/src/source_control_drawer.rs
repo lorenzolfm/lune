@@ -1,11 +1,15 @@
+use std::borrow::Cow;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::git::ShortBranch;
+use lune_domain::mux::TerminalKey;
 use lune_domain::projects::Dir;
 use luned::keys::SingleKeyShortcuts;
 use luned::source_control::{
     Committed, CreatedPullRequest, Divergence, DraftKind, DraftedText, FileState, ManualPush,
-    PushOutcome, StageChange, StagePaths, StageTarget, Uncreated, WorktreeFile, WorktreeStatus,
+    PushOutcome, StageChange, StagePaths, StageTarget, Uncommitted, Uncreated, WorktreeFile,
+    WorktreeStatus,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -47,6 +51,11 @@ pub enum SourceControlAsk {
         message: String,
         amend: bool,
     },
+    FixCommit {
+        agent: TerminalKey,
+        label: String,
+        prompt: String,
+    },
     Push(ManualPush),
     CreatePull(NewPull),
     Draft(DraftKind),
@@ -56,7 +65,11 @@ pub enum SourceControlAsk {
 pub enum SourceControlAnswer {
     Status(Result<WorktreeStatus, String>),
     Staged(Result<Vec<WorktreeFile>, String>),
-    Committed(Result<Committed, String>),
+    Committed(Result<Committed, Uncommitted>),
+    FixSent {
+        label: String,
+        sent: Result<(), String>,
+    },
     Pushed(Result<PushOutcome, String>),
     PullCreated(Result<CreatedPullRequest, Uncreated>),
     Drafted(DraftKind, Result<DraftedText, String>),
@@ -76,6 +89,7 @@ impl SourceControlAsk {
             } => "unstaging…",
             SourceControlAsk::Commit { amend: false, .. } => "committing…",
             SourceControlAsk::Commit { amend: true, .. } => "amending…",
+            SourceControlAsk::FixCommit { .. } => "sending to the agent…",
             SourceControlAsk::Push(ManualPush::FastForward) => "pushing…",
             SourceControlAsk::Push(ManualPush::ForceWithLease { .. }) => {
                 "pushing with --force-with-lease…"
@@ -93,7 +107,13 @@ impl SourceControlAsk {
         match self {
             SourceControlAsk::Status => SourceControlAnswer::Status(Err(why)),
             SourceControlAsk::Stage { .. } => SourceControlAnswer::Staged(Err(why)),
-            SourceControlAsk::Commit { .. } => SourceControlAnswer::Committed(Err(why)),
+            SourceControlAsk::Commit { .. } => {
+                SourceControlAnswer::Committed(Err(Uncommitted::Other(why)))
+            }
+            SourceControlAsk::FixCommit { label, .. } => SourceControlAnswer::FixSent {
+                label: label.clone(),
+                sent: Err(why),
+            },
             SourceControlAsk::Push(_) => SourceControlAnswer::Pushed(Err(why)),
             SourceControlAsk::CreatePull(_) => {
                 SourceControlAnswer::PullCreated(Err(uncreated(why)))
@@ -127,6 +147,14 @@ impl SourceControlAsk {
             SourceControlAsk::Commit { message, amend } => {
                 SourceControlAnswer::Committed(luned.git_commit(dir, message, amend))
             }
+            SourceControlAsk::FixCommit {
+                agent,
+                label,
+                prompt,
+            } => SourceControlAnswer::FixSent {
+                label,
+                sent: luned.typed(agent, &prompt),
+            },
             SourceControlAsk::Push(push) => SourceControlAnswer::Pushed(luned.git_push(dir, push)),
             SourceControlAsk::CreatePull(NewPull {
                 title,
@@ -178,6 +206,14 @@ impl SourceControlAnswer {
             SourceControlAnswer::Committed(Err(why)) => {
                 Some((Level::Error, format!("git commit: {why}")))
             }
+            SourceControlAnswer::FixSent {
+                label,
+                sent: Ok(()),
+            } => Some((Level::Info, format!("sent the commit failure to {label}"))),
+            SourceControlAnswer::FixSent {
+                label,
+                sent: Err(why),
+            } => Some((Level::Error, format!("send to {label}: {why}"))),
             SourceControlAnswer::Pushed(Ok(PushOutcome::Pushed {
                 branch,
                 oid,
@@ -377,6 +413,26 @@ impl SourceControlDrawer {
     }
 
     #[must_use]
+    pub fn hand_off(&mut self, agent: TerminalKey, label: String, prompt: String) -> DrawerAction {
+        self.begin(SourceControlAsk::FixCommit {
+            agent,
+            label,
+            prompt,
+        })
+    }
+
+    fn close_modal(&mut self) {
+        if let Some(Modal::Commit {
+            message,
+            trouble: Some(_),
+            ..
+        }) = self.modal.take()
+        {
+            self.unsent_message = message;
+        }
+    }
+
+    #[must_use]
     pub fn open(&mut self) -> DrawerAction {
         self.open = true;
         self.read_status()
@@ -480,12 +536,24 @@ impl SourceControlDrawer {
                 let Some(SourceControlAsk::Commit { message, amend }) = asked else {
                     return false;
                 };
-                let failed = committed.err().map(|why| Modal::Commit {
+                let failed = committed.err().map(|uncommitted| Modal::Commit {
                     message,
                     amend,
-                    trouble: Some(Trouble::Commit(why)),
+                    trouble: Some(match uncommitted {
+                        Uncommitted::Rejected(why) => Trouble::Commit(why),
+                        Uncommitted::Other(why) => Trouble::Other(why),
+                    }),
                 });
                 self.show_failure(failed)
+            }
+            SourceControlAnswer::FixSent { sent, .. } => {
+                let asked = self
+                    .in_flight
+                    .take_if(|ask| matches!(ask, SourceControlAsk::FixCommit { .. }));
+                if asked.is_some() && sent.is_ok() {
+                    self.close_modal();
+                }
+                false
             }
             SourceControlAnswer::Pushed(pushed) => {
                 let asked = self
@@ -664,7 +732,7 @@ impl SourceControlDrawer {
         let bare = key.modifiers.is_empty();
         let pressed = key.kind == KeyEventKind::Press;
         if bare && key.code == KeyCode::Esc {
-            self.modal = None;
+            self.close_modal();
             self.in_flight
                 .take_if(|ask| matches!(ask, SourceControlAsk::Draft(_)));
             return DrawerAction::None;
@@ -742,15 +810,11 @@ impl SourceControlDrawer {
             (
                 'f',
                 Some(Modal::Commit {
-                    message,
                     trouble: Some(Trouble::Commit(why)),
                     ..
                 }),
             ) => {
-                let why = std::mem::take(why);
-                self.unsent_message = std::mem::take(message);
-                self.modal = None;
-                return DrawerAction::FixCommitWithAgent(why);
+                return DrawerAction::FixCommitWithAgent(why.clone());
             }
             (
                 's',
@@ -850,7 +914,7 @@ impl SourceControlDrawer {
         }
         let header_style = Style::new()
             .bg(moonlight::HEADER)
-            .fg(moonlight::INK)
+            .fg(moonlight::TEXT)
             .add_modifier(Modifier::BOLD);
         for x in area.left()..area.right() {
             buffer[(x, area.y)].set_symbol(" ").set_style(header_style);
@@ -896,14 +960,19 @@ impl SourceControlDrawer {
             let line = Line::from(vec![
                 Span::styled(if selected { "▸" } else { " " }, row_style.fg(ACCENT)),
                 Span::styled(badge, row_style.fg(badge_color)),
-                Span::styled(sanitize_display(&file.path), row_style.fg(moonlight::INK)),
+                Span::styled(sanitize_display(&file.path), row_style.fg(moonlight::TEXT)),
             ]);
             buffer.set_line(list_area.x, y, &line, list_area.width);
         }
         cursor::navigation_on_row(buffer, area, selected_y)
     }
 
-    pub fn draw_modal(&self, buffer: &mut Buffer, area: Rect) -> Option<CursorPlacement> {
+    pub fn draw_modal(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        has_free_agent: bool,
+    ) -> Option<CursorPlacement> {
         let modal = self.modal.as_ref()?;
         let box_room = BoxRoom::of(area)?;
         let (inner, room) = (box_room.inner(), box_room.room());
@@ -947,15 +1016,25 @@ impl SourceControlDrawer {
                 ("Push with --force-with-lease?", lines, None)
             }
         };
-        let footer = modal_footer(modal, inner, room);
+        let footer = modal_footer(modal, inner, room, has_free_agent);
         let content_room = room.saturating_sub(footer.len()).max(1);
         let cursor_row = text_cursor.map_or(0, |(row, _)| row);
         let start = (cursor_row + 1).saturating_sub(content_room);
         let mut lines: Vec<Line<'static>> =
             content.into_iter().skip(start).take(content_room).collect();
         lines.extend(footer);
-        let right = self.in_flight.as_ref().map_or("", SourceControlAsk::label);
-        let drawn = box_room.draw(buffer, title, right, &lines);
+        let right: Cow<'_, str> = if let Some(ask) = &self.in_flight {
+            Cow::Borrowed(ask.label())
+        } else if matches!(modal, Modal::Commit { .. }) {
+            match (&self.reading, &self.status) {
+                (_, Some(status)) => Cow::Owned(staged_summary(status)),
+                (Reading::InFlight, None) => Cow::Borrowed(SourceControlAsk::Status.label()),
+                (_, None) => Cow::Borrowed(""),
+            }
+        } else {
+            Cow::Borrowed("")
+        };
+        let drawn = box_room.draw(buffer, title, &right, &lines);
         let shown = cursor::box_content(drawn);
         match text_cursor {
             Some((row, column)) => CursorPlacement::text_input_at(shown, row - start, column),
@@ -964,13 +1043,13 @@ impl SourceControlDrawer {
     }
 }
 
+fn staged_summary(status: &WorktreeStatus) -> String {
+    let staged = status.files.iter().filter(|file| file.state.is_staged());
+    format!("{}/{} staged", staged.count(), status.files.len())
+}
+
 fn counts(status: &WorktreeStatus) -> String {
-    let staged = status
-        .files
-        .iter()
-        .filter(|file| matches!(file.state, FileState::Staged | FileState::PartlyStaged))
-        .count();
-    let mut parts = vec![format!("{staged}/{} staged", status.files.len())];
+    let mut parts = vec![staged_summary(status)];
     if let Some(Divergence { ahead, behind }) = status.upstream {
         if ahead > 0 {
             parts.push(format!("↑{ahead}"));
@@ -1017,8 +1096,26 @@ fn pull_fields(
     (lines, at)
 }
 
-fn modal_footer(modal: &Modal, inner: usize, room: usize) -> Vec<Line<'static>> {
+fn modal_footer(
+    modal: &Modal,
+    inner: usize,
+    room: usize,
+    has_free_agent: bool,
+) -> Vec<Line<'static>> {
     let (trouble, keys): (Option<&str>, &[(Hint, &str)]) = match modal {
+        Modal::Commit {
+            trouble: Some(trouble @ Trouble::Commit(_)),
+            ..
+        } if has_free_agent => (
+            Some(trouble.why()),
+            &[
+                (Hint::Ctrl('s'), "Retry"),
+                (Hint::Ctrl('f'), "Fix with agent"),
+                (Hint::Ctrl('a'), "Amend"),
+                (Hint::Ctrl('g'), "AI draft"),
+                (Hint::Esc, "Cancel"),
+            ],
+        ),
         Modal::Commit {
             trouble: Some(trouble @ Trouble::Commit(_)),
             ..
@@ -1026,7 +1123,8 @@ fn modal_footer(modal: &Modal, inner: usize, room: usize) -> Vec<Line<'static>> 
             Some(trouble.why()),
             &[
                 (Hint::Ctrl('s'), "Retry"),
-                (Hint::Ctrl('f'), "Fix with agent"),
+                (Hint::Ctrl('a'), "Amend"),
+                (Hint::Ctrl('g'), "AI draft"),
                 (Hint::Esc, "Cancel"),
             ],
         ),
@@ -1055,8 +1153,10 @@ fn modal_footer(modal: &Modal, inner: usize, room: usize) -> Vec<Line<'static>> 
     };
     let mut lines = vec![Line::default()];
     if let Some(why) = trouble {
+        let key_rows = keys.len().div_ceil(MODAL_KEYS_A_ROW);
+        let told_max = (room / 2).min(room.saturating_sub(key_rows + 2)).max(1);
         let mut told = brief::paragraphs(why, inner, Style::new().fg(moonlight::RED));
-        lines.extend(told.split_off(told.len().saturating_sub(room / 2)));
+        lines.extend(told.split_off(told.len().saturating_sub(told_max)));
     }
     lines.extend(
         keys.chunks(MODAL_KEYS_A_ROW)
@@ -1067,6 +1167,11 @@ fn modal_footer(modal: &Modal, inner: usize, room: usize) -> Vec<Line<'static>> 
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
+    use lune_domain::mux::OwnMade;
+    use ratatui::buffer::Cell;
+
     use super::*;
 
     const ON: SingleKeyShortcuts = SingleKeyShortcuts::Enabled;
@@ -1127,18 +1232,51 @@ mod tests {
     }
 
     fn hook_failed() -> SourceControlAnswer {
-        SourceControlAnswer::Committed(Err("hook: rustfmt".to_owned()))
+        SourceControlAnswer::Committed(Err(Uncommitted::Rejected("hook: rustfmt".to_owned())))
+    }
+
+    fn failed_commit(drawer: &mut SourceControlDrawer, message: &str) {
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(drawer, message);
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of(message));
+        assert!(drawer.answered(hook_failed()));
+    }
+
+    fn handed_off(drawer: &mut SourceControlDrawer) -> SourceControlAsk {
+        assert_eq!(
+            drawer.key(&ctrl('f'), ON),
+            DrawerAction::FixCommitWithAgent("hook: rustfmt".to_owned())
+        );
+        let agent = TerminalKey {
+            id: NonZeroU32::MIN,
+            made: OwnMade::from_nanos(0),
+        };
+        match drawer.hand_off(agent, "claude".to_owned(), "fix it".to_owned()) {
+            DrawerAction::Ask(ask) => ask,
+            action => panic!("the fix is asked for, not {action:?}"),
+        }
+    }
+
+    fn fix_sent() -> SourceControlAnswer {
+        SourceControlAnswer::FixSent {
+            label: "claude".to_owned(),
+            sent: Ok(()),
+        }
+    }
+
+    fn text_of(buffer: &Buffer) -> String {
+        buffer.content().iter().map(Cell::symbol).collect()
+    }
+
+    fn shown_modal(drawer: &SourceControlDrawer, area: Rect, has_free_agent: bool) -> String {
+        let mut buffer = Buffer::empty(area);
+        drawer.draw_drawer(&mut buffer, area);
+        drawer.draw_modal(&mut buffer, area, has_free_agent);
+        text_of(&buffer)
     }
 
     fn shown(drawer: &SourceControlDrawer, area: Rect) -> String {
-        let mut buffer = Buffer::empty(area);
-        drawer.draw_drawer(&mut buffer, area);
-        drawer.draw_modal(&mut buffer, area);
-        buffer
-            .content()
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect()
+        shown_modal(drawer, area, true)
     }
 
     #[test]
@@ -1162,20 +1300,50 @@ mod tests {
     #[test]
     fn a_failed_commit_keeps_its_message_through_retry_and_handoff() {
         let mut drawer = opened();
-        drawer.key(&press(KeyCode::Char('c')), ON);
-        typed(&mut drawer, "Add it");
-        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
-        assert!(drawer.answered(hook_failed()));
+        failed_commit(&mut drawer, "Add it");
         assert!(shown(&drawer, Rect::new(0, 0, 72, 20)).contains("hook: rustfmt"));
 
         assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
         assert!(drawer.answered(hook_failed()));
-        assert_eq!(
-            drawer.key(&ctrl('f'), ON),
-            DrawerAction::FixCommitWithAgent("hook: rustfmt".to_owned())
-        );
+        handed_off(&mut drawer);
+        assert!(drawer.has_modal());
+        assert_eq!(drawer.key(&ctrl('f'), ON), DrawerAction::None);
+        assert!(!drawer.answered(fix_sent()));
         assert!(!drawer.has_modal());
         drawer.key(&press(KeyCode::Char('c')), ON);
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
+    }
+
+    #[test]
+    fn a_handoff_that_fails_keeps_the_commit_error_to_send_again() {
+        let mut drawer = opened();
+        failed_commit(&mut drawer, "Add it");
+        let lost = handed_off(&mut drawer).lost("terminal 1 shows a menu".to_owned());
+        assert_eq!(
+            lost.news(),
+            Some((
+                Level::Error,
+                "send to claude: terminal 1 shows a menu".to_owned()
+            ))
+        );
+        assert!(!drawer.answered(lost), "the host tells why");
+        let text = shown(&drawer, Rect::new(0, 0, 72, 20));
+        assert!(text.contains("hook: rustfmt"), "{text}");
+        assert!(text.contains("Add it"), "{text}");
+        handed_off(&mut drawer);
+    }
+
+    #[test]
+    fn a_handoff_left_with_esc_keeps_the_message_and_closes_no_later_modal() {
+        let mut drawer = opened();
+        failed_commit(&mut drawer, "Add it");
+        handed_off(&mut drawer);
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(!drawer.has_modal());
+        assert!(!drawer.answered(fix_sent()));
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        assert!(!drawer.answered(fix_sent()));
+        assert!(drawer.has_modal());
         assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
     }
 
@@ -1336,7 +1504,7 @@ mod tests {
         assert!(drawer.paste("the\x1b end"));
         let area = Rect::new(0, 0, 60, 12);
         let mut buffer = Buffer::empty(area);
-        let cursor = drawer.draw_modal(&mut buffer, area).unwrap();
+        let cursor = drawer.draw_modal(&mut buffer, area, true).unwrap();
         assert_eq!(cursor.role, cursor::CursorRole::TextInput);
         let text = shown(&drawer, area);
         assert!(text.contains("the end"), "{text}");
@@ -1361,5 +1529,274 @@ mod tests {
             panic!("the bounded message is committed");
         };
         assert_eq!(message.len(), TEXT_BYTES_MAX);
+    }
+
+    #[test]
+    fn a_commit_error_offers_a_free_agent_and_keeps_the_other_keys() {
+        let mut drawer = opened();
+        failed_commit(&mut drawer, "Fix it");
+
+        let area = Rect::new(0, 0, 72, 20);
+        for has_free_agent in [true, false] {
+            let text = shown_modal(&drawer, area, has_free_agent);
+            assert_eq!(text.contains("Fix with agent"), has_free_agent, "{text}");
+            for shown in [
+                "hook: rustfmt",
+                "Fix it",
+                "Retry",
+                "Amend",
+                "AI draft",
+                "Cancel",
+            ] {
+                assert!(text.contains(shown), "{shown} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_commit_error_leaves_room_for_every_key() {
+        let mut drawer = opened();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "Add it");
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
+        let why = "warning: unused\n".repeat(40) + "the cause";
+        assert!(
+            drawer.answered(SourceControlAnswer::Committed(Err(Uncommitted::Rejected(
+                why
+            ))))
+        );
+        for height in 7..=24 {
+            let text = shown_modal(&drawer, Rect::new(0, 0, 90, height), true);
+            for shown in ["the cause", "Retry", "Fix with agent", "AI draft", "Cancel"] {
+                assert!(text.contains(shown), "{shown} at {height} rows in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_commit_modal_counts_the_staged_files() {
+        for (state, count) in [
+            (FileState::Untracked, "0/1 staged"),
+            (FileState::Unstaged, "0/1 staged"),
+            (FileState::PartlyStaged, "1/1 staged"),
+            (FileState::Staged, "1/1 staged"),
+        ] {
+            let mut drawer = SourceControlDrawer::new();
+            let _ = drawer.open();
+            assert_eq!(
+                drawer.start(SourceControlIntent::Commit),
+                DrawerAction::None
+            );
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 72, 20));
+            let area = buffer.area;
+            drawer.draw_modal(&mut buffer, area, true);
+            assert!(!text_of(&buffer).contains("staged"), "{state:?}");
+
+            assert!(!drawer.answered(SourceControlAnswer::Status(Ok(status(state)))));
+            drawer.draw_modal(&mut buffer, area, true);
+            let text = text_of(&buffer);
+            assert!(text.contains(count), "{state:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_commit_that_no_hook_rejected_goes_to_no_agent_and_keeps_its_message_past_esc() {
+        let mut drawer = opened();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "Add it");
+        assert_eq!(
+            drawer.key(&ctrl('s'), ON),
+            commit_of("Add it"),
+            "a file staged since the last read is committed"
+        );
+        let unstaged = Uncommitted::Other("nothing is staged".to_owned());
+        assert!(drawer.answered(SourceControlAnswer::Committed(Err(unstaged))));
+        let text = shown(&drawer, Rect::new(0, 0, 72, 20));
+        assert!(text.contains("nothing is staged"), "{text}");
+        assert!(!text.contains("Fix with agent"), "{text}");
+        assert_eq!(drawer.key(&ctrl('f'), ON), DrawerAction::None);
+
+        drawer.key(&press(KeyCode::Esc), ON);
+        assert!(!drawer.has_modal());
+        assert!(matches!(
+            drawer.key(&press(KeyCode::Char('a')), ON),
+            DrawerAction::Ask(SourceControlAsk::Stage { .. })
+        ));
+        let files = status(FileState::Staged).files;
+        assert!(!drawer.answered(SourceControlAnswer::Staged(Ok(files))));
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
+    }
+
+    #[test]
+    fn a_commit_that_was_never_sent_goes_to_no_agent() {
+        let mut drawer = opened();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "Add it");
+        let DrawerAction::Ask(ask) = drawer.key(&ctrl('s'), ON) else {
+            panic!("the commit is asked for");
+        };
+        assert!(drawer.answered(ask.unsent("no luned".to_owned())));
+        assert_eq!(drawer.key(&ctrl('f'), ON), DrawerAction::None);
+    }
+
+    fn buffer_with_bg(area: Rect, bg: ratatui::style::Color) -> Buffer {
+        let mut buffer = Buffer::empty(area);
+        for pos in area.positions() {
+            buffer[pos].set_style(Style::new().bg(bg));
+        }
+        buffer
+    }
+
+    #[test]
+    fn drawer_list_and_header_meet_contrast_across_all_themes() {
+        let mut drawer = SourceControlDrawer::new();
+        assert_eq!(drawer.open(), DrawerAction::Ask(SourceControlAsk::Status));
+        let worktree = WorktreeStatus {
+            branch: Some("feat".to_owned()),
+            base_branch: Some("main".to_owned()),
+            upstream: Some(Divergence {
+                ahead: 2,
+                behind: 1,
+            }),
+            files: vec![
+                WorktreeFile {
+                    path: "src/untracked.rs".to_owned(),
+                    state: FileState::Untracked,
+                },
+                WorktreeFile {
+                    path: "src/partly.rs".to_owned(),
+                    state: FileState::PartlyStaged,
+                },
+                WorktreeFile {
+                    path: "src/staged.rs".to_owned(),
+                    state: FileState::Staged,
+                },
+                WorktreeFile {
+                    path: "src/unstaged.rs".to_owned(),
+                    state: FileState::Unstaged,
+                },
+            ],
+            in_progress: None,
+        };
+        assert!(!drawer.answered(SourceControlAnswer::Status(Ok(worktree))));
+
+        let area = Rect::new(0, 0, 60, 6);
+        for step in 0..4 {
+            if step > 0 {
+                assert_eq!(
+                    drawer.key(&press(KeyCode::Char('j')), ON),
+                    DrawerAction::None
+                );
+            }
+            let mut default_buf = Buffer::empty(area);
+            drawer.draw_drawer(&mut default_buf, area);
+            moonlight::assert_buffer_contrast(
+                &default_buf,
+                "source control drawer over default background",
+            );
+
+            let mut surface_buf = buffer_with_bg(area, moonlight::SURFACE);
+            drawer.draw_drawer(&mut surface_buf, area);
+            moonlight::assert_buffer_contrast(
+                &surface_buf,
+                "source control drawer over surface background",
+            );
+
+            let mut colourless = default_buf.clone();
+            moonlight::Look::Colourless.recolour(&mut colourless);
+            for pos in area.positions() {
+                assert_eq!(
+                    (colourless[pos].fg, colourless[pos].bg),
+                    (ratatui::style::Color::Reset, ratatui::style::Color::Reset)
+                );
+            }
+            assert!(colourless[(1, 0)].modifier.contains(Modifier::BOLD));
+            let selected_y = 1 + u16::try_from(step).unwrap();
+            assert!(
+                colourless[(1, selected_y)]
+                    .modifier
+                    .contains(Modifier::BOLD | Modifier::UNDERLINED)
+            );
+            let unselected_y = if step == 0 { 2 } else { 1 };
+            assert!(
+                !colourless[(1, unselected_y)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED)
+            );
+        }
+    }
+
+    #[test]
+    fn drawer_notes_meet_contrast_across_all_themes() {
+        let area = Rect::new(0, 0, 60, 6);
+        let check = |drawer: &SourceControlDrawer, label: &str| {
+            let mut default_buf = Buffer::empty(area);
+            drawer.draw_drawer(&mut default_buf, area);
+            moonlight::assert_buffer_contrast(&default_buf, label);
+
+            let mut surface_buf = buffer_with_bg(area, moonlight::SURFACE);
+            drawer.draw_drawer(&mut surface_buf, area);
+            moonlight::assert_buffer_contrast(&surface_buf, label);
+        };
+
+        let mut loading = SourceControlDrawer::new();
+        let _ = loading.open();
+        check(&loading, "source control drawer loading note");
+
+        let mut clean = SourceControlDrawer::new();
+        let _ = clean.open();
+        let mut empty = status(FileState::Staged);
+        empty.files.clear();
+        assert!(!clean.answered(SourceControlAnswer::Status(Ok(empty))));
+        check(&clean, "source control drawer clean note");
+
+        let mut failed = SourceControlDrawer::new();
+        let _ = failed.open();
+        assert!(!failed.answered(SourceControlAnswer::Status(Err("no repository".to_owned()))));
+        check(&failed, "source control drawer failed note");
+    }
+
+    #[test]
+    fn drawer_modals_meet_contrast_across_all_themes() {
+        let area = Rect::new(0, 0, 72, 20);
+        let check = |drawer: &SourceControlDrawer, label: &str| {
+            let mut buffer = Buffer::empty(area);
+            drawer.draw_drawer(&mut buffer, area);
+            drawer.draw_modal(&mut buffer, area, true);
+            moonlight::assert_buffer_contrast(&buffer, label);
+        };
+
+        let mut commit = opened();
+        commit.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut commit, "Fix contrast");
+        check(&commit, "source control commit modal");
+        assert_eq!(commit.key(&ctrl('s'), ON), commit_of("Fix contrast"));
+        assert!(commit.answered(hook_failed()));
+        check(&commit, "source control commit error modal");
+
+        let mut pull = opened();
+        assert_eq!(
+            pull.start(SourceControlIntent::CreatePull),
+            DrawerAction::None
+        );
+        typed(&mut pull, "Fix drawer contrast");
+        assert_eq!(pull.key(&press(KeyCode::Tab), ON), DrawerAction::None);
+        check(&pull, "source control create pull request modal");
+        assert_eq!(pull.key(&ctrl('d'), ON), DrawerAction::None);
+        let _ = pull.key(&ctrl('s'), ON);
+        let doubt = Uncreated::InDoubt("gh: it did not answer in time".to_owned());
+        assert!(pull.answered(SourceControlAnswer::PullCreated(Err(doubt))));
+        check(&pull, "source control create pull request error modal");
+
+        let mut push = opened();
+        let _ = push.key(&press(KeyCode::Char('p')), ON);
+        let needs = PushOutcome::NeedsForceWithLease {
+            branch: feat(),
+            local_head: oid(),
+            reason: "diverged after rebase".to_owned(),
+        };
+        assert!(push.answered(SourceControlAnswer::Pushed(Ok(needs))));
+        check(&push, "source control force push confirmation modal");
     }
 }

@@ -1061,6 +1061,17 @@ impl Shared {
         .await
     }
 
+    pub async fn set_review_hidden(
+        &self,
+        answer: Answer,
+        request: api::SetReviewHiddenRequest,
+    ) -> Result<api::SetReviewHiddenResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.set_review_hidden(request).await
+        })
+        .await
+    }
+
     pub async fn read_review_findings(
         &self,
         answer: Answer,
@@ -1240,6 +1251,17 @@ impl Shared {
     ) -> Result<api::OpenTerminalResponse, Unasked> {
         self.ask_unary(answer, |mut daemon| async move {
             daemon.open_terminal(request).await
+        })
+        .await
+    }
+
+    pub async fn update_ask_view(
+        &self,
+        answer: Answer,
+        request: api::UpdateAskViewRequest,
+    ) -> Result<api::UpdateAskViewResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_ask_view(request).await
         })
         .await
     }
@@ -3005,6 +3027,13 @@ mod tests {
             Err(unserved())
         }
 
+        async fn set_review_hidden(
+            &self,
+            _: GrpcRequest<api::SetReviewHiddenRequest>,
+        ) -> Result<GrpcResponse<api::SetReviewHiddenResponse>, Status> {
+            Err(unserved())
+        }
+
         async fn start_orchestrator(
             &self,
             _: GrpcRequest<api::StartOrchestratorRequest>,
@@ -3100,6 +3129,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::OpenTerminalRequest>,
         ) -> Result<GrpcResponse<api::OpenTerminalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_ask_view(
+            &self,
+            _: GrpcRequest<api::UpdateAskViewRequest>,
+        ) -> Result<GrpcResponse<api::UpdateAskViewResponse>, Status> {
             Err(unserved())
         }
 

@@ -78,12 +78,13 @@ use crate::api::{
     RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
     SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest, SetFlowHoldResponse,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest,
-    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
-    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse,
+    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
+    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -105,7 +106,7 @@ use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
 use crate::sayings::ToSay;
 use crate::source_control::{
-    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncreated,
+    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncommitted, Uncreated,
 };
 use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
@@ -1704,10 +1705,9 @@ impl Daemon for Host {
         }
         let git_refresher = self.git_refresher.clone();
         let answer = late(move || {
-            let committed =
-                git::commit_changes(&dir, &message, amend).map_err(PreconditionFailed::new)?;
+            let committed = git::commit_changes(&dir, &message, amend)?;
             let _ = git_refresher.refresh(&dir);
-            Ok::<_, PreconditionFailed>(committed.into_api())
+            Ok::<_, Uncommitted>(committed.into_api())
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -2035,6 +2035,39 @@ impl Daemon for Host {
         Ok(Response::new(UnwatchReviewResponse { removed }))
     }
 
+    async fn set_review_hidden(
+        &self,
+        request: Request<SetReviewHiddenRequest>,
+    ) -> Result<Response<SetReviewHiddenResponse>, Status> {
+        let SetReviewHiddenRequest { on, url, hidden } = request.into_inner();
+        let pr = lune_protocol::github::GitHubPullPage::parse(&url)
+            .map_err(|why| InvalidRequest::new(format!("url: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .set_review_hidden(SetReviewHiddenRequest {
+                    on: None,
+                    url,
+                    hidden,
+                })
+                .await;
+        }
+        let review_watch = self.review_watch.clone();
+        let outcome = blocking(
+            move || -> Result<lune_domain::review_watch::SetHiddenOutcome, DaemonError> {
+                review_watch::ask(&review_watch, |answer| review_watch::Command::SetHidden {
+                    pr,
+                    hidden,
+                    answer,
+                })
+                .map_err(|why| PreconditionFailed::new(why).into())
+            },
+        )
+        .await??;
+        Ok(Response::new(SetReviewHiddenResponse {
+            outcome: outcome.to_api().into(),
+        }))
+    }
+
     async fn start_orchestrator(
         &self,
         request: Request<StartOrchestratorRequest>,
@@ -2358,6 +2391,7 @@ impl Daemon for Host {
             beside_terminal,
             opens,
             name,
+            ask,
         } = request.into_inner();
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
@@ -2368,6 +2402,7 @@ impl Daemon for Host {
                     beside_terminal,
                     opens,
                     name,
+                    ask,
                 })
                 .await;
         }
@@ -2414,6 +2449,34 @@ impl Daemon for Host {
         let name = name
             .map(|raw| Name::parse(&raw).map_err(|why| InvalidRequest::new(format!("name: {why}"))))
             .transpose()?;
+        let ask = ask
+            .map(|ask| -> Result<layouts::AskOpen, DaemonError> {
+                if !matches!(placement, layouts::TerminalPlacement::Tab) {
+                    return Err(InvalidRequest::new(
+                        "ask: an ask view opens in a background tab, not a split",
+                    )
+                    .into());
+                }
+                if ask.why.len() > lune_domain::projects::ASK_WHY_RAW_BYTES_MAX {
+                    return Err(InvalidRequest::new(format!(
+                        "ask.why: exceeds {} bytes",
+                        lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                    ))
+                    .into());
+                }
+                let caller = ask
+                    .caller
+                    .as_ref()
+                    .map(TerminalKey::of)
+                    .transpose()
+                    .map_err(|why| InvalidRequest::new(format!("ask.caller: {why}")))?;
+                Ok(layouts::AskOpen {
+                    caller,
+                    why: ask.why,
+                    keep: ask.keep,
+                })
+            })
+            .transpose()?;
         let layouts = self.layouts.clone();
         let opened = blocking(move || -> Result<_, DaemonError> {
             let opened = ask_layouts(&layouts, |answer| layouts::Command::OpenTerminal {
@@ -2421,6 +2484,7 @@ impl Daemon for Host {
                 placement,
                 opens,
                 name,
+                ask,
                 answer,
             })?;
             opened.map_err(|why| PreconditionFailed::new(why).into())
@@ -2429,6 +2493,77 @@ impl Daemon for Host {
         Ok(Response::new(OpenTerminalResponse {
             view: opened.view.get(),
             terminal: Some(opened.key.into()),
+        }))
+    }
+
+    async fn update_ask_view(
+        &self,
+        request: Request<UpdateAskViewRequest>,
+    ) -> Result<Response<UpdateAskViewResponse>, Status> {
+        let UpdateAskViewRequest {
+            on,
+            terminal,
+            action,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .update_ask_view(UpdateAskViewRequest {
+                    on: None,
+                    terminal,
+                    action,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let action = match action {
+            Some(api::update_ask_view_request::Action::StartTurn(start)) => {
+                if let Some(why) = &start.why
+                    && why.len() > lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                {
+                    return Err(InvalidRequest::new(format!(
+                        "action.start_turn.why: exceeds {} bytes",
+                        lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                    ))
+                    .into());
+                }
+                layouts::AskAction::StartTurn {
+                    keep: start.keep,
+                    why: start.why,
+                }
+            }
+            Some(api::update_ask_view_request::Action::PromptSent(())) => {
+                layouts::AskAction::PromptSent
+            }
+            Some(api::update_ask_view_request::Action::FinishTurn(finish)) => {
+                let outcome = lune_domain::projects::AskOutcome::of_api(finish.outcome)
+                    .map_err(InvalidRequest::new)?;
+                layouts::AskAction::FinishTurn(outcome)
+            }
+            Some(api::update_ask_view_request::Action::Close(())) => layouts::AskAction::Close,
+            None => return Err(InvalidRequest::new("action: missing ask action").into()),
+        };
+        let layouts = self.layouts.clone();
+        let updated = blocking(move || -> Result<_, DaemonError> {
+            let updated = ask_layouts(&layouts, |answer| layouts::Command::UpdateAskView {
+                key,
+                action,
+                answer,
+            })?;
+            updated.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        let (ask, closed, close_in_secs) = match updated {
+            layouts::AskUpdated::NotAnAsk => (None, false, None),
+            layouts::AskUpdated::Closed => (None, true, None),
+            layouts::AskUpdated::Closing { ask, close_in_secs } => {
+                (Some(ask.to_api()), false, Some(close_in_secs))
+            }
+            layouts::AskUpdated::Updated(ask) => (Some(ask.to_api()), false, None),
+        };
+        Ok(Response::new(UpdateAskViewResponse {
+            ask,
+            closed,
+            close_in_secs,
         }))
     }
 
@@ -2469,7 +2604,18 @@ impl Daemon for Host {
         }
         let (key, _) = terminal_named(terminal)?;
         let input = answers::SendInput::parse(pressed).map_err(InvalidRequest::new)?;
-        blocking(move || input.send(key)).await??;
+        let layouts = self.layouts.clone();
+        blocking(move || -> Result<(), DaemonError> {
+            input.send(key)?;
+            if layouts
+                .send(layouts::Command::NoteUserInput { key })
+                .is_err()
+            {
+                log::say("luned: layouts stopped before noting user input on terminal");
+            }
+            Ok(())
+        })
+        .await??;
         Ok(Response::new(()))
     }
 
@@ -2661,21 +2807,11 @@ impl Daemon for Host {
             launch_options: parsed_launch,
             extra_agent_args: req.extra_agent_args,
         };
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::CreateAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Create {
-                        spec: Box::new(spec),
-                        answer,
-                    }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Create {
+            spec: Box::new(spec),
+            answer,
+        })
+        .await
     }
 
     async fn list_automations(
@@ -2688,18 +2824,8 @@ impl Daemon for Host {
                 .list_automations(api::ListAutomationsRequest { on: None })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::ListAutomationsResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::List { answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(|answer| crate::automations::Command::List { answer })
+            .await
     }
 
     async fn show_automation(
@@ -2712,18 +2838,8 @@ impl Daemon for Host {
                 .show_automation(api::ShowAutomationRequest { on: None, target })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::ShowAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Show { target, answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Show { target, answer })
+            .await
     }
 
     async fn update_automation(
@@ -2805,21 +2921,11 @@ impl Daemon for Host {
             launch_options: parsed_launch,
             extra_agent_args: extra_agent_args_patch,
         };
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::UpdateAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Update {
-                        spec: Box::new(spec),
-                        answer,
-                    }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Update {
+            spec: Box::new(spec),
+            answer,
+        })
+        .await
     }
 
     async fn remove_automation(
@@ -2832,18 +2938,8 @@ impl Daemon for Host {
                 .remove_automation(api::RemoveAutomationRequest { on: None, target })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::RemoveAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Remove { target, answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Remove { target, answer })
+            .await
     }
 
     async fn run_automation_now(
@@ -2856,18 +2952,8 @@ impl Daemon for Host {
                 .run_automation_now(api::RunAutomationNowRequest { on: None, target })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::RunAutomationNowResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::RunNow { target, answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::RunNow { target, answer })
+            .await
     }
 
     async fn list_automation_runs(
@@ -2884,22 +2970,12 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::ListAutomationRunsResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::ListRuns {
-                        target,
-                        limit,
-                        answer,
-                    }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::ListRuns {
+            target,
+            limit,
+            answer,
+        })
+        .await
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -5248,6 +5324,24 @@ impl Host {
         answered.await.map_err(|_| CoreError::Stopped)
     }
 
+    async fn ask_automations<T: Send + 'static>(
+        &self,
+        question: impl FnOnce(
+            oneshot::Sender<Result<T, crate::automations::AutomationError>>,
+        ) -> crate::automations::Command
+        + Send
+        + 'static,
+    ) -> Result<Response<T>, Status> {
+        let automations = self.automations.clone();
+        let response = blocking(move || -> Result<T, DaemonError> {
+            let reply = crate::automations::ask(&automations, question)
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+            reply.map_err(automation_daemon_error)
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
     async fn trust_ask(&self, target: Option<crate::asks::AskTrustTarget>) {
         let Some(target) = target else {
             return;
@@ -5598,43 +5692,46 @@ mod tests {
         );
     }
 
+    fn host_with(
+        core: mpsc::SyncSender<super::Command>,
+        automations: mpsc::SyncSender<crate::automations::Command>,
+    ) -> Host {
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let (flows, _flows_rx) = mpsc::sync_channel(1);
+        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
+        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
+        let bridges = Arc::default();
+        let forwards = Arc::new(crate::forwards::Forwards::new(
+            Arc::clone(&bridges),
+            core.clone(),
+            Arc::default(),
+        ));
+        Host {
+            started: SystemTime::now(),
+            machine: None,
+            folders: crate::transcripts::Folders::default(),
+            core,
+            watchers: Arc::default(),
+            bridges,
+            layouts,
+            flows,
+            review_watch,
+            orchestrators,
+            automations,
+            talk: crate::talk::TalkHandle::disconnected(),
+            listings: Arc::default(),
+            git_refresher: crate::git::Refresher::disconnected(),
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            hardware: Arc::default(),
+            cloning: Arc::default(),
+            ack_posts: Arc::default(),
+            forwards,
+            sessions: Arc::default(),
+        }
+    }
+
     #[test]
     fn a_watch_timeout_answers_unchanged_only_after_the_core_parked_it() {
-        let host_with = |core: std::sync::mpsc::SyncSender<super::Command>| {
-            let (layouts, _laid) = mpsc::sync_channel(1);
-            let (flows, _flows) = mpsc::sync_channel(1);
-            let (review_watch, _review_watch) = mpsc::sync_channel(1);
-            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
-            let git_refresher = crate::git::Refresher::disconnected();
-            let bridges = Arc::default();
-            let forwards = Arc::new(crate::forwards::Forwards::new(
-                Arc::clone(&bridges),
-                core.clone(),
-                Arc::default(),
-            ));
-            Host {
-                started: SystemTime::now(),
-                machine: None,
-                folders: crate::transcripts::Folders::default(),
-                core,
-                watchers: Arc::default(),
-                bridges,
-                layouts,
-                flows,
-                review_watch,
-                orchestrators,
-                automations: mpsc::sync_channel(1).0,
-                talk: crate::talk::TalkHandle::disconnected(),
-                listings: Arc::default(),
-                git_refresher,
-                ask_sessions: Arc::new(SessionModes::in_memory()),
-                hardware: Arc::default(),
-                cloning: Arc::default(),
-                ack_posts: Arc::default(),
-                forwards,
-                sessions: Arc::default(),
-            }
-        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5648,6 +5745,7 @@ mod tests {
                     projects: wake(),
                 })
                 .unwrap(),
+                mpsc::sync_channel(1).0,
             );
             let first = host
                 .watch_changes(Request::new(WatchChangesRequest {
@@ -5702,7 +5800,7 @@ mod tests {
             assert_eq!(unspecified_standing.code(), Code::InvalidArgument);
 
             let (wedged_tx, _wedged_rx) = mpsc::sync_channel(3);
-            let wedged = host_with(wedged_tx);
+            let wedged = host_with(wedged_tx, mpsc::sync_channel(1).0);
             let asked = Version { pid: 1, seq: 0 };
             let asked_local = LocalVersion { pid: 1, seq: 0 };
 
@@ -6050,41 +6148,8 @@ mod tests {
             self, AnswerRequest, CloneRepositoryRequest, ControlFlowRequest, ListFlowsRequest,
             MakeWorktreeRequest, On, PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
         };
-        use crate::asks::SessionModes;
 
-        let (core, _core_rx) = mpsc::sync_channel(1);
-        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
-        let (flows, _flows_rx) = mpsc::sync_channel(1);
-        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
-        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
-        let bridges = Arc::default();
-        let forwards = Arc::new(crate::forwards::Forwards::new(
-            Arc::clone(&bridges),
-            core.clone(),
-            Arc::default(),
-        ));
-        let host = Host {
-            started: SystemTime::now(),
-            machine: None,
-            folders: crate::transcripts::Folders::default(),
-            core,
-            watchers: Arc::default(),
-            bridges,
-            layouts,
-            flows,
-            review_watch,
-            orchestrators,
-            automations: mpsc::sync_channel(1).0,
-            talk: crate::talk::TalkHandle::disconnected(),
-            listings: Arc::default(),
-            git_refresher: crate::git::Refresher::disconnected(),
-            ask_sessions: Arc::new(SessionModes::in_memory()),
-            hardware: Arc::default(),
-            cloning: Arc::default(),
-            ack_posts: Arc::default(),
-            forwards,
-            sessions: Arc::default(),
-        };
+        let host = host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0);
         let far = || {
             Some(On {
                 destination: "far".to_owned(),
@@ -6228,5 +6293,97 @@ mod tests {
 
         drop(guard);
         assert!(PostingAckGuard::try_acquire(&active, key).is_ok());
+    }
+
+    #[test]
+    fn ask_automations_returns_actor_reply() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let responder = std::thread::spawn(move || {
+            let command = rx.recv().unwrap();
+            match command {
+                crate::automations::Command::List { answer } => {
+                    let _ = answer.send(Ok(api::ListAutomationsResponse { jobs: Vec::new() }));
+                }
+                _ => panic!("expected List command"),
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let response = runtime
+            .block_on(host.ask_automations(|answer| crate::automations::Command::List { answer }))
+            .unwrap();
+        assert_eq!(
+            response.into_inner(),
+            api::ListAutomationsResponse { jobs: Vec::new() }
+        );
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn ask_automations_reports_stopped_actor_as_failed_precondition() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let status = runtime
+            .block_on(host.ask_automations(|answer| crate::automations::Command::List { answer }))
+            .unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), "automations actor stopped");
+    }
+
+    #[test]
+    fn ask_automations_maps_domain_errors_to_tonic_statuses() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let responder = std::thread::spawn(move || {
+            match rx.recv().unwrap() {
+                crate::automations::Command::Remove { target, answer } => {
+                    assert_eq!(target, "bad");
+                    let _ = answer.send(Err(crate::automations::AutomationError::Invalid(
+                        "invalid target".to_owned(),
+                    )));
+                }
+                _ => panic!("expected Remove command"),
+            }
+            match rx.recv().unwrap() {
+                crate::automations::Command::RunNow { target, answer } => {
+                    assert_eq!(target, "missing");
+                    let _ = answer.send(Err(crate::automations::AutomationError::Precondition(
+                        "automation not found".to_owned(),
+                    )));
+                }
+                _ => panic!("expected RunNow command"),
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let invalid = host
+                .ask_automations(|answer| crate::automations::Command::Remove {
+                    target: "bad".to_owned(),
+                    answer,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(invalid.code(), Code::InvalidArgument);
+            assert_eq!(invalid.message(), "invalid target");
+
+            let precondition = host
+                .ask_automations(|answer| crate::automations::Command::RunNow {
+                    target: "missing".to_owned(),
+                    answer,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(precondition.code(), Code::FailedPrecondition);
+            assert_eq!(precondition.message(), "automation not found");
+        });
+        responder.join().unwrap();
     }
 }

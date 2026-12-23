@@ -19,7 +19,9 @@ use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowStatus};
 use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Role, Used, ViewId};
+use lune_domain::projects::{
+    self, Argv, AskState, AskView, Dir, Opens, ProjectId, Role, Used, ViewId,
+};
 use lune_domain::projects::{Arranged, CloseTarget, Grouped, ProjectName, WorktreeId};
 use lune_domain::review_watch::{WATCHED_PRS_MAX, WatchedReviewRow};
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
@@ -88,11 +90,11 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint,
-    InteractiveDid, InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu,
-    MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid,
-    Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord, SweptDid, Top, ViewRow,
-    WaitingMenu, WaitingWants, Watched, WorktreeRow,
+    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
+    HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
+    MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
+    PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
+    SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
@@ -107,7 +109,7 @@ use crate::pull::{
 use crate::review::ReviewCommand;
 use crate::sections::{
     self, Entry, FlowEntry, FlowItem, OrchestratorEntry, OrchestratorView, OvernightQueueView,
-    ReviewEntry, Section, Sheet, Showing,
+    ReviewEntry, ReviewWatchInfo, Section, Sheet, Showing,
 };
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
@@ -172,6 +174,12 @@ const HERE_MARK: &str = "▌";
 pub const STATUS_DOT: &str = "●";
 
 pub const ENDED: &str = "ended";
+pub const ASK_KEPT: &str = "kept";
+pub const ASK_WAITING: &str = "waiting";
+pub const ASK_CLOSING: &str = "closing";
+pub const ASK_FAILED: &str = "failed";
+pub const ASK_UNANSWERED: &str = "unanswered";
+pub const ASK_RUNNING: &str = "ask";
 const NEW: &str = "•";
 const UNFOLDED: &str = "▾";
 const FOLDED: &str = "▸";
@@ -189,6 +197,7 @@ const NO_PROJECTS: &str = "no projects";
 const NO_ORCHESTRATORS: &str = "Run lune orchestrate --main";
 const NO_FLOWS: &str = "no flow runs";
 const NO_REVIEWS: &str = "no reviews yet";
+const ALL_REVIEWS_HIDDEN: &str = "all reviews hidden";
 const NO_FILTERED_ORCHESTRATORS: &str = "no orchestrators in filtered project";
 const NO_FILTERED_FLOWS: &str = "no flow runs in filtered project";
 const NO_FILTERED_REVIEWS: &str = "no reviews in filtered project";
@@ -229,7 +238,6 @@ pub const SECONDARY: Color = moonlight::MUTE;
 pub const NAME: Color = moonlight::TEXT;
 pub const TAG: Color = moonlight::YELLOW;
 pub const ERROR: Color = moonlight::RED;
-pub const LIT: Color = moonlight::SELECTION_FOCUSED;
 
 const MARK: usize = 1;
 
@@ -1486,6 +1494,7 @@ enum Row {
         label: String,
         hits: Vec<usize>,
         orchestrator: Option<OrchestratorTerminal>,
+        ask: Option<AskView>,
     },
     Sleeping {
         machine: Machine,
@@ -1892,11 +1901,56 @@ impl Row {
         }
     }
 
+    fn ask_aside(&self) -> Option<(&'static str, Style)> {
+        let Row::View {
+            marked,
+            ask: Some(ask),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if ask.state().is_taken_over() {
+            return None;
+        }
+        if marked
+            .as_ref()
+            .is_some_and(|marked| marked.mark == Mark::Waiting)
+        {
+            return Some((
+                ASK_WAITING,
+                Style::new().fg(WAITING).add_modifier(Modifier::BOLD),
+            ));
+        }
+        match ask.state() {
+            AskState::Kept | AskState::Running { keep: true } => {
+                Some((ASK_KEPT, Style::new().fg(ACCENT)))
+            }
+            AskState::Closing => Some((ASK_CLOSING, Look::Done.age())),
+            AskState::WaitingOnUser { .. } => Some((
+                ASK_WAITING,
+                Style::new().fg(WAITING).add_modifier(Modifier::BOLD),
+            )),
+            AskState::Failed { .. } => Some((ASK_FAILED, Style::new().fg(ERROR))),
+            AskState::Unanswered { .. } => Some((ASK_UNANSWERED, Style::new().fg(TAG))),
+            AskState::Running { keep: false } => Some((ASK_RUNNING, Style::new().fg(SECONDARY))),
+            AskState::TakenOver => unreachable!("taken-over ask views return early"),
+        }
+    }
+
     fn aside(&self, now: SystemTime) -> Option<String> {
         if self.ended_orchestrator().is_some() {
             return Some(ENDED.to_owned());
         }
+        if let Some((tag, _)) = self.ask_aside() {
+            return Some(tag.to_owned());
+        }
         self.since().map(|since| age(since, now))
+    }
+
+    fn aside_style(&self, look: Look) -> Style {
+        self.ask_aside()
+            .map_or_else(|| look.age(), |(_, style)| style)
     }
 
     fn since(&self) -> Option<SystemTime> {
@@ -2170,6 +2224,7 @@ impl KnownTerminal {
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
         let orchestrator = terminal.orchestrator;
+        let ask = terminal.ask.clone();
         match &terminal.found {
             rows::Found::Running {
                 key,
@@ -2189,6 +2244,7 @@ impl KnownTerminal {
                 told: told.clone(),
                 ended: false,
                 orchestrator,
+                ask,
             })),
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2203,6 +2259,7 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: true,
                 orchestrator,
+                ask,
             })),
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2214,6 +2271,7 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: false,
                 orchestrator,
+                ask,
             })),
             rows::Found::Sleeping {
                 harness,
@@ -2329,6 +2387,7 @@ struct FoundTerminal {
     told: Told,
     ended: bool,
     orchestrator: Option<OrchestratorTerminal>,
+    ask: Option<AskView>,
 }
 
 impl Known {
@@ -3184,6 +3243,11 @@ pub enum Asked {
         on: Machine,
         page: lune_protocol::github::GitHubPullPage,
         dir: Dir,
+    },
+    SetReviewHidden {
+        on: Machine,
+        page: GitHubPullPage,
+        hidden: bool,
     },
     UnwatchReview {
         on: Machine,
@@ -4292,6 +4356,8 @@ pub struct SidebarState {
     showing: Showing,
     project_filter: Option<(Machine, ProjectId)>,
     all_reviews: Vec<Arc<SavedReview>>,
+    show_hidden_reviews: bool,
+    hidden_reviews_count: usize,
     overnight_queues: BTreeMap<Machine, OvernightQueueView>,
     flows: Sheet<FlowItem>,
     orchestrators: Sheet<OrchestratorEntry>,
@@ -5030,6 +5096,11 @@ impl Sidebar {
             state
                 .flows
                 .set_header(sections::overnight_headers(&overnight, mode));
+            state.reviews.set_header(sections::review_headers(
+                state.hidden_reviews_count,
+                state.show_hidden_reviews,
+                mode,
+            ));
         });
     }
 
@@ -5177,6 +5248,13 @@ impl Sidebar {
     #[must_use]
     pub fn worktree_agents(&self, on: &Machine, worktree: WorktreeId) -> Vec<WorktreeAgent> {
         self.state().worktree_agents(on, worktree)
+    }
+
+    #[must_use]
+    pub fn free_agent(&self, on: &Machine, worktree: WorktreeId) -> Option<WorktreeAgent> {
+        self.worktree_agents(on, worktree)
+            .into_iter()
+            .find(|agent| agent.send_warning().is_none())
     }
 
     #[must_use]
@@ -5712,6 +5790,8 @@ impl SidebarState {
             showing: Showing::Work,
             project_filter: None,
             all_reviews: Vec::new(),
+            show_hidden_reviews: false,
+            hidden_reviews_count: 0,
             overnight_queues: BTreeMap::new(),
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
@@ -5801,8 +5881,8 @@ impl SidebarState {
             }) {
                 self.project_filter = None;
             }
-            self.refresh_reviews();
         }
+        self.refresh_reviews();
         self.away = None;
         self.reran();
         self.rebuild(wall);
@@ -6316,10 +6396,7 @@ impl SidebarState {
                         mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                         new: dotted(*unread, marked.as_ref()),
                         label: label.clone(),
-                        age: marked
-                            .as_ref()
-                            .and_then(|marked| marked.since)
-                            .map(|since| age(since, wall)),
+                        age: row.aside(wall),
                     });
                 }
                 Row::Sleeping {
@@ -7532,32 +7609,111 @@ impl SidebarState {
         Asked::Nothing
     }
 
+    fn reviews_machine(&self) -> Machine {
+        self.project_filter
+            .as_ref()
+            .map_or(Machine::Local, |(on, _)| on.clone())
+    }
+
     fn refresh_reviews(&mut self) {
-        let entries = match &self.project_filter {
-            Some(_) if self.all_reviews.is_empty() => Vec::new(),
-            Some((on, project)) => {
-                let worktrees = self.review_worktrees(on, *project);
-                self.all_reviews
-                    .iter()
-                    .filter_map(|saved| {
-                        let worktree = *worktrees.get(&saved.pr)?;
-                        Some(ReviewEntry {
-                            saved: Arc::clone(saved),
-                            worktree: Some((on.clone(), worktree)),
-                        })
-                    })
-                    .collect()
+        assert!(self.all_reviews.len() <= sections::ENTRIES_MAX);
+        let reviews_machine = self.reviews_machine();
+        let watched_by_pr = self.watched_reviews_on(&reviews_machine);
+        let worktrees = self
+            .project_filter
+            .as_ref()
+            .map(|(on, project)| (on.clone(), self.review_worktrees(on, *project)));
+        let mut hidden_count = 0usize;
+        let mut entries = Vec::new();
+        for saved in &self.all_reviews {
+            let worktree = match &worktrees {
+                Some((on, map)) => {
+                    let Some(&id) = map.get(&saved.pr) else {
+                        continue;
+                    };
+                    Some((on.clone(), id))
+                }
+                None => None,
+            };
+            let watch = watched_by_pr.get(&saved.pr).map(|row| ReviewWatchInfo {
+                state: row.state.clone(),
+                hidden: row.hidden,
+            });
+            if watch.as_ref().is_some_and(|w| w.hidden) {
+                hidden_count += 1;
+                if !self.show_hidden_reviews {
+                    continue;
+                }
             }
-            None => self
-                .all_reviews
-                .iter()
-                .map(|saved| ReviewEntry {
-                    saved: Arc::clone(saved),
-                    worktree: None,
-                })
-                .collect(),
-        };
+            entries.push(ReviewEntry {
+                saved: Arc::clone(saved),
+                worktree,
+                watch,
+            });
+        }
+        assert!(hidden_count <= self.all_reviews.len());
+        if !self.show_hidden_reviews {
+            assert!(entries.iter().all(|entry| !entry.is_hidden()));
+        }
+        entries.sort_by(|a, b| {
+            a.group()
+                .cmp(&b.group())
+                .then_with(|| b.saved.modified.cmp(&a.saved.modified))
+                .then_with(|| a.saved.pr.url().cmp(b.saved.pr.url()))
+        });
+        self.hidden_reviews_count = hidden_count;
         self.reviews.set(entries);
+        self.reviews.set_header(sections::review_headers(
+            self.hidden_reviews_count,
+            self.show_hidden_reviews,
+            self.single_key_shortcuts,
+        ));
+    }
+
+    fn watched_reviews_on(&self, on: &Machine) -> HashMap<GitHubPullPage, WatchedReviewRow> {
+        let Some(seen) = self.seen(on) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for raw in seen.watched_reviews.iter().take(WATCHED_PRS_MAX) {
+            if let Ok(review) = WatchedReviewRow::of_api(raw) {
+                out.entry(review.pr.clone()).or_insert(review);
+            }
+        }
+        assert!(out.len() <= WATCHED_PRS_MAX);
+        out
+    }
+
+    fn toggle_hidden_reviews(&mut self) {
+        if !self.show_hidden_reviews && self.hidden_reviews_count == 0 {
+            self.notify(Level::Info, "no hidden reviews".to_owned());
+            return;
+        }
+        assert!(self.show_hidden_reviews || self.hidden_reviews_count > 0);
+        self.show_hidden_reviews = !self.show_hidden_reviews;
+        self.refresh_reviews();
+    }
+
+    fn toggle_lit_review_hidden(&mut self) -> Asked {
+        let Some(review) = self.reviews.lit() else {
+            return Asked::Nothing;
+        };
+        let on = self.reviews_machine();
+        if let Some(watch) = &review.watch {
+            Asked::SetReviewHidden {
+                on,
+                page: review.saved.pr.clone(),
+                hidden: !watch.hidden,
+            }
+        } else {
+            let target = format!(
+                "{}#{}",
+                review.saved.pr.repository(),
+                review.saved.pr.number().get()
+            );
+            self.notify(Level::Info, format!("{target} is not being watched"));
+            Asked::Nothing
+        }
     }
 
     fn review_worktrees(
@@ -7790,7 +7946,9 @@ impl SidebarState {
                 width,
                 room,
                 wall,
-                if filtered {
+                if self.hidden_reviews_count > 0 && !self.show_hidden_reviews {
+                    ALL_REVIEWS_HIDDEN
+                } else if filtered {
                     NO_FILTERED_REVIEWS
                 } else {
                     NO_REVIEWS
@@ -8054,7 +8212,7 @@ impl SidebarState {
                                 since: None,
                             })
                         } else {
-                            marked
+                            apply_ask_mark(marked, terminal.ask.as_ref())
                         };
                         let label = match terminal.orchestrator {
                             Some(orchestrator) => orchestrator_label(orchestrator.role).to_owned(),
@@ -8154,6 +8312,7 @@ impl SidebarState {
                         pull_requests.get(worktree.folder.as_str()),
                         &worktree.folder,
                     )
+                    .filter(|row| !row.hidden)
                     .and_then(|row| row.ready_step().map(|(_, step)| step.sidebar_badge()));
                     let tally =
                         Tally::of(&by_view, worktree.flow.as_deref(), watch_badge.is_some());
@@ -8228,6 +8387,7 @@ impl SidebarState {
                                 label,
                                 hits: hits.unwrap_or_default(),
                                 orchestrator: Some(orchestrator),
+                                ask: terminal.ask.clone(),
                             };
                             Some(BuiltPinned { row, found, here })
                         }
@@ -8387,6 +8547,7 @@ impl SidebarState {
                                         label,
                                         hits: hits.unwrap_or_default(),
                                         orchestrator: None,
+                                        ask: terminal.ask.clone(),
                                     };
                                     shown.push((row, found));
                                 }
@@ -9528,6 +9689,17 @@ impl SidebarState {
             {
                 self.clear_left_orders()
             }
+            KeyCode::Char(sections::HIDE_REVIEW)
+                if self.showing == Showing::Reviews && !key.is_repeat() =>
+            {
+                self.toggle_lit_review_hidden()
+            }
+            KeyCode::Char(sections::TOGGLE_HIDDEN_REVIEWS)
+                if self.showing == Showing::Reviews && !key.is_repeat() =>
+            {
+                self.toggle_hidden_reviews();
+                Asked::Nothing
+            }
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::FilterProject) => return None,
                 Some(
@@ -10169,7 +10341,28 @@ impl SidebarState {
                 }
                 None => None,
             },
-            Showing::Reviews => None,
+            Showing::Reviews => {
+                let machine = self.reviews_machine();
+                assert_eq!(machine, self.lit_machine().unwrap_or_default());
+                let mut context = Context::of_machine(machine, Origin::Sidebar);
+                if let Some(review) = self.reviews.lit()
+                    && let Some(watch) = &review.watch
+                {
+                    context = context.with_watched_pr(Some(WatchedPrContext {
+                        page: review.saved.pr.clone(),
+                        hidden: watch.hidden,
+                    }));
+                }
+                let toggle = if self.show_hidden_reviews {
+                    HiddenReviewsToggle::Shown
+                } else if self.hidden_reviews_count > 0 {
+                    HiddenReviewsToggle::Hidden
+                } else {
+                    HiddenReviewsToggle::Unavailable
+                };
+                context = context.with_hidden_reviews_toggle(toggle);
+                Some(context)
+            }
         };
         let context = context.unwrap_or_else(|| {
             Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
@@ -11042,15 +11235,20 @@ impl SidebarState {
         }
     }
 
-    fn watched_pr_of(&self, machine: &Machine, worktree: &WorktreeRow) -> Option<GitHubPullPage> {
+    fn watched_pr_of(&self, machine: &Machine, worktree: &WorktreeRow) -> Option<WatchedPrContext> {
         let seen = self.seen(machine)?;
         let watched: Vec<WatchedReviewRow> = seen
             .watched_reviews
             .iter()
+            .take(WATCHED_PRS_MAX)
             .filter_map(|raw| WatchedReviewRow::of_api(raw).ok())
             .collect();
-        find_watched_review(&watched, worktree.pull_request.as_ref(), &worktree.folder)
-            .map(|row| row.pr.clone())
+        find_watched_review(&watched, worktree.pull_request.as_ref(), &worktree.folder).map(|row| {
+            WatchedPrContext {
+                page: row.pr.clone(),
+                hidden: row.hidden,
+            }
+        })
     }
 
     fn watched_reviews_ready(&self) -> Vec<(Machine, Option<WorktreeId>, WatchedReviewRow)> {
@@ -11063,7 +11261,7 @@ impl SidebarState {
                 continue;
             };
             let pulls = ParsedPullRequests::of_api(heard.pull_requests).by_dir;
-            for raw in heard.watched_reviews {
+            for raw in heard.watched_reviews.iter().take(WATCHED_PRS_MAX) {
                 let Ok(row) = WatchedReviewRow::of_api(raw) else {
                     continue;
                 };
@@ -11156,6 +11354,10 @@ impl SidebarState {
             InteractiveDid::Section(showing) => {
                 self.show_section(showing, wall);
                 Asked::Section(showing)
+            }
+            InteractiveDid::ToggleHiddenReviews => {
+                self.toggle_hidden_reviews();
+                Asked::Nothing
             }
             InteractiveDid::Closed(done) => self.menu_closed(slot.taken(), done),
         }
@@ -11311,6 +11513,9 @@ impl SidebarState {
             Done::AckPull { on, page, dir } => Asked::AckPull { on, page, dir },
             Done::PostReviewComments { on, page, dir } => {
                 Asked::PostReviewComments { on, page, dir }
+            }
+            Done::SetReviewHidden { on, page, hidden } => {
+                Asked::SetReviewHidden { on, page, hidden }
             }
             Done::UnwatchReview { on, page } => Asked::UnwatchReview { on, page },
             Done::Ssh(destination) => Asked::Ssh(destination),
@@ -14086,7 +14291,47 @@ fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
 fn standing_label(view: &FoundTerminal) -> String {
     match &view.name {
         Some(name) => name.as_str().to_owned(),
-        None => cwd_label(&view.cwd),
+        None => view
+            .ask
+            .as_ref()
+            .map_or_else(|| cwd_label(&view.cwd), |ask| ask.why().to_owned()),
+    }
+}
+
+fn apply_ask_mark(marked: Option<Marked>, ask: Option<&AskView>) -> Option<Marked> {
+    let Some(ask) = ask else {
+        return marked;
+    };
+    let since = marked.as_ref().and_then(|marked| marked.since);
+    let current = marked.as_ref().map(|marked| &marked.mark);
+    match ask.state() {
+        AskState::WaitingOnUser { .. } if !matches!(current, Some(Mark::Busy)) => Some(Marked {
+            mark: Mark::Waiting,
+            since,
+        }),
+        AskState::Closing
+            if matches!(
+                current,
+                None | Some(Mark::Idle | Mark::Ended | Mark::Unreported | Mark::Finished)
+            ) =>
+        {
+            Some(Marked {
+                mark: Mark::Finished,
+                since,
+            })
+        }
+        AskState::Failed { .. }
+            if matches!(
+                current,
+                None | Some(Mark::Idle | Mark::Ended | Mark::Unreported)
+            ) =>
+        {
+            Some(Marked {
+                mark: Mark::Error,
+                since,
+            })
+        }
+        _ => marked,
     }
 }
 
@@ -14939,7 +15184,7 @@ fn row_lines(
             let gap = width.saturating_sub(LABEL + wide + age.width() + 1);
             spans.extend(shown);
             spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(age, look.age()));
+            spans.push(Span::styled(age, row.aside_style(look)));
             RowLines {
                 lines: vec![Line::from(spans)],
                 numbers: Vec::new(),
@@ -15822,6 +16067,7 @@ mod tests {
             told: Told::of(view.shell.as_ref()),
             ended: view.held,
             orchestrator: None,
+            ask: None,
         }
     }
 
@@ -16142,6 +16388,7 @@ mod tests {
                     role: None,
                     orchestrator: None,
                     ship_log: Some(false),
+                    ask: None,
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {
@@ -16230,7 +16477,7 @@ mod tests {
         );
         sidebar.draw_rows(&mut buffer, area, now.system);
         let lit: &[Color] = if focused {
-            &[LIT, moonlight::SURFACE]
+            &[moonlight::SELECTION_FOCUSED, moonlight::SURFACE]
         } else {
             &[moonlight::SURFACE]
         };
@@ -16678,7 +16925,7 @@ mod tests {
         assert_eq!(sidebar.lit_spot(), Some(&zed));
         let buffer = drawn(&mut sidebar, true, area.width, area.height);
         let y = u16::try_from(open - 4).unwrap();
-        assert_eq!(buffer[(1, y)].bg, LIT);
+        assert_eq!(buffer[(1, y)].bg, moonlight::SELECTION_FOCUSED);
 
         let notes = Fold::Project(&Machine::Local, ProjectId::of(20).unwrap());
         sidebar.edit(|state| {
@@ -17327,7 +17574,7 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             sidebar.place_rows(area);
             sidebar.draw_rows(&mut buffer, area, test_wall());
-            in_moonlight(&buffer, &[Color::Reset, LIT]);
+            in_moonlight(&buffer, &[Color::Reset, moonlight::SELECTION_FOCUSED]);
             let start = |y: u16| (0..7).map(|x| buffer[(x, y)].symbol()).collect::<String>();
             let titled = (0..area.height)
                 .filter(|y| matches!(start(*y).as_str(), "─ All k" | " ☾ lune"))
@@ -17534,7 +17781,10 @@ mod tests {
             Modifier::empty(),
         );
         let open = drawn(&mut sidebar, true, COLUMNS, 10);
-        assert!((0..10).any(|y| open[(0, y)].bg == LIT), "a row is lit");
+        assert!(
+            (0..10).any(|y| open[(0, y)].bg == moonlight::SELECTION_FOCUSED),
+            "a row is lit"
+        );
         assert_eq!(edge(&open), vec![accent; 10]);
         sidebar.focus(Keys::Lent, test_wall());
         let area = Rect::new(0, 0, COLUMNS, 10);
@@ -22344,6 +22594,7 @@ mod tests {
                 " Move",
                 " Sections",
                 " Overnight queue",
+                " Reviews",
                 " Sidebar",
                 " Visual",
                 " Review",
@@ -26277,8 +26528,8 @@ mod tests {
         type_in(&mut sidebar, "j");
         assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(vps.clone())));
         let buffer = drawn(&mut sidebar, true, area.width, area.height);
-        assert_eq!(buffer[(1, 14)].bg, LIT);
-        assert_ne!(buffer[(1, 13)].bg, LIT);
+        assert_eq!(buffer[(1, 14)].bg, moonlight::SELECTION_FOCUSED);
+        assert_ne!(buffer[(1, 13)].bg, moonlight::SELECTION_FOCUSED);
         assert_ne!(buffer[(1, 13)].bg, moonlight::SURFACE);
         type_in(&mut sidebar, "k");
         assert_eq!(sidebar.lit_spot(), Some(&nixos_view));
@@ -26294,8 +26545,8 @@ mod tests {
         type_in(&mut sidebar, "j");
         assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(nixos_machine)));
         let buffer = drawn(&mut sidebar, true, area.width, area.height);
-        assert_eq!(buffer[(1, 8)].bg, LIT);
-        assert_ne!(buffer[(1, 7)].bg, LIT);
+        assert_eq!(buffer[(1, 8)].bg, moonlight::SELECTION_FOCUSED);
+        assert_ne!(buffer[(1, 7)].bg, moonlight::SELECTION_FOCUSED);
         type_in(&mut sidebar, "k");
         assert_eq!(sidebar.lit_spot(), Some(&mac_view));
     }
@@ -30810,6 +31061,7 @@ mod tests {
                     },
                 )),
             }),
+            hidden: false,
         }];
         sidebar.hear(h);
         let (lines, _) = seen(&mut sidebar, true, 40, 12);
@@ -31124,6 +31376,7 @@ mod tests {
                 worktree_dir: Some(folder.to_owned()),
                 state: api::WatchedReviewState::Quiet.into(),
                 ready_step: None,
+                hidden: false,
             })
             .collect();
         sidebar.reviews_listed(saved);
@@ -31147,6 +31400,138 @@ mod tests {
         );
         sidebar.hear(host);
         assert_eq!(numbers(&sidebar), [7]);
+    }
+
+    #[test]
+    fn hidden_watched_reviews_leave_list_toggle_back_and_stand_out_on_cycle_ready() {
+        let mut h = host(
+            vec![session("o", 1, vec![view(1, 0, "/w/o/r", "zsh")])],
+            Vec::new(),
+        );
+        let sha = "a".repeat(40);
+        let r7 = saved_review(7, lune_domain::reviews::ReviewStage::Posted);
+        let r8 = saved_review(8, lune_domain::reviews::ReviewStage::Posted);
+        let r9 = saved_review(9, lune_domain::reviews::ReviewStage::Posted);
+        h.watched_reviews = vec![
+            api::WatchedReview {
+                pr_url: r7.pr.url().to_owned(),
+                last_reviewed_head: sha.clone(),
+                worktree_dir: Some("/w/o/r".to_owned()),
+                state: api::WatchedReviewState::Quiet.into(),
+                ready_step: None,
+                hidden: false,
+            },
+            api::WatchedReview {
+                pr_url: r8.pr.url().to_owned(),
+                last_reviewed_head: sha.clone(),
+                worktree_dir: None,
+                state: api::WatchedReviewState::Quiet.into(),
+                ready_step: None,
+                hidden: true,
+            },
+        ];
+
+        let mut sidebar = fresh();
+        sidebar.reviews_listed(vec![r7.clone(), r8.clone(), r9.clone()]);
+        sidebar.hear(h.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.show_section(Showing::Reviews, test_wall());
+
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains("o/r #7"), "{shown}");
+        assert!(shown.contains("o/r #9"), "{shown}");
+        assert!(!shown.contains("o/r #8"), "hidden review omitted: {shown}");
+        assert!(shown.contains("1 hidden · H show hidden"), "{shown}");
+
+        assert_eq!(
+            sidebar.reviews.lit().map(|entry| entry.saved.pr.clone()),
+            Some(r9.pr.clone())
+        );
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('h')), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), Some("o/r#9 is not being watched"));
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(
+            sidebar.reviews.lit().map(|entry| entry.saved.pr.clone()),
+            Some(r7.pr.clone())
+        );
+        let row_ctx = sidebar.row_context();
+        assert_eq!(row_ctx.focus(), &Focus::Machine);
+        assert!(row_ctx.fits(Action::HideReview));
+        assert!(row_ctx.fits(Action::UnwatchReview));
+        assert!(row_ctx.fits(Action::ToggleHiddenReviews));
+        assert!(!row_ctx.fits(Action::CloseWorktree));
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('h')),
+            Asked::SetReviewHidden {
+                on: Machine::Local,
+                page: r7.pr.clone(),
+                hidden: true,
+            }
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('H')), Asked::Nothing);
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(
+            shown.contains("showing 1 hidden · H hide hidden"),
+            "{shown}"
+        );
+        assert!(shown.contains("Hidden 1"), "{shown}");
+        assert!(shown.contains("o/r #8"), "{shown}");
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('G'));
+        assert_eq!(
+            sidebar.reviews.lit().map(|entry| entry.saved.pr.clone()),
+            Some(r8.pr.clone())
+        );
+        assert_eq!(
+            sidebar.row_context().action_label(Action::HideReview),
+            "Unhide"
+        );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('h')),
+            Asked::SetReviewHidden {
+                on: Machine::Local,
+                page: r8.pr.clone(),
+                hidden: false,
+            }
+        );
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('H')), Asked::Nothing);
+        assert!(!drawn_whole(&mut sidebar, 48, 24).contains("o/r #8"));
+
+        h.watched_reviews[1].hidden = false;
+        h.watched_reviews[1].state = api::WatchedReviewState::Ready.into();
+        h.watched_reviews[1].ready_step = Some(api::WatchedReviewStep {
+            head_sha: sha.clone(),
+            kind: Some(api::watched_review_step::Kind::Reply(
+                api::watched_review_step::ReplyStep {
+                    reply_count: 2,
+                    comment_count: 1,
+                },
+            )),
+        });
+        sidebar.hear(h.clone());
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains("Needs another pass 1"), "{shown}");
+        assert!(shown.contains("o/r #8"), "{shown}");
+        assert!(shown.contains("2 replies, 1 comment"), "{shown}");
+        assert_eq!(sidebar.section_counts().reviews, 1);
+
+        h.watched_reviews[0].hidden = true;
+        h.watched_reviews[1].hidden = true;
+        sidebar.reviews_listed(vec![r7, r8]);
+        sidebar.hear(h);
+        assert!(
+            sidebar
+                .watched_reviews_ready()
+                .iter()
+                .all(|(_, _, row)| row.hidden)
+        );
+        assert_eq!(sidebar.section_counts().reviews, 0);
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains(ALL_REVIEWS_HIDDEN), "{shown}");
+        assert!(shown.contains("2 hidden · H show hidden"), "{shown}");
     }
 
     #[test]
@@ -31727,7 +32112,8 @@ mod tests {
             pressed(&mut sidebar, KeyCode::Enter),
             Asked::OpenReview(ReviewEntry {
                 saved: Arc::new(review),
-                worktree: None
+                worktree: None,
+                watch: None,
             })
         );
     }
@@ -32501,6 +32887,7 @@ mod tests {
                 label: SHOWN_NAME.to_owned(),
                 hits: Vec::new(),
                 orchestrator: None,
+                ask: None,
             };
             let [narrow, wide] = NARROW_AND_WIDE.map(|width| drawn_row(&row, width));
             for lines in [&narrow, &wide] {
@@ -32698,7 +33085,10 @@ mod tests {
         let mut sidebar = two_sessions();
         for _ in 0..4 {
             let buffer = drawn(&mut sidebar, true, COLUMNS, 16);
-            assert!((0..16).any(|y| buffer[(0, y)].bg == LIT), "a row is lit");
+            assert!(
+                (0..16).any(|y| buffer[(0, y)].bg == moonlight::SELECTION_FOCUSED),
+                "a row is lit"
+            );
             moonlight::assert_buffer_contrast(&buffer, "sidebar highlighted row");
             type_in(&mut sidebar, "j");
         }
@@ -34021,6 +34411,7 @@ mod tests {
                 label: SHOWN_NAME.to_owned(),
                 hits: Vec::new(),
                 orchestrator: None,
+                ask: None,
             };
             let lines = drawn_row(&row, 32);
             assert_eq!(render_colourless(&lines[0], 32), expected, "{mark:?}");
@@ -34052,5 +34443,104 @@ mod tests {
             flow_glyphs.insert(got);
         }
         assert_eq!(flow_glyphs.len(), 6);
+    }
+
+    #[test]
+    fn sidebar_marks_ask_views_by_state_and_distinguishes_kept_from_waiting() {
+        let wall = test_wall();
+        let make_row = |state: AskState, mark: Option<Mark>| {
+            let ask = AskView::parse("lune orchestrator", "check pricing", state).unwrap();
+            let marked = apply_ask_mark(
+                mark.map(|mark| Marked {
+                    mark,
+                    since: Some(wall - Duration::from_secs(120)),
+                }),
+                Some(&ask),
+            );
+            Row::View {
+                machine: Machine::Local,
+                place: view_place("lune", 7, 0, 1),
+                view_id: ViewId::of(1).unwrap(),
+                here: false,
+                unread: false,
+                marked,
+                icon: Some(icons::harness(lune_domain::agent::Harness::ClaudeCode)),
+                label: ask.why().to_owned(),
+                hits: Vec::new(),
+                orchestrator: None,
+                ask: Some(ask),
+            }
+        };
+
+        let render = |row: &Row| {
+            let built = row_lines(row, 40, SpinnerFrame::F3, wall, None);
+            texts(&built.lines).remove(0)
+        };
+
+        let kept = make_row(AskState::Kept, Some(Mark::Idle));
+        assert!(!kept.needs_you());
+        assert_eq!(kept.aside(wall).as_deref(), Some(ASK_KEPT));
+        let kept_drawn = render(&kept);
+        assert!(kept_drawn.contains(ASK_KEPT), "{kept_drawn}");
+
+        let waiting = make_row(AskState::WaitingOnUser { keep: false }, Some(Mark::Idle));
+        assert!(waiting.needs_you());
+        assert_eq!(waiting.aside(wall).as_deref(), Some(ASK_WAITING));
+        let waiting_drawn = render(&waiting);
+        assert!(waiting_drawn.contains(ASK_WAITING), "{waiting_drawn}");
+        assert!(
+            waiting_drawn.contains(indicators::WAITING_GLYPH),
+            "{waiting_drawn}"
+        );
+
+        let kept_but_blocked = make_row(AskState::Kept, Some(Mark::Waiting));
+        assert!(kept_but_blocked.needs_you());
+        assert_eq!(kept_but_blocked.aside(wall).as_deref(), Some(ASK_WAITING));
+
+        let closing = make_row(AskState::Closing, Some(Mark::Idle));
+        assert!(!closing.needs_you());
+        assert_eq!(closing.aside(wall).as_deref(), Some(ASK_CLOSING));
+        let closing_drawn = render(&closing);
+        assert!(
+            closing_drawn.contains(indicators::DONE_GLYPH),
+            "{closing_drawn}"
+        );
+
+        let failed = make_row(AskState::Failed { keep: false }, Some(Mark::Idle));
+        assert!(!failed.needs_you());
+        assert_eq!(failed.aside(wall).as_deref(), Some(ASK_FAILED));
+        let failed_drawn = render(&failed);
+        assert!(
+            failed_drawn.contains(indicators::FAILED_GLYPH),
+            "{failed_drawn}"
+        );
+
+        let unanswered = make_row(AskState::Unanswered { keep: false }, Some(Mark::Busy));
+        assert!(!unanswered.needs_you());
+        assert_eq!(unanswered.aside(wall).as_deref(), Some(ASK_UNANSWERED));
+
+        let taken_over = make_row(AskState::TakenOver, Some(Mark::Idle));
+        assert!(!taken_over.needs_you());
+        assert_eq!(taken_over.aside(wall).as_deref(), Some("2m"));
+
+        let taken_over_waiting = make_row(AskState::TakenOver, Some(Mark::Waiting));
+        assert!(taken_over_waiting.needs_you());
+        assert_eq!(taken_over_waiting.aside(wall).as_deref(), Some("2m"));
+
+        let fallback = FoundTerminal {
+            id: ViewId::of(1).unwrap(),
+            key: TerminalKey::of(&key_in(1, 1)).unwrap(),
+            name: None,
+            cwd: Dir::parse("/w/lune").unwrap(),
+            command: None,
+            topic: None,
+            told: Told::Unhooked,
+            ended: false,
+            orchestrator: None,
+            ask: Some(
+                AskView::parse("lune orchestrator", "check pricing", AskState::Kept).unwrap(),
+            ),
+        };
+        assert_eq!(standing_label(&fallback), "check pricing");
     }
 }

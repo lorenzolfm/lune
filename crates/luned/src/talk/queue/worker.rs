@@ -1134,8 +1134,13 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("duplicate"));
         assert!(!file.exists());
-        super::super::write_private_atomic(&file, &serde_json::to_vec(&duplicate).unwrap())
-            .unwrap();
+        crate::state::write_private_in_standard_dir(
+            &file,
+            &serde_json::to_vec(&duplicate).unwrap(),
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
+        )
+        .unwrap();
         assert_eq!(read(root.path()).unwrap_err(), error);
 
         let mut saved = serde_json::to_value(first).unwrap();
@@ -1412,9 +1417,11 @@ mod tests {
         )
         .await;
 
-        super::super::write_private_atomic(
+        crate::state::write_private_in_standard_dir(
             &config_file,
             b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
         )
         .unwrap();
         lune_waits::eventually_async("config update wakes worker", async || {
@@ -1589,9 +1596,11 @@ mod tests {
         )
         .await;
 
-        super::super::write_private_atomic(
+        crate::state::write_private_in_standard_dir(
             &config_file,
             b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
         )
         .unwrap();
         lune_waits::eventually_async("config edit wakes held worker immediately", async || {
@@ -1751,9 +1760,11 @@ mod tests {
         .await;
         let baseline = steps.load(Ordering::Acquire);
 
-        super::super::write_private_atomic(
+        crate::state::write_private_in_standard_dir(
             &config_file,
             b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
         )
         .unwrap();
         lune_waits::through_async(

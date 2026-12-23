@@ -2626,6 +2626,7 @@ impl Known {
             role: role.map(|role| role.to_api().into()),
             orchestrator,
             ship_log: Some(terminal.is_ship_log()),
+            ask: terminal.ask().map(lune_domain::projects::AskView::to_api),
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
         assert_eq!(
@@ -2633,6 +2634,17 @@ impl Known {
             matches!(built.state, Some(State::Ended(_))),
             "legacy held flag matches ended state"
         );
+        if built.ask.is_some() {
+            assert!(
+                built.role.is_none(),
+                "an ask view cannot carry an orchestrator role"
+            );
+            assert_eq!(
+                built.ship_log,
+                Some(false),
+                "an ask view cannot be a ship's log"
+            );
+        }
         built
     }
 

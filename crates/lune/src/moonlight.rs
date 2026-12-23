@@ -155,6 +155,17 @@ pub fn selection_line(line: Line<'_>, state: SelectionState, ground: Color) -> L
     line
 }
 
+pub fn selection_lines<'a>(
+    wrapped: impl IntoIterator<Item = Line<'a>>,
+    state: SelectionState,
+    ground: Color,
+) -> impl Iterator<Item = Line<'a>> {
+    wrapped.into_iter().enumerate().map(move |(at, line)| {
+        let marked = if at == 0 { state } else { SelectionState::None };
+        selection_line(line, marked, ground)
+    })
+}
+
 pub fn paint_selection_row(buffer: &mut Buffer, area: Rect, state: SelectionState, ground: Color) {
     if area.width == 0 || area.height == 0 {
         return;

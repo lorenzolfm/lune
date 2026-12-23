@@ -1,5 +1,6 @@
 import Foundation
 import LunePhone
+import Synchronization
 
 struct ProjectSeat: Hashable {
     let machine: String
@@ -15,11 +16,13 @@ struct IndexedModel {
     let model: Model
     private let agents: [TerminalID: Agent]
     private let worktrees: [WorktreeKey: Worktree]
+    private let reachedByMachine: [String: Reached]
 
     init(_ model: Model) {
         self.model = model
         agents = IndexedModel.agents(in: model.inbox)
         worktrees = IndexedModel.worktrees(in: model.machines)
+        reachedByMachine = IndexedModel.reachedByMachine(in: model.machines)
     }
 
     func agent(at terminal: TerminalKey) -> Agent? {
@@ -28,6 +31,10 @@ struct IndexedModel {
 
     func worktree(_ id: UInt64, on machine: String) -> Worktree? {
         worktrees[WorktreeKey(machine: machine, id: id)]
+    }
+
+    func reached(_ machine: String) -> Reached? {
+        reachedByMachine[machine]
     }
 
     private static func agents(in inbox: [Agent]) -> [TerminalID: Agent] {
@@ -54,6 +61,16 @@ struct IndexedModel {
             }
         }
         return worktrees
+    }
+
+    private static func reachedByMachine(in machines: [Machine]) -> [String: Reached] {
+        var reached: [String: Reached] = [:]
+        reached.reserveCapacity(machines.count)
+        for machine in machines {
+            guard reached[machine.name] == nil else { continue }
+            reached[machine.name] = machine.reached
+        }
+        return reached
     }
 }
 
@@ -119,7 +136,7 @@ nonisolated struct TerminalID: Hashable, Sendable {
     }
 }
 
-private final class TerminalIDBox {
+nonisolated private final class TerminalIDBox: Sendable {
     let value: TerminalID
 
     init(_ value: TerminalID) {
@@ -127,28 +144,31 @@ private final class TerminalIDBox {
     }
 }
 
-private final class TerminalIDCache {
+nonisolated private final class TerminalIDCache: Sendable {
     static let shared = TerminalIDCache()
 
-    private let boxes = NSMapTable<TerminalKey, TerminalIDBox>(
-        keyOptions: [.weakMemory, .objectPointerPersonality],
-        valueOptions: [.strongMemory])
+    private let boxes = Mutex(
+        NSMapTable<TerminalKey, TerminalIDBox>(
+            keyOptions: [.weakMemory, .objectPointerPersonality],
+            valueOptions: [.strongMemory]))
 
     func id(for terminal: TerminalKey) -> TerminalID {
-        if let box = boxes.object(forKey: terminal) {
+        boxes.withLock { boxes in
+            if let box = boxes.object(forKey: terminal) {
+                return box.value
+            }
+            let box = TerminalIDBox(TerminalID(terminal))
+            boxes.setObject(box, forKey: terminal)
             return box.value
         }
-        let box = TerminalIDBox(TerminalID(terminal))
-        boxes.setObject(box, forKey: terminal)
-        return box.value
     }
 }
 
 extension TerminalKey {
-    @MainActor var terminalID: TerminalID { TerminalIDCache.shared.id(for: self) }
+    nonisolated var terminalID: TerminalID { TerminalIDCache.shared.id(for: self) }
 }
 
-private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) -> Bool {
+nonisolated private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) -> Bool {
     if lhs === rhs {
         return true
     }
@@ -158,7 +178,7 @@ private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) -> Bool {
     return lhs.terminalID == rhs.terminalID
 }
 
-func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
+nonisolated func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
     switch (lhs, rhs) {
     case (nil, nil):
         return true
@@ -173,12 +193,12 @@ func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
     }
 }
 
-private func sameNeeds(_ lhs: [Need], _ rhs: [Need]) -> Bool {
+nonisolated private func sameNeeds(_ lhs: [Need], _ rhs: [Need]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameNeed)
 }
 
-private func sameNeed(_ lhs: Need, _ rhs: Need) -> Bool {
+nonisolated private func sameNeed(_ lhs: Need, _ rhs: Need) -> Bool {
     lhs.id == rhs.id
         && lhs.machine == rhs.machine
         && lhs.project == rhs.project
@@ -188,12 +208,12 @@ private func sameNeed(_ lhs: Need, _ rhs: Need) -> Bool {
         && sameTerminal(lhs.terminal, rhs.terminal)
 }
 
-private func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
+nonisolated private func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameFlow)
 }
 
-private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
+nonisolated private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
     lhs.machine == rhs.machine
         && lhs.project == rhs.project
         && lhs.worktree == rhs.worktree
@@ -203,12 +223,12 @@ private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
         && lhs.terminal?.title == rhs.terminal?.title
 }
 
-private func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
+nonisolated private func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameAgent)
 }
 
-private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
+nonisolated private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
     lhs.machine == rhs.machine
         && lhs.pid == rhs.pid
         && lhs.startedAt == rhs.startedAt
@@ -223,21 +243,21 @@ private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
         && lhs.seated == rhs.seated
 }
 
-private func sameMachines(_ lhs: [Machine], _ rhs: [Machine]) -> Bool {
+nonisolated private func sameMachines(_ lhs: [Machine], _ rhs: [Machine]) -> Bool {
     guard lhs.count == rhs.count else { return false }
     return zip(lhs, rhs).allSatisfy(sameMachine)
 }
 
-private func sameMachine(_ lhs: Machine, _ rhs: Machine) -> Bool {
+nonisolated private func sameMachine(_ lhs: Machine, _ rhs: Machine) -> Bool {
     lhs.name == rhs.name
         && lhs.at == rhs.at
         && lhs.reached == rhs.reached
-        && lhs.mainOrchestrator == rhs.mainOrchestrator
+        && samePinnedOrchestrator(lhs.mainOrchestrator, rhs.mainOrchestrator)
         && lhs.tally == rhs.tally
         && sameHeld(lhs.held, rhs.held)
 }
 
-private func sameHeld(_ lhs: Held, _ rhs: Held) -> Bool {
+nonisolated private func sameHeld(_ lhs: Held, _ rhs: Held) -> Bool {
     switch (lhs, rhs) {
     case (.kept(let left), .kept(let right)):
         return left.count == right.count && zip(left, right).allSatisfy(sameProject)
@@ -250,26 +270,91 @@ private func sameHeld(_ lhs: Held, _ rhs: Held) -> Bool {
     }
 }
 
-private func sameProject(_ lhs: Project, _ rhs: Project) -> Bool {
+nonisolated private func sameProject(_ lhs: Project, _ rhs: Project) -> Bool {
     lhs.tag == rhs.tag
         && lhs.dir == rhs.dir
         && lhs.missing == rhs.missing
-        && lhs.orchestrator == rhs.orchestrator
+        && samePinnedOrchestrator(lhs.orchestrator, rhs.orchestrator)
         && lhs.tally == rhs.tally
         && sameHolds(lhs.holds, rhs.holds)
 }
 
-private func sameHolds(_ lhs: Holds, _ rhs: Holds) -> Bool {
+nonisolated private func sameHolds(_ lhs: Holds, _ rhs: Holds) -> Bool {
     switch (lhs, rhs) {
     case (.folder(let left), .folder(let right)):
-        return left == right
+        return sameWorktree(left, right)
     case (
         .clone(let leftWorktrees, let leftUnopened), .clone(let rightWorktrees, let rightUnopened)
     ):
-        return leftWorktrees == rightWorktrees && leftUnopened == rightUnopened
+        return sameWorktrees(leftWorktrees, rightWorktrees) && leftUnopened == rightUnopened
     case (.untold, .untold):
         return true
     case (.folder, _), (.clone, _), (.untold, _):
+        return false
+    }
+}
+
+nonisolated private func samePinnedOrchestrator(
+    _ lhs: PinnedOrchestrator?, _ rhs: PinnedOrchestrator?
+) -> Bool {
+    switch (lhs, rhs) {
+    case (nil, nil):
+        return true
+    case (let left?, let right?):
+        return left.project == right.project
+            && left.worktree == right.worktree
+            && left.worktreeName == right.worktreeName
+            && sameView(left.view, right.view)
+    case (nil, _), (_, nil):
+        return false
+    }
+}
+
+nonisolated private func sameWorktrees(_ lhs: [Worktree], _ rhs: [Worktree]) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    return zip(lhs, rhs).allSatisfy(sameWorktree)
+}
+
+nonisolated private func sameWorktree(_ lhs: Worktree, _ rhs: Worktree) -> Bool {
+    lhs.id == rhs.id
+        && lhs.name == rhs.name
+        && lhs.renamed == rhs.renamed
+        && lhs.folder == rhs.folder
+        && lhs.checkout == rhs.checkout
+        && lhs.seen == rhs.seen
+        && sameViews(lhs.views, rhs.views)
+        && lhs.flow == rhs.flow
+        && lhs.tally == rhs.tally
+}
+
+nonisolated private func sameViews(_ lhs: [LuneView], _ rhs: [LuneView]) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    return zip(lhs, rhs).allSatisfy(sameView)
+}
+
+nonisolated private func sameView(_ lhs: LuneView, _ rhs: LuneView) -> Bool {
+    lhs.id == rhs.id
+        && sameFound(lhs.found, rhs.found)
+        && lhs.name == rhs.name
+        && lhs.topic == rhs.topic
+        && lhs.command == rhs.command
+        && lhs.folder == rhs.folder
+        && lhs.stamp == rhs.stamp
+        && lhs.orchestrator == rhs.orchestrator
+        && lhs.shipLog == rhs.shipLog
+}
+
+nonisolated private func sameFound(_ lhs: Found, _ rhs: Found) -> Bool {
+    switch (lhs, rhs) {
+    case (.key(let left), .key(let right)):
+        return sameTerminal(left, right)
+    case (.lost, .lost), (.looking, .looking), (.untold, .untold):
+        return true
+    case (.sleeping(let left), .sleeping(let right)):
+        return left == right
+    case (.unread(let left), .unread(let right)):
+        return left == right
+    case (.key, _), (.lost, _), (.looking, _), (.sleeping, _), (.unread, _), (.untold, _):
         return false
     }
 }

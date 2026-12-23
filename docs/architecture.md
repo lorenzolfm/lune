@@ -370,11 +370,11 @@ as not served:
   but no mouse or focus.
 - `HoldSize`: take over one terminal's size while the phone shows it.
 - `Ask`, in a registered project or with no folder. Its agent runs fewer
-  commands than at the ask box: no `lune start`, `luned worktree` or
-  `git worktree add`, and Talk gets no `lune start` or `lune ask`. A session
-  started at the ask box can't be resumed from the phone, nor the other way
-  round; Talk is one session for both. Only Chat, which runs no tools, reaches a
-  bridged machine.
+  commands than at the ask box: no `lune start`, `lune prune`, `luned worktree`
+  or `git worktree add`, and Talk gets no `lune start`, `lune ask` or
+  `lune prune`. A session started at the ask box can't be resumed from the
+  phone, nor the other way round; Talk is one session for both. Only Chat, which
+  runs no tools, reaches a bridged machine.
 - `ListWork`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
@@ -384,6 +384,10 @@ as not served:
 The retired `FileIssue` RPC returns `Unimplemented` on both the local socket
 and the tailnet. Local clients use `DraftIssue` and `CreateIssue`. Neither
 replacement is served over the tailnet.
+
+The retired `AddOvernightQueue` RPC also returns `Unimplemented` on both the
+local socket and the tailnet. Queue additions run locally on disk via
+`lune talk queue add`.
 
 The phone watches one luned per machine in its Machines list, each with its own
 connection, so every machine has to list the phone in its own `devices` file.

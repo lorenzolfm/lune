@@ -6,6 +6,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowStatus, StepAt};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{ViewId, WorktreeId};
+use lune_domain::review_watch::WATCHED_PRS_MAX;
 use lune_domain::rows::{self, FlowRow};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::github::{PullRequest, State as PullState};
@@ -515,7 +516,8 @@ fn machine_work(
     let reviews = held
         .watched
         .iter()
-        .filter(|watched| watched.state == ready)
+        .take(WATCHED_PRS_MAX)
+        .filter(|watched| watched.state == ready && !watched.hidden)
         .map(|watched| ReviewLine {
             number: pull_number(&watched.pr_url),
             spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),

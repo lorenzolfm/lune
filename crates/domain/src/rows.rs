@@ -14,9 +14,11 @@ use crate::flows::{
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
+    AskView, Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolder, Used, ViewId,
+};
+use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
-use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolder, Used, ViewId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
@@ -455,6 +457,7 @@ pub struct Terminal {
     pub cwd: Dir,
     pub found: Found,
     pub orchestrator: Option<OrchestratorTerminal>,
+    pub ask: Option<AskView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -797,12 +800,29 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
         }
         (Some(role), status) => Some(OrchestratorTerminal { role, status }),
     };
+    let ask = terminal
+        .ask
+        .as_ref()
+        .map(AskView::of_api)
+        .transpose()
+        .map_err(|why| format!("terminal {id}: {why}"))?;
+    if ask.is_some() && orchestrator.is_some() {
+        return Err(format!(
+            "terminal {id}: orchestrator terminal cannot also carry ask view metadata"
+        ));
+    }
+    if ask.is_some() && terminal.ship_log == Some(true) {
+        return Err(format!(
+            "terminal {id}: ship's log cannot also carry ask view metadata"
+        ));
+    }
     Ok(Terminal {
         id,
         name: terminal.name.clone().and_then(Said::new),
         cwd,
         found,
         orchestrator,
+        ask,
     })
 }
 
@@ -2245,5 +2265,120 @@ mod tests {
             assert!(paused.is_paused());
             assert!(!paused.can_switch_active_harness());
         }
+    }
+
+    #[test]
+    fn ask_view_state_machine_and_api_roundtrip() {
+        use crate::projects::{AskOutcome, AskState, AskView};
+
+        let one_shot = AskState::Running { keep: false };
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::Answered),
+            AskState::Closing
+        );
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::WaitingOnUser),
+            AskState::WaitingOnUser { keep: false }
+        );
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::Failed),
+            AskState::Failed { keep: false }
+        );
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::Unanswered),
+            AskState::Unanswered { keep: false }
+        );
+        assert_eq!(
+            AskState::WaitingOnUser { keep: false }
+                .on_turn_started(false)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::Closing
+        );
+        assert_eq!(
+            AskState::WaitingOnUser { keep: false }
+                .on_turn_started(true)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::Kept
+        );
+
+        let kept = AskState::Running { keep: true };
+        assert_eq!(kept.on_turn_finished(AskOutcome::Answered), AskState::Kept);
+        assert_eq!(
+            AskState::Kept
+                .on_turn_started(false)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::Kept
+        );
+
+        let taken = one_shot.on_user_takeover();
+        assert_eq!(taken, AskState::TakenOver);
+        assert_eq!(
+            taken
+                .on_turn_started(true)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::TakenOver
+        );
+
+        for state in [
+            AskState::Running { keep: false },
+            AskState::Running { keep: true },
+            AskState::Closing,
+            AskState::Kept,
+            AskState::WaitingOnUser { keep: false },
+            AskState::WaitingOnUser { keep: true },
+            AskState::Failed { keep: false },
+            AskState::Failed { keep: true },
+            AskState::Unanswered { keep: false },
+            AskState::Unanswered { keep: true },
+            AskState::TakenOver,
+        ] {
+            let ask = AskView::parse("lune orchestrator", "check pricing", state).unwrap();
+            let roundtrip = AskView::of_api(&ask.to_api()).unwrap();
+            assert_eq!(roundtrip, ask);
+        }
+
+        assert!(AskState::of_api(api::AskViewState::Closing.into(), true).is_err());
+        assert!(AskState::of_api(api::AskViewState::Kept.into(), false).is_err());
+        assert!(AskState::of_api(api::AskViewState::TakenOver.into(), true).is_err());
+        assert!(AskState::of_api(api::AskViewState::Unspecified.into(), false).is_err());
+
+        assert_eq!(
+            AskView::sanitize_field("0123456789\x00", 10, "ask"),
+            "0123456789"
+        );
+        let sanitized = AskView::parse("agent", "first", AskState::Kept)
+            .unwrap()
+            .with_sanitized_why_and_state("bad\x00input\nsecond line", AskState::Kept);
+        assert_eq!(sanitized.why(), "bad input");
+
+        let mut roled_ask = api::Terminal {
+            id: 5,
+            folder: "/w/lune".to_owned(),
+            role: Some(api::TerminalRole::ProjectOrchestrator.into()),
+            ask: Some(sanitized.to_api()),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey {
+                    id: 5,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(
+            parse_terminal(&roled_ask, "lune")
+                .unwrap_err()
+                .contains("orchestrator terminal cannot also carry ask view metadata")
+        );
+        roled_ask.role = None;
+        roled_ask.ship_log = Some(true);
+        assert!(
+            parse_terminal(&roled_ask, "lune")
+                .unwrap_err()
+                .contains("ship's log cannot also carry ask view metadata")
+        );
     }
 }

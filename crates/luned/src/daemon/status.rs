@@ -20,7 +20,7 @@ use crate::rebases::Unrebased;
 use crate::remote::{self, Destination};
 use crate::repositories::{CloneError, Unmade};
 use crate::review_post::Unposted as ReviewUnposted;
-use crate::source_control::Uncreated;
+use crate::source_control::{Uncommitted, Uncreated};
 use crate::{client, daemon};
 
 #[derive(Debug)]
@@ -50,6 +50,7 @@ pub(crate) enum DaemonError {
     NewUnopened(NewUnopened),
     Unrebased(Unrebased),
     Unfiled(Unfiled),
+    Uncommitted(Uncommitted),
     Uncreated(Uncreated),
     Unposted(Unposted),
     ReviewUnposted(ReviewUnposted),
@@ -86,6 +87,7 @@ impl DaemonError {
             | DaemonError::New(Unmade::Failed(_))
             | DaemonError::Unrebased(Unrebased::Refused(_))
             | DaemonError::Unfiled(Unfiled::Refused(_))
+            | DaemonError::Uncommitted(Uncommitted::Other(_))
             | DaemonError::Uncreated(Uncreated::Refused(_))
             | DaemonError::Unposted(Unposted::Refused(_))
             | DaemonError::ReviewUnposted(ReviewUnposted::Refused(_))
@@ -113,6 +115,7 @@ impl DaemonError {
             | DaemonError::NewUnopened(_)
             | DaemonError::Unrebased(Unrebased::InDoubt(_))
             | DaemonError::Unfiled(Unfiled::InDoubt(_))
+            | DaemonError::Uncommitted(Uncommitted::Rejected(_))
             | DaemonError::Uncreated(Uncreated::InDoubt(_))
             | DaemonError::Unposted(Unposted::InDoubt(_))
             | DaemonError::ReviewUnposted(ReviewUnposted::InDoubt(_))
@@ -195,6 +198,7 @@ impl fmt::Display for DaemonError {
             DaemonError::NewUnopened(error) => write!(f, "{error}"),
             DaemonError::Unrebased(error) => write!(f, "{error}"),
             DaemonError::Unfiled(error) => write!(f, "{error}"),
+            DaemonError::Uncommitted(error) => write!(f, "{error}"),
             DaemonError::Uncreated(error) => write!(f, "{error}"),
             DaemonError::Unposted(error) => write!(f, "{error}"),
             DaemonError::ReviewUnposted(error) => write!(f, "{error}"),
@@ -736,6 +740,7 @@ daemon_error_from! {
     NewUnopened => NewUnopened,
     Unrebased => Unrebased,
     Unfiled => Unfiled,
+    Uncommitted => Uncommitted,
     Uncreated => Uncreated,
     Unposted => Unposted,
     ReviewUnposted => ReviewUnposted,
@@ -1434,6 +1439,22 @@ mod tests {
                 Some(filed_in_doubt.code())
             ),
             Unfiled::InDoubt("lost".to_owned())
+        );
+
+        for uncommitted in [
+            Uncommitted::Rejected("hook: clippy".to_owned()),
+            Uncommitted::Other("nothing is staged".to_owned()),
+        ] {
+            let status = Status::from(uncommitted.clone());
+            assert_eq!(
+                Uncommitted::of(status.message().to_owned(), status.code()),
+                uncommitted
+            );
+        }
+        let unreached = Status::from(PreconditionFailed::new("no such machine"));
+        assert_eq!(
+            Uncommitted::of(unreached.message().to_owned(), unreached.code()),
+            Uncommitted::Other("no such machine".to_owned())
         );
 
         let posted_refused = Status::from(Unposted::Refused("no gh".to_owned()));

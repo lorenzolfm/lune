@@ -13,6 +13,14 @@ extension Luned {
         indexed?.worktree(id, on: machine)
     }
 
+    func isMachineReached(_ machine: String) -> Bool {
+        indexed?.reached(machine)?.isReached ?? false
+    }
+
+    func blockedReason(on machine: String) -> String? {
+        MachineReachability.blockedReason(machine: machine, reached: indexed?.reached(machine))
+    }
+
     func converse(on machine: String?, in cwd: String?) throws -> Conversation {
         let (core, far) = try route(toOptional: machine)
         return core.converse(on: far, cwd: cwd)

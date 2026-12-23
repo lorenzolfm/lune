@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::layout::{NODES_MAX, Preordered, Towards};
+use super::{ASK_BY_BYTES_MAX, ASK_WHY_BYTES_MAX, AskState, AskView};
 use super::{Dir, Holds, Line, Name, Project, ProjectName, Projects};
 use super::{Focus, KeptTab, Laid, Layout, Worktree, WorktreeId};
 use super::{LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX};
@@ -9,7 +10,7 @@ use super::{Runs, Subfolder, Terminal, TerminalViewId, Used, View};
 
 const VERSION_FIRST: u32 = SchemaVersion::V15 as u32;
 
-const VERSION: u32 = SchemaVersion::V20 as u32;
+const VERSION: u32 = SchemaVersion::V21 as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -20,6 +21,7 @@ enum SchemaVersion {
     V18 = 18,
     V19 = 19,
     V20 = 20,
+    V21 = 21,
 }
 
 impl SchemaVersion {
@@ -31,6 +33,7 @@ impl SchemaVersion {
             18 => Ok(SchemaVersion::V18),
             19 => Ok(SchemaVersion::V19),
             20 => Ok(SchemaVersion::V20),
+            21 => Ok(SchemaVersion::V21),
             _ => {
                 let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
                 Err(format!("it is of version {version}, and {read}"))
@@ -61,6 +64,10 @@ impl SchemaVersion {
     fn allows_ship_logs(self) -> bool {
         self.number() >= SchemaVersion::V20.number()
     }
+
+    fn allows_asks(self) -> bool {
+        self.number() >= SchemaVersion::V21.number()
+    }
 }
 
 const CHAR_BYTES_MAX: usize = 4;
@@ -71,8 +78,9 @@ const NAME_BYTES_MAX: usize = CHAR_BYTES_MAX * NAME_CHARS_MAX;
 
 const ENTRY_BYTES_MAX: usize = ESCAPED_BYTES_PER_BYTE * (PATH_BYTES_MAX + NAME_BYTES_MAX) + 256;
 
-const TERMINAL_BYTES_MAX: usize =
-    ESCAPED_BYTES_PER_BYTE * (PATH_BYTES_MAX + LINE_BYTES_MAX + NAME_BYTES_MAX) + 256;
+const TERMINAL_BYTES_MAX: usize = ESCAPED_BYTES_PER_BYTE
+    * (PATH_BYTES_MAX + LINE_BYTES_MAX + NAME_BYTES_MAX + ASK_BY_BYTES_MAX + ASK_WHY_BYTES_MAX)
+    + 512;
 
 const SPLIT_BYTES_MAX: usize = 128;
 
@@ -240,6 +248,30 @@ struct KeptTerminal {
     runs: KeptRuns,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<KeptRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ask: Option<KeptAsk>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptAsk {
+    opened_by: String,
+    why: String,
+    state: KeptAskState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum KeptAskState {
+    Running,
+    Closing,
+    Kept,
+    WaitingOnUser,
+    Failed,
+    Unanswered,
+    TakenOver,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -323,6 +355,13 @@ fn bounded(version: SchemaVersion, kept: &[KeptProject]) -> Result<(), String> {
     if !version.allows_ship_logs() && nodes().any(logs_ship) {
         return Err(format!(
             "it is of version {number}, which holds no ship's log"
+        ));
+    }
+    let asked =
+        |node: &KeptNode| matches!(node, KeptNode::Terminal(KeptTerminal { ask: Some(_), .. }));
+    if !version.allows_asks() && nodes().any(asked) {
+        return Err(format!(
+            "it is of version {number}, which holds no ask view"
         ));
     }
     Ok(())
@@ -622,7 +661,13 @@ impl KeptTerminal {
             KeptRuns::ShipLog => Runs::ShipLog,
         };
         let role = self.role.map(KeptRole::read);
-        Ok(Terminal::new(id, folder, runs).named(name).roled(role))
+        let ask = self.ask.map(KeptAsk::read).transpose().map_err(why)?;
+        let terminal = Terminal::new(id, folder, runs)
+            .named(name)
+            .roled(role)
+            .asked(ask);
+        terminal.check_ask_allowed().map_err(why)?;
+        Ok(terminal)
     }
 
     fn of(terminal: &Terminal) -> KeptTerminal {
@@ -638,6 +683,49 @@ impl KeptTerminal {
             folder: terminal.folder().as_str().to_owned(),
             runs,
             role: terminal.role().map(KeptRole::of),
+            ask: terminal.ask().map(KeptAsk::of),
+        }
+    }
+}
+
+impl KeptAsk {
+    fn read(self) -> Result<AskView, String> {
+        let state = match (self.state, self.keep) {
+            (KeptAskState::Running, keep) => AskState::Running { keep },
+            (KeptAskState::Closing, false) => AskState::Closing,
+            (KeptAskState::Closing, true) => {
+                return Err("a closing ask view cannot also be kept".to_owned());
+            }
+            (KeptAskState::Kept, true) => AskState::Kept,
+            (KeptAskState::Kept, false) => {
+                return Err("a kept ask view must carry keep".to_owned());
+            }
+            (KeptAskState::WaitingOnUser, keep) => AskState::WaitingOnUser { keep },
+            (KeptAskState::Failed, keep) => AskState::Failed { keep },
+            (KeptAskState::Unanswered, keep) => AskState::Unanswered { keep },
+            (KeptAskState::TakenOver, false) => AskState::TakenOver,
+            (KeptAskState::TakenOver, true) => {
+                return Err("a taken-over ask view cannot also be kept".to_owned());
+            }
+        };
+        AskView::parse(&self.opened_by, &self.why, state)
+    }
+
+    fn of(ask: &AskView) -> KeptAsk {
+        let (state, keep) = match ask.state() {
+            AskState::Running { keep } => (KeptAskState::Running, keep),
+            AskState::Closing => (KeptAskState::Closing, false),
+            AskState::Kept => (KeptAskState::Kept, true),
+            AskState::WaitingOnUser { keep } => (KeptAskState::WaitingOnUser, keep),
+            AskState::Failed { keep } => (KeptAskState::Failed, keep),
+            AskState::Unanswered { keep } => (KeptAskState::Unanswered, keep),
+            AskState::TakenOver => (KeptAskState::TakenOver, false),
+        };
+        KeptAsk {
+            opened_by: ask.opened_by().to_owned(),
+            why: ask.why().to_owned(),
+            state,
+            keep,
         }
     }
 }
@@ -723,17 +811,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_layout_family_versions_15_to_20_are_read() {
-        for version in [0, 1, 14, 21] {
+    fn only_the_active_layout_family_versions_15_to_21_are_read() {
+        for version in [0, 1, 14, 22] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(
                 parse(&text).err(),
                 Some(format!(
-                    "it is of version {version}, and this luned reads only 15 to 20"
+                    "it is of version {version}, and this luned reads only 15 to 21"
                 ))
             );
         }
-        for version in [15, 16, 17, 18, 19, 20] {
+        for version in [15, 16, 17, 18, 19, 20, 21] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(parse(&text), Ok(Projects::default()));
         }
@@ -762,7 +850,7 @@ mod tests {
         };
         (projects, _) = projects.changed(change, None, &mut draw).unwrap();
         let want = r#"{
-  "version": 20,
+  "version": 21,
   "projects": [
     {
       "id": "0000000000000001",
@@ -832,8 +920,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18, 19, 20] {
-            let text = want.replace(r#""version": 20"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19, 20, 21] {
+            let text = want.replace(r#""version": 21"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let unopened = r#""clone": [
@@ -841,9 +929,9 @@ mod tests {
             "id": "0000000000000008",
             "worktree": "old"
           },"#;
-        for version in [15, 16, 17, 18, 19, 20] {
+        for version in [15, 16, 17, 18, 19, 20, 21] {
             let missing = want
-                .replace(r#""version": 20"#, &format!(r#""version": {version}"#))
+                .replace(r#""version": 21"#, &format!(r#""version": {version}"#))
                 .replace(r#""clone": ["#, unopened);
             let refused = parse(&missing).unwrap_err();
             assert!(
@@ -921,7 +1009,7 @@ mod tests {
             })
             .unwrap();
         let want = r#"{
-  "version": 20,
+  "version": 21,
   "projects": [
     {
       "id": "0000000000000001",
@@ -988,8 +1076,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18, 19, 20] {
-            let text = want.replace(r#""version": 20"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19, 20, 21] {
+            let text = want.replace(r#""version": 21"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let (_, top) = projects.find(worktree).unwrap();
@@ -1254,7 +1342,7 @@ mod tests {
             Some(Role::MainOrchestrator)
         );
         let serialized = written(&kept);
-        assert!(serialized.contains(r#""version": 20"#));
+        assert!(serialized.contains(&format!(r#""version": {VERSION}"#)));
         assert!(serialized.contains(r#""role": "project-orchestrator""#));
         assert!(serialized.contains(r#""role": "main-orchestrator""#));
         assert_eq!(parse(&serialized), Ok(kept));
@@ -1309,7 +1397,7 @@ mod tests {
             ]}}]}"#;
         let kept = parse(v19).unwrap();
         let serialized = written(&kept);
-        assert!(serialized.contains(r#""version": 20"#));
+        assert!(serialized.contains(&format!(r#""version": {VERSION}"#)));
         assert!(serialized.contains(r#""git":"#));
         assert!(serialized.contains(r#""folder": "/data/lune/worktrees/app-1234/feat""#));
         assert_eq!(parse(&serialized), Ok(kept));
@@ -1318,6 +1406,79 @@ mod tests {
         assert_eq!(
             parse(&v18),
             Err("it is of version 18, which holds no git clone".to_owned())
+        );
+    }
+
+    #[test]
+    fn v21_keeps_ask_views_and_rejects_ask_views_in_older_versions() {
+        let v20 = r#"{"version": 20, "projects": [{"id": "0000000000000001", "name": "lune",
+            "dir": "/w/lune", "holds": {"folder": {"id": "0000000000000002",
+            "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+            "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/lune",
+            "runs": "shell"}}]}]}}}}]}"#;
+        let loaded = parse(v20).unwrap();
+        assert_eq!(
+            loaded
+                .holding_terminal(ViewId::of(3).unwrap())
+                .unwrap()
+                .1
+                .ask(),
+            None
+        );
+
+        let v20_with_ask = r#"{"version": 20, "projects": [{"id": "0000000000000001", "name": "lune",
+            "dir": "/w/lune", "holds": {"folder": {"id": "0000000000000002",
+            "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+            "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/lune",
+            "runs": "shell", "ask": {"opened_by": "lune orchestrator", "why": "check pricing",
+            "state": "kept", "keep": true}}}]}]}}}}]}"#;
+        assert_eq!(
+            parse(v20_with_ask),
+            Err("it is of version 20, which holds no ask view".to_owned())
+        );
+
+        let v21 = v20_with_ask.replace(r#""version": 20"#, r#""version": 21"#);
+        let kept = parse(&v21).unwrap();
+        let (_, term) = kept.holding_terminal(ViewId::of(3).unwrap()).unwrap();
+        let ask = term.ask().expect("ask view loaded");
+        assert_eq!(ask.opened_by(), "lune orchestrator");
+        assert_eq!(ask.why(), "check pricing");
+        assert_eq!(ask.state(), AskState::Kept);
+        let roundtrip = written(&kept);
+        assert_eq!(parse(&roundtrip), Ok(kept));
+
+        let illegal_kept = v21.replace(r#""keep": true"#, r#""keep": false"#);
+        assert!(
+            parse(&illegal_kept)
+                .unwrap_err()
+                .contains("must carry keep")
+        );
+        let illegal_closing = v21.replace(r#""state": "kept""#, r#""state": "closing""#);
+        assert!(
+            parse(&illegal_closing)
+                .unwrap_err()
+                .contains("cannot also be kept")
+        );
+        let illegal_taken_over = v21.replace(r#""state": "kept""#, r#""state": "taken-over""#);
+        assert!(
+            parse(&illegal_taken_over)
+                .unwrap_err()
+                .contains("cannot also be kept")
+        );
+        let illegal_roled_ask = v21.replace(
+            r#""runs": "shell","#,
+            r#""runs": "shell", "role": "project-orchestrator","#,
+        );
+        assert!(
+            parse(&illegal_roled_ask)
+                .unwrap_err()
+                .contains("cannot be an ask view")
+        );
+        let illegal_ship_log_ask = v21.replace(r#""runs": "shell""#, r#""runs": "ship-log""#);
+        assert!(
+            parse(&illegal_ship_log_ask)
+                .unwrap_err()
+                .contains("cannot be an ask view")
         );
     }
 }

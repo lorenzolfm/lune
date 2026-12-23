@@ -1,18 +1,13 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
 use lune_domain::projects::{VIEWS_MAX, ViewId};
-use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::sleep::store::DiskHarness;
-use crate::state;
+use crate::state::{self, PrivateFileSpec, WriteDurability};
 
 const FILE_NAME: &str = "orchestrators.json";
 
@@ -22,7 +17,8 @@ const STORE_VERSION_MIN: u32 = 1;
 
 const STORE_BYTES_MAX: usize = 512 * 1024;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const PRIVATE_FILE: PrivateFileSpec =
+    PrivateFileSpec::new("orchestrator store", ".orchestrators", STORE_BYTES_MAX);
 
 const _: () = assert!(STORE_BYTES_MAX > 0);
 const _: () = assert!(STORE_VERSION_MIN <= STORE_VERSION);
@@ -193,7 +189,13 @@ impl OrchestratorStore {
                     *entries = next;
                     return Ok(());
                 }
-                write_atomic(path, &bytes)?;
+                state::write_private_in_standard_dir(
+                    path,
+                    &bytes,
+                    PRIVATE_FILE,
+                    WriteDurability::Durable,
+                )
+                .map_err(|error| format!("{}: {error}", path.display()))?;
                 *entries = next;
                 *written = Some(bytes);
                 Ok(())
@@ -253,40 +255,9 @@ fn to_millis(view: ViewId, what: &str, at: SystemTime) -> Result<u64, String> {
 type LoadedEntries = (BTreeMap<ViewId, StoredOrchestrator>, Option<Vec<u8>>);
 
 fn load_file(path: &Path) -> Result<LoadedEntries, String> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => {
-            return Ok((BTreeMap::new(), None));
-        }
-        Err(rustix::io::Errno::LOOP) => {
-            return Err(format!("{} is not a regular file", path.display()));
-        }
-        Err(error) => return Err(format!("{}: {error}", path.display())),
+    let Some(bytes) = state::read_private_in_standard_dir(path, PRIVATE_FILE)? else {
+        return Ok((BTreeMap::new(), None));
     };
-    let stat = rustix::fs::fstat(&fd).map_err(|error| format!("{}: {error}", path.display()))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let our_uid = rustix::process::getuid().as_raw();
-    if stat.st_uid != our_uid {
-        return Err(format!("{} is owned by another user", path.display()));
-    }
-    if stat.st_mode & 0o077 != 0 {
-        return Err(format!("{} is accessible to other users", path.display()));
-    }
-    let file = File::from(fd);
-    let limit = u64::try_from(STORE_BYTES_MAX).expect("STORE_BYTES_MAX fits u64") + 1;
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > STORE_BYTES_MAX {
-        return Err(format!(
-            "{} exceeds {STORE_BYTES_MAX} bytes",
-            path.display()
-        ));
-    }
     assert!(bytes.len() <= STORE_BYTES_MAX);
     let parsed: DiskFile =
         serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -353,34 +324,9 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
     Ok((entries, Some(bytes)))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let temp = parent.join(format!(".{FILE_NAME}.{pid}.{seq}.tmp"));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|error| format!("{}: {error}", temp.display()))?;
-    let wrote = file.write_all(bytes).and_then(|()| file.sync_all());
-    if let Err(error) = wrote {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("{}: {error}", temp.display()));
-    }
-    drop(file);
-    fs::rename(&temp, path).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("{} -> {}: {error}", temp.display(), path.display())
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;

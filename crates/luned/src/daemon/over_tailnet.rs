@@ -26,10 +26,11 @@ use crate::api::{
     PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
     SearchSessionsResponse, SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest, UnwatchReviewResponse,
-    WaitingRequest, WaitingResponse, WatchReviewRequest,
+    SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest,
+    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest,
+    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
@@ -330,6 +331,13 @@ impl Daemon for OverTailnet {
         Err(unserved("UnwatchReview").into())
     }
 
+    async fn set_review_hidden(
+        &self,
+        _: Request<SetReviewHiddenRequest>,
+    ) -> Result<Response<SetReviewHiddenResponse>, Status> {
+        Err(unserved("SetReviewHidden").into())
+    }
+
     async fn start_orchestrator(
         &self,
         _: Request<api::StartOrchestratorRequest>,
@@ -423,6 +431,13 @@ impl Daemon for OverTailnet {
         _: Request<api::OpenTerminalRequest>,
     ) -> Result<Response<api::OpenTerminalResponse>, Status> {
         Err(unserved("OpenTerminal").into())
+    }
+
+    async fn update_ask_view(
+        &self,
+        _: Request<api::UpdateAskViewRequest>,
+    ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
+        Err(unserved("UpdateAskView").into())
     }
 
     async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
@@ -1227,6 +1242,13 @@ mod tests {
                             .map(drop),
                     ),
                     (
+                        "UpdateAskView",
+                        device
+                            .update_ask_view(api::UpdateAskViewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
                         "FocusView",
                         device
                             .focus_view(api::FocusViewRequest::default())
@@ -1411,6 +1433,13 @@ mod tests {
                         "UnwatchReview",
                         device
                             .unwatch_review(api::UnwatchReviewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "SetReviewHidden",
+                        device
+                            .set_review_hidden(api::SetReviewHiddenRequest::default())
                             .await
                             .map(drop),
                     ),
@@ -1909,6 +1938,12 @@ mod tests {
             ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn set_review_hidden(
+                &self,
+                _: Request<api::SetReviewHiddenRequest>,
+            ) -> Result<Response<api::SetReviewHiddenResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn start_orchestrator(
                 &self,
                 _: Request<api::StartOrchestratorRequest>,
@@ -1978,6 +2013,12 @@ mod tests {
                 &self,
                 _: Request<api::OpenTerminalRequest>,
             ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_ask_view(
+                &self,
+                _: Request<api::UpdateAskViewRequest>,
+            ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn focus_view(

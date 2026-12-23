@@ -15,9 +15,9 @@ use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use super::config::{self, QueueLimits};
-use super::store::{read_private_file, write_private_atomic};
 use super::tz::{self, LocalDate, LocalDateTime};
 use crate::journal::{self, Kind, Noted};
+use crate::state::{self, PrivateFileSpec, WriteDurability};
 use crate::{git, links, projects};
 
 pub(crate) use budget::ClaudeUsageCache;
@@ -29,6 +29,7 @@ pub const PER_BUILD_RESERVATION_GIB: u32 = budget::PER_BUILD_GIB;
 const FILE: &str = "ship-queue.json";
 const ORDERS_MAX: usize = 128;
 const BYTES_MAX: usize = 1024 * 1024;
+const QUEUE_FILE_SPEC: PrivateFileSpec = PrivateFileSpec::new("talk queue", ".talk", BYTES_MAX);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OvernightOrderState {
@@ -226,7 +227,8 @@ fn current_repo() -> Result<Dir, String> {
 }
 
 fn read(root: &Path) -> Result<Vec<Order>, String> {
-    let Some(bytes) = read_private_file(&root.join(FILE), BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(&root.join(FILE), QUEUE_FILE_SPEC)?
+    else {
         return Ok(Vec::new());
     };
     let orders: Vec<Order> =
@@ -272,7 +274,14 @@ fn edit<T>(
         if bytes.len() > BYTES_MAX {
             return Err(format!("Talk's queue is full (up to {ORDERS_MAX} orders)"));
         }
-        write_private_atomic(&root.join(FILE), &bytes)?;
+        let path = root.join(FILE);
+        state::write_private_in_standard_dir(
+            &path,
+            &bytes,
+            QUEUE_FILE_SPEC,
+            WriteDurability::Durable,
+        )
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     }
     Ok(changed)
 }

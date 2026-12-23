@@ -75,6 +75,7 @@ extension OvernightOrder {
 struct OvernightQueueSection: View {
     let entries: [OvernightQueueEntry]
     let failures: [OvernightQueueFailure]
+    let reachedMachines: Set<String>
     let loadingMachines: Set<String>
     let busyOrders: Set<OvernightOrderKey>
     let pruningMachines: Set<String>
@@ -105,9 +106,11 @@ struct OvernightQueueSection: View {
                     )
                 }
                 OvernightSummaryRow(entry: entry)
+                let reached = reachedMachines.contains(entry.machine)
                 ForEach(entry.queue.orders, id: \.issueUrl) { order in
                     OvernightOrderRow(
                         order: order,
+                        reached: reached,
                         busy: busyOrders.contains(
                             OvernightOrderKey(machine: entry.machine, issueUrl: order.issueUrl))
                     ) {
@@ -126,7 +129,7 @@ struct OvernightQueueSection: View {
                         )
                         .font(Palette.Typography.rowSubtitle)
                     }
-                    .disabled(pruning)
+                    .disabled(!MachineReachability.canMutate(reached: reached, busy: pruning))
                 }
             } header: {
                 InboxSectionHeader(
@@ -178,6 +181,7 @@ private struct OvernightSummaryRow: View {
 
 private struct OvernightOrderRow: View {
     let order: OvernightOrder
+    let reached: Bool
     let busy: Bool
     let onRemove: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -232,7 +236,7 @@ private struct OvernightOrderRow: View {
     @ViewBuilder private var remove: some View {
         if order.canRemove {
             Button("Remove", systemImage: "trash", role: .destructive, action: onRemove)
-                .disabled(busy)
+                .disabled(!MachineReachability.canMutate(reached: reached, busy: busy))
         }
     }
 
@@ -252,6 +256,7 @@ private struct OvernightOrderRow: View {
             }
             HStack(spacing: 7) {
                 StatusDot(tint: status.tint, status: status.label)
+                    .accessibilityHidden(true)
                 Text(status.label).font(Palette.Typography.rowSubtitle)
             }
             if let detail = status.detail, !detail.isEmpty {
