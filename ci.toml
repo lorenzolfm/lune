@@ -28,6 +28,7 @@ command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.tests"]
 
 [[steps]]
 name = "package-macos"
+needs = ["macos"]
 when.event = ["push"]
 when.branch = ["main"]
 arch = "aarch64-darwin"

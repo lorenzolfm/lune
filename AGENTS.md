@@ -62,7 +62,7 @@ nix build -L -f nix/garimpo.nix smoke && ./result/bin/check-garimpo-images
 
 ## Platform Validation
 
-Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux`. Garimpo skips drafts. If a pull request or a push to `main` changes what the iOS app is built from, the `ios` step in `ci.toml` also builds the simulator app. Pushes to `main` also build `packages.x86_64-linux.luned` in `package-linux`, run every macOS test (`packages.aarch64-darwin.tests`) in `macos`, and build `packages.aarch64-darwin.luned` in `package-macos`. All three Mac steps run on one Mac that takes one job at a time, so a pull request that needs `ios` stays pending while that Mac is asleep or offline. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
+Ready-for-review pull requests run `garimpo / all`, which covers `x86_64-linux`. Garimpo skips drafts. If a pull request or a push to `main` changes what the iOS app is built from, the `ios` step in `ci.toml` also builds the simulator app. Pushes to `main` also build `packages.x86_64-linux.luned` in `package-linux`, run every macOS test (`packages.aarch64-darwin.tests`) in `macos`, and build `packages.aarch64-darwin.luned` in `package-macos` once those tests pass. All three Mac steps run on one Mac that takes one job at a time, so a pull request that needs `ios` stays pending while that Mac is asleep or offline. `.github/workflows/ci.yml` runs on pushes to `main` alone, and builds, checksums and attests the release on all three systems.
 
 No pull request check builds the daemon for macOS or runs the iOS tests, and no CI runs the `aarch64-linux` tests, so check those yourself when a change can affect them:
 

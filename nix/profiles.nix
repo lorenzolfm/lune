@@ -205,7 +205,7 @@ let
         [ ]
       else
         [
-          "Cargo.toml: [profile.dev] must set debug = \"line-tables-only\", so panics name their file and line without full debuginfo filling target/ (got ${
+          "Cargo.toml: [profile.dev] must set debug = \"line-tables-only\", so backtraces name files and lines without full debuginfo filling target/ (got ${
             builtins.toJSON (devProfile.debug or null)
           })"
         ]
@@ -213,7 +213,7 @@ let
     ++ (
       if devProfile ? strip then
         [
-          "Cargo.toml: [profile.dev] must not set strip; checks and debugger inherit it, and any strip drops the line tables that name a panic's file and line"
+          "Cargo.toml: [profile.dev] must not set strip; checks and debugger inherit it, and any strip drops the line tables that name the files and lines in a backtrace"
         ]
       else
         [ ]
