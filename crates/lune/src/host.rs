@@ -12401,7 +12401,8 @@ impl App {
             };
             let key = (machine.clone(), row.pr.url().to_owned());
             let next = (head.clone(), step);
-            if let Some(previous) = self.watched_review_ready.as_ref()
+            if !row.hidden
+                && let Some(previous) = self.watched_review_ready.as_ref()
                 && previous.get(&key) != Some(&next)
             {
                 any_newly_ready = true;
@@ -32547,6 +32548,92 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             other => panic!("expected PostAck, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn manual_unhide_of_ready_review_does_not_re_notify_while_new_cycle_does() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let pr_url = "https://github.com/cashubtc/cdk/pull/2736";
+
+        app.sidebar.show_section(Showing::Reviews, now.system);
+
+        let make_host = |seq: u64, watched: Vec<luned::api::WatchedReview>| luned::api::Host {
+            version: Some(luned::api::Version { pid: 1, seq }),
+            watched_reviews: watched,
+            ..luned::api::Host::default()
+        };
+        let ready_row = |head: &str, hidden: bool| luned::api::WatchedReview {
+            pr_url: pr_url.to_owned(),
+            last_reviewed_head: head.to_owned(),
+            worktree_dir: None,
+            state: luned::api::WatchedReviewState::Ready.into(),
+            ready_step: Some(luned::api::WatchedReviewStep {
+                head_sha: head.to_owned(),
+                kind: Some(luned::api::watched_review_step::Kind::Ack(())),
+            }),
+            hidden,
+        };
+
+        app.handle_at(Event::Daemon(Ok(make_host(1, Vec::new()))), now);
+        app.take_effects();
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(2, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
+        app.reviews_listing.in_flight = false;
+
+        app.sidebar.notify(
+            Level::Info,
+            "hid cashubtc/cdk#2736 (still watching)".to_owned(),
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(3, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.sidebar
+            .notify(Level::Info, "showing cashubtc/cdk#2736".to_owned());
+        app.handle_at(
+            Event::Daemon(Ok(make_host(4, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("showing cashubtc/cdk#2736")
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(5, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(6, vec![ready_row(&sha_b, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
     }
 
     const ON_A_REVIEW_PR: &str = "https://github.com/lorenzolfm/lune/pull/42";

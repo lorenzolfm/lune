@@ -2461,9 +2461,15 @@ message SetReviewHiddenRequest {
   bool hidden = 3;
 }
 
+enum SetReviewHiddenOutcome {
+  SET_REVIEW_HIDDEN_OUTCOME_UNSPECIFIED = 0;
+  SET_REVIEW_HIDDEN_OUTCOME_CHANGED = 1;
+  SET_REVIEW_HIDDEN_OUTCOME_UNCHANGED = 2;
+  SET_REVIEW_HIDDEN_OUTCOME_NOT_WATCHED = 3;
+}
+
 message SetReviewHiddenResponse {
-  bool watched = 1;
-  bool changed = 2;
+  SetReviewHiddenOutcome outcome = 1;
 }
 
 enum TerminalRole {

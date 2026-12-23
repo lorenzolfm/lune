@@ -90,11 +90,11 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint,
-    InteractiveDid, InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu,
-    MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid,
-    Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord, SweptDid, Top, ViewRow,
-    WaitingMenu, WaitingWants, Watched, WatchedPrContext, WorktreeRow,
+    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder,
+    HiddenReviewsToggle, Hint, InteractiveDid, InteractiveMenu, InteractiveWants, Label,
+    MakingMenu, MakingWants, Menu, MenuId, Origin, OvernightConfirm, PlannedDid, ProjectTarget,
+    PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename, ShelvedTerminal, SidebarChord,
+    SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WatchedPrContext, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
@@ -7609,11 +7609,15 @@ impl SidebarState {
         Asked::Nothing
     }
 
-    fn refresh_reviews(&mut self) {
-        let reviews_machine = self
-            .project_filter
+    fn reviews_machine(&self) -> Machine {
+        self.project_filter
             .as_ref()
-            .map_or(Machine::Local, |(on, _)| on.clone());
+            .map_or(Machine::Local, |(on, _)| on.clone())
+    }
+
+    fn refresh_reviews(&mut self) {
+        assert!(self.all_reviews.len() <= sections::ENTRIES_MAX);
+        let reviews_machine = self.reviews_machine();
         let watched_by_pr = self.watched_reviews_on(&reviews_machine);
         let worktrees = self
             .project_filter
@@ -7647,6 +7651,10 @@ impl SidebarState {
                 watch,
             });
         }
+        assert!(hidden_count <= self.all_reviews.len());
+        if !self.show_hidden_reviews {
+            assert!(entries.iter().all(|entry| !entry.is_hidden()));
+        }
         entries.sort_by(|a, b| {
             a.group()
                 .cmp(&b.group())
@@ -7672,6 +7680,7 @@ impl SidebarState {
                 out.entry(review.pr.clone()).or_insert(review);
             }
         }
+        assert!(out.len() <= WATCHED_PRS_MAX);
         out
     }
 
@@ -7680,6 +7689,7 @@ impl SidebarState {
             self.notify(Level::Info, "no hidden reviews".to_owned());
             return;
         }
+        assert!(self.show_hidden_reviews || self.hidden_reviews_count > 0);
         self.show_hidden_reviews = !self.show_hidden_reviews;
         self.refresh_reviews();
     }
@@ -7688,10 +7698,7 @@ impl SidebarState {
         let Some(review) = self.reviews.lit() else {
             return Asked::Nothing;
         };
-        let on = self
-            .project_filter
-            .as_ref()
-            .map_or(Machine::Local, |(on, _)| on.clone());
+        let on = self.reviews_machine();
         if let Some(watch) = &review.watch {
             Asked::SetReviewHidden {
                 on,
@@ -10335,7 +10342,8 @@ impl SidebarState {
                 None => None,
             },
             Showing::Reviews => {
-                let machine = self.lit_machine().unwrap_or_default();
+                let machine = self.reviews_machine();
+                assert_eq!(machine, self.lit_machine().unwrap_or_default());
                 let mut context = Context::of_machine(machine, Origin::Sidebar);
                 if let Some(review) = self.reviews.lit()
                     && let Some(watch) = &review.watch
@@ -10345,9 +10353,14 @@ impl SidebarState {
                         hidden: watch.hidden,
                     }));
                 }
-                if self.hidden_reviews_count > 0 || self.show_hidden_reviews {
-                    context = context.with_hidden_reviews_toggle(Some(self.show_hidden_reviews));
-                }
+                let toggle = if self.show_hidden_reviews {
+                    HiddenReviewsToggle::Shown
+                } else if self.hidden_reviews_count > 0 {
+                    HiddenReviewsToggle::Hidden
+                } else {
+                    HiddenReviewsToggle::Unavailable
+                };
+                context = context.with_hidden_reviews_toggle(toggle);
                 Some(context)
             }
         };
@@ -11227,6 +11240,7 @@ impl SidebarState {
         let watched: Vec<WatchedReviewRow> = seen
             .watched_reviews
             .iter()
+            .take(WATCHED_PRS_MAX)
             .filter_map(|raw| WatchedReviewRow::of_api(raw).ok())
             .collect();
         find_watched_review(&watched, worktree.pull_request.as_ref(), &worktree.folder).map(|row| {
@@ -11247,11 +11261,11 @@ impl SidebarState {
                 continue;
             };
             let pulls = ParsedPullRequests::of_api(heard.pull_requests).by_dir;
-            for raw in heard.watched_reviews {
+            for raw in heard.watched_reviews.iter().take(WATCHED_PRS_MAX) {
                 let Ok(row) = WatchedReviewRow::of_api(raw) else {
                     continue;
                 };
-                if row.hidden || row.ready_step().is_none() {
+                if row.ready_step().is_none() {
                     continue;
                 }
                 let matched_worktree = heard.projects.iter().find_map(|known| {
@@ -31508,7 +31522,13 @@ mod tests {
         h.watched_reviews[1].hidden = true;
         sidebar.reviews_listed(vec![r7, r8]);
         sidebar.hear(h);
-        assert_eq!(sidebar.watched_reviews_ready(), Vec::new());
+        assert!(
+            sidebar
+                .watched_reviews_ready()
+                .iter()
+                .all(|(_, _, row)| row.hidden)
+        );
+        assert_eq!(sidebar.section_counts().reviews, 0);
         let shown = drawn_whole(&mut sidebar, 48, 24);
         assert!(shown.contains(ALL_REVIEWS_HIDDEN), "{shown}");
         assert!(shown.contains("2 hidden · H show hidden"), "{shown}");

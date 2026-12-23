@@ -1004,6 +1004,7 @@ impl BareKey {
             character = plain_char(&ALT_REMAPS, character)?;
             if Top::of(character).is_none()
                 && character != CLEAR_LEFT_ORDERS
+                && character != HIDE_REVIEW
                 && character != TOGGLE_HIDDEN_REVIEWS
             {
                 return None;
@@ -2437,6 +2438,14 @@ pub struct WatchedPrContext {
     pub hidden: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenReviewsToggle {
+    #[default]
+    Unavailable,
+    Hidden,
+    Shown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
@@ -2444,7 +2453,7 @@ pub struct Context {
     origin: Origin,
     review_findings: ReviewFindingsContext,
     watched_pr: Option<WatchedPrContext>,
-    hidden_reviews_shown: Option<bool>,
+    hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: bool,
     can_dictate: bool,
     pane_layout: PaneLayout,
@@ -2742,7 +2751,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
-            hidden_reviews_shown: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2758,7 +2767,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
-            hidden_reviews_shown: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2782,7 +2791,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
-            hidden_reviews_shown: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2808,7 +2817,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
-            hidden_reviews_shown: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2836,7 +2845,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
-            hidden_reviews_shown: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2864,7 +2873,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
-            hidden_reviews_shown: None,
+            hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2938,7 +2947,9 @@ impl Context {
                 "Edit land hold…"
             }
             Action::HideReview if self.watched_pr.as_ref().is_some_and(|w| w.hidden) => "Unhide",
-            Action::ToggleHiddenReviews if self.hidden_reviews_shown == Some(true) => {
+            Action::ToggleHiddenReviews
+                if self.hidden_reviews_toggle == HiddenReviewsToggle::Shown =>
+            {
                 "Hide hidden reviews"
             }
             _ => action.name(),
@@ -2960,8 +2971,8 @@ impl Context {
     }
 
     #[must_use]
-    pub fn with_hidden_reviews_toggle(mut self, shown: Option<bool>) -> Context {
-        self.hidden_reviews_shown = shown;
+    pub fn with_hidden_reviews_toggle(mut self, toggle: HiddenReviewsToggle) -> Context {
+        self.hidden_reviews_toggle = toggle;
         self
     }
 
@@ -3381,10 +3392,12 @@ impl Context {
                 let watched = self.watched_pr.as_ref()?;
                 Offer::UnwatchReview(&watched.page)
             }
-            Action::ToggleHiddenReviews => {
-                let _ = self.hidden_reviews_shown?;
-                Offer::ToggleHiddenReviews
-            }
+            Action::ToggleHiddenReviews => match self.hidden_reviews_toggle {
+                HiddenReviewsToggle::Hidden | HiddenReviewsToggle::Shown => {
+                    Offer::ToggleHiddenReviews
+                }
+                HiddenReviewsToggle::Unavailable => return None,
+            },
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
             Action::IssueFromLink => Offer::Typed(Typing::Link {
@@ -9108,7 +9121,7 @@ mod tests {
             page: GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
             hidden: false,
         }))
-        .with_hidden_reviews_toggle(Some(false));
+        .with_hidden_reviews_toggle(HiddenReviewsToggle::Hidden);
         let contexts = [
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
@@ -12959,6 +12972,12 @@ mod tests {
                 Rest::Asleep,
                 Origin::Sidebar,
             ),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+                .with_watched_pr(Some(WatchedPrContext {
+                    page: GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
+                    hidden: false,
+                }))
+                .with_hidden_reviews_toggle(HiddenReviewsToggle::Hidden),
         ];
 
         for context in &contexts {
@@ -12989,6 +13008,7 @@ mod tests {
                         InteractiveDid::Closed(_)
                             | InteractiveDid::Unread(..)
                             | InteractiveDid::Section(_)
+                            | InteractiveDid::ToggleHiddenReviews
                     ),
                     "palette action {action:?} in {:?} escaped into a menu box",
                     context.focus()
@@ -13133,7 +13153,7 @@ mod tests {
                 page: watched_page.clone(),
                 hidden: true,
             }))
-            .with_hidden_reviews_toggle(Some(true));
+            .with_hidden_reviews_toggle(HiddenReviewsToggle::Shown);
         assert!(hidden_review_ctx.fits(Action::HideReview));
         assert!(hidden_review_ctx.fits(Action::UnwatchReview));
         assert!(hidden_review_ctx.fits(Action::ToggleHiddenReviews));
@@ -13170,6 +13190,26 @@ mod tests {
             menu.key(&char('v')),
             InteractiveDid::ToggleHiddenReviews
         ));
+
+        let alt_hide = BareKey::shortcut(
+            &KeyEvent::new(KeyCode::Char(HIDE_REVIEW), KeyModifiers::ALT),
+            SingleKeyShortcuts::Alt,
+        );
+        assert_eq!(
+            alt_hide.map(BareKey::code),
+            Some(KeyCode::Char(HIDE_REVIEW))
+        );
+        let alt_toggle = BareKey::shortcut(
+            &KeyEvent::new(
+                KeyCode::Char(TOGGLE_HIDDEN_REVIEWS),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            ),
+            SingleKeyShortcuts::Alt,
+        );
+        assert_eq!(
+            alt_toggle.map(BareKey::code),
+            Some(KeyCode::Char(TOGGLE_HIDDEN_REVIEWS))
+        );
     }
 
     #[test]

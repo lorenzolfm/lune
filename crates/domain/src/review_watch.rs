@@ -448,6 +448,30 @@ pub enum SetHiddenOutcome {
     NotWatched,
 }
 
+impl SetHiddenOutcome {
+    #[must_use]
+    pub const fn to_api(self) -> api::SetReviewHiddenOutcome {
+        match self {
+            SetHiddenOutcome::Changed => api::SetReviewHiddenOutcome::Changed,
+            SetHiddenOutcome::Unchanged => api::SetReviewHiddenOutcome::Unchanged,
+            SetHiddenOutcome::NotWatched => api::SetReviewHiddenOutcome::NotWatched,
+        }
+    }
+
+    pub fn of_api(raw: i32) -> Result<SetHiddenOutcome, String> {
+        let outcome = api::SetReviewHiddenOutcome::try_from(raw)
+            .map_err(|_| format!("unknown set-review-hidden outcome {raw}"))?;
+        match outcome {
+            api::SetReviewHiddenOutcome::Changed => Ok(SetHiddenOutcome::Changed),
+            api::SetReviewHiddenOutcome::Unchanged => Ok(SetHiddenOutcome::Unchanged),
+            api::SetReviewHiddenOutcome::NotWatched => Ok(SetHiddenOutcome::NotWatched),
+            api::SetReviewHiddenOutcome::Unspecified => {
+                Err("set-review-hidden response omitted outcome".to_owned())
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WatchedPrOnDisk {
@@ -1613,5 +1637,21 @@ mod tests {
             )
         );
         assert!(reloaded.get(&page).is_none());
+    }
+
+    #[test]
+    fn set_hidden_outcome_round_trips_and_rejects_unspecified_wire_values() {
+        for outcome in [
+            SetHiddenOutcome::Changed,
+            SetHiddenOutcome::Unchanged,
+            SetHiddenOutcome::NotWatched,
+        ] {
+            let wire = i32::from(outcome.to_api());
+            assert_eq!(SetHiddenOutcome::of_api(wire), Ok(outcome));
+        }
+        assert!(
+            SetHiddenOutcome::of_api(i32::from(api::SetReviewHiddenOutcome::Unspecified)).is_err()
+        );
+        assert!(SetHiddenOutcome::of_api(99).is_err());
     }
 }

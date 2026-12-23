@@ -2063,12 +2063,9 @@ impl Daemon for Host {
             },
         )
         .await??;
-        let (watched, changed) = match outcome {
-            lune_domain::review_watch::SetHiddenOutcome::Changed => (true, true),
-            lune_domain::review_watch::SetHiddenOutcome::Unchanged => (true, false),
-            lune_domain::review_watch::SetHiddenOutcome::NotWatched => (false, false),
-        };
-        Ok(Response::new(SetReviewHiddenResponse { watched, changed }))
+        Ok(Response::new(SetReviewHiddenResponse {
+            outcome: outcome.to_api().into(),
+        }))
     }
 
     async fn start_orchestrator(

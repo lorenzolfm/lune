@@ -567,11 +567,7 @@ impl Luned {
         let reply = self.ask(|daemon, patience| async move {
             daemon.set_review_hidden(patience, request).await
         })?;
-        Ok(match (reply.watched, reply.changed) {
-            (false, _) => lune_domain::review_watch::SetHiddenOutcome::NotWatched,
-            (true, true) => lune_domain::review_watch::SetHiddenOutcome::Changed,
-            (true, false) => lune_domain::review_watch::SetHiddenOutcome::Unchanged,
-        })
+        lune_domain::review_watch::SetHiddenOutcome::of_api(reply.outcome)
     }
 
     pub fn read_review_findings(
