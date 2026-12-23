@@ -1204,17 +1204,6 @@ impl Shared {
         .await
     }
 
-    pub async fn add_overnight_queue(
-        &self,
-        answer: Answer,
-        request: api::AddOvernightQueueRequest,
-    ) -> Result<api::AddOvernightQueueResponse, Unasked> {
-        self.ask_unary(answer, |mut daemon| async move {
-            daemon.add_overnight_queue(request).await
-        })
-        .await
-    }
-
     pub async fn remove_overnight_queue(
         &self,
         answer: Answer,

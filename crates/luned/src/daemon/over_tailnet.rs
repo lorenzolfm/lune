@@ -395,9 +395,9 @@ impl Daemon for OverTailnet {
 
     async fn add_overnight_queue(
         &self,
-        _: Request<api::AddOvernightQueueRequest>,
+        request: Request<api::AddOvernightQueueRequest>,
     ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
-        Err(unserved("AddOvernightQueue").into())
+        Daemon::add_overnight_queue(&*self.0, request).await
     }
 
     async fn remove_overnight_queue(
@@ -1694,6 +1694,17 @@ mod tests {
                     filed.message()
                 );
             }
+            #[expect(deprecated, reason = "tests the retired AddOvernightQueue RPC")]
+            let added = device
+                .add_overnight_queue(api::AddOvernightQueueRequest {})
+                .await
+                .unwrap_err();
+            assert_eq!(added.code(), Code::Unimplemented);
+            assert!(
+                added.message().contains("lune talk queue add"),
+                "unexpected message: {}",
+                added.message()
+            );
             let watched_changes = device
                 .watch_changes(api::WatchChangesRequest {
                     after: None,
