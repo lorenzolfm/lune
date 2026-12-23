@@ -862,7 +862,7 @@ struct Host {
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
     ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
-    sessions: Arc<Mutex<sessions::SessionIndex>>,
+    sessions: Arc<sessions::SessionIndex>,
 }
 
 const ACK_POSTS_MAX: usize = 64;
@@ -5006,7 +5006,7 @@ impl Host {
     async fn indexed(
         &self,
         read: impl FnOnce(
-            &mut sessions::SessionIndex,
+            &sessions::SessionIndex,
             &transcripts::Folders,
             &sessions::ProjectContext,
         ) -> sessions::SessionsPage
@@ -5016,11 +5016,7 @@ impl Host {
         let context = self.session_context().await?;
         let folders = self.folders.clone();
         let index = Arc::clone(&self.sessions);
-        let page = blocking(move || {
-            let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
-            read(&mut index, &folders, &context)
-        })
-        .await?;
+        let page = blocking(move || read(&index, &folders, &context)).await?;
         Ok(page)
     }
 
