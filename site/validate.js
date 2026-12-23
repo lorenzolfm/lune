@@ -13,8 +13,13 @@ const SCRIPT_TIMEOUT_MS = 5000;
 const VIEWPORTS = [
   { width: 360, height: 740 },
   { width: 768, height: 1024 },
-  { width: 1280, height: 600 },
+  { width: 1280, height: 560 },
   { width: 1440, height: 900 }
+];
+const STILL_VIEWPORTS = [
+  { width: 640, height: 360 },
+  { width: 844, height: 390 },
+  { width: 1280, height: 559 }
 ];
 const SECTION_HEIGHT = 3000;
 const SCROLL_STEP = 60;
@@ -441,6 +446,14 @@ function mediaApplies(ancestors, viewport) {
   }));
 }
 
+function screenMatches(query, viewport, reducedMotion) {
+  return query.split(", ").some((alternative) => alternative.split(" and ").every((feature) => {
+    if (feature === "(prefers-reduced-motion: reduce)") return reducedMotion;
+    if (feature === "(orientation: landscape)") return viewport.width > viewport.height;
+    return mediaApplies([feature], viewport);
+  }));
+}
+
 function createCascade(blocks, viewport, state) {
   const rules = [];
   const tokens = new Map();
@@ -701,8 +714,7 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
     innerHeight: height,
     scrollY: 0,
     matchMedia(query) {
-      assert.equal(query, "(prefers-reduced-motion: reduce)");
-      return { matches: reducedMotion, addEventListener: (_, listener) => motionListeners.push(listener) };
+      return { matches: screenMatches(query, viewport, reducedMotion), addEventListener: (_, listener) => motionListeners.push(listener) };
     },
     getComputedStyle: () => ({ paddingTop: "90px" }),
     location: { reload: () => { reloads += 1; } },
@@ -743,14 +755,21 @@ function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], red
   };
 }
 
-function validateReducedMotion(source) {
-  const app = startApp(source, { reducedMotion: true });
+function validateRebuild(app) {
+  assert.equal(app.motionListeners.length, 1, "expected one listener for the motion setting and window shape");
+  app.motionListeners[0]({});
+  assert.equal(app.reloads(), 1, "a changed motion setting or window shape must rebuild the page");
+}
+
+function validateStillPage(source, options) {
+  const app = startApp(source, options);
   const before = snapshot(app.elements.filter((element) => !isHiddenFromReaders(element)));
-  assert(!app.document.documentElement.classList.contains("live"), "reduced motion must keep the static page");
+  assert(!app.document.documentElement.classList.contains("live"), "reduced motion or a short window must keep the static page");
   for (const eventType of ["load", "resize"]) app.dispatch(eventType);
   app.scrollTo(app.pageHeight / 2);
   assert.deepEqual(snapshot(app.elements.filter((element) => !isHiddenFromReaders(element))), before,
-    "reduced motion must not move the page on scroll");
+    "the static page must not move on scroll");
+  validateRebuild(app);
 }
 
 function validateScroll(source, viewport) {
@@ -795,9 +814,7 @@ function validateScroll(source, viewport) {
       "scrolling up shows another page than scrolling down at " + positions[index] + "px");
   }
 
-  assert.equal(app.motionListeners.length, 1, "expected one listener for the motion setting");
-  app.motionListeners[0]({});
-  assert.equal(app.reloads(), 1, "a changed motion setting must rebuild the page");
+  validateRebuild(app);
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -873,7 +890,8 @@ async function validateSite(directory) {
   const appFile = siteFile(root, "/app.js");
   const appScript = validateReferences(root, document, elements, appFile);
   const source = { html, appScript, appSource: fs.readFileSync(appFile, "utf8") };
-  validateReducedMotion(source);
+  validateStillPage(source, { reducedMotion: true });
+  for (const viewport of STILL_VIEWPORTS) validateStillPage(source, { viewport });
   for (const viewport of VIEWPORTS) validateScroll(source, viewport);
   await validateCopy(source);
 }

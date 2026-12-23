@@ -57,7 +57,7 @@
     [1575, 62, 45, .74, .3, -12], [1650, 62, 45, .74, .62, -6], [1712, 62, 45, .76, 1, 0], [1742, 62, 45, .76, 1, 0], [1792, 30, 88, .6, 1, 10], [1890, 8, 120, .5, 1, 12]];
 
   const scene = $(".scene"), skies = $$(".sky"), moon = $(".moon"), phase = $("#phase"), header = $("header"), stars = $(".stars"), sun = $(".sun");
-  const windows = $$(".w").map((el) => ({ el, on: +el.dataset.on, off: +el.dataset.off, again: +(el.dataset.again || 1e9) }));
+  const windows = $$(".w").map((el) => ({ el, on: +el.dataset.on, off: +(el.dataset.off ?? Infinity), again: +(el.dataset.again ?? Infinity) }));
   const lights = (t) => { for (const w of windows) w.el.classList.toggle("on", (t >= w.on && t < w.off) || t >= w.again); };
   const lit = (f) => {
     const r = 96, b = r * (1 - 2 * f);
@@ -65,7 +65,8 @@
   };
   lights(1384); lit(.2);
 
-  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  const still = matchMedia("(prefers-reduced-motion: reduce), (orientation: landscape) and (max-height: 559px)");
+  still.addEventListener("change", () => location.reload());
   if (!still.matches) {
     root.classList.add("live");
     const sections = $$("[data-from]").map((el) => ({ el, from: +el.dataset.from, to: +el.dataset.to }));
@@ -165,7 +166,6 @@
     addEventListener("resize", measure);
     addEventListener("load", measure);
     document.fonts?.ready.then(measure);
-    still.addEventListener("change", () => location.reload());
     measure();
   }
 }
