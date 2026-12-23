@@ -229,8 +229,6 @@ pub const SECONDARY: Color = moonlight::MUTE;
 pub const NAME: Color = moonlight::TEXT;
 pub const TAG: Color = moonlight::YELLOW;
 pub const ERROR: Color = moonlight::RED;
-#[cfg(test)]
-const LIT: Color = moonlight::SELECTION_FOCUSED;
 
 const MARK: usize = 1;
 
@@ -16231,7 +16229,7 @@ mod tests {
         );
         sidebar.draw_rows(&mut buffer, area, now.system);
         let lit: &[Color] = if focused {
-            &[LIT, moonlight::SURFACE]
+            &[moonlight::SELECTION_FOCUSED, moonlight::SURFACE]
         } else {
             &[moonlight::SURFACE]
         };
@@ -16679,7 +16677,7 @@ mod tests {
         assert_eq!(sidebar.lit_spot(), Some(&zed));
         let buffer = drawn(&mut sidebar, true, area.width, area.height);
         let y = u16::try_from(open - 4).unwrap();
-        assert_eq!(buffer[(1, y)].bg, LIT);
+        assert_eq!(buffer[(1, y)].bg, moonlight::SELECTION_FOCUSED);
 
         let notes = Fold::Project(&Machine::Local, ProjectId::of(20).unwrap());
         sidebar.edit(|state| {
@@ -17328,7 +17326,7 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             sidebar.place_rows(area);
             sidebar.draw_rows(&mut buffer, area, test_wall());
-            in_moonlight(&buffer, &[Color::Reset, LIT]);
+            in_moonlight(&buffer, &[Color::Reset, moonlight::SELECTION_FOCUSED]);
             let start = |y: u16| (0..7).map(|x| buffer[(x, y)].symbol()).collect::<String>();
             let titled = (0..area.height)
                 .filter(|y| matches!(start(*y).as_str(), "─ All k" | " ☾ lune"))
@@ -17535,7 +17533,10 @@ mod tests {
             Modifier::empty(),
         );
         let open = drawn(&mut sidebar, true, COLUMNS, 10);
-        assert!((0..10).any(|y| open[(0, y)].bg == LIT), "a row is lit");
+        assert!(
+            (0..10).any(|y| open[(0, y)].bg == moonlight::SELECTION_FOCUSED),
+            "a row is lit"
+        );
         assert_eq!(edge(&open), vec![accent; 10]);
         sidebar.focus(Keys::Lent, test_wall());
         let area = Rect::new(0, 0, COLUMNS, 10);
@@ -26278,8 +26279,8 @@ mod tests {
         type_in(&mut sidebar, "j");
         assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(vps.clone())));
         let buffer = drawn(&mut sidebar, true, area.width, area.height);
-        assert_eq!(buffer[(1, 14)].bg, LIT);
-        assert_ne!(buffer[(1, 13)].bg, LIT);
+        assert_eq!(buffer[(1, 14)].bg, moonlight::SELECTION_FOCUSED);
+        assert_ne!(buffer[(1, 13)].bg, moonlight::SELECTION_FOCUSED);
         assert_ne!(buffer[(1, 13)].bg, moonlight::SURFACE);
         type_in(&mut sidebar, "k");
         assert_eq!(sidebar.lit_spot(), Some(&nixos_view));
@@ -26295,8 +26296,8 @@ mod tests {
         type_in(&mut sidebar, "j");
         assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(nixos_machine)));
         let buffer = drawn(&mut sidebar, true, area.width, area.height);
-        assert_eq!(buffer[(1, 8)].bg, LIT);
-        assert_ne!(buffer[(1, 7)].bg, LIT);
+        assert_eq!(buffer[(1, 8)].bg, moonlight::SELECTION_FOCUSED);
+        assert_ne!(buffer[(1, 7)].bg, moonlight::SELECTION_FOCUSED);
         type_in(&mut sidebar, "k");
         assert_eq!(sidebar.lit_spot(), Some(&mac_view));
     }
@@ -32699,7 +32700,10 @@ mod tests {
         let mut sidebar = two_sessions();
         for _ in 0..4 {
             let buffer = drawn(&mut sidebar, true, COLUMNS, 16);
-            assert!((0..16).any(|y| buffer[(0, y)].bg == LIT), "a row is lit");
+            assert!(
+                (0..16).any(|y| buffer[(0, y)].bg == moonlight::SELECTION_FOCUSED),
+                "a row is lit"
+            );
             moonlight::assert_buffer_contrast(&buffer, "sidebar highlighted row");
             type_in(&mut sidebar, "j");
         }

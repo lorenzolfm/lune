@@ -1197,20 +1197,16 @@ impl Issue {
                         for (number, remote) in remotes.iter().enumerate() {
                             let row_state =
                                 moonlight::SelectionState::focused_if(number == selected_index);
-                            let ground = row_state.box_ground();
                             if number == selected_index {
                                 selected_body_row = body.len();
                             }
                             let named = format!("{} {}  {}", number + 1, remote.on, remote.name);
                             let wrapped = menu::wrap(&named, row_width, Style::new());
-                            body.extend(wrapped.into_iter().enumerate().map(|(offset, line)| {
-                                let line_state = if offset == 0 {
-                                    row_state
-                                } else {
-                                    moonlight::SelectionState::None
-                                };
-                                moonlight::selection_line(line, line_state, ground)
-                            }));
+                            body.extend(moonlight::selection_lines(
+                                wrapped,
+                                row_state,
+                                row_state.box_ground(),
+                            ));
                         }
                         append_typed_dim(&mut body);
                         let (drawn_header, drawn_body, drained) =
@@ -2234,7 +2230,6 @@ mod tests {
         );
         let buffer = draw_buffer(&mut issue, 44, 10);
         let lines = lines_of(&buffer);
-        let top = lines.iter().position(|line| line.starts_with('╭')).unwrap();
         let first_y = u16::try_from(
             lines
                 .iter()
@@ -2255,26 +2250,17 @@ mod tests {
             "selected remote should wrap: {lines:?}"
         );
 
-        let left = u16::try_from(
-            lines[top]
-                .chars()
-                .position(|ch| ch == '╭')
-                .expect("left box border"),
-        )
-        .unwrap();
-        let glyph_x = left + 1;
-        let text_x = left + 4;
+        assert_eq!(buffer[(1, first_y)].symbol(), "▸");
+        assert_eq!(buffer[(1, first_y)].fg, ACCENT);
+        assert_eq!(buffer[(1, first_y)].bg, moonlight::SELECTION_BOX);
 
-        assert_eq!(buffer[(glyph_x, first_y)].symbol(), "▸");
-        assert_eq!(buffer[(glyph_x, first_y)].fg, ACCENT);
-        assert_eq!(buffer[(glyph_x, first_y)].bg, moonlight::SELECTION_BOX);
+        assert_eq!(buffer[(1, second_y)].symbol(), " ");
+        assert_eq!(buffer[(1, second_y)].bg, moonlight::SELECTION_BOX);
+        assert_ne!(buffer[(4, second_y)].symbol(), " ");
+        assert_eq!(buffer[(4, second_y)].bg, moonlight::SELECTION_BOX);
 
-        assert_eq!(buffer[(glyph_x, second_y)].symbol(), " ");
-        assert_eq!(buffer[(glyph_x, second_y)].bg, moonlight::SELECTION_BOX);
-        assert_eq!(buffer[(text_x, second_y)].bg, moonlight::SELECTION_BOX);
-
-        assert_eq!(buffer[(glyph_x, inactive_y)].symbol(), " ");
-        assert_eq!(buffer[(glyph_x, inactive_y)].bg, moonlight::LIFTED);
+        assert_eq!(buffer[(1, inactive_y)].symbol(), " ");
+        assert_eq!(buffer[(1, inactive_y)].bg, moonlight::LIFTED);
 
         moonlight::assert_buffer_contrast(&buffer, "issue remote picker wrapped");
     }
