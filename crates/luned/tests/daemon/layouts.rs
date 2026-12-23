@@ -2368,10 +2368,11 @@ fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
             let [first] = &watched(&owned, worktree)[..] else {
                 panic!("a worktree is made with one terminal");
             };
-            let Some(terminal::Found::Key(key)) = first.found else {
+            let Some(terminal::State::Running(running)) = &first.state else {
                 return None;
             };
-            let runs = first.command.as_deref() == Some(&WAITS.join(" "));
+            let key = running.key?;
+            let runs = running.command.as_deref() == Some(&WAITS.join(" "));
             let written = fs::read_to_string(&file)
                 .unwrap()
                 .contains(&WAITS.join(" "));
@@ -3468,6 +3469,12 @@ fn heard_in_below(owned: &Owned, shown: &mut Shown, runs: &str) -> u64 {
 
 #[test]
 fn a_worktree_lists_its_layout_s_terminals_on_watch_in_their_order() {
+    fn running_of(it: &Terminal) -> Option<&terminal::Running> {
+        match &it.state {
+            Some(terminal::State::Running(running)) => Some(running),
+            _ => None,
+        }
+    }
     let mut owned = Owned::new();
     let worktree = worktree_in_home(&owned);
     let mut shown = Shown::on(&owned.host, &owned.runtime, worktree, 80, 24);
@@ -3481,25 +3488,35 @@ fn a_worktree_lists_its_layout_s_terminals_on_watch_in_their_order() {
         let terminals = watched(&owned, worktree);
         let ran = terminals
             .iter()
-            .map(|it| it.command.as_deref())
+            .map(|it| running_of(it).and_then(|r| r.command.as_deref()))
             .collect::<Vec<_>>();
-        let titled = terminals.get(1).and_then(|it| it.titled.as_ref());
+        let titled = terminals
+            .get(1)
+            .and_then(running_of)
+            .and_then(|r| r.titled.as_ref());
         (ran == [Some("sleep 600"), Some("sleep 604")] && titled.is_some()).then_some(terminals)
     });
     let ids: Vec<u64> = told.iter().map(|it| it.id).collect();
     assert_eq!(ids, [plain, topical]);
-    let found: Vec<Option<terminal::Found>> = told.iter().map(|it| it.found).collect();
-    let said = |key: Option<TerminalKey>| Some(terminal::Found::Key(key.unwrap()));
-    assert_eq!(found, [said(plain_key), said(topical_key)]);
-    let topic = told[1]
-        .titled
-        .as_ref()
+    let key_of = |it: &Terminal| match &it.state {
+        Some(terminal::State::Running(running)) => running.key,
+        Some(terminal::State::Ended(ended)) => ended.key,
+        Some(terminal::State::Unlisted(key)) => Some(*key),
+        _ => None,
+    };
+    let found: Vec<Option<TerminalKey>> = told.iter().map(key_of).collect();
+    assert_eq!(found, [plain_key, topical_key]);
+    let topic = running_of(&told[1])
+        .and_then(|r| r.titled.as_ref())
         .and_then(|titled| titled.topic.as_deref());
     assert_eq!(topic, Some("Fixing the tests"));
     for terminal in &told {
         let work = work_folder(&owned);
         assert_eq!(
-            (terminal.folder.as_str(), terminal.held),
+            (
+                terminal.folder.as_str(),
+                matches!(terminal.state, Some(terminal::State::Ended(_))),
+            ),
             (work.to_str().unwrap(), false)
         );
     }
@@ -3507,8 +3524,9 @@ fn a_worktree_lists_its_layout_s_terminals_on_watch_in_their_order() {
     owned.mux.kill();
     eventually("the terminals are watched restored, by new keys", || {
         let terminals = watched(&owned, worktree);
-        let new = |(it, was): (&Terminal, &Option<terminal::Found>)| {
-            matches!(it.found, Some(terminal::Found::Key(_))) && it.found != *was
+        let new = |(it, was): (&Terminal, &Option<TerminalKey>)| {
+            let now = key_of(it);
+            now.is_some() && now != *was
         };
         (terminals.len() == 2 && terminals.iter().zip(&found).all(new)).then_some(())
     });
@@ -3524,9 +3542,14 @@ fn a_terminal_s_shell_marks_say_what_it_ran_on_watch() {
     let unsaid = format!("{mark}; m A; m C; m 'D;4'; m A; exec sleep 604");
     shown.open_running(&["sh", "-c", &said]);
     shown.open_running(&["sh", "-c", &unsaid]);
-    let ended = |terminal: &Terminal| match terminal.shell.as_ref()?.doing.as_ref()? {
-        luned::api::shell::Doing::Ended(ended) => Some(ended.clone()),
-        _ => None,
+    let ended = |terminal: &Terminal| {
+        let Some(terminal::State::Running(running)) = &terminal.state else {
+            return None;
+        };
+        match running.shell.as_ref()?.doing.as_ref()? {
+            luned::api::shell::Doing::Ended(ended) => Some(ended.clone()),
+            _ => None,
+        }
     };
     let told = eventually("the shells say their commands ended", || {
         let terminals = watched(&owned, worktree);

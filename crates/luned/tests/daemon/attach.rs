@@ -3,7 +3,7 @@ use std::path::Path;
 
 use lune_domain::projects::Grouped;
 use lune_waits::{QUIET, Span, eventually, eventually_or_stalled, eventually_showing};
-use luned::api::terminal::Found;
+use luned::api::terminal::State;
 use serde_json::json;
 
 use crate::host::{LUNE, script};
@@ -231,9 +231,12 @@ fn the_menu_opens_a_view_beside_the_one_lune_shows_and_closes_it() {
     window.send(SPLIT);
     let split = eventually("a second terminal opens in the layout", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
-        let found = terminals
-            .iter()
-            .filter(|it| matches!(it.found, Some(Found::Key(_))));
+        let found = terminals.iter().filter(|it| {
+            matches!(
+                it.state,
+                Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+            )
+        });
         (found.count() == 2).then_some(terminals)
     });
     assert_eq!(split.len(), 2);
@@ -281,9 +284,12 @@ fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back()
     window.send(TAB);
     eventually("a second terminal opens as a tab of the first", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
-        let found = terminals
-            .iter()
-            .filter(|it| matches!(it.found, Some(Found::Key(_))));
+        let found = terminals.iter().filter(|it| {
+            matches!(
+                it.state,
+                Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+            )
+        });
         (found.count() == 2 && frames(&window) == Some(1)).then_some(())
     });
     assert!(
@@ -401,9 +407,12 @@ fn keys_typed_right_after_stepping_to_a_tab_reach_the_tab_stepped_to() {
     window.send(TAB);
     eventually("a second terminal opens as a tab of the first", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
-        let found = terminals
-            .iter()
-            .filter(|it| matches!(it.found, Some(Found::Key(_))));
+        let found = terminals.iter().filter(|it| {
+            matches!(
+                it.state,
+                Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+            )
+        });
         (found.count() == 2 && frames(&window) == Some(1)).then_some(())
     });
     window.send(&format!("{NORMAL}{RIGHT}gTi{TYPED}"));
@@ -501,9 +510,12 @@ fn super_k_runs_an_action_and_asks_for_a_name_in_its_own_box() {
     window.send("open\r");
     eventually("the palette opens a second terminal", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
-        let found = terminals
-            .iter()
-            .filter(|it| matches!(it.found, Some(Found::Key(_))));
+        let found = terminals.iter().filter(|it| {
+            matches!(
+                it.state,
+                Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+            )
+        });
         let screen = window.screen();
         let ready = found.count() == 2
             && !screen.iter().any(|line| line.contains("─ Commands "))
@@ -562,9 +574,12 @@ fn a_view_opened_from_the_sidebar_or_its_menu_takes_the_keys() {
         window.send(&keys);
         let drawn = eventually(&format!("{count} terminals are drawn"), || {
             let terminals = shown(&owned, &dir.path)?.terminals;
-            let found = terminals
-                .iter()
-                .filter(|it| matches!(it.found, Some(Found::Key(_))));
+            let found = terminals.iter().filter(|it| {
+                matches!(
+                    it.state,
+                    Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+                )
+            });
             let screen = window.screen();
             let drawn = tops_in(&screen);
             let ready =
@@ -606,9 +621,12 @@ fn a_worktree_opened_or_made_while_lune_shows_none_takes_the_keys() {
     let typed_in = |window: &mut Window, folder: &Path, typed: u32| {
         eventually(&format!("a shell opens in {}", folder.display()), || {
             let terminals = shown(&owned, folder)?.terminals;
-            let found = terminals
-                .iter()
-                .filter(|it| matches!(it.found, Some(Found::Key(_))));
+            let found = terminals.iter().filter(|it| {
+                matches!(
+                    it.state,
+                    Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+                )
+            });
             (found.count() == 1 && tops(window).len() == 1).then_some(())
         });
         window.send(&format!("printf 'own-%s\\n' {typed}\r"));

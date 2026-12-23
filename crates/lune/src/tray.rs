@@ -2961,10 +2961,15 @@ mod tests {
             id: 22,
             folder: "/w/lune/main".to_owned(),
             role: Some(luned::api::TerminalRole::ProjectOrchestrator.into()),
-            found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
-                id: 22,
-                made_at: Some(prost_types::Timestamp::default()),
-            })),
+            state: Some(luned::api::terminal::State::Running(
+                luned::api::terminal::Running {
+                    key: Some(luned::api::TerminalKey {
+                        id: 22,
+                        made_at: Some(prost_types::Timestamp::default()),
+                    }),
+                    ..luned::api::terminal::Running::default()
+                },
+            )),
             ..luned::api::Terminal::default()
         };
         let local_project = luned::api::Project {

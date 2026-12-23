@@ -1117,15 +1117,15 @@ message LaidTab {
 message Terminal {
   fixed64 id = 1;
   oneof found {
-    TerminalKey key = 2;
-    google.protobuf.Empty lost = 3;
-    google.protobuf.Empty looking = 4;
+    TerminalKey key = 2 [deprecated = true];
+    google.protobuf.Empty lost = 3 [deprecated = true];
+    google.protobuf.Empty looking = 4 [deprecated = true];
   }
   string folder = 5;
-  optional string command = 6;
-  Titled titled = 7;
-  Shell shell = 8;
-  bool held = 9;
+  optional string command = 6 [deprecated = true];
+  Titled titled = 7 [deprecated = true];
+  Shell shell = 8 [deprecated = true];
+  bool held = 9 [deprecated = true];
   optional string name = 10;
   oneof state {
     Running running = 11;

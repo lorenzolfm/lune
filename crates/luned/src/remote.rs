@@ -1094,7 +1094,72 @@ fn sanitize_remote_host(
             "{destination}: normalized telemetry on {normalized_telemetry} remote agent(s)"
         ));
     }
+    if let Some(api::projects::Held::Kept(kept)) = host
+        .projects
+        .as_mut()
+        .and_then(|projects| projects.held.as_mut())
+    {
+        for project in &mut kept.projects {
+            match project.holds.as_mut() {
+                Some(api::project::Holds::Folder(worktree)) => {
+                    for terminal in &mut worktree.terminals {
+                        sanitize_remote_terminal(terminal);
+                    }
+                }
+                Some(api::project::Holds::Clone(clone)) => {
+                    for worktree in &mut clone.worktrees {
+                        for terminal in &mut worktree.terminals {
+                            sanitize_remote_terminal(terminal);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
     anomalies.done();
+}
+
+fn sanitize_remote_terminal(terminal: &mut api::Terminal) {
+    #[expect(
+        deprecated,
+        reason = "canonicalize and strip legacy terminal fields from PROTOCOL = 1 remote peers"
+    )]
+    {
+        if terminal.state.is_none() {
+            terminal.state = match terminal.found.take() {
+                Some(api::terminal::Found::Key(key)) if terminal.held => {
+                    Some(api::terminal::State::Ended(api::terminal::Ended {
+                        key: Some(key),
+                        titled: terminal.titled.take(),
+                    }))
+                }
+                Some(api::terminal::Found::Key(key)) => {
+                    Some(api::terminal::State::Running(api::terminal::Running {
+                        key: Some(key),
+                        command: terminal.command.take(),
+                        titled: terminal.titled.take(),
+                        shell: terminal.shell.take(),
+                    }))
+                }
+                Some(api::terminal::Found::Lost(())) => Some(api::terminal::State::StateLost(())),
+                Some(api::terminal::Found::Looking(())) => {
+                    Some(api::terminal::State::StateLooking(()))
+                }
+                None => None,
+            };
+        }
+        terminal.found = None;
+        terminal.command = None;
+        terminal.titled = None;
+        terminal.shell = None;
+        terminal.held = false;
+        assert_eq!(terminal.found, None);
+        assert_eq!(terminal.command, None);
+        assert_eq!(terminal.titled, None);
+        assert_eq!(terminal.shell, None);
+        assert!(!terminal.held);
+    }
 }
 
 async fn handle_failure(
@@ -2101,6 +2166,176 @@ mod tests {
             }))
         );
         assert_eq!(host.agents[2].reported_status, None);
+    }
+
+    #[test]
+    fn remote_host_sanitization_canonicalizes_and_strips_legacy_terminals() {
+        let destination: Destination = "nixos".parse().unwrap();
+        let key = |id| api::TerminalKey {
+            id,
+            made_at: Some(prost_types::Timestamp::default()),
+        };
+        let titled = |topic: &str| api::Titled {
+            topic: Some(topic.to_owned()),
+        };
+        let shell = api::Shell {
+            doing: Some(api::shell::Doing::Ready(())),
+        };
+        #[expect(
+            deprecated,
+            reason = "a remote PROTOCOL = 1 daemon can still send legacy terminal fields"
+        )]
+        let (legacy_running, legacy_ended, legacy_lost, legacy_looking, conflicting, unfound) = (
+            api::Terminal {
+                id: 1,
+                folder: "/w/folder".to_owned(),
+                found: Some(api::terminal::Found::Key(key(10))),
+                command: Some("cargo test".to_owned()),
+                titled: Some(titled("Running")),
+                shell: Some(shell.clone()),
+                held: false,
+                ..api::Terminal::default()
+            },
+            api::Terminal {
+                id: 2,
+                folder: "/w/folder".to_owned(),
+                found: Some(api::terminal::Found::Key(key(11))),
+                titled: Some(titled("Done")),
+                held: true,
+                ..api::Terminal::default()
+            },
+            api::Terminal {
+                id: 3,
+                folder: "/w/clone".to_owned(),
+                found: Some(api::terminal::Found::Lost(())),
+                ..api::Terminal::default()
+            },
+            api::Terminal {
+                id: 4,
+                folder: "/w/clone".to_owned(),
+                found: Some(api::terminal::Found::Looking(())),
+                ..api::Terminal::default()
+            },
+            api::Terminal {
+                id: 5,
+                folder: "/w/clone".to_owned(),
+                found: Some(api::terminal::Found::Key(key(99))),
+                command: Some("stale".to_owned()),
+                titled: Some(titled("Stale")),
+                shell: Some(shell.clone()),
+                held: true,
+                state: Some(api::terminal::State::Unlisted(key(12))),
+                ..api::Terminal::default()
+            },
+            api::Terminal {
+                id: 6,
+                folder: "/w/clone".to_owned(),
+                command: Some("orphan".to_owned()),
+                held: true,
+                ..api::Terminal::default()
+            },
+        );
+        let mut host = api::remote::Host {
+            projects: Some(api::Projects {
+                held: Some(api::projects::Held::Kept(api::projects::Kept {
+                    projects: vec![
+                        api::Project {
+                            id: 1,
+                            name: "folder".to_owned(),
+                            dir: "/w/folder".to_owned(),
+                            holds: Some(api::project::Holds::Folder(api::Worktree {
+                                id: 10,
+                                name: "folder".to_owned(),
+                                folder: "/w/folder".to_owned(),
+                                terminals: vec![legacy_running, legacy_ended],
+                                ..api::Worktree::default()
+                            })),
+                            ..api::Project::default()
+                        },
+                        api::Project {
+                            id: 2,
+                            name: "clone".to_owned(),
+                            dir: "/w/clone".to_owned(),
+                            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                                worktrees: vec![api::Worktree {
+                                    id: 20,
+                                    name: "main".to_owned(),
+                                    folder: "/w/clone".to_owned(),
+                                    terminals: vec![
+                                        legacy_lost,
+                                        legacy_looking,
+                                        conflicting,
+                                        unfound,
+                                    ],
+                                    ..api::Worktree::default()
+                                }],
+                                listing: None,
+                            })),
+                            ..api::Project::default()
+                        },
+                    ],
+                    version: None,
+                })),
+            }),
+            ..api::remote::Host::default()
+        };
+        let mut anomalies = Troubles::default();
+        sanitize_remote_host(&destination, &mut host, &mut anomalies);
+
+        let Some(api::projects::Held::Kept(kept)) =
+            host.projects.as_ref().and_then(|p| p.held.as_ref())
+        else {
+            panic!("projects kept");
+        };
+        let Some(api::project::Holds::Folder(folder_wt)) = &kept.projects[0].holds else {
+            panic!("folder project");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &kept.projects[1].holds else {
+            panic!("clone project");
+        };
+        let clone_wt = &clone.worktrees[0];
+
+        #[expect(
+            deprecated,
+            reason = "verify sanitization strips all deprecated terminal fields"
+        )]
+        for terminal in folder_wt.terminals.iter().chain(&clone_wt.terminals) {
+            assert_eq!(terminal.found, None);
+            assert_eq!(terminal.command, None);
+            assert_eq!(terminal.titled, None);
+            assert_eq!(terminal.shell, None);
+            assert!(!terminal.held);
+        }
+
+        assert_eq!(
+            folder_wt.terminals[0].state,
+            Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(key(10)),
+                command: Some("cargo test".to_owned()),
+                titled: Some(titled("Running")),
+                shell: Some(shell),
+            }))
+        );
+        assert_eq!(
+            folder_wt.terminals[1].state,
+            Some(api::terminal::State::Ended(api::terminal::Ended {
+                key: Some(key(11)),
+                titled: Some(titled("Done")),
+            }))
+        );
+        assert_eq!(
+            clone_wt.terminals[0].state,
+            Some(api::terminal::State::StateLost(()))
+        );
+        assert_eq!(
+            clone_wt.terminals[1].state,
+            Some(api::terminal::State::StateLooking(()))
+        );
+        assert_eq!(
+            clone_wt.terminals[2].state,
+            Some(api::terminal::State::Unlisted(key(12)))
+        );
+        assert_eq!(clone_wt.terminals[3].state, None);
     }
 
     #[test]

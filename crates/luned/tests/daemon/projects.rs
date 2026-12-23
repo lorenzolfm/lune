@@ -248,7 +248,15 @@ fn commands_of(held: &mut Held) -> Vec<Vec<Option<String>>> {
             laid.sort_unstable();
             ids.sort_unstable();
             assert_eq!(laid, ids, "the tabs lay out the worktree's terminals");
-            commands.push(terminals.into_iter().map(|it| it.command).collect());
+            commands.push(
+                terminals
+                    .into_iter()
+                    .map(|it| match it.state {
+                        Some(luned::api::terminal::State::Running(running)) => running.command,
+                        _ => None,
+                    })
+                    .collect(),
+            );
         }
     }
     commands
@@ -726,10 +734,13 @@ fn a_pull_that_finds_its_worktree_runs_its_command_there_or_says_why_it_does_not
         let terminals = worktrees.flat_map(|it| it.terminals);
         let mut ran: Vec<_> = terminals
             .map(|it| {
-                (
-                    (it.id == view).then_some(it.id),
-                    it.command.unwrap_or_default(),
-                )
+                let command = match it.state {
+                    Some(luned::api::terminal::State::Running(running)) => {
+                        running.command.unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                ((it.id == view).then_some(it.id), command)
             })
             .collect();
         ran.sort();

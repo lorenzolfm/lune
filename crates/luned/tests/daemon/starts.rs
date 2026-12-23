@@ -13,7 +13,7 @@ use lune_mux::screen::{Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size, View}
 use lune_waits::{Began, QUIET, Span, eventually, eventually_or_stalled, seen_within};
 use luned::api;
 use luned::api::projects::Held;
-use luned::api::terminal::Found;
+use luned::api::terminal::State;
 use luned::folder;
 use luned::program::alone;
 use luned::shells;
@@ -427,7 +427,12 @@ pub fn shown(owned: &Owned, folder: &Path) -> Option<api::Worktree> {
         .iter()
         .flat_map(|project| project.worktrees().unwrap());
     let mut held = worktrees.filter(|worktree| worktree.folder == folder);
-    let found = |terminal: &api::Terminal| matches!(terminal.found, Some(Found::Key(_)));
+    let found = |terminal: &api::Terminal| {
+        matches!(
+            terminal.state,
+            Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+        )
+    };
     held.find(|worktree| worktree.terminals.iter().any(found))
         .cloned()
 }
@@ -1084,7 +1089,11 @@ fn super_shift_t_in_lune_revives_a_closed_view() {
     let first = eventually("lune opens the worktree's first view", || {
         let worktree = shown(&owned, &dir.path)?;
         let terminal = worktree.terminals.first()?;
-        matches!(terminal.found, Some(Found::Key(_))).then_some((worktree.id, terminal.id))
+        matches!(
+            terminal.state,
+            Some(State::Running(_) | State::Ended(_) | State::Unlisted(_))
+        )
+        .then_some((worktree.id, terminal.id))
     });
     window.seated("revive/main");
     eventually("the view has the keys", || {

@@ -2409,26 +2409,36 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
         id: 11,
         folder: "/state/main".to_owned(),
         role: Some(luned::api::TerminalRole::MainOrchestrator.into()),
-        found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
-            id: 11,
-            made_at: Some(prost_types::Timestamp {
-                seconds: 1,
-                nanos: 0,
-            }),
-        })),
+        state: Some(luned::api::terminal::State::Running(
+            luned::api::terminal::Running {
+                key: Some(luned::api::TerminalKey {
+                    id: 11,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+                ..luned::api::terminal::Running::default()
+            },
+        )),
         ..luned::api::Terminal::default()
     };
     let project_orch = luned::api::Terminal {
         id: 22,
         folder: "/w/lune/main".to_owned(),
         role: Some(luned::api::TerminalRole::ProjectOrchestrator.into()),
-        found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
-            id: 22,
-            made_at: Some(prost_types::Timestamp {
-                seconds: 1,
-                nanos: 0,
-            }),
-        })),
+        state: Some(luned::api::terminal::State::Running(
+            luned::api::terminal::Running {
+                key: Some(luned::api::TerminalKey {
+                    id: 22,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+                ..luned::api::terminal::Running::default()
+            },
+        )),
         ..luned::api::Terminal::default()
     };
     let main_project = luned::api::Project {
@@ -2523,7 +2533,18 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
     let Some(luned::api::project::Holds::Folder(folder)) = &mut kept.projects[1].holds else {
         unreachable!()
     };
-    folder.terminals[0].held = true;
+    folder.terminals[0].state = Some(luned::api::terminal::State::Ended(
+        luned::api::terminal::Ended {
+            key: Some(luned::api::TerminalKey {
+                id: 22,
+                made_at: Some(prost_types::Timestamp {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+            }),
+            titled: None,
+        },
+    ));
     let projected = crate::projected::Projected::adapted(&host).unwrap();
     let work = Work::of(&host, &projected, "here");
     assert_eq!(work.machines[0].asks[1].jump, Jump::Machine(Machine::Local));

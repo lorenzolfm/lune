@@ -729,46 +729,52 @@ fn found_of(terminal: &api::Terminal) -> Result<Found, String> {
             }
         };
     }
-    let reject_unfound_fields = |what: &str| {
-        if terminal.held
-            || terminal.command.is_some()
-            || terminal.titled.is_some()
-            || terminal.shell.is_some()
-        {
-            Err(format!("a {what} terminal carries live fields"))
-        } else {
-            Ok(())
-        }
-    };
-    match &terminal.found {
-        Some(terminal::Found::Key(key)) => {
-            let key = TerminalKey::of(key)?;
-            let titled = terminal.titled.as_ref().map(Titled::of_api).transpose()?;
-            if terminal.held {
-                if terminal.command.is_some() || terminal.shell.is_some() {
-                    return Err("an ended terminal carries a command or shell".to_owned());
-                }
-                Ok(Found::Ended { key, titled })
+    #[expect(
+        deprecated,
+        reason = "PROTOCOL = 1 peers before Terminal.state still populate legacy terminal fields"
+    )]
+    {
+        let reject_unfound_fields = |what: &str| {
+            if terminal.held
+                || terminal.command.is_some()
+                || terminal.titled.is_some()
+                || terminal.shell.is_some()
+            {
+                Err(format!("a {what} terminal carries live fields"))
             } else {
-                let command = command_of(terminal.command.as_ref())?;
-                let told = Told::of(terminal.shell.as_ref());
-                Ok(Found::Running {
-                    key,
-                    command,
-                    titled,
-                    told,
-                })
+                Ok(())
             }
+        };
+        match &terminal.found {
+            Some(terminal::Found::Key(key)) => {
+                let key = TerminalKey::of(key)?;
+                let titled = terminal.titled.as_ref().map(Titled::of_api).transpose()?;
+                if terminal.held {
+                    if terminal.command.is_some() || terminal.shell.is_some() {
+                        return Err("an ended terminal carries a command or shell".to_owned());
+                    }
+                    Ok(Found::Ended { key, titled })
+                } else {
+                    let command = command_of(terminal.command.as_ref())?;
+                    let told = Told::of(terminal.shell.as_ref());
+                    Ok(Found::Running {
+                        key,
+                        command,
+                        titled,
+                        told,
+                    })
+                }
+            }
+            Some(terminal::Found::Lost(())) => {
+                reject_unfound_fields("lost")?;
+                Ok(Found::Lost)
+            }
+            Some(terminal::Found::Looking(())) => {
+                reject_unfound_fields("looking")?;
+                Ok(Found::Looking)
+            }
+            None => Err("says not whether it is found".to_owned()),
         }
-        Some(terminal::Found::Lost(())) => {
-            reject_unfound_fields("lost")?;
-            Ok(Found::Lost)
-        }
-        Some(terminal::Found::Looking(())) => {
-            reject_unfound_fields("looking")?;
-            Ok(Found::Looking)
-        }
-        None => Err("says not whether it is found".to_owned()),
     }
 }
 
@@ -1042,17 +1048,28 @@ mod tests {
         TerminalKey::of(&key(id)).unwrap()
     }
 
-    fn terminal(id: u64, found: terminal::Found, topic: Option<&str>) -> api::Terminal {
-        let keyed = matches!(found, terminal::Found::Key(_));
+    fn running_terminal(id: u64, key: api::TerminalKey, topic: Option<&str>) -> api::Terminal {
         let titled = topic.map(|topic| api::Titled {
             topic: Some(topic.to_owned()),
         });
         api::Terminal {
             id,
-            found: Some(found),
             folder: "/w/a".to_owned(),
-            command: keyed.then(|| "sleep 600".to_owned()),
-            titled,
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key),
+                command: Some("sleep 600".to_owned()),
+                titled,
+                shell: None,
+            })),
+            ..api::Terminal::default()
+        }
+    }
+
+    fn lost_terminal(id: u64) -> api::Terminal {
+        api::Terminal {
+            id,
+            folder: "/w/a".to_owned(),
+            state: Some(terminal::State::StateLost(())),
             ..api::Terminal::default()
         }
     }
@@ -1091,13 +1108,13 @@ mod tests {
     fn kept() -> api::Project {
         let first = api::Worktree {
             terminals: vec![
-                terminal(21, terminal::Found::Key(key(4)), Some("Fixing")),
-                terminal(22, terminal::Found::Lost(()), None),
+                running_terminal(21, key(4), Some("Fixing")),
+                lost_terminal(22),
             ],
             ..row(11, "main")
         };
         let second = api::Worktree {
-            terminals: vec![terminal(23, terminal::Found::Key(key(5)), None)],
+            terminals: vec![running_terminal(23, key(5), None)],
             ..row(12, "docs")
         };
         api::Project {
@@ -1152,7 +1169,7 @@ mod tests {
         let remade = api::TerminalKey { id: 5, made_at };
         rows(&mut kept)[1]
             .terminals
-            .push(terminal(25, terminal::Found::Key(remade), None));
+            .push(running_terminal(25, remade, None));
         let project = read(&kept).unwrap();
         let view = |id| Some((worktree(12), ViewId::of(id).unwrap()));
         assert_eq!(project.view_of(keyed(5)), view(23));
@@ -1164,7 +1181,7 @@ mod tests {
         let mut kept = kept();
         rows(&mut kept)[1]
             .terminals
-            .push(terminal(24, terminal::Found::Key(key(4)), None));
+            .push(running_terminal(24, key(4), None));
         assert_eq!(read(&kept), Err("two views hold terminal 4".to_owned()));
     }
 
@@ -1180,7 +1197,7 @@ mod tests {
         let mut duplicate_view = kept();
         rows(&mut duplicate_view)[0]
             .terminals
-            .push(terminal(21, terminal::Found::Lost(()), None));
+            .push(lost_terminal(21));
         assert_eq!(
             read(&duplicate_view),
             Err("worktree main has two views with id 0000000000000015".to_owned())
@@ -1205,7 +1222,10 @@ mod tests {
             id: 4,
             made_at: None,
         };
-        rows(&mut kept)[0].terminals[0].found = Some(terminal::Found::Key(unmade));
+        rows(&mut kept)[0].terminals[0].state = Some(terminal::State::Running(terminal::Running {
+            key: Some(unmade),
+            ..terminal::Running::default()
+        }));
         let refused = read(&kept).unwrap_err();
         assert!(refused.starts_with("terminal "), "{refused}");
     }
@@ -1244,7 +1264,7 @@ mod tests {
                     .map(|_| {
                         let id = next_id;
                         next_id += 1;
-                        terminal(id, terminal::Found::Lost(()), None)
+                        lost_terminal(id)
                     })
                     .collect();
                 worktrees.push(entry);
@@ -1329,48 +1349,109 @@ mod tests {
         assert_eq!(terminals[3].found, Found::Lost);
         assert_eq!(terminals[4].found, Found::Looking);
 
-        let refused = [
-            api::Terminal {
-                id: 40,
-                folder: "/w/a".to_owned(),
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Lost(())),
-                folder: "/w/a".to_owned(),
-                command: Some("sleep 600".to_owned()),
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Key(key(11))),
-                folder: "/w/a".to_owned(),
-                command: Some("sleep 600".to_owned()),
-                held: true,
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Key(key(11))),
-                folder: "/w/a".to_owned(),
-                command: Some(String::new()),
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Key(key(11))),
-                folder: "/w/a".to_owned(),
-                titled: Some(api::Titled {
-                    topic: Some(String::new()),
-                }),
-                ..api::Terminal::default()
-            },
-        ];
-        for bad in refused {
-            let mut project = kept();
-            rows(&mut project)[0].terminals = vec![bad.clone()];
-            assert!(read(&project).is_err(), "{bad:?}");
+        #[expect(
+            deprecated,
+            reason = "verify legacy terminal fallback decoding and validation for older peers"
+        )]
+        {
+            let mut legacy = kept();
+            rows(&mut legacy)[0].terminals = vec![
+                api::Terminal {
+                    id: 50,
+                    found: Some(terminal::Found::Key(key(12))),
+                    folder: "/w/a".to_owned(),
+                    command: Some("claude".to_owned()),
+                    titled: Some(api::Titled {
+                        topic: Some("Legacy".to_owned()),
+                    }),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 51,
+                    found: Some(terminal::Found::Key(key(13))),
+                    folder: "/w/a".to_owned(),
+                    titled: Some(api::Titled {
+                        topic: Some("Held".to_owned()),
+                    }),
+                    held: true,
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 52,
+                    found: Some(terminal::Found::Lost(())),
+                    folder: "/w/a".to_owned(),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 53,
+                    found: Some(terminal::Found::Looking(())),
+                    folder: "/w/a".to_owned(),
+                    ..api::Terminal::default()
+                },
+            ];
+            let legacy_project = read(&legacy).unwrap();
+            let legacy_terminals: Vec<&Terminal> =
+                legacy_project.worktrees()[0].terminals().collect();
+            assert!(matches!(
+                &legacy_terminals[0].found,
+                Found::Running {
+                    key,
+                    command: Some(cmd),
+                    titled: Some(Titled { topic: Some(topic) }),
+                    ..
+                } if *key == keyed(12) && cmd.as_str() == "claude" && topic.as_str() == "Legacy"
+            ));
+            assert!(matches!(
+                &legacy_terminals[1].found,
+                Found::Ended { key, titled: Some(Titled { topic: Some(topic) }) }
+                    if *key == keyed(13) && topic.as_str() == "Held"
+            ));
+            assert_eq!(legacy_terminals[2].found, Found::Lost);
+            assert_eq!(legacy_terminals[3].found, Found::Looking);
+
+            let refused = [
+                api::Terminal {
+                    id: 40,
+                    folder: "/w/a".to_owned(),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Lost(())),
+                    folder: "/w/a".to_owned(),
+                    command: Some("sleep 600".to_owned()),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Key(key(11))),
+                    folder: "/w/a".to_owned(),
+                    command: Some("sleep 600".to_owned()),
+                    held: true,
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Key(key(11))),
+                    folder: "/w/a".to_owned(),
+                    command: Some(String::new()),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Key(key(11))),
+                    folder: "/w/a".to_owned(),
+                    titled: Some(api::Titled {
+                        topic: Some(String::new()),
+                    }),
+                    ..api::Terminal::default()
+                },
+            ];
+            for bad in refused {
+                let mut project = kept();
+                rows(&mut project)[0].terminals = vec![bad.clone()];
+                assert!(read(&project).is_err(), "{bad:?}");
+            }
         }
     }
 
@@ -1895,7 +1976,7 @@ mod tests {
             name: "other".to_owned(),
             dir: "/w/other".to_owned(),
             holds: Some(api::project::Holds::Folder(api::Worktree {
-                terminals: vec![terminal(23, terminal::Found::Lost(()), None)],
+                terminals: vec![lost_terminal(23)],
                 ..row(99, "other")
             })),
             ..api::Project::default()
@@ -1915,7 +1996,7 @@ mod tests {
         let mut over_layout = kept();
         let over_per_layout = u64::try_from(LAYOUT_VIEWS_MAX + 1).unwrap();
         rows(&mut over_layout)[0].terminals = (1..=over_per_layout)
-            .map(|id| terminal(100 + id, terminal::Found::Lost(()), None))
+            .map(|id| lost_terminal(100 + id))
             .collect();
         assert!(
             read(&over_layout)
@@ -1942,13 +2023,12 @@ mod tests {
     fn sleeping_terminal_requires_timestamp_valid_harness_and_non_blank_topic() {
         let sleeping_row = |sleeping: terminal::Sleeping| {
             let mut project = kept();
-            let mut term = api::Terminal {
+            let term = api::Terminal {
                 id: 21,
                 folder: "/w/lune".to_owned(),
                 state: Some(terminal::State::Sleeping(sleeping)),
                 ..api::Terminal::default()
             };
-            term.found = Some(terminal::Found::Lost(()));
             rows(&mut project)[0].terminals = vec![term];
             project
         };
@@ -2115,7 +2195,10 @@ mod tests {
     fn duplicate_orchestrators_are_rejected_at_the_wire_boundary() {
         let orch = |id, key_id, role: api::TerminalRole| api::Terminal {
             id,
-            found: Some(api::terminal::Found::Key(key(key_id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(key_id)),
+                ..terminal::Running::default()
+            })),
             folder: "/w/p".to_owned(),
             role: Some(role.into()),
             ..api::Terminal::default()

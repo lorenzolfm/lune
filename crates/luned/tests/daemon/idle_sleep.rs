@@ -693,9 +693,13 @@ fn close_sleeping_worktree(from: CloseFrom) {
     let [terminal] = work.terminals.as_slice() else {
         panic!("the worktree starts with a single terminal");
     };
-    let Some(terminal::Found::Key(key)) = terminal.found else {
-        panic!("the first terminal is live");
-    };
+    let key = match &terminal.state {
+        Some(terminal::State::Running(running)) => running.key,
+        Some(terminal::State::Ended(ended)) => ended.key,
+        Some(terminal::State::Unlisted(key)) => Some(*key),
+        _ => None,
+    }
+    .expect("the first terminal is live");
     window.send("codex --model o3\r");
     wait_for_codex_resume(&owned, key);
     let sidebar = matches!(from, CloseFrom::FoldedWorktree | CloseFrom::SidebarView);

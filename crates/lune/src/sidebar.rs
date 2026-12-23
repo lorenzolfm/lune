@@ -16375,20 +16375,30 @@ mod tests {
             let mut views: Vec<&View> = session.views.iter().collect();
             views.sort_by_key(|view| (view.tab, view.id));
             for view in views {
+                let key = key_in(session.id, view.id);
+                let state = if view.held {
+                    api::terminal::State::Ended(api::terminal::Ended {
+                        key: Some(key),
+                        titled: view.titled.clone(),
+                    })
+                } else {
+                    api::terminal::State::Running(api::terminal::Running {
+                        key: Some(key),
+                        command: view.command.clone(),
+                        titled: view.titled.clone(),
+                        shell: view.shell.clone(),
+                    })
+                };
                 let terminal = api::Terminal {
                     id: view_id_in(session.id, view.id).get(),
-                    found: Some(api::terminal::Found::Key(key_in(session.id, view.id))),
                     folder: view.cwd.clone(),
-                    command: view.command.clone(),
-                    titled: view.titled.clone(),
-                    shell: view.shell.clone(),
-                    held: view.held,
                     name: None,
-                    state: None,
+                    state: Some(state),
                     role: None,
                     orchestrator: None,
                     ship_log: Some(false),
                     ask: None,
+                    ..api::Terminal::default()
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {
@@ -16668,12 +16678,12 @@ mod tests {
         let made_at = Some(Timestamp::default());
         let terminal = |id: &u32| api::Terminal {
             id: u64::from(*id),
-            found: Some(api::terminal::Found::Key(api::TerminalKey {
-                id: *id,
-                made_at,
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey { id: *id, made_at }),
+                command: Some("fish".to_owned()),
+                ..api::terminal::Running::default()
             })),
             folder: folder.to_owned(),
-            command: Some("fish".to_owned()),
             ..api::Terminal::default()
         };
         api::Worktree {
@@ -19590,9 +19600,13 @@ mod tests {
                 .iter_mut()
                 .flat_map(|worktree| &mut worktree.terminals)
             {
-                let Some(api::terminal::Found::Key(key)) = &mut held.found else {
-                    panic!("a found terminal");
-                };
+                let key = match &mut held.state {
+                    Some(api::terminal::State::Running(running)) => running.key.as_mut(),
+                    Some(api::terminal::State::Ended(ended)) => ended.key.as_mut(),
+                    Some(api::terminal::State::Unlisted(key)) => Some(key),
+                    _ => None,
+                }
+                .expect("a found terminal");
                 key.id = terminal(key.id);
                 key.made_at = Some(made);
             }
@@ -19914,15 +19928,7 @@ mod tests {
                 .iter_mut()
                 .flat_map(|worktree| &mut worktree.terminals);
             for held in held.filter(|held| held.id == id) {
-                held.found = Some(match found {
-                    api::terminal::State::StateLooking(()) => api::terminal::Found::Looking(()),
-                    _ => api::terminal::Found::Lost(()),
-                });
                 held.state = Some(found.clone());
-                held.command = None;
-                held.titled = None;
-                held.shell = None;
-                held.held = false;
                 changed += 1;
             }
         }
@@ -25111,7 +25117,13 @@ mod tests {
                 _ => panic!("a clone"),
             });
         for terminal in terminals.flat_map(|worktree| &mut worktree.terminals) {
-            let Some(api::terminal::Found::Key(key)) = &mut terminal.found else {
+            let key = match &mut terminal.state {
+                Some(api::terminal::State::Running(running)) => running.key.as_mut(),
+                Some(api::terminal::State::Ended(ended)) => ended.key.as_mut(),
+                Some(api::terminal::State::Unlisted(key)) => Some(key),
+                _ => None,
+            };
+            let Some(key) = key else {
                 continue;
             };
             *key = restarted(*key);
@@ -33103,9 +33115,12 @@ mod tests {
     ) -> api::Terminal {
         api::Terminal {
             id: u64::from(view_id),
-            found: Some(api::terminal::Found::Key(key_in(project, view_id))),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(key_in(project, view_id)),
+                command: Some("claude".to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: cwd.to_owned(),
-            command: Some("claude".to_owned()),
             role: Some(role.to_api().into()),
             orchestrator: Some(api::OrchestratorStatus {
                 pacing: true,
@@ -33119,9 +33134,12 @@ mod tests {
     fn regular_terminal(project: u64, view_id: u32, cwd: &str, command: &str) -> api::Terminal {
         api::Terminal {
             id: u64::from(view_id),
-            found: Some(api::terminal::Found::Key(key_in(project, view_id))),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(key_in(project, view_id)),
+                command: Some(command.to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: cwd.to_owned(),
-            command: Some(command.to_owned()),
             ..api::Terminal::default()
         }
     }
