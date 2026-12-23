@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::ParsedGitStatuses;
 use lune_protocol::github::{ParsedIssues, ParsedPullRequests};
-use lune_protocol::watch::{LocalVersion, WatchedLocalAfter};
+use lune_protocol::watch::{LocalVersion, VersionedLocalHost, WatchedLocalAfter};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc as wakes;
 use tokio::sync::oneshot;
@@ -854,7 +854,7 @@ async fn watched(
         };
         bridged.awake();
         let asked_at = tokio::time::Instant::now();
-        let (version, mut host) = match seen {
+        let (version, host) = match seen {
             Seen::Initial(initial) => {
                 let mut daemon = match connect(&bridged, false, &said, &folder).await {
                     Ok(daemon) => daemon,
@@ -883,7 +883,7 @@ async fn watched(
                                 "{destination}: reached, after {unreached_for}s unreached"
                             ));
                         }
-                        let (version, host) = local.into_parts();
+                        let (version, host) = received(&destination, local, &mut anomalies);
                         seen = Seen::Following(FollowingSeen::Answered {
                             daemon,
                             after: version,
@@ -960,7 +960,7 @@ async fn watched(
                         continue;
                     }
                     Ok(WatchedLocalAfter::Host(local)) => {
-                        let (version, host) = local.into_parts();
+                        let (version, host) = received(&destination, local, &mut anomalies);
                         let told_already = after == version;
                         seen = Seen::Following(FollowingSeen::Answered {
                             daemon,
@@ -1001,18 +1001,27 @@ async fn watched(
                 }
             }
         };
-        lune_protocol::program_status::bound_fair(
-            &mut host.agents,
-            |agent| Some(&mut agent.subagents),
-            |subagent| prost::Message::encoded_len(subagent).saturating_add(16),
-            lune_protocol::HOST_SUBAGENTS_BYTES_MAX,
-        );
-        sanitize_remote_host(&destination, &mut host, &mut anomalies);
         if !told(&core, &destination, Reached::Host(Box::new(host))).await {
             return;
         }
         bridged.synced(Some(version));
     };
+}
+
+fn received(
+    destination: &Destination,
+    local: VersionedLocalHost,
+    anomalies: &mut Troubles,
+) -> (LocalVersion, api::remote::Host) {
+    let (version, mut host) = local.into_parts();
+    lune_protocol::program_status::bound_fair(
+        &mut host.agents,
+        |agent| Some(&mut agent.subagents),
+        |subagent| prost::Message::encoded_len(subagent).saturating_add(16),
+        lune_protocol::HOST_SUBAGENTS_BYTES_MAX,
+    );
+    sanitize_remote_host(destination, &mut host, anomalies);
+    (version, host)
 }
 
 fn sanitize_remote_host(
@@ -1099,67 +1108,27 @@ fn sanitize_remote_host(
         .as_mut()
         .and_then(|projects| projects.held.as_mut())
     {
-        for project in &mut kept.projects {
-            match project.holds.as_mut() {
-                Some(api::project::Holds::Folder(worktree)) => {
-                    for terminal in &mut worktree.terminals {
-                        sanitize_remote_terminal(terminal);
-                    }
-                }
-                Some(api::project::Holds::Clone(clone)) => {
-                    for worktree in &mut clone.worktrees {
-                        for terminal in &mut worktree.terminals {
-                            sanitize_remote_terminal(terminal);
-                        }
-                    }
-                }
-                None => {}
-            }
+        let refused = canonicalize_terminals(&mut kept.projects);
+        if refused > 0 {
+            anomalies.say(format!(
+                "{destination}: refused contradictory legacy fields of {refused} remote terminal(s)"
+            ));
         }
     }
     anomalies.done();
 }
 
-fn sanitize_remote_terminal(terminal: &mut api::Terminal) {
-    #[expect(
-        deprecated,
-        reason = "canonicalize and strip legacy terminal fields from PROTOCOL = 1 remote peers"
-    )]
-    {
-        if terminal.state.is_none() {
-            terminal.state = match terminal.found.take() {
-                Some(api::terminal::Found::Key(key)) if terminal.held => {
-                    Some(api::terminal::State::Ended(api::terminal::Ended {
-                        key: Some(key),
-                        titled: terminal.titled.take(),
-                    }))
-                }
-                Some(api::terminal::Found::Key(key)) => {
-                    Some(api::terminal::State::Running(api::terminal::Running {
-                        key: Some(key),
-                        command: terminal.command.take(),
-                        titled: terminal.titled.take(),
-                        shell: terminal.shell.take(),
-                    }))
-                }
-                Some(api::terminal::Found::Lost(())) => Some(api::terminal::State::StateLost(())),
-                Some(api::terminal::Found::Looking(())) => {
-                    Some(api::terminal::State::StateLooking(()))
-                }
-                None => None,
-            };
-        }
-        terminal.found = None;
-        terminal.command = None;
-        terminal.titled = None;
-        terminal.shell = None;
-        terminal.held = false;
-        assert_eq!(terminal.found, None);
-        assert_eq!(terminal.command, None);
-        assert_eq!(terminal.titled, None);
-        assert_eq!(terminal.shell, None);
-        assert!(!terminal.held);
-    }
+fn canonicalize_terminals(projects: &mut [api::Project]) -> usize {
+    projects
+        .iter_mut()
+        .filter_map(|project| project.holds.as_mut())
+        .flat_map(|holds| match holds {
+            api::project::Holds::Folder(own) => std::slice::from_mut(own),
+            api::project::Holds::Clone(clone) => clone.worktrees.as_mut_slice(),
+        })
+        .flat_map(|worktree| &mut worktree.terminals)
+        .filter_map(|terminal| terminal.canonicalize().err())
+        .count()
 }
 
 async fn handle_failure(
@@ -2185,7 +2154,16 @@ mod tests {
             deprecated,
             reason = "a remote PROTOCOL = 1 daemon can still send legacy terminal fields"
         )]
-        let (legacy_running, legacy_ended, legacy_lost, legacy_looking, conflicting, unfound) = (
+        let (
+            legacy_running,
+            legacy_ended,
+            legacy_lost,
+            legacy_looking,
+            conflicting,
+            unfound,
+            ended_running,
+            lost_titled,
+        ) = (
             api::Terminal {
                 id: 1,
                 folder: "/w/folder".to_owned(),
@@ -2234,6 +2212,21 @@ mod tests {
                 held: true,
                 ..api::Terminal::default()
             },
+            api::Terminal {
+                id: 7,
+                folder: "/w/clone".to_owned(),
+                found: Some(api::terminal::Found::Key(key(13))),
+                command: Some("cargo test".to_owned()),
+                held: true,
+                ..api::Terminal::default()
+            },
+            api::Terminal {
+                id: 8,
+                folder: "/w/clone".to_owned(),
+                found: Some(api::terminal::Found::Lost(())),
+                titled: Some(titled("Lost")),
+                ..api::Terminal::default()
+            },
         );
         let mut host = api::remote::Host {
             projects: Some(api::Projects {
@@ -2266,6 +2259,8 @@ mod tests {
                                         legacy_looking,
                                         conflicting,
                                         unfound,
+                                        ended_running,
+                                        lost_titled,
                                     ],
                                     ..api::Worktree::default()
                                 }],
@@ -2335,7 +2330,74 @@ mod tests {
             clone_wt.terminals[2].state,
             Some(api::terminal::State::Unlisted(key(12)))
         );
-        assert_eq!(clone_wt.terminals[3].state, None);
+        for refused in &clone_wt.terminals[3..] {
+            assert_eq!(refused.state, None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_machine_lost_is_told_with_the_canonical_projects_it_was_last_heard_with() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let destination: Destination = "nixos".parse().unwrap();
+        let key = api::TerminalKey {
+            id: 10,
+            made_at: Some(prost_types::Timestamp::default()),
+        };
+        let canonical = api::Terminal {
+            id: 1,
+            folder: "/w/lune".to_owned(),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(key),
+                command: Some("cargo test".to_owned()),
+                ..api::terminal::Running::default()
+            })),
+            ..api::Terminal::default()
+        };
+        #[expect(
+            deprecated,
+            reason = "a remote PROTOCOL = 1 daemon can still send legacy terminal fields"
+        )]
+        let said = api::Terminal {
+            found: Some(api::terminal::Found::Key(key)),
+            command: Some("cargo test".to_owned()),
+            ..canonical.clone()
+        };
+        let projects = |terminal| api::Projects {
+            held: Some(api::projects::Held::Kept(api::projects::Kept {
+                projects: vec![api::Project {
+                    id: 1,
+                    holds: Some(api::project::Holds::Folder(api::Worktree {
+                        terminals: vec![terminal],
+                        ..api::Worktree::default()
+                    })),
+                    ..api::Project::default()
+                }],
+                version: None,
+            })),
+        };
+        let version = LocalVersion::new(NonZeroU32::MIN, 1);
+        let local = VersionedLocalHost::of_api(api::LocalHost {
+            version: Some(version.to_api()),
+            host: Some(api::remote::Host {
+                projects: Some(projects(said)),
+                ..api::remote::Host::default()
+            }),
+        })
+        .unwrap();
+
+        let (_, host) = received(&destination, local, &mut Troubles::default());
+        let lost = answered_with(host.projects)
+            .failed(refused())
+            .failed(refused());
+        let told = lost.unreached().unwrap().into_api(&destination).reached;
+        let Some(remote::Reached::Unreached(unreached)) = told else {
+            panic!("{told:?} is not unreached");
+        };
+        assert_eq!(unreached.projects, Some(projects(canonical)));
     }
 
     #[test]

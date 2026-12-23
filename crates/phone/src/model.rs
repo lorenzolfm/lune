@@ -1529,8 +1529,9 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             why: "no terminal key".to_owned(),
         },
     };
-    let (found, topic, command, shell) = match &view.state {
-        Some(terminal::State::Running(running)) => (
+    let said = view.said_state();
+    let (found, topic, command, shell) = match said.as_ref().map(Option::as_deref) {
+        Ok(Some(terminal::State::Running(running))) => (
             key_of(running.key.as_ref()),
             running
                 .titled
@@ -1539,7 +1540,7 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             running.command.clone(),
             running.shell.as_ref(),
         ),
-        Some(terminal::State::Ended(ended)) => (
+        Ok(Some(terminal::State::Ended(ended))) => (
             key_of(ended.key.as_ref()),
             ended
                 .titled
@@ -1548,10 +1549,10 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             None,
             None,
         ),
-        Some(terminal::State::Unlisted(key)) => (key_of(Some(key)), None, None, None),
-        Some(terminal::State::StateLost(())) => (Found::Lost, None, None, None),
-        Some(terminal::State::StateLooking(())) => (Found::Looking, None, None, None),
-        Some(terminal::State::Sleeping(sleeping)) => {
+        Ok(Some(terminal::State::Unlisted(key))) => (key_of(Some(key)), None, None, None),
+        Ok(Some(terminal::State::StateLost(()))) => (Found::Lost, None, None, None),
+        Ok(Some(terminal::State::StateLooking(()))) => (Found::Looking, None, None, None),
+        Ok(Some(terminal::State::Sleeping(sleeping))) => {
             match lune_domain::agent::Harness::said(Some(sleeping.harness)) {
                 Ok(harness) => match &sleeping.topic {
                     Some(topic) if topic.trim().is_empty() => (
@@ -1574,22 +1575,15 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
                 Err(why) => (Found::Unread { why }, None, None, None),
             }
         }
-        None => {
-            #[expect(
-                deprecated,
-                reason = "PROTOCOL = 1 peers before Terminal.state still populate legacy terminal fields"
-            )]
-            {
-                let found = match &view.found {
-                    Some(terminal::Found::Key(key)) => key_of(Some(key)),
-                    Some(terminal::Found::Lost(())) => Found::Lost,
-                    Some(terminal::Found::Looking(())) => Found::Looking,
-                    None => Found::Untold,
-                };
-                let topic = view.titled.as_ref().and_then(|titled| titled.topic.clone());
-                (found, topic, view.command.clone(), view.shell.as_ref())
-            }
-        }
+        Ok(None) => (Found::Untold, None, None, None),
+        Err(why) => (
+            Found::Unread {
+                why: (*why).to_owned(),
+            },
+            None,
+            None,
+            None,
+        ),
     };
     let stamp = match &found {
         Found::Key { key } => noting.stamp(key, shell),
@@ -2996,7 +2990,7 @@ mod tests {
         let three = TerminalKey::of("far", &key(3)).unwrap();
         #[expect(
             deprecated,
-            reason = "verify legacy terminal fallback decoding for older PROTOCOL = 1 daemons"
+            reason = "a luned from before Terminal.state says a terminal in these fields alone"
         )]
         {
             assert_eq!(
@@ -3039,6 +3033,22 @@ mod tests {
         assert_eq!(running.found, Found::Key { key: three.clone() });
         assert_eq!(running.command.as_deref(), Some("claude"));
         assert_eq!(running.topic.as_deref(), Some("Fixing"));
+
+        #[expect(
+            deprecated,
+            reason = "an ended terminal that still runs a command is no state"
+        )]
+        let contradictory = view(
+            "far",
+            &api::Terminal {
+                found: Some(terminal::Found::Key(key(3))),
+                command: Some("claude".to_owned()),
+                held: true,
+                ..api::Terminal::default()
+            },
+        );
+        assert!(matches!(contradictory.found, Found::Unread { .. }));
+        assert_eq!(contradictory.command, None);
 
         #[expect(
             deprecated,

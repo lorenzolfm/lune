@@ -681,99 +681,53 @@ fn command_of(command: Option<&String>) -> Result<Option<Said>, String> {
 }
 
 fn found_of(terminal: &api::Terminal) -> Result<Found, String> {
-    if let Some(state) = &terminal.state {
-        return match state {
-            terminal::State::Running(running) => {
-                let key = running.key.as_ref().ok_or("running terminal has no key")?;
-                let key = TerminalKey::of(key)?;
-                let command = command_of(running.command.as_ref())?;
-                let titled = running.titled.as_ref().map(Titled::of_api).transpose()?;
-                let told = Told::of(running.shell.as_ref());
-                Ok(Found::Running {
-                    key,
-                    command,
-                    titled,
-                    told,
-                })
-            }
-            terminal::State::Ended(ended) => {
-                let key = ended.key.as_ref().ok_or("ended terminal has no key")?;
-                let key = TerminalKey::of(key)?;
-                let titled = ended.titled.as_ref().map(Titled::of_api).transpose()?;
-                Ok(Found::Ended { key, titled })
-            }
-            terminal::State::Unlisted(key) => Ok(Found::Unlisted(TerminalKey::of(key)?)),
-            terminal::State::StateLost(()) => Ok(Found::Lost),
-            terminal::State::StateLooking(()) => Ok(Found::Looking),
-            terminal::State::Sleeping(sleeping) => {
-                let harness = Harness::said(Some(sleeping.harness))?;
-                let topic = match &sleeping.topic {
-                    None => None,
-                    Some(topic) => {
-                        if topic.trim().is_empty() {
-                            return Err("sleeping: an empty topic".to_owned());
-                        }
-                        let topic = Said::new(topic.clone()).ok_or("sleeping: an empty topic")?;
-                        Some(topic)
+    let state = terminal
+        .said_state()?
+        .ok_or("says not whether it is found")?;
+    match &*state {
+        terminal::State::Running(running) => {
+            let key = running.key.as_ref().ok_or("running terminal has no key")?;
+            let key = TerminalKey::of(key)?;
+            let command = command_of(running.command.as_ref())?;
+            let titled = running.titled.as_ref().map(Titled::of_api).transpose()?;
+            let told = Told::of(running.shell.as_ref());
+            Ok(Found::Running {
+                key,
+                command,
+                titled,
+                told,
+            })
+        }
+        terminal::State::Ended(ended) => {
+            let key = ended.key.as_ref().ok_or("ended terminal has no key")?;
+            let key = TerminalKey::of(key)?;
+            let titled = ended.titled.as_ref().map(Titled::of_api).transpose()?;
+            Ok(Found::Ended { key, titled })
+        }
+        terminal::State::Unlisted(key) => Ok(Found::Unlisted(TerminalKey::of(key)?)),
+        terminal::State::StateLost(()) => Ok(Found::Lost),
+        terminal::State::StateLooking(()) => Ok(Found::Looking),
+        terminal::State::Sleeping(sleeping) => {
+            let harness = Harness::said(Some(sleeping.harness))?;
+            let topic = match &sleeping.topic {
+                None => None,
+                Some(topic) => {
+                    if topic.trim().is_empty() {
+                        return Err("sleeping: an empty topic".to_owned());
                     }
-                };
-                let since = sleeping.since.ok_or("sleeping: missing timestamp")?;
-                let since = ReportedAt::of_timestamp(since)
-                    .map_err(|_| "sleeping: bad timestamp")?
-                    .system_time();
-                Ok(Found::Sleeping {
-                    harness,
-                    topic,
-                    since,
-                })
-            }
-        };
-    }
-    #[expect(
-        deprecated,
-        reason = "PROTOCOL = 1 peers before Terminal.state still populate legacy terminal fields"
-    )]
-    {
-        let reject_unfound_fields = |what: &str| {
-            if terminal.held
-                || terminal.command.is_some()
-                || terminal.titled.is_some()
-                || terminal.shell.is_some()
-            {
-                Err(format!("a {what} terminal carries live fields"))
-            } else {
-                Ok(())
-            }
-        };
-        match &terminal.found {
-            Some(terminal::Found::Key(key)) => {
-                let key = TerminalKey::of(key)?;
-                let titled = terminal.titled.as_ref().map(Titled::of_api).transpose()?;
-                if terminal.held {
-                    if terminal.command.is_some() || terminal.shell.is_some() {
-                        return Err("an ended terminal carries a command or shell".to_owned());
-                    }
-                    Ok(Found::Ended { key, titled })
-                } else {
-                    let command = command_of(terminal.command.as_ref())?;
-                    let told = Told::of(terminal.shell.as_ref());
-                    Ok(Found::Running {
-                        key,
-                        command,
-                        titled,
-                        told,
-                    })
+                    let topic = Said::new(topic.clone()).ok_or("sleeping: an empty topic")?;
+                    Some(topic)
                 }
-            }
-            Some(terminal::Found::Lost(())) => {
-                reject_unfound_fields("lost")?;
-                Ok(Found::Lost)
-            }
-            Some(terminal::Found::Looking(())) => {
-                reject_unfound_fields("looking")?;
-                Ok(Found::Looking)
-            }
-            None => Err("says not whether it is found".to_owned()),
+            };
+            let since = sleeping.since.ok_or("sleeping: missing timestamp")?;
+            let since = ReportedAt::of_timestamp(since)
+                .map_err(|_| "sleeping: bad timestamp")?
+                .system_time();
+            Ok(Found::Sleeping {
+                harness,
+                topic,
+                since,
+            })
         }
     }
 }

@@ -2572,30 +2572,26 @@ impl Known {
                     .map(prost_types::Timestamp::from),
             }
         });
+        #[expect(
+            deprecated,
+            reason = "state alone says what a terminal does, so its legacy fields stay unset"
+        )]
         let built = api::Terminal {
             id: id.get(),
+            found: None,
             folder: folder.as_str().to_owned(),
+            command: None,
+            titled: None,
+            shell: None,
+            held: false,
             name: terminal.name().map(|name| name.as_str().to_owned()),
             state: Some(state),
             role: role.map(|role| role.to_api().into()),
             orchestrator,
             ship_log: Some(terminal.is_ship_log()),
             ask: terminal.ask().map(lune_domain::projects::AskView::to_api),
-            ..api::Terminal::default()
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
-        assert!(built.state.is_some(), "a terminal always carries state");
-        #[expect(
-            deprecated,
-            reason = "verify legacy terminal fields stay unset on emitted snapshots"
-        )]
-        {
-            assert_eq!(built.found, None, "legacy found field stays unset");
-            assert_eq!(built.command, None, "legacy command field stays unset");
-            assert_eq!(built.titled, None, "legacy titled field stays unset");
-            assert_eq!(built.shell, None, "legacy shell field stays unset");
-            assert!(!built.held, "legacy held field stays unset");
-        }
         if built.ask.is_some() {
             assert!(
                 built.role.is_none(),

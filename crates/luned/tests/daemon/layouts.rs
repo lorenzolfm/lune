@@ -45,7 +45,7 @@ use crate::host::{
 use crate::own::{self, Owned, OwnedMux};
 use crate::projects::{self, asked, command, kept, project, running, worktree};
 use crate::remote::{FakeSsh, hosts, reached, skills_on};
-use crate::starts::{MENU, Window, directory, grouped, makes_shells, mouse, projects_of};
+use crate::starts::{MENU, Window, directory, grouped, key_of, makes_shells, mouse, projects_of};
 use crate::worktree::{cloned_as_wt, git, worktree_added};
 
 const WAITS: [&str; 2] = ["sleep", "600"];
@@ -3498,12 +3498,6 @@ fn a_worktree_lists_its_layout_s_terminals_on_watch_in_their_order() {
     });
     let ids: Vec<u64> = told.iter().map(|it| it.id).collect();
     assert_eq!(ids, [plain, topical]);
-    let key_of = |it: &Terminal| match &it.state {
-        Some(terminal::State::Running(running)) => running.key,
-        Some(terminal::State::Ended(ended)) => ended.key,
-        Some(terminal::State::Unlisted(key)) => Some(*key),
-        _ => None,
-    };
     let found: Vec<Option<TerminalKey>> = told.iter().map(key_of).collect();
     assert_eq!(found, [plain_key, topical_key]);
     let topic = running_of(&told[1])
