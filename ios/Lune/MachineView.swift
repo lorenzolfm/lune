@@ -173,8 +173,22 @@ struct MachineView: View {
 struct ReachWords: View {
     let reached: Reached
     let via: String
+    let showsRetry: Bool
     @Environment(Luned.self) private var luned
     @State private var showingDetails = false
+
+    init(reached: Reached, via: String, showsRetry: Bool = true) {
+        self.reached = reached
+        self.via = via
+        self.showsRetry = showsRetry
+    }
+
+    func showsInlineRetry(directReach: Reached?) -> Bool {
+        guard showsRetry, case .unreached = reached, case .unreached? = directReach else {
+            return false
+        }
+        return true
+    }
 
     var body: some View {
         switch reached {
@@ -195,8 +209,13 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                if case .unreached? = luned.reaches.first(where: { $0.host == via })?.reached {
-                    ErrorNotice(explained.summary, retry: { luned.reconnect(via) })
+                let directReach = luned.reaches.first(where: { $0.host == via })?.reached
+                if case .unreached? = directReach {
+                    ErrorNotice(
+                        explained.summary,
+                        retry: showsInlineRetry(directReach: directReach)
+                            ? { luned.reconnect(via) } : nil
+                    )
                 } else {
                     ErrorNotice(explained.summary)
                     Text("\(via) manages this connection and retries automatically.")

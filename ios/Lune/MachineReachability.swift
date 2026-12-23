@@ -322,12 +322,16 @@ struct OfflineHostBanner: View {
         switchAction == nil && away.status.isUnreached
     }
 
+    var reachWords: ReachWords {
+        ReachWords(reached: away.status.reached, via: away.via, showsRetry: false)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
             Label(away.name, systemImage: away.status.indicatorSymbol)
                 .font(Palette.Typography.rowTitle)
                 .foregroundStyle(Palette.text)
-            ReachWords(reached: away.status.reached, via: away.via)
+            reachWords
                 .font(Palette.Typography.rowSubtitle)
             if let switchAction {
                 let buttonTitle = "Switch to \(switchAction.target)"

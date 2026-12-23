@@ -181,6 +181,43 @@ struct OfflineRecoveryTests {
         #expect(!OfflineHostBanner(away: unreached, switchAction: switchAction) { _ in }.showsRetry)
     }
 
+    @Test func offlineHostBannerSuppressesEmbeddedReachWordsRetryForDirectHosts() {
+        let directUnreached = AwayMachine(name: "mac", via: "mac", status: offlineAway)
+        let directReaching = AwayMachine(name: "mac", via: "mac", status: .reaching)
+        let switchAction = HostSwitchAction(target: "linux") {}
+
+        let retryOnly = OfflineHostBanner(away: directUnreached, switchAction: nil) { _ in }
+        #expect(retryOnly.showsRetry)
+        #expect(!retryOnly.reachWords.showsInlineRetry(directReach: offline))
+
+        let switchOnly = OfflineHostBanner(
+            away: directUnreached, switchAction: switchAction
+        ) { _ in }
+        #expect(!switchOnly.showsRetry)
+        #expect(!switchOnly.reachWords.showsInlineRetry(directReach: offline))
+
+        let reaching = OfflineHostBanner(away: directReaching, switchAction: nil) { _ in }
+        #expect(!reaching.showsRetry)
+        #expect(!reaching.reachWords.showsInlineRetry(directReach: .reaching))
+    }
+
+    @Test func reachWordsInlineRetryDefaultsToDirectUnreachedHostsOnly() {
+        let defaultWords = ReachWords(reached: offline, via: "mac")
+        #expect(defaultWords.showsInlineRetry(directReach: offline))
+        #expect(!defaultWords.showsInlineRetry(directReach: .reached))
+        #expect(!defaultWords.showsInlineRetry(directReach: .reaching))
+        #expect(!defaultWords.showsInlineRetry(directReach: nil))
+
+        let suppressed = ReachWords(reached: offline, via: "mac", showsRetry: false)
+        #expect(!suppressed.showsInlineRetry(directReach: offline))
+
+        let reaching = ReachWords(reached: .reaching, via: "mac")
+        #expect(!reaching.showsInlineRetry(directReach: offline))
+
+        let reached = ReachWords(reached: .reached, via: "mac")
+        #expect(!reached.showsInlineRetry(directReach: offline))
+    }
+
     @Test func machineReachPickerTitleAndSymbolMatchReachabilityStates() {
         let online = reach("mac", reached: .reached)
         #expect(online.pickerTitle == "mac · Online")
