@@ -385,6 +385,10 @@ The retired `FileIssue` RPC returns `Unimplemented` on both the local socket
 and the tailnet. Local clients use `DraftIssue` and `CreateIssue`. Neither
 replacement is served over the tailnet.
 
+The retired `AddOvernightQueue` RPC also returns `Unimplemented` on both the
+local socket and the tailnet. Queue additions run locally on disk via
+`lune talk queue add`.
+
 The phone watches one luned per machine in its Machines list, each with its own
 connection, so every machine has to list the phone in its own `devices` file.
 The list holds `MACHINES_MAX` machines at the most, and a machine once: a name
