@@ -20,9 +20,16 @@ struct ProjectView: View {
     var body: some View {
         let project = luned.project(at: seat)
         let machine = luned.model?.machines.first { $0.name == seat.machine }
+        let reached = luned.isMachineReached(seat.machine)
+        let hasCachedContent =
+            project.map { $0.orchestrator != nil || !$0.holds.worktrees.isEmpty } ?? false
         MoonList {
             if let machine {
-                OfflineMachinesSection(machines: [machine])
+                OfflineMachinesSection(
+                    machines: [machine],
+                    staleFooter: MachineReachability.projectStaleFooter(
+                        hasCachedContent: hasCachedContent)
+                )
             }
             if let project {
                 if let why = project.holds.unlisted {
@@ -56,6 +63,7 @@ struct ProjectView: View {
                                     title: worktree.name)
                             },
                             busy: worktreeBusy(for: worktree),
+                            reached: reached,
                             performFlow: { performFlow($0, in: worktree) },
                             close: { confirmClose(worktree) })
                     }
@@ -125,15 +133,25 @@ struct ProjectView: View {
         .sensoryCue(sensory)
         .announceOfflineMachines(machine.map { [$0] } ?? [])
     }
+}
 
+extension ProjectView {
     private func confirmClose(_ worktree: Worktree) {
-        guard worktreeBusy(for: worktree) == nil else { return }
+        guard worktreeBusy(for: worktree) == nil, luned.isMachineReached(seat.machine) else {
+            return
+        }
         confirmation = DestructiveConfirmation.closeWorktree(worktree.name) {
             close(worktree)
         }
     }
 
     private func close(_ worktree: Worktree) {
+        guard luned.isMachineReached(seat.machine) else {
+            fail(
+                "Couldn’t close worktree",
+                detail: MachineReachability.offlineActionReason(machine: seat.machine))
+            return
+        }
         let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
         guard !flowCoordinator.isBusy(worktreeSeat), closings.insert(worktree.id).inserted else {
             return
@@ -162,6 +180,15 @@ struct ProjectView: View {
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
         guard !closings.contains(worktree.id) else { return }
+        guard luned.isMachineReached(seat.machine) else {
+            let title: String
+            switch action {
+            case .start, .startHeld: title = "Couldn’t start flow"
+            case .control, .editHold, .clearHold: title = "Couldn’t update flow"
+            }
+            fail(title, detail: MachineReachability.offlineActionReason(machine: seat.machine))
+            return
+        }
         switch action {
         case .start(let interactive, let landHold):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")

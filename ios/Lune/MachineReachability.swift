@@ -172,6 +172,46 @@ enum MachineReachability {
         }
         return parts.joined(separator: ", ")
     }
+
+    static func canMutate(reached: Bool, busy: Bool = false) -> Bool {
+        reached && !busy
+    }
+
+    static func offlineActionReason(machine: String) -> String {
+        "\(machine) is offline. Try again when it reconnects."
+    }
+
+    static func flowsStaleFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {
+        switch (hasStaleFlows, hasStaleOvernight) {
+        case (true, true):
+            "Flows and overnight queues from offline machines may be out of date until they reconnect."
+        case (true, false):
+            "Flows from offline machines may be out of date until they reconnect."
+        case (false, true):
+            "Overnight queues from offline machines may be out of date until they reconnect."
+        case (false, false):
+            nil
+        }
+    }
+
+    static func projectStaleFooter(hasCachedContent: Bool) -> String? {
+        hasCachedContent
+            ? "Worktrees and views shown here may be out of date until this machine reconnects."
+            : nil
+    }
+
+    static func inboxStaleFooter(hasStaleNeeds: Bool, hasStaleAgents: Bool) -> String? {
+        switch (hasStaleNeeds, hasStaleAgents) {
+        case (true, true):
+            "Needs and agents from offline machines may be out of date until they reconnect."
+        case (true, false):
+            "Needs from offline machines may be out of date until they reconnect."
+        case (false, true):
+            "Agents from offline machines may be out of date until they reconnect."
+        case (false, false):
+            nil
+        }
+    }
 }
 
 extension Reached {

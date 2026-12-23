@@ -12,6 +12,11 @@ struct ViewRow: View {
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
+        let closeDisabled =
+            view.key.map {
+                !MachineReachability.canMutate(
+                    reached: luned.isMachineReached($0.machine()), busy: closing)
+            } ?? true
         HStack {
             Group {
                 if let agent, let terminal = agent.terminal {
@@ -31,7 +36,7 @@ struct ViewRow: View {
                     Button("Close", systemImage: "xmark", role: .destructive) {
                         confirmClose(terminal)
                     }
-                    .disabled(closing)
+                    .disabled(closeDisabled)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .accessibilityLabel("Actions for \(view.title)")
@@ -46,7 +51,7 @@ struct ViewRow: View {
                     confirmClose(terminal)
                 }
                 .tint(Palette.fillRed)
-                .disabled(closing)
+                .disabled(closeDisabled)
             }
         }
         .contextMenu {
@@ -54,14 +59,17 @@ struct ViewRow: View {
                 Button("Close", systemImage: "xmark", role: .destructive) {
                     confirmClose(terminal)
                 }
-                .disabled(closing)
+                .disabled(closeDisabled)
             }
         }
         .destructiveConfirmation($confirmation)
     }
 
     private func confirmClose(_ terminal: TerminalKey) {
-        guard !closing else { return }
+        guard
+            MachineReachability.canMutate(
+                reached: luned.isMachineReached(terminal.machine()), busy: closing)
+        else { return }
         confirmation = DestructiveConfirmation.closeView(view.title) {
             close(terminal)
         }
@@ -69,6 +77,14 @@ struct ViewRow: View {
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
+        let machine = terminal.machine()
+        guard luned.isMachineReached(machine) else {
+            failed = ActionFailure(
+                "Couldn’t close \(view.title)",
+                detail: MachineReachability.offlineActionReason(machine: machine))
+            sensory.fire(.error)
+            return
+        }
         let title = view.title
         sensory.fire(.warning)
         closing = true
