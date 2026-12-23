@@ -108,6 +108,7 @@ struct MachineView: View {
             }
         }
         .refreshable { await luned.refresh() }
+        .announceOfflineMachines(luned.reaches.map(MachineReach.init))
         .navigationTitle("Machines")
         .toolbar {
             if !luned.reaches.isEmpty {
