@@ -34,6 +34,20 @@ struct VoiceDictationTests {
         }
     }
 
+    @Test func aRefusedPermissionShowsItsNoticeUntilItIsDismissed() async {
+        let refusal = DictationNotice(message: "Speech recognition is off.", opensSettings: true)
+        let dictation = VoiceDictation(
+            requestSpeech: { refusal }, requestMicrophone: { false })
+
+        dictation.toggle(into: Outbox())
+        await waitUntil { dictation.notice != nil }
+        #expect(!dictation.isActive)
+        #expect(dictation.notice == refusal)
+
+        dictation.clearNotice()
+        #expect(dictation.notice == nil)
+    }
+
     @Test func startAndStopReturnWhileAudioWorkIsHeldOffTheMainThread() async {
         let queue = DispatchQueue(
             label: "com.lorenzolfm.lune.tests.voice.offmain", qos: .userInitiated)
