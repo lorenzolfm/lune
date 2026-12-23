@@ -82,8 +82,9 @@ use crate::api::{
     StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
     StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
     TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest,
+    UpdateAskViewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -2357,6 +2358,7 @@ impl Daemon for Host {
             beside_terminal,
             opens,
             name,
+            ask,
         } = request.into_inner();
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
@@ -2367,6 +2369,7 @@ impl Daemon for Host {
                     beside_terminal,
                     opens,
                     name,
+                    ask,
                 })
                 .await;
         }
@@ -2413,6 +2416,34 @@ impl Daemon for Host {
         let name = name
             .map(|raw| Name::parse(&raw).map_err(|why| InvalidRequest::new(format!("name: {why}"))))
             .transpose()?;
+        let ask = ask
+            .map(|ask| -> Result<layouts::AskOpen, DaemonError> {
+                if !matches!(placement, layouts::TerminalPlacement::Tab) {
+                    return Err(InvalidRequest::new(
+                        "ask: an ask view opens in a background tab, not a split",
+                    )
+                    .into());
+                }
+                if ask.why.len() > lune_domain::projects::ASK_WHY_RAW_BYTES_MAX {
+                    return Err(InvalidRequest::new(format!(
+                        "ask.why: exceeds {} bytes",
+                        lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                    ))
+                    .into());
+                }
+                let caller = ask
+                    .caller
+                    .as_ref()
+                    .map(TerminalKey::of)
+                    .transpose()
+                    .map_err(|why| InvalidRequest::new(format!("ask.caller: {why}")))?;
+                Ok(layouts::AskOpen {
+                    caller,
+                    why: ask.why,
+                    keep: ask.keep,
+                })
+            })
+            .transpose()?;
         let layouts = self.layouts.clone();
         let opened = blocking(move || -> Result<_, DaemonError> {
             let opened = ask_layouts(&layouts, |answer| layouts::Command::OpenTerminal {
@@ -2420,6 +2451,7 @@ impl Daemon for Host {
                 placement,
                 opens,
                 name,
+                ask,
                 answer,
             })?;
             opened.map_err(|why| PreconditionFailed::new(why).into())
@@ -2428,6 +2460,77 @@ impl Daemon for Host {
         Ok(Response::new(OpenTerminalResponse {
             view: opened.view.get(),
             terminal: Some(opened.key.into()),
+        }))
+    }
+
+    async fn update_ask_view(
+        &self,
+        request: Request<UpdateAskViewRequest>,
+    ) -> Result<Response<UpdateAskViewResponse>, Status> {
+        let UpdateAskViewRequest {
+            on,
+            terminal,
+            action,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .update_ask_view(UpdateAskViewRequest {
+                    on: None,
+                    terminal,
+                    action,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let action = match action {
+            Some(api::update_ask_view_request::Action::StartTurn(start)) => {
+                if let Some(why) = &start.why
+                    && why.len() > lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                {
+                    return Err(InvalidRequest::new(format!(
+                        "action.start_turn.why: exceeds {} bytes",
+                        lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                    ))
+                    .into());
+                }
+                layouts::AskAction::StartTurn {
+                    keep: start.keep,
+                    why: start.why,
+                }
+            }
+            Some(api::update_ask_view_request::Action::PromptSent(())) => {
+                layouts::AskAction::PromptSent
+            }
+            Some(api::update_ask_view_request::Action::FinishTurn(finish)) => {
+                let outcome = lune_domain::projects::AskOutcome::of_api(finish.outcome)
+                    .map_err(InvalidRequest::new)?;
+                layouts::AskAction::FinishTurn(outcome)
+            }
+            Some(api::update_ask_view_request::Action::Close(())) => layouts::AskAction::Close,
+            None => return Err(InvalidRequest::new("action: missing ask action").into()),
+        };
+        let layouts = self.layouts.clone();
+        let updated = blocking(move || -> Result<_, DaemonError> {
+            let updated = ask_layouts(&layouts, |answer| layouts::Command::UpdateAskView {
+                key,
+                action,
+                answer,
+            })?;
+            updated.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        let (ask, closed, close_in_secs) = match updated {
+            layouts::AskUpdated::NotAnAsk => (None, false, None),
+            layouts::AskUpdated::Closed => (None, true, None),
+            layouts::AskUpdated::Closing { ask, close_in_secs } => {
+                (Some(ask.to_api()), false, Some(close_in_secs))
+            }
+            layouts::AskUpdated::Updated(ask) => (Some(ask.to_api()), false, None),
+        };
+        Ok(Response::new(UpdateAskViewResponse {
+            ask,
+            closed,
+            close_in_secs,
         }))
     }
 
@@ -2468,7 +2571,18 @@ impl Daemon for Host {
         }
         let (key, _) = terminal_named(terminal)?;
         let input = answers::SendInput::parse(pressed).map_err(InvalidRequest::new)?;
-        blocking(move || input.send(key)).await??;
+        let layouts = self.layouts.clone();
+        blocking(move || -> Result<(), DaemonError> {
+            input.send(key)?;
+            if layouts
+                .send(layouts::Command::NoteUserInput { key })
+                .is_err()
+            {
+                log::say("luned: layouts stopped before noting user input on terminal");
+            }
+            Ok(())
+        })
+        .await??;
         Ok(Response::new(()))
     }
 

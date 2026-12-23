@@ -9,6 +9,16 @@ use crate::agent::{Harness, LaunchOptions, PermissionMode};
 
 pub const LINE_BYTES_MAX: usize = 1024;
 
+pub const ASK_BY_BYTES_MAX: usize = 64;
+
+pub const ASK_WHY_BYTES_MAX: usize = 128;
+
+pub const ASK_WHY_RAW_BYTES_MAX: usize = 4096;
+
+const _: () = assert!(ASK_BY_BYTES_MAX >= 16);
+const _: () = assert!(ASK_WHY_BYTES_MAX >= 32);
+const _: () = assert!(ASK_WHY_RAW_BYTES_MAX >= ASK_WHY_BYTES_MAX);
+
 const SHIP_LOG_NAME: &str = "Ship log";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,6 +66,315 @@ impl Role {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AskOutcome {
+    Answered,
+    WaitingOnUser,
+    Failed,
+    Unanswered,
+}
+
+impl AskOutcome {
+    pub fn of_api(outcome: i32) -> Result<AskOutcome, String> {
+        use api::update_ask_view_request::Outcome;
+        match Outcome::try_from(outcome) {
+            Ok(Outcome::Answered) => Ok(AskOutcome::Answered),
+            Ok(Outcome::WaitingOnUser) => Ok(AskOutcome::WaitingOnUser),
+            Ok(Outcome::Failed) => Ok(AskOutcome::Failed),
+            Ok(Outcome::Unanswered) => Ok(AskOutcome::Unanswered),
+            Ok(Outcome::Unspecified) | Err(_) => {
+                Err(format!("an ask outcome {outcome} this lune does not know"))
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn to_api(self) -> api::update_ask_view_request::Outcome {
+        use api::update_ask_view_request::Outcome;
+        match self {
+            AskOutcome::Answered => Outcome::Answered,
+            AskOutcome::WaitingOnUser => Outcome::WaitingOnUser,
+            AskOutcome::Failed => Outcome::Failed,
+            AskOutcome::Unanswered => Outcome::Unanswered,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AskState {
+    Running { keep: bool },
+    Closing,
+    Kept,
+    WaitingOnUser { keep: bool },
+    Failed { keep: bool },
+    Unanswered { keep: bool },
+    TakenOver,
+}
+
+impl AskState {
+    #[must_use]
+    pub const fn keep(self) -> bool {
+        match self {
+            AskState::Running { keep }
+            | AskState::WaitingOnUser { keep }
+            | AskState::Failed { keep }
+            | AskState::Unanswered { keep } => keep,
+            AskState::Kept => true,
+            AskState::Closing | AskState::TakenOver => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_taken_over(self) -> bool {
+        matches!(self, AskState::TakenOver)
+    }
+
+    #[must_use]
+    pub const fn is_closing(self) -> bool {
+        matches!(self, AskState::Closing)
+    }
+
+    #[must_use]
+    pub const fn is_kept(self) -> bool {
+        matches!(self, AskState::Kept)
+    }
+
+    #[must_use]
+    pub const fn is_waiting_on_user(self) -> bool {
+        matches!(self, AskState::WaitingOnUser { .. })
+    }
+
+    #[must_use]
+    pub const fn on_user_takeover(self) -> AskState {
+        AskState::TakenOver
+    }
+
+    #[must_use]
+    pub const fn on_turn_started(self, keep: bool) -> AskState {
+        match self {
+            AskState::TakenOver => AskState::TakenOver,
+            other => AskState::Running {
+                keep: other.keep() || keep,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn on_turn_finished(self, outcome: AskOutcome) -> AskState {
+        if matches!(self, AskState::TakenOver) {
+            return AskState::TakenOver;
+        }
+        let keep = self.keep();
+        match (outcome, keep) {
+            (AskOutcome::Answered, false) => AskState::Closing,
+            (AskOutcome::Answered, true) => AskState::Kept,
+            (AskOutcome::WaitingOnUser, keep) => AskState::WaitingOnUser { keep },
+            (AskOutcome::Failed, keep) => AskState::Failed { keep },
+            (AskOutcome::Unanswered, keep) => AskState::Unanswered { keep },
+        }
+    }
+
+    #[must_use]
+    pub const fn to_api(self) -> (api::AskViewState, bool) {
+        match self {
+            AskState::Running { keep } => (api::AskViewState::Running, keep),
+            AskState::Closing => (api::AskViewState::Closing, false),
+            AskState::Kept => (api::AskViewState::Kept, true),
+            AskState::WaitingOnUser { keep } => (api::AskViewState::WaitingOnUser, keep),
+            AskState::Failed { keep } => (api::AskViewState::Failed, keep),
+            AskState::Unanswered { keep } => (api::AskViewState::Unanswered, keep),
+            AskState::TakenOver => (api::AskViewState::TakenOver, false),
+        }
+    }
+
+    pub fn of_api(state: i32, keep: bool) -> Result<AskState, String> {
+        match api::AskViewState::try_from(state) {
+            Ok(api::AskViewState::Running) => Ok(AskState::Running { keep }),
+            Ok(api::AskViewState::Closing) => {
+                if keep {
+                    return Err("a closing ask view cannot also be kept".to_owned());
+                }
+                Ok(AskState::Closing)
+            }
+            Ok(api::AskViewState::Kept) => {
+                if !keep {
+                    return Err("a kept ask view must carry keep".to_owned());
+                }
+                Ok(AskState::Kept)
+            }
+            Ok(api::AskViewState::WaitingOnUser) => Ok(AskState::WaitingOnUser { keep }),
+            Ok(api::AskViewState::Failed) => Ok(AskState::Failed { keep }),
+            Ok(api::AskViewState::Unanswered) => Ok(AskState::Unanswered { keep }),
+            Ok(api::AskViewState::TakenOver) => {
+                if keep {
+                    return Err("a taken-over ask view cannot also be kept".to_owned());
+                }
+                Ok(AskState::TakenOver)
+            }
+            Ok(api::AskViewState::Unspecified) | Err(_) => {
+                Err(format!("an ask view state {state} this lune does not know"))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskView {
+    opened_by: String,
+    why: String,
+    state: AskState,
+}
+
+impl AskView {
+    pub fn parse(opened_by: &str, why: &str, state: AskState) -> Result<AskView, String> {
+        let opened_by = parse_ask_text("ask opened_by", opened_by, ASK_BY_BYTES_MAX)?;
+        let why = parse_ask_text("ask why", why, ASK_WHY_BYTES_MAX)?;
+        assert_ne!(opened_by, "");
+        assert!(opened_by.len() <= ASK_BY_BYTES_MAX);
+        assert_ne!(why, "");
+        assert!(why.len() <= ASK_WHY_BYTES_MAX);
+        Ok(AskView {
+            opened_by,
+            why,
+            state,
+        })
+    }
+
+    #[must_use]
+    pub fn sanitize_field(raw: &str, max_bytes: usize, fallback: &str) -> String {
+        assert!(max_bytes >= fallback.len());
+        assert_ne!(fallback, "");
+        assert_eq!(fallback, fallback.trim());
+        assert!(!fallback.chars().any(char::is_control));
+        let first_line = raw
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let mut clean = String::with_capacity(max_bytes);
+        let mut pending_space = false;
+        let mut truncated = false;
+        for ch in first_line.chars() {
+            if ch.is_control() || ch.is_whitespace() {
+                if !clean.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            let space_bytes = usize::from(pending_space);
+            if clean
+                .len()
+                .saturating_add(space_bytes)
+                .saturating_add(ch.len_utf8())
+                > max_bytes
+            {
+                truncated = true;
+                break;
+            }
+            if pending_space {
+                clean.push(' ');
+                pending_space = false;
+            }
+            clean.push(ch);
+        }
+        let out = if clean.is_empty() {
+            fallback.to_owned()
+        } else if !truncated {
+            clean
+        } else {
+            let ellipsis = '…';
+            let budget = max_bytes.saturating_sub(ellipsis.len_utf8());
+            let mut end = 0;
+            for (idx, ch) in clean.char_indices() {
+                let next = idx + ch.len_utf8();
+                if next > budget {
+                    break;
+                }
+                end = next;
+            }
+            let mut shortened = clean[..end].trim_end().to_owned();
+            if shortened.is_empty() {
+                fallback.to_owned()
+            } else {
+                shortened.push(ellipsis);
+                shortened
+            }
+        };
+        assert_ne!(out, "");
+        assert_eq!(out, out.trim());
+        assert!(out.len() <= max_bytes);
+        assert!(!out.chars().any(char::is_control));
+        out
+    }
+
+    pub fn of_api(info: &api::AskViewInfo) -> Result<AskView, String> {
+        let state = AskState::of_api(info.state, info.keep)?;
+        AskView::parse(&info.opened_by, &info.why, state)
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> api::AskViewInfo {
+        let (state, keep) = self.state.to_api();
+        api::AskViewInfo {
+            opened_by: self.opened_by.clone(),
+            why: self.why.clone(),
+            state: state.into(),
+            keep,
+        }
+    }
+
+    #[must_use]
+    pub fn opened_by(&self) -> &str {
+        &self.opened_by
+    }
+
+    #[must_use]
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> AskState {
+        self.state
+    }
+
+    #[must_use]
+    pub fn with_state(&self, state: AskState) -> AskView {
+        AskView {
+            opened_by: self.opened_by.clone(),
+            why: self.why.clone(),
+            state,
+        }
+    }
+
+    #[must_use]
+    pub fn with_sanitized_why_and_state(&self, raw: &str, state: AskState) -> AskView {
+        let why = AskView::sanitize_field(raw, ASK_WHY_BYTES_MAX, &self.why);
+        assert_ne!(why, "");
+        assert!(why.len() <= ASK_WHY_BYTES_MAX);
+        assert!(!why.chars().any(char::is_control));
+        AskView {
+            opened_by: self.opened_by.clone(),
+            why,
+            state,
+        }
+    }
+}
+
+fn parse_ask_text(field: &str, text: &str, max_bytes: usize) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} is blank"));
+    }
+    if trimmed.len() > max_bytes {
+        return Err(format!("{field} exceeds {max_bytes} bytes"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("{field} holds a control character"));
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
     id: TerminalViewId,
@@ -63,6 +382,7 @@ pub struct Terminal {
     runs: Runs,
     name: Option<Name>,
     role: Option<Role>,
+    ask: Option<AskView>,
 }
 
 impl Terminal {
@@ -74,6 +394,7 @@ impl Terminal {
             runs,
             name: None,
             role: None,
+            ask: None,
         }
     }
 
@@ -114,6 +435,16 @@ impl Terminal {
     }
 
     #[must_use]
+    pub fn asked(self, ask: Option<AskView>) -> Terminal {
+        Terminal { ask, ..self }
+    }
+
+    #[must_use]
+    pub fn ask(&self) -> Option<&AskView> {
+        self.ask.as_ref()
+    }
+
+    #[must_use]
     pub fn folder(&self) -> &Dir {
         &self.folder
     }
@@ -134,6 +465,23 @@ impl Terminal {
 
     pub(super) fn set_role(&mut self, role: Option<Role>) {
         self.role = role;
+    }
+
+    pub(super) fn set_ask(&mut self, ask: Option<AskView>) {
+        self.ask = ask;
+    }
+
+    pub(super) fn check_ask_allowed(&self) -> Result<(), String> {
+        if self.ask.is_none() {
+            return Ok(());
+        }
+        if self.role.is_some() {
+            return Err("an orchestrator terminal cannot be an ask view".to_owned());
+        }
+        if self.is_ship_log() {
+            return Err("a ship's log cannot be an ask view".to_owned());
+        }
+        Ok(())
     }
 }
 

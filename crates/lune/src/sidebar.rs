@@ -19,7 +19,9 @@ use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowStatus};
 use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Role, Used, ViewId};
+use lune_domain::projects::{
+    self, Argv, AskState, AskView, Dir, Opens, ProjectId, Role, Used, ViewId,
+};
 use lune_domain::projects::{Arranged, CloseTarget, Grouped, ProjectName, WorktreeId};
 use lune_domain::review_watch::{WATCHED_PRS_MAX, WatchedReviewRow};
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
@@ -172,6 +174,12 @@ const HERE_MARK: &str = "▌";
 pub const STATUS_DOT: &str = "●";
 
 pub const ENDED: &str = "ended";
+pub const ASK_KEPT: &str = "kept";
+pub const ASK_WAITING: &str = "waiting";
+pub const ASK_CLOSING: &str = "closing";
+pub const ASK_FAILED: &str = "failed";
+pub const ASK_UNANSWERED: &str = "unanswered";
+pub const ASK_RUNNING: &str = "ask";
 const NEW: &str = "•";
 const UNFOLDED: &str = "▾";
 const FOLDED: &str = "▸";
@@ -1485,6 +1493,7 @@ enum Row {
         label: String,
         hits: Vec<usize>,
         orchestrator: Option<OrchestratorTerminal>,
+        ask: Option<AskView>,
     },
     Sleeping {
         machine: Machine,
@@ -1891,11 +1900,56 @@ impl Row {
         }
     }
 
+    fn ask_aside(&self) -> Option<(&'static str, Style)> {
+        let Row::View {
+            marked,
+            ask: Some(ask),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if ask.state().is_taken_over() {
+            return None;
+        }
+        if marked
+            .as_ref()
+            .is_some_and(|marked| marked.mark == Mark::Waiting)
+        {
+            return Some((
+                ASK_WAITING,
+                Style::new().fg(WAITING).add_modifier(Modifier::BOLD),
+            ));
+        }
+        match ask.state() {
+            AskState::Kept | AskState::Running { keep: true } => {
+                Some((ASK_KEPT, Style::new().fg(ACCENT)))
+            }
+            AskState::Closing => Some((ASK_CLOSING, Look::Done.age())),
+            AskState::WaitingOnUser { .. } => Some((
+                ASK_WAITING,
+                Style::new().fg(WAITING).add_modifier(Modifier::BOLD),
+            )),
+            AskState::Failed { .. } => Some((ASK_FAILED, Style::new().fg(ERROR))),
+            AskState::Unanswered { .. } => Some((ASK_UNANSWERED, Style::new().fg(TAG))),
+            AskState::Running { keep: false } => Some((ASK_RUNNING, Style::new().fg(SECONDARY))),
+            AskState::TakenOver => unreachable!("taken-over ask views return early"),
+        }
+    }
+
     fn aside(&self, now: SystemTime) -> Option<String> {
         if self.ended_orchestrator().is_some() {
             return Some(ENDED.to_owned());
         }
+        if let Some((tag, _)) = self.ask_aside() {
+            return Some(tag.to_owned());
+        }
         self.since().map(|since| age(since, now))
+    }
+
+    fn aside_style(&self, look: Look) -> Style {
+        self.ask_aside()
+            .map_or_else(|| look.age(), |(_, style)| style)
     }
 
     fn since(&self) -> Option<SystemTime> {
@@ -2169,6 +2223,7 @@ impl KnownTerminal {
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
         let orchestrator = terminal.orchestrator;
+        let ask = terminal.ask.clone();
         match &terminal.found {
             rows::Found::Running {
                 key,
@@ -2188,6 +2243,7 @@ impl KnownTerminal {
                 told: told.clone(),
                 ended: false,
                 orchestrator,
+                ask,
             })),
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2202,6 +2258,7 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: true,
                 orchestrator,
+                ask,
             })),
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2213,6 +2270,7 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: false,
                 orchestrator,
+                ask,
             })),
             rows::Found::Sleeping {
                 harness,
@@ -2328,6 +2386,7 @@ struct FoundTerminal {
     told: Told,
     ended: bool,
     orchestrator: Option<OrchestratorTerminal>,
+    ask: Option<AskView>,
 }
 
 impl Known {
@@ -6322,10 +6381,7 @@ impl SidebarState {
                         mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                         new: dotted(*unread, marked.as_ref()),
                         label: label.clone(),
-                        age: marked
-                            .as_ref()
-                            .and_then(|marked| marked.since)
-                            .map(|since| age(since, wall)),
+                        age: row.aside(wall),
                     });
                 }
                 Row::Sleeping {
@@ -8060,7 +8116,7 @@ impl SidebarState {
                                 since: None,
                             })
                         } else {
-                            marked
+                            apply_ask_mark(marked, terminal.ask.as_ref())
                         };
                         let label = match terminal.orchestrator {
                             Some(orchestrator) => orchestrator_label(orchestrator.role).to_owned(),
@@ -8234,6 +8290,7 @@ impl SidebarState {
                                 label,
                                 hits: hits.unwrap_or_default(),
                                 orchestrator: Some(orchestrator),
+                                ask: terminal.ask.clone(),
                             };
                             Some(BuiltPinned { row, found, here })
                         }
@@ -8393,6 +8450,7 @@ impl SidebarState {
                                         label,
                                         hits: hits.unwrap_or_default(),
                                         orchestrator: None,
+                                        ask: terminal.ask.clone(),
                                     };
                                     shown.push((row, found));
                                 }
@@ -14092,7 +14150,47 @@ fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
 fn standing_label(view: &FoundTerminal) -> String {
     match &view.name {
         Some(name) => name.as_str().to_owned(),
-        None => cwd_label(&view.cwd),
+        None => view
+            .ask
+            .as_ref()
+            .map_or_else(|| cwd_label(&view.cwd), |ask| ask.why().to_owned()),
+    }
+}
+
+fn apply_ask_mark(marked: Option<Marked>, ask: Option<&AskView>) -> Option<Marked> {
+    let Some(ask) = ask else {
+        return marked;
+    };
+    let since = marked.as_ref().and_then(|marked| marked.since);
+    let current = marked.as_ref().map(|marked| &marked.mark);
+    match ask.state() {
+        AskState::WaitingOnUser { .. } if !matches!(current, Some(Mark::Busy)) => Some(Marked {
+            mark: Mark::Waiting,
+            since,
+        }),
+        AskState::Closing
+            if matches!(
+                current,
+                None | Some(Mark::Idle | Mark::Ended | Mark::Unreported | Mark::Finished)
+            ) =>
+        {
+            Some(Marked {
+                mark: Mark::Finished,
+                since,
+            })
+        }
+        AskState::Failed { .. }
+            if matches!(
+                current,
+                None | Some(Mark::Idle | Mark::Ended | Mark::Unreported)
+            ) =>
+        {
+            Some(Marked {
+                mark: Mark::Error,
+                since,
+            })
+        }
+        _ => marked,
     }
 }
 
@@ -14945,7 +15043,7 @@ fn row_lines(
             let gap = width.saturating_sub(LABEL + wide + age.width() + 1);
             spans.extend(shown);
             spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(age, look.age()));
+            spans.push(Span::styled(age, row.aside_style(look)));
             RowLines {
                 lines: vec![Line::from(spans)],
                 numbers: Vec::new(),
@@ -15828,6 +15926,7 @@ mod tests {
             told: Told::of(view.shell.as_ref()),
             ended: view.held,
             orchestrator: None,
+            ask: None,
         }
     }
 
@@ -16148,6 +16247,7 @@ mod tests {
                     role: None,
                     orchestrator: None,
                     ship_log: Some(false),
+                    ask: None,
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {
@@ -32510,6 +32610,7 @@ mod tests {
                 label: SHOWN_NAME.to_owned(),
                 hits: Vec::new(),
                 orchestrator: None,
+                ask: None,
             };
             let [narrow, wide] = NARROW_AND_WIDE.map(|width| drawn_row(&row, width));
             for lines in [&narrow, &wide] {
@@ -34033,6 +34134,7 @@ mod tests {
                 label: SHOWN_NAME.to_owned(),
                 hits: Vec::new(),
                 orchestrator: None,
+                ask: None,
             };
             let lines = drawn_row(&row, 32);
             assert_eq!(render_colourless(&lines[0], 32), expected, "{mark:?}");
@@ -34064,5 +34166,104 @@ mod tests {
             flow_glyphs.insert(got);
         }
         assert_eq!(flow_glyphs.len(), 6);
+    }
+
+    #[test]
+    fn sidebar_marks_ask_views_by_state_and_distinguishes_kept_from_waiting() {
+        let wall = test_wall();
+        let make_row = |state: AskState, mark: Option<Mark>| {
+            let ask = AskView::parse("lune orchestrator", "check pricing", state).unwrap();
+            let marked = apply_ask_mark(
+                mark.map(|mark| Marked {
+                    mark,
+                    since: Some(wall - Duration::from_secs(120)),
+                }),
+                Some(&ask),
+            );
+            Row::View {
+                machine: Machine::Local,
+                place: view_place("lune", 7, 0, 1),
+                view_id: ViewId::of(1).unwrap(),
+                here: false,
+                unread: false,
+                marked,
+                icon: Some(icons::harness(lune_domain::agent::Harness::ClaudeCode)),
+                label: ask.why().to_owned(),
+                hits: Vec::new(),
+                orchestrator: None,
+                ask: Some(ask),
+            }
+        };
+
+        let render = |row: &Row| {
+            let built = row_lines(row, 40, SpinnerFrame::F3, wall, None);
+            texts(&built.lines).remove(0)
+        };
+
+        let kept = make_row(AskState::Kept, Some(Mark::Idle));
+        assert!(!kept.needs_you());
+        assert_eq!(kept.aside(wall).as_deref(), Some(ASK_KEPT));
+        let kept_drawn = render(&kept);
+        assert!(kept_drawn.contains(ASK_KEPT), "{kept_drawn}");
+
+        let waiting = make_row(AskState::WaitingOnUser { keep: false }, Some(Mark::Idle));
+        assert!(waiting.needs_you());
+        assert_eq!(waiting.aside(wall).as_deref(), Some(ASK_WAITING));
+        let waiting_drawn = render(&waiting);
+        assert!(waiting_drawn.contains(ASK_WAITING), "{waiting_drawn}");
+        assert!(
+            waiting_drawn.contains(indicators::WAITING_GLYPH),
+            "{waiting_drawn}"
+        );
+
+        let kept_but_blocked = make_row(AskState::Kept, Some(Mark::Waiting));
+        assert!(kept_but_blocked.needs_you());
+        assert_eq!(kept_but_blocked.aside(wall).as_deref(), Some(ASK_WAITING));
+
+        let closing = make_row(AskState::Closing, Some(Mark::Idle));
+        assert!(!closing.needs_you());
+        assert_eq!(closing.aside(wall).as_deref(), Some(ASK_CLOSING));
+        let closing_drawn = render(&closing);
+        assert!(
+            closing_drawn.contains(indicators::DONE_GLYPH),
+            "{closing_drawn}"
+        );
+
+        let failed = make_row(AskState::Failed { keep: false }, Some(Mark::Idle));
+        assert!(!failed.needs_you());
+        assert_eq!(failed.aside(wall).as_deref(), Some(ASK_FAILED));
+        let failed_drawn = render(&failed);
+        assert!(
+            failed_drawn.contains(indicators::FAILED_GLYPH),
+            "{failed_drawn}"
+        );
+
+        let unanswered = make_row(AskState::Unanswered { keep: false }, Some(Mark::Busy));
+        assert!(!unanswered.needs_you());
+        assert_eq!(unanswered.aside(wall).as_deref(), Some(ASK_UNANSWERED));
+
+        let taken_over = make_row(AskState::TakenOver, Some(Mark::Idle));
+        assert!(!taken_over.needs_you());
+        assert_eq!(taken_over.aside(wall).as_deref(), Some("2m"));
+
+        let taken_over_waiting = make_row(AskState::TakenOver, Some(Mark::Waiting));
+        assert!(taken_over_waiting.needs_you());
+        assert_eq!(taken_over_waiting.aside(wall).as_deref(), Some("2m"));
+
+        let fallback = FoundTerminal {
+            id: ViewId::of(1).unwrap(),
+            key: TerminalKey::of(&key_in(1, 1)).unwrap(),
+            name: None,
+            cwd: Dir::parse("/w/lune").unwrap(),
+            command: None,
+            topic: None,
+            told: Told::Unhooked,
+            ended: false,
+            orchestrator: None,
+            ask: Some(
+                AskView::parse("lune orchestrator", "check pricing", AskState::Kept).unwrap(),
+            ),
+        };
+        assert_eq!(standing_label(&fallback), "check pricing");
     }
 }
