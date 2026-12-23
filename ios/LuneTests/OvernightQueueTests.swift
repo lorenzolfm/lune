@@ -147,3 +147,192 @@ struct OvernightQueueTests {
         }
     }
 }
+
+@MainActor
+struct OvernightQueueCoordinatorTests {
+    private let limits = OvernightQueueLimits(
+        from: "20:00", until: "08:00", freeGib: 20, perBuildGib: 20, minPercent: 10)
+
+    private func queue(_ states: [OvernightOrderState]) -> OvernightQueue {
+        let orders = states.enumerated().map { index, state in
+            OvernightOrder(
+                issueUrl: "https://github.com/o/r/issues/\(index + 1)", repository: "o/r",
+                issueNumber: UInt32(index + 1), night: "2026-06-01", state: state)
+        }
+        return OvernightQueue(orders: orders, admission: .open(limits: limits), notices: [])
+    }
+
+    @Test func onlyAVisibleActiveScreenWithReachedMachinesLoads() {
+        #expect(
+            OvernightQueueRefresh(visible: true, active: true, reached: ["nixos"])
+                == .load(["nixos"]))
+        #expect(
+            OvernightQueueRefresh(visible: true, active: true, reached: ["nixos", "mac"])
+                == .load(["nixos", "mac"]))
+        #expect(OvernightQueueRefresh(visible: false, active: true, reached: ["nixos"]) == .idle)
+        #expect(OvernightQueueRefresh(visible: true, active: false, reached: ["nixos"]) == .idle)
+        #expect(OvernightQueueRefresh(visible: false, active: false, reached: ["nixos"]) == .idle)
+        #expect(OvernightQueueRefresh(visible: true, active: true, reached: []) == .idle)
+    }
+
+    @Test func loadAllCoalescesConcurrentReloads() async {
+        let coordinator = OvernightQueueCoordinator()
+        let fetcher = FakeOvernightQueueFetcher()
+        let announcements = AnnouncementBus(deliver: { _ in })
+        let firstQueue = queue([.queued])
+        let secondQueue = queue([.queued, .left(why: "needs review")])
+
+        let inFlight = Task {
+            await coordinator.loadAll(
+                on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        }
+        await waitUntil {
+            fetcher.pendingCount(for: "nixos") == 1 && coordinator.loading == ["nixos"]
+        }
+
+        await coordinator.loadAll(
+            on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        await coordinator.loadAll(
+            on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        fetcher.resume("nixos", with: .success(firstQueue))
+        await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
+        fetcher.resume("nixos", with: .success(secondQueue))
+        await inFlight.value
+
+        #expect(fetcher.callCount(for: "nixos") == 2)
+        #expect(coordinator.queues["nixos"] == secondQueue)
+        #expect(coordinator.loading.isEmpty)
+    }
+
+    @Test func cancelledLoadCleansUpLoadingStateAndAllowsFollowUpReload() async {
+        let coordinator = OvernightQueueCoordinator()
+        let fetcher = FakeOvernightQueueFetcher()
+        let announcements = AnnouncementBus(deliver: { _ in })
+        let initialQueue = queue([.queued])
+        let staleQueue = queue([.left(why: "stale")])
+        let freshQueue = queue([.starting])
+
+        await loadSingle(
+            coordinator, fetcher: fetcher, announcements: announcements,
+            result: .success(initialQueue))
+        #expect(coordinator.queues["nixos"] == initialQueue)
+
+        let cancelledSuccess = Task {
+            await coordinator.loadAll(
+                on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        }
+        await waitUntil {
+            fetcher.pendingCount(for: "nixos") == 1 && coordinator.loading == ["nixos"]
+        }
+        cancelledSuccess.cancel()
+        fetcher.resume("nixos", with: .success(staleQueue))
+        await cancelledSuccess.value
+        #expect(coordinator.loading.isEmpty)
+        #expect(coordinator.queues["nixos"] == initialQueue)
+        #expect(coordinator.errors["nixos"] == nil)
+
+        let cancelledFailure = Task {
+            await coordinator.loadAll(
+                on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        }
+        await waitUntil {
+            fetcher.pendingCount(for: "nixos") == 1 && coordinator.loading == ["nixos"]
+        }
+        cancelledFailure.cancel()
+        fetcher.resume("nixos", with: .failure(FakeOvernightError.disconnected))
+        await cancelledFailure.value
+        #expect(coordinator.loading.isEmpty)
+        #expect(coordinator.queues["nixos"] == initialQueue)
+        #expect(coordinator.errors["nixos"] == nil)
+
+        await loadSingle(
+            coordinator, fetcher: fetcher, announcements: announcements,
+            result: .success(freshQueue))
+        #expect(coordinator.loading.isEmpty)
+        #expect(coordinator.queues["nixos"] == freshQueue)
+        #expect(coordinator.errors["nixos"] == nil)
+    }
+
+    @Test func aReloadAskedOfACancelledLoadStillRuns() async {
+        let coordinator = OvernightQueueCoordinator()
+        let fetcher = FakeOvernightQueueFetcher()
+        let announcements = AnnouncementBus(deliver: { _ in })
+        let staleQueue = queue([.left(why: "stale")])
+        let freshQueue = queue([.starting])
+
+        let left = Task {
+            await coordinator.loadAll(
+                on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        }
+        await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
+        left.cancel()
+        await coordinator.loadAll(
+            on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        fetcher.resume("nixos", with: .success(staleQueue))
+        await left.value
+        #expect(coordinator.queues["nixos"] == nil)
+
+        await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
+        fetcher.resume("nixos", with: .success(freshQueue))
+        await waitUntil { coordinator.loading.isEmpty }
+        #expect(fetcher.callCount(for: "nixos") == 2)
+        #expect(coordinator.queues["nixos"] == freshQueue)
+        #expect(coordinator.errors["nixos"] == nil)
+    }
+
+    private func loadSingle(
+        _ coordinator: OvernightQueueCoordinator,
+        fetcher: FakeOvernightQueueFetcher,
+        announcements: AnnouncementBus,
+        result: Result<OvernightQueue?, Error>
+    ) async {
+        let task = Task {
+            await coordinator.loadAll(
+                on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
+        }
+        await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
+        fetcher.resume("nixos", with: result)
+        await task.value
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<100 where !condition() {
+            await Task.yield()
+        }
+        #expect(condition())
+    }
+}
+
+private enum FakeOvernightError: Error {
+    case disconnected
+}
+
+private final class FakeOvernightQueueFetcher: OvernightQueueFetching {
+    private var calls: [String: Int] = [:]
+    private var pending: [String: [CheckedContinuation<OvernightQueue?, Error>]] = [:]
+
+    func overnightQueue(on machine: String) async throws -> OvernightQueue? {
+        calls[machine, default: 0] += 1
+        return try await withCheckedThrowingContinuation { continuation in
+            pending[machine, default: []].append(continuation)
+        }
+    }
+
+    func callCount(for machine: String) -> Int {
+        calls[machine, default: 0]
+    }
+
+    func pendingCount(for machine: String) -> Int {
+        pending[machine]?.count ?? 0
+    }
+
+    func resume(_ machine: String, with result: Result<OvernightQueue?, Error>) {
+        guard var list = pending[machine], !list.isEmpty else {
+            Issue.record("expected a pending overnight fetch for \(machine)")
+            return
+        }
+        let next = list.removeFirst()
+        pending[machine] = list
+        next.resume(with: result)
+    }
+}

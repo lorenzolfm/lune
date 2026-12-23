@@ -28,10 +28,24 @@ extension FlowState {
     }
 }
 
+enum OvernightQueueRefresh: Equatable {
+    case idle
+    case load([String])
+
+    init(visible: Bool, active: Bool, reached: [String]) {
+        guard visible, active, !reached.isEmpty else {
+            self = .idle
+            return
+        }
+        self = .load(reached)
+    }
+}
+
 struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
+    @Environment(\.scenePhase) private var scenePhase
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var overnightCoordinator = OvernightQueueCoordinator()
     @State private var confirmation: DestructiveConfirmation?
@@ -171,8 +185,7 @@ struct FlowsView: View {
                             await overnightCoordinator.load(
                                 on: machine,
                                 in: luned,
-                                announcements: announcements,
-                                force: true
+                                announcements: announcements
                             )
                         }
                     }
@@ -180,13 +193,14 @@ struct FlowsView: View {
             }
             .refreshable {
                 await luned.refresh()
-                await loadOvernightQueues()
+                await loadOvernightQueues(on: reachedMachines)
             }
         }
         .onAppear { overnightCoordinator.isVisible = true }
         .onDisappear { overnightCoordinator.isVisible = false }
-        .task(id: reachedMachines) {
-            await loadOvernightQueues()
+        .task(id: overnightRefresh) { [overnightRefresh] in
+            guard case .load(let machines) = overnightRefresh else { return }
+            await loadOvernightQueues(on: machines)
         }
         .onChange(of: knownMachines) {
             overnightCoordinator.pruneRemoved(keeping: knownMachines)
@@ -217,9 +231,17 @@ struct FlowsView: View {
         model.machines.filter(\.reached.isReached).map(\.name)
     }
 
-    private func loadOvernightQueues() async {
+    private var overnightRefresh: OvernightQueueRefresh {
+        OvernightQueueRefresh(
+            visible: overnightCoordinator.isVisible,
+            active: scenePhase == .active,
+            reached: reachedMachines
+        )
+    }
+
+    private func loadOvernightQueues(on machines: [String]) async {
         await overnightCoordinator.loadAll(
-            on: reachedMachines,
+            on: machines,
             keeping: knownMachines,
             in: luned,
             announcements: announcements
