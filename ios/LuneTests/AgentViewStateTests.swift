@@ -116,4 +116,60 @@ struct AgentViewStateTests {
         #expect(!exited.showsWaitingContent)
         #expect(exited.staleFooter == nil)
     }
+
+    @Test func offlineAvailabilityDisablesReplyActionsWhileOutboxPreservesDraftEdits() {
+        let agent = sampleAgent(machine: "vps")
+        let lost = machineState(reached: .unreached(why: Explained("offline"), since: nil))
+        let offline = AgentAvailability(agent: agent, machine: lost)
+        let answering = false
+
+        #expect(offline.showsWaitingContent)
+        #expect(!offline.canInteract)
+        #expect(!(offline.canInteract && !answering))
+
+        let outbox = Outbox()
+        #expect(!outbox.locked)
+        #expect(!outbox.ready)
+
+        outbox.typed = "draft reply"
+        #expect(outbox.typed == "draft reply")
+        #expect(outbox.ready)
+
+        outbox.typed = "edited offline reply"
+        #expect(outbox.typed == "edited offline reply")
+        #expect(!outbox.locked)
+        #expect(outbox.ready)
+    }
+
+    @Test func voiceDictationClearsNoticeWhileOffline() async {
+        let agent = sampleAgent(machine: "vps")
+        let lost = machineState(reached: .unreached(why: Explained("offline"), since: nil))
+        let offline = AgentAvailability(agent: agent, machine: lost)
+        let expectedNotice = DictationNotice(
+            message: "Speech recognition is turned off. Enable it in Settings or type your reply.",
+            opensSettings: true
+        )
+        let dictation = VoiceDictation(
+            requestSpeech: { expectedNotice },
+            requestMicrophone: { false }
+        )
+        let outbox = Outbox()
+
+        #expect(offline.showsWaitingContent)
+        #expect(!offline.canInteract)
+
+        dictation.toggle(into: outbox)
+        for _ in 0..<200 {
+            if dictation.notice != nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        #expect(!dictation.isActive)
+        #expect(dictation.notice == expectedNotice)
+
+        dictation.clearNotice()
+        #expect(dictation.notice == nil)
+    }
 }

@@ -104,7 +104,6 @@ struct AgentView: View {
                         dictation.toggle(into: outbox)
                     }
                 )
-                .disabled(!availability.canInteract)
             }
         }
         .onAppear {
