@@ -39,10 +39,6 @@ enum OvernightQueueRefresh: Equatable {
         }
         self = .load(reached)
     }
-
-    var shouldLoad: Bool {
-        if case .load = self { true } else { false }
-    }
 }
 
 struct FlowsView: View {
@@ -187,8 +183,7 @@ struct FlowsView: View {
                             await overnightCoordinator.load(
                                 on: machine,
                                 in: luned,
-                                announcements: announcements,
-                                force: true
+                                announcements: announcements
                             )
                         }
                     }
@@ -196,14 +191,14 @@ struct FlowsView: View {
             }
             .refreshable {
                 await luned.refresh()
-                await loadOvernightQueues()
+                await loadOvernightQueues(on: reachedMachines)
             }
         }
         .onAppear { overnightCoordinator.isVisible = true }
         .onDisappear { overnightCoordinator.isVisible = false }
-        .task(id: overnightRefresh) {
-            guard overnightRefresh.shouldLoad else { return }
-            await loadOvernightQueues(force: true)
+        .task(id: overnightRefresh) { [overnightRefresh] in
+            guard case .load(let machines) = overnightRefresh else { return }
+            await loadOvernightQueues(on: machines)
         }
         .onChange(of: knownMachines) {
             overnightCoordinator.pruneRemoved(keeping: knownMachines)
@@ -242,13 +237,12 @@ struct FlowsView: View {
         )
     }
 
-    private func loadOvernightQueues(force: Bool = false) async {
+    private func loadOvernightQueues(on machines: [String]) async {
         await overnightCoordinator.loadAll(
-            on: reachedMachines,
+            on: machines,
             keeping: knownMachines,
             in: luned,
-            announcements: announcements,
-            force: force
+            announcements: announcements
         )
     }
 }
