@@ -72,6 +72,8 @@ const FLOW_SWEEP: Duration = Duration::from_secs(2);
 
 const LAND_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
+const SELECTOR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
 const LAND_STREAMED_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 const GITHUB_WATCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -135,6 +137,7 @@ const _: () = assert!(WORKER_DRAIN_MAX > 0);
 const _: () = assert!(EFFECTS_DISPATCH_MAX > 0);
 const _: () = assert!(FLOW_SWEEP.as_secs() > 0);
 const _: () = assert!(LAND_POLL_INTERVAL.as_secs() >= FLOW_SWEEP.as_secs());
+const _: () = assert!(SELECTOR_CHECK_INTERVAL.as_secs() >= FLOW_SWEEP.as_secs());
 const _: () = assert!(GITHUB_WATCH_INTERVAL.as_secs() > LAND_POLL_INTERVAL.as_secs());
 const _: () =
     assert!(LAND_POLL_INTERVAL.as_secs() * PR_UNKNOWN_SNAPSHOTS_MIN as u64 <= PR_INDEX_SECS_MAX);
@@ -804,6 +807,7 @@ impl Actor {
             selector_check_in_flight: BTreeMap::new(),
             network_retry_in_flight: Tracked::default(),
             last_pr_poll: BTreeMap::new(),
+            last_selector_check: BTreeMap::new(),
             github_waits: Tracked::default(),
             watched_pulls: Arc::new(Mutex::new(Vec::new())),
             limit_resumes_tried: BTreeMap::new(),
@@ -824,6 +828,10 @@ impl Actor {
             mux_probe_override: None,
             #[cfg(test)]
             summaries_built_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            session_file_reads: std::cell::Cell::new(0),
+            #[cfg(test)]
+            selector_check_dispatches: std::cell::Cell::new(0),
         }
     }
 }
@@ -995,6 +1003,7 @@ struct Actor {
     selector_check_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     network_retry_in_flight: Tracked<BTreeMap<WorktreeId, NonZeroU64>>,
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
+    last_selector_check: BTreeMap<WorktreeId, Instant>,
     github_waits: Tracked<BTreeMap<WorktreeId, PendingGitHubRetry>>,
     watched_pulls: Arc<Mutex<Vec<(PullPage, bool)>>>,
     limit_resumes_tried: BTreeMap<WorktreeId, Instant>,
@@ -1015,6 +1024,10 @@ struct Actor {
     mux_probe_override: Option<Result<(), String>>,
     #[cfg(test)]
     summaries_built_count: std::cell::Cell<usize>,
+    #[cfg(test)]
+    session_file_reads: std::cell::Cell<usize>,
+    #[cfg(test)]
+    selector_check_dispatches: std::cell::Cell<usize>,
 }
 
 enum MuxProbe {
@@ -1582,6 +1595,7 @@ impl Actor {
         self.pr_poll_in_flight.remove(&worktree);
         self.trust_check_in_flight.remove(&worktree);
         self.selector_check_in_flight.remove(&worktree);
+        self.last_selector_check.remove(&worktree);
         self.github_waits.change().remove(&worktree);
         minted
     }
@@ -1893,6 +1907,7 @@ impl Actor {
         self.last_pr_poll.remove(&worktree);
         self.pr_poll_in_flight.remove(&worktree);
         self.selector_check_in_flight.remove(&worktree);
+        self.last_selector_check.remove(&worktree);
         self.network_retry_in_flight.change().remove(&worktree);
         self.github_waits.change().remove(&worktree);
         self.last_push_generation.remove(&worktree);
@@ -3132,6 +3147,8 @@ impl Actor {
                     .retain(|id, _| worktrees.holds(*id));
                 self.selector_check_in_flight
                     .retain(|id, _| worktrees.holds(*id));
+                self.last_selector_check
+                    .retain(|id, _| worktrees.holds(*id));
                 self.network_retry_in_flight
                     .change()
                     .retain(|id, _| worktrees.holds(*id));
@@ -3778,6 +3795,9 @@ impl Actor {
             }
             if self.registry.awaits_turn_behind_another(worktree, now_secs) {
                 if !self.selector_check_in_flight.contains_key(&worktree)
+                    && self.last_selector_check.get(&worktree).is_none_or(|at| {
+                        now.saturating_duration_since(*at) >= SELECTOR_CHECK_INTERVAL
+                    })
                     && let Ok(dir) = self.worktree_dir(worktree)
                 {
                     due_selector_checks.push((worktree, dir));
@@ -3813,7 +3833,7 @@ impl Actor {
         for (worktree, view, harness) in due_trust_checks {
             self.dispatch_trust_check(worktree, view, harness, worker_tx);
         }
-        self.dispatch_selector_checks(due_selector_checks, worker_tx);
+        self.dispatch_selector_checks(due_selector_checks, now, worker_tx);
         self.dispatch_due_pr_polls(&due_polls, worker_tx);
         for (worktree, pr, max_age) in due_land_after {
             self.dispatch_land_after_check(worktree, pr, worker_tx, Some(max_age));
@@ -3904,9 +3924,25 @@ impl Actor {
     }
 
     fn read_session_file_for(&mut self, worktree: WorktreeId) {
+        if !self.session_files.contains_key(&worktree) {
+            return;
+        }
+        let Some(run) = self.registry.get(worktree) else {
+            return;
+        };
+        if self.delivered_sessions.contains_key(&worktree) || run.resume_session().is_some() {
+            self.session_files.remove(&worktree);
+            return;
+        }
+        let Some(view) = run.active_view() else {
+            return;
+        };
         let Some(path) = self.session_files.get(&worktree).cloned() else {
             return;
         };
+        #[cfg(test)]
+        self.session_file_reads
+            .set(self.session_file_reads.get() + 1);
         let session_id = match store::read_session_out(&path) {
             Ok(Some(id)) => id,
             Ok(None) => return,
@@ -3916,18 +3952,7 @@ impl Actor {
                 return;
             }
         };
-        let Some(view) = self.registry.get(worktree).and_then(FlowRun::active_view) else {
-            return;
-        };
-        if self
-            .registry
-            .get(worktree)
-            .and_then(FlowRun::resume_session)
-            == Some(&session_id)
-            || self.delivered_sessions.get(&worktree) == Some(&session_id)
-        {
-            return;
-        }
+        self.session_files.remove(&worktree);
         self.delivered_sessions.insert(worktree, session_id.clone());
         let effects = self.registry.change().handle(
             worktree,
@@ -4779,6 +4804,7 @@ impl Actor {
     fn dispatch_selector_checks(
         &mut self,
         due: Vec<(WorktreeId, Dir)>,
+        now: Instant,
         worker_tx: &SyncSender<WorkerDone>,
     ) {
         if due.is_empty() {
@@ -4794,7 +4820,8 @@ impl Actor {
             let generation = self.current_generation(worktree);
             let previous = self.selector_check_in_flight.insert(worktree, generation);
             assert!(previous.is_none());
-            dispatched.push(worktree);
+            let previous_check = self.last_selector_check.insert(worktree, now);
+            dispatched.push((worktree, previous_check));
             tasks.push((worktree, generation, dir));
         }
         let tx = worker_tx.clone();
@@ -4820,9 +4847,21 @@ impl Actor {
             });
         if let Err(error) = spawned {
             log::say(&format!("could not spawn selector check worker: {error}"));
-            for worktree in dispatched {
+            for (worktree, previous_check) in dispatched {
                 self.selector_check_in_flight.remove(&worktree);
+                match previous_check {
+                    Some(previous) => {
+                        self.last_selector_check.insert(worktree, previous);
+                    }
+                    None => {
+                        self.last_selector_check.remove(&worktree);
+                    }
+                }
             }
+        } else {
+            #[cfg(test)]
+            self.selector_check_dispatches
+                .set(self.selector_check_dispatches.get() + 1);
         }
     }
 
@@ -12629,5 +12668,366 @@ mod tests {
         drop(done);
         h.actor.pr_poll_in_flight.remove(&wt(1));
         assert_eq!(h.actor.workers_active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn sweep_steady_state_benchmark_prunes_sessions_and_throttles_selectors() {
+        let active_count = 64u64;
+        let queued_count = 32u64;
+        let sweeps = 30u64;
+        let leader = active_count + 1;
+        let total = leader + queued_count;
+
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let dir_str = h.dir();
+        let dirs: BTreeMap<WorktreeId, String> =
+            (1..=total).map(|id| (wt(id), dir_str.clone())).collect();
+        h.known(dirs, revision(1));
+        h.actor
+            .registry
+            .change()
+            .set_slots(FlowSlots::of(128, 128).unwrap());
+
+        let t0 = unix_now_secs();
+        let session_dir = tempfile::tempdir().unwrap();
+        for id in 1..=active_count {
+            let _ = h
+                .actor
+                .registry
+                .change()
+                .start_at(
+                    wt(id),
+                    spec.clone(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::Implement {
+                        prompt: "build it".to_owned(),
+                        pr: lune_domain::flows::PrOpening::Ready,
+                    },
+                    t0 + id,
+                )
+                .unwrap();
+            let view = ViewId::new(lune_domain::projects::Id::of(id).unwrap());
+            let _ =
+                h.actor
+                    .registry
+                    .change()
+                    .handle(wt(id), FlowEvent::ViewOpened { view }, t0 + id);
+            let session_path = session_dir.path().join(format!("session-{id}.id"));
+            fs::write(&session_path, format!("sess-{id}\n")).unwrap();
+            h.actor.session_files.insert(wt(id), session_path);
+            h.actor.read_session_file_for(wt(id));
+            assert_eq!(
+                h.actor
+                    .registry
+                    .get(wt(id))
+                    .and_then(FlowRun::resume_session)
+                    .map(SessionId::as_str),
+                Some(format!("sess-{id}").as_str())
+            );
+        }
+
+        let oid = |ch: char| GitOid::parse(&ch.to_string().repeat(40)).unwrap();
+        for id in leader..=total {
+            let _ = h
+                .actor
+                .registry
+                .change()
+                .start_at(
+                    wt(id),
+                    spec.clone(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    t0 + id,
+                )
+                .unwrap();
+            let _ = h.actor.registry.change().handle(
+                wt(id),
+                FlowEvent::PushFinished {
+                    result: Ok(pushed(oid('a'))),
+                    now_secs: t0 + id,
+                },
+                t0 + id,
+            );
+        }
+        assert!(
+            !h.actor
+                .registry
+                .awaits_turn_behind_another(wt(leader), t0 + 200)
+        );
+        for id in (leader + 1)..=total {
+            assert!(
+                h.actor
+                    .registry
+                    .awaits_turn_behind_another(wt(id), t0 + 200)
+            );
+        }
+
+        h.actor.session_file_reads.set(0);
+        h.actor.selector_check_dispatches.set(0);
+
+        let base = Instant::now();
+        let patience = lune_waits::Patience::begun();
+        for step in 0..sweeps {
+            let now = base + FLOW_SWEEP * u32::try_from(step).unwrap();
+            let now_secs = t0 + 200 + step * FLOW_SWEEP.as_secs();
+            h.actor.last_pr_poll.insert(wt(leader), Instant::now());
+            let before_dispatches = h.actor.selector_check_dispatches.get();
+            h.actor.sweep_at(now, now_secs, &h.worker_tx);
+            if h.actor.selector_check_dispatches.get() > before_dispatches {
+                for _ in 0..queued_count {
+                    let done = patience.heard("benchmark selector check reply", &h.worker_rx);
+                    assert!(matches!(done.report, WorkerReport::SelectorCheck { .. }));
+                    h.actor.handle_worker_done_at(done, now_secs, &h.worker_tx);
+                }
+            }
+        }
+
+        let reads = h.actor.session_file_reads.get();
+        let dispatches = h.actor.selector_check_dispatches.get();
+        eprintln!(
+            "steady_state_benchmark: active={active_count} queued={queued_count} sweeps={sweeps} read_session_out_calls={reads} selector_check_dispatches={dispatches}"
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(dispatches, 6);
+    }
+
+    #[test]
+    fn sweep_prunes_captured_session_file_and_recaptures_on_new_step() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let session_path = h.actor.session_files.get(&wt(1)).unwrap().clone();
+        assert!(h.actor.step_files.contains_key(&wt(1)));
+
+        h.actor.session_file_reads.set(0);
+        let now = Instant::now();
+        let t0 = unix_now_secs();
+        h.actor.sweep_at(now, t0, &h.worker_tx);
+        assert_eq!(h.actor.session_file_reads.get(), 1);
+        assert!(h.actor.session_files.contains_key(&wt(1)));
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::resume_session),
+            None
+        );
+        if h.actor.trust_check_in_flight.contains_key(&wt(1)) {
+            let done = h.next_worker_done();
+            assert!(matches!(done.report, WorkerReport::TrustCheck(_)));
+            h.actor.handle_worker_done(done, &h.worker_tx);
+        }
+
+        fs::write(&session_path, "sess-step-1\n").unwrap();
+        h.actor.sweep_at(now + FLOW_SWEEP, t0 + 2, &h.worker_tx);
+        assert_eq!(h.actor.session_file_reads.get(), 2);
+        assert!(!h.actor.session_files.contains_key(&wt(1)));
+        assert!(h.actor.step_files.contains_key(&wt(1)));
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::resume_session)
+                .map(SessionId::as_str),
+            Some("sess-step-1")
+        );
+
+        for tick in 2..=6u32 {
+            h.actor.sweep_at(
+                now + FLOW_SWEEP * tick,
+                t0 + u64::from(tick) * 2,
+                &h.worker_tx,
+            );
+        }
+        assert_eq!(h.actor.session_file_reads.get(), 2);
+
+        h.step_ended(step_view, TerminalExit::Code(1));
+        assert!(h.actor.step_files.contains_key(&wt(1)));
+        assert!(!h.actor.session_files.contains_key(&wt(1)));
+        while let Ok(done) = h.worker_rx.try_recv() {
+            h.actor.handle_worker_done(done, &h.worker_tx);
+        }
+
+        h.actor
+            .control_flow(wt(1), FlowControl::RetryStep, &h.worker_tx)
+            .unwrap();
+        let retry_view = h.open_the_step();
+        assert!(!session_path.exists());
+        let retry_session_path = h.actor.session_files.get(&wt(1)).unwrap().clone();
+        assert_ne!(retry_session_path, session_path);
+        fs::write(&retry_session_path, "sess-step-2\n").unwrap();
+        h.step_ended(retry_view, TerminalExit::Code(1));
+        assert_eq!(h.actor.session_file_reads.get(), 3);
+        assert!(!h.actor.session_files.contains_key(&wt(1)));
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::resume_session)
+                .map(SessionId::as_str),
+            Some("sess-step-2")
+        );
+        while let Ok(done) = h.worker_rx.try_recv() {
+            h.actor.handle_worker_done(done, &h.worker_tx);
+        }
+
+        h.actor
+            .control_flow(wt(1), FlowControl::RetryStep, &h.worker_tx)
+            .unwrap();
+        let _third_view = h.open_the_step();
+        assert!(!retry_session_path.exists());
+        let third_session_path = h.actor.session_files.get(&wt(1)).unwrap().clone();
+        fs::write(&third_session_path, "sess-step-3\n").unwrap();
+        h.actor
+            .sweep_at(now + FLOW_SWEEP * 7, t0 + 14, &h.worker_tx);
+        assert_eq!(h.actor.session_file_reads.get(), 4);
+        assert!(!h.actor.session_files.contains_key(&wt(1)));
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::resume_session)
+                .map(SessionId::as_str),
+            Some("sess-step-3")
+        );
+
+        let extra_path = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .unwrap()
+            .files
+            .session_out
+            .clone();
+        h.actor.session_files.insert(wt(1), extra_path);
+        h.actor.read_session_file_for(wt(1));
+        assert_eq!(h.actor.session_file_reads.get(), 4);
+        assert!(!h.actor.session_files.contains_key(&wt(1)));
+    }
+
+    #[test]
+    fn sweep_throttles_queued_selector_checks_and_resets_on_bump_generation() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let dir_str = h.dir();
+        let dirs: BTreeMap<WorktreeId, String> =
+            (1..=3u64).map(|id| (wt(id), dir_str.clone())).collect();
+        h.known(dirs, revision(1));
+        h.actor
+            .registry
+            .change()
+            .set_slots(FlowSlots::of(16, 16).unwrap());
+
+        let oid = |ch: char| GitOid::parse(&ch.to_string().repeat(40)).unwrap();
+        let t0 = unix_now_secs();
+        for id in 1..=3u64 {
+            let _ = h
+                .actor
+                .registry
+                .change()
+                .start_at(
+                    wt(id),
+                    spec.clone(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    t0 + id,
+                )
+                .unwrap();
+            let _ = h.actor.registry.change().handle(
+                wt(id),
+                FlowEvent::PushFinished {
+                    result: Ok(pushed(oid('a'))),
+                    now_secs: t0 + id,
+                },
+                t0 + id,
+            );
+        }
+        assert!(!h.actor.registry.awaits_turn_behind_another(wt(1), t0 + 100));
+        assert!(h.actor.registry.awaits_turn_behind_another(wt(2), t0 + 100));
+        assert!(h.actor.registry.awaits_turn_behind_another(wt(3), t0 + 100));
+
+        let base = Instant::now();
+        let patience = lune_waits::Patience::begun();
+        h.actor.last_pr_poll.insert(wt(1), Instant::now());
+        h.actor.selector_check_dispatches.set(0);
+
+        h.actor.sweep_at(base, t0 + 100, &h.worker_tx);
+        assert_eq!(h.actor.selector_check_dispatches.get(), 1);
+        assert_eq!(h.actor.last_selector_check.get(&wt(2)), Some(&base));
+        assert_eq!(h.actor.last_selector_check.get(&wt(3)), Some(&base));
+        for _ in 0..2 {
+            let done = patience.heard("initial selector check reply", &h.worker_rx);
+            h.actor.handle_worker_done_at(done, t0 + 101, &h.worker_tx);
+        }
+        assert!(h.actor.selector_check_in_flight.is_empty());
+
+        for secs in [2u64, 4, 6, 9] {
+            h.actor.last_pr_poll.insert(wt(1), Instant::now());
+            h.actor.sweep_at(
+                base + Duration::from_secs(secs),
+                t0 + 100 + secs,
+                &h.worker_tx,
+            );
+        }
+        assert_eq!(h.actor.selector_check_dispatches.get(), 1);
+        assert!(h.worker_rx.try_recv().is_err());
+
+        let due_at = base + SELECTOR_CHECK_INTERVAL;
+        h.actor.last_pr_poll.insert(wt(1), Instant::now());
+        h.actor.sweep_at(
+            due_at,
+            t0 + 100 + SELECTOR_CHECK_INTERVAL.as_secs(),
+            &h.worker_tx,
+        );
+        assert_eq!(h.actor.selector_check_dispatches.get(), 2);
+        assert_eq!(h.actor.last_selector_check.get(&wt(2)), Some(&due_at));
+        assert_eq!(h.actor.last_selector_check.get(&wt(3)), Some(&due_at));
+        for _ in 0..2 {
+            let done = patience.heard("interval selector check reply", &h.worker_rx);
+            h.actor.handle_worker_done_at(
+                done,
+                t0 + 101 + SELECTOR_CHECK_INTERVAL.as_secs(),
+                &h.worker_tx,
+            );
+        }
+
+        h.actor.bump_generation(wt(2));
+        assert!(!h.actor.last_selector_check.contains_key(&wt(2)));
+        assert_eq!(h.actor.last_selector_check.get(&wt(3)), Some(&due_at));
+        h.actor.last_pr_poll.insert(wt(1), Instant::now());
+        h.actor.sweep_at(
+            due_at + Duration::from_secs(1),
+            t0 + 102 + SELECTOR_CHECK_INTERVAL.as_secs(),
+            &h.worker_tx,
+        );
+        assert_eq!(h.actor.selector_check_dispatches.get(), 3);
+        let done = patience.heard("bumped generation selector check reply", &h.worker_rx);
+        assert_eq!(done.worktree, wt(2));
+        h.actor.handle_worker_done_at(
+            done,
+            t0 + 103 + SELECTOR_CHECK_INTERVAL.as_secs(),
+            &h.worker_tx,
+        );
+        assert!(h.worker_rx.try_recv().is_err());
+
+        h.actor.registry.change().handle(
+            wt(2),
+            FlowEvent::WorkerFailed {
+                why: "detached".to_owned(),
+            },
+            t0 + 104 + SELECTOR_CHECK_INTERVAL.as_secs(),
+        );
+        h.actor
+            .control_flow(wt(2), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        assert!(!h.actor.last_selector_check.contains_key(&wt(2)));
+
+        h.known(BTreeMap::from([(wt(1), dir_str)]), revision(2));
+        assert!(!h.actor.last_selector_check.contains_key(&wt(3)));
     }
 }
