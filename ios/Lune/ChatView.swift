@@ -171,7 +171,7 @@ private struct ChatTranscript: View {
                         ChatExchange(
                             turn: turn,
                             harness: thread.harness,
-                            retry: thread.busy ? nil : { retry(turn) },
+                            retry: composerAvailability.canRetry ? { retry(turn) } : nil,
                             edit: thread.busy ? nil : { edit(turn.words) }
                         )
                     }
@@ -228,15 +228,21 @@ private struct ChatTranscript: View {
         )
         .safeAreaInset(edge: .bottom) {
             AskComposer(
-                outbox: thread.outbox, dictation: dictation,
-                prompt: "Message \(thread.harness.title)", enabled: !thread.busy, typing: $typing,
+                outbox: thread.outbox,
+                dictation: dictation,
+                prompt: "Message \(thread.harness.title)",
+                enabled: composerAvailability.canSend,
+                dictationEnabled: composerAvailability.canDictate,
+                typing: $typing,
                 send: {
+                    guard composerAvailability.canSend else { return }
                     dictation.stop()
                     dictation.clearNotice()
                     if GCKeyboard.coalesced == nil { typing = false }
                     thread.send(using: luned, announcements: announcements)
                 },
                 toggleDictation: {
+                    guard composerAvailability.canDictate else { return }
                     typing = false
                     dictation.toggle(into: thread.outbox)
                 },
@@ -265,6 +271,10 @@ private struct ChatTranscript: View {
         machines.first { $0.name == thread.machine }
     }
 
+    private var composerAvailability: ComposerAvailability {
+        ComposerAvailability(busy: thread.busy, reach: activeMachine)
+    }
+
     private var switchAction: HostSwitchAction? {
         guard
             let target = MachineReachability.alternateOnlineHost(
@@ -286,6 +296,7 @@ private struct ChatTranscript: View {
     }
 
     private func retry(_ turn: AskTurn) {
+        guard composerAvailability.canRetry else { return }
         dictation.stop()
         dictation.clearNotice()
         if GCKeyboard.coalesced == nil { typing = false }

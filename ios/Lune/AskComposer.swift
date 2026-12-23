@@ -223,11 +223,25 @@ struct TalkHostMenu: View {
     }
 }
 
+struct ComposerAvailability: Equatable {
+    let canSend: Bool
+    let canDictate: Bool
+    let canRetry: Bool
+
+    init(busy: Bool, reach: MachineReach?) {
+        let reached = reach?.isReached ?? false
+        canSend = !busy && reached
+        canDictate = !busy
+        canRetry = !busy && reached
+    }
+}
+
 struct AskComposer: View {
     @Bindable var outbox: Outbox
     let dictation: VoiceDictation
     let prompt: String
     let enabled: Bool
+    let dictationEnabled: Bool
     let typing: FocusState<Bool>.Binding
     let send: () -> Void
     let toggleDictation: () -> Void
@@ -261,7 +275,11 @@ struct AskComposer: View {
                 .padding(.vertical, 10)
                 .typed(into: outbox)
                 DictationButton(
-                    dictation: dictation, outbox: outbox, enabled: enabled, start: toggleDictation)
+                    dictation: dictation,
+                    outbox: outbox,
+                    enabled: dictationEnabled,
+                    start: toggleDictation
+                )
                 if let stop {
                     Button(action: stop) {
                         Label("Stop", systemImage: "stop.circle.fill")
@@ -293,5 +311,30 @@ struct AskComposer: View {
                 .accessibilityHidden(true)
         }
         .background(Palette.ink)
+    }
+}
+
+extension AskComposer {
+    init(
+        outbox: Outbox,
+        dictation: VoiceDictation,
+        prompt: String,
+        enabled: Bool,
+        typing: FocusState<Bool>.Binding,
+        send: @escaping () -> Void,
+        toggleDictation: @escaping () -> Void,
+        stop: (() -> Void)? = nil
+    ) {
+        self.init(
+            outbox: outbox,
+            dictation: dictation,
+            prompt: prompt,
+            enabled: enabled,
+            dictationEnabled: enabled,
+            typing: typing,
+            send: send,
+            toggleDictation: toggleDictation,
+            stop: stop
+        )
     }
 }

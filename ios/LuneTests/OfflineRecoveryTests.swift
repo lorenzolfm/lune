@@ -194,4 +194,54 @@ struct OfflineRecoveryTests {
         #expect(unreached.pickerTitle == "box · Offline")
         #expect(unreached.reached.pickerSymbol == "wifi.exclamationmark")
     }
+
+    @Test func composerAvailabilityGatesSendAndRetryOnReachabilityWhileKeepingDictationEnabled() {
+        let reached = ComposerAvailability(busy: false, reach: reach("mac", reached: .reached))
+        #expect(reached.canSend)
+        #expect(reached.canDictate)
+        #expect(reached.canRetry)
+
+        let reaching = ComposerAvailability(busy: false, reach: reach("mac", reached: .reaching))
+        #expect(!reaching.canSend)
+        #expect(reaching.canDictate)
+        #expect(!reaching.canRetry)
+
+        let unreached = ComposerAvailability(busy: false, reach: reach("mac", reached: offline))
+        #expect(!unreached.canSend)
+        #expect(unreached.canDictate)
+        #expect(!unreached.canRetry)
+
+        let missing = ComposerAvailability(busy: false, reach: nil)
+        #expect(!missing.canSend)
+        #expect(missing.canDictate)
+        #expect(!missing.canRetry)
+    }
+
+    @Test func composerAvailabilityDisablesSendDictationAndRetryWhileBusy() {
+        let states: [MachineReach?] = [
+            reach("mac", reached: .reached),
+            reach("mac", reached: .reaching),
+            reach("mac", reached: offline),
+            nil,
+        ]
+        for state in states {
+            let availability = ComposerAvailability(busy: true, reach: state)
+            #expect(!availability.canSend)
+            #expect(!availability.canDictate)
+            #expect(!availability.canRetry)
+        }
+    }
+
+    @Test func composerAvailabilityReenablesSendAndRetryWhenHostReconnects() {
+        let away = ComposerAvailability(busy: false, reach: reach("mac", reached: offline))
+        #expect(!away.canSend)
+        #expect(!away.canRetry)
+        #expect(away.canDictate)
+
+        let back = ComposerAvailability(busy: false, reach: reach("mac", reached: .reached))
+        #expect(back.canSend)
+        #expect(back.canRetry)
+        #expect(back.canDictate)
+        #expect(back != away)
+    }
 }
