@@ -2,6 +2,12 @@ import LunePhone
 import Observation
 import SwiftUI
 
+protocol OvernightQueueFetching: Sendable {
+    func overnightQueue(on machine: String) async throws -> OvernightQueue?
+}
+
+extension Luned: OvernightQueueFetching {}
+
 @Observable
 final class OvernightQueueCoordinator {
     private static let reloadPassesMax = 4
@@ -36,21 +42,23 @@ final class OvernightQueueCoordinator {
     }
 
     func loadAll(
-        on reached: [String], keeping known: [String], in luned: Luned,
-        announcements: AnnouncementBus
+        on reached: [String], keeping known: [String], in luned: some OvernightQueueFetching,
+        announcements: AnnouncementBus, force: Bool = false
     ) async {
         pruneRemoved(keeping: known)
         await withTaskGroup(of: Void.self) { group in
             for machine in reached {
                 group.addTask {
-                    await self.load(on: machine, in: luned, announcements: announcements)
+                    await self.load(
+                        on: machine, in: luned, announcements: announcements, force: force)
                 }
             }
         }
     }
 
     func load(
-        on machine: String, in luned: Luned, announcements: AnnouncementBus, force: Bool = false
+        on machine: String, in luned: some OvernightQueueFetching, announcements: AnnouncementBus,
+        force: Bool = false
     ) async {
         guard loading.insert(machine).inserted else {
             if force {

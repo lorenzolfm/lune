@@ -41,10 +41,28 @@ func staleOfflineFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String?
     }
 }
 
+enum OvernightQueueRefresh: Equatable {
+    case idle
+    case load([String])
+
+    init(visible: Bool, active: Bool, reached: [String]) {
+        guard visible, active, !reached.isEmpty else {
+            self = .idle
+            return
+        }
+        self = .load(reached)
+    }
+
+    var shouldLoad: Bool {
+        if case .load = self { true } else { false }
+    }
+}
+
 struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
+    @Environment(\.scenePhase) private var scenePhase
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var overnightCoordinator = OvernightQueueCoordinator()
     @State private var confirmation: DestructiveConfirmation?
@@ -188,8 +206,9 @@ struct FlowsView: View {
         }
         .onAppear { overnightCoordinator.isVisible = true }
         .onDisappear { overnightCoordinator.isVisible = false }
-        .task(id: reachedMachines) {
-            await loadOvernightQueues()
+        .task(id: overnightRefresh) {
+            guard overnightRefresh.shouldLoad else { return }
+            await loadOvernightQueues(force: true)
         }
         .onChange(of: knownMachines) {
             overnightCoordinator.pruneRemoved(keeping: knownMachines)
@@ -220,12 +239,21 @@ struct FlowsView: View {
         model.machines.filter(\.reached.isReached).map(\.name)
     }
 
-    private func loadOvernightQueues() async {
+    private var overnightRefresh: OvernightQueueRefresh {
+        OvernightQueueRefresh(
+            visible: overnightCoordinator.isVisible,
+            active: scenePhase == .active,
+            reached: reachedMachines
+        )
+    }
+
+    private func loadOvernightQueues(force: Bool = false) async {
         await overnightCoordinator.loadAll(
             on: reachedMachines,
             keeping: knownMachines,
             in: luned,
-            announcements: announcements
+            announcements: announcements,
+            force: force
         )
     }
 }
