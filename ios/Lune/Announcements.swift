@@ -322,21 +322,22 @@ struct MachineOutages: Equatable {
         _ = heard(machines)
     }
 
-    mutating func heard(_ machines: [MachineReach]) -> [Spoken] {
+    mutating func heard(_ machines: [MachineReach], only: String? = nil) -> [Spoken] {
         var next: [String: Outage] = [:]
         var seen: Set<String> = []
         var offline: [String] = []
         var online: [String] = []
         for machine in machines where seen.insert(machine.name).inserted {
             let before = outages[machine.name]
+            let speaks = only == nil || only == machine.name
             switch machine.reached {
             case .unreached:
                 next[machine.name] = .offline
-                if before != .offline { offline.append(machine.name) }
+                if before != .offline, speaks { offline.append(machine.name) }
             case .reaching:
                 if before != nil { next[machine.name] = .retrying }
             case .reached:
-                if before != nil { online.append(machine.name) }
+                if before != nil, speaks { online.append(machine.name) }
             }
         }
         outages = next

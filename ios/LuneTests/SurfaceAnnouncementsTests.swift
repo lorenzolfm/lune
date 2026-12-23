@@ -96,6 +96,26 @@ struct SurfaceAnnouncementsTests {
         #expect(outages.heard([reach("mac", .reached), reach("linux", offline)]).isEmpty)
     }
 
+    @Test func filteredOutagesTrackHiddenMachinesWithoutFalseAlerts() {
+        let macOffline = [reach("mac", offline), reach("linux", .reached)]
+        let bothOffline = [reach("mac", offline), reach("linux", offline)]
+        let bothOnline = [reach("mac", .reached), reach("linux", .reached)]
+        let linuxOffline = [reach("mac", .reached), reach("linux", offline)]
+        var outages = MachineOutages(macOffline)
+
+        #expect(outages.heard(macOffline, only: "linux").isEmpty)
+        #expect(outages.heard(macOffline, only: nil).isEmpty)
+        #expect(outages.heard(macOffline, only: "mac").isEmpty)
+
+        #expect(outages.heard(bothOffline, only: "mac").isEmpty)
+        #expect(outages.heard(bothOffline, only: nil).isEmpty)
+        #expect(outages.heard(macOffline, only: nil) == [Spoken("linux is back online")])
+
+        #expect(outages.heard(bothOnline, only: "linux").isEmpty)
+        #expect(outages.heard(linuxOffline, only: "linux") == [Spoken("linux is offline", .high)])
+        #expect(outages.heard(bothOnline, only: "linux") == [Spoken("linux is back online")])
+    }
+
     @Test func aRetriedMachineSpeaksWhetherItCameBack() {
         var outages = MachineOutages([reach("mac", .reaching)])
         #expect(outages.heard([reach("mac", .reached)]).isEmpty)
