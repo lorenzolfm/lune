@@ -59,7 +59,7 @@ use luned::sessions::{SessionScope, SessionsPage};
 use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::source_control::{
     self, Committed, CreatedPullRequest, DraftKind, DraftedText, ManualPush, PushOutcome,
-    StageChange, StageTarget, Uncreated, WorktreeFile, WorktreeStatus,
+    StageChange, StageTarget, Uncommitted, Uncreated, WorktreeFile, WorktreeStatus,
 };
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
@@ -683,12 +683,18 @@ impl Luned {
         dir: &Dir,
         message: String,
         amend: bool,
-    ) -> Result<Committed, String> {
+    ) -> Result<Committed, Uncommitted> {
         let request = source_control::commit_request(self.asked_on(), dir, message, amend);
-        let answer = self.answer_of(source_control::COMMITTING, |daemon, patience| async move {
-            daemon.git_commit(patience, request).await
+        let answer = self
+            .answer_or_code(source_control::COMMITTING, |daemon, patience| async move {
+                daemon.git_commit(patience, request).await
+            });
+        let answer = answer.map_err(|error| match error {
+            AnswerError::Asked(why, code) => Uncommitted::of(why, code),
+            AnswerError::Refused(why) | AnswerError::InDoubt(why) => Uncommitted::Other(why),
         })?;
-        Committed::of_api(answer).map_err(|why| told_by(self.on.destination(), &why))
+        Committed::of_api(answer)
+            .map_err(|why| Uncommitted::Other(told_by(self.on.destination(), &why)))
     }
 
     pub fn git_push(&mut self, dir: &Dir, push: ManualPush) -> Result<PushOutcome, String> {

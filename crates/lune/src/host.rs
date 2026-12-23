@@ -401,10 +401,6 @@ pub enum Event {
         worktree: WorktreeId,
         answer: SourceControlAnswer,
     },
-    CommitFixSent {
-        label: String,
-        result: Result<(), String>,
-    },
     Briefed {
         number: BriefId,
         written: Written,
@@ -3096,12 +3092,6 @@ enum Effect {
         dir: Dir,
         ask: SourceControlAsk,
     },
-    SendCommitFix {
-        on: Machine,
-        key: TerminalKey,
-        label: String,
-        prompt: String,
-    },
     SyncReviewFindings {
         generation: NonZeroU64,
         state_dir: Option<PathBuf>,
@@ -4761,14 +4751,6 @@ impl Runner {
                 dir,
                 ask,
             } => self.perform_source_control(app, on, worktree, dir, ask, now),
-            Effect::SendCommitFix {
-                on,
-                key,
-                label,
-                prompt,
-            } => {
-                self.perform_send_commit_fix(app, on, key, label, prompt, now);
-            }
             Effect::SyncReviewFindings {
                 generation,
                 state_dir,
@@ -5323,49 +5305,6 @@ impl Runner {
                 worktree,
                 answer,
             });
-        });
-    }
-
-    fn perform_send_commit_fix(
-        &self,
-        app: &mut App,
-        on: Machine,
-        key: TerminalKey,
-        label: String,
-        prompt: String,
-        now: Moment,
-    ) {
-        let luned = match self.luned() {
-            Ok(luned) => luned.to_owned(),
-            Err(why) => {
-                app.apply_at(
-                    Event::CommitFixSent {
-                        label,
-                        result: Err(why),
-                    },
-                    now,
-                );
-                return;
-            }
-        };
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                app.apply_at(
-                    Event::CommitFixSent {
-                        label,
-                        result: Err(busy.to_string()),
-                    },
-                    now,
-                );
-                return;
-            }
-        };
-        let events = self.events.to_loop();
-        slot.run(move || {
-            let result = Luned::at(&luned, &on, reach::ANSWER)
-                .and_then(|mut client| client.typed(key, &prompt));
-            events.deliver(Event::CommitFixSent { label, result });
         });
     }
 
@@ -6697,13 +6636,6 @@ impl App {
                 },
                 now,
             ),
-            Effect::SendCommitFix { label, .. } => self.apply_at(
-                Event::CommitFixSent {
-                    label,
-                    result: Err(why),
-                },
-                now,
-            ),
             Effect::SyncReviewFindings { generation, .. } => {
                 self.review_sync_busy(generation);
             }
@@ -7499,19 +7431,6 @@ impl App {
                 worktree,
                 answer,
             } => self.source_control_answered(&on, worktree, answer),
-            Event::CommitFixSent { label, result } => {
-                match result {
-                    Ok(()) => {
-                        self.sidebar
-                            .notify(Level::Info, format!("sent the commit failure to {label}"));
-                    }
-                    Err(why) => {
-                        self.sidebar
-                            .notify(Level::Error, format!("send to {label}: {why}"));
-                    }
-                }
-                true
-            }
             Event::DiffPanelChanged { worktree } => {
                 if self.diff_panel.as_ref().is_some_and(|panel| {
                     matches!(panel.source, PanelSource::Local { .. }) && panel.worktree == worktree
@@ -9859,7 +9778,7 @@ impl App {
                         self.ask_source_control(&on, worktree, ask, now);
                     }
                     DiffPanelAction::FixCommitWithAgent(why) => {
-                        self.fix_commit_with_agent(&on, worktree, &why);
+                        self.fix_commit_with_agent(&on, worktree, &why, now);
                     }
                 }
                 true
@@ -12980,29 +12899,30 @@ impl App {
         }
     }
 
-    fn fix_commit_with_agent(&mut self, on: &Machine, worktree: WorktreeId, why: &str) {
-        let agents = self.sidebar.worktree_agents(on, worktree);
-        let Some(target) = agents
-            .into_iter()
-            .find(|agent| agent.send_warning().is_none())
-        else {
+    fn fix_commit_with_agent(
+        &mut self,
+        on: &Machine,
+        worktree: WorktreeId,
+        why: &str,
+        now: Moment,
+    ) {
+        let Some(agent) = self.sidebar.free_agent(on, worktree) else {
             self.sidebar.notify(
                 Level::Warn,
                 "no agent in this worktree is free to fix the commit".to_owned(),
             );
             return;
         };
-        self.queue_effect(Effect::SendCommitFix {
-            on: on.clone(),
-            key: target.key,
-            label: target.label,
-            prompt: format!(
-                "`git commit` failed in this worktree. Fix the cause without bypassing the git \
-                 hooks, and leave the commit to me:\n\n{why}\n"
-            ),
-        });
-        if let Some(drawer) = self.source_control_of(on, worktree) {
-            drawer.finish_commit_handoff();
+        let prompt = format!(
+            "`git commit` failed in this worktree. Fix the cause without bypassing the git \
+             hooks, and leave the commit to me:\n\n{why}\n"
+        );
+        let handed = self
+            .source_control_of(on, worktree)
+            .expect("the drawer that asked for the fix is open")
+            .hand_off(agent.key, agent.label, prompt);
+        if let DrawerAction::Ask(ask) = handed {
+            self.ask_source_control(on, worktree, ask, now);
         }
     }
 
@@ -16621,12 +16541,11 @@ impl App {
             }
         }
         let diff_cursor = self.diff_panel.as_mut().and_then(|open| {
-            let on = open.source.machine();
-            let has_free_agent = self
-                .sidebar
-                .worktree_agents(&on, open.worktree)
-                .into_iter()
-                .any(|agent| agent.send_warning().is_none());
+            let has_free_agent = open.panel.is_capturing_keys()
+                && self
+                    .sidebar
+                    .free_agent(&open.source.machine(), open.worktree)
+                    .is_some();
             open.panel
                 .draw(buffer, diff_area, shortcuts, has_free_agent)
         });
@@ -24520,7 +24439,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn fix_commit_with_agent_keeps_modal_open_until_free_agent_accepts() {
+    fn a_commit_error_stays_open_until_a_free_agent_is_sent_it() {
         let (mut app, _inbox, _state) = test_app(160, 30);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
@@ -24565,7 +24484,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.source_control_answered(
             &Machine::Local,
             worktree,
-            SourceControlAnswer::Committed(Err("hook: clippy".to_owned())),
+            SourceControlAnswer::Committed(Err(luned::source_control::Uncommitted::Rejected(
+                "hook: clippy".to_owned(),
+            ))),
         ));
         let screen = |app: &mut App| painted_text(&painted_buffer(app, 160, 30, now)).join("\n");
         let screen_busy = screen(&mut app);
@@ -24573,17 +24494,19 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(!screen_busy.contains("Fix with agent"), "{screen_busy}");
 
         let ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
-        app.handle_at(Event::Input(Input::Key(ctrl_f)), now);
-        assert!(
+        let fix_asked = |app: &mut App| {
+            app.handle_at(Event::Input(Input::Key(ctrl_f)), now);
             app.take_effects()
                 .into_iter()
-                .all(|effect| !matches!(effect, Effect::SendCommitFix { .. }))
-        );
-        assert!(
-            app.source_control_of(&Machine::Local, worktree)
-                .unwrap()
-                .has_modal()
-        );
+                .find_map(|effect| match effect {
+                    Effect::SourceControl {
+                        ask: ask @ SourceControlAsk::FixCommit { .. },
+                        ..
+                    } => Some(ask),
+                    _ => None,
+                })
+        };
+        assert_eq!(fix_asked(&mut app), None);
         let screen_after_reject = screen(&mut app);
         assert!(
             screen_after_reject.contains("hook: clippy"),
@@ -24596,12 +24519,23 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let screen_free = screen(&mut app);
         assert!(screen_free.contains("Fix with agent"), "{screen_free}");
 
-        app.handle_at(Event::Input(Input::Key(ctrl_f)), now);
+        let ask = fix_asked(&mut app).expect("a free agent is asked");
         assert!(
-            app.take_effects()
-                .into_iter()
-                .any(|effect| matches!(effect, Effect::SendCommitFix { .. }))
+            matches!(&ask, SourceControlAsk::FixCommit { prompt, .. } if prompt.contains("hook: clippy")),
+            "{ask:?}"
         );
+        assert_eq!(fix_asked(&mut app), None, "one fix is sent at a time");
+        let unsent = ask.unsent("the agent shows a menu".to_owned());
+        assert!(app.source_control_answered(&Machine::Local, worktree, unsent));
+        let screen_unsent = screen(&mut app);
+        assert!(screen_unsent.contains("hook: clippy"), "{screen_unsent}");
+
+        assert!(fix_asked(&mut app).is_some(), "the fix can be sent again");
+        let sent = SourceControlAnswer::FixSent {
+            label: "claude".to_owned(),
+            sent: Ok(()),
+        };
+        assert!(app.source_control_answered(&Machine::Local, worktree, sent));
         assert!(
             !app.source_control_of(&Machine::Local, worktree)
                 .unwrap()

@@ -105,7 +105,7 @@ use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
 use crate::sayings::ToSay;
 use crate::source_control::{
-    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncreated,
+    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncommitted, Uncreated,
 };
 use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
@@ -1704,10 +1704,9 @@ impl Daemon for Host {
         }
         let git_refresher = self.git_refresher.clone();
         let answer = late(move || {
-            let committed =
-                git::commit_changes(&dir, &message, amend).map_err(PreconditionFailed::new)?;
+            let committed = git::commit_changes(&dir, &message, amend)?;
             let _ = git_refresher.refresh(&dir);
-            Ok::<_, PreconditionFailed>(committed.into_api())
+            Ok::<_, Uncommitted>(committed.into_api())
         });
         Ok(Response::new(self.counted(answer)))
     }

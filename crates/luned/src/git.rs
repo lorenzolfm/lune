@@ -2301,6 +2301,16 @@ pub enum FileState {
     PartlyStaged,
 }
 
+impl FileState {
+    #[must_use]
+    pub const fn is_staged(self) -> bool {
+        match self {
+            FileState::Staged | FileState::PartlyStaged => true,
+            FileState::Untracked | FileState::Unstaged => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeFile {
     pub path: String,
@@ -2327,6 +2337,22 @@ pub struct Committed {
     pub oid: GitOid,
     pub summary: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Uncommitted {
+    Rejected(String),
+    Other(String),
+}
+
+impl fmt::Display for Uncommitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Uncommitted::Rejected(why) | Uncommitted::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Uncommitted {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManualPush {
@@ -2415,8 +2441,17 @@ fn parse_porcelain_z(raw: &[u8]) -> Result<Vec<WorktreeFile>, String> {
 }
 
 pub fn worktree_files(dir: &Dir) -> Result<Vec<WorktreeFile>, String> {
+    status_files(dir, "-uall")
+}
+
+fn has_staged(dir: &Dir) -> Result<bool, String> {
+    let tracked = status_files(dir, "-uno")?;
+    Ok(tracked.iter().any(|file| file.state.is_staged()))
+}
+
+fn status_files(dir: &Dir, untracked: &'static str) -> Result<Vec<WorktreeFile>, String> {
     let mut git = Git::at(dir, "status");
-    git.args(["--porcelain=v1", "-z", "-uall", "--no-renames"]);
+    git.args(["--porcelain=v1", "-z", untracked, "--no-renames"]);
     let ran = git
         .run(LIMIT)
         .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
@@ -2495,21 +2530,31 @@ fn last_bytes(text: &str, bytes_max: usize) -> &str {
     kept
 }
 
-pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed, String> {
-    if let Some(operation) = in_progress_operation(dir)? {
-        return Err(format!(
+pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed, Uncommitted> {
+    if let Some(operation) = in_progress_operation(dir).map_err(Uncommitted::Other)? {
+        return Err(Uncommitted::Other(format!(
             "cannot commit while a git {operation} is in progress in {dir}; finish or abort it \
              first"
-        ));
+        )));
     }
     if message.trim().is_empty() {
-        return Err("commit message must not be empty".to_owned());
+        return Err(Uncommitted::Other(
+            "commit message must not be empty".to_owned(),
+        ));
     }
     if message.contains('\0') {
-        return Err("commit message must not contain NUL bytes".to_owned());
+        return Err(Uncommitted::Other(
+            "commit message must not contain NUL bytes".to_owned(),
+        ));
     }
-    let stdin = program::saying(message)
-        .map_err(|error| format!("git commit message could not be piped: {error}"))?;
+    if !amend && !has_staged(dir).map_err(Uncommitted::Other)? {
+        return Err(Uncommitted::Other(format!(
+            "nothing is staged to commit in {dir}; stage files first"
+        )));
+    }
+    let stdin = program::saying(message).map_err(|error| {
+        Uncommitted::Other(format!("git commit message could not be piped: {error}"))
+    })?;
     let mut git = Git::at(dir, "commit");
     git.saying_in_english().editing_nothing();
     if amend {
@@ -2519,7 +2564,9 @@ pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed
     let ran = git
         .named(std::iter::empty::<&str>())
         .run_alone_reading(PUSH_LIMIT, stdin)
-        .map_err(|error| format!("git commit in {dir} could not be run: {error}"))?;
+        .map_err(|error| {
+            Uncommitted::Other(format!("git commit in {dir} could not be run: {error}"))
+        })?;
     match ran {
         Ran::Ended { status, .. } if status.success() => {}
         Ran::Ended {
@@ -2532,17 +2579,22 @@ pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed
                 .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
                 .find(|text| !text.is_empty())
                 .unwrap_or_else(|| format!("exited with {status}"));
-            return Err(format!(
+            return Err(Uncommitted::Rejected(format!(
                 "git commit failed: {}",
                 last_bytes(&said, COMMIT_FAILURE_BYTES_MAX)
-            ));
+            )));
         }
         Ran::Stuck => {
-            return Err(format!("git commit in {dir}: it did not answer in time"));
+            return Err(Uncommitted::Rejected(format!(
+                "git commit in {dir}: it did not answer in time"
+            )));
         }
     }
-    let oid = commit_oid(dir, "HEAD")?
-        .ok_or_else(|| format!("git commit succeeded in {dir} but HEAD has no commit"))?;
+    let oid = commit_oid(dir, "HEAD")
+        .and_then(|head| {
+            head.ok_or_else(|| format!("git commit succeeded in {dir} but HEAD has no commit"))
+        })
+        .map_err(Uncommitted::Other)?;
     let summary = message
         .trim()
         .lines()
