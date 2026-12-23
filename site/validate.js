@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -9,10 +10,21 @@ const vm = require("node:vm");
 
 const PAGE_URL = new URL("https://lune.lorenzo.sh/index.html");
 const SCRIPT_TIMEOUT_MS = 5000;
-const VIEWPORT_HEIGHT = 600;
-const HERO_HEIGHT = 900;
-const SCROLL_STEP = 50;
-const CHAPTER_HEIGHTS = [600, 6000];
+const VIEWPORTS = [
+  { width: 360, height: 740 },
+  { width: 768, height: 1024 },
+  { width: 1280, height: 560 },
+  { width: 1440, height: 900 }
+];
+const STILL_VIEWPORTS = [
+  { width: 640, height: 360 },
+  { width: 844, height: 390 },
+  { width: 1280, height: 559 }
+];
+const SECTION_HEIGHT = 3000;
+const SCROLL_STEP = 60;
+const MIN_TEXT_CONTRAST = 4.5;
+const MIN_NON_TEXT_CONTRAST = 3;
 const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title", "noscript"]);
 const VOID_TAGS = new Set([
   "area",
@@ -43,52 +55,87 @@ function parseAttributes(rawAttributes) {
   return attrs;
 }
 
-function createElement(tagName, attrs, documentState, startOffset) {
+function createStyle() {
+  const values = new Map();
+  const write = (name, value) => {
+    const text = String(value);
+    assert(!/NaN|undefined|null|Infinity/.test(text), "invalid inline style " + name + ": " + text);
+    values.set(name, text);
+  };
+  return new Proxy({}, {
+    get(_, name) {
+      if (name === "setProperty") return write;
+      if (name === "written") return values;
+      return values.get(name) ?? "";
+    },
+    set(_, name, value) {
+      write(name, value);
+      return true;
+    }
+  });
+}
+
+function createElement(tagName, attrs, parent, startOffset, page) {
   const listeners = Object.create(null);
+  const classes = new Set((attrs.class ?? "").split(/\s+/).filter(Boolean));
   const element = {
     tagName: tagName.toUpperCase(),
     startOffset,
+    parentElement: parent,
+    children: [],
+    ownText: "",
     textContent: "",
-    isConnected: true,
+    style: createStyle(),
+    dataset: Object.fromEntries(Object.entries(attrs)
+      .filter(([name]) => name.startsWith("data-"))
+      .map(([name, value]) => [name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value])),
+    classList: {
+      contains: (name) => classes.has(name),
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      toggle(name, force) {
+        const on = force ?? !classes.has(name);
+        if (on) classes.add(name); else classes.delete(name);
+        return on;
+      }
+    },
     get id() {
       return attrs.id ?? "";
     },
-    get hidden() {
-      return Object.hasOwn(attrs, "hidden");
-    },
-    set hidden(value) {
-      if (value) {
-        attrs.hidden = "";
-      } else {
-        delete attrs.hidden;
-      }
-    },
-    getAttribute(name) {
-      const key = String(name).toLowerCase();
-      return attrs[key] ?? null;
-    },
+    getAttribute: (name) => attrs[String(name).toLowerCase()] ?? null,
     setAttribute(name, value) {
-      const key = String(name).toLowerCase();
-      attrs[key] = String(value);
+      attrs[String(name).toLowerCase()] = String(value);
     },
     addEventListener(eventType, listener) {
-      if (!Object.hasOwn(listeners, eventType)) {
-        listeners[eventType] = [];
-      }
-      listeners[eventType].push(listener);
+      (listeners[eventType] ??= []).push(listener);
     },
-    dispatchEvent(eventType, eventObject) {
-      const handlers = listeners[eventType] ?? [];
-      for (const handler of handlers.slice()) {
-        handler(eventObject ?? {});
-      }
+    dispatchEvent(eventType, eventObject = {}) {
+      for (const handler of [...listeners[eventType] ?? []]) handler(eventObject);
     },
-    focusCount: 0,
-    focus() {
-      element.focusCount += 1;
-      documentState.activeElement = element;
+    closest(selector) {
+      let node = element;
+      while (node && !matchesSelector(node, selector, "")) node = node.parentElement;
+      return node;
+    },
+    querySelector: (selector) => page.select(selector, element)[0] ?? null,
+    querySelectorAll: (selector) => page.select(selector, element),
+    getBoundingClientRect: () => page.rect(element),
+    offsetTop: 0,
+    offsetParent: parent,
+    get offsetWidth() {
+      return page.rect(element).width;
+    },
+    get offsetHeight() {
+      return page.rect(element).height;
+    },
+    get clientWidth() {
+      return page.rect(element).width;
+    },
+    get clientHeight() {
+      return page.rect(element).height;
     }
   };
+  parent?.children.push(element);
   return element;
 }
 
@@ -97,19 +144,21 @@ function parseHtmlDocument(htmlSource, partial = false) {
   const elements = [];
   const elementsById = new Map();
   const stack = [];
-  const documentState = {
-    activeElement: null,
-    body: null
+  const page = {
+    rect: () => ({ left: 0, top: 0, width: 400, height: 200 }),
+    select: (selector, scope) => elements.filter((element) =>
+      element !== scope && (!scope || hasAncestor(element, scope)) &&
+      selector.split(",").some((part) => matchesSelector(element, part.trim(), "")))
   };
 
   const tagPattern = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
-  let templateDepth = 0;
   let lastIndex = 0;
   let match;
 
   while ((match = tagPattern.exec(htmlSource)) !== null) {
     const textChunk = htmlSource.slice(lastIndex, match.index);
-    if (textChunk.length > 0 && templateDepth === 0) {
+    if (textChunk.length > 0 && stack.length > 0) {
+      stack.at(-1).ownText += textChunk;
       for (const openElement of stack) {
         openElement.textContent += textChunk;
       }
@@ -121,388 +170,136 @@ function parseHtmlDocument(htmlSource, partial = false) {
     }
     const isClosing = match[1] === "/";
     const tagName = match[2].toLowerCase();
-    const rawAttributes = match[3];
-    if (!isClosing && RAW_TEXT_TAGS.has(tagName)) {
+    const isSvg = tagName === "svg" || stack.some((element) => element.tagName === "SVG");
+    const selfCloses = isSvg && match[3].endsWith("/");
+    if (!isClosing && !isSvg && RAW_TEXT_TAGS.has(tagName)) {
       const closingTag = new RegExp("</" + tagName + "\\s*>", "ig");
       closingTag.lastIndex = lastIndex;
       const closing = closingTag.exec(htmlSource);
       assert(closing, "missing closing tag for " + tagName);
       tagPattern.lastIndex = closing.index;
     }
-    if (tagName === "template" || templateDepth > 0) {
-      if (tagName === "template") {
-        templateDepth += isClosing ? -1 : 1;
-        assert(templateDepth >= 0, "unexpected closing template tag");
-      }
-      continue;
-    }
 
     if (isClosing) {
       assert.equal(stack.pop()?.tagName, tagName.toUpperCase(), "mismatched closing tag: " + tagName);
     } else {
-      const attrs = parseAttributes(rawAttributes);
-      const element = createElement(tagName, attrs, documentState, match.index);
+      const attrs = parseAttributes(match[3]);
+      const element = createElement(tagName, attrs, stack.at(-1) ?? null, match.index, page);
       elements.push(element);
-      if (tagName === "body") {
-        documentState.body = element;
-      }
       if (element.id.length > 0) {
-        assert.equal(
-          elementsById.has(element.id),
-          false,
-          "duplicate element id in site/index.html: " + element.id
-        );
+        assert(!elementsById.has(element.id), "duplicate element id in site/index.html: " + element.id);
         elementsById.set(element.id, element);
       }
-      if (!VOID_TAGS.has(tagName)) {
+      if (!selfCloses && !VOID_TAGS.has(tagName)) {
         stack.push(element);
       }
     }
   }
-  assert.equal(templateDepth, 0, "unclosed HTML template");
+  if (!partial) assert.equal(stack.length, 0, "unclosed HTML tag: " + stack.at(-1)?.tagName);
 
   const document = {
-    get body() {
-      return documentState.body;
-    },
-    get activeElement() {
-      return documentState.activeElement;
-    },
-    createElement(tagName) {
-      return createElement(tagName, Object.create(null), documentState);
-    },
-    getElementById(id) {
-      return elementsById.get(id) ?? null;
-    },
-    querySelectorAll(selector) {
-      assert(selector.startsWith("."), "unsupported selector in site validator: " + selector);
-      const targetClass = selector.slice(1);
-      return elements.filter((element) => {
-        const classAttr = element.getAttribute("class");
-        if (classAttr === null) {
-          return false;
-        }
-        return classAttr.split(/\s+/).includes(targetClass);
-      });
-    }
+    documentElement: elements.find((element) => element.tagName === "HTML"),
+    body: elements.find((element) => element.tagName === "BODY"),
+    fonts: { ready: Promise.resolve() },
+    getElementById: (id) => elementsById.get(id) ?? null,
+    querySelector: (selector) => page.select(selector)[0] ?? null,
+    querySelectorAll: (selector) => page.select(selector)
   };
+  return { document, elements, page };
+}
 
-  if (!partial) assert.equal(stack.length, 0, "unclosed HTML tag: " + stack.at(-1)?.tagName);
-  return { document, elements };
+function hasAncestor(element, ancestor) {
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (parent === ancestor) return true;
+  }
+  return false;
+}
+
+function isHiddenFromReaders(element) {
+  for (let node = element; node; node = node.parentElement) {
+    if (node.getAttribute("aria-hidden") === "true") return true;
+  }
+  return false;
+}
+
+const SIMPLE_SELECTOR = /\*|::?[\w-]+(?:\([^)]*\))?|[#.]?[a-zA-Z][\w-]*|\[[\w-]+\]/g;
+
+function matchesCompound(element, compound, state) {
+  const parts = compound.match(SIMPLE_SELECTOR) ?? [];
+  assert.equal(parts.join(""), compound, "unsupported selector in site validator: " + compound);
+  return parts.every((part) => {
+    if (part === "*") return true;
+    if (part === ":root") return element.tagName === "HTML";
+    if (part.startsWith("::")) return false;
+    if (part.startsWith(":not(")) return !matchesCompound(element, part.slice(5, -1), state);
+    if (part.startsWith(":")) return state !== "" && part.startsWith(":" + state);
+    if (part.startsWith("#")) return element.id === part.slice(1);
+    if (part.startsWith(".")) return element.classList.contains(part.slice(1));
+    if (part.startsWith("[")) return element.getAttribute(part.slice(1, -1)) !== null;
+    return element.tagName === part.toUpperCase();
+  });
+}
+
+function matchesSelector(element, selector, state) {
+  const compounds = selector.split(/\s+/);
+  if (!matchesCompound(element, compounds.pop(), state)) return false;
+  let ancestor = element.parentElement;
+  while (compounds.length > 0) {
+    while (ancestor && !matchesCompound(ancestor, compounds.at(-1), "")) ancestor = ancestor.parentElement;
+    if (!ancestor) return false;
+    compounds.pop();
+    ancestor = ancestor.parentElement;
+  }
+  return true;
+}
+
+function specificity(selector) {
+  const weights = [0, 0, 0];
+  for (const part of selector.replace(/:not\(([^)]*)\)/g, "$1").match(SIMPLE_SELECTOR) ?? []) {
+    if (part === "*") continue;
+    weights[part.startsWith("#") ? 0 : /^[.:[]/.test(part) ? 1 : 2] += 1;
+  }
+  return weights[0] * 10000 + weights[1] * 100 + weights[2];
 }
 
 function validateLandmarks(document, elements) {
-  for (const tagName of ["HEADER", "NAV", "MAIN", "FOOTER", "H1"]) {
+  const html = document.documentElement;
+  assert(html?.getAttribute("lang"), "missing page language");
+  for (const tagName of ["HEADER", "NAV", "MAIN", "FOOTER", "H1", "TITLE"]) {
     assert(
       elements.some((element) => element.tagName === tagName),
       "missing required landmark or heading: " + tagName
     );
   }
-  assert.equal(
-    document.querySelectorAll(".capabilities-grid").length,
-    0,
-    "legacy .capabilities-grid must be removed"
-  );
-  const chapters = document.querySelectorAll(".story-chapter");
-  assert.equal(chapters.length, 4, "expected 4 scroll-driven narrative chapters");
-  const navLinks = document.querySelectorAll(".chapter-nav-link");
-  assert.equal(navLinks.length, 4, "expected 4 chapter navigation links");
-}
-
-function createScrollStub(chapterHeight) {
-  const observers = [];
-  let scrollTop = 0;
-
-  function parseMargins(rootMargin) {
-    const values = rootMargin.split(" ");
-    assert.equal(values.length, 4, "expected four rootMargin values");
-    return values.map((value) => {
-      const match = /^(-?\d+)(px|%)$/.exec(value);
-      assert(match, "invalid rootMargin value: " + value);
-      return match[2] === "%" ? Number(match[1]) * VIEWPORT_HEIGHT / 100 : Number(match[1]);
-    });
+  for (const tagName of ["MAIN", "H1"]) {
+    assert.equal(elements.filter((element) => element.tagName === tagName).length, 1, "expected one " + tagName);
   }
-
-  class IntersectionObserver {
-    constructor(callback, { rootMargin, threshold }) {
-      const [marginTop, , marginBottom] = parseMargins(rootMargin);
-      this.callback = callback;
-      this.rootTop = -marginTop;
-      this.rootBottom = VIEWPORT_HEIGHT + marginBottom;
-      this.threshold = threshold;
-      this.targets = [];
-      this.intersecting = new Map();
-      observers.push(this);
-    }
-
-    observe(target) {
-      this.targets.push(target);
-    }
-
-    unobserve(target) {
-      this.targets = this.targets.filter((observed) => observed !== target);
-      this.intersecting.delete(target);
-    }
+  const headings = elements.filter((element) => /^H[1-6]$/.test(element.tagName) && !isHiddenFromReaders(element));
+  let level = 0;
+  for (const heading of headings) {
+    const next = Number(heading.tagName[1]);
+    assert(next <= level + 1, "heading level skipped before: " + heading.textContent.trim());
+    level = next;
   }
-
-  function deliver(chapters) {
-    for (const observer of observers) {
-      const entries = [];
-      for (const target of observer.targets) {
-        const top = HERO_HEIGHT + chapters.indexOf(target) * chapterHeight - scrollTop;
-        const overlap = Math.min(top + chapterHeight, observer.rootBottom) - Math.max(top, observer.rootTop);
-        const isIntersecting = overlap >= 0 && overlap / chapterHeight >= observer.threshold;
-        if (observer.intersecting.get(target) !== isIntersecting) {
-          observer.intersecting.set(target, isIntersecting);
-          entries.push({ target, isIntersecting });
-        }
-      }
-      if (entries.length > 0) {
-        observer.callback(entries);
+  const main = elements.find((element) => element.tagName === "MAIN");
+  const firstLink = elements.find((element) => ["A", "BUTTON"].includes(element.tagName));
+  assert.equal(firstLink.getAttribute("href"), "#" + main.id, "the first control must skip to the content");
+  assert.equal(main.getAttribute("tabindex"), "-1", "the skip link's target must take focus");
+  for (const element of elements) {
+    if (element.tagName === "IMG") {
+      assert(element.getAttribute("alt") !== null, "image without alt: " + element.getAttribute("src"));
+      for (const size of ["width", "height"]) {
+        assert(Number(element.getAttribute(size)) > 0, "image without " + size + ": " + element.getAttribute("src"));
       }
     }
-  }
-
-  return {
-    IntersectionObserver,
-    scrollTo(chapters, position) {
-      scrollTop = position;
-      deliver(chapters);
+    if (["A", "BUTTON"].includes(element.tagName)) {
+      assert(!isHiddenFromReaders(element), "focusable control inside aria-hidden: " + element.textContent);
+      assert(element.textContent.trim() || element.getAttribute("aria-label"), "control without a name");
     }
-  };
-}
-
-function assertActiveChapter(navLinks, activeIndex) {
-  for (let index = 0; index < navLinks.length; index += 1) {
-    assert.equal(
-      navLinks[index].getAttribute("aria-current") === "true",
-      index === activeIndex,
-      "chapter link " + index + " aria-current mismatch for active chapter " + activeIndex
-    );
+    const labelled = element.getAttribute("aria-labelledby");
+    if (labelled !== null) assert(document.getElementById(labelled), "broken aria-labelledby: " + labelled);
   }
 }
-
-function validateChapters(document, scroll, chapterHeight, usesFallback) {
-  const chapters = document.querySelectorAll(".story-chapter");
-  const navLinks = document.querySelectorAll(".chapter-nav-link");
-  assert.equal(document.body.getAttribute("data-scroll-fallback"), usesFallback ? "true" : null);
-
-  scroll.scrollTo(chapters, 0);
-  assertActiveChapter(navLinks, 0);
-
-  const start = HERO_HEIGHT - VIEWPORT_HEIGHT / 2 + SCROLL_STEP / 2;
-  const end = start + chapters.length * chapterHeight;
-  const positions = [];
-  for (let position = start; position < end; position += SCROLL_STEP) {
-    positions.push(position);
-  }
-  for (const position of [...positions, ...positions.toReversed()]) {
-    scroll.scrollTo(chapters, position);
-    const center = position + VIEWPORT_HEIGHT / 2 - HERO_HEIGHT;
-    const activeIndex = Math.floor(center / chapterHeight);
-    assertActiveChapter(navLinks, activeIndex);
-    if (usesFallback) {
-      assert.equal(
-        chapters[activeIndex].getAttribute("data-visible"),
-        "true",
-        "chapter " + activeIndex + " stays hidden at the viewport center"
-      );
-    }
-  }
-}
-
-function validateChapterLinks(document) {
-  const navLinks = document.querySelectorAll(".chapter-nav-link");
-  for (let index = navLinks.length - 1; index >= 0; index -= 1) {
-    navLinks[index].dispatchEvent("click", {});
-    assertActiveChapter(navLinks, index);
-  }
-}
-
-function assertModeState(tabs, panels, activeIndex) {
-  for (let i = 0; i < tabs.length; i += 1) {
-    const isActive = i === activeIndex;
-    assert.equal(
-      tabs[i].getAttribute("aria-selected"),
-      isActive ? "true" : "false",
-      "tab " + i + " aria-selected mismatch for activeIndex " + activeIndex
-    );
-    assert.equal(
-      tabs[i].getAttribute("tabindex"),
-      isActive ? "0" : "-1",
-      "tab " + i + " tabindex mismatch for activeIndex " + activeIndex
-    );
-    assert.equal(
-      panels[i].hidden,
-      !isActive,
-      "panel " + i + " hidden mismatch for activeIndex " + activeIndex
-    );
-  }
-}
-
-function validateTabs(document) {
-  const tabs = document.querySelectorAll(".mode-tab");
-  assert(tabs.length > 1, "expected interactive mode tabs");
-  const panels = tabs.map((tab) => {
-    const panel = document.getElementById(tab.getAttribute("aria-controls"));
-    assert.ok(panel, "mode tab must control an existing panel");
-    return panel;
-  });
-
-  const initial = tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true");
-  assert(initial >= 0, "expected a selected mode tab");
-  assertModeState(tabs, panels, initial);
-
-  for (let offset = 1; offset <= tabs.length; offset += 1) {
-    const targetIndex = (initial + offset) % tabs.length;
-    const focusBefore = tabs[targetIndex].focusCount;
-    tabs[targetIndex].dispatchEvent("click", {});
-    assertModeState(tabs, panels, targetIndex);
-    assert.equal(tabs[targetIndex].focusCount, focusBefore, "click should not force focus()");
-  }
-
-  const last = tabs.length - 1;
-  function press(from, key, to) {
-    let prevented = false;
-    const focusBefore = tabs[to].focusCount;
-    tabs[from].dispatchEvent("keydown", {
-      key,
-      preventDefault() {
-        prevented = true;
-      }
-    });
-    assert(prevented, key + " must call preventDefault()");
-    assertModeState(tabs, panels, to);
-    assert.equal(tabs[to].focusCount, focusBefore + 1, key + " must focus target tab");
-    assert.equal(document.activeElement, tabs[to]);
-  }
-
-  press(initial, "End", last);
-  press(last, "Home", 0);
-  for (let index = 0; index < tabs.length; index += 1) {
-    press(index, "ArrowRight", (index + 1) % tabs.length);
-  }
-  press(0, "ArrowLeft", last);
-
-  let tabPrevented = false;
-  tabs[last].dispatchEvent("keydown", {
-    key: "Tab",
-    preventDefault() {
-      tabPrevented = true;
-    },
-  });
-  assert.equal(tabPrevented, false, "unhandled key must not call preventDefault()");
-  assertModeState(tabs, panels, last);
-}
-
-function validateCopy(context, document) {
-  const button = document.getElementById("copy-btn");
-  const command = document.getElementById("install-cmd").textContent.trim();
-  const status = document.getElementById("copy-status");
-  const timers = new Set();
-  context.window.setTimeout = (callback, delay) => {
-    assert.equal(typeof callback, "function");
-    assert(delay > 0);
-    timers.add(callback);
-    return callback;
-  };
-  context.window.clearTimeout = (timer) => assert(timers.delete(timer));
-
-  let textarea = null;
-  let selection = null;
-  let fallbackCalls = 0;
-  let fallbackSuccess = true;
-  const create = document.createElement;
-  document.createElement = (tag) => {
-    assert.equal(tag, "textarea");
-    const field = create(tag);
-    field.style = {};
-    field.select = () => {
-      selection = field.value;
-    };
-    field.setSelectionRange = (start, end) => {
-      selection = field.value.slice(start, end);
-    };
-    return field;
-  };
-  document.body.appendChild = (child) => {
-    assert.equal(textarea, null);
-    textarea = child;
-    selection = null;
-  };
-  document.body.removeChild = (child) => {
-    assert.equal(child, textarea);
-    textarea = null;
-  };
-  document.execCommand = (action) => {
-    assert.equal(action, "copy");
-    assert.equal(document.activeElement, textarea);
-    assert.equal(selection, command);
-    fallbackCalls += 1;
-    return fallbackSuccess;
-  };
-
-  button.focus();
-  const clipboardCalls = [];
-  const ClipboardPromise = vm.runInContext("Promise", context, { timeout: SCRIPT_TIMEOUT_MS });
-  context.navigator.clipboard = {
-    writeText(text) {
-      clipboardCalls.push(text);
-      return ClipboardPromise.resolve();
-    }
-  };
-  context.clickCopy = () => button.dispatchEvent("click");
-  function click(expectedLabel, expectedFallbackCalls) {
-    vm.runInContext("clickCopy()", context, { timeout: SCRIPT_TIMEOUT_MS });
-    assert.equal(fallbackCalls, expectedFallbackCalls);
-    assert.equal(textarea, null);
-    assert.equal(document.activeElement, button);
-    assert.equal(button.textContent, expectedLabel);
-    assert.equal(status.textContent, expectedLabel === "Copied"
-      ? "Copied install command to clipboard."
-      : "Select and copy the command manually.");
-    assert.equal(timers.size, 1, "copy feedback must have one reset timer");
-  }
-
-  click("Copied", 0);
-  assert.deepEqual(clipboardCalls, [command]);
-  const [reset] = timers;
-  timers.delete(reset);
-  context.resetCopy = reset;
-  vm.runInContext("resetCopy()", context, { timeout: SCRIPT_TIMEOUT_MS });
-  assert.equal(button.textContent, "Copy");
-  assert.equal(status.textContent, "");
-  assert.equal(timers.size, 0);
-
-  context.navigator.clipboard.writeText = () => ClipboardPromise.reject(new Error("clipboard denied"));
-  click("Copied", 1);
-  fallbackSuccess = false;
-  click("Failed", 2);
-  delete context.navigator.clipboard;
-  fallbackSuccess = true;
-  click("Copied", 3);
-}
-
-const MIN_NON_TEXT_CONTRAST = 3;
-const LIGHT_MEDIA = "@media (prefers-color-scheme: light)";
-const MORE_CONTRAST_MEDIA = "@media (prefers-contrast: more)";
-const LIGHT_MORE_CONTRAST_MEDIA = "@media (prefers-color-scheme: light) and (prefers-contrast: more)";
-const THEME_MEDIA = [LIGHT_MEDIA, MORE_CONTRAST_MEDIA, LIGHT_MORE_CONTRAST_MEDIA];
-const THEMES = [
-  { name: "default dark", media: [] },
-  { name: "light", media: [LIGHT_MEDIA] },
-  { name: "dark prefers-contrast: more", media: [MORE_CONTRAST_MEDIA] },
-  { name: "light prefers-contrast: more", media: THEME_MEDIA }
-];
-const CONTROL_BORDER_SURFACES = ["--ink", "--ink-elevated"];
-const CONTROL_BORDER_TOKENS = ["--control-border", ...CONTROL_BORDER_SURFACES];
-const CONTROL_BORDER_SELECTORS = [".install-bar", ".chapter-dot", ".mode-tab"];
-const BORDER_COLOR_PROPERTY = /^border(?:-(?:top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?))?(?:-color)?$/;
-const CONTROL_BORDER_VALUE = /^(?:[\w.]+\s+)*var\(\s*--control-border\s*\)$/;
-const KEYFRAME_PRELUDE = /^@(?:-webkit-)?keyframes\s+(?:"([^"]+)"|'([^']+)'|([^\s{]+))$/i;
-const CHAPTER_REVEAL_CLASSES = ["story-chapter", "chapter-copy", "chapter-stage"];
-const FALLBACK_CHAPTER_SELECTOR =
-  /body\s*\[\s*data-scroll-fallback\s*=\s*(?:"true"|'true'|true)\s*\][^,]*(?:\.story-chapter|\.chapter-copy|\.chapter-stage)/i;
 
 function parseCssDeclaration(statement) {
   const colon = statement.indexOf(":");
@@ -599,7 +396,7 @@ function parseCssColor(rawValue) {
       a: 1
     };
   }
-  const rgbaMatch = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(value);
+  const rgbaMatch = /^rgba?\(\s*([0-9.]+)[\s,]+([0-9.]+)[\s,]+([0-9.]+)(?:\s*[,/]\s*([0-9.]+))?\s*\)$/i.exec(value);
   if (rgbaMatch) {
     const r = Number(rgbaMatch[1]);
     const g = Number(rgbaMatch[2]);
@@ -640,150 +437,199 @@ function contrastRatio(first, second) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-function controlBorderTokenRules(blocks) {
+function mediaApplies(ancestors, viewport) {
+  return ancestors.every((ancestor) => ancestor.replace(/^@media ?/, "").split(" and ").every((feature) => {
+    const query = /^\((min|max)-(width|height): ?(\d+)px\)$/.exec(feature);
+    assert(query, "unsupported at-rule in site validator: " + ancestor);
+    const [, bound, axis, limit] = query;
+    return bound === "min" ? viewport[axis] >= Number(limit) : viewport[axis] <= Number(limit);
+  }));
+}
+
+function screenMatches(query, viewport, reducedMotion) {
+  return query.split(", ").some((alternative) => alternative.split(" and ").every((feature) => {
+    if (feature === "(prefers-reduced-motion: reduce)") return reducedMotion;
+    if (feature === "(orientation: landscape)") return viewport.width > viewport.height;
+    return mediaApplies([feature], viewport);
+  }));
+}
+
+function createCascade(blocks, viewport, state) {
   const rules = [];
+  const tokens = new Map();
   for (const { prelude, ancestors, declarations } of blocks) {
+    if (prelude.startsWith("@") || !mediaApplies(ancestors, viewport)) continue;
+    for (const selector of prelude.split(",").map((part) => part.trim())) {
+      rules.push({ selector, weight: specificity(selector), declarations });
+    }
     for (const { property, value } of declarations) {
-      if (!CONTROL_BORDER_TOKENS.includes(property)) continue;
-      const isTheme = prelude === ":root" &&
-        (ancestors.length === 0 || (ancestors.length === 1 && THEME_MEDIA.includes(ancestors[0])));
-      assert(isTheme, property + " is set outside the checked themes: " + [...ancestors, prelude].join(" "));
-      rules.push({ media: ancestors[0] ?? null, property, color: parseCssColor(value) });
+      if (!property.startsWith("--")) continue;
+      assert.equal(prelude, ":root", property + " is set outside :root");
+      tokens.set(property, value);
     }
   }
-  return rules;
-}
+  rules.sort((first, second) => first.weight - second.weight);
 
-function validateControlBorderContrast(blocks) {
-  const rules = controlBorderTokenRules(blocks);
-  for (const theme of THEMES) {
-    const colors = new Map();
-    for (const { media, property, color } of rules) {
-      if (media === null || theme.media.includes(media)) colors.set(property, color);
-    }
-    for (const token of CONTROL_BORDER_TOKENS) {
-      assert(colors.has(token), "missing " + token + " in " + theme.name + " theme");
-    }
-    for (const surfaceName of CONTROL_BORDER_SURFACES) {
-      const surface = colors.get(surfaceName);
-      const rendered = compositeOver(colors.get("--control-border"), surface);
-      const ratio = contrastRatio(rendered, surface);
-      assert(
-        ratio >= MIN_NON_TEXT_CONTRAST,
-        theme.name + " --control-border on " + surfaceName + " contrast " +
-          ratio.toFixed(2) + ":1 is below " + MIN_NON_TEXT_CONTRAST + ":1"
-      );
-    }
+  const resolve = (value) => value.replace(/var\(\s*(--[\w-]+)\s*\)/g, (_, token) => {
+    assert(tokens.has(token), "undefined CSS variable: " + token);
+    return resolve(tokens.get(token));
+  });
+  for (const { declarations } of rules) {
+    for (const { value } of declarations) resolve(value);
   }
+
+  return (element, properties) => {
+    let found = null;
+    for (const { selector, declarations } of rules) {
+      const wanted = declarations.filter(({ property }) => properties.includes(property));
+      if (wanted.length > 0 && matchesSelector(element, selector, state)) found = resolve(wanted.at(-1).value);
+    }
+    return found;
+  };
 }
 
-function validateControlBorderUse(blocks) {
-  const authorColorBlocks = blocks.filter(({ ancestors }) =>
-    !ancestors.some((ancestor) => ancestor.includes("(forced-colors: active)"))
-  );
-  for (const selector of CONTROL_BORDER_SELECTORS) {
-    let hasBorder = false;
-    for (const { prelude, ancestors, declarations } of authorColorBlocks) {
-      if (!prelude.split(",").some((part) => part.trim() === selector)) continue;
-      for (const { property, value } of declarations) {
-        if (!BORDER_COLOR_PROPERTY.test(property)) continue;
-        assert(
-          CONTROL_BORDER_VALUE.test(value),
-          selector + " must use var(--control-border), found " + property + ": " + value
-        );
-        if (property === "border" && ancestors.length === 0) hasBorder = true;
+function textColor(read, element) {
+  for (let node = element; node; node = node.parentElement) {
+    const value = read(node, ["color"]);
+    if (value !== null && value !== "inherit") return parseCssColor(value);
+  }
+  assert.fail("no text color set for " + element.tagName);
+}
+
+function surfaceColor(read, element) {
+  for (let node = element; node; node = node.parentElement) {
+    const value = read(node, ["background", "background-color"]);
+    if (value !== null && value !== "none") return parseCssColor(value);
+  }
+  assert.fail("no background set behind " + element.tagName);
+}
+
+function assertContrast(first, second, minimum, what) {
+  const ratio = contrastRatio(first, second);
+  assert(ratio >= minimum, what + " contrast " + ratio.toFixed(2) + ":1 is below " + minimum + ":1");
+}
+
+function validateContrast(blocks, elements) {
+  const readable = elements.filter((element) => element.ownText.trim() && !isHiddenFromReaders(element) &&
+    hasAncestor(element, elements.find((candidate) => candidate.tagName === "BODY")) && element.tagName !== "SCRIPT");
+  const controls = elements.filter((element) => ["A", "BUTTON"].includes(element.tagName));
+  assert(readable.length > 0 && controls.length > 0, "expected text and controls to check");
+  for (const viewport of VIEWPORTS) {
+    for (const state of ["", "hover"]) {
+      const read = createCascade(blocks, viewport, state);
+      for (const element of readable) {
+        assertContrast(textColor(read, element), surfaceColor(read, element), MIN_TEXT_CONTRAST,
+          "text \"" + element.ownText.trim().slice(0, 40) + "\" at " + viewport.width + "px " + state);
+      }
+      for (const button of controls.filter((element) => element.tagName === "BUTTON")) {
+        assertContrast(surfaceColor(read, button), surfaceColor(read, button.parentElement), MIN_NON_TEXT_CONTRAST,
+          "button edge at " + viewport.width + "px " + state);
       }
     }
-    assert(hasBorder, selector + " must set a border with var(--control-border)");
+    const read = createCascade(blocks, viewport, "focus");
+    const root = elements.find((element) => element.tagName === "HTML");
+    for (const [control, sky] of controls.flatMap((element) =>
+      element.closest("header") ? [[element, false]] : [[element, false], [element, true]])) {
+      root.classList.toggle("lightsky", sky);
+      const outline = read(control, ["outline"]);
+      const color = read(control, ["outline-color"]) ?? /(?:#|rgb).*$/.exec(outline ?? "")?.[0];
+      assert(color, "no focus outline on: " + control.textContent.trim());
+      assertContrast(parseCssColor(color), surfaceColor(read, control.parentElement), MIN_NON_TEXT_CONTRAST,
+        "focus outline on \"" + control.textContent.trim() + "\" at " + viewport.width + "px" + (sky ? " by day" : ""));
+    }
+    root.classList.remove("lightsky");
   }
 }
 
-function assertFullOpacity(declarations, context) {
-  for (const { property, value } of declarations) {
-    if (property !== "opacity") continue;
-    const raw = value.replace(/\s*!important\s*$/i, "").trim();
-    let numeric = Number.NaN;
-    if (/^[+-]?(?:\d+\.?\d*|\.\d+)%$/.test(raw)) {
-      numeric = Number(raw.slice(0, -1)) / 100;
-    } else if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) {
-      numeric = Number(raw);
-    }
-    assert(
-      Number.isFinite(numeric) && numeric >= 1,
-      "chapter reveal opacity must not be below 1 in " + context + ": " + raw
-    );
-  }
-}
-
-function keyframeNameFromPrelude(prelude) {
-  const match = KEYFRAME_PRELUDE.exec(prelude);
-  return match ? (match[1] ?? match[2] ?? match[3]) : null;
-}
-
-function selectsChapterElement(selector, className) {
-  const target = selector.trim().split(/[\s>+~]+/).pop();
-  return !target.includes("::") && new RegExp("\\." + className + "(?![\\w-])").test(target);
-}
-
-function validateChapterRevealOpacity(blocks) {
-  const keyframes = new Map();
-  const styleRules = [];
-  for (const block of blocks) {
-    const parentKeyframe = keyframeNameFromPrelude(block.ancestors[block.ancestors.length - 1] ?? "");
-    if (parentKeyframe) {
-      if (!keyframes.has(parentKeyframe)) keyframes.set(parentKeyframe, []);
-      keyframes.get(parentKeyframe).push(block);
-    } else if (!block.prelude.startsWith("@")) {
-      styleRules.push(block);
-    }
-  }
-
-  const styledClasses = new Set();
-  const checkedKeyframes = new Set();
-  for (const { prelude, declarations } of styleRules) {
-    const selectors = prelude.split(",");
-    const chapterClasses = CHAPTER_REVEAL_CLASSES.filter((className) =>
-      selectors.some((selector) => selectsChapterElement(selector, className))
-    );
-    for (const className of chapterClasses) styledClasses.add(className);
-    if (chapterClasses.length > 0 || FALLBACK_CHAPTER_SELECTOR.test(prelude)) {
-      assertFullOpacity(declarations, prelude);
-    }
-    const hasViewTimeline = declarations.some(({ property, value }) =>
-      property === "animation-timeline" && /\bview\s*\(/i.test(value)
-    );
-    if (chapterClasses.length === 0 && !hasViewTimeline) continue;
-    for (const { property, value } of declarations) {
-      if (property !== "animation" && property !== "animation-name") continue;
-      for (const token of value.replace(/\s*!important\s*$/i, "").split(/[\s,]+/)) {
-        const name = token.replace(/^["']|["']$/g, "");
-        if (keyframes.has(name)) checkedKeyframes.add(name);
+function validateStaticVisibility(blocks, elements) {
+  for (const viewport of VIEWPORTS) {
+    const read = createCascade(blocks, viewport, "");
+    for (const element of elements) {
+      if (isHiddenFromReaders(element) || !(element.ownText.trim() || element.tagName === "IMG")) continue;
+      for (let node = element; node; node = node.parentElement) {
+        const where = element.tagName + " \"" + element.ownText.trim().slice(0, 40) + "\" at " + viewport.width + "px";
+        assert(Number(read(node, ["opacity"]) ?? 1) === 1, "faded without JavaScript: " + where);
+        assert(read(node, ["display"]) !== "none", "not shown without JavaScript: " + where);
+        assert((read(node, ["visibility"]) ?? "visible") === "visible", "hidden without JavaScript: " + where);
+        assert(node.getAttribute("hidden") === null, "hidden attribute without JavaScript: " + where);
       }
     }
   }
+}
 
-  for (const className of CHAPTER_REVEAL_CLASSES) {
-    assert(styledClasses.has(className), "missing chapter style rule for ." + className);
+function validateFonts(root, blocks, preloads) {
+  const faces = blocks.filter(({ prelude }) => prelude === "@font-face");
+  const styles = blocks.filter(({ prelude }) => prelude !== "@font-face");
+  assert(faces.length > 0, "expected self-hosted fonts");
+  const references = new Set();
+  for (const { declarations } of faces) {
+    const values = Object.fromEntries(declarations.map(({ property, value }) => [property, value]));
+    const family = values["font-family"];
+    assert.equal(values["font-display"], "swap", family + " must show text while it loads");
+    assert(styles.some((block) => block.declarations.some(({ value }) => value.includes(family))),
+      "unused font: " + family);
+    const reference = /^url\("([^"]+)"\) format\("woff2"\)$/.exec(values.src)?.[1];
+    assert(reference, "expected one woff2 source for " + family);
+    references.add(reference);
+    const file = siteFile(root, new URL(reference, PAGE_URL).pathname);
+    assert.equal(fs.readFileSync(file).toString("latin1", 0, 4), "wOF2", "not a woff2 font: " + reference);
+    const license = fs.readFileSync(path.join(path.dirname(file), "LICENSE"), "utf8");
+    assert(/SIL OPEN FONT LICENSE Version 1\.1/i.test(license), "missing font license for " + family);
   }
-  for (const name of checkedKeyframes) {
-    for (const frame of keyframes.get(name)) {
-      assertFullOpacity(frame.declarations, "@keyframes " + name);
-    }
+  for (const reference of preloads) {
+    assert(references.has(reference), "preloaded font is not the one styles.css loads: " + reference);
   }
 }
 
-function validateCss(root) {
+function validateAssets(root, references) {
+  const used = new Set();
+  for (const reference of references) {
+    const url = new URL(reference, PAGE_URL);
+    if (url.origin !== PAGE_URL.origin || !url.pathname.startsWith("/assets/")) continue;
+    const file = siteFile(root, url.pathname);
+    used.add(file);
+    const version = url.searchParams.get("v");
+    if (version !== null) {
+      assert.equal(version, createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
+        "stale version in " + reference);
+    }
+  }
+  for (const entry of fs.readdirSync(path.join(root, "assets"), { recursive: true, withFileTypes: true })) {
+    const file = path.join(entry.parentPath, entry.name);
+    if (entry.isFile() && entry.name !== "LICENSE") assert(used.has(file), "unused asset: " + path.relative(root, file));
+  }
+}
+
+function resourceReferences(elements) {
+  const references = [];
+  for (const element of elements) {
+    const srcset = element.getAttribute("srcset");
+    if (srcset !== null) references.push(...srcset.split(",").map((candidate) => candidate.trim().split(/\s+/)[0]));
+    if (element.getAttribute("src") !== null) references.push(element.getAttribute("src"));
+    if (element.tagName === "LINK" && element.getAttribute("rel") !== "canonical") {
+      references.push(element.getAttribute("href"));
+    }
+  }
+  return references;
+}
+
+function validateCss(root, elements) {
   const css = fs.readFileSync(siteFile(root, "/styles.css"), "utf8");
   assert(css.trim(), "empty styles.css");
   const { blocks, urls } = parseCss(css);
-  for (const target of urls) {
-    if (target.startsWith("#")) continue;
+  const files = urls.filter((target) => !target.startsWith("#"));
+  const references = [...files, ...resourceReferences(elements)];
+  for (const target of references) {
     const url = new URL(target, PAGE_URL);
-    if (url.origin === PAGE_URL.origin) siteFile(root, url.pathname);
+    assert.equal(url.origin, PAGE_URL.origin, "the page must not load from another site: " + target);
+    siteFile(root, url.pathname);
   }
-  validateControlBorderContrast(blocks);
-  validateControlBorderUse(blocks);
-  validateChapterRevealOpacity(blocks);
+  validateAssets(root, references);
+  validateFonts(root, blocks, elements
+    .filter((element) => element.getAttribute("rel") === "preload" && element.getAttribute("as") === "font")
+    .map((element) => element.getAttribute("href")));
+  validateContrast(blocks, elements);
+  validateStaticVisibility(blocks, elements);
 }
 
 function siteFile(root, pathname) {
@@ -839,61 +685,220 @@ function validateReferences(root, document, elements, appFile) {
   return appScript;
 }
 
-function validateSite(directory) {
+function snapshot(elements) {
+  return elements.map((element) => [
+    element.textContent,
+    [...element.style.written],
+    ["on", "dark", "lightsky", "under"].map((name) => element.classList.contains(name))
+  ]);
+}
+
+function startApp({ html, appScript, appSource }, { viewport = VIEWPORTS[0], reducedMotion = false } = {}) {
+  const deferred = appScript.getAttribute("defer") !== null ||
+    appScript.getAttribute("type")?.trim().toLowerCase() === "module";
+  const seesWholeDocument = deferred && appScript.getAttribute("async") === null;
+  const { document, elements, page } = seesWholeDocument
+    ? parseHtmlDocument(html)
+    : parseHtmlDocument(html.slice(0, appScript.startOffset), true);
+  const listeners = Object.create(null);
+  const motionListeners = [];
+  const frames = [];
+  const timers = new Map();
+  const { width, height } = viewport;
+  let reloads = 0;
+  const sections = elements.filter((element) => element.getAttribute("data-from") !== null);
+  const window = {
+    document,
+    navigator: {},
+    innerWidth: width,
+    innerHeight: height,
+    scrollY: 0,
+    matchMedia(query) {
+      return { matches: screenMatches(query, viewport, reducedMotion), addEventListener: (_, listener) => motionListeners.push(listener) };
+    },
+    getComputedStyle: () => ({ paddingTop: "90px" }),
+    location: { reload: () => { reloads += 1; } },
+    addEventListener: (eventType, listener) => (listeners[eventType] ??= []).push(listener),
+    requestAnimationFrame: (callback) => frames.push(callback),
+    setTimeout(callback, delay) {
+      assert(delay > 0, "expected a positive delay");
+      timers.set(callback, callback);
+      return callback;
+    },
+    clearTimeout: (timer) => timers.delete(timer)
+  };
+  page.rect = (element) => {
+    const index = sections.findIndex((section) => section === element || hasAncestor(element, section));
+    const isSection = sections.includes(element);
+    const top = Math.max(0, index) * SECTION_HEIGHT - window.scrollY;
+    return { left: 0, top, width: isSection ? width : index < 0 ? width / 10 : width / 2, height: isSection ? SECTION_HEIGHT : 200 };
+  };
+  const context = vm.createContext(window);
+  vm.runInContext(appSource, context, { filename: "site/app.js", timeout: SCRIPT_TIMEOUT_MS });
+  const dispatch = (eventType) => {
+    for (const listener of listeners[eventType] ?? []) listener({});
+    for (const frame of frames.splice(0)) frame(0);
+  };
+  return {
+    context,
+    document,
+    elements,
+    timers,
+    motionListeners,
+    dispatch,
+    pageHeight: sections.length * SECTION_HEIGHT,
+    reloads: () => reloads,
+    scrollTo(position) {
+      window.scrollY = position;
+      dispatch("scroll");
+    }
+  };
+}
+
+function validateRebuild(app) {
+  assert.equal(app.motionListeners.length, 1, "expected one listener for the motion setting and window shape");
+  app.motionListeners[0]({});
+  assert.equal(app.reloads(), 1, "a changed motion setting or window shape must rebuild the page");
+}
+
+function validateStillPage(source, options) {
+  const app = startApp(source, options);
+  const before = snapshot(app.elements.filter((element) => !isHiddenFromReaders(element)));
+  assert(!app.document.documentElement.classList.contains("live"), "reduced motion or a short window must keep the static page");
+  for (const eventType of ["load", "resize"]) app.dispatch(eventType);
+  app.scrollTo(app.pageHeight / 2);
+  assert.deepEqual(snapshot(app.elements.filter((element) => !isHiddenFromReaders(element))), before,
+    "the static page must not move on scroll");
+  validateRebuild(app);
+}
+
+function validateScroll(source, viewport) {
+  const app = startApp(source, { viewport });
+  const { document } = app;
+  assert(document.documentElement.classList.contains("live"), "expected the scroll story when motion is allowed");
+  for (const eventType of ["load", "resize"]) app.dispatch(eventType);
+
+  const clock = document.querySelector("#clock");
+  const typed = document.querySelector("#typed");
+  const command = parseHtmlDocument(source.html).document.querySelector("#typed").textContent;
+  const lists = ["#steps li", "#caps li"].map((selector) => document.querySelectorAll(selector));
+  const seen = new Set();
+  const positions = [];
+  for (let position = 0; position <= app.pageHeight - viewport.height; position += SCROLL_STEP) positions.push(position);
+
+  const down = [];
+  const times = [];
+  let isTyped = false;
+  for (const position of positions) {
+    app.scrollTo(position);
+    down.push(JSON.stringify(snapshot(app.elements)));
+    assert.match(clock.textContent, /^([01]\d|2[0-3]):[0-5]\d$/, "invalid clock");
+    const [hours, minutes] = clock.textContent.split(":").map(Number);
+    times.push((hours < 12 ? hours + 24 : hours) * 60 + minutes);
+    assert(times.length < 2 || times.at(-1) >= times.at(-2), "the clock ran backwards while scrolling down");
+    isTyped ||= typed.textContent === command;
+    for (const list of lists) {
+      assert(list.length > 1, "expected steps to scroll through");
+      const shown = list.filter((element) => element.classList.contains("on"));
+      assert.equal(shown.length, 1, "exactly one step must show at a time");
+      seen.add(shown[0]);
+    }
+  }
+  assert(times.at(-1) > times[0], "the clock must move with the scroll");
+  assert(isTyped, "the command must be typed out in full");
+  assert(lists.flat().every((element) => seen.has(element)), "a step never shows while scrolling");
+
+  for (let index = positions.length - 1; index >= 0; index -= 1) {
+    app.scrollTo(positions[index]);
+    assert(JSON.stringify(snapshot(app.elements)) === down[index],
+      "scrolling up shows another page than scrolling down at " + positions[index] + "px");
+  }
+
+  validateRebuild(app);
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+async function validateCopy(source) {
+  const { context, document, timers } = startApp(source, { reducedMotion: true });
+  const status = document.querySelector("[role]");
+  assert.equal(status.getAttribute("role"), "status", "expected a status region for copy feedback");
+  const buttons = document.querySelectorAll("[data-copy]");
+  assert(buttons.length > 0, "expected copy buttons");
+
+  let selected = null;
+  let canCopySelection = true;
+  let fallbackCalls = 0;
+  context.getSelection = () => ({
+    selectAllChildren: (element) => { selected = element; },
+    removeAllRanges: () => { selected = null; }
+  });
+  document.execCommand = (action) => {
+    assert.equal(action, "copy");
+    assert(selected, "nothing selected to copy");
+    fallbackCalls += 1;
+    return canCopySelection;
+  };
+  const written = [];
+  const working = { writeText: async (text) => { written.push(text); } };
+  const denied = { writeText: async () => { throw new Error("clipboard denied"); } };
+
+  for (const button of buttons) {
+    const code = button.parentElement.querySelector("code");
+    const command = button.getAttribute("data-copy");
+    assert.equal(button.getAttribute("type"), "button");
+    assert.equal(code.textContent, command, "the button copies another command than the one shown");
+    const label = button.textContent;
+
+    const click = async (clipboard, expectedLabel, expectedFallbackCalls) => {
+      if (clipboard) context.navigator.clipboard = clipboard; else delete context.navigator.clipboard;
+      fallbackCalls = 0;
+      button.dispatchEvent("click");
+      await settle();
+      assert.equal(button.textContent, expectedLabel);
+      assert.equal(fallbackCalls, expectedFallbackCalls);
+      assert(status.textContent.trim(), "copy result must be announced");
+      assert.equal(timers.size, 1, "copy feedback must have one reset timer");
+    };
+    canCopySelection = true;
+    await click(working, "Copied", 0);
+    assert.equal(written.at(-1), command);
+    await click(denied, "Copied", 1);
+    await click(null, "Copied", 1);
+    assert.equal(selected, null, "a finished copy must clear the selection");
+    canCopySelection = false;
+    await click(denied, "Selected", 1);
+    assert.equal(selected, code, "the command must stay selected when it cannot be copied");
+    selected = null;
+
+    const [reset] = timers.values();
+    timers.clear();
+    reset();
+    assert.equal(button.textContent, label);
+    assert.equal(status.textContent, "");
+  }
+}
+
+async function validateSite(directory) {
   const root = fs.realpathSync(directory);
   const html = fs.readFileSync(siteFile(root, PAGE_URL.pathname), "utf8");
   const { document, elements } = parseHtmlDocument(html);
   assert(document.body, "missing document body");
+  assert(!document.documentElement.classList.contains("live"), "the page must start static, without JavaScript");
   validateLandmarks(document, elements);
-  validateCss(root);
+  validateCss(root, elements);
   const appFile = siteFile(root, "/app.js");
   const appScript = validateReferences(root, document, elements, appFile);
-  const deferred = appScript.getAttribute("defer") !== null ||
-    appScript.getAttribute("type")?.trim().toLowerCase() === "module";
-  const runsWithWholeDocument = deferred && appScript.getAttribute("async") === null;
-  const appSource = fs.readFileSync(appFile, "utf8");
-
-  function startApp(windowStub) {
-    const appDocument = runsWithWholeDocument
-      ? parseHtmlDocument(html).document
-      : parseHtmlDocument(html.slice(0, appScript.startOffset), true).document;
-    const context = vm.createContext({
-      document: appDocument,
-      window: windowStub,
-      navigator: {}
-    }, { microtaskMode: "afterEvaluate" });
-    vm.runInContext(appSource, context, { filename: "site/app.js", timeout: SCRIPT_TIMEOUT_MS });
-    return {
-      context,
-      document: appDocument,
-      run(check) {
-        context.check = check;
-        vm.runInContext("check()", context, { timeout: SCRIPT_TIMEOUT_MS });
-      }
-    };
-  }
-
-  const app = startApp({});
-  assert.equal(app.document.body.getAttribute("data-scroll-fallback"), null, "chapters must stay visible without an observer");
-  app.run(() => validateTabs(app.document));
-  app.run(() => validateChapterLinks(app.document));
-  validateCopy(app.context, app.document);
-
-  for (const chapterHeight of CHAPTER_HEIGHTS) {
-    for (const usesFallback of [true, false]) {
-      const scroll = createScrollStub(chapterHeight);
-      const scrollApp = startApp({
-        CSS: { supports: () => !usesFallback },
-        IntersectionObserver: scroll.IntersectionObserver
-      });
-      scrollApp.run(() => validateChapters(scrollApp.document, scroll, chapterHeight, usesFallback));
-    }
-  }
+  const source = { html, appScript, appSource: fs.readFileSync(appFile, "utf8") };
+  validateStillPage(source, { reducedMotion: true });
+  for (const viewport of STILL_VIEWPORTS) validateStillPage(source, { viewport });
+  for (const viewport of VIEWPORTS) validateScroll(source, viewport);
+  await validateCopy(source);
 }
 
-function main() {
+async function main() {
   if (process.argv.length === 3) {
-    validateSite(process.argv[2]);
+    await validateSite(process.argv[2]);
     return;
   }
   assert.equal(process.argv.length, 2, "usage: node site/validate.js [document-root]");
@@ -902,10 +907,13 @@ function main() {
     execFileSync("docker", [
       "buildx", "build", "--platform", "linux/arm64", "--output", "type=local,dest=" + imageRoot, __dirname
     ], { stdio: "inherit" });
-    validateSite(path.join(imageRoot, "usr/share/nginx/html"));
+    await validateSite(path.join(imageRoot, "usr/share/nginx/html"));
   } finally {
     fs.rmSync(imageRoot, { recursive: true, force: true });
   }
 }
 
-main();
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

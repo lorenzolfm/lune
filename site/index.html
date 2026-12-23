@@ -1,467 +1,190 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>lune — From issue to landed PR, always running</title>
-  <meta name="description" content="Lune keeps worktree terminals, autonomous agents, and multi-machine flows alive in one workspace so nothing stops when you switch context.">
-  <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#0c0b14" media="(prefers-color-scheme: dark) and (prefers-contrast: more)">
-  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light) and (prefers-contrast: more)">
-  <meta name="theme-color" content="#0c0b14" media="(prefers-contrast: more)">
-  <meta name="theme-color" content="#f8f7fc" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0f0f17">
-  <link rel="canonical" href="https://lune.lorenzo.sh">
-  <link rel="icon" type="image/svg+xml" href="assets/icon.svg">
-  <link rel="stylesheet" href="styles.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lune, coding agents through the night</title>
+<meta name="description" content="lune runs coding agents in their own git worktrees, reviews what they write, fixes CI and lands the pull request, and keeps going when you close the window.">
+<meta name="theme-color" content="#0f3350">
+<link rel="canonical" href="https://lune.lorenzo.sh">
+<link rel="icon" type="image/svg+xml" href="assets/icon.svg">
+<link rel="preload" href="assets/fonts/kaisei-tokumin/800.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/zen-kaku-gothic-new/500.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
 </head>
 <body id="top">
-  <a class="skip-link" href="#main-content">Skip to main content</a>
-  <div class="scroll-progress" aria-hidden="true"></div>
+<a class="skip" href="#main">Skip to the content</a>
+<div class="scene" aria-hidden="true">
+<div class="sky k0"></div><div class="sky k1"></div><div class="sky k2"></div><div class="sky k3"></div><div class="sky k4"></div>
+<svg class="stars" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMin slice"><circle cx="402" cy="178" r="1.6"/><circle cx="1278" cy="495" r="2.2"/><circle cx="3" cy="239" r="1.2"/><circle cx="1317" cy="91" r="0.9"/><circle cx="795" cy="386" r="0.9"/><circle cx="979" cy="443" r="1.6"/><circle cx="1302" cy="176" r="1.6"/><circle cx="948" cy="205" r="0.9"/><circle cx="1484" cy="113" r="0.9"/><circle cx="56" cy="110" r="1.6"/><circle cx="1343" cy="109" r="2.2"/><circle cx="971" cy="323" r="1.2"/><circle cx="319" cy="271" r="0.9"/><circle cx="43" cy="75" r="0.9"/><circle cx="1078" cy="369" r="0.9"/><circle cx="888" cy="496" r="0.9"/><circle cx="432" cy="78" r="0.9"/><circle cx="599" cy="249" r="2.2"/><circle cx="667" cy="148" r="1.6"/><circle cx="268" cy="85" r="1.2"/><circle cx="938" cy="325" r="2.2"/><circle cx="861" cy="409" r="2.2"/><circle cx="267" cy="263" r="2.2"/><circle cx="1045" cy="76" r="1.6"/><circle cx="1590" cy="121" r="0.9"/><circle cx="1589" cy="395" r="0.9"/><circle cx="289" cy="236" r="0.9"/><circle cx="1139" cy="85" r="2.2"/><circle cx="1086" cy="274" r="0.9"/><circle cx="1147" cy="84" r="0.9"/><circle cx="567" cy="81" r="0.9"/><circle cx="1039" cy="227" r="0.9"/><circle cx="1556" cy="445" r="0.9"/><circle cx="907" cy="173" r="2.2"/><circle cx="1241" cy="254" r="1.2"/><circle cx="926" cy="252" r="1.6"/><circle cx="1039" cy="471" r="2.2"/><circle cx="531" cy="461" r="0.9"/><circle cx="916" cy="106" r="0.9"/><circle cx="803" cy="222" r="0.9"/><circle cx="1374" cy="141" r="0.9"/><circle cx="435" cy="329" r="0.9"/><circle cx="1591" cy="111" r="1.2"/><circle cx="292" cy="146" r="0.9"/><circle cx="957" cy="133" r="0.9"/><circle cx="815" cy="440" r="0.9"/><circle cx="1367" cy="412" r="0.9"/><circle cx="1446" cy="218" r="2.2"/><circle cx="827" cy="179" r="0.9"/><circle cx="730" cy="171" r="1.2"/><circle cx="39" cy="178" r="1.6"/><circle cx="902" cy="346" r="1.6"/><circle cx="678" cy="256" r="1.2"/><circle cx="1049" cy="482" r="0.9"/><circle cx="468" cy="488" r="0.9"/><circle cx="172" cy="150" r="0.9"/><circle cx="1595" cy="120" r="0.9"/><circle cx="864" cy="421" r="1.2"/><circle cx="831" cy="110" r="2.2"/><circle cx="1168" cy="246" r="1.2"/><circle cx="183" cy="155" r="0.9"/><circle cx="871" cy="446" r="1.2"/><circle cx="34" cy="311" r="1.2"/><circle cx="171" cy="299" r="0.9"/><circle cx="136" cy="150" r="0.9"/><circle cx="929" cy="75" r="2.2"/><circle cx="855" cy="463" r="1.2"/><circle cx="1273" cy="104" r="2.2"/><circle cx="1453" cy="140" r="0.9"/><circle cx="330" cy="149" r="0.9"/><circle cx="413" cy="466" r="1.2"/><circle cx="1087" cy="374" r="1.2"/><circle cx="912" cy="248" r="0.9"/><circle cx="554" cy="182" r="0.9"/><circle cx="512" cy="79" r="0.9"/><circle cx="1501" cy="251" r="0.9"/><circle cx="1053" cy="237" r="1.6"/><circle cx="217" cy="323" r="1.6"/><circle cx="1344" cy="246" r="1.6"/><circle cx="1037" cy="166" r="0.9"/></svg>
+<div class="sun"></div>
+<svg class="moon" viewBox="-130 -130 260 260"><circle class="halo" r="128"/><circle class="halo" r="112"/><circle class="earth" r="96"/><clipPath id="lit"><path id="phase" d="M0 -96A96 96 0 0 1 0 96A70 96 0 0 0 0 -96Z"/></clipPath><g clip-path="url(#lit)"><circle class="disc" r="96"/><path class="mare" d="M-52 -46C-30 -72 6 -64 10 -40C14 -18 -14 -14 -20 4C-26 20 -58 18 -64 -4C-68 -20 -62 -36 -52 -46ZM26 -34C44 -48 66 -30 62 -10C58 8 34 8 26 -8C22 -18 20 -28 26 -34ZM-10 34C8 22 38 28 40 46C42 64 8 72 -8 60C-18 52 -20 42 -10 34Z"/></g></svg>
+<svg class="land" viewBox="0 0 1600 900" preserveAspectRatio="xMaxYMax slice">
+<clipPath id="ridge"><path d="M0 540C120 500 200 520 320 505C480 490 640 506 740 470C800 446 830 400 882 372C927 348 962 352 1004 388C1060 440 1100 472 1170 470C1260 468 1320 424 1400 430C1480 436 1540 470 1600 462V680H0Z"/></clipPath><path class="c-far" d="M0 540C120 500 200 520 320 505C480 490 640 506 740 470C800 446 830 400 882 372C927 348 962 352 1004 388C1060 440 1100 472 1170 470C1260 468 1320 424 1400 430C1480 436 1540 470 1600 462V680H0Z"/>
+<g clip-path="url(#ridge)"><path class="c-snow" transform="translate(192 0)" d="M690 366C735 348 770 352 812 388C828 402 842 415 856 427C832 424 822 410 804 418C786 428 776 404 756 412C738 420 728 402 708 416C692 426 676 412 650 402C664 390 677 379 690 366Z"/></g>
+<path class="c-mid" d="M0 610C120 560 210 540 330 566C450 592 520 600 640 570C760 540 850 560 960 584C1080 610 1180 560 1300 540C1420 522 1500 560 1600 548V680H0Z"/>
+<path class="c-shore" d="M0 662q23.0 -24 46 0q25.5 -56 51 0q14.5 -20 29 0q30.0 -22 60 0q24.5 -52 49 0q14.5 -48 29 0q19.5 -18 39 0q15.5 -42 31 0q26.0 -20 52 0q20.5 -20 41 0q26.5 -18 53 0q16.5 -30 33 0q14.5 -52 29 0q25.5 -18 51 0q20.0 -18 40 0q17.0 -34 34 0q26.0 -24 52 0q30.0 -22 60 0q22.5 -50 45 0q18.5 -22 37 0q19.0 -38 38 0q16.0 -50 32 0q15.0 -52 30 0q14.5 -54 29 0q19.5 -46 39 0q30.0 -42 60 0q23.0 -44 46 0q27.5 -38 55 0q22.5 -30 45 0q18.5 -60 37 0q20.5 -20 41 0q22.5 -48 45 0q28.5 -36 57 0q27.0 -34 54 0q15.0 -22 30 0q29.0 -42 58 0q18.0 -36 36 0q17.5 -46 35 0V676H0Z"/>
+<rect class="c-water" y="660" width="1600" height="240"/>
+<rect class="c-water2" y="760" width="1600" height="140"/>
+<path class="c-house" d="M250 664V644H297V664Z"/><path class="c-roof" d="M242 647Q259 642 265 631H282Q288 642 305 647Z"/>
+<path class="c-house" d="M319 664V639H363V664Z"/><path class="c-roof" d="M311 642Q328 637 333 624H349Q354 637 371 642Z"/>
+<path class="c-house" d="M385 659V638H433V659Z"/><path class="c-roof" d="M377 641Q395 636 400 623H418Q423 636 441 641Z"/>
+<path class="c-house" d="M452 664V644H488V664Z"/><path class="c-roof" d="M444 647Q459 642 464 626H476Q481 642 496 647Z"/>
+<path class="c-house" d="M506 662V631H549V662Z"/><path class="c-roof" d="M498 634Q515 629 520 613H535Q540 629 557 634Z"/>
+<path class="c-house" d="M567 663V641H612V663Z"/><path class="c-roof" d="M559 644Q576 639 581 628H598Q603 639 620 644Z"/>
+<path class="c-house" d="M631 661V638H666V661Z"/><path class="c-roof" d="M623 641Q638 636 642 624H655Q659 636 674 641Z"/>
+<path class="c-house" d="M677 662V636H723V662Z"/><path class="c-roof" d="M669 639Q686 634 692 623H708Q714 634 731 639Z"/>
+<path class="c-house" d="M739 660V636H790V660Z"/><path class="c-roof" d="M731 639Q749 634 755 617H774Q780 634 798 639Z"/>
+<path class="c-house" d="M802 664V639H849V664Z"/><path class="c-roof" d="M794 642Q811 637 817 623H834Q840 637 857 642Z"/>
+<path class="c-house" d="M855 660V638H894V660Z"/><path class="c-roof" d="M847 641Q863 636 867 620H882Q886 636 902 641Z"/>
+<path class="c-house" d="M905 663V636H939V663Z"/><path class="c-roof" d="M897 639Q912 634 916 622H928Q932 634 947 639Z"/>
+<path class="c-house" d="M943 663V637H981V663Z"/><path class="c-roof" d="M935 640Q951 635 955 622H969Q973 635 989 640Z"/>
+<path class="c-house" d="M995 663V632H1033V663Z"/><path class="c-roof" d="M987 635Q1003 630 1007 615H1021Q1025 630 1041 635Z"/>
+<path class="c-house" d="M1051 662V636H1102V662Z"/><path class="c-roof" d="M1043 639Q1061 634 1067 620H1086Q1092 634 1110 639Z"/>
+<path class="c-house" d="M1118 664V637H1155V664Z"/><path class="c-roof" d="M1110 640Q1125 635 1130 621H1143Q1148 635 1163 640Z"/>
+<path class="c-house" d="M1160 660V639H1200V660Z"/><path class="c-roof" d="M1152 642Q1168 637 1173 623H1187Q1192 637 1208 642Z"/>
+<g class="w" data-on="0" data-off="1489"><rect x="259" y="652" width="9" height="9"/><rect x="279" y="652" width="9" height="9"/><rect class="r" x="260" y="666" width="27" height="34"/></g>
+<g class="w" data-on="0" data-off="1468" data-again="1880"><rect x="328" y="647" width="9" height="9"/><rect x="345" y="647" width="9" height="9"/><rect class="r" x="329" y="666" width="24" height="34"/></g>
+<g class="w" data-on="0" data-off="1431"><rect x="461" y="652" width="9" height="9"/><rect x="470" y="652" width="9" height="9"/><rect class="r" x="462" y="666" width="16" height="34"/></g>
+<g class="w" data-on="0" data-off="1436" data-again="1845"><rect x="515" y="639" width="9" height="9"/><rect x="531" y="639" width="9" height="9"/><rect class="r" x="516" y="666" width="23" height="34"/></g>
+<g class="w agent" data-on="1390"><circle cx="590" cy="653" r="26"/><rect x="582" y="647" width="16" height="13"/><rect class="r" x="584" y="666" width="12" height="74"/></g>
+<g class="w" data-on="0" data-off="1413" data-again="1880"><rect x="686" y="644" width="9" height="9"/><rect x="705" y="644" width="9" height="9"/><rect class="r" x="687" y="666" width="26" height="34"/></g>
+<g class="w" data-on="0" data-off="1447"><rect x="748" y="644" width="9" height="9"/><rect x="772" y="644" width="9" height="9"/><rect class="r" x="749" y="666" width="31" height="34"/></g>
+<g class="w" data-on="0" data-off="1421" data-again="1860"><rect x="811" y="647" width="9" height="9"/><rect x="831" y="647" width="9" height="9"/><rect class="r" x="812" y="666" width="27" height="34"/></g>
+<g class="w agent" data-on="1395"><circle cx="874" cy="650" r="26"/><rect x="866" y="644" width="16" height="13"/><rect class="r" x="868" y="666" width="12" height="74"/></g>
+<g class="w" data-on="0" data-off="1425" data-again="1872"><rect x="914" y="644" width="9" height="9"/><rect x="921" y="644" width="9" height="9"/><rect class="r" x="915" y="666" width="14" height="34"/></g>
+<g class="w" data-on="0" data-off="1470"><rect x="952" y="645" width="9" height="9"/><rect x="963" y="645" width="9" height="9"/><rect class="r" x="953" y="666" width="18" height="34"/></g>
+<g class="w" data-on="0" data-off="1475" data-again="1845"><rect x="1004" y="640" width="9" height="9"/><rect x="1015" y="640" width="9" height="9"/><rect class="r" x="1005" y="666" width="18" height="34"/></g>
+<g class="w agent" data-on="1400"><circle cx="1136" cy="649" r="26"/><rect x="1128" y="643" width="16" height="13"/><rect class="r" x="1130" y="666" width="12" height="74"/></g>
+<g class="w" data-on="0" data-off="1412" data-again="1845"><rect x="1169" y="647" width="9" height="9"/><rect x="1182" y="647" width="9" height="9"/><rect class="r" x="1170" y="666" width="20" height="34"/></g>
+<rect class="c-ripple" x="107" y="716" width="40" height="2" rx="1"/>
+<rect class="c-ripple" x="309" y="827" width="65" height="2" rx="1"/>
+<rect class="c-ripple" x="744" y="847" width="46" height="2" rx="1"/>
+<rect class="c-ripple" x="144" y="743" width="136" height="2" rx="1"/>
+<rect class="c-ripple" x="304" y="852" width="104" height="2" rx="1"/>
+<rect class="c-ripple" x="711" y="844" width="133" height="2" rx="1"/>
+<rect class="c-ripple" x="971" y="721" width="69" height="2" rx="1"/>
+<rect class="c-ripple" x="999" y="809" width="162" height="2" rx="1"/>
+<rect class="c-ripple" x="990" y="769" width="61" height="2" rx="1"/>
+<rect class="c-ripple" x="295" y="716" width="127" height="2" rx="1"/>
+<rect class="c-ripple" x="542" y="812" width="81" height="2" rx="1"/>
+<rect class="c-ripple" x="1057" y="695" width="92" height="2" rx="1"/>
+<rect class="c-ripple" x="1081" y="782" width="77" height="2" rx="1"/>
+<rect class="c-ripple" x="1112" y="696" width="116" height="2" rx="1"/>
+<rect class="c-ripple" x="186" y="868" width="106" height="2" rx="1"/>
+<rect class="c-ripple" x="1061" y="783" width="82" height="2" rx="1"/>
+<rect class="c-ripple" x="728" y="747" width="168" height="2" rx="1"/>
+<rect class="c-ripple" x="675" y="852" width="97" height="2" rx="1"/>
+<rect class="c-ripple" x="399" y="751" width="142" height="2" rx="1"/>
+<rect class="c-ripple" x="464" y="741" width="166" height="2" rx="1"/>
+<rect class="c-ripple" x="728" y="877" width="47" height="2" rx="1"/>
+<rect class="c-ripple" x="57" y="761" width="160" height="2" rx="1"/>
+<rect class="c-ripple" x="530" y="739" width="128" height="2" rx="1"/>
+<rect class="c-ripple" x="915" y="875" width="129" height="2" rx="1"/>
+<rect class="c-ripple" x="746" y="710" width="96" height="2" rx="1"/>
+<rect class="c-ripple" x="209" y="748" width="160" height="2" rx="1"/>
+<path class="c-near" d="M760 900C880 872 960 850 1060 838C1150 827 1210 822 1300 824C1420 826 1520 806 1600 796V900Z"/>
+<path class="c-wall" d="M1196 832V712H1430V832Z"/><path class="c-wallshade" d="M1384 832V712H1430V832Z"/>
+<path class="c-eave" d="M1158 722Q1216 704 1246 646H1380Q1410 704 1468 722Z"/><path class="c-ridge" d="M1240 640H1386V650H1240Z"/>
+<g id="home"><rect class="pane" id="homepane" x="1244" y="742" width="112" height="61"/><path class="c-sill" d="M1238 736H1362V742H1238ZM1238 803H1362V809H1238ZM1238 736H1244V809H1238ZM1356 736H1362V809H1356ZM1298 742H1302V803H1298Z"/></g>
+<path class="c-pine" d="M1500 900C1512 800 1492 720 1524 640C1546 584 1530 520 1552 452L1564 456C1552 530 1566 590 1546 650C1524 726 1540 806 1536 900Z"/>
+<path class="c-pine" d="M1474 454q15 -30 43 -22q21 -26 48 -10q34 -14 53 12q26 2 28 20q-86 12 -172 0Z"/>
+<path class="c-pine" d="M1404 520q17 -30 48 -22q23 -26 54 -10q38 -14 60 12q29 2 31 20q-96 12 -192 0Z"/>
+<path class="c-pine" d="M1500 548q16 -30 45 -22q22 -26 50 -10q36 -14 56 12q27 2 29 20q-90 12 -180 0Z"/>
+<path class="c-pine" d="M1394 608q15 -30 42 -22q20 -26 47 -10q34 -14 52 12q25 2 27 20q-84 12 -168 0Z"/>
+<path class="c-pine" d="M1480 642q19 -30 52 -22q25 -26 58 -10q42 -14 64 12q31 2 33 20q-104 12 -208 0Z"/>
+<path class="c-pine" d="M1478 406q10 -30 27 -22q13 -26 30 -10q22 -14 33 12q16 2 17 20q-54 12 -108 0Z"/>
+</svg>
+</div>
+<header>
+  <a class="brand" href="#top">lune</a>
+  <time id="clock" aria-hidden="true">23:04</time>
+  <nav aria-label="Main"><a href="#install">Install</a><a href="https://github.com/lorenzolfm/lune">GitHub</a></nav>
+</header>
 
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="lune home">
-        <span class="brand-badge">
-          <img class="brand-icon" src="assets/icon.svg" alt="" width="24" height="24">
-        </span>
-        <span class="brand-name">lune</span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="#install">Install</a>
-        <a href="#workflow">Workflow</a>
-        <a href="#modes">Modes</a>
-        <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
-      </nav>
+<main id="main" tabindex="-1">
+<section class="hero" data-from="1384" data-to="1387">
+  <div class="copy">
+    <h1>Go to bed. The&nbsp;work keeps&nbsp;going.</h1>
+    <p>lune gives every issue its own git worktree and a coding agent. It reviews what the agent wrote, fixes CI and lands the pull request.</p>
+    <div class="cmd"><code>brew install lorenzolfm/tap/lune</code><button type="button" data-copy="brew install lorenzolfm/tap/lune">Copy</button></div>
+    <p class="fine">macOS and Linux. <a href="#install">Other ways to install</a></p>
+  </div>
+</section>
+
+<section class="pin issue" data-from="1389" data-to="1410" aria-labelledby="h-issue">
+  <div class="stage">
+    <div class="copy">
+      <h2 id="h-issue">Hand over the issue.</h2>
+      <p>One command makes a worktree and puts an agent in it: Claude Code, Codex, pi or Antigravity. Do it again for the next one. They never touch each other’s files.</p>
     </div>
-  </header>
+    <p class="typed"><span class="sr">lune start --ship '#42'</span><span aria-hidden="true" id="typed">lune start --ship '#42'</span><i aria-hidden="true"></i></p>
+    <figure class="shot tall" id="tree"><img loading="lazy" decoding="async" src="assets/work-sidebar.webp" width="524" height="547" alt="lune's Work sidebar: four worktrees, search-index at 1/4 implement, offline-cache at 2/4 review, quick-open queued and dark-mode merged"></figure>
+  </div>
+</section>
 
-  <main id="main-content" tabindex="-1">
-    <section class="hero-band" id="install" aria-labelledby="hero-heading">
-      <div class="container hero-grid">
-        <div class="hero-primary">
-          <h1 id="hero-heading">From issue to landed PR, always running.</h1>
-          <p class="hero-lead">
-            Lune keeps worktree terminals, autonomous agents, and multi-machine flows alive in one workspace&mdash;so nothing stops when you switch context.
-          </p>
-
-          <div class="install-actions">
-            <div class="install-bar">
-              <code id="install-cmd" class="install-cmd" tabindex="0" role="region" aria-label="Nix install command">nix profile add github:lorenzolfm/lune</code>
-              <button id="copy-btn" class="btn-primary" type="button" aria-label="Copy Nix install command">Copy</button>
-            </div>
-            <a class="link-readme" href="https://github.com/lorenzolfm/lune#readme" target="_blank" rel="noopener noreferrer">
-              Read README
-            </a>
-          </div>
-          <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
-
-          <p class="hero-meta">
-            Builds with Nix on <code>x86_64-linux</code>, <code>aarch64-linux</code>, and <code>aarch64-darwin</code> &mdash; includes <code>lune</code>, <code>luned</code>, and <code>lune-mux</code>.
-          </p>
-        </div>
-
-        <aside class="hero-chapters" aria-label="Workflow chapters">
-          <ol class="chapter-index">
-            <li>
-              <a class="chapter-nav-link" href="#chapter-worktrees" data-chapter="chapter-worktrees" aria-current="true">
-                <span class="chapter-dot" aria-hidden="true"></span>
-                <span class="chapter-num">01</span>
-                <span>Worktrees</span>
-              </a>
-            </li>
-            <li>
-              <a class="chapter-nav-link" href="#chapter-agents" data-chapter="chapter-agents">
-                <span class="chapter-dot" aria-hidden="true"></span>
-                <span class="chapter-num">02</span>
-                <span>Agents</span>
-              </a>
-            </li>
-            <li>
-              <a class="chapter-nav-link" href="#chapter-flows" data-chapter="chapter-flows">
-                <span class="chapter-dot" aria-hidden="true"></span>
-                <span class="chapter-num">03</span>
-                <span>Ship Flows</span>
-              </a>
-            </li>
-            <li>
-              <a class="chapter-nav-link" href="#chapter-dashboard" data-chapter="chapter-dashboard">
-                <span class="chapter-dot" aria-hidden="true"></span>
-                <span class="chapter-num">04</span>
-                <span>Dashboard</span>
-              </a>
-            </li>
-          </ol>
-        </aside>
-      </div>
-    </section>
-
-    <section class="narrative-section" id="workflow" aria-label="Product workflow">
-      <article class="story-chapter" id="chapter-worktrees" aria-labelledby="chapter-worktrees-heading">
-        <div class="container chapter-pin">
-          <div class="chapter-grid">
-            <div class="chapter-copy">
-              <p class="chapter-eyebrow">01 &middot; Issue to Worktree</p>
-              <h2 id="chapter-worktrees-heading">Every issue opens its own live workspace.</h2>
-              <p class="chapter-body">
-                Run <code>lune start '#42'</code> or paste a Linear issue to spin up an isolated git worktree, launch <code>claude</code>, <code>codex</code>, <code>pi</code>, or <code>agy</code>, and keep every terminal supervised by <code>luned</code> across tabs and split panes backed by <code>lune-mux</code>.
-              </p>
-              <dl class="chapter-facts">
-                <div class="fact-row">
-                  <dt>Daemon</dt>
-                  <dd><code>luned</code> outlives your window so shells and agents never stop</dd>
-                </div>
-                <div class="fact-row">
-                  <dt>Sidebar</dt>
-                  <dd>Projects, worktrees, and live agent states on every watched machine</dd>
-                </div>
-              </dl>
-            </div>
-
-            <div class="chapter-stage">
-              <div class="stage-surface stage-worktree">
-                <div class="stage-bar" aria-hidden="true">
-                  <span class="stage-path"><span class="stage-brand">lune</span> / worktrees</span>
-                  <span class="stage-status">luned: connected</span>
-                </div>
-                <figure class="stage-frame stage-primary">
-                  <img
-                    src="assets/worktree.webp"
-                    srcset="assets/worktree-700.webp 700w, assets/worktree-1050.webp 1050w, assets/worktree.webp 1400w"
-                    sizes="(max-width: 959px) calc(100vw - 48px), 760px"
-                    alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project main worktree open in a fish shell"
-                    width="1400"
-                    height="760"
-                    decoding="async"
-                    fetchpriority="high"
-                  >
-                </figure>
-                <figure class="stage-inset stage-inset-right">
-                  <img
-                    src="assets/work-sidebar.webp"
-                    srcset="assets/work-sidebar-360.webp 360w, assets/work-sidebar.webp 524w"
-                    sizes="(max-width: 959px) 220px, 240px"
-                    alt="lune Work sidebar tree listing search-index, offline-cache, quick-open, and dark-mode worktrees with active implement, review, queued, and merged states"
-                    width="524"
-                    height="547"
-                    decoding="async"
-                    loading="lazy"
-                  >
-                </figure>
-              </div>
-            </div>
-          </div>
-        </div>
-      </article>
-
-      <article class="story-chapter" id="chapter-agents" aria-labelledby="chapter-agents-heading">
-        <div class="container chapter-pin">
-          <div class="chapter-grid">
-            <div class="chapter-copy">
-              <p class="chapter-eyebrow">02 &middot; Autonomous Agents</p>
-              <h2 id="chapter-agents-heading">Agents implement, review, and verify in parallel.</h2>
-              <p class="chapter-body">
-                Run Claude Code, Codex, pi, and Antigravity side by side in separate worktrees. Delegate a sub-task with <code>lune ask</code>, or start <code>lune orchestrate</code> so paced orchestrators keep projects shipping and only ping you when human judgement is required.
-              </p>
-              <dl class="chapter-facts">
-                <div class="fact-row">
-                  <dt>Harnesses</dt>
-                  <dd><code>claude</code>, <code>codex</code>, <code>pi</code>, and <code>agy</code> tracked in real time</dd>
-                </div>
-                <div class="fact-row">
-                  <dt>Orchestrators</dt>
-                  <dd>Logged passes with <code>lune journal</code> and targeted <code>lune needs</code> prompts</dd>
-                </div>
-              </dl>
-            </div>
-
-            <div class="chapter-stage">
-              <div class="stage-surface stage-agents">
-                <div class="stage-bar" aria-hidden="true">
-                  <span class="stage-path"><span class="stage-brand">lune</span> / agents &amp; orchestrators</span>
-                  <span class="stage-status">4 harnesses</span>
-                </div>
-                <div class="agents-stack">
-                  <div class="agents-pair">
-                    <figure class="stage-frame agent-card">
-                      <img
-                        src="assets/agent-claude.webp"
-                        srcset="assets/agent-claude-480.webp 480w, assets/agent-claude.webp 874w"
-                        sizes="(max-width: 639px) calc(100vw - 64px), (max-width: 959px) 44vw, 360px"
-                        alt="Claude Code review step output in lune showing file reads, tool call status, and structured completion summary in 4 seconds"
-                        width="874"
-                        height="406"
-                        decoding="async"
-                        loading="lazy"
-                      >
-                    </figure>
-                    <figure class="stage-frame agent-card">
-                      <img
-                        src="assets/agent-codex.webp"
-                        srcset="assets/agent-codex-480.webp 480w, assets/agent-codex.webp 874w"
-                        sizes="(max-width: 639px) calc(100vw - 64px), (max-width: 959px) 44vw, 360px"
-                        alt="Codex review step output in lune verifying README.md and schedule.txt with completed tool call summary in 6 seconds"
-                        width="874"
-                        height="406"
-                        decoding="async"
-                        loading="lazy"
-                      >
-                    </figure>
-                  </div>
-                  <figure class="stage-frame orchestrator-strip">
-                    <img
-                      src="assets/orchestrators.webp"
-                      srcset="assets/orchestrators-800.webp 800w, assets/orchestrators.webp 1606w"
-                      sizes="(max-width: 959px) calc(100vw - 64px), 740px"
-                      alt="lune Orchestrators sidebar and pane showing Main Orchestrator waiting on user alongside working lune and idle garimpo orchestrators"
-                      width="1606"
-                      height="361"
-                      decoding="async"
-                      loading="lazy"
-                    >
-                  </figure>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </article>
-
-      <article class="story-chapter" id="chapter-flows" aria-labelledby="chapter-flows-heading">
-        <div class="container chapter-pin">
-          <div class="chapter-grid">
-            <div class="chapter-copy">
-              <p class="chapter-eyebrow">03 &middot; Ship Flows</p>
-              <h2 id="chapter-flows-heading">Unattended flows carry branches to merged PRs.</h2>
-              <p class="chapter-body">
-                Trigger <code>Ship</code> with <code>Space s</code>, <code>lune start --ship</code>, or <code>lune flow</code>. Each flow moves through implement, review, CI-fix, rebase, and merge&mdash;opening draft PRs until review finishes, queuing work past machine caps, and pruning merged worktrees automatically.
-              </p>
-              <dl class="chapter-facts">
-                <div class="fact-row">
-                  <dt>Controls</dt>
-                  <dd>Pause, take over interactively, retry, or skip any step mid-flight</dd>
-                </div>
-                <div class="fact-row">
-                  <dt>Cleanup</dt>
-                  <dd>Removes merged worktrees, branches, and build caches safely</dd>
-                </div>
-              </dl>
-            </div>
-
-            <div class="chapter-stage">
-              <div class="stage-surface stage-flows">
-                <div class="stage-bar" aria-hidden="true">
-                  <span class="stage-path"><span class="stage-brand">lune</span> / ship flows</span>
-                  <span class="stage-status">running &middot; queued &middot; merged</span>
-                </div>
-                <div class="flows-composition">
-                  <figure class="stage-frame flows-sidebar-frame">
-                    <img
-                      src="assets/flows-sidebar.webp"
-                      srcset="assets/flows-sidebar-360.webp 360w, assets/flows-sidebar.webp 524w"
-                      sizes="(max-width: 959px) calc(100vw - 80px), 320px"
-                      alt="lune Flows sidebar showing offline-cache at 2/4 review, search-index at 1/4 implement, quick-open queued, and dark-mode merged at 4/4 land"
-                      width="524"
-                      height="547"
-                      decoding="async"
-                      loading="lazy"
-                    >
-                  </figure>
-                  <ol class="flow-pipeline" aria-label="Ship flow stages">
-                    <li class="flow-step">
-                      <span class="flow-step-index">1/4</span>
-                      <div class="flow-step-meta">
-                        <strong>Implement</strong>
-                        <span>Agent writes code in an isolated worktree and opens a draft PR</span>
-                      </div>
-                    </li>
-                    <li class="flow-step">
-                      <span class="flow-step-index">2/4</span>
-                      <div class="flow-step-meta">
-                        <strong>Review</strong>
-                        <span>Independent review pass audits the diff and resolves findings</span>
-                      </div>
-                    </li>
-                    <li class="flow-step">
-                      <span class="flow-step-index">3/4</span>
-                      <div class="flow-step-meta">
-                        <strong>CI &amp; Rebase</strong>
-                        <span>Watches checks, fixes failures, and rebases cleanly onto main</span>
-                      </div>
-                    </li>
-                    <li class="flow-step flow-step-done">
-                      <span class="flow-step-index">4/4</span>
-                      <div class="flow-step-meta">
-                        <strong>Land</strong>
-                        <span>Marks ready, merges, and cleans up the worktree and caches</span>
-                      </div>
-                    </li>
-                  </ol>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </article>
-
-      <article class="story-chapter" id="chapter-dashboard" aria-labelledby="chapter-dashboard-heading">
-        <div class="container chapter-pin">
-          <div class="chapter-grid">
-            <div class="chapter-copy">
-              <p class="chapter-eyebrow">04 &middot; Dashboard, Talk &amp; Review</p>
-              <h2 id="chapter-dashboard-heading">One surface for every machine, review, and brief.</h2>
-              <p class="chapter-body">
-                Open <code>Dashboard</code> (<code>Space l d</code>) to rank Needs you, Flows, Agents, Pull requests, Usage quotas, and Machines over SSH and Tailscale. Ask <code>Talk</code> (<code>Space k o</code>) to brief you by text or hands-free voice, and inspect changes in live split diffs with <code>lune review</code>.
-              </p>
-              <dl class="chapter-facts">
-                <div class="fact-row">
-                  <dt>Talk</dt>
-                  <dd>Lasting session with on-device dictation (<code>Alt r</code>) and spoken briefs (<code>Space k h</code>)</dd>
-                </div>
-                <div class="fact-row">
-                  <dt>Review</dt>
-                  <dd><code>Space r d</code> live split diffs, multi-skill Findings, and <code>ACK</code> follow-ups</dd>
-                </div>
-              </dl>
-            </div>
-
-            <div class="chapter-stage">
-              <div class="stage-surface stage-dashboard">
-                <div class="stage-bar" aria-hidden="true">
-                  <span class="stage-path"><span class="stage-brand">lune</span> / dashboard</span>
-                  <span class="stage-status">nixos &middot; mac &middot; homelab</span>
-                </div>
-                <figure class="stage-frame">
-                  <img
-                    src="assets/dashboard.webp"
-                    srcset="assets/dashboard-720.webp 720w, assets/dashboard-1100.webp 1100w, assets/dashboard.webp 1646w"
-                    sizes="(max-width: 959px) calc(100vw - 48px), 780px"
-                    alt="lune full-screen Dashboard TUI displaying Needs you items, 3 running ship flows, 4 working agents, 5 pull requests with check counts, Claude and Codex usage meters with spend, and 3 machines with CPU, memory, and disk graphs"
-                    width="1646"
-                    height="892"
-                    decoding="async"
-                    loading="lazy"
-                  >
-                </figure>
-              </div>
-            </div>
-          </div>
-        </div>
-      </article>
-    </section>
-
-    <section class="modes-band" id="modes" aria-labelledby="modes-heading">
-      <div class="container">
-        <div class="modes-header">
-          <p class="chapter-eyebrow">Keyboard First</p>
-          <h2 id="modes-heading">Four input modes, zero ambiguity.</h2>
-        </div>
-
-        <div class="modes-showcase">
-          <div class="mode-tabs" role="tablist" aria-label="lune input modes">
-            <button
-              class="mode-tab"
-              id="tab-normal"
-              role="tab"
-              type="button"
-              aria-selected="true"
-              aria-controls="panel-normal"
-              tabindex="0"
-            >Normal</button>
-            <button
-              class="mode-tab"
-              id="tab-insert"
-              role="tab"
-              type="button"
-              aria-selected="false"
-              aria-controls="panel-insert"
-              tabindex="-1"
-            >Insert</button>
-            <button
-              class="mode-tab"
-              id="tab-locked"
-              role="tab"
-              type="button"
-              aria-selected="false"
-              aria-controls="panel-locked"
-              tabindex="-1"
-            >Locked</button>
-            <button
-              class="mode-tab"
-              id="tab-visual"
-              role="tab"
-              type="button"
-              aria-selected="false"
-              aria-controls="panel-visual"
-              tabindex="-1"
-            >Visual</button>
-          </div>
-
-          <div id="panel-normal" class="mode-panel" role="tabpanel" aria-labelledby="tab-normal">
-            <p class="mode-description">
-              lune has the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
-            </p>
-            <ul class="mode-keys" role="list" aria-label="Keybindings for Normal mode">
-              <li><kbd>Esc</kbd></li>
-              <li><kbd>Space</kbd></li>
-              <li><kbd>Super k</kbd></li>
-              <li><kbd>s</kbd></li>
-            </ul>
-          </div>
-
-          <div id="panel-insert" class="mode-panel" role="tabpanel" aria-labelledby="tab-insert" hidden>
-            <p class="mode-description">
-              The focused terminal has the keys. lune takes only Esc, Alt l, image paste (Ctrl v), dictation (Alt r), read aloud (Alt u), and Super chords.
-            </p>
-            <ul class="mode-keys" role="list" aria-label="Keybindings for Insert mode">
-              <li><kbd>Esc Esc</kbd></li>
-              <li><kbd>Ctrl v</kbd></li>
-              <li><kbd>Alt r</kbd></li>
-              <li><kbd>Alt u</kbd></li>
-            </ul>
-          </div>
-
-          <div id="panel-locked" class="mode-panel" role="tabpanel" aria-labelledby="tab-locked" hidden>
-            <p class="mode-description">
-              Per-view passthrough so the running program receives every Esc and shortcut, except Alt l and Super chords.
-            </p>
-            <ul class="mode-keys" role="list" aria-label="Keybindings for Locked mode">
-              <li><kbd>Alt l</kbd></li>
-              <li><kbd>Super k</kbd></li>
-              <li><kbd>Super j</kbd></li>
-              <li><kbd>Super o</kbd></li>
-            </ul>
-          </div>
-
-          <div id="panel-visual" class="mode-panel" role="tabpanel" aria-labelledby="tab-visual" hidden>
-            <p class="mode-description">
-              Move a cursor through terminal scrollback, select by character or line, and yank the selection over OSC52.
-            </p>
-            <ul class="mode-keys" role="list" aria-label="Keybindings for Visual mode">
-              <li><kbd>v</kbd></li>
-              <li><kbd>V</kbd></li>
-              <li><kbd>y</kbd></li>
-              <li><kbd>Esc</kbd></li>
-            </ul>
-          </div>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <p>lune &mdash; Open-source under the <a href="https://github.com/lorenzolfm/lune/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>.</p>
-      <nav class="site-nav" aria-label="Footer">
-        <a href="#install">Install</a>
-        <a href="#workflow">Workflow</a>
-        <a href="#modes">Modes</a>
-        <a href="https://github.com/lorenzolfm/lune/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
-        <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
-      </nav>
+<section class="pin window" data-from="1418" data-to="1446" aria-labelledby="h-window">
+  <div class="stage">
+    <figure class="shot wide" id="term"><img loading="lazy" decoding="async" src="assets/worktree.webp" srcset="assets/worktree-700.webp 700w, assets/worktree.webp 1400w" sizes="(max-width:700px) 100vw, 1100px" width="1400" height="760" alt="lune: a sidebar with the projects lune, notes and dotfiles beside a terminal in the lune worktree"></figure>
+    <div class="copy">
+      <h2 id="h-window">Close the window. Turn off the light.</h2>
+      <p>The agents don’t live in it. A daemon, <code>luned</code>, holds every terminal, on this machine and on the others you reach over ssh. Open lune again and each one is where you left it.</p>
     </div>
-  </footer>
+  </div>
+</section>
 
-  <script src="app.js" defer></script>
+<section class="pin flow" data-from="1500" data-to="1730" aria-labelledby="h-flow">
+  <div class="stage">
+    <h2 id="h-flow">While you sleep, it ships.</h2>
+    <ol id="steps">
+      <li><svg class="mini" viewBox="-100 -100 200 200" aria-hidden="true"><circle class="earth" r="96"/><path class="disc" d="M0 -96A96 96 0 0 1 0 96A58 96 0 0 0 0 -96Z"/></svg><h3>Implement</h3><p>An agent writes the change in its worktree and opens a draft pull request.</p></li>
+      <li><svg class="mini" viewBox="-100 -100 200 200" aria-hidden="true"><circle class="earth" r="96"/><path class="disc" d="M0 -96A96 96 0 0 1 0 96Z"/></svg><h3>Review</h3><p>A fresh agent reads the diff with the review skills you chose, and fixes what it finds.</p></li>
+      <li><svg class="mini" viewBox="-100 -100 200 200" aria-hidden="true"><circle class="earth" r="96"/><path class="disc" d="M0 -96A96 96 0 1 1 0 96A96 96 0 1 1 0 -96Z"/></svg><h3>Land</h3><p>lune watches CI, repairs what breaks, rebases, merges and clears the worktree away.</p></li>
+    </ol>
+    <figure class="crop" id="rows"><div><img loading="lazy" decoding="async" src="assets/dashboard.webp" width="1646" height="892" alt="Three ship flows running in lune's dashboard: one at 2/3 review, one at 3/3 land, one at 1/3 implement"><b aria-hidden="true"></b></div></figure>
+  </div>
+</section>
+
+<section class="pin morning" data-from="1838" data-to="1866" aria-labelledby="h-morning">
+  <div class="stage">
+    <div class="copy">
+      <h2 id="h-morning">Morning. What needs you comes first.</h2>
+      <ol id="caps">
+        <li>A step that fails doesn’t get guessed at. The flow stops and waits here, at the top.</li>
+        <li>Everything still running: each flow, its step, and the machine it’s on.</li>
+        <li>What the night cost, next to what’s left of each subscription.</li>
+        <li>Or ask. Talk tells you what’s done, what needs you and what’s next, out loud if you like.</li>
+      </ol>
+    </div>
+    <figure class="pan" id="pan"><img loading="lazy" decoding="async" src="assets/dashboard.webp" width="1646" height="892" alt="lune's dashboard: what needs you, ship flows, agents, pull requests, usage and spend, and three machines"></figure>
+  </div>
+</section>
+
+<section class="day" data-from="1872" data-to="1890">
+  <div class="more">
+    <h2>And by daylight</h2>
+    <dl>
+      <div><dt>Review</dt><dd><code>lune review</code> audits a pull request, yours or someone else’s, and hands you findings to fix or post.</dd></div>
+      <div><dt>Diffs</dt><dd>Split or unified, word by word, and live beside the agent as it types.</dd></div>
+      <div><dt>Voice</dt><dd>Dictate with <kbd>Alt r</kbd>, listen with <kbd>Alt u</kbd>. The speech models run on your machine.</dd></div>
+      <div><dt>iPhone</dt><dd>Answer a waiting agent, or pause a flow, from the phone over Tailscale.</dd></div>
+      <div><dt>Ports</dt><dd>Open a dev server on another machine as if it were on this one.</dd></div>
+      <div><dt>Keys</dt><dd><kbd>Space</kbd> opens every command. <kbd>Esc</kbd> gives lune the keys, <kbd>i</kbd> gives them back to the terminal.</dd></div>
+    </dl>
+  </div>
+  <div class="install" id="install">
+    <h2>Install it before dinner.</h2>
+    <ul>
+      <li><span>Homebrew</span><code>brew install lorenzolfm/tap/lune</code><button type="button" data-copy="brew install lorenzolfm/tap/lune">Copy</button></li>
+      <li><span>Script</span><code>curl -fsSL https://raw.githubusercontent.com/lorenzolfm/lune/main/install.sh | sh</code><button type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/lorenzolfm/lune/main/install.sh | sh">Copy</button></li>
+      <li><span>Nix</span><code>nix profile add github:lorenzolfm/lune</code><button type="button" data-copy="nix profile add github:lorenzolfm/lune">Copy</button></li>
+    </ul>
+    <p>Then run <code>lune</code> in a repository. macOS 14 or newer on Apple silicon, or Linux with glibc 2.39 or newer. Anything older installs with Nix.</p>
+  </div>
+</section>
+</main>
+<footer><a class="brand" href="#top">lune</a><p>Free and open source, MIT licensed.</p><nav aria-label="Footer"><a href="https://github.com/lorenzolfm/lune#readme">Read the manual</a><a href="https://github.com/lorenzolfm/lune/releases">Releases</a><a href="https://github.com/lorenzolfm/lune">GitHub</a></nav></footer>
+<p class="sr" role="status" id="status"></p>
+<script src="app.js"></script>
 </body>
 </html>
