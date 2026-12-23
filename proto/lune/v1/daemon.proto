@@ -271,7 +271,7 @@ message AskRequest {
   optional fixed64 before = 7;
   repeated uint32 marked_issues = 8;
   repeated uint32 marked_pulls = 9;
-  bool review_only = 10;
+  bool review_only = 10 [deprecated = true];
   optional Harness harness = 11;
   bool talk = 12;
   optional string chat_words = 13;

@@ -232,6 +232,10 @@ impl Daemon for OverTailnet {
         mut request: Request<AskRequest>,
     ) -> Result<Response<Self::AskStream>, Status> {
         let req = request.get_mut();
+        #[expect(
+            deprecated,
+            reason = "preserves tailnet refusal for retired PROTOCOL = 1 review_only flag"
+        )]
         if req.review_only {
             return Err(unserved("Ask review_only").into());
         }
@@ -1482,6 +1486,10 @@ mod tests {
                     ),
                     (
                         "Ask review_only",
+                        #[expect(
+                            deprecated,
+                            reason = "tests tailnet refusal for retired PROTOCOL = 1 review_only flag"
+                        )]
                         device
                             .ask(api::AskRequest {
                                 review_only: true,

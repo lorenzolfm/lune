@@ -1446,6 +1446,10 @@ fn a_turn_of_the_ask_box_runs_on_the_machine_it_is_for() {
         let refused = refused.expect_err("review ask must not resume a general session");
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
 
+        #[expect(
+            deprecated,
+            reason = "tests daemon rejection of retired PROTOCOL = 1 review_only flag"
+        )]
         let legacy_review = AskRequest {
             review_only: true,
             ..ask("far", Some(&dir), "explain", true)
@@ -1454,6 +1458,10 @@ fn a_turn_of_the_ask_box_runs_on_the_machine_it_is_for() {
         let refused = refused.expect_err("legacy review_only must be rejected");
         assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
 
+        #[expect(
+            deprecated,
+            reason = "tests daemon rejection of retired PROTOCOL = 1 review_only flag"
+        )]
         let legacy_marked = AskRequest {
             review_only: true,
             marked_issues: vec![1],
