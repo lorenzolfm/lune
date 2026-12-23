@@ -58,7 +58,7 @@ struct AskView: View {
                     TalkHostMenu(machines: machines, current: current) { selectedHost = $0 }
                 }
             }
-            if !place.isTalk || opening != nil || onDismissSheet != nil {
+            if showsDoneButton {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { requestDismiss() }
                 }
@@ -150,6 +150,33 @@ extension AskView {
         return HostSwitchAction(target: target) { selectedHost = target }
     }
 
+    static func showsDoneButton(
+        place: AskPlace,
+        opening: Opening?,
+        hasDismissSheet: Bool
+    ) -> Bool {
+        !place.isTalk || opening != nil || hasDismissSheet
+    }
+
+    static func dismissConfirmation(
+        busy: Bool,
+        cancel: @escaping () -> Void,
+        dismiss: @escaping () -> Void
+    ) -> DestructiveConfirmation? {
+        guard busy else {
+            dismiss()
+            return nil
+        }
+        return DestructiveConfirmation.cancelActiveTurn {
+            cancel()
+            dismiss()
+        }
+    }
+
+    private var showsDoneButton: Bool {
+        Self.showsDoneButton(place: place, opening: opening, hasDismissSheet: onDismissSheet != nil)
+    }
+
     private var busy: Bool { asking != nil || resending || outbox.locked }
 
     private var showEmptyHint: Bool { turns.isEmpty && (!place.isTalk || briefStatus.isEmpty) }
@@ -213,14 +240,11 @@ extension AskView {
     }
 
     private func requestDismiss() {
-        if busy {
-            confirmation = DestructiveConfirmation.cancelActiveTurn {
-                listener.cancelAll()
-                performDismiss()
-            }
-        } else {
-            performDismiss()
-        }
+        confirmation = Self.dismissConfirmation(
+            busy: busy,
+            cancel: { listener.cancelAll() },
+            dismiss: { performDismiss() }
+        )
     }
 
     private func performDismiss() {

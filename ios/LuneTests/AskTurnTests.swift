@@ -147,4 +147,48 @@ struct AskTurnTests {
         confirmation.action()
         #expect(cancelled)
     }
+
+    @Test func talkSheetShowsDoneButtonOnlyWhenDismissHandlerOrOpeningIsPresent() {
+        let talk = AskPlace(machine: "desktop", target: .talk, title: "Talk")
+        let folder = AskPlace(machine: "desktop", target: .folder("/tmp/repo"), title: "repo")
+        let tackle = Opening.tackle(marked: Marked(issues: [], pulls: []), asked: "Tackle #7")
+
+        #expect(AskView.showsDoneButton(place: talk, opening: nil, hasDismissSheet: true))
+        #expect(!AskView.showsDoneButton(place: talk, opening: nil, hasDismissSheet: false))
+        #expect(AskView.showsDoneButton(place: talk, opening: tackle, hasDismissSheet: false))
+        #expect(AskView.showsDoneButton(place: folder, opening: nil, hasDismissSheet: false))
+        #expect(AskView.showsDoneButton(place: folder, opening: nil, hasDismissSheet: true))
+        #expect(AskView.showsDoneButton(place: folder, opening: tackle, hasDismissSheet: true))
+    }
+
+    @Test func idleDismissalSkipsConfirmationAndDismissesImmediately() {
+        var events: [String] = []
+        let confirmation = AskView.dismissConfirmation(
+            busy: false,
+            cancel: { events.append("cancel") },
+            dismiss: { events.append("dismiss") }
+        )
+
+        #expect(confirmation == nil)
+        #expect(events == ["dismiss"])
+    }
+
+    @Test func busyDismissalRequiresCancelActiveTurnConfirmationBeforeDismissing() throws {
+        var events: [String] = []
+        let pending = AskView.dismissConfirmation(
+            busy: true,
+            cancel: { events.append("cancel") },
+            dismiss: { events.append("dismiss") }
+        )
+        let confirmation = try #require(pending)
+        let expected = DestructiveConfirmation.cancelActiveTurn(action: {})
+
+        #expect(events.isEmpty)
+        #expect(confirmation.title == expected.title)
+        #expect(confirmation.actionTitle == expected.actionTitle)
+        #expect(confirmation.message == expected.message)
+
+        confirmation.action()
+        #expect(events == ["cancel", "dismiss"])
+    }
 }
