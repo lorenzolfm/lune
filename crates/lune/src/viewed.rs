@@ -223,6 +223,12 @@ pub enum Heeded {
 const PENDING_SCROLL_FRAMES_MAX: u8 = 8;
 const VISUAL_READ_PAGES_PER_KEY_MAX: u32 = 64;
 
+#[cfg(not(test))]
+const ROWS_ANSWER: Duration = luned::mux::own::server::ANSWER;
+
+#[cfg(test)]
+const ROWS_ANSWER: Duration = lune_waits::PATIENCE;
+
 const _: () = assert!(PENDING_SCROLL_FRAMES_MAX > 0);
 const _: () = assert!(VISUAL_READ_PAGES_PER_KEY_MAX > 0);
 const _: () = assert!(VISUAL_READ_PAGES_PER_KEY_MAX as usize <= CACHED_PAGES_MAX);
@@ -5157,7 +5163,7 @@ impl VisualWorkerState {
                                 cancelled.set(true);
                                 return Err(String::new());
                             }
-                            connected = RowsReader::connect_at(&fetch_socket) => connected,
+                            connected = RowsReader::connect_at(&fetch_socket, ROWS_ANSWER) => connected,
                         };
                         match connected {
                             Ok(fresh) => {

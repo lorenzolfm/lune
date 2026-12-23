@@ -194,7 +194,9 @@ it with `lune talk queue` or cancel a pending order with
 order that needs you with `lune talk queue prune`. Flows in lune and on the
 phone list the queue too, and there `Delete` removes the order the cursor is on
 and `P` clears the ones that need you. The phone lists, removes and clears
-orders over the tailnet, but can't add one.
+orders over the tailnet, but can't add one. `lune talk queue add` writes the
+queue file itself: the `AddOvernightQueue` RPC is retired, and luned answers it
+as unimplemented.
 
 To change when Talk starts work or how much capacity it reserves, override
 these defaults in `config.toml`.
