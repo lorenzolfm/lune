@@ -55,7 +55,7 @@ lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune commit --message "<message>" [--amend] [--all] [--dir <dir>] [--on <machine>] [<path>...]
-lune push [--force-with-lease] [--on <machine>] [<dir>]
+lune push [--force-with-lease] [--dir <dir>] [--on <machine>] [<dir>]
 lune pr --title "<title>" [--body "<body>"] [--base <branch>] [--draft] [--dir <dir>] [--on <machine>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
@@ -228,8 +228,8 @@ lune update [--mux]
 - `push` pushes the worktree's branch through luned with lease safety and
   stale-remote protection. When a locally rewritten branch needs
   `--force-with-lease`, it pushes nothing and exits 4; re-run with
-  `--force-with-lease` only after confirming. Pass `--on <machine>` and `<dir>`
-  for a remote worktree.
+  `--force-with-lease` only after confirming. Pass `--dir` and `--on <machine>`
+  for a remote worktree; `<dir>` works in place of `--dir`, but not beside it.
 - `pr` creates a GitHub pull request for the worktree's branch through luned
   with `--title` (and optional `--body`, `--base`, `--draft`, `--dir`, and
   `--on <machine>`), printing the created pull request URL and exiting 4 if the

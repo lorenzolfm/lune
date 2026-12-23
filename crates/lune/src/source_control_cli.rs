@@ -171,3 +171,45 @@ pub fn create_pr(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use luned::Destination;
+
+    use super::resolve_dir;
+
+    #[test]
+    fn resolve_dir_requires_dir_when_on_is_set() {
+        let remote: Destination = "devbox".parse().unwrap();
+        let error = resolve_dir(None, Some(&remote)).unwrap_err();
+        assert_eq!(error, "--dir is required when using --on");
+    }
+
+    #[test]
+    fn resolve_dir_accepts_remote_dir() {
+        let remote: Destination = "devbox".parse().unwrap();
+        let dir = resolve_dir(Some(Path::new("/repo")), Some(&remote)).unwrap();
+        assert_eq!(dir.as_str(), "/repo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dir_rejects_non_utf8_remote_dir() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let remote: Destination = "devbox".parse().unwrap();
+        let path = Path::new(OsStr::from_bytes(&[0xff]));
+        let error = resolve_dir(Some(path), Some(&remote)).unwrap_err();
+        assert_eq!(error, "dir must be valid UTF-8");
+    }
+
+    #[test]
+    fn resolve_dir_defaults_to_current_directory_locally() {
+        let dir = resolve_dir(None, None).unwrap();
+        let expected = std::env::current_dir().unwrap();
+        assert_eq!(Path::new(dir.as_str()), expected.as_path());
+    }
+}
