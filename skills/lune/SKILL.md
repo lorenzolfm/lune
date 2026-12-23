@@ -55,7 +55,7 @@ lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune commit --message "<message>" [--amend] [--all] [--dir <dir>] [--on <machine>] [<path>...]
-lune push [--force-with-lease] [--on <machine>] [<dir>]
+lune push [--force-with-lease] [--dir <dir>] [--on <machine>] [<dir>]
 lune pr --title "<title>" [--body "<body>"] [--base <branch>] [--draft] [--dir <dir>] [--on <machine>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...

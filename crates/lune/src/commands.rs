@@ -527,10 +527,17 @@ pub enum Command {
         )]
         force_with_lease: bool,
         #[arg(
+            long = "dir",
             value_name = "DIR",
             help = "A directory of the worktree. Without one, this one"
         )]
         dir: Option<PathBuf>,
+        #[arg(
+            value_name = "DIR",
+            conflicts_with = "dir",
+            help = "A directory of the worktree. Without one, this one"
+        )]
+        positional_dir: Option<PathBuf>,
         #[arg(
             long = "on",
             value_name = "MACHINE",
@@ -942,9 +949,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         ),
         Command::Push {
             dir,
+            positional_dir,
             on,
             force_with_lease,
-        } => source_control_cli::push(dir.as_deref(), on.as_ref(), *force_with_lease, folder),
+        } => source_control_cli::push(
+            dir.as_deref().or(positional_dir.as_deref()),
+            on.as_ref(),
+            *force_with_lease,
+            folder,
+        ),
         Command::Pr {
             dir,
             on,
@@ -1698,14 +1711,55 @@ mod tests {
         match parsed.command {
             Command::Push {
                 force_with_lease,
+                dir,
+                positional_dir,
                 on,
-                ..
             } => {
                 assert!(force_with_lease);
+                assert_eq!(dir, None);
+                assert_eq!(positional_dir, None);
                 assert_eq!(on.as_ref().map(Destination::as_str), Some("devbox"));
             }
             _ => panic!("expected Push subcommand"),
         }
+
+        let parsed =
+            TestCli::try_parse_from(["lune", "push", "--dir", "/repo", "--on", "devbox"]).unwrap();
+        match parsed.command {
+            Command::Push {
+                force_with_lease,
+                dir,
+                positional_dir,
+                on,
+            } => {
+                assert!(!force_with_lease);
+                assert_eq!(dir.as_deref(), Some(std::path::Path::new("/repo")));
+                assert_eq!(positional_dir, None);
+                assert_eq!(on.as_ref().map(Destination::as_str), Some("devbox"));
+            }
+            _ => panic!("expected Push subcommand"),
+        }
+
+        let parsed = TestCli::try_parse_from(["lune", "push", "--on", "devbox", "/repo"]).unwrap();
+        match parsed.command {
+            Command::Push {
+                force_with_lease,
+                dir,
+                positional_dir,
+                on,
+            } => {
+                assert!(!force_with_lease);
+                assert_eq!(dir, None);
+                assert_eq!(
+                    positional_dir.as_deref(),
+                    Some(std::path::Path::new("/repo"))
+                );
+                assert_eq!(on.as_ref().map(Destination::as_str), Some("devbox"));
+            }
+            _ => panic!("expected Push subcommand"),
+        }
+
+        assert!(TestCli::try_parse_from(["lune", "push", "--dir", "/repo", "/other"]).is_err());
 
         let parsed = TestCli::try_parse_from([
             "lune",
