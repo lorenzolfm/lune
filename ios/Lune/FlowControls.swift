@@ -173,6 +173,8 @@ struct FlowControlTarget: Equatable {
 }
 
 struct FlowControlFeedback {
+    static let updateFailureTitle = "Couldn’t update flow"
+
     let announcements: AnnouncementBus
     let onSensory: (SensoryFeedback) -> Void
     let onFailure: (String) -> Void
