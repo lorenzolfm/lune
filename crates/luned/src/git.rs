@@ -8177,7 +8177,7 @@ impl Follow {
                     self.troubles.say(trouble.clone());
                 }
                 let mut landed_top: Option<AbsPath> = None;
-                let mut needs_relist = false;
+                let mut read_before_watched = false;
                 let mut publish_members: Vec<(Dir, Option<Why>)> =
                     Vec::with_capacity(flight.members.len());
                 for (dir, member) in flight.members {
@@ -8207,13 +8207,14 @@ impl Follow {
                         answered.ended,
                         Recheck::Apart(why.unwrap_or(Why::Heard)),
                     );
-                    needs_relist |= located.needs_relist;
+                    let armed_tree = located.anew && located.top.is_some();
+                    read_before_watched |= located.needs_relist || armed_tree;
                     if located.top.is_some() {
                         landed_top = located.top;
                     }
                     publish_members.push((dir, why));
                 }
-                if needs_relist {
+                if read_before_watched {
                     for (dir, _) in &publish_members {
                         let was = self.asked.get_mut(dir).expect("a member is asked");
                         was.rerun(Cause::Heard, answered.ended);
@@ -12869,6 +12870,63 @@ mod tests {
             Some(super::Why::Heard)
         );
         land_all(&mut follow, &core);
+    }
+
+    #[test]
+    fn a_folder_watched_only_after_its_status_was_read_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let src = root.join("src");
+        let file = src.join("lib.rs");
+        fs::create_dir(src.as_path()).unwrap();
+        fs::write(file.as_path(), "start\n").unwrap();
+        assert!(git(root.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(root.as_path(), &["add", "src/lib.rs"]));
+        assert!(git(root.as_path(), &["commit", "-q", "-m", "start"]));
+
+        let core = core_following(&[&root]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let root_dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(8);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        follow.forget_stale(&dirs);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        land_all(&mut follow, &core);
+
+        fs::remove_dir_all(src.as_path()).unwrap();
+        fs::create_dir(src.as_path()).unwrap();
+        let tree_id = follow.trees[&root].watching.id().unwrap().id();
+        lune_waits::eventually("the watch hears src made anew", || {
+            let routing = locked(&follow.watches.routing);
+            matches!(routing.trees[&tree_id].dirs, Dirs::Under(_)).then_some(())
+        });
+        follow.hear();
+        let was = follow.asked.get_mut(&root_dir).unwrap();
+        assert_eq!(was.why(), Some(super::Why::Heard));
+        was.last.as_mut().unwrap().took = Duration::ZERO;
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        let status = lune_waits::Patience::begun()
+            .heard("a status read before src is watched", &follow.pool.answers);
+        assert!(matches!(status, super::PoolAnswer::Status(_)));
+
+        fs::write(file.as_path(), "start\n").unwrap();
+        assert!(follow.land_answer(status, &core));
+        assert_eq!(
+            follow.asked[&root_dir].why(),
+            Some(super::Why::Heard),
+            "a file written in src before its watch began is not left to the sweep"
+        );
     }
 
     #[test]
