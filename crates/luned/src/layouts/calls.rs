@@ -540,7 +540,7 @@ fn inject_mcp(
         }
     };
     if let Some(unsupported) = prepared.unsupported {
-        log::say(&unsupported);
+        warnings.launch.push(unsupported);
     }
     if let Some(skipped) = crate::mcp::skipped_warning(harness, &prepared.skipped) {
         warnings.launch.push(skipped);

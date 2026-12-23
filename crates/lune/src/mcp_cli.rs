@@ -6,10 +6,12 @@ use std::process::ExitCode;
 use clap::{Subcommand, ValueEnum};
 use lune_domain::agent::Harness;
 use luned::mcp::{
-    HarnessSet, ImportDisposition, ImportSource, LaunchInjection, McpServerConfig, McpTransport,
-    ProjectName, ResolvedServer, ServerCommand, ServerName, ServerUrl, ToggleMode,
-    default_claude_json_path, default_codex_config_path, default_config_path, discover_native,
-    import_servers, launch_injection, load_from, remove_server, toggle_server, write_server,
+    EnvLookup, EnvMap, HarnessSet, ImportDisposition, ImportSource, LaunchInjection,
+    McpServerConfig, McpTransport, PreflightIssue, PreflightReport, PreflightSeverity, ProjectName,
+    ResolvedServer, ServerCommand, ServerName, ServerUrl, ToggleMode, default_claude_json_path,
+    default_codex_config_path, default_config_path, discover_native, import_servers,
+    launch_injection, load_from, preflight_registry, preflight_server, read_process_env,
+    remove_server, toggle_server, write_server,
 };
 use serde::Serialize;
 
@@ -156,6 +158,19 @@ pub enum Action {
         )]
         overwrite: bool,
     },
+    #[command(
+        about = "Validate configured MCP servers against environment variables and harness compatibility rules"
+    )]
+    Check {
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Resolve per-project overrides for this project name"
+        )]
+        project: Option<String>,
+        #[arg(long, help = "Print the pre-flight report as JSON")]
+        json: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -165,7 +180,36 @@ struct JsonListOutput<'a> {
     servers: Vec<ResolvedServer>,
 }
 
-pub fn run(action: &Action) -> ExitCode {
+#[derive(Serialize)]
+struct JsonCheckOutput<'a> {
+    project: Option<&'a ProjectName>,
+    warnings: &'a [String],
+    report: PreflightReport,
+}
+
+fn daemon_env_for_folder(folder: &Path) -> Option<EnvMap> {
+    let info = luned::tasks::shared()
+        .block_on(crate::daemon::info(folder))
+        .ok()?;
+    luned::PeerPid::new(info.pid)?;
+    read_process_env(info.pid)
+}
+
+fn write_preflight_warnings(err: &mut impl io::Write, issues: &[PreflightIssue]) {
+    for issue in issues {
+        let target = issue
+            .harness
+            .as_deref()
+            .map_or_else(String::new, |harness| format!(" [{harness}]"));
+        let _ = writeln!(
+            err,
+            "warning: {}{target}: {} ({})",
+            issue.server, issue.message, issue.hint
+        );
+    }
+}
+
+pub fn run(action: &Action, folder: &Path) -> ExitCode {
     let Some(config_path) = default_config_path() else {
         let _ = writeln!(
             io::stderr(),
@@ -175,13 +219,22 @@ pub fn run(action: &Action) -> ExitCode {
     };
     let claude_json = default_claude_json_path();
     let codex_toml = default_codex_config_path();
+    let daemon_env = daemon_env_for_folder(folder);
+    let current_env = |name: &str| std::env::var(name).ok();
+    let daemon_lookup = daemon_env
+        .as_ref()
+        .map(|env| move |name: &str| env.lookup(name));
     let mut out = io::stdout();
     let mut err = io::stderr();
-    match execute(
+    match execute_with_env(
         action,
         &config_path,
         claude_json.as_deref(),
         codex_toml.as_deref(),
+        &current_env,
+        daemon_lookup
+            .as_ref()
+            .map(|lookup| lookup as &EnvLookup<'_>),
         &mut out,
         &mut err,
     ) {
@@ -193,11 +246,13 @@ pub fn run(action: &Action) -> ExitCode {
     }
 }
 
-fn execute(
+fn execute_with_env(
     action: &Action,
     config_path: &Path,
     claude_json: Option<&Path>,
     codex_toml: Option<&Path>,
+    current_env: &impl Fn(&str) -> Option<String>,
+    daemon_env: Option<&EnvLookup<'_>>,
     out: &mut impl io::Write,
     err: &mut impl io::Write,
 ) -> Result<(), String> {
@@ -213,15 +268,42 @@ fn execute(
                 let _ = writeln!(err, "warning: config.toml: {warning}");
             }
             let harness_filter = harness.map(StartHarness::into_harness);
-            if let Some(target) = harness_filter
-                && let LaunchInjection::Unsupported { why } = launch_injection(target)
-            {
-                let _ = writeln!(err, "warning: {}: {why}", target.program());
+            if let Some(target) = harness_filter {
+                if let LaunchInjection::Unsupported { why } = launch_injection(target) {
+                    let _ = writeln!(err, "warning: {}: {why}", target.program());
+                }
+            } else {
+                for warning in loaded
+                    .registry
+                    .unsupported_harness_warnings(project_name.as_ref())
+                {
+                    let _ = writeln!(err, "warning: {warning}");
+                }
             }
+            let preflight = preflight_registry(
+                &loaded.registry,
+                project_name.as_ref(),
+                current_env,
+                daemon_env,
+            );
             let mut servers = loaded.registry.resolve_all(project_name.as_ref());
             if let Some(target) = harness_filter {
                 servers.retain(|server| server.harnesses.contains(target));
             }
+            let visible_issues: Vec<PreflightIssue> = preflight
+                .issues
+                .into_iter()
+                .filter(|issue| {
+                    harness_filter.is_none_or(|target| {
+                        servers.iter().any(|server| server.name == issue.server)
+                            && issue
+                                .harness
+                                .as_deref()
+                                .is_none_or(|h| h == target.program())
+                    })
+                })
+                .collect();
+            write_preflight_warnings(err, &visible_issues);
             if *json {
                 let payload = JsonListOutput {
                     project: project_name.as_ref(),
@@ -294,11 +376,7 @@ fn execute(
             } else {
                 let mut set = HarnessSet::new();
                 for &item in allow {
-                    let target = item.into_harness();
-                    if let LaunchInjection::Unsupported { why } = launch_injection(target) {
-                        let _ = writeln!(err, "warning: {}: {why}", target.program());
-                    }
-                    set.insert(target);
+                    set.insert(item.into_harness());
                 }
                 Some(set)
             };
@@ -313,6 +391,8 @@ fn execute(
                 deny: deny_set,
             };
             write_server(config_path, &server_name, &config)?;
+            let report = preflight_server(&server_name, &config, current_env, daemon_env);
+            write_preflight_warnings(err, &report.issues);
             writeln!(
                 out,
                 "saved MCP server {server_name} to {}",
@@ -391,6 +471,18 @@ fn execute(
                         let verb = if *dry_run { "would import" } else { "imported" };
                         writeln!(out, "{verb}\t{}\t({})", record.name, record.origin)
                             .map_err(|error| error.to_string())?;
+                        if let Some(found) = discovered
+                            .iter()
+                            .find(|item| item.name == record.name && item.origin == record.origin)
+                        {
+                            let report = preflight_server(
+                                &found.name,
+                                &found.config,
+                                current_env,
+                                daemon_env,
+                            );
+                            write_preflight_warnings(err, &report.issues);
+                        }
                     }
                 }
             }
@@ -408,6 +500,67 @@ fn execute(
                     summary.imported_count, summary.skipped_count
                 )
                 .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }
+        Action::Check { project, json } => {
+            let project_name = project.as_deref().map(ProjectName::parse).transpose()?;
+            let loaded = load_from(config_path);
+            let report = preflight_registry(
+                &loaded.registry,
+                project_name.as_ref(),
+                current_env,
+                daemon_env,
+            );
+            let has_errors = report.has_errors();
+            let error_count = report.error_count();
+            if *json {
+                let payload = JsonCheckOutput {
+                    project: project_name.as_ref(),
+                    warnings: &loaded.warnings,
+                    report,
+                };
+                let text = serde_json::to_string_pretty(&payload)
+                    .map_err(|error| format!("failed to serialize json: {error}"))?;
+                writeln!(out, "{text}").map_err(|error| error.to_string())?;
+            } else {
+                for warning in &loaded.warnings {
+                    let _ = writeln!(err, "warning: config.toml: {warning}");
+                }
+                if report.server_count == 0 && loaded.warnings.is_empty() {
+                    writeln!(out, "no MCP servers configured")
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    for issue in &report.issues {
+                        let level = match issue.severity {
+                            PreflightSeverity::Error => "error",
+                            PreflightSeverity::Warning => "warn",
+                        };
+                        let target = issue.harness.as_deref().unwrap_or("all");
+                        writeln!(
+                            out,
+                            "{level}\t{}\t{target}\t{} ({})",
+                            issue.server, issue.message, issue.hint
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    let scope = if report.daemon_env_checked {
+                        " (including running luned)"
+                    } else {
+                        ""
+                    };
+                    writeln!(
+                        out,
+                        "checked {} enabled MCP server(s){scope}: {} error(s), {} warning(s)",
+                        report.enabled_count,
+                        report.error_count(),
+                        report.warning_count()
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+            }
+            if has_errors {
+                return Err(format!("{error_count} MCP pre-flight error(s) found"));
             }
             Ok(())
         }
@@ -437,6 +590,30 @@ mod tests {
     use serde_json::Value as JsonValue;
 
     use super::*;
+
+    fn execute(
+        action: &Action,
+        config_path: &Path,
+        claude_json: Option<&Path>,
+        codex_toml: Option<&Path>,
+        out: &mut impl io::Write,
+        err: &mut impl io::Write,
+    ) -> Result<(), String> {
+        let env = |name: &str| match name {
+            "GITHUB_TOKEN" => Some("tok".to_owned()),
+            _ => None,
+        };
+        execute_with_env(
+            action,
+            config_path,
+            claude_json,
+            codex_toml,
+            &env,
+            None,
+            out,
+            err,
+        )
+    }
 
     #[test]
     fn add_list_json_toggle_remove_and_import_round_trip() {
@@ -604,5 +781,159 @@ mod tests {
         .unwrap();
         let stderr = String::from_utf8(err).unwrap();
         assert!(stderr.contains("pi has no per-launch MCP flag"), "{stderr}");
+    }
+
+    #[test]
+    fn check_add_import_and_plain_list_surface_preflight_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let claude_path = dir.path().join(".claude.json");
+        let empty_env = |_: &str| None;
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        execute_with_env(
+            &Action::Add {
+                name: "my.dotted".to_owned(),
+                command: Some("npx".to_owned()),
+                arg: Vec::new(),
+                env: vec!["API_KEY=${MISSING_API_KEY}".to_owned()],
+                url: None,
+                header: Vec::new(),
+                allow: Vec::new(),
+                deny: Vec::new(),
+                disabled: false,
+            },
+            &config_path,
+            None,
+            None,
+            &empty_env,
+            None,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let add_err = String::from_utf8(err).unwrap();
+        assert!(add_err.contains("MISSING_API_KEY"), "{add_err}");
+        assert!(add_err.contains("'.'"), "{add_err}");
+        assert!(add_err.contains("API_KEY"), "{add_err}");
+
+        out.clear();
+        let mut list_err = Vec::new();
+        execute_with_env(
+            &Action::List {
+                project: None,
+                harness: None,
+                json: false,
+            },
+            &config_path,
+            None,
+            None,
+            &empty_env,
+            None,
+            &mut out,
+            &mut list_err,
+        )
+        .unwrap();
+        let list_stderr = String::from_utf8(list_err).unwrap();
+        assert!(
+            list_stderr.contains("pi has no per-launch MCP flag"),
+            "{list_stderr}"
+        );
+        assert!(
+            list_stderr.contains("agy has no per-launch MCP flag"),
+            "{list_stderr}"
+        );
+        assert!(list_stderr.contains("MISSING_API_KEY"), "{list_stderr}");
+
+        out.clear();
+        let mut check_err = Vec::new();
+        let check_res = execute_with_env(
+            &Action::Check {
+                project: None,
+                json: false,
+            },
+            &config_path,
+            None,
+            None,
+            &empty_env,
+            None,
+            &mut out,
+            &mut check_err,
+        );
+        assert!(check_res.is_err());
+        let check_out = std::str::from_utf8(&out).unwrap();
+        assert!(check_out.contains("MISSING_API_KEY"), "{check_out}");
+        assert!(check_out.contains("export MISSING_API_KEY"), "{check_out}");
+        assert!(
+            check_out.contains("rename the server without '.'"),
+            "{check_out}"
+        );
+
+        let claude_raw =
+            r#"{"mcpServers":{"imported_srv":{"command":"npx","env":{"IMP_TOK":"${IMP_TOK}"}}}}"#;
+        fs::write(&claude_path, claude_raw).unwrap();
+        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o600)).unwrap();
+        out.clear();
+        let mut import_err = Vec::new();
+        execute_with_env(
+            &Action::Import {
+                from: ImportFrom::Claude,
+                dry_run: false,
+                overwrite: false,
+            },
+            &config_path,
+            Some(&claude_path),
+            None,
+            &empty_env,
+            None,
+            &mut out,
+            &mut import_err,
+        )
+        .unwrap();
+        let import_stderr = String::from_utf8(import_err).unwrap();
+        assert!(import_stderr.contains("IMP_TOK"), "{import_stderr}");
+
+        let ok_config = dir.path().join("ok.toml");
+        out.clear();
+        let mut ok_err = Vec::new();
+        execute_with_env(
+            &Action::Add {
+                name: "clean".to_owned(),
+                command: Some("npx".to_owned()),
+                arg: Vec::new(),
+                env: vec!["OK_TOK=${OK_TOK}".to_owned()],
+                url: None,
+                header: Vec::new(),
+                allow: vec![StartHarness::Claude, StartHarness::Codex],
+                deny: Vec::new(),
+                disabled: false,
+            },
+            &ok_config,
+            None,
+            None,
+            &|name| (name == "OK_TOK").then(|| "value".to_owned()),
+            None,
+            &mut out,
+            &mut ok_err,
+        )
+        .unwrap();
+        assert_eq!(ok_err, b"");
+        out.clear();
+        execute_with_env(
+            &Action::Check {
+                project: None,
+                json: false,
+            },
+            &ok_config,
+            None,
+            None,
+            &|name| (name == "OK_TOK").then(|| "value".to_owned()),
+            None,
+            &mut out,
+            &mut ok_err,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("0 error(s)"));
     }
 }
