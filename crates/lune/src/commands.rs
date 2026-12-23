@@ -274,26 +274,27 @@ pub enum Command {
     },
     #[command(
         about = "Hand a task to an agent of another harness, in a view of its own, and say its \
-                 answer. Run in a terminal of lune's, it opens the agent in a new view of that \
-                 terminal's worktree, beside the view focused last, types the brief there, waits for the agent's turn to end, and \
-                 writes the last thing the agent said on stdout. The view stays open, for the \
-                 user to watch or take over, and for `--to` to ask it more. It exits 6 when the \
-                 agent waits on the user, or the brief may sit unsent in its input box, 7 when \
-                 its turn failed or was stopped, or its transcript is not found, and 8 when no answer came yet, at the time \
-                 limit or out of lune's sight, with the agent maybe still at work. Exits 5 \
-                 where no luned runs"
+                 answer. Run in a terminal of lune's, it opens the agent in a new background view \
+                 of that terminal's worktree, types the brief there, waits for the agent's turn \
+                 to end, and writes the last thing the agent said on stdout. Once it answers, the \
+                 view closes by itself after a short grace unless `--keep` was passed, the user \
+                 focused or typed in it, or the turn waits on the user (exit 6), failed or was \
+                 stopped (exit 7), or went unanswered (exit 8). Use `--keep` when you plan to \
+                 continue with `--to`, and `--close <terminal>` once you are done with it. Exits \
+                 5 where no luned runs"
     )]
     Ask {
         #[arg(
             value_name = "WORDS",
             num_args = 0..=2,
-            help = "Without `--to`: the harness to ask, `claude`, and then the brief. With \
-                    `--to`: the brief alone. Without a brief, it is read from stdin"
+            help = "Without `--to`: the harness to ask, `claude` or `codex`, and then the brief. \
+                    With `--to`: the brief alone. Without a brief, it is read from stdin"
         )]
         words: Vec<String>,
         #[arg(
             long,
             value_name = "TERMINAL",
+            conflicts_with = "close",
             help = "Ask the agent in this terminal again, instead of opening a view: the key an \
                     earlier ask named it by, as `12@1765000000`, which refuses a terminal made \
                     again since, or its number alone, as `lune agents` names it"
@@ -301,17 +302,33 @@ pub enum Command {
         to: Option<handoff::Named>,
         #[arg(
             long,
-            conflicts_with = "to",
+            conflicts_with_all = ["to", "close"],
             help = "Start Claude Code with its browser tools (`claude --chrome`)"
         )]
         chrome: bool,
         #[arg(
             long,
             requires = "to",
+            conflicts_with = "close",
             help = "Type nothing: wait for the turn of the agent in `--to`'s terminal to end, \
                     and say its answer"
         )]
         wait: bool,
+        #[arg(
+            long,
+            conflicts_with = "close",
+            help = "Keep the ask view open after it answers so you can follow up with `--to` and \
+                    close it later with `--close`"
+        )]
+        keep: bool,
+        #[arg(
+            long,
+            value_name = "TERMINAL",
+            conflicts_with_all = ["to", "chrome", "wait", "keep"],
+            help = "Close an ask view opened by `lune ask` once you are done with it (leaves the \
+                    view open if the user took it over)"
+        )]
+        close: Option<handoff::Named>,
         #[arg(
             long,
             value_name = "SECS",
@@ -1096,6 +1113,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             to,
             chrome,
             wait,
+            keep,
+            close,
             timeout_secs,
         } => handoff::run(
             &handoff::Args {
@@ -1103,6 +1122,8 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 to: *to,
                 chrome: *chrome,
                 wait: *wait,
+                keep: *keep,
+                close: *close,
                 timeout_secs: *timeout_secs,
             },
             folder,

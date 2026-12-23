@@ -28,11 +28,14 @@ pub use spot::{
 pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
+    ASK_BY_BYTES_MAX, ASK_WHY_BYTES_MAX, ASK_WHY_RAW_BYTES_MAX, AskOutcome, AskState, AskView,
+    Role, Terminal, TerminalViewId,
+};
+pub use view::{
     Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs, SplitAt,
     insert_harness_args, quoted,
 };
 pub use view::{Focus, KeptTab, Tab};
-pub use view::{Role, Terminal, TerminalViewId};
 
 pub const PROJECTS_MAX: usize = 64;
 
@@ -1238,6 +1241,10 @@ pub enum Change {
         terminal: ViewId,
         role: Option<Role>,
     },
+    SetAsk {
+        terminal: ViewId,
+        ask: Option<AskView>,
+    },
     Open {
         worktree: WorktreeId,
         view: View,
@@ -1619,6 +1626,7 @@ impl Change {
             | Change::ForgetProject { .. }
             | Change::RenameTerminal { .. }
             | Change::SetRole { .. }
+            | Change::SetAsk { .. }
             | Change::Open { .. }
             | Change::Close { .. }
             | Change::Unopen { .. } => true,
@@ -1741,6 +1749,9 @@ impl Projects {
             let mut project_orchestrators: usize = 0;
             for worktree in project.worktrees() {
                 for terminal in worktree.layout.terminals() {
+                    terminal
+                        .check_ask_allowed()
+                        .map_err(|why| format!("terminal {}: {why}", terminal.id()))?;
                     match terminal.role() {
                         Some(Role::ProjectOrchestrator) => project_orchestrators += 1,
                         Some(Role::MainOrchestrator) => {
@@ -2116,6 +2127,9 @@ impl Projects {
                 };
                 let terminal = held.id();
                 if let Some(role) = role {
+                    if held.ask().is_some() {
+                        return Err(format!("view {view} is an ask view, not an orchestrator"));
+                    }
                     let (project, _) = self
                         .find(worktree.id())
                         .ok_or_else(|| format!("no worktree has the id {}", worktree.id()))?;
@@ -2123,6 +2137,26 @@ impl Projects {
                 }
                 let layout = changed.layout_of(view)?;
                 layout.terminal_mut(terminal).set_role(role);
+                None
+            }
+            Change::SetAsk {
+                terminal: view,
+                ask,
+            } => {
+                let Some((_, held)) = self.holding_terminal(view) else {
+                    return Err(format!("view {view} runs no terminal"));
+                };
+                if ask.is_some() {
+                    if held.role().is_some() {
+                        return Err(format!("view {view} is an orchestrator, not an ask view"));
+                    }
+                    if held.is_ship_log() {
+                        return Err(format!("view {view} is a ship's log, not an ask view"));
+                    }
+                }
+                let terminal = held.id();
+                let layout = changed.layout_of(view)?;
+                layout.terminal_mut(terminal).set_ask(ask);
                 None
             }
             Change::Open {
@@ -2138,6 +2172,9 @@ impl Projects {
                 if self.view_count() >= VIEWS_MAX {
                     let many = format!("there are {VIEWS_MAX} views");
                     return Err(format!("{many}, as many as are kept"));
+                }
+                if let Some(terminal) = view.terminal() {
+                    terminal.check_ask_allowed()?;
                 }
                 if let Some(role) = view.terminal().and_then(Terminal::role) {
                     let (project, _) = self
@@ -4269,7 +4306,7 @@ mod tests {
         assert_eq!(log.id().view(), held);
         assert_eq!(log.folder(), &dir("/w/lune/topic"));
         assert_eq!(parse(&written(&logged)).unwrap(), logged);
-        let earlier = written(&logged).replace("\"version\": 20", "\"version\": 19");
+        let earlier = written(&logged).replace("\"version\": 21", "\"version\": 19");
         assert!(parse(&earlier).unwrap_err().contains("no ship's log"));
         for refused in [held, terminal_view(101).view(), terminal_view(999).view()] {
             assert!(change(&logged, turn(refused)).is_err());

@@ -425,6 +425,13 @@ impl Daemon for OverTailnet {
         Err(unserved("OpenTerminal").into())
     }
 
+    async fn update_ask_view(
+        &self,
+        _: Request<api::UpdateAskViewRequest>,
+    ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
+        Err(unserved("UpdateAskView").into())
+    }
+
     async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
         Err(unserved("FocusView").into())
     }
@@ -1227,6 +1234,13 @@ mod tests {
                             .map(drop),
                     ),
                     (
+                        "UpdateAskView",
+                        device
+                            .update_ask_view(api::UpdateAskViewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
                         "FocusView",
                         device
                             .focus_view(api::FocusViewRequest::default())
@@ -1978,6 +1992,12 @@ mod tests {
                 &self,
                 _: Request<api::OpenTerminalRequest>,
             ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_ask_view(
+                &self,
+                _: Request<api::UpdateAskViewRequest>,
+            ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn focus_view(

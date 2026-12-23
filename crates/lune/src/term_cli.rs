@@ -628,6 +628,7 @@ async fn run_open(
         },
         opens: Some(opens.to_api()),
         name: name.map(str::to_owned),
+        ask: None,
     };
     let response = daemon
         .open_terminal(luned::ANSWER, request)
@@ -985,6 +986,7 @@ mod tests {
                     told: Told::Unhooked,
                 },
                 orchestrator: None,
+                ask: None,
             }))],
             used: None,
             seen: Seen::Missing,

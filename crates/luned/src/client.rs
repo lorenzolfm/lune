@@ -1244,6 +1244,17 @@ impl Shared {
         .await
     }
 
+    pub async fn update_ask_view(
+        &self,
+        answer: Answer,
+        request: api::UpdateAskViewRequest,
+    ) -> Result<api::UpdateAskViewResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_ask_view(request).await
+        })
+        .await
+    }
+
     pub async fn focus_view(
         &self,
         answer: Answer,
@@ -3100,6 +3111,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::OpenTerminalRequest>,
         ) -> Result<GrpcResponse<api::OpenTerminalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_ask_view(
+            &self,
+            _: GrpcRequest<api::UpdateAskViewRequest>,
+        ) -> Result<GrpcResponse<api::UpdateAskViewResponse>, Status> {
             Err(unserved())
         }
 

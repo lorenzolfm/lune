@@ -1195,6 +1195,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in opens no terminal"))
     }
 
+    async fn update_ask_view(
+        &self,
+        _: Request<api::UpdateAskViewRequest>,
+    ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
+        Err(Status::unimplemented("a stand-in updates no ask view"))
+    }
+
     async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
         Err(Status::unimplemented("a stand-in focuses no view"))
     }
