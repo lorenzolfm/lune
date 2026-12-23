@@ -161,9 +161,14 @@ struct WorktreeHeader: View {
                     .disabled(actionsDisabled)
             } label: {
                 Image(systemName: "ellipsis.circle")
-                    .accessibilityLabel("Worktree actions")
+                    .accessibilityLabel(Self.menuAccessibilityLabel(for: worktree.name))
                     .touchTarget()
             }
         }
+    }
+
+    static func menuAccessibilityLabel(for name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Worktree actions" : "Worktree actions for \(trimmed)"
     }
 }
