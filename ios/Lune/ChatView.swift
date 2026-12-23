@@ -76,11 +76,6 @@ struct ChatView: View {
         .sheet(item: $brief) { place in
             NavigationStack {
                 AskView(place: place, opening: nil)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { brief = nil }
-                        }
-                    }
             }
         }
     }

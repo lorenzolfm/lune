@@ -58,10 +58,8 @@ struct AskView: View {
                     TalkHostMenu(machines: machines, current: current) { selectedHost = $0 }
                 }
             }
-            if !place.isTalk || opening != nil || onDismissSheet != nil {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { requestDismiss() }
-                }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { requestDismiss() }
             }
         }
         .interactiveDismissDisabled(busy)
@@ -213,14 +211,11 @@ extension AskView {
     }
 
     private func requestDismiss() {
-        if busy {
-            confirmation = DestructiveConfirmation.cancelActiveTurn {
-                listener.cancelAll()
-                performDismiss()
-            }
-        } else {
-            performDismiss()
-        }
+        confirmation = DestructiveConfirmation.closingTurn(
+            busy: busy,
+            cancel: { listener.cancelAll() },
+            dismiss: { performDismiss() }
+        )
     }
 
     private func performDismiss() {
