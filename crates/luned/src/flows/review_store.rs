@@ -1,8 +1,12 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -23,11 +27,113 @@ const LOCK_RETRY_WAIT: Duration = Duration::from_millis(10);
 pub const SAVED_REVIEWS_MAX: usize = 512;
 const DIR_ENTRIES_SCAN_MAX: usize = 1024;
 const DIRS_SCANNED_MAX: usize = 2048;
+const STATE_DIRS_CACHED_MAX: usize = 64;
 
 const _: () = assert!(LOCK_RETRIES_MAX > 0);
 const _: () = assert!(SAVED_REVIEWS_MAX > 0);
 const _: () = assert!(DIR_ENTRIES_SCAN_MAX > 0);
 const _: () = assert!(DIRS_SCANNED_MAX > 0);
+const _: () = assert!(STATE_DIRS_CACHED_MAX > 0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCK_OPENS: Cell<usize> = const { Cell::new(0) };
+    static TEST_REPORT_PARSES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewDirStat {
+    json: FileStamp,
+    findings: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedReview {
+    stat: ReviewDirStat,
+    saved: Arc<SavedReview>,
+}
+
+#[derive(Default)]
+struct StateDirCache {
+    entries: HashMap<PathBuf, CachedReview>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ReviewMetadataCache {
+    by_state_dir: HashMap<PathBuf, StateDirCache>,
+    clock: u64,
+}
+
+impl ReviewMetadataCache {
+    fn snapshot(&mut self, state_dir: &Path) -> HashMap<PathBuf, CachedReview> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        match self.by_state_dir.get_mut(state_dir) {
+            Some(bucket) => {
+                bucket.last_used = tick;
+                bucket.entries.clone()
+            }
+            None => HashMap::new(),
+        }
+    }
+
+    fn replace(&mut self, state_dir: &Path, entries: HashMap<PathBuf, CachedReview>) {
+        assert!(entries.len() <= SAVED_REVIEWS_MAX);
+        if entries.is_empty() {
+            let _ = self.by_state_dir.remove(state_dir);
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if !self.by_state_dir.contains_key(state_dir)
+            && self.by_state_dir.len() >= STATE_DIRS_CACHED_MAX
+            && let Some(oldest) = self
+                .by_state_dir
+                .iter()
+                .min_by_key(|(_, bucket)| bucket.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            let _ = self.by_state_dir.remove(&oldest);
+        }
+        let _ = self.by_state_dir.insert(
+            state_dir.to_path_buf(),
+            StateDirCache {
+                entries,
+                last_used: tick,
+            },
+        );
+        assert!(self.by_state_dir.len() <= STATE_DIRS_CACHED_MAX);
+    }
+}
+
+fn review_cache() -> &'static Mutex<ReviewMetadataCache> {
+    static CACHE: OnceLock<Mutex<ReviewMetadataCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ReviewMetadataCache::default()))
+}
+
+fn stat_regular_file(path: &Path) -> Result<Option<FileStamp>, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(FileStamp {
+            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            len: meta.len(),
+        })),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Ok(_) | Err(_) => Err(()),
+    }
+}
+
+fn stat_review_dir(sha_dir: &Path) -> Option<ReviewDirStat> {
+    let json = stat_regular_file(&sha_dir.join(REVIEW_JSON_FILE)).ok()??;
+    let findings = stat_regular_file(&sha_dir.join(FINDINGS_FILE)).ok()?;
+    Some(ReviewDirStat { json, findings })
+}
 
 struct ReviewLock(File);
 
@@ -56,6 +162,8 @@ impl ReviewLock {
             Err(error) => return Err(format!("{}: {error}", dir.display())),
         }
         let path = dir.join(REVIEW_LOCK_FILE);
+        #[cfg(test)]
+        TEST_LOCK_OPENS.with(|count| count.set(count.get() + 1));
         let file = match store::open_regular_nofollow(&path, false, false)? {
             Some(file) => file,
             None => match store::open_regular_nofollow(&path, true, true)? {
@@ -138,6 +246,8 @@ fn load_review_dir_locked(dir: &Path, expected_head: &GitOid) -> LoadReviewOutco
         Ok(None) => return LoadReviewOutcome::Absent,
         Err(error) => return LoadReviewOutcome::Failed(error),
     };
+    #[cfg(test)]
+    TEST_REPORT_PARSES.with(|count| count.set(count.get() + 1));
     let report = match ReviewReport::parse(&raw) {
         Ok(report) => report,
         Err(error) => return LoadReviewOutcome::Failed(error),
@@ -253,6 +363,11 @@ pub struct SavedReview {
 }
 
 pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
+    let prev_cache = review_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot(state_dir);
+    let mut next_cache = HashMap::with_capacity(prev_cache.len().min(SAVED_REVIEWS_MAX));
     let root = state_dir.join(REVIEWS_DIR);
     let mut found = Vec::new();
     let mut dirs_scanned = 0usize;
@@ -266,7 +381,14 @@ pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
                 let Ok(pr) = GitHubPullPage::parse(&pr_url) else {
                     continue;
                 };
-                collect_pull_reviews(&pr_dir, &pr, &mut found, &mut dirs_scanned)?;
+                collect_pull_reviews(
+                    &pr_dir,
+                    &pr,
+                    &prev_cache,
+                    &mut next_cache,
+                    &mut found,
+                    &mut dirs_scanned,
+                )?;
                 if found.len() >= SAVED_REVIEWS_MAX || dirs_scanned >= DIRS_SCANNED_MAX {
                     break 'walk;
                 }
@@ -280,7 +402,12 @@ pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
         }
     }
     assert!(found.len() <= SAVED_REVIEWS_MAX);
+    assert!(next_cache.len() <= SAVED_REVIEWS_MAX);
     assert!(dirs_scanned <= DIRS_SCANNED_MAX);
+    review_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(state_dir, next_cache);
     sort_saved_reviews(&mut found);
     Ok(found)
 }
@@ -294,32 +421,46 @@ pub fn latest_review_for_pull(
 
 pub type LoadedSavedReview = (SavedReview, Box<ReviewReport>, Option<String>);
 
+struct PullReviewCandidate {
+    head_sha: GitOid,
+    sha_dir: PathBuf,
+    modified: SystemTime,
+}
+
 pub fn latest_loaded_review_for_pull(
     state_dir: &Path,
     pr: &GitHubPullPage,
 ) -> Result<Option<LoadedSavedReview>, String> {
     let pr_dir = pr_reviews_dir(state_dir, pr)?;
     let mut dirs_scanned = 0usize;
-    let mut best: Option<LoadedSavedReview> = None;
-    let mut loaded_count = 0usize;
+    let mut candidates = Vec::new();
     for (sha_name, sha_dir) in read_real_subdirs(&pr_dir, &mut dirs_scanned)? {
-        if loaded_count >= SAVED_REVIEWS_MAX {
-            break;
-        }
-        let Some(loaded) = load_pull_review(pr, &sha_name, sha_dir) else {
+        let Ok(head_sha) = GitOid::parse(&sha_name) else {
             continue;
         };
-        loaded_count += 1;
-        let is_newer = best
-            .as_ref()
-            .is_none_or(|(current, _, _)| compare_saved_reviews(&loaded.0, current).is_lt());
-        if is_newer {
-            best = Some(loaded);
+        let Ok(Some(json_stamp)) = stat_regular_file(&sha_dir.join(REVIEW_JSON_FILE)) else {
+            continue;
+        };
+        candidates.push(PullReviewCandidate {
+            head_sha,
+            sha_dir,
+            modified: json_stamp.modified,
+        });
+    }
+    candidates.sort_by(|left, right| {
+        Reverse(left.modified)
+            .cmp(&Reverse(right.modified))
+            .then_with(|| left.head_sha.as_str().cmp(right.head_sha.as_str()))
+    });
+    assert!(dirs_scanned <= DIRS_SCANNED_MAX);
+    for candidate in candidates.into_iter().take(SAVED_REVIEWS_MAX) {
+        if let Some((loaded, _)) =
+            load_pull_review_with_stat(pr, candidate.head_sha, candidate.sha_dir)
+        {
+            return Ok(Some(loaded));
         }
     }
-    assert!(loaded_count <= SAVED_REVIEWS_MAX);
-    assert!(dirs_scanned <= DIRS_SCANNED_MAX);
-    Ok(best)
+    Ok(None)
 }
 
 fn compare_saved_reviews(left: &SavedReview, right: &SavedReview) -> std::cmp::Ordering {
@@ -333,18 +474,15 @@ fn sort_saved_reviews(reviews: &mut [SavedReview]) {
     reviews.sort_by(compare_saved_reviews);
 }
 
-fn load_pull_review(
+fn load_pull_review_with_stat(
     pr: &GitHubPullPage,
-    sha_name: &str,
+    head_sha: GitOid,
     sha_dir: PathBuf,
-) -> Option<LoadedSavedReview> {
-    let head_sha = GitOid::parse(sha_name).ok()?;
-    let json_path = sha_dir.join(REVIEW_JSON_FILE);
-    let modified = match fs::symlink_metadata(&json_path) {
-        Ok(meta) if meta.file_type().is_file() => meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        Ok(_) | Err(_) => return None,
-    };
-    let LoadReviewOutcome::Loaded { report, pr_summary } = load_review_dir(&sha_dir, &head_sha)
+) -> Option<(LoadedSavedReview, ReviewDirStat)> {
+    let _lock = ReviewLock::acquire_shared_if_exists(&sha_dir).ok()??;
+    let stat = stat_review_dir(&sha_dir)?;
+    let LoadReviewOutcome::Loaded { report, pr_summary } =
+        load_review_dir_locked(&sha_dir, &head_sha)
     else {
         return None;
     };
@@ -356,16 +494,18 @@ fn load_pull_review(
         summary: pr_summary
             .clone()
             .or_else(|| report.summary_str().map(str::to_owned)),
-        modified,
+        modified: stat.json.modified,
         counts: SavedReviewCounts::of(&report),
         stage: report.stage(),
     };
-    Some((saved, report, pr_summary))
+    Some(((saved, report, pr_summary), stat))
 }
 
 fn collect_pull_reviews(
     pr_dir: &Path,
     pr: &GitHubPullPage,
+    prev_cache: &HashMap<PathBuf, CachedReview>,
+    next_cache: &mut HashMap<PathBuf, CachedReview>,
     out: &mut Vec<SavedReview>,
     dirs_scanned: &mut usize,
 ) -> Result<(), String> {
@@ -373,7 +513,29 @@ fn collect_pull_reviews(
         if out.len() >= SAVED_REVIEWS_MAX {
             break;
         }
-        if let Some((saved, _, _)) = load_pull_review(pr, &sha_name, sha_dir) {
+        let Ok(head_sha) = GitOid::parse(&sha_name) else {
+            continue;
+        };
+        let Some(stat) = stat_review_dir(&sha_dir) else {
+            continue;
+        };
+        if let Some(cached) = prev_cache.get(&sha_dir)
+            && cached.stat == stat
+            && cached.saved.pr == *pr
+            && cached.saved.head_sha == head_sha
+        {
+            out.push((*cached.saved).clone());
+            let _ = next_cache.insert(sha_dir, cached.clone());
+            continue;
+        }
+        if let Some(((saved, _, _), loaded_stat)) =
+            load_pull_review_with_stat(pr, head_sha, sha_dir.clone())
+        {
+            let cached = CachedReview {
+                stat: loaded_stat,
+                saved: Arc::new(saved.clone()),
+            };
+            let _ = next_cache.insert(sha_dir, cached);
             out.push(saved);
         }
     }
@@ -969,6 +1131,299 @@ mod tests {
         assert!(
             commit_triage_staging_for_pull(dir.path(), None, &head, ReviewMode::OwnPr).is_err(),
             "triage cannot fabricate a different issue_url"
+        );
+    }
+
+    fn reset_test_counters() {
+        TEST_LOCK_OPENS.with(|count| count.set(0));
+        TEST_REPORT_PARSES.with(|count| count.set(0));
+    }
+
+    fn test_counters() -> (usize, usize) {
+        let locks = TEST_LOCK_OPENS.with(Cell::get);
+        let parses = TEST_REPORT_PARSES.with(Cell::get);
+        (locks, parses)
+    }
+
+    fn cached_count_for_state_dir(state_dir: &Path) -> usize {
+        review_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_state_dir
+            .get(state_dir)
+            .map_or(0, |bucket| bucket.entries.len())
+    }
+
+    fn sha_for_index(index: usize) -> GitOid {
+        GitOid::parse(&format!("{index:040x}")).unwrap()
+    }
+
+    fn set_file_mtime(path: &Path, time: SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn list_reviews_warm_cache_skips_locks_and_parses_across_512_reviews() {
+        let state = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for index in 0..SAVED_REVIEWS_MAX {
+            let sha = sha_for_index(index + 1);
+            let dir = lune_domain::reviews::review_dir(state.path(), &pr, &sha).unwrap();
+            let report = ReviewReport::parse(&sample_json(&sha, "draft body", false)).unwrap();
+            save_review_dir(&dir, &report, Some("Adds widget")).unwrap();
+            let mtime = base + Duration::from_secs(index as u64);
+            set_file_mtime(&dir.join(REVIEW_JSON_FILE), mtime);
+            set_file_mtime(&dir.join(FINDINGS_FILE), mtime);
+        }
+
+        reset_test_counters();
+        let cold = list_reviews(state.path()).unwrap();
+        let (cold_locks, cold_parses) = test_counters();
+        assert_eq!(cold.len(), SAVED_REVIEWS_MAX);
+        assert_eq!(cold_locks, SAVED_REVIEWS_MAX);
+        assert_eq!(cold_parses, SAVED_REVIEWS_MAX);
+        assert_eq!(cached_count_for_state_dir(state.path()), SAVED_REVIEWS_MAX);
+
+        reset_test_counters();
+        let warm = list_reviews(state.path()).unwrap();
+        let (warm_locks, warm_parses) = test_counters();
+        assert_eq!(warm, cold);
+        assert_eq!(warm_locks, 0);
+        assert_eq!(warm_parses, 0);
+        assert_eq!(cached_count_for_state_dir(state.path()), SAVED_REVIEWS_MAX);
+    }
+
+    #[test]
+    fn list_reviews_invalidates_on_same_second_size_change_and_evicts_deleted() {
+        let state = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/77").unwrap();
+        let sha_one = sha_for_index(1);
+        let sha_two = sha_for_index(2);
+        let dir_one = lune_domain::reviews::review_dir(state.path(), &pr, &sha_one).unwrap();
+        let dir_two = lune_domain::reviews::review_dir(state.path(), &pr, &sha_two).unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_001_001);
+
+        let report_one = ReviewReport::parse(&sample_json(&sha_one, "v1", false)).unwrap();
+        let report_two = ReviewReport::parse(&sample_json(&sha_two, "v1", false)).unwrap();
+        save_review_dir(&dir_one, &report_one, Some("One initial")).unwrap();
+        save_review_dir(&dir_two, &report_two, Some("Two initial")).unwrap();
+        for dir in [&dir_one, &dir_two] {
+            set_file_mtime(&dir.join(REVIEW_JSON_FILE), base);
+            set_file_mtime(&dir.join(FINDINGS_FILE), base);
+        }
+
+        let initial = list_reviews(state.path()).unwrap();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(cached_count_for_state_dir(state.path()), 2);
+
+        let updated_json = format!(
+            r#"{{"head_sha":"{sha_one}","mode":"own-pr","summary":"Updated in same second","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":"longer replacement body text"}}]}}"#
+        );
+        fs::write(dir_one.join(REVIEW_JSON_FILE), updated_json).unwrap();
+        set_file_mtime(&dir_one.join(REVIEW_JSON_FILE), base);
+
+        reset_test_counters();
+        let after_json_edit = list_reviews(state.path()).unwrap();
+        let (locks, parses) = test_counters();
+        assert_eq!(locks, 1);
+        assert_eq!(parses, 1);
+        let one_after = after_json_edit
+            .iter()
+            .find(|item| item.head_sha == sha_one)
+            .unwrap();
+        assert_eq!(one_after.mode, ReviewMode::OwnPr);
+        assert_eq!(one_after.counts.picked, 1);
+
+        fs::write(
+            dir_two.join(FINDINGS_FILE),
+            "# Review Findings\n\n## PR Summary\n\nUpdated markdown summary with more bytes\n",
+        )
+        .unwrap();
+        set_file_mtime(&dir_two.join(FINDINGS_FILE), base);
+
+        reset_test_counters();
+        let after_md_edit = list_reviews(state.path()).unwrap();
+        let (locks, parses) = test_counters();
+        assert_eq!(locks, 1);
+        assert_eq!(parses, 1);
+        let two_after = after_md_edit
+            .iter()
+            .find(|item| item.head_sha == sha_two)
+            .unwrap();
+        assert_eq!(
+            two_after.summary.as_deref(),
+            Some("Updated markdown summary with more bytes")
+        );
+
+        fs::remove_dir_all(&dir_one).unwrap();
+        reset_test_counters();
+        let after_delete = list_reviews(state.path()).unwrap();
+        let (locks, parses) = test_counters();
+        assert_eq!(locks, 0);
+        assert_eq!(parses, 0);
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(after_delete[0].head_sha, sha_two);
+        assert_eq!(cached_count_for_state_dir(state.path()), 1);
+
+        let secret = state.path().join("secret.md");
+        fs::write(&secret, "# Secret\n").unwrap();
+        fs::remove_file(dir_two.join(FINDINGS_FILE)).unwrap();
+        std::os::unix::fs::symlink(&secret, dir_two.join(FINDINGS_FILE)).unwrap();
+
+        reset_test_counters();
+        let after_symlink = list_reviews(state.path()).unwrap();
+        let (locks, parses) = test_counters();
+        assert_eq!(locks, 0);
+        assert_eq!(parses, 0);
+        assert_eq!(after_symlink, Vec::new());
+        assert_eq!(cached_count_for_state_dir(state.path()), 0);
+    }
+
+    #[test]
+    fn latest_loaded_review_for_pull_parses_only_newest_and_falls_back_on_corrupt() {
+        let state = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/99").unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_002_000);
+        let mut shas = Vec::new();
+        for index in 0..20usize {
+            let sha = sha_for_index(index + 1);
+            let dir = lune_domain::reviews::review_dir(state.path(), &pr, &sha).unwrap();
+            let report = ReviewReport::parse(&sample_json(&sha, "draft", false)).unwrap();
+            save_review_dir(&dir, &report, Some("Summary")).unwrap();
+            set_file_mtime(
+                &dir.join(REVIEW_JSON_FILE),
+                base + Duration::from_secs(index as u64),
+            );
+            shas.push((sha, dir));
+        }
+
+        reset_test_counters();
+        let (newest, _, _) = latest_loaded_review_for_pull(state.path(), &pr)
+            .unwrap()
+            .unwrap();
+        let (locks, parses) = test_counters();
+        assert_eq!(newest.head_sha, shas[19].0);
+        assert_eq!(locks, 1);
+        assert_eq!(parses, 1);
+
+        fs::write(shas[19].1.join(REVIEW_JSON_FILE), "{ corrupt json").unwrap();
+        set_file_mtime(
+            &shas[19].1.join(REVIEW_JSON_FILE),
+            base + Duration::from_secs(100),
+        );
+
+        reset_test_counters();
+        let (fallback, _, _) = latest_loaded_review_for_pull(state.path(), &pr)
+            .unwrap()
+            .unwrap();
+        let (locks, parses) = test_counters();
+        assert_eq!(fallback.head_sha, shas[18].0);
+        assert_eq!(locks, 2);
+        assert_eq!(parses, 2);
+
+        let tie_time = base + Duration::from_secs(200);
+        set_file_mtime(&shas[5].1.join(REVIEW_JSON_FILE), tie_time);
+        set_file_mtime(&shas[12].1.join(REVIEW_JSON_FILE), tie_time);
+        reset_test_counters();
+        let (tied, _, _) = latest_loaded_review_for_pull(state.path(), &pr)
+            .unwrap()
+            .unwrap();
+        let (locks, parses) = test_counters();
+        assert_eq!(tied.head_sha, shas[5].0);
+        assert_eq!(locks, 1);
+        assert_eq!(parses, 1);
+    }
+
+    #[test]
+    #[ignore = "benchmark harness measuring cold vs warm list_reviews and latest_loaded_review_for_pull on 512 reviews"]
+    fn benchmark_review_store_512_reviews() {
+        let state = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/512").unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_005_000);
+        let body = "detailed review explanation ".repeat(40);
+        let findings = (0..8usize)
+            .map(|idx| {
+                format!(
+                    r#"{{"id":"f{idx}","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":{},"side":"RIGHT","summary":"finding {idx}","body":{body:?}}}"#,
+                    idx + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+
+        for index in 0..SAVED_REVIEWS_MAX {
+            let sha = sha_for_index(index + 1);
+            let dir = lune_domain::reviews::review_dir(state.path(), &pr, &sha).unwrap();
+            let raw = format!(
+                r#"{{"head_sha":"{sha}","summary":"Adds widget {index}","findings":[{findings}]}}"#
+            );
+            let report = ReviewReport::parse(&raw).unwrap();
+            save_review_dir(&dir, &report, Some("Adds widget")).unwrap();
+            let mtime = base + Duration::from_secs(index as u64);
+            set_file_mtime(&dir.join(REVIEW_JSON_FILE), mtime);
+            set_file_mtime(&dir.join(FINDINGS_FILE), mtime);
+        }
+
+        let cold_start = std::time::Instant::now();
+        let cold = list_reviews(state.path()).unwrap();
+        let cold_list_elapsed = cold_start.elapsed();
+        assert_eq!(cold.len(), SAVED_REVIEWS_MAX);
+
+        let warm_start = std::time::Instant::now();
+        let warm = list_reviews(state.path()).unwrap();
+        let warm_list_elapsed = warm_start.elapsed();
+        assert_eq!(warm, cold);
+
+        let pr_dir = pr_reviews_dir(state.path(), &pr).unwrap();
+        let baseline_latest_start = std::time::Instant::now();
+        let mut dirs_scanned = 0usize;
+        let mut baseline_best: Option<LoadedSavedReview> = None;
+        for (sha_name, sha_dir) in read_real_subdirs(&pr_dir, &mut dirs_scanned).unwrap() {
+            let Ok(head_sha) = GitOid::parse(&sha_name) else {
+                continue;
+            };
+            let Some((loaded, _)) = load_pull_review_with_stat(&pr, head_sha, sha_dir) else {
+                continue;
+            };
+            let is_newer = baseline_best
+                .as_ref()
+                .is_none_or(|(current, _, _)| compare_saved_reviews(&loaded.0, current).is_lt());
+            if is_newer {
+                baseline_best = Some(loaded);
+            }
+        }
+        let baseline_latest_elapsed = baseline_latest_start.elapsed();
+
+        let stat_first_latest_start = std::time::Instant::now();
+        let stat_first_best = latest_loaded_review_for_pull(state.path(), &pr).unwrap();
+        let stat_first_latest_elapsed = stat_first_latest_start.elapsed();
+        assert_eq!(
+            stat_first_best.as_ref().map(|(saved, _, _)| saved),
+            baseline_best.as_ref().map(|(saved, _, _)| saved)
+        );
+
+        let list_speedup = cold_list_elapsed.as_secs_f64() / warm_list_elapsed.as_secs_f64();
+        let latest_speedup =
+            baseline_latest_elapsed.as_secs_f64() / stat_first_latest_elapsed.as_secs_f64();
+        println!(
+            "list_reviews (512): cold={cold_list_elapsed:?} warm={warm_list_elapsed:?} speedup={list_speedup:.1}x"
+        );
+        println!(
+            "latest_loaded_review_for_pull (512): baseline={baseline_latest_elapsed:?} stat_first={stat_first_latest_elapsed:?} speedup={latest_speedup:.1}x"
+        );
+        assert!(
+            list_speedup >= 10.0,
+            "expected >= 10x list_reviews speedup, got {list_speedup:.1}x"
+        );
+        assert!(
+            latest_speedup >= 10.0,
+            "expected >= 10x latest_loaded_review_for_pull speedup, got {latest_speedup:.1}x"
         );
     }
 }

@@ -9432,9 +9432,9 @@ impl App {
         listing.in_flight = false;
         match listed {
             Ok(saved) => {
-                listing.failed = None;
-                self.sidebar.reviews_listed(saved);
-                true
+                let cleared_error = listing.failed.take().is_some();
+                let changed = self.sidebar.reviews_listed(saved);
+                changed || cleared_error
             }
             Err(why) if listing.failed.as_ref() == Some(&why) => false,
             Err(why) => {
@@ -38126,5 +38126,39 @@ diff --git a/src/lib.rs b/src/lib.rs
             None,
             "bare q dismisses failed making in Enabled mode"
         );
+    }
+
+    #[test]
+    fn heard_reviews_skips_redraw_when_unchanged_and_redraws_when_clearing_error() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let review = SavedReview {
+            pr: GitHubPullPage::parse("https://github.com/o/r/pull/11").unwrap(),
+            head_sha: flows::GitOid::parse(&"a".repeat(40)).unwrap(),
+            dir: PathBuf::from("/state/reviews/o/r/11").join("a".repeat(40)),
+            mode: lune_domain::reviews::ReviewMode::OthersPr,
+            summary: Some("Initial summary".to_owned()),
+            modified: now.system,
+            counts: luned::flows::review_store::SavedReviewCounts::default(),
+            stage: lune_domain::reviews::ReviewStage::Findings,
+        };
+        let poll = |app: &mut App, listed: Result<Vec<SavedReview>, String>| -> bool {
+            app.reviews_listing.asked = Some(now.steady);
+            app.reviews_listing.in_flight = true;
+            app.heard_reviews(listed)
+        };
+
+        assert!(!poll(&mut app, Ok(Vec::new())));
+        assert!(poll(&mut app, Ok(vec![review.clone()])));
+        assert!(!poll(&mut app, Ok(vec![review.clone()])));
+        assert!(poll(&mut app, Err("disk busy".to_owned())));
+        assert!(!poll(&mut app, Err("disk busy".to_owned())));
+        assert!(poll(&mut app, Ok(vec![review.clone()])));
+        assert!(!poll(&mut app, Ok(vec![review.clone()])));
+
+        let mut updated = review;
+        updated.stage = lune_domain::reviews::ReviewStage::Posted;
+        assert!(poll(&mut app, Ok(vec![updated.clone()])));
+        assert!(!poll(&mut app, Ok(vec![updated])));
     }
 }

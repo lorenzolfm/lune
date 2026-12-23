@@ -5347,8 +5347,8 @@ impl Sidebar {
         self.state().tray(wall)
     }
 
-    pub fn reviews_listed(&mut self, saved: Vec<SavedReview>) {
-        self.edit(|state| state.listed_reviews(saved));
+    pub fn reviews_listed(&mut self, saved: Vec<SavedReview>) -> bool {
+        self.edit_if(|state| state.listed_reviews(saved))
     }
 
     pub fn overnight_queue_listed(
@@ -7713,9 +7713,14 @@ impl SidebarState {
         FilterToggled::Changed
     }
 
-    fn listed_reviews(&mut self, saved: Vec<SavedReview>) {
-        self.all_reviews = sections::sorted_reviews(saved);
+    fn listed_reviews(&mut self, saved: Vec<SavedReview>) -> bool {
+        let sorted = sections::sorted_reviews(saved);
+        if self.all_reviews == sorted {
+            return false;
+        }
+        self.all_reviews = sorted;
         self.refresh_reviews();
+        true
     }
 
     fn listed_overnight_queue(&mut self, on: Machine, queue: OvernightQueueView, wall: SystemTime) {
@@ -33069,6 +33074,26 @@ mod tests {
             Asked::Section(Showing::Work)
         );
         assert_eq!(sidebar.showing(), Showing::Work);
+    }
+
+    #[test]
+    fn reviews_listed_returns_false_when_sorted_reviews_are_unchanged() {
+        let mut sidebar = fresh();
+        let first = saved_review(1, lune_domain::reviews::ReviewStage::Findings);
+        let second = saved_review(2, lune_domain::reviews::ReviewStage::Posted);
+        assert!(!sidebar.reviews_listed(Vec::new()));
+        assert!(sidebar.reviews_listed(vec![first.clone(), second.clone()]));
+        assert!(!sidebar.reviews_listed(vec![first.clone(), second.clone()]));
+        assert!(!sidebar.reviews_listed(vec![second.clone(), first.clone()]));
+
+        let mut modified = first;
+        modified.stage = lune_domain::reviews::ReviewStage::Posted;
+        assert!(sidebar.reviews_listed(vec![modified.clone(), second]));
+        assert!(!sidebar.reviews_listed(vec![
+            modified.clone(),
+            saved_review(2, lune_domain::reviews::ReviewStage::Posted),
+        ]));
+        assert!(sidebar.reviews_listed(vec![modified]));
     }
 
     #[test]
