@@ -2,8 +2,9 @@ use std::num::NonZeroU32;
 use std::time::SystemTime;
 
 use lune_domain::agent::{FlowHarness, Harness};
-use luned::api::AutomationRunStatus;
+use luned::api::{AutomationRunStatus, AutomationSessionMode};
 use luned::keys::SingleKeyShortcuts;
+use luned::log;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -16,8 +17,9 @@ use crate::{icons, menu, moonlight, sidebar};
 
 use super::Section;
 use super::model::{
-    ActiveAgentState, AgentItem, AutomationItem, BoardView, FlowItem, Jump, MachineItem,
-    NeedTarget, NeedsItem, NeedsKind, PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
+    ActiveAgentState, AgentItem, AutomationDetail, AutomationItem, AutomationTarget, BoardView,
+    FlowItem, Jump, MachineItem, NeedTarget, NeedsItem, NeedsKind, PullItem, QuietFlowStatus,
+    Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, meter, mute, pace_of, quota_meter, rule, spark_3m, spend_bar, step_tracker,
@@ -68,6 +70,7 @@ pub(super) enum RowKind {
     Passive,
     Jump(Jump),
     Need { id: NonZeroU32, jump: Jump },
+    Automation(AutomationTarget),
     Unfold(Section),
 }
 
@@ -89,6 +92,14 @@ impl RowKind {
             on: on.clone(),
             id: *id,
         })
+    }
+
+    #[must_use]
+    pub(super) fn automation(&self) -> Option<&AutomationTarget> {
+        match self {
+            RowKind::Automation(target) => Some(target),
+            _ => None,
+        }
     }
 }
 
@@ -130,6 +141,14 @@ impl RenderedRow {
             segs,
             harness: None,
             kind: RowKind::Unfold(section),
+        }
+    }
+
+    fn automation(segs: Vec<Seg>, target: AutomationTarget) -> RenderedRow {
+        RenderedRow {
+            segs,
+            harness: None,
+            kind: RowKind::Automation(target),
         }
     }
 }
@@ -575,7 +594,13 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
                 format!("{} waiting", view.needs.len())
             }
         }
-        Section::Flows if view.flows.is_empty() => "no flows".to_owned(),
+        Section::Flows if view.flows.is_empty() && view.automations.is_empty() => {
+            "no flows".to_owned()
+        }
+        Section::Flows if view.flows.is_empty() => {
+            let word = plural(view.automations.len(), "automation", "automations");
+            format!("{} scheduled {word}", view.automations.len())
+        }
         Section::Flows => {
             let mut line = Line::default();
             for (at, item) in view.flows.iter().take(3).enumerate() {
@@ -673,6 +698,7 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
 #[derive(Default)]
 pub(super) struct DrawnFrame {
     pub(super) need: Option<NeedTarget>,
+    pub(super) automation: Option<AutomationTarget>,
     pub(super) focused_row: Option<Rect>,
 }
 
@@ -705,7 +731,7 @@ pub(super) fn draw_frame(
         return DrawnFrame::default();
     }
     if area.height == 2 {
-        draw_footer(buffer, area, false, shortcuts);
+        draw_footer(buffer, area, false, None, shortcuts);
         return DrawnFrame::default();
     }
 
@@ -721,7 +747,13 @@ pub(super) fn draw_frame(
             pane_focused,
         ),
     };
-    draw_footer(buffer, area, drawn.need.is_some(), shortcuts);
+    draw_footer(
+        buffer,
+        area,
+        drawn.need.is_some(),
+        drawn.automation.as_ref(),
+        shortcuts,
+    );
     drawn
 }
 
@@ -792,18 +824,36 @@ fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
-fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool, shortcuts: SingleKeyShortcuts) {
+fn draw_footer(
+    buffer: &mut Buffer,
+    area: Rect,
+    can_resolve: bool,
+    automation: Option<&AutomationTarget>,
+    shortcuts: SingleKeyShortcuts,
+) {
     let width = usize::from(area.width);
     let y = area.y + area.height - 1;
     let wide = width >= 90;
     let resolve_fallback = (shortcuts == SingleKeyShortcuts::Disabled && can_resolve)
         .then(|| menu::space_keys(crate::actions::Action::DashboardResolveNeed));
+    let enter_desc = if automation.is_some() {
+        " details"
+    } else {
+        " open"
+    };
+    let pause_desc = if automation.is_some_and(|item| item.paused) {
+        " resume"
+    } else {
+        " pause"
+    };
     let items = [
         ("Tab", if wide { " next section" } else { " section" }, true),
         ("Shift-Tab", " back", wide),
         ("j/k", " move", true),
-        ("Enter", " open", true),
+        ("Enter", enter_desc, true),
         ("r", " resolve", can_resolve && resolve_fallback.is_none()),
+        ("p", pause_desc, automation.is_some()),
+        ("x", " run", automation.is_some()),
         ("g/G", " first/last", wide),
         ("?", " keys", true),
     ];
@@ -881,6 +931,7 @@ fn draw_wide(
             let active = section == focused && offset == selected && row.kind.is_selectable();
             if active && pane_focused {
                 drawn.need = row.kind.need();
+                drawn.automation = row.kind.automation().cloned();
             }
             draw_content_row(buffer, rect.x + 1, y, inner_w, row, active, pane_focused);
         }
@@ -1025,6 +1076,7 @@ fn draw_narrow(
             NarrowLine::Row { row, active } => {
                 if *active && pane_focused {
                     drawn.need = row.kind.need();
+                    drawn.automation = row.kind.automation().cloned();
                 }
                 draw_content_row(buffer, area.x, y, area.width, row, *active, pane_focused);
             }
@@ -1713,7 +1765,15 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                 if view.many_machines {
                     segs.push(Seg::new(format!("  {}", item.machine), mute()));
                 }
-                out.push(RenderedRow::passive(segs));
+                out.push(RenderedRow::automation(
+                    segs,
+                    AutomationTarget {
+                        on: item.on.clone(),
+                        id: job.id.clone(),
+                        name: job.name.clone(),
+                        paused: job.paused,
+                    },
+                ));
             }
             if hidden > 0 {
                 out.push(fold_row(Section::Flows, format!("+ {hidden} more")));
@@ -2586,4 +2646,312 @@ fn clip_width(text: &str, max_cells: usize) -> String {
 
 const fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     if count == 1 { one } else { many }
+}
+
+pub(super) enum AutomationOverlayView<'a> {
+    Loading(&'a AutomationTarget),
+    Loaded {
+        target: &'a AutomationTarget,
+        detail: &'a AutomationDetail,
+    },
+    Failed {
+        target: &'a AutomationTarget,
+        error: &'a str,
+    },
+}
+
+pub(super) struct DrawnOverlay {
+    pub(super) rect: Rect,
+    pub(super) viewport_rows: usize,
+}
+
+pub(super) fn draw_automation_overlay(
+    overlay: &AutomationOverlayView<'_>,
+    scroll: &mut usize,
+    buffer: &mut Buffer,
+    area: Rect,
+    shortcuts: SingleKeyShortcuts,
+) -> DrawnOverlay {
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    let rect = overlay_rect(body);
+    if rect.width < 4 || rect.height < 3 {
+        draw_overlay_footer(buffer, area, shortcuts);
+        return DrawnOverlay {
+            rect: area,
+            viewport_rows: 1,
+        };
+    }
+
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            buffer[(x, y)].set_symbol(" ").set_style(Style::default());
+        }
+    }
+
+    let inner_w = usize::from(rect.width.saturating_sub(4)).max(1);
+    let inner_h = usize::from(rect.height.saturating_sub(2)).max(1);
+
+    let (title, badge, lines) = match overlay {
+        AutomationOverlayView::Loading(target) => (
+            format!("Automation · {}", target.name),
+            overlay_machine_badge(target, None),
+            vec![Line::from(Span::styled(
+                "Loading automation details…",
+                mute(),
+            ))],
+        ),
+        AutomationOverlayView::Failed { target, error } => {
+            let mut lines = vec![Line::from(Span::styled(
+                "Failed to load automation details:",
+                Style::new().fg(moonlight::RED).add_modifier(Modifier::BOLD),
+            ))];
+            push_wrapped_text(&mut lines, error, inner_w, Style::new().fg(moonlight::RED));
+            (
+                format!("Automation · {}", target.name),
+                overlay_machine_badge(target, None),
+                lines,
+            )
+        }
+        AutomationOverlayView::Loaded { target, detail } => (
+            format!("Automation · {}", detail.name),
+            overlay_machine_badge(target, Some(detail.paused)),
+            build_overlay_lines(detail, inner_w),
+        ),
+    };
+
+    let max_scroll = lines.len().saturating_sub(inner_h);
+    *scroll = (*scroll).min(max_scroll);
+
+    let count = if lines.len() > inner_h {
+        let start = *scroll + 1;
+        let end = (*scroll + inner_h).min(lines.len());
+        if badge.is_empty() {
+            format!("{start}-{end}/{}", lines.len())
+        } else {
+            format!("{badge} · {start}-{end}/{}", lines.len())
+        }
+    } else {
+        badge
+    };
+
+    draw_box_border(
+        buffer,
+        rect,
+        &title,
+        &count,
+        Style::new().fg(moonlight::ACCENT),
+    );
+
+    for (offset, line) in lines.iter().skip(*scroll).take(inner_h).enumerate() {
+        let y = rect.y + 1 + u16::try_from(offset).expect("overlay row offset fits in u16");
+        buffer.set_line(rect.x + 2, y, line, rect.width.saturating_sub(4));
+    }
+
+    if area.height >= 2 {
+        draw_overlay_footer(buffer, area, shortcuts);
+    }
+
+    DrawnOverlay {
+        rect,
+        viewport_rows: inner_h,
+    }
+}
+
+fn overlay_rect(body: Rect) -> Rect {
+    let pad_x = if body.width >= 20 { 2 } else { 0 };
+    let pad_y = u16::from(body.height >= 10);
+    Rect::new(
+        body.x.saturating_add(pad_x),
+        body.y.saturating_add(pad_y),
+        body.width.saturating_sub(pad_x * 2),
+        body.height.saturating_sub(pad_y * 2),
+    )
+}
+
+fn overlay_machine_badge(target: &AutomationTarget, paused: Option<bool>) -> String {
+    let state = paused.unwrap_or(target.paused);
+    let state_label = if state { "paused" } else { "active" };
+    match target.on.destination() {
+        Some(dest) => format!("{state_label} · {dest}"),
+        None => state_label.to_owned(),
+    }
+}
+
+fn build_overlay_lines(detail: &AutomationDetail, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    push_kv(&mut lines, "id", &detail.id, width);
+    push_kv(
+        &mut lines,
+        "state",
+        if detail.paused { "paused" } else { "active" },
+        width,
+    );
+    push_kv(&mut lines, "project", &detail.project, width);
+    push_kv(
+        &mut lines,
+        "schedule",
+        &format!("{} ({})", detail.schedule_label, detail.timezone),
+        width,
+    );
+    push_kv(
+        &mut lines,
+        "next run",
+        &detail.next_run_at.map_or_else(|| "-".to_owned(), log::utc),
+        width,
+    );
+    let (last_label, _) = automation_status_badge(detail.last_run_status);
+    push_kv(
+        &mut lines,
+        "last run",
+        &format!(
+            "{} ({last_label})",
+            detail
+                .last_run_at
+                .map_or_else(|| "never".to_owned(), log::utc)
+        ),
+        width,
+    );
+    let session_mode = match detail.session_mode {
+        AutomationSessionMode::Reuse => "reuse",
+        AutomationSessionMode::Fresh | AutomationSessionMode::Unspecified => "fresh",
+    };
+    push_kv(
+        &mut lines,
+        "session",
+        &format!(
+            "{session_mode} · grace {}m · quiet {}",
+            detail.missed_run_grace_minutes, detail.quiet
+        ),
+        width,
+    );
+    if let Some(precheck) = &detail.precheck {
+        push_kv(
+            &mut lines,
+            "precheck",
+            &format!("{precheck} (timeout {}s)", detail.precheck_timeout_secs),
+            width,
+        );
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Prompt",
+        mute().add_modifier(Modifier::BOLD),
+    )));
+    push_wrapped_text(&mut lines, &detail.prompt, width, text());
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        format!("Recent runs ({})", detail.recent_runs.len()),
+        mute().add_modifier(Modifier::BOLD),
+    )));
+    if detail.recent_runs.is_empty() {
+        lines.push(Line::from(Span::styled("No runs recorded yet.", mute())));
+        return lines;
+    }
+
+    for (idx, run) in detail.recent_runs.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::default());
+        }
+        let started = run.started_at.map_or_else(|| "-".to_owned(), log::utc);
+        let (badge, badge_style) = automation_status_badge(run.status);
+        let mut header = vec![
+            Span::styled(started, text().add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  {}  ", run.trigger), mute()),
+            Span::styled(badge, badge_style.add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  {}", run.id), mute()),
+        ];
+        if let Some(code) = run.precheck_exit_code {
+            header.push(Span::styled(format!("  precheck exit {code}"), mute()));
+        }
+        lines.push(Line::from(header));
+        if let Some(finished) = run.finished_at {
+            lines.push(Line::from(Span::styled(
+                format!("finished: {}", log::utc(finished)),
+                mute(),
+            )));
+        }
+        if let Some(err) = run.error.as_deref().filter(|value| !value.is_empty()) {
+            lines.push(Line::from(Span::styled(
+                "error:",
+                Style::new().fg(moonlight::RED).add_modifier(Modifier::BOLD),
+            )));
+            push_wrapped_text(&mut lines, err, width, Style::new().fg(moonlight::RED));
+        }
+        if let Some(summary) = run.summary.as_deref().filter(|value| !value.is_empty()) {
+            lines.push(Line::from(Span::styled(
+                "summary:",
+                mute().add_modifier(Modifier::BOLD),
+            )));
+            push_wrapped_text(&mut lines, summary, width, text());
+        }
+    }
+    lines
+}
+
+fn push_kv(lines: &mut Vec<Line<'static>>, label: &str, value: &str, width: usize) {
+    let prefix = format!("{label}: ");
+    let avail = width.saturating_sub(prefix.width()).max(1);
+    let wrapped = textwrap::wrap(value, avail);
+    for (idx, part) in wrapped.into_iter().enumerate() {
+        if idx == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(prefix.clone(), mute()),
+                Span::styled(part.into_owned(), text()),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(prefix.width())),
+                Span::styled(part.into_owned(), text()),
+            ]));
+        }
+    }
+}
+
+fn push_wrapped_text(lines: &mut Vec<Line<'static>>, body: &str, width: usize, style: Style) {
+    let wrap_width = width.max(1);
+    for raw in body.split('\n') {
+        let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
+        if trimmed.is_empty() {
+            lines.push(Line::default());
+            continue;
+        }
+        for part in textwrap::wrap(trimmed, wrap_width) {
+            lines.push(Line::from(Span::styled(part.into_owned(), style)));
+        }
+    }
+}
+
+fn draw_overlay_footer(buffer: &mut Buffer, area: Rect, shortcuts: SingleKeyShortcuts) {
+    let width = usize::from(area.width);
+    let y = area.y + area.height - 1;
+    let wide = width >= 70;
+    let items = [
+        ("j/k", " scroll", true),
+        ("PgUp/PgDn", " page", wide),
+        ("g/G", " top/bottom", wide),
+        ("Esc", " close", true),
+    ];
+    let mut spans = vec![Span::raw(" ")];
+    for (keys, desc, show) in items {
+        if !show {
+            continue;
+        }
+        let Some(keys) = menu::pane_keys(keys, shortcuts) else {
+            continue;
+        };
+        if spans.len() > 1 {
+            spans.push(Span::styled(" · ", mute()));
+        }
+        spans.push(Span::styled(keys, text()));
+        spans.push(Span::styled(desc, mute()));
+    }
+    let line = Line::from(spans);
+    buffer.set_line(area.x, y, &line, area.width);
 }
