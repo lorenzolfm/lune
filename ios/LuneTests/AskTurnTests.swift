@@ -147,4 +147,35 @@ struct AskTurnTests {
         confirmation.action()
         #expect(cancelled)
     }
+
+    @Test func idleDismissalSkipsConfirmationAndDismissesImmediately() {
+        var events: [String] = []
+        let confirmation = DestructiveConfirmation.closingTurn(
+            busy: false,
+            cancel: { events.append("cancel") },
+            dismiss: { events.append("dismiss") }
+        )
+
+        #expect(confirmation == nil)
+        #expect(events == ["dismiss"])
+    }
+
+    @Test func busyDismissalRequiresCancelActiveTurnConfirmationBeforeDismissing() throws {
+        var events: [String] = []
+        let pending = DestructiveConfirmation.closingTurn(
+            busy: true,
+            cancel: { events.append("cancel") },
+            dismiss: { events.append("dismiss") }
+        )
+        let confirmation = try #require(pending)
+        let expected = DestructiveConfirmation.cancelActiveTurn(action: {})
+
+        #expect(events.isEmpty)
+        #expect(confirmation.title == expected.title)
+        #expect(confirmation.actionTitle == expected.actionTitle)
+        #expect(confirmation.message == expected.message)
+
+        confirmation.action()
+        #expect(events == ["cancel", "dismiss"])
+    }
 }

@@ -21,7 +21,7 @@ debug = "full"
 
 [profile.checks]
 inherits = "dev"
-debug = "line-tables-only"
+debug = false
 
 [profile.dev.package.ptts]
 opt-level = 3

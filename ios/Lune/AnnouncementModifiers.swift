@@ -131,15 +131,22 @@ private struct ScrollbackAnnouncement: ViewModifier {
 
 private struct TurnAnnouncement: ViewModifier {
     let turn: AskTurn?
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var isVisible = false
 
     func body(content: Content) -> some View {
         content
             .onAppear { isVisible = true }
             .onDisappear { isVisible = false }
-            .onChange(of: turn) { before, now in
-                guard isVisible, let now else { return }
-                for spoken in now.spoken(since: before) {
+            .onChange(of: TurnAnnouncementKey(turn)) { before, _ in
+                let news = before.news(
+                    for: turn,
+                    isVisible: isVisible,
+                    voiceOverEnabled: voiceOverEnabled,
+                    switchControlEnabled: switchControlEnabled
+                )
+                for spoken in news {
                     spoken.post()
                 }
             }
@@ -165,6 +172,7 @@ private struct ReachabilityAnnouncement: ViewModifier {
 
 private struct OfflineMachinesAnnouncement: ViewModifier {
     let reaches: [MachineReach]
+    let only: String?
     @Environment(AnnouncementBus.self) private var announcements
     @State private var surface = UUID()
     @State private var outages = MachineOutages([])
@@ -177,7 +185,7 @@ private struct OfflineMachinesAnnouncement: ViewModifier {
             }
             .onDisappear { announcements.close(surface) }
             .onChange(of: reaches) { _, now in
-                let news = outages.heard(now)
+                let news = outages.heard(now, only: only)
                 guard announcements.isFrontmost(surface) else { return }
                 for spoken in news {
                     spoken.post()
@@ -203,7 +211,7 @@ extension View {
         modifier(ReachabilityAnnouncement(machine: machine))
     }
 
-    func announceOfflineMachines(_ machines: [Machine]) -> some View {
-        modifier(OfflineMachinesAnnouncement(reaches: machines.map(MachineReach.init)))
+    func announceOfflineMachines(_ machines: [Machine], only: String? = nil) -> some View {
+        modifier(OfflineMachinesAnnouncement(reaches: machines.map(MachineReach.init), only: only))
     }
 }

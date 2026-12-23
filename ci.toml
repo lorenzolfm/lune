@@ -24,7 +24,17 @@ when.branch = ["main"]
 arch = "aarch64-darwin"
 labels = ["aarch64-darwin"]
 timeout_secs = 3600
-command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.tests", ".#packages.aarch64-darwin.luned"]
+command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.tests"]
+
+[[steps]]
+name = "package-macos"
+needs = ["macos"]
+when.event = ["push"]
+when.branch = ["main"]
+arch = "aarch64-darwin"
+labels = ["aarch64-darwin"]
+timeout_secs = 3600
+command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.luned"]
 
 [[steps]]
 name = "ios"

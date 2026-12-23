@@ -225,46 +225,6 @@ final class AnnouncementBus {
     }
 }
 
-extension Step {
-    private static let spokenCharactersMax = 200
-
-    var spoken: Spoken? {
-        switch self {
-        case .said(let text):
-            let words = Step.clipped(Step.withoutMarkdown(text))
-            return words.isEmpty ? nil : Spoken(words, .low)
-        case .ran(_, let command):
-            return Spoken("Ran \(Step.clipped(command))", .low)
-        case .denied:
-            return .error("A command was denied")
-        }
-    }
-
-    private static func withoutMarkdown(_ text: String) -> String {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        guard let parsed = try? AttributedString(markdown: text, options: options) else {
-            return text
-        }
-        return String(parsed.characters)
-    }
-
-    private static func clipped(_ text: String) -> String {
-        let collapsed = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard collapsed.count > spokenCharactersMax else { return collapsed }
-        return "\(collapsed.prefix(spokenCharactersMax))…"
-    }
-}
-
-extension TurnStop {
-    var spoken: Spoken {
-        switch self {
-        case .failed(let why): .error(why)
-        case .cancelled: .cancelled
-        }
-    }
-}
-
 extension Outgoing {
     var spoken: Spoken? {
         guard let told = told() else { return nil }
@@ -322,21 +282,22 @@ struct MachineOutages: Equatable {
         _ = heard(machines)
     }
 
-    mutating func heard(_ machines: [MachineReach]) -> [Spoken] {
+    mutating func heard(_ machines: [MachineReach], only: String? = nil) -> [Spoken] {
         var next: [String: Outage] = [:]
         var seen: Set<String> = []
         var offline: [String] = []
         var online: [String] = []
         for machine in machines where seen.insert(machine.name).inserted {
             let before = outages[machine.name]
+            let speaks = only == nil || only == machine.name
             switch machine.reached {
             case .unreached:
                 next[machine.name] = .offline
-                if before != .offline { offline.append(machine.name) }
+                if before != .offline, speaks { offline.append(machine.name) }
             case .reaching:
                 if before != nil { next[machine.name] = .retrying }
             case .reached:
-                if before != nil { online.append(machine.name) }
+                if before != nil, speaks { online.append(machine.name) }
             }
         }
         outages = next
@@ -366,15 +327,6 @@ extension FilteredWork {
             parts.append(pullCount == 1 ? "1 pull request" : "\(pullCount) pull requests")
         }
         return Spoken("\(parts.joined(separator: ", ")) matching \(query)")
-    }
-}
-
-extension AskTurn {
-    func spoken(since before: AskTurn?) -> [Spoken] {
-        let heard = before?.id == id ? before : nil
-        let steps = steps.dropFirst(heard?.steps.count ?? 0).compactMap(\.spoken)
-        guard let stopped, stopped != heard?.stopped else { return steps }
-        return steps + [stopped.spoken]
     }
 }
 

@@ -56,7 +56,13 @@ const PROGRAM: &str = "lune-mux";
 
 const CONNECT: Duration = Duration::from_millis(500);
 
-const ANSWER: Duration = Duration::from_millis(1500);
+pub const ANSWER: Duration = Duration::from_millis(1500);
+
+const MADE: Duration = Duration::from_secs(4);
+
+const _: () = assert!(ANSWER.as_millis() < MADE.as_millis());
+
+const _: () = assert!(MADE.as_millis() < crate::client::ANSWER.waits().as_millis());
 
 const WAITS_PER_ANSWER_MAX: u128 = 2;
 
@@ -66,6 +72,8 @@ const _: () = assert!(
 );
 
 const MAKING: Duration = Duration::from_secs(10);
+
+const _: () = assert!(MADE.as_millis() < MAKING.as_millis());
 
 const STOPPING: Duration = Duration::from_secs(2);
 
@@ -396,11 +404,15 @@ impl<S: Stream + Unpin> Stream for Roomed<S> {
 }
 
 pub(super) async fn reached_at(socket: &Path) -> io::Result<Reached> {
+    reached_within(socket, ANSWER).await
+}
+
+async fn reached_within(socket: &Path, answer: Duration) -> io::Result<Reached> {
     if let Some(matched) = kept(socket) {
         return Ok(Reached::Matched(matched));
     }
     let at = socket.to_owned();
-    let connected = tasks::shared().spawn(async move { connect(&at).await });
+    let connected = tasks::shared().spawn(async move { connect_within(&at, answer).await });
     let reached = connected.await.map_err(io::Error::other)??;
     if let Reached::Matched(matched) = &reached {
         keep(socket, matched);
@@ -528,23 +540,33 @@ impl Streams {
     }
 }
 
+type Asked = MuxClient<Older<Within<Channel>>>;
+
+fn answered_within(channel: Channel, answer: Duration) -> Asked {
+    let within = Within::new(channel, answer, |within| {
+        Status::deadline_exceeded(unanswered(within))
+    });
+    MuxClient::new(Older::new(within, PROGRAM))
+        .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX)
+}
+
 struct Server {
-    client: MuxClient<Older<Within<Channel>>>,
+    client: Asked,
+    making: Asked,
     gone: Gone,
     pid: Option<Pid>,
 }
 
 impl Server {
     fn matched(matched: Matched) -> Server {
+        Server::matched_within(matched, ANSWER)
+    }
+
+    fn matched_within(matched: Matched, answer: Duration) -> Server {
         let Matched { channel, gone, pid } = matched;
         Server {
-            client: MuxClient::new(Older::new(
-                Within::new(channel, ANSWER, |within| {
-                    Status::deadline_exceeded(unanswered(within))
-                }),
-                PROGRAM,
-            ))
-            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX),
+            making: answered_within(channel.clone(), MADE),
+            client: answered_within(channel, answer),
             gone,
             pid,
         }
@@ -555,8 +577,13 @@ impl Server {
     }
 
     async fn here_at(socket: &Path) -> Result<Option<Server>, Failure> {
-        match reached_by(socket).await? {
-            Reached::Matched(matched) => Ok(Some(Server::matched(matched))),
+        Server::here_within(socket, ANSWER).await
+    }
+
+    async fn here_within(socket: &Path, answer: Duration) -> Result<Option<Server>, Failure> {
+        let reached = reached_within(socket, answer).await;
+        match reached.map_err(|error| Failure::Own(unreached_at(socket, &error)))? {
+            Reached::Matched(matched) => Ok(Some(Server::matched_within(matched, answer))),
             Reached::Unreached => Ok(None),
             Reached::Incompatible(incompatible) => Err(Failure::Own(incompatible.to_string())),
         }
@@ -581,16 +608,21 @@ impl Server {
         tasks::shared().block_on(Server::matched_or_stopped())
     }
 
-    async fn asked<T, F>(
-        &self,
-        asking: impl FnOnce(MuxClient<Older<Within<Channel>>>) -> F,
-    ) -> Result<T, Status>
+    async fn asked<T, F>(&self, asking: impl FnOnce(Asked) -> F) -> Result<T, Status>
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
         let _room = Room::asked()?;
         let answer = asking(self.client.clone()).await;
         self.went(answer).map(Response::into_inner)
+    }
+
+    fn make(&self, request: api::NewTerminalRequest) -> Result<api::NewTerminalResponse, Status> {
+        tasks::shared().block_on(async {
+            let _room = Room::asked()?;
+            let answer = self.making.clone().new_terminal(request).await;
+            self.went(answer).map(Response::into_inner)
+        })
     }
 
     async fn shown(
@@ -604,10 +636,7 @@ impl Server {
         Ok(Roomed { heard, _room: room })
     }
 
-    fn ask<T, F>(
-        &self,
-        asking: impl FnOnce(MuxClient<Older<Within<Channel>>>) -> F,
-    ) -> Result<T, Status>
+    fn ask<T, F>(&self, asking: impl FnOnce(Asked) -> F) -> Result<T, Status>
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
@@ -935,6 +964,10 @@ fn peer_gone_on_cred(error: &io::Error) -> bool {
 }
 
 pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
+    connect_within(socket, ANSWER).await
+}
+
+async fn connect_within(socket: &Path, answer: Duration) -> io::Result<Reached> {
     let stream = match UnixStream::connect(socket).await {
         Ok(stream) => stream,
         Err(error) if peer_gone_on_connect(&error) => {
@@ -985,9 +1018,9 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
         return Ok(Reached::Matched(Matched { channel, gone, pid }));
     }
     let mut client = MuxClient::new(channel.clone());
-    let asked = tokio::time::timeout(ANSWER, client.info(api::InfoRequest {})).await;
+    let asked = tokio::time::timeout(answer, client.info(api::InfoRequest {})).await;
     let late = || {
-        let late = format!("it did not say its build in {}s", ANSWER.as_secs_f64());
+        let late = format!("it did not say its build in {}s", answer.as_secs_f64());
         io::Error::new(ErrorKind::TimedOut, late)
     };
     let build = match asked.map_err(|_| late())? {
@@ -1367,10 +1400,7 @@ impl Terminals {
             tag: tag.into_bytes(),
             size,
         };
-        let (_, made) = on_started(|server| {
-            let request = request.clone();
-            server.ask(|mut client| async move { client.new_terminal(request).await })
-        })?;
+        let (_, made) = on_started(|server| server.make(request.clone()))?;
         TerminalKey::read(made.terminal).map_err(Failure::Unread)
     }
 
@@ -1511,14 +1541,12 @@ impl Terminals {
         let server = tasks::shared()
             .block_on(Server::here_at(socket))?
             .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
-        let made = server
-            .ask(|mut client| async move { client.new_terminal(request).await })
-            .map_err(|status| refused(&status))?;
+        let made = server.make(request).map_err(|status| refused(&status))?;
         TerminalKey::read(made.terminal).map_err(Failure::Unread)
     }
 
     pub fn rows_reader_at(socket: &Path) -> Result<RowsReader, Failure> {
-        tasks::shared().block_on(RowsReader::connect_at(socket))
+        tasks::shared().block_on(RowsReader::connect_at(socket, ANSWER))
     }
 
     pub fn read_rows(
@@ -1655,8 +1683,8 @@ pub struct RowsReader {
 }
 
 impl RowsReader {
-    pub async fn connect_at(socket: &Path) -> Result<Self, Failure> {
-        let server = Server::here_at(socket)
+    pub async fn connect_at(socket: &Path, answer: Duration) -> Result<Self, Failure> {
+        let server = Server::here_within(socket, answer)
             .await?
             .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
         Ok(Self { server })

@@ -59,11 +59,6 @@ impl OwnedResumeRecord {
     pub fn as_record(&self) -> &ResumeRecord {
         &self.0
     }
-
-    #[must_use]
-    pub fn into_record(self) -> ResumeRecord {
-        self.0
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

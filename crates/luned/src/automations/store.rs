@@ -1,17 +1,12 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::{Harness, LaunchOptions};
-use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::api;
-use crate::state;
+use crate::state::{self, PrivateFileSpec, WriteDurability};
 use crate::tz;
 
 use super::schedule::{MISSED_RUN_GRACE_MINUTES_MAX, Schedule};
@@ -68,7 +63,10 @@ pub const PRECHECK_TIMEOUT_SECS_MAX: u32 = 300;
 const STORE_VERSION: u32 = 1;
 const RUN_EVICTIONS_MAX: usize = JOBS_MAX * RUNS_PER_JOB_MAX;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const JOBS_FILE_SPEC: PrivateFileSpec =
+    PrivateFileSpec::new("automations store", ".automations", JOBS_BYTES_MAX);
+const RUNS_FILE_SPEC: PrivateFileSpec =
+    PrivateFileSpec::new("automation runs store", ".automation_runs", RUNS_BYTES_MAX);
 
 const _: () = assert!(JOBS_MAX > 0);
 const _: () = assert!(RUNS_PER_JOB_MAX > 0);
@@ -461,10 +459,41 @@ enum StoreBacking {
     #[cfg(test)]
     Memory,
     Disk {
-        jobs_path: PathBuf,
-        runs_path: PathBuf,
+        jobs: StoreFile,
+        runs: StoreFile,
     },
     Unopened,
+}
+
+enum StoreFile {
+    Loaded(PathBuf),
+    Unread { path: PathBuf, why: String },
+}
+
+impl StoreFile {
+    fn load<T: Default>(path: PathBuf, load: impl FnOnce(&Path) -> Result<T, String>) -> (Self, T) {
+        match load(&path) {
+            Ok(found) => (Self::Loaded(path), found),
+            Err(why) => (Self::Unread { path, why }, T::default()),
+        }
+    }
+
+    fn unread(&self) -> Option<&str> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::Unread { why, .. } => Some(why),
+        }
+    }
+
+    fn writable(&self) -> Result<&Path, String> {
+        match self {
+            Self::Loaded(path) => Ok(path),
+            Self::Unread { path, why } => Err(format!(
+                "{} did not load, and so it is left as it is: {why}",
+                path.display()
+            )),
+        }
+    }
 }
 
 pub struct AutomationStore {
@@ -517,34 +546,21 @@ impl AutomationStore {
 
     #[must_use]
     pub fn open_at(jobs_path: PathBuf, runs_path: PathBuf) -> (Self, Option<String>) {
-        let mut warnings = Vec::new();
-        let jobs = match load_jobs(&jobs_path) {
-            Ok(jobs) => jobs,
-            Err(why) => {
-                warnings.push(why);
-                BTreeMap::new()
-            }
-        };
-        let mut runs = match load_runs(&runs_path) {
-            Ok(runs) => runs,
-            Err(why) => {
-                warnings.push(why);
-                BTreeMap::new()
-            }
-        };
+        let (jobs_file, jobs) = StoreFile::load(jobs_path, load_jobs);
+        let (runs_file, mut runs) = StoreFile::load(runs_path, load_runs);
         runs.retain(|job_id, queue| jobs.contains_key(job_id) && !queue.is_empty());
         assert!(jobs.len() <= JOBS_MAX);
         assert!(runs.len() <= JOBS_MAX);
-        let warning = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
-        };
+        let warnings: Vec<&str> = [&jobs_file, &runs_file]
+            .into_iter()
+            .filter_map(StoreFile::unread)
+            .collect();
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         (
             Self {
                 backing: StoreBacking::Disk {
-                    jobs_path,
-                    runs_path,
+                    jobs: jobs_file,
+                    runs: runs_file,
                 },
                 jobs,
                 runs,
@@ -604,9 +620,10 @@ impl AutomationStore {
             assert_eq!(key, &job.id);
             assert_eq!(job.validate_invariants(), Ok(()));
         }
-        let StoreBacking::Disk { jobs_path, .. } = &self.backing else {
+        let StoreBacking::Disk { jobs, .. } = &self.backing else {
             return Ok(());
         };
+        let jobs_path = jobs.writable()?;
         let file = JobsDiskFile {
             version: STORE_VERSION,
             jobs: self.jobs.clone(),
@@ -616,7 +633,13 @@ impl AutomationStore {
         if bytes.len() > JOBS_BYTES_MAX {
             return Err(format!("automations store exceeds {JOBS_BYTES_MAX} bytes"));
         }
-        write_atomic(jobs_path, &bytes)
+        state::write_private_in_standard_dir(
+            jobs_path,
+            &bytes,
+            JOBS_FILE_SPEC,
+            WriteDurability::Durable,
+        )
+        .map_err(|error| format!("could not write {}: {error}", jobs_path.display()))
     }
 
     pub fn save_runs(&mut self) -> Result<(), String> {
@@ -628,10 +651,10 @@ impl AutomationStore {
                 assert_eq!(run.validate_invariants(), Ok(()));
             }
         }
-        let StoreBacking::Disk { runs_path, .. } = &self.backing else {
+        let StoreBacking::Disk { runs, .. } = &self.backing else {
             return Ok(());
         };
-        let runs_path = runs_path.clone();
+        let runs_path = runs.writable()?.to_owned();
         let mut bytes = self.serialize_runs()?;
         if bytes.len() > RUNS_BYTES_MAX {
             for _ in 0..RUN_EVICTIONS_MAX {
@@ -649,7 +672,13 @@ impl AutomationStore {
                 "automations run history exceeds {RUNS_BYTES_MAX} bytes"
             ));
         }
-        write_atomic(&runs_path, &bytes)
+        state::write_private_in_standard_dir(
+            &runs_path,
+            &bytes,
+            RUNS_FILE_SPEC,
+            WriteDurability::Durable,
+        )
+        .map_err(|error| format!("could not write {}: {error}", runs_path.display()))
     }
 
     fn serialize_runs(&self) -> Result<Vec<u8>, String> {
@@ -711,7 +740,7 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 fn load_jobs(path: &Path) -> Result<BTreeMap<String, StoredJob>, String> {
-    let Some(bytes) = read_private_file(path, JOBS_BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(path, JOBS_FILE_SPEC)? else {
         return Ok(BTreeMap::new());
     };
     let parsed: JobsDiskFile = serde_json::from_slice(&bytes)
@@ -752,7 +781,7 @@ fn load_jobs(path: &Path) -> Result<BTreeMap<String, StoredJob>, String> {
 }
 
 fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, String> {
-    let Some(bytes) = read_private_file(path, RUNS_BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(path, RUNS_FILE_SPEC)? else {
         return Ok(BTreeMap::new());
     };
     let mut parsed: RunsDiskFile = serde_json::from_slice(&bytes)
@@ -788,72 +817,10 @@ fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, Strin
     Ok(parsed.runs)
 }
 
-fn read_private_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, String> {
-    assert!(limit > 0);
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => {
-            return Err(format!("could not open {}: {error}", path.display()));
-        }
-    };
-    let stat = rustix::fs::fstat(&fd)
-        .map_err(|error| format!("could not stat {}: {error}", path.display()))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let limit_u64 = u64::try_from(limit).expect("limit fits u64");
-    let mut file = File::from(fd);
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(limit_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    if bytes.len() > limit {
-        return Err(format!("{} exceeds {limit} bytes", path.display()));
-    }
-    Ok(Some(bytes))
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    assert_ne!(bytes, b"");
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("automations.json");
-    let temp = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|error| format!("could not create {}: {error}", temp.display()))?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("could not write {}: {error}", temp.display()));
-    }
-    drop(file);
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("could not replace {}: {error}", path.display()));
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
     use crate::automations::schedule::Preset;
@@ -948,9 +915,100 @@ mod tests {
             }
         });
         fs::write(&jobs_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        fs::set_permissions(&jobs_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let (reloaded, warning) = AutomationStore::open_at(jobs_path, runs_path);
         assert!(reloaded.jobs().is_empty());
-        assert!(warning.is_some());
+        let warning = warning.expect("expected invariant rejection warning");
+        assert!(
+            warning.contains("paused automation `auto-1` must not have next_run_at_millis"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn load_rejects_symlinks_fifos_and_world_readable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+
+        let wide_jobs = dir.path().join("wide.json");
+        let payload = serde_json::json!({
+            "version": 1,
+            "jobs": {},
+        });
+        fs::write(&wide_jobs, serde_json::to_vec(&payload).unwrap()).unwrap();
+        fs::set_permissions(&wide_jobs, fs::Permissions::from_mode(0o644)).unwrap();
+        let (reloaded, warning) = AutomationStore::open_at(wide_jobs.clone(), runs_path.clone());
+        assert!(reloaded.jobs().is_empty());
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|why| why.contains("accessible to other users")),
+            "{warning:?}"
+        );
+
+        fs::set_permissions(&wide_jobs, fs::Permissions::from_mode(0o600)).unwrap();
+        let link_jobs = dir.path().join("link.json");
+        symlink(&wide_jobs, &link_jobs).unwrap();
+        let (reloaded, warning) = AutomationStore::open_at(link_jobs, runs_path.clone());
+        assert!(reloaded.jobs().is_empty());
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|why| why.contains("is not a regular file")),
+            "{warning:?}"
+        );
+
+        let fifo_jobs = dir.path().join("fifo.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_jobs)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (reloaded, warning) = AutomationStore::open_at(fifo_jobs, runs_path);
+        assert!(reloaded.jobs().is_empty());
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|why| why.contains("is not a regular file")),
+            "{warning:?}"
+        );
+    }
+
+    #[test]
+    fn a_store_that_does_not_load_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_path = dir.path().join(JOBS_FILE_NAME);
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+        let job = sample_job("auto-1", "morning-triage");
+        let (mut store, _) = AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+        store.jobs_mut().insert(job.id.clone(), job.clone());
+        store.save_jobs().unwrap();
+        store.save_runs().unwrap();
+
+        for path in [&jobs_path, &runs_path] {
+            let kept = fs::read(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (mut store, warning) =
+                AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+            assert!(warning.is_some());
+            store.jobs_mut().insert(job.id.clone(), job.clone());
+
+            let (refused, saved) = if path == &jobs_path {
+                (store.save_jobs(), store.save_runs())
+            } else {
+                (store.save_runs(), store.save_jobs())
+            };
+            let why = refused.unwrap_err();
+            assert!(why.contains("accessible to other users"), "{why}");
+            assert!(why.contains("left as it is"), "{why}");
+            assert_eq!(saved, Ok(()));
+            assert_eq!(fs::read(path).unwrap(), kept);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (reloaded, warning) = AutomationStore::open_at(jobs_path, runs_path);
+        assert_eq!(warning, None);
+        assert_eq!(reloaded.jobs().get("auto-1"), Some(&job));
     }
 }

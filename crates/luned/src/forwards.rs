@@ -773,6 +773,37 @@ struct FrameParseError {
     reason: String,
 }
 
+fn parse_connection_id(raw: u64) -> Result<ConnectionId, FrameParseError> {
+    ConnectionId::of_api(raw).map_err(|reason| FrameParseError {
+        connection_id: None,
+        reason,
+    })
+}
+
+fn parse_data_frame(
+    conn_id: u64,
+    payload: Vec<u8>,
+) -> Result<(ConnectionId, TunnelChunk), FrameParseError> {
+    let connection_id = parse_connection_id(conn_id)?;
+    let payload = TunnelChunk::parse(payload).map_err(|reason| FrameParseError {
+        connection_id: Some(connection_id),
+        reason,
+    })?;
+    Ok((connection_id, payload))
+}
+
+fn parse_window_update_frame(
+    conn_id: u64,
+    frames: u32,
+) -> Result<(ConnectionId, WindowCredit), FrameParseError> {
+    let connection_id = parse_connection_id(conn_id)?;
+    let frames = WindowCredit::of_api(frames).map_err(|reason| FrameParseError {
+        connection_id: Some(connection_id),
+        reason,
+    })?;
+    Ok((connection_id, frames))
+}
+
 fn parse_server_frame(message: TunnelFromServer) -> Result<ParsedServerFrame, FrameParseError> {
     let Some(frame) = message.frame else {
         return Err(FrameParseError {
@@ -781,43 +812,21 @@ fn parse_server_frame(message: TunnelFromServer) -> Result<ParsedServerFrame, Fr
         });
     };
     match frame {
-        ServerFrame::Opened(opened) => {
-            let connection_id =
-                ConnectionId::of_api(opened.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            Ok(ParsedServerFrame::Opened(connection_id))
-        }
+        ServerFrame::Opened(opened) => Ok(ParsedServerFrame::Opened(parse_connection_id(
+            opened.conn_id,
+        )?)),
         ServerFrame::Data(data) => {
-            let connection_id =
-                ConnectionId::of_api(data.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            let payload = TunnelChunk::parse(data.payload).map_err(|reason| FrameParseError {
-                connection_id: Some(connection_id),
-                reason,
-            })?;
+            let (connection_id, payload) = parse_data_frame(data.conn_id, data.payload)?;
             Ok(ParsedServerFrame::Data {
                 connection_id,
                 payload,
             })
         }
-        ServerFrame::HalfClose(half) => {
-            let connection_id =
-                ConnectionId::of_api(half.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            Ok(ParsedServerFrame::HalfClose(connection_id))
-        }
+        ServerFrame::HalfClose(half) => Ok(ParsedServerFrame::HalfClose(parse_connection_id(
+            half.conn_id,
+        )?)),
         ServerFrame::Close(closed) => {
-            let connection_id =
-                ConnectionId::of_api(closed.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
+            let connection_id = parse_connection_id(closed.conn_id)?;
             let error = match closed.error {
                 Some(message) => Some(Said::new(message).ok_or_else(|| FrameParseError {
                     connection_id: Some(connection_id),
@@ -831,15 +840,7 @@ fn parse_server_frame(message: TunnelFromServer) -> Result<ParsedServerFrame, Fr
             })
         }
         ServerFrame::WindowUpdate(update) => {
-            let connection_id =
-                ConnectionId::of_api(update.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            let frames = WindowCredit::of_api(update.frames).map_err(|reason| FrameParseError {
-                connection_id: Some(connection_id),
-                reason,
-            })?;
+            let (connection_id, frames) = parse_window_update_frame(update.conn_id, update.frames)?;
             Ok(ParsedServerFrame::WindowUpdate {
                 connection_id,
                 frames,
@@ -875,11 +876,7 @@ fn parse_client_frame(message: TunnelFromClient) -> Result<ParsedClientFrame, Fr
     };
     match frame {
         ClientFrame::Open(open) => {
-            let connection_id =
-                ConnectionId::of_api(open.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
+            let connection_id = parse_connection_id(open.conn_id)?;
             let host = RemoteHost::parse(&open.host).map_err(|reason| FrameParseError {
                 connection_id: Some(connection_id),
                 reason,
@@ -895,46 +892,20 @@ fn parse_client_frame(message: TunnelFromClient) -> Result<ParsedClientFrame, Fr
             })
         }
         ClientFrame::Data(data) => {
-            let connection_id =
-                ConnectionId::of_api(data.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            let payload = TunnelChunk::parse(data.payload).map_err(|reason| FrameParseError {
-                connection_id: Some(connection_id),
-                reason,
-            })?;
+            let (connection_id, payload) = parse_data_frame(data.conn_id, data.payload)?;
             Ok(ParsedClientFrame::Data {
                 connection_id,
                 payload,
             })
         }
-        ClientFrame::HalfClose(half) => {
-            let connection_id =
-                ConnectionId::of_api(half.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            Ok(ParsedClientFrame::HalfClose(connection_id))
-        }
-        ClientFrame::Close(closed) => {
-            let connection_id =
-                ConnectionId::of_api(closed.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            Ok(ParsedClientFrame::Close(connection_id))
-        }
+        ClientFrame::HalfClose(half) => Ok(ParsedClientFrame::HalfClose(parse_connection_id(
+            half.conn_id,
+        )?)),
+        ClientFrame::Close(closed) => Ok(ParsedClientFrame::Close(parse_connection_id(
+            closed.conn_id,
+        )?)),
         ClientFrame::WindowUpdate(update) => {
-            let connection_id =
-                ConnectionId::of_api(update.conn_id).map_err(|reason| FrameParseError {
-                    connection_id: None,
-                    reason,
-                })?;
-            let frames = WindowCredit::of_api(update.frames).map_err(|reason| FrameParseError {
-                connection_id: Some(connection_id),
-                reason,
-            })?;
+            let (connection_id, frames) = parse_window_update_frame(update.conn_id, update.frames)?;
             Ok(ParsedClientFrame::WindowUpdate {
                 connection_id,
                 frames,
@@ -3442,16 +3413,28 @@ mod tests {
     fn parse_tunnel_frames_rejects_empty_zero_id_and_invalid_window() {
         assert!(parse_client_frame(TunnelFromClient { frame: None }).is_err());
         assert!(parse_server_frame(TunnelFromServer { frame: None }).is_err());
-        assert!(
-            parse_client_frame(TunnelFromClient {
-                frame: Some(ClientFrame::Data(tunnel_from_client::Data {
-                    conn_id: 0,
-                    payload: Vec::new(),
-                })),
-            })
-            .is_err()
-        );
-        let err = parse_server_frame(TunnelFromServer {
+
+        let client_zero_id = parse_client_frame(TunnelFromClient {
+            frame: Some(ClientFrame::Data(tunnel_from_client::Data {
+                conn_id: 0,
+                payload: Vec::new(),
+            })),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(client_zero_id.connection_id, None);
+
+        let server_zero_id = parse_server_frame(TunnelFromServer {
+            frame: Some(ServerFrame::Data(tunnel_from_server::Data {
+                conn_id: 0,
+                payload: Vec::new(),
+            })),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(server_zero_id.connection_id, None);
+
+        let server_window_err = parse_server_frame(TunnelFromServer {
             frame: Some(ServerFrame::WindowUpdate(
                 tunnel_from_server::WindowUpdate {
                     conn_id: 7,
@@ -3461,7 +3444,25 @@ mod tests {
         })
         .err()
         .unwrap();
-        assert_eq!(err.connection_id, Some(ConnectionId::of_api(7).unwrap()));
+        assert_eq!(
+            server_window_err.connection_id,
+            Some(ConnectionId::of_api(7).unwrap())
+        );
+
+        let client_window_err = parse_client_frame(TunnelFromClient {
+            frame: Some(ClientFrame::WindowUpdate(
+                tunnel_from_client::WindowUpdate {
+                    conn_id: 7,
+                    frames: 0,
+                },
+            )),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            client_window_err.connection_id,
+            Some(ConnectionId::of_api(7).unwrap())
+        );
 
         let empty_close_err = parse_server_frame(TunnelFromServer {
             frame: Some(ServerFrame::Close(tunnel_from_server::Close {
@@ -3476,7 +3477,7 @@ mod tests {
             Some(ConnectionId::of_api(9).unwrap())
         );
 
-        let empty_data = parse_client_frame(TunnelFromClient {
+        let client_empty_data = parse_client_frame(TunnelFromClient {
             frame: Some(ClientFrame::Data(tunnel_from_client::Data {
                 conn_id: 3,
                 payload: Vec::new(),
@@ -3485,7 +3486,20 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(
-            empty_data.connection_id,
+            client_empty_data.connection_id,
+            Some(ConnectionId::of_api(3).unwrap())
+        );
+
+        let server_empty_data = parse_server_frame(TunnelFromServer {
+            frame: Some(ServerFrame::Data(tunnel_from_server::Data {
+                conn_id: 3,
+                payload: Vec::new(),
+            })),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            server_empty_data.connection_id,
             Some(ConnectionId::of_api(3).unwrap())
         );
     }

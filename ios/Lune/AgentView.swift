@@ -97,14 +97,14 @@ struct AgentView: View {
             if isActive, availability.showsWaitingContent, let waiting, acceptsWords(waiting) {
                 AskComposer(
                     outbox: outbox, dictation: dictation, prompt: "Reply",
-                    enabled: availability.canInteract && !answering, typing: $typing,
+                    access: availability.canInteract && !answering ? .full : .locked,
+                    typing: $typing,
                     send: { send(on: waiting.at) },
                     toggleDictation: {
                         typing = false
                         dictation.toggle(into: outbox)
                     }
                 )
-                .disabled(!availability.canInteract)
             }
         }
         .onAppear {

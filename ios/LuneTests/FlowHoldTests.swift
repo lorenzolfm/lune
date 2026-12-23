@@ -61,7 +61,7 @@ struct FlowHoldTests {
         #expect(mergeFlow.swipeControls.contains(.advance))
     }
 
-    @Test func releasingHeldFlowRequiresConfirmationWithFullHoldDetail() {
+    @Test func releasingHeldFlowRequiresConfirmationWithFullHoldDetail() async throws {
         let fullReason =
             "wait for database migration window to finish and verify staging metrics before landing"
         let heldFlow = flow(
@@ -78,22 +78,26 @@ struct FlowHoldTests {
             terminal: nil
         )
         let target = FlowControlTarget(entry: entry)
-        let coordinator = FlowControlCoordinator()
-        let luned = Luned()
         let feedback = FlowControlFeedback(
             announcements: AnnouncementBus(),
             onSensory: { _ in },
             onFailure: { _ in }
         )
 
-        coordinator.request(.advance, on: target, in: luned, feedback: feedback)
+        try await withLuned(
+            watching: "mac", machines: [emptyMachine("mac", reached: .reached)], flows: [entry]
+        ) { luned in
+            let coordinator = FlowControlCoordinator()
+            coordinator.request(.advance, on: target, in: luned, feedback: feedback)
 
-        #expect(coordinator.pendingReleaseHold == target)
-        #expect(coordinator.pendingReleaseHold?.flow.releaseHoldConfirmationDetail == fullReason)
-        #expect(!coordinator.isBusy(target.seat))
+            #expect(coordinator.pendingReleaseHold == target)
+            #expect(
+                coordinator.pendingReleaseHold?.flow.releaseHoldConfirmationDetail == fullReason)
+            #expect(!coordinator.isBusy(target.seat))
 
-        coordinator.dismissReleaseHold()
-        #expect(coordinator.pendingReleaseHold == nil)
+            coordinator.dismissReleaseHold()
+            #expect(coordinator.pendingReleaseHold == nil)
+        }
     }
 
     @Test func pendingLandHoldShowsBeforeHeldPhaseAndEditingSaysWhatItReplaces() {
@@ -121,5 +125,48 @@ struct FlowHoldTests {
         #expect(
             paused.holdEditMessage(worktree: "feat")
                 == "Pause feat before landing until released.")
+    }
+
+    @Test func confirmingReleaseOfAFlowThatIsGoneReportsTheChangeOnce() async throws {
+        let heldFlow = flow(
+            state: .held(noticeDismissed: false),
+            detail: "wait for release window",
+            controls: [.advance, .abort]
+        )
+        let entry = FlowEntry(
+            machine: "mac",
+            project: ProjectTag(id: 1, name: "lune", colour: .blue),
+            worktree: 9,
+            worktreeName: "feat-stale-hold",
+            flow: heldFlow,
+            terminal: nil
+        )
+        let target = FlowControlTarget(entry: entry)
+        var failures: [String] = []
+        let feedback = FlowControlFeedback(
+            announcements: AnnouncementBus(),
+            onSensory: { _ in },
+            onFailure: { failures.append($0) }
+        )
+
+        try await withLuned(
+            watching: "mac", machines: [emptyMachine("mac", reached: .reached)], flows: []
+        ) { luned in
+            let coordinator = FlowControlCoordinator()
+
+            coordinator.request(.advance, on: target, in: luned, feedback: feedback)
+            #expect(coordinator.pendingReleaseHold == target)
+
+            coordinator.confirmReleaseHold(of: target, in: luned, feedback: feedback)
+            #expect(coordinator.pendingReleaseHold == nil)
+            #expect(coordinator.isBusy(target.seat))
+
+            for _ in 0..<200 where coordinator.isBusy(target.seat) {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+
+            #expect(failures == ["The flow changed. Check its current state and try again."])
+            #expect(!coordinator.isBusy(target.seat))
+        }
     }
 }
