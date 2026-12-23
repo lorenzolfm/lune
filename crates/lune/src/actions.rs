@@ -410,6 +410,7 @@ actions! {
     ReviewPickFinding,
     ReviewActOnFindings,
     ReviewFileFollowUp,
+    ReviewReloadFindings,
     PostReviewComments,
     HideReview,
     UnwatchReview,
@@ -982,6 +983,12 @@ impl Action {
                 'i',
                 "File follow-up issue",
                 &["github", "finding", "bug", "track"],
+            ),
+            Action::ReviewReloadFindings => sub(
+                Domain::Review,
+                'r',
+                "Reload findings",
+                &["refresh", "retry", "sync", "review"],
             ),
             Action::PostReviewComments => sub(
                 Domain::Review,

@@ -2093,6 +2093,7 @@ struct ReviewSyncState {
     last_generation: Option<NonZeroU64>,
     flight: ReviewSyncFlight,
     last_remote_completed: Option<Box<CompletedRemoteSync>>,
+    last_remote_failed: Option<Box<CompletedRemoteSync>>,
 }
 
 impl ReviewSyncState {
@@ -2101,6 +2102,7 @@ impl ReviewSyncState {
             last_generation: None,
             flight: ReviewSyncFlight::Idle,
             last_remote_completed: None,
+            last_remote_failed: None,
         }
     }
 
@@ -2114,6 +2116,55 @@ impl ReviewSyncState {
         self.last_generation = Some(next);
         next
     }
+}
+
+fn is_retryable_unavailable(reason: &FindingsUnavailableReason) -> bool {
+    matches!(
+        reason,
+        FindingsUnavailableReason::Unreachable { .. }
+            | FindingsUnavailableReason::DaemonTooOld { .. }
+            | FindingsUnavailableReason::Failed(_)
+    )
+}
+
+fn is_remote_sync_failure(
+    review: Option<&ReviewSyncOutcome>,
+    findings: Option<&FindingsSyncOutcome>,
+) -> bool {
+    let review_failed = matches!(
+        review,
+        Some(ReviewSyncOutcome::Unavailable(reason)) if is_retryable_unavailable(reason)
+    ) || matches!(
+        review,
+        Some(ReviewSyncOutcome::Load {
+            outcome: LoadOutcome::Failed { .. },
+            ..
+        })
+    );
+    let findings_failed = match findings {
+        Some(
+            FindingsSyncOutcome::Pinned {
+                outcome: Err(reason),
+                ..
+            }
+            | FindingsSyncOutcome::Synced {
+                target: FindingsSyncTarget::Unavailable(reason),
+                ..
+            },
+        ) => is_retryable_unavailable(reason),
+        Some(
+            FindingsSyncOutcome::Pinned {
+                outcome: Ok(LoadOutcome::Failed { .. }),
+                ..
+            }
+            | FindingsSyncOutcome::Synced {
+                outcome: Some(LoadOutcome::Failed { .. }),
+                ..
+            },
+        ) => true,
+        _ => false,
+    };
+    review_failed || findings_failed
 }
 
 const REVIEW_MUTATIONS_QUEUED_MAX: usize = 64;
@@ -7564,6 +7615,7 @@ impl App {
                     }
                     if completed.source.is_remote() {
                         self.review_sync.last_remote_completed = None;
+                        self.review_sync.last_remote_failed = None;
                     }
                     let mut dirty = false;
                     let mut notice = None;
@@ -7726,7 +7778,7 @@ impl App {
                             .iter()
                             .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
                     });
-                changed |= self.sync_review_findings(force_findings);
+                changed |= self.sync_review_findings_from_daemon(force_findings);
                 changed |= self.sync_diff_panel_after_daemon(panel_status, now.system);
                 if let Some(machines) = self.sidebar.reaches() {
                     let acts = self.alerts.heard(machines, now.steady);
@@ -10271,12 +10323,9 @@ impl App {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
                     if viewed.reviews() || viewed.showing_findings() {
-                        let ctx = self.sidebar.worktree_context();
-                        if ctx.worktree_row().is_some() {
-                            ctx.with_review_findings(viewed.review_findings_context())
-                        } else {
-                            ctx
-                        }
+                        self.sidebar
+                            .worktree_context()
+                            .with_review_findings(viewed.review_findings_context())
                     } else if viewed.welcomes() || viewed.showing_dashboard() {
                         self.sidebar.worktree_context()
                     } else if let Some(view) = viewed.focused_sleeping() {
@@ -13042,6 +13091,7 @@ impl App {
                 return false;
             }
         };
+        let remote_failed = is_remote_sync_failure(review.as_ref(), findings.as_ref());
         let mut dirty = false;
         let mut stale_for_a_save = false;
         let mut skipped_for_pending = false;
@@ -13188,12 +13238,19 @@ impl App {
             && !skipped_for_pending
             && let Some((viewed, review_views, findings_views)) = applied_viewed
         {
-            self.review_sync.last_remote_completed = Some(Box::new(CompletedRemoteSync {
+            let completed = Box::new(CompletedRemoteSync {
                 viewed,
                 review_views,
                 findings_views,
                 target: target.clone(),
-            }));
+            });
+            if remote_failed {
+                self.review_sync.last_remote_completed = None;
+                self.review_sync.last_remote_failed = Some(completed);
+            } else {
+                self.review_sync.last_remote_completed = Some(completed);
+                self.review_sync.last_remote_failed = None;
+            }
         }
         if let Some(queued_force) = resync {
             dirty |= self.sync_review_findings(queued_force);
@@ -13203,6 +13260,16 @@ impl App {
 
     #[must_use]
     fn sync_review_findings(&mut self, force: bool) -> bool {
+        self.sync_review_findings_inner(force, false)
+    }
+
+    #[must_use]
+    fn sync_review_findings_from_daemon(&mut self, force: bool) -> bool {
+        self.sync_review_findings_inner(force, true)
+    }
+
+    #[must_use]
+    fn sync_review_findings_inner(&mut self, force: bool, skip_failed_remote: bool) -> bool {
         let Some((
             viewed_number,
             review_views,
@@ -13464,24 +13531,32 @@ impl App {
             diff_head,
             pinned_findings,
         };
+        let matches_cached = |cached: &CompletedRemoteSync| {
+            cached.viewed == viewed_number
+                && cached.review_views == review_views
+                && cached.findings_views == findings_views
+                && cached.target == target
+        };
         if is_remote
             && !force
             && !is_new_pin
-            && self
+            && (self
                 .review_sync
                 .last_remote_completed
                 .as_deref()
-                .is_some_and(|completed| {
-                    completed.viewed == viewed_number
-                        && completed.review_views == review_views
-                        && completed.findings_views == findings_views
-                        && completed.target == target
-                })
+                .is_some_and(matches_cached)
+                || (skip_failed_remote
+                    && self
+                        .review_sync
+                        .last_remote_failed
+                        .as_deref()
+                        .is_some_and(matches_cached)))
         {
             return dirty;
         }
         if is_remote && (force || is_new_pin) {
             self.review_sync.last_remote_completed = None;
+            self.review_sync.last_remote_failed = None;
         }
         let _ = self.pane.with_viewed_mut(|right| {
             if is_new_pin {
@@ -34150,6 +34225,187 @@ diff --git a/src/lib.rs b/src/lib.rs
                     if target.pinned_findings.as_ref().is_some_and(|p| p.source == remote_source)
             )),
             "opening a remote past review must sync it by remote source"
+        );
+    }
+
+    #[test]
+    fn remote_findings_failure_does_not_cache_as_completed_or_poll_daemon_ticks_and_retries() {
+        let (mut app, _inbox, _state) = test_app(140, 28);
+        let now = Moment::now();
+        let far_dest: Destination = "far".parse().unwrap();
+        let far_machine = Machine::Remote(far_dest.clone());
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let wt_id = WorktreeId::of(100).unwrap();
+
+        let make_remote_host = || {
+            let mut host = busy_host(2, "local");
+            let remote_projects = host.projects.clone();
+            let pr_api = lune_protocol::github::PullRequest {
+                page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+                state: lune_protocol::github::State::Open {
+                    draft: false,
+                    checks: None,
+                    mergeability: None,
+                },
+                stale: false,
+            }
+            .to_api("/w/lune");
+            host.remotes.push(luned::api::Remote {
+                destination: "far".to_owned(),
+                reached: Some(luned::api::remote::Reached::Host(
+                    luned::api::remote::Host {
+                        projects: remote_projects,
+                        pull_requests: vec![pr_api],
+                        ..luned::api::remote::Host::default()
+                    },
+                )),
+            });
+            host
+        };
+
+        app.handle_at(Event::Daemon(Ok(make_remote_host())), now);
+        app.open_findings_for(&far_machine, wt_id, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                owns_size: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
+
+        let (generation, target, force) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("opening remote findings emits SyncReviewFindings");
+
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation,
+                target: Box::new(target),
+                force,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(
+                        FindingsUnavailableReason::Unreachable {
+                            machine: "far".to_owned(),
+                        },
+                    ),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+
+        let unavailable_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            unavailable_screen.contains("Remote machine unreachable"),
+            "{unavailable_screen}"
+        );
+        assert!(
+            unavailable_screen.contains("Press r to retry"),
+            "{unavailable_screen}"
+        );
+        assert!(
+            app.context()
+                .fits(crate::actions::Action::ReviewReloadFindings),
+            "Space menu must offer ReviewReloadFindings while findings pane is unavailable"
+        );
+
+        app.handle_at(Event::Daemon(Ok(make_remote_host())), now);
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { .. })),
+            "periodic daemon ticks must not re-poll an offline remote machine"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('r')))),
+            now,
+        );
+        let (retry_gen, retry_target, retry_force) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    force,
+                    ..
+                } => Some((generation, target, force)),
+                _ => None,
+            })
+            .expect("pressing r in unavailable findings pane emits SyncReviewFindings");
+        assert!(retry_force);
+        let loading_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            loading_screen.contains("Loading review findings"),
+            "retrying must transition findings pane back to Loading:\n{loading_screen}"
+        );
+
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation: retry_gen,
+                target: Box::new(retry_target),
+                force: retry_force,
+                review: None,
+                findings: Some(Box::new(FindingsSyncOutcome::Synced {
+                    target: FindingsSyncTarget::Unavailable(FindingsUnavailableReason::Failed(
+                        "remote read failed".to_owned(),
+                    )),
+                    outcome: None,
+                })),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        let _ = app.sync_review_findings(false);
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { .. })),
+            "non-forced reopen sync after a remote failure must not be skipped by last_remote_completed"
         );
     }
 

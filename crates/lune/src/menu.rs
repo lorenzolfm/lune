@@ -2449,7 +2449,7 @@ pub struct Context {
     machine: Machine,
     focus: Focus,
     origin: Origin,
-    review_findings: ReviewFindingsContext,
+    review_findings: Option<ReviewFindingsContext>,
     watched_pr: Option<WatchedPrContext>,
     hidden_reviews_toggle: HiddenReviewsToggle,
     hands_free: bool,
@@ -2748,7 +2748,7 @@ impl Context {
             machine,
             focus: Focus::Machine,
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2764,7 +2764,7 @@ impl Context {
             machine,
             focus: Focus::Project(project),
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2788,7 +2788,7 @@ impl Context {
                 worktree,
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2814,7 +2814,7 @@ impl Context {
                 view: Box::new(view),
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2842,7 +2842,7 @@ impl Context {
                 rest,
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2870,7 +2870,7 @@ impl Context {
                 kind,
             },
             origin,
-            review_findings: ReviewFindingsContext::None,
+            review_findings: None,
             watched_pr: None,
             hidden_reviews_toggle: HiddenReviewsToggle::Unavailable,
             hands_free: false,
@@ -2957,9 +2957,11 @@ impl Context {
 
     #[must_use]
     pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
-        if self.worktree_row().is_some() {
-            self.review_findings = findings;
-        }
+        self.review_findings = Some(if self.worktree_row().is_some() {
+            findings
+        } else {
+            ReviewFindingsContext::None
+        });
         self
     }
 
@@ -3340,37 +3342,37 @@ impl Context {
                     return None;
                 }
             }
-            Action::ReviewNextFinding => match self.review_findings {
+            Action::ReviewNextFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::NextFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewPrevFinding => match self.review_findings {
+            Action::ReviewPrevFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::PrevFinding)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewEditFinding => match self.review_findings {
+            Action::ReviewEditFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::EditDraft),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewPickFinding => match self.review_findings {
+            Action::ReviewPickFinding => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::TogglePick),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewActOnFindings => match self.review_findings {
+            Action::ReviewActOnFindings => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::ActOnPicked)
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
-            Action::ReviewFileFollowUp => match self.review_findings {
+            Action::ReviewFileFollowUp => match self.review_findings.unwrap_or_default() {
                 ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::FileFollowUp)
                 }
@@ -3378,6 +3380,13 @@ impl Context {
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
+            Action::ReviewReloadFindings => {
+                if self.review_findings.is_some() {
+                    Offer::ReviewCommand(ReviewCommand::ReloadFindings)
+                } else {
+                    return None;
+                }
+            }
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
                 let page = GitHubPullPage::of(page.clone()).ok()?;
@@ -13265,15 +13274,31 @@ mod tests {
             text.contains("r e") && text.contains("Review: Edit note / draft"),
             "AllKeys lists Space r e:\n{text}"
         );
+        assert!(
+            text.contains("r r") && text.contains("Review: Reload findings"),
+            "AllKeys lists Space r r:\n{text}"
+        );
 
         let no_findings = worktree_on(Machine::Local);
         assert!(no_findings.fits(Action::ReviewFindings));
         assert!(no_findings.fits(Action::PastReviews));
         assert!(!no_findings.fits(Action::ReviewEditFinding));
+        assert!(!no_findings.fits(Action::ReviewReloadFindings));
+
+        let unavailable_findings =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::None);
+        assert!(unavailable_findings.fits(Action::ReviewReloadFindings));
+        assert!(!unavailable_findings.fits(Action::ReviewEditFinding));
+        assert!(
+            Context::of_machine(Machine::Remote("far".parse().unwrap()), Origin::Views)
+                .with_review_findings(ReviewFindingsContext::None)
+                .fits(Action::ReviewReloadFindings)
+        );
 
         let summary_only =
             worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::SummaryOnly);
         assert!(summary_only.fits(Action::ReviewFindings));
+        assert!(summary_only.fits(Action::ReviewReloadFindings));
         assert!(!summary_only.fits(Action::ReviewNextFinding));
         assert!(!summary_only.fits(Action::ReviewPrevFinding));
         assert!(!summary_only.fits(Action::ReviewEditFinding));

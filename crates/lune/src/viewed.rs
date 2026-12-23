@@ -3619,6 +3619,7 @@ impl Viewed {
         if let Some(pane) = self.layout.findings.get_mut(&view) {
             return match pane.run_command(command, shortcuts) {
                 FindingsAction::None | FindingsAction::Redraw => ReviewAction::None,
+                FindingsAction::Reload => ReviewAction::Reload,
                 FindingsAction::Mutate(mutation) => ReviewAction::MutateFindings(mutation),
                 FindingsAction::Notice(message) => ReviewAction::Notice(message),
                 FindingsAction::JumpToDiff {
@@ -4412,6 +4413,7 @@ impl Viewed {
             let (heeded, action) = match findings_action {
                 FindingsAction::None => (plain, ReviewAction::None),
                 FindingsAction::Redraw => (Heeded::Changed, ReviewAction::None),
+                FindingsAction::Reload => (Heeded::Changed, ReviewAction::Reload),
                 FindingsAction::Mutate(mutation) => {
                     (Heeded::Changed, ReviewAction::MutateFindings(mutation))
                 }
