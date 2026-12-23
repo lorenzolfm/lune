@@ -7,6 +7,13 @@ enum ProjectFlowAction {
     case control(FlowControl, harness: Harness?, flow: Flow)
     case editHold(flow: Flow)
     case clearHold(flow: Flow)
+
+    var failureTitle: String {
+        switch self {
+        case .start, .startHeld: "Couldn’t start flow"
+        case .control, .editHold, .clearHold: "Couldn’t update flow"
+        }
+    }
 }
 
 struct StartHeldFlowAlert: ViewModifier {
@@ -56,6 +63,7 @@ struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
     let busy: WorktreeBusy?
+    let reached: Bool
     let performFlow: (ProjectFlowAction) -> Void
     let close: () -> Void
 
@@ -111,12 +119,14 @@ struct WorktreeHeader: View {
                 InlineBusyLabel(busy.label, announces: false)
                     .textCase(nil)
             }
+            let actionsDisabled = !MachineReachability.canMutate(
+                reached: reached, busy: busy != nil)
             Menu {
                 if let flow = worktree.flow.active, flow.hasMenuActions {
                     Section("Flow") {
                         FlowControlButtons(
                             flow: flow,
-                            disabled: busy != nil,
+                            disabled: actionsDisabled,
                             perform: { control, harness in
                                 performFlow(.control(control, harness: harness, flow: flow))
                             },
@@ -134,21 +144,21 @@ struct WorktreeHeader: View {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
                             performFlow(.start(interactive: false))
                         }
-                        .disabled(busy != nil)
+                        .disabled(actionsDisabled)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
                             performFlow(.start(interactive: true))
                         }
-                        .disabled(busy != nil)
+                        .disabled(actionsDisabled)
                         Button("Start PR flow (held)…", systemImage: "hand.raised") {
                             performFlow(.startHeld)
                         }
-                        .disabled(busy != nil)
+                        .disabled(actionsDisabled)
                     }
                 }
                 Button("Ask here", systemImage: "bubble.left", action: ask)
                     .disabled(busy == .closing)
                 Button("Close worktree", systemImage: "xmark", role: .destructive, action: close)
-                    .disabled(busy != nil)
+                    .disabled(actionsDisabled)
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .accessibilityLabel("Worktree actions")

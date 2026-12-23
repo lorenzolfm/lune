@@ -61,7 +61,7 @@ struct FlowHoldTests {
         #expect(mergeFlow.swipeControls.contains(.advance))
     }
 
-    @Test func releasingHeldFlowRequiresConfirmationWithFullHoldDetail() {
+    @Test func releasingHeldFlowRequiresConfirmationWithFullHoldDetail() async throws {
         let fullReason =
             "wait for database migration window to finish and verify staging metrics before landing"
         let heldFlow = flow(
@@ -78,22 +78,26 @@ struct FlowHoldTests {
             terminal: nil
         )
         let target = FlowControlTarget(entry: entry)
-        let coordinator = FlowControlCoordinator()
-        let luned = Luned()
         let feedback = FlowControlFeedback(
             announcements: AnnouncementBus(),
             onSensory: { _ in },
             onFailure: { _ in }
         )
 
-        coordinator.request(.advance, on: target, in: luned, feedback: feedback)
+        try await withLuned(
+            watching: "mac", machines: [emptyMachine("mac", reached: .reached)], flows: [entry]
+        ) { luned in
+            let coordinator = FlowControlCoordinator()
+            coordinator.request(.advance, on: target, in: luned, feedback: feedback)
 
-        #expect(coordinator.pendingReleaseHold == target)
-        #expect(coordinator.pendingReleaseHold?.flow.releaseHoldConfirmationDetail == fullReason)
-        #expect(!coordinator.isBusy(target.seat))
+            #expect(coordinator.pendingReleaseHold == target)
+            #expect(
+                coordinator.pendingReleaseHold?.flow.releaseHoldConfirmationDetail == fullReason)
+            #expect(!coordinator.isBusy(target.seat))
 
-        coordinator.dismissReleaseHold()
-        #expect(coordinator.pendingReleaseHold == nil)
+            coordinator.dismissReleaseHold()
+            #expect(coordinator.pendingReleaseHold == nil)
+        }
     }
 
     @Test func pendingLandHoldShowsBeforeHeldPhaseAndEditingSaysWhatItReplaces() {
