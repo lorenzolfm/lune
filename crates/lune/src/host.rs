@@ -25656,6 +25656,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 state: luned::source_control::FileState::Untracked,
             }],
             in_progress: None,
+            head_message: None,
         };
         assert!(answered(&mut app, SourceControlAnswer::Status(Ok(status))));
 
@@ -25699,6 +25700,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 state: luned::source_control::FileState::Staged,
             }],
             in_progress: None,
+            head_message: None,
         };
         assert!(app.source_control_answered(
             &Machine::Local,

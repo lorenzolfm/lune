@@ -293,14 +293,241 @@ impl DraftTarget {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextBuffer {
+    text: String,
+    cursor: usize,
+}
+
+impl TextBuffer {
+    pub(crate) fn new(text: String) -> Self {
+        let cursor = text.len();
+        assert!(text.is_char_boundary(cursor));
+        Self { text, cursor }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        self.text
+    }
+
+    pub(crate) const fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub(crate) fn set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
+        assert!(self.text.is_char_boundary(self.cursor));
+    }
+
+    pub(crate) fn insert_char(&mut self, ch: char, max_bytes: usize) -> bool {
+        if self.text.len().saturating_add(ch.len_utf8()) > max_bytes {
+            return false;
+        }
+        assert!(self.text.is_char_boundary(self.cursor));
+        self.text.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+        assert!(self.text.len() <= max_bytes);
+        assert!(self.text.is_char_boundary(self.cursor));
+        true
+    }
+
+    pub(crate) fn insert_str(
+        &mut self,
+        raw: &str,
+        max_bytes: usize,
+        scan_bytes_max: usize,
+        multiline: bool,
+    ) -> (bool, bool) {
+        let before = self.text.len();
+        let remaining_budget = max_bytes.saturating_sub(self.text.len());
+        let (clean, truncated) = sanitize_draft_input(raw, remaining_budget, scan_bytes_max);
+        let insert = if multiline {
+            clean
+        } else {
+            clean.replace('\n', " ")
+        };
+        if !insert.is_empty() {
+            assert!(self.text.is_char_boundary(self.cursor));
+            self.text.insert_str(self.cursor, &insert);
+            self.cursor += insert.len();
+        }
+        assert!(self.text.len() <= max_bytes);
+        assert!(self.text.is_char_boundary(self.cursor));
+        (self.text.len() != before, truncated)
+    }
+
+    pub(crate) fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let prev = self.prev_char_boundary(self.cursor);
+        self.text.drain(prev..self.cursor);
+        self.cursor = prev;
+        assert!(self.text.is_char_boundary(self.cursor));
+        true
+    }
+
+    pub(crate) fn delete(&mut self) -> bool {
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        let next = self.next_char_boundary(self.cursor);
+        self.text.drain(self.cursor..next);
+        assert!(self.text.is_char_boundary(self.cursor));
+        true
+    }
+
+    pub(crate) fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = self.prev_char_boundary(self.cursor);
+        }
+        assert!(self.text.is_char_boundary(self.cursor));
+    }
+
+    pub(crate) fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor = self.next_char_boundary(self.cursor);
+        }
+        assert!(self.text.is_char_boundary(self.cursor));
+    }
+
+    pub(crate) fn move_up(&mut self) {
+        self.move_vertical(VerticalDirection::Up);
+    }
+
+    pub(crate) fn move_down(&mut self) {
+        self.move_vertical(VerticalDirection::Down);
+    }
+
+    pub(crate) fn move_line_start(&mut self) {
+        self.cursor = self.line_start(self.cursor);
+        assert!(self.text.is_char_boundary(self.cursor));
+    }
+
+    pub(crate) fn move_line_end(&mut self) {
+        self.cursor = self.line_end(self.cursor);
+        assert!(self.text.is_char_boundary(self.cursor));
+    }
+
+    pub(crate) fn delete_to_line_start(&mut self) -> bool {
+        let start = self.line_start(self.cursor);
+        if start >= self.cursor {
+            return false;
+        }
+        self.text.drain(start..self.cursor);
+        self.cursor = start;
+        assert!(self.text.is_char_boundary(self.cursor));
+        true
+    }
+
+    pub(crate) fn delete_word_backward(&mut self) -> bool {
+        let start = self.line_start(self.cursor);
+        let mut at = self.cursor;
+        while at > start {
+            let prev = self.prev_char_boundary(at);
+            assert!(prev < at);
+            let ch = self.text[prev..at].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            at = prev;
+        }
+        while at > start {
+            let prev = self.prev_char_boundary(at);
+            assert!(prev < at);
+            let ch = self.text[prev..at].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() {
+                break;
+            }
+            at = prev;
+        }
+        if at >= self.cursor {
+            return false;
+        }
+        self.text.drain(at..self.cursor);
+        self.cursor = at;
+        assert!(self.text.is_char_boundary(self.cursor));
+        true
+    }
+
+    fn prev_char_boundary(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
+        self.text[..at]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    fn next_char_boundary(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
+        self.text[at..]
+            .chars()
+            .next()
+            .map_or(self.text.len(), |ch| at + ch.len_utf8())
+    }
+
+    fn line_start(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
+        self.text[..at].rfind('\n').map_or(0, |nl| nl + 1)
+    }
+
+    fn line_end(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
+        self.text[at..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| at + rel)
+    }
+
+    fn move_vertical(&mut self, direction: VerticalDirection) {
+        let cur_start = self.line_start(self.cursor);
+        let col = self.text[cur_start..self.cursor].chars().count();
+        match direction {
+            VerticalDirection::Up => {
+                if cur_start == 0 {
+                    return;
+                }
+                let prev_end = cur_start - 1;
+                let prev_start = self.line_start(prev_end);
+                self.cursor = byte_at_char_col(&self.text[prev_start..prev_end], col) + prev_start;
+            }
+            VerticalDirection::Down => {
+                let cur_end = self.line_end(self.cursor);
+                if cur_end >= self.text.len() {
+                    return;
+                }
+                let next_start = cur_end + 1;
+                let next_end = self.line_end(next_start);
+                self.cursor = byte_at_char_col(&self.text[next_start..next_end], col) + next_start;
+            }
+        }
+        assert!(self.text.is_char_boundary(self.cursor));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftEditor {
     pub target: DraftTarget,
     pub location: String,
     pub summary: String,
     pub purpose: DraftPurpose,
-    text: String,
-    cursor: usize,
+    buffer: TextBuffer,
     scroll: usize,
     pub error: Option<String>,
 }
@@ -588,8 +815,7 @@ impl DraftEditor {
             purpose: DraftPurpose::Edit {
                 requires_non_empty: true,
             },
-            cursor: text.len(),
-            text,
+            buffer: TextBuffer::new(text),
             scroll: 0,
             error: None,
         }
@@ -635,7 +861,6 @@ impl DraftEditor {
     pub fn edit_reply(reply: &ThreadReply) -> DraftEditor {
         let raw = reply.body_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
-        let cursor = text.len();
         DraftEditor {
             target: DraftTarget::Reply(reply.id().clone()),
             location: reply.location_label(),
@@ -643,8 +868,7 @@ impl DraftEditor {
             purpose: DraftPurpose::Edit {
                 requires_non_empty: false,
             },
-            text,
-            cursor,
+            buffer: TextBuffer::new(text),
             scroll: 0,
             error: None,
         }
@@ -654,14 +878,12 @@ impl DraftEditor {
     pub fn pick_reply_with_draft(reply: &ThreadReply) -> DraftEditor {
         let raw = reply.body_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
-        let cursor = text.len();
         DraftEditor {
             target: DraftTarget::Reply(reply.id().clone()),
             location: reply.location_label(),
             summary: reply.reason().as_str().to_owned(),
             purpose: DraftPurpose::PickWithDraft,
-            text,
-            cursor,
+            buffer: TextBuffer::new(text),
             scroll: 0,
             error: None,
         }
@@ -671,7 +893,6 @@ impl DraftEditor {
     pub fn edit_draft_ack(head: &GitOid, ack: &DraftAck) -> DraftEditor {
         let raw = ack.note_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
-        let cursor = text.len();
         DraftEditor {
             target: DraftTarget::DraftAck(ack.kind()),
             location: ack.ack_line(head),
@@ -679,8 +900,7 @@ impl DraftEditor {
             purpose: DraftPurpose::Edit {
                 requires_non_empty: false,
             },
-            text,
-            cursor,
+            buffer: TextBuffer::new(text),
             scroll: 0,
             error: None,
         }
@@ -689,39 +909,30 @@ impl DraftEditor {
     fn build(finding: &ReviewFinding, purpose: DraftPurpose) -> DraftEditor {
         let raw = finding.body_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
-        let cursor = text.len();
         assert!(text.len() <= FINDING_BODY_BYTES_MAX);
-        assert!(text.is_char_boundary(cursor));
         DraftEditor {
             target: DraftTarget::Finding(finding.id().clone()),
             location: finding.location_label(),
             summary: finding.summary().as_str().to_owned(),
             purpose,
-            text,
-            cursor,
+            buffer: TextBuffer::new(text),
             scroll: 0,
             error: None,
         }
     }
 
     pub fn paste(&mut self, pasted: &str) -> bool {
-        let before = self.text.len();
         let max_bytes = self.target.max_bytes();
-        let remaining_budget = max_bytes.saturating_sub(self.text.len());
-        let (insert, truncated) =
-            sanitize_draft_input(pasted, remaining_budget, PASTE_SCAN_BYTES_MAX);
-        if !insert.is_empty() {
-            assert!(self.text.is_char_boundary(self.cursor));
-            self.text.insert_str(self.cursor, &insert);
-            self.cursor += insert.len();
+        let (changed, truncated) =
+            self.buffer
+                .insert_str(pasted, max_bytes, PASTE_SCAN_BYTES_MAX, true);
+        if changed {
             self.error = None;
         }
         if truncated {
             self.error = Some(format!("paste truncated at {max_bytes} byte limit"));
         }
-        assert!(self.text.len() <= max_bytes);
-        assert!(self.text.is_char_boundary(self.cursor));
-        self.text.len() != before
+        changed
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> EditorOutcome {
@@ -745,68 +956,30 @@ impl DraftEditor {
                 self.insert_char(' ');
             }
             KeyCode::Backspace if bare || ctrl => {
-                if self.cursor > 0 {
-                    let prev = self.prev_char_boundary(self.cursor);
-                    self.text.drain(prev..self.cursor);
-                    self.cursor = prev;
+                if self.buffer.backspace() {
                     self.error = None;
                 }
             }
             KeyCode::Delete if bare => {
-                if self.cursor < self.text.len() {
-                    let next = self.next_char_boundary(self.cursor);
-                    self.text.drain(self.cursor..next);
+                if self.buffer.delete() {
                     self.error = None;
                 }
             }
-            KeyCode::Left if bare => {
-                if self.cursor > 0 {
-                    self.cursor = self.prev_char_boundary(self.cursor);
-                }
-            }
-            KeyCode::Right if bare => {
-                if self.cursor < self.text.len() {
-                    self.cursor = self.next_char_boundary(self.cursor);
-                }
-            }
-            KeyCode::Up if bare => self.move_vertical(VerticalDirection::Up),
-            KeyCode::Down if bare => self.move_vertical(VerticalDirection::Down),
-            KeyCode::Home if bare => self.cursor = self.line_start(self.cursor),
-            KeyCode::End if bare => self.cursor = self.line_end(self.cursor),
-            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(self.cursor),
-            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(self.cursor),
+            KeyCode::Left if bare => self.buffer.move_left(),
+            KeyCode::Right if bare => self.buffer.move_right(),
+            KeyCode::Up if bare => self.buffer.move_up(),
+            KeyCode::Down if bare => self.buffer.move_down(),
+            KeyCode::Home if bare => self.buffer.move_line_start(),
+            KeyCode::End if bare => self.buffer.move_line_end(),
+            KeyCode::Char('a') if ctrl => self.buffer.move_line_start(),
+            KeyCode::Char('e') if ctrl => self.buffer.move_line_end(),
             KeyCode::Char('u') if ctrl => {
-                let start = self.line_start(self.cursor);
-                if start < self.cursor {
-                    self.text.drain(start..self.cursor);
-                    self.cursor = start;
+                if self.buffer.delete_to_line_start() {
                     self.error = None;
                 }
             }
             KeyCode::Char('w') if ctrl => {
-                let start = self.line_start(self.cursor);
-                let mut at = self.cursor;
-                while at > start {
-                    let prev = self.prev_char_boundary(at);
-                    assert!(prev < at);
-                    let ch = self.text[prev..at].chars().next().unwrap_or(' ');
-                    if !ch.is_whitespace() {
-                        break;
-                    }
-                    at = prev;
-                }
-                while at > start {
-                    let prev = self.prev_char_boundary(at);
-                    assert!(prev < at);
-                    let ch = self.text[prev..at].chars().next().unwrap_or(' ');
-                    if ch.is_whitespace() {
-                        break;
-                    }
-                    at = prev;
-                }
-                if at < self.cursor {
-                    self.text.drain(at..self.cursor);
-                    self.cursor = at;
+                if self.buffer.delete_word_backward() {
                     self.error = None;
                 }
             }
@@ -815,13 +988,13 @@ impl DraftEditor {
             }
             _ => {}
         }
-        assert!(self.text.is_char_boundary(self.cursor));
         EditorOutcome::Continue
     }
 
     fn try_save(&mut self) -> EditorOutcome {
         let max_bytes = self.target.max_bytes();
-        if self.purpose.requires_non_empty() && self.text.trim().is_empty() {
+        let text = self.buffer.text();
+        if self.purpose.requires_non_empty() && text.trim().is_empty() {
             let message = match self.target {
                 DraftTarget::LocalComment(_) => "comment text cannot be empty",
                 DraftTarget::Finding(_) | DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => {
@@ -831,84 +1004,24 @@ impl DraftEditor {
             self.error = Some(message.to_owned());
             return EditorOutcome::Continue;
         }
-        if self.text.len() > max_bytes {
+        if text.len() > max_bytes {
             self.error = Some(format!("draft exceeds {max_bytes} bytes"));
             return EditorOutcome::Continue;
         }
-        if self.text.as_bytes().contains(&0) {
+        if text.as_bytes().contains(&0) {
             self.error = Some("draft must not contain NUL bytes".to_owned());
             return EditorOutcome::Continue;
         }
-        EditorOutcome::Save(self.text.clone())
+        EditorOutcome::Save(text.to_owned())
     }
 
     fn insert_char(&mut self, ch: char) {
         let max_bytes = self.target.max_bytes();
-        if self.text.len().saturating_add(ch.len_utf8()) > max_bytes {
+        if self.buffer.insert_char(ch, max_bytes) {
+            self.error = None;
+        } else {
             self.error = Some(format!("draft reached {max_bytes} byte limit"));
-            return;
         }
-        assert!(self.text.is_char_boundary(self.cursor));
-        self.text.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
-        self.error = None;
-    }
-
-    fn prev_char_boundary(&self, at: usize) -> usize {
-        assert!(at <= self.text.len());
-        assert!(self.text.is_char_boundary(at));
-        self.text[..at]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(idx, _)| idx)
-    }
-
-    fn next_char_boundary(&self, at: usize) -> usize {
-        assert!(at <= self.text.len());
-        assert!(self.text.is_char_boundary(at));
-        self.text[at..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |ch| at + ch.len_utf8())
-    }
-
-    fn line_start(&self, at: usize) -> usize {
-        assert!(at <= self.text.len());
-        assert!(self.text.is_char_boundary(at));
-        self.text[..at].rfind('\n').map_or(0, |nl| nl + 1)
-    }
-
-    fn line_end(&self, at: usize) -> usize {
-        assert!(at <= self.text.len());
-        assert!(self.text.is_char_boundary(at));
-        self.text[at..]
-            .find('\n')
-            .map_or(self.text.len(), |rel| at + rel)
-    }
-
-    fn move_vertical(&mut self, direction: VerticalDirection) {
-        let cur_start = self.line_start(self.cursor);
-        let col = self.text[cur_start..self.cursor].chars().count();
-        match direction {
-            VerticalDirection::Up => {
-                if cur_start == 0 {
-                    return;
-                }
-                let prev_end = cur_start - 1;
-                let prev_start = self.line_start(prev_end);
-                self.cursor = byte_at_char_col(&self.text[prev_start..prev_end], col) + prev_start;
-            }
-            VerticalDirection::Down => {
-                let cur_end = self.line_end(self.cursor);
-                if cur_end >= self.text.len() {
-                    return;
-                }
-                let next_start = cur_end + 1;
-                let next_end = self.line_end(next_start);
-                self.cursor = byte_at_char_col(&self.text[next_start..next_end], col) + next_start;
-            }
-        }
-        assert!(self.text.is_char_boundary(self.cursor));
     }
 
     pub fn draw(
@@ -975,7 +1088,7 @@ impl DraftEditor {
         }
         let editor_width = inner.saturating_sub(2).max(1);
         let (visual_lines, cursor_row, cursor_col) =
-            wrap_editable_lines(&self.text, self.cursor, editor_width);
+            wrap_editable_lines(self.buffer.text(), self.buffer.cursor(), editor_width);
         let editor_room = room
             .saturating_sub(header.len().saturating_add(footer.len()))
             .max(1);
@@ -3376,7 +3489,7 @@ mod tests {
         let finding = sample_finding("start");
         let mut editor = DraftEditor::edit(&finding, ReviewMode::OthersPr);
         assert!(editor.paste(" hi\x1bthere\r\nnext"));
-        assert_eq!(editor.text, "start hithere\nnext");
+        assert_eq!(editor.buffer.text(), "start hithere\nnext");
 
         let (lines, row, _) = wrap_editable_lines("a\x1bb", 1, 20);
         assert_eq!(row, 0);

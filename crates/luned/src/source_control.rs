@@ -136,6 +136,7 @@ impl WorktreeStatus {
                 .map(|Divergence { ahead, behind }| Upstream { ahead, behind }),
             files: self.files.into_iter().map(WorktreeFile::into_api).collect(),
             in_progress: self.in_progress.map(|operation| operation.to_api().into()),
+            head_message: self.head_message,
         }
     }
 
@@ -148,6 +149,7 @@ impl WorktreeStatus {
                 .map(|Upstream { ahead, behind }| Divergence { ahead, behind }),
             files: files_of_api(api.files)?,
             in_progress: api.in_progress.map(Operation::of_api).transpose()?,
+            head_message: api.head_message,
         })
     }
 }
@@ -481,12 +483,14 @@ pub fn draft_request(
     dir: &Dir,
     kind: DraftKind,
     harness: Harness,
+    amend: bool,
 ) -> DraftSourceControlRequest {
     DraftSourceControlRequest {
         on,
         dir: dir.to_string(),
         kind: kind.to_api(),
         harness: Some(harness.to_api().into()),
+        amend,
     }
 }
 
@@ -660,12 +664,13 @@ fn parse_draft_output(raw: &str) -> Result<DraftedText, String> {
 pub fn draft_while(
     dir: &Dir,
     kind: DraftKind,
+    amend: bool,
     harness: Harness,
     wanted: &Wanted,
 ) -> Option<Result<DraftedText, String>> {
     let (system, prompt) = match kind {
         DraftKind::Commit => {
-            let diff = match git::diff_for_commit_draft(dir, DRAFT_DIFF_BYTES_MAX) {
+            let diff = match git::diff_for_commit_draft(dir, amend, DRAFT_DIFF_BYTES_MAX) {
                 Ok(diff) if !diff.trim().is_empty() => diff,
                 Ok(_) => {
                     return Some(Err(
@@ -857,6 +862,7 @@ mod tests {
                 state: FileState::PartlyStaged,
             }],
             in_progress: Some(Operation::CherryPick),
+            head_message: Some("Subject\n\nBody".to_owned()),
         };
         assert_eq!(
             WorktreeStatus::of_api(status.clone().into_api()),
@@ -1145,14 +1151,15 @@ mod tests {
         let work = dir.as_path();
 
         std::fs::write(work.join("README.md"), "init\nunstaged line\n").expect("write unstaged");
-        let unstaged_diff = git::diff_for_commit_draft(&dir, 64 * 1024).expect("unstaged diff");
+        let unstaged_diff =
+            git::diff_for_commit_draft(&dir, false, 64 * 1024).expect("unstaged diff");
         assert!(
             unstaged_diff.contains("+unstaged line"),
             "expected unstaged diff, got: {unstaged_diff}"
         );
 
         staging(&dir, "README.md", StageChange::Stage);
-        let staged_diff = git::diff_for_commit_draft(&dir, 64 * 1024).expect("staged diff");
+        let staged_diff = git::diff_for_commit_draft(&dir, false, 64 * 1024).expect("staged diff");
         assert!(
             staged_diff.contains("+unstaged line"),
             "expected staged diff, got: {staged_diff}"
@@ -1258,5 +1265,62 @@ mod tests {
             .to_string();
         assert!(why.ends_with("the cause"), "{why}");
         assert!(why.len() < 5 * 1024, "{} bytes", why.len());
+    }
+
+    #[test]
+    fn draft_request_carries_amend_flag() {
+        let dir = Dir::parse("/w/lune").unwrap();
+        assert!(!draft_request(None, &dir, DraftKind::Commit, Harness::ClaudeCode, false).amend);
+        assert!(draft_request(None, &dir, DraftKind::Commit, Harness::ClaudeCode, true).amend);
+    }
+
+    #[test]
+    fn worktree_status_reads_head_message_and_amend_diffs_parent_or_root() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run_git(root.path(), "init", &["-q", "-b", "main"], &[]);
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run_git(root.path(), "config", &[k, v], &[]);
+        }
+        let canonical = std::fs::canonicalize(root.path()).expect("canonicalize");
+        let dir = Dir::parse(canonical.to_str().expect("utf8")).expect("dir");
+
+        let unborn = git::worktree_status(&dir).expect("unborn status");
+        assert_eq!(unborn.head_message, None);
+        let unborn_err =
+            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect_err("unborn amend fails");
+        assert!(unborn_err.contains("HEAD has no commit"), "{unborn_err}");
+
+        std::fs::write(root.path().join("root.txt"), "root content\n").expect("write root");
+        stage_all(&dir);
+        let _ = git::commit_changes(&dir, "Root subject\n\nRoot body", false).expect("root commit");
+
+        let root_status = git::worktree_status(&dir).expect("root status");
+        assert_eq!(
+            root_status.head_message.as_deref(),
+            Some("Root subject\n\nRoot body")
+        );
+        let root_amend =
+            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect("root amend diff");
+        assert!(root_amend.contains("+root content"), "{root_amend}");
+
+        std::fs::write(root.path().join("second.txt"), "second v1\n").expect("write second");
+        stage_all(&dir);
+        let _ = git::commit_changes(&dir, "Add second", false).expect("second commit");
+
+        let clean_amend =
+            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect("clean amend diff");
+        assert!(clean_amend.contains("+second v1"), "{clean_amend}");
+        assert!(!clean_amend.contains("+root content"), "{clean_amend}");
+
+        std::fs::write(root.path().join("second.txt"), "second v2\n").expect("write second v2");
+        stage_all(&dir);
+        let staged_amend =
+            git::diff_for_commit_draft(&dir, true, 64 * 1024).expect("staged amend diff");
+        assert!(staged_amend.contains("+second v2"), "{staged_amend}");
+        assert!(!staged_amend.contains("+root content"), "{staged_amend}");
     }
 }

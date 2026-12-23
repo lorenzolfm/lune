@@ -6291,6 +6291,7 @@ new mode 100755\n";
                 },
             ],
             in_progress: None,
+            head_message: None,
         };
 
         let mut loading_panel = DiffPanel::loading(said("feat"));

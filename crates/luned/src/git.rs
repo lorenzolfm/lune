@@ -2335,6 +2335,7 @@ pub struct WorktreeStatus {
     pub upstream: Option<Divergence>,
     pub files: Vec<WorktreeFile>,
     pub in_progress: Option<Operation>,
+    pub head_message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2536,6 +2537,25 @@ fn status_files(dir: &Dir, untracked: &'static str) -> Result<Vec<WorktreeFile>,
     read_status(dir, &[untracked], parse_files)
 }
 
+fn head_commit_message(dir: &Dir) -> Result<Option<String>, String> {
+    let Some(head) = commit_oid(dir, "HEAD")? else {
+        return Ok(None);
+    };
+    let mut git = Git::at(dir, "log");
+    git.args(["-1", "--format=%B"]);
+    let ran = git
+        .named([head.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git log in {dir} could not be run: {error}"))?;
+    let stdout = ran
+        .answer()
+        .map_err(|why| format!("git log in {dir}: {why}"))?;
+    let message = String::from_utf8_lossy(&stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    Ok((!message.is_empty()).then_some(message))
+}
+
 pub fn worktree_status(dir: &Dir) -> Result<WorktreeStatus, String> {
     let (checked_out, files) = read_status(dir, &["--branch", "-unormal"], parse_branch_and_files)?;
     let (branch, upstream) = match checked_out {
@@ -2550,6 +2570,7 @@ pub fn worktree_status(dir: &Dir) -> Result<WorktreeStatus, String> {
         upstream,
         files,
         in_progress: in_progress_operation(dir)?,
+        head_message: head_commit_message(dir)?,
     })
 }
 
@@ -2683,9 +2704,16 @@ fn draft_patch(
     Ok(String::from_utf8_lossy(&patch).into_owned())
 }
 
-pub fn diff_for_commit_draft(dir: &Dir, bytes_max: u64) -> Result<String, String> {
-    let head = commit_oid(dir, "HEAD")?;
-    let tree = [head.as_ref().map_or(EMPTY_TREE, GitOid::as_str)];
+pub fn diff_for_commit_draft(dir: &Dir, amend: bool, bytes_max: u64) -> Result<String, String> {
+    let base = if amend {
+        if commit_oid(dir, "HEAD")?.is_none() {
+            return Err(format!("cannot amend commit in {dir}: HEAD has no commit"));
+        }
+        commit_oid(dir, "HEAD~1")?
+    } else {
+        commit_oid(dir, "HEAD")?
+    };
+    let tree = [base.as_ref().map_or(EMPTY_TREE, GitOid::as_str)];
     let staged = draft_patch(dir, "diff-index", &["--cached"], &tree, bytes_max)?;
     if !staged.is_empty() {
         return Ok(staged);

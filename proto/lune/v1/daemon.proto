@@ -3083,6 +3083,7 @@ message GitStatusResponse {
   Upstream upstream = 3;
   repeated GitFile files = 4;
   optional GitOperation in_progress = 5;
+  optional string head_message = 6;
 
   message Upstream {
     uint32 ahead = 1;
@@ -3178,6 +3179,7 @@ message DraftSourceControlRequest {
   string dir = 2;
   DraftKind kind = 3;
   optional Harness harness = 4;
+  bool amend = 5;
 
   enum DraftKind {
     DRAFT_KIND_UNSPECIFIED = 0;
