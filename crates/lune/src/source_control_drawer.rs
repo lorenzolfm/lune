@@ -914,7 +914,7 @@ impl SourceControlDrawer {
         }
         let header_style = Style::new()
             .bg(moonlight::HEADER)
-            .fg(moonlight::INK)
+            .fg(moonlight::TEXT)
             .add_modifier(Modifier::BOLD);
         for x in area.left()..area.right() {
             buffer[(x, area.y)].set_symbol(" ").set_style(header_style);
@@ -960,7 +960,7 @@ impl SourceControlDrawer {
             let line = Line::from(vec![
                 Span::styled(if selected { "▸" } else { " " }, row_style.fg(ACCENT)),
                 Span::styled(badge, row_style.fg(badge_color)),
-                Span::styled(sanitize_display(&file.path), row_style.fg(moonlight::INK)),
+                Span::styled(sanitize_display(&file.path), row_style.fg(moonlight::TEXT)),
             ]);
             buffer.set_line(list_area.x, y, &line, list_area.width);
         }
@@ -1638,5 +1638,165 @@ mod tests {
         };
         assert!(drawer.answered(ask.unsent("no luned".to_owned())));
         assert_eq!(drawer.key(&ctrl('f'), ON), DrawerAction::None);
+    }
+
+    fn buffer_with_bg(area: Rect, bg: ratatui::style::Color) -> Buffer {
+        let mut buffer = Buffer::empty(area);
+        for pos in area.positions() {
+            buffer[pos].set_style(Style::new().bg(bg));
+        }
+        buffer
+    }
+
+    #[test]
+    fn drawer_list_and_header_meet_contrast_across_all_themes() {
+        let mut drawer = SourceControlDrawer::new();
+        assert_eq!(drawer.open(), DrawerAction::Ask(SourceControlAsk::Status));
+        let worktree = WorktreeStatus {
+            branch: Some("feat".to_owned()),
+            base_branch: Some("main".to_owned()),
+            upstream: Some(Divergence {
+                ahead: 2,
+                behind: 1,
+            }),
+            files: vec![
+                WorktreeFile {
+                    path: "src/untracked.rs".to_owned(),
+                    state: FileState::Untracked,
+                },
+                WorktreeFile {
+                    path: "src/partly.rs".to_owned(),
+                    state: FileState::PartlyStaged,
+                },
+                WorktreeFile {
+                    path: "src/staged.rs".to_owned(),
+                    state: FileState::Staged,
+                },
+                WorktreeFile {
+                    path: "src/unstaged.rs".to_owned(),
+                    state: FileState::Unstaged,
+                },
+            ],
+            in_progress: None,
+        };
+        assert!(!drawer.answered(SourceControlAnswer::Status(Ok(worktree))));
+
+        let area = Rect::new(0, 0, 60, 6);
+        for step in 0..4 {
+            if step > 0 {
+                assert_eq!(
+                    drawer.key(&press(KeyCode::Char('j')), ON),
+                    DrawerAction::None
+                );
+            }
+            let mut default_buf = Buffer::empty(area);
+            drawer.draw_drawer(&mut default_buf, area);
+            moonlight::assert_buffer_contrast(
+                &default_buf,
+                "source control drawer over default background",
+            );
+
+            let mut surface_buf = buffer_with_bg(area, moonlight::SURFACE);
+            drawer.draw_drawer(&mut surface_buf, area);
+            moonlight::assert_buffer_contrast(
+                &surface_buf,
+                "source control drawer over surface background",
+            );
+
+            let mut colourless = default_buf.clone();
+            moonlight::Look::Colourless.recolour(&mut colourless);
+            for pos in area.positions() {
+                assert_eq!(
+                    (colourless[pos].fg, colourless[pos].bg),
+                    (ratatui::style::Color::Reset, ratatui::style::Color::Reset)
+                );
+            }
+            assert!(colourless[(1, 0)].modifier.contains(Modifier::BOLD));
+            let selected_y = 1 + u16::try_from(step).unwrap();
+            assert!(
+                colourless[(1, selected_y)]
+                    .modifier
+                    .contains(Modifier::BOLD | Modifier::UNDERLINED)
+            );
+            let unselected_y = if step == 0 { 2 } else { 1 };
+            assert!(
+                !colourless[(1, unselected_y)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED)
+            );
+        }
+    }
+
+    #[test]
+    fn drawer_notes_meet_contrast_across_all_themes() {
+        let area = Rect::new(0, 0, 60, 6);
+        let check = |drawer: &SourceControlDrawer, label: &str| {
+            let mut default_buf = Buffer::empty(area);
+            drawer.draw_drawer(&mut default_buf, area);
+            moonlight::assert_buffer_contrast(&default_buf, label);
+
+            let mut surface_buf = buffer_with_bg(area, moonlight::SURFACE);
+            drawer.draw_drawer(&mut surface_buf, area);
+            moonlight::assert_buffer_contrast(&surface_buf, label);
+        };
+
+        let mut loading = SourceControlDrawer::new();
+        let _ = loading.open();
+        check(&loading, "source control drawer loading note");
+
+        let mut clean = SourceControlDrawer::new();
+        let _ = clean.open();
+        let mut empty = status(FileState::Staged);
+        empty.files.clear();
+        assert!(!clean.answered(SourceControlAnswer::Status(Ok(empty))));
+        check(&clean, "source control drawer clean note");
+
+        let mut failed = SourceControlDrawer::new();
+        let _ = failed.open();
+        assert!(!failed.answered(SourceControlAnswer::Status(Err("no repository".to_owned()))));
+        check(&failed, "source control drawer failed note");
+    }
+
+    #[test]
+    fn drawer_modals_meet_contrast_across_all_themes() {
+        let area = Rect::new(0, 0, 72, 20);
+        let check = |drawer: &SourceControlDrawer, label: &str| {
+            let mut buffer = Buffer::empty(area);
+            drawer.draw_drawer(&mut buffer, area);
+            drawer.draw_modal(&mut buffer, area, true);
+            moonlight::assert_buffer_contrast(&buffer, label);
+        };
+
+        let mut commit = opened();
+        commit.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut commit, "Fix contrast");
+        check(&commit, "source control commit modal");
+        assert_eq!(commit.key(&ctrl('s'), ON), commit_of("Fix contrast"));
+        assert!(commit.answered(hook_failed()));
+        check(&commit, "source control commit error modal");
+
+        let mut pull = opened();
+        assert_eq!(
+            pull.start(SourceControlIntent::CreatePull),
+            DrawerAction::None
+        );
+        typed(&mut pull, "Fix drawer contrast");
+        assert_eq!(pull.key(&press(KeyCode::Tab), ON), DrawerAction::None);
+        check(&pull, "source control create pull request modal");
+        assert_eq!(pull.key(&ctrl('d'), ON), DrawerAction::None);
+        let _ = pull.key(&ctrl('s'), ON);
+        let doubt = Uncreated::InDoubt("gh: it did not answer in time".to_owned());
+        assert!(pull.answered(SourceControlAnswer::PullCreated(Err(doubt))));
+        check(&pull, "source control create pull request error modal");
+
+        let mut push = opened();
+        let _ = push.key(&press(KeyCode::Char('p')), ON);
+        let needs = PushOutcome::NeedsForceWithLease {
+            branch: feat(),
+            local_head: oid(),
+            reason: "diverged after rebase".to_owned(),
+        };
+        assert!(push.answered(SourceControlAnswer::Pushed(Ok(needs))));
+        check(&push, "source control force push confirmation modal");
     }
 }
