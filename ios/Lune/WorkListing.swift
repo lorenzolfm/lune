@@ -4,6 +4,45 @@ import SwiftUI
 
 private let workSearchTermsMax = 64
 
+struct WorkReachability: Equatable {
+    let reach: MachineReach?
+
+    init(machine: String, in machines: [MachineReach]) {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        self.reach = machines.first { $0.name == machine }
+    }
+
+    init(reach: MachineReach?) {
+        self.reach = reach
+    }
+
+    var isReached: Bool {
+        reach?.isReached ?? false
+    }
+
+    var away: AwayMachine? {
+        reach?.away
+    }
+
+    func shouldAutoLoad(hasListing: Bool, hasFailure: Bool) -> Bool {
+        isReached && (!hasListing || hasFailure)
+    }
+
+    func visibleError(_ failure: String?) -> String? {
+        guard away == nil else { return nil }
+        return failure
+    }
+
+    func canTackle(selectedCount: Int) -> Bool {
+        Self.canTackle(selectedCount: selectedCount, isReached: isReached)
+    }
+
+    static func canTackle(selectedCount: Int, isReached: Bool) -> Bool {
+        precondition(selectedCount >= 0, "selected count must be non-negative")
+        return isReached && selectedCount > 0
+    }
+}
+
 enum WorkFilterMode: Equatable {
     case unfiltered
     case filtered(query: String)
