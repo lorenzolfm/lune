@@ -16,6 +16,7 @@ service Daemon {
   rpc WatchChanges(WatchChangesRequest) returns (WatchResponse);
   rpc WatchLocalChanges(WatchLocalChangesRequest) returns (WatchLocalResponse);
   rpc ListSkills(ListSkillsRequest) returns (ListSkillsResponse);
+  rpc ListQuickCommands(ListQuickCommandsRequest) returns (ListQuickCommandsResponse);
   rpc KeepChecks(KeepChecksRequest) returns (stream KeepChecksResponse);
   rpc KeepPrinted(KeepPrintedRequest) returns (KeepPrintedResponse);
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
@@ -3409,4 +3410,53 @@ message ReadWorktreeFileResponse {
     string content = 1;
     bool truncated = 2;
   }
+}
+
+message ListQuickCommandsRequest {
+  On on = 1;
+  optional string dir = 2;
+}
+
+message ListQuickCommandsResponse {
+  repeated QuickCommand commands = 1;
+  repeated string warnings = 2;
+  optional string repo_root = 3;
+  optional string repo_config_sha256 = 4;
+}
+
+enum QuickCommandSource {
+  QUICK_COMMAND_SOURCE_UNSPECIFIED = 0;
+  QUICK_COMMAND_SOURCE_GLOBAL = 1;
+  QUICK_COMMAND_SOURCE_REPOSITORY = 2;
+  QUICK_COMMAND_SOURCE_LOCAL = 3;
+}
+
+enum QuickCommandMode {
+  QUICK_COMMAND_MODE_UNSPECIFIED = 0;
+  QUICK_COMMAND_MODE_TAB = 1;
+  QUICK_COMMAND_MODE_SPLIT_RIGHT = 2;
+  QUICK_COMMAND_MODE_SPLIT_DOWN = 3;
+  QUICK_COMMAND_MODE_INSERT = 4;
+}
+
+message QuickCommand {
+  string id = 1;
+  string label = 2;
+  QuickCommandSource source = 3;
+  QuickCommandMode mode = 4;
+  optional string scope_tag = 5;
+  oneof kind {
+    QuickShellCommand shell = 6;
+    QuickPromptCommand prompt = 7;
+  }
+}
+
+message QuickShellCommand {
+  repeated string argv = 1;
+  optional string command = 2;
+}
+
+message QuickPromptCommand {
+  string prompt = 1;
+  optional Harness harness = 2;
 }

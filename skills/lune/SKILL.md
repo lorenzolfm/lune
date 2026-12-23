@@ -68,6 +68,8 @@ lune term rename <name> [--to <key>] [--on <machine>]
 lune term focus [--to <key>] [<key>] [--on <machine>]
 lune term send [--to <key>] [--key <key>...] [--enter] [--on <machine>] [<text>]
 lune term read [--to <key>] [<key>] [--full] [--on <machine>]
+lune run --list [--dir <dir>] [--on <machine>]
+lune run <id> [--mode <tab|split-right|split-down|insert>] [--tab] [--split-right] [--split-down] [--insert] [--harness <claude|pi|agy|codex>] [--to <key>] [--dir <dir>] [--on <machine>] [--yes]
 lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
 lune journal note "<text>"
 lune search <query> [--scope <workspace|project|all>] [--harness <claude|pi|agy|codex>] [--limit <n>] [--json] [--on <machine>]
@@ -278,6 +280,17 @@ lune update [--mux]
   piped stdin when given no text, keys, or `--enter`. `lune term read` prints
   the visible screen (or full scrollback with `--full`). Stale `<id>@<made_at>`
   keys whose terminal was recreated are refused. Exits 5 where no luned runs.
+- `run` lists and executes saved `[[quick_commands]]` from global
+  `~/.config/lune/config.toml`, repository `<repo>/lune.toml`, and local
+  `<repo>/.lune.local.toml` (precedence `local > repo > global`), locally or on
+  a watched remote machine with `--on <machine>`. `lune run --list` prints each
+  resolved command's id, source, mode, kind, scope, and preview. `lune run <id>`
+  executes a shell or prompt command in its configured mode or an overridden
+  `--mode` (`--tab`, `--split-right`, `--split-down`, or `--insert` without
+  pressing Enter), targeting `--to` (or `$LUNE_MUX_TERMINAL`) and `--dir`. Use
+  `--harness` to override the agent harness for a prompt preset, and `--yes` to
+  trust an untrusted or modified repository `lune.toml` non-interactively. Exits
+  5 where no luned runs.
 - `journal` says what happened, oldest first, from luned's journal on this machine
   and every other one reached (`--on` reads one): flows started, steps started,
   paused (with why), resumed, retried, switched to another harness, taken over,

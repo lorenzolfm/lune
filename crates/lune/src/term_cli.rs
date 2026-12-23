@@ -226,14 +226,14 @@ pub enum Action {
     },
 }
 
-struct ResolvedTerminal {
-    worktree: WorktreeId,
-    key: TerminalKey,
+pub(crate) struct ResolvedTerminal {
+    pub(crate) worktree: WorktreeId,
+    pub(crate) key: TerminalKey,
 }
 
-struct Snapshot {
-    projects: Vec<Project>,
-    names: HashMap<ViewId, String>,
+pub(crate) struct Snapshot {
+    pub(crate) projects: Vec<Project>,
+    pub(crate) names: HashMap<ViewId, String>,
 }
 
 pub fn run(action: &Action, folder: &Path) -> ExitCode {
@@ -319,7 +319,10 @@ async fn execute(daemon: &Shared, action: &Action) -> Result<(), String> {
     }
 }
 
-async fn snapshot_for(daemon: &Shared, on: Option<&Destination>) -> Result<Snapshot, String> {
+pub(crate) async fn snapshot_for(
+    daemon: &Shared,
+    on: Option<&Destination>,
+) -> Result<Snapshot, String> {
     let host = daemon
         .snapshot(daemon::ASKING, LocalWatch::Client)
         .await
@@ -389,17 +392,17 @@ fn terminal_names(projects: &[api::Project]) -> HashMap<ViewId, String> {
     names
 }
 
-fn on_api(on: Option<&Destination>) -> Option<On> {
+pub(crate) fn on_api(on: Option<&Destination>) -> Option<On> {
     on.map(|destination| On {
         destination: destination.as_str().to_owned(),
     })
 }
 
-fn format_key(key: TerminalKey) -> String {
+pub(crate) fn format_key(key: TerminalKey) -> String {
     format!("{}@{}", key.id, key.made.nanos())
 }
 
-fn default_target(to: Option<Named>, on: Option<&Destination>) -> Result<Named, String> {
+pub(crate) fn default_target(to: Option<Named>, on: Option<&Destination>) -> Result<Named, String> {
     if let Some(named) = to {
         return Ok(named);
     }
@@ -414,7 +417,10 @@ fn default_target(to: Option<Named>, on: Option<&Destination>) -> Result<Named, 
     Ok(Named::Key(here))
 }
 
-fn resolve_terminal(projects: &[Project], target: Named) -> Result<ResolvedTerminal, String> {
+pub(crate) fn resolve_terminal(
+    projects: &[Project],
+    target: Named,
+) -> Result<ResolvedTerminal, String> {
     let mut same_id = false;
     for project in projects {
         for worktree in project.worktrees() {
@@ -486,7 +492,7 @@ fn resolve_worktree_by_dir(
         .ok_or_else(|| format!("no open worktree matches directory {}", dir.display()))
 }
 
-fn resolve_open_target(
+pub(crate) fn resolve_open_target(
     projects: &[Project],
     to: Option<Named>,
     dir: Option<&Path>,
@@ -794,7 +800,7 @@ fn read_input(input: impl io::Read) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|error| format!("stdin is not UTF-8: {error}"))
 }
 
-fn build_pressed(
+pub(crate) fn build_pressed(
     text: Option<&str>,
     keys: &[String],
     enter: bool,

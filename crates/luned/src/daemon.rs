@@ -69,25 +69,25 @@ use crate::api::{
     ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
     ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
-    ListWorkRequest, ListWorkResponse, ListWorktreeFilesRequest, ListWorktreeFilesResponse,
-    MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest, MoveFlowResponse,
-    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
-    OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
-    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    ReadWorktreeFileRequest, ReadWorktreeFileResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
-    SayRequest, SearchSessionsRequest, SearchSessionsResponse, SendInputRequest,
-    SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest, SetFlowLimitsResponse,
-    SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest, ShowResponse, StartFlowRequest,
-    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
-    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest,
-    UpdateAskViewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    ListQuickCommandsRequest, ListQuickCommandsResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSessionsRequest,
+    ListSessionsResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
+    ListWorktreeFilesRequest, ListWorktreeFilesResponse, MakeWorktreeRequest, MakeWorktreeResponse,
+    MoveFlowRequest, MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest,
+    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
+    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, ReadWorktreeFileRequest,
+    ReadWorktreeFileResponse, RebaseRequest, RebaseResponse, ReloadResumeRequest,
+    ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse, SayRequest,
+    SearchSessionsRequest, SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest,
+    SetFlowHoldResponse, SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest,
+    SetReviewHiddenResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
+    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -1047,6 +1047,23 @@ impl Daemon for Host {
         Ok(Response::new(ListSkillsResponse {
             skills: skills.into_iter().map(skill).collect(),
         }))
+    }
+
+    async fn list_quick_commands(
+        &self,
+        request: Request<ListQuickCommandsRequest>,
+    ) -> Result<Response<ListQuickCommandsResponse>, Status> {
+        let ListQuickCommandsRequest { on, dir } = request.into_inner();
+        let dir = dir.as_deref().map(directory).transpose()?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            let asked = ListQuickCommandsRequest {
+                on: None,
+                dir: dir.map(Into::into),
+            };
+            return daemon.list_quick_commands(asked).await;
+        }
+        let loaded = blocking(move || crate::quick_commands::load_for_dir(dir.as_ref())).await?;
+        Ok(Response::new(loaded.to_api()))
     }
 
     type KeepChecksStream = Counted<Result<KeepChecksResponse, Status>>;

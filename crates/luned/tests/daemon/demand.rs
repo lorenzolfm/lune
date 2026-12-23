@@ -1362,6 +1362,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in finds no skills"))
     }
 
+    async fn list_quick_commands(
+        &self,
+        _: Request<api::ListQuickCommandsRequest>,
+    ) -> Result<Response<api::ListQuickCommandsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in finds no quick commands"))
+    }
+
     async fn list_repositories(
         &self,
         _: Request<ListRepositoriesRequest>,

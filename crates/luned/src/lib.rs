@@ -61,6 +61,7 @@ mod process;
 pub mod program;
 pub mod projects;
 pub mod prunes;
+pub mod quick_commands;
 pub mod rebases;
 mod remote;
 pub mod repositories;
