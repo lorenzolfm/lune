@@ -112,4 +112,42 @@ struct TerminalStateTests {
             return
         }
     }
+
+    @Test func onlyTheActiveTabOfAForegroundSceneStreamsAndHoldsTheSize() {
+        for isActive in [true, false] {
+            for isSceneActive in [true, false] {
+                let lifecycle = TerminalLifecycle(
+                    isActive: isActive, isSceneActive: isSceneActive, opens: 1)
+                let expected: TerminalRun =
+                    isActive && isSceneActive ? .running(opens: 1) : .idle
+                #expect(lifecycle.viewing == expected)
+                #expect(
+                    lifecycle.sizeHolding(sizeMode: .wantPhone, isShown: true, hasViewport: true)
+                        == expected)
+            }
+        }
+    }
+
+    @Test func theSizeIsHeldOnlyForAShownTerminalThatWantsThePhone() {
+        let active = TerminalLifecycle(isActive: true, isSceneActive: true, opens: 2)
+        #expect(
+            active.sizeHolding(sizeMode: .wantPhone, isShown: true, hasViewport: true)
+                == .running(opens: 2))
+        #expect(
+            active.sizeHolding(sizeMode: .wantPhone, isShown: false, hasViewport: true) == .idle)
+        #expect(
+            active.sizeHolding(sizeMode: .wantPhone, isShown: true, hasViewport: false) == .idle)
+        for unwanted in [SizeMode.desktop, .takenBack, .dropped, .unsupported] {
+            #expect(
+                active.sizeHolding(sizeMode: unwanted, isShown: true, hasViewport: true) == .idle)
+        }
+    }
+
+    @Test func aRetryRestartsAnActiveTerminalAndLeavesAHiddenOneIdle() {
+        func viewing(isActive: Bool, opens: UInt64) -> TerminalRun {
+            TerminalLifecycle(isActive: isActive, isSceneActive: true, opens: opens).viewing
+        }
+        #expect(viewing(isActive: true, opens: 1) != viewing(isActive: true, opens: 2))
+        #expect(viewing(isActive: false, opens: 1) == viewing(isActive: false, opens: 2))
+    }
 }
