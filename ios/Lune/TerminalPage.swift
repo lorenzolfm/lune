@@ -39,7 +39,12 @@ struct TerminalContent: View {
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
     private var lifecycle: TerminalLifecycle {
-        TerminalLifecycle(isActive: isActive, isSceneActive: phase == .active)
+        TerminalLifecycle(isActive: isActive, isSceneActive: phase == .active, opens: opens)
+    }
+
+    private var sizeHolding: TerminalRun {
+        lifecycle.sizeHolding(
+            sizeMode: sizeMode, isShown: isShown, hasViewport: viewport != nil)
     }
 
     private var font: TerminalFont {
@@ -86,16 +91,12 @@ struct TerminalContent: View {
                 resizeHold(hold, to: updated)
             }
             .onChange(of: luned.reachedRoute(to: terminal)) { _, route in
-                if lifecycle.shouldRetry(routeReached: route != nil, seeing: seeing) {
+                if route != nil, phase == .active, seeing.awaitsFrames {
                     retry()
                 }
             }
-            .task(id: lifecycle.viewing(opens: opens)) { await show() }
-            .task(
-                id: lifecycle.sizeHolding(
-                    opens: opens, sizeMode: sizeMode, isShown: isShown, hasViewport: viewport != nil
-                )
-            ) { await holdSize() }
+            .task(id: lifecycle.viewing) { await show() }
+            .task(id: sizeHolding) { await holdSize() }
     }
 
     @ViewBuilder
@@ -167,8 +168,7 @@ extension TerminalContent {
     }
 
     private func holdSize() async {
-        guard lifecycle.isForegroundActive, sizeMode.wantsPhone, isShown, let cells = viewport
-        else { return }
+        guard case .running = sizeHolding, let cells = viewport else { return }
         guard let hold = openSizeHold(cells) else { return }
         sizeMode = .opening(hold)
         defer {
@@ -234,7 +234,7 @@ extension TerminalContent {
     }
 
     private func show() async {
-        guard lifecycle.isForegroundActive else { return }
+        guard case .running = lifecycle.viewing else { return }
         if case .closed = seeing { return }
         let view: TerminalView
         do {
