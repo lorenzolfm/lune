@@ -262,7 +262,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Push revision and main tags
+      - name: Push revision tags
         id: push
         run: |
           set -euo pipefail
@@ -271,12 +271,10 @@ jobs:
             exit 1
           fi
           for image in lune-fuzz lune-mutants; do
-            for tag in "$GITHUB_SHA" main; do
-              ref="ghcr.io/lorenzolfm/$image:$tag"
-              docker tag "$image:local" "$ref"
-              docker push "$ref"
-            done
-            repo_digests="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "ghcr.io/lorenzolfm/$image:$GITHUB_SHA")"
+            ref="ghcr.io/lorenzolfm/$image:$GITHUB_SHA"
+            docker tag "$image:local" "$ref"
+            docker push "$ref"
+            repo_digests="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$ref")"
             prefix="ghcr.io/lorenzolfm/$image@"
             digest=""
             while IFS= read -r repo_digest; do
@@ -307,3 +305,12 @@ jobs:
         with:
           subject-name: ghcr.io/lorenzolfm/lune-mutants
           subject-digest: ${{ steps.push.outputs.lune-mutants-digest }}
+
+      - name: Point main tags at the attested images
+        run: |
+          set -euo pipefail
+          for image in lune-fuzz lune-mutants; do
+            ref="ghcr.io/lorenzolfm/$image:main"
+            docker tag "$image:local" "$ref"
+            docker push "$ref"
+          done
