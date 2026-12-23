@@ -23,9 +23,9 @@ pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
 use lune_domain::projects::{Argv, Dir, WorktreeId};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
-    FINDINGS_MAX, FIX_OUTCOMES_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewMode,
-    ReviewReport,
+    FINDINGS_MAX, FIX_OUTCOMES_INCOMING_FILE, FindingTag, MARKDOWN_BYTES_MAX,
+    REVIEW_INCOMING_JSON_FILE, REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact,
+    ReviewFinding, ReviewMode, ReviewReport,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, State};
 use lune_protocol::said::Said;
@@ -1331,12 +1331,12 @@ fn render_triage_context(
 
 struct TriagePromptVariant {
     intro_line: Option<&'static str>,
-    primary_tag: &'static str,
+    primary_tag: FindingTag,
     primary_tag_bullet: String,
     follow_up_bullet: &'static str,
     drop_bullet: &'static str,
     md_body_kinds: &'static str,
-    mode_value: Option<&'static str>,
+    stated_mode: Option<ReviewMode>,
     example_body: &'static str,
     body_rule: &'static str,
     preserve_hand_edited_rule: Option<&'static str>,
@@ -1356,7 +1356,7 @@ fn triage_prompt_variant(mode: ReviewMode, voice_cmd: Option<&str>) -> TriagePro
             };
             TriagePromptVariant {
                 intro_line: None,
-                primary_tag: "comment",
+                primary_tag: FindingTag::Comment,
                 primary_tag_bullet: format!(
                     "- `comment`: in scope for this PR and worth saying. {comment_guidance}"
                 ),
@@ -1365,7 +1365,7 @@ fn triage_prompt_variant(mode: ReviewMode, voice_cmd: Option<&str>) -> TriagePro
                 drop_bullet: "- `drop`: wrong, already raised by someone else on the PR, or noise. \
                               Write one line on why.",
                 md_body_kinds: "draft comment / one-line follow-up suggestion / one-line drop reason",
-                mode_value: None,
+                stated_mode: None,
                 example_body: "draft comment pointing at the fix",
                 body_rule: "- `body` is required and non-empty for every `comment` finding; for \
                             `follow-up` give a one-line suggestion, for `drop` give a one-line reason.",
@@ -1380,7 +1380,7 @@ fn triage_prompt_variant(mode: ReviewMode, voice_cmd: Option<&str>) -> TriagePro
             intro_line: Some(
                 "This is the user's own PR. Do NOT draft PR review comments addressed to an author.",
             ),
-            primary_tag: "fix",
+            primary_tag: FindingTag::Fix,
             primary_tag_bullet: "- `fix`: real and in scope for this PR — worth fixing before \
                                  merge. Write a concise, actionable fix note in `body` telling a \
                                  fix agent what to change and where."
@@ -1389,7 +1389,7 @@ fn triage_prompt_variant(mode: ReviewMode, voice_cmd: Option<&str>) -> TriagePro
                                Write a one-line follow-up suggestion.",
             drop_bullet: "- `drop`: wrong, already handled, or noise. Write one line on why.",
             md_body_kinds: "fix note / follow-up suggestion / drop reason",
-            mode_value: Some("own-pr"),
+            stated_mode: Some(ReviewMode::OwnPr),
             example_body: "concise fix note describing what to change",
             body_rule: "- For `fix`, write a concise fix note in `body`; for `follow-up` give a \
                         one-line suggestion, for `drop` give a one-line reason.",
@@ -1557,9 +1557,9 @@ fn render_triage_prompt(
         json_path.display()
     );
     let mode_json_line = variant
-        .mode_value
+        .stated_mode
         .map_or_else(String::new, |mode| format!("\"mode\": \"{mode}\",\n"));
-    let mode_rule_suffix = variant.mode_value.map_or_else(String::new, |mode| {
+    let mode_rule_suffix = variant.stated_mode.map_or_else(String::new, |mode| {
         format!(" and `mode` must be `\"{mode}\"`")
     });
     let _ = write!(
