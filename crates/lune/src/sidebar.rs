@@ -229,7 +229,8 @@ pub const SECONDARY: Color = moonlight::MUTE;
 pub const NAME: Color = moonlight::TEXT;
 pub const TAG: Color = moonlight::YELLOW;
 pub const ERROR: Color = moonlight::RED;
-pub const LIT: Color = moonlight::SELECTION_FOCUSED;
+#[cfg(test)]
+const LIT: Color = moonlight::SELECTION_FOCUSED;
 
 const MARK: usize = 1;
 

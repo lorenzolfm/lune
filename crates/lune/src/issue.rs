@@ -28,7 +28,7 @@ use crate::menu::{self, Hint};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::review_findings::ReviewSource;
-use crate::sidebar::{self, ACCENT, ERROR, LIT};
+use crate::sidebar::{self, ACCENT, ERROR};
 
 const TITLE: &str = "File issue";
 
@@ -1193,19 +1193,23 @@ impl Issue {
                         let mut body = Vec::new();
                         let selected_index = remotes.selected_index();
                         let mut selected_body_row = 0usize;
+                        let row_width = inner.saturating_sub(moonlight::SELECTION_GUTTER);
                         for (number, remote) in remotes.iter().enumerate() {
+                            let row_state =
+                                moonlight::SelectionState::focused_if(number == selected_index);
+                            let ground = row_state.box_ground();
                             if number == selected_index {
                                 selected_body_row = body.len();
                             }
                             let named = format!("{} {}  {}", number + 1, remote.on, remote.name);
-                            let named = menu::wrap(&named, inner, Style::new()).into_iter();
-                            let lit = |line: Line<'static>| line.patch_style(Style::new().bg(LIT));
-                            body.extend(named.map(|line| {
-                                if number == selected_index {
-                                    lit(line)
+                            let wrapped = menu::wrap(&named, row_width, Style::new());
+                            body.extend(wrapped.into_iter().enumerate().map(|(offset, line)| {
+                                let line_state = if offset == 0 {
+                                    row_state
                                 } else {
-                                    line
-                                }
+                                    moonlight::SelectionState::None
+                                };
+                                moonlight::selection_line(line, line_state, ground)
                             }));
                         }
                         append_typed_dim(&mut body);
@@ -1819,8 +1823,8 @@ mod tests {
             [
                 "╭─ File issue ──────────────────────────── lune ─╮",
                 "│ Which repository on GitHub is it for?          │",
-                "│ 1 cashubtc/lune  upstream                      │",
-                "│ 2 me/lune  origin                              │",
+                "│▸  1 cashubtc/lune  upstream                    │",
+                "│   2 me/lune  origin                            │",
                 "│                                                │",
                 "│ <↓↑> - Move, <ENTER> - Pick, <ESC> - Close     │",
                 "╰────────────────────────────────────────────────╯",
@@ -2165,5 +2169,113 @@ mod tests {
         assert_eq!(prepared.followup(), Some(&target));
         assert_eq!(prepared.to(), &github("cashubtc/lune"));
         assert_eq!(prepared.draft(), &draft);
+    }
+
+    #[test]
+    fn remote_picker_marks_selected_row_with_accent_glyph_selection_box_and_passes_contrast() {
+        let mut issue = open(1, &repository(Machine::Local), &Kept::default(), fork());
+        let buffer = draw_buffer(&mut issue, 50, 7);
+        let lines = lines_of(&buffer);
+        let top = lines.iter().position(|line| line.starts_with('╭')).unwrap();
+        let active_y = u16::try_from(top + 2).unwrap();
+        let inactive_y = u16::try_from(top + 3).unwrap();
+
+        assert_eq!(buffer[(1, active_y)].symbol(), "▸");
+        assert_eq!(buffer[(1, active_y)].fg, ACCENT);
+        assert_eq!(buffer[(1, active_y)].bg, moonlight::SELECTION_BOX);
+        assert_eq!(buffer[(4, active_y)].symbol(), "1");
+        assert_eq!(buffer[(4, active_y)].bg, moonlight::SELECTION_BOX);
+
+        assert_eq!(buffer[(1, inactive_y)].symbol(), " ");
+        assert_eq!(buffer[(1, inactive_y)].bg, moonlight::LIFTED);
+        assert_eq!(buffer[(4, inactive_y)].symbol(), "2");
+        assert_eq!(buffer[(4, inactive_y)].bg, moonlight::LIFTED);
+
+        moonlight::assert_buffer_contrast(&buffer, "issue remote picker");
+
+        let mut colourless = buffer.clone();
+        moonlight::Look::Colourless.recolour(&mut colourless);
+        assert!(
+            colourless[(1, active_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            colourless[(4, active_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !colourless[(1, inactive_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !colourless[(4, inactive_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn remote_picker_keeps_focus_glyph_only_on_first_line_of_wrapped_selected_remote() {
+        let long_remotes = vec![
+            remote(
+                "upstream-mirror",
+                "very-long-organization-name/very-long-repository-name",
+            ),
+            remote("origin", "me/lune"),
+        ];
+        let mut issue = open(
+            1,
+            &repository(Machine::Local),
+            &Kept::default(),
+            long_remotes,
+        );
+        let buffer = draw_buffer(&mut issue, 44, 10);
+        let lines = lines_of(&buffer);
+        let top = lines.iter().position(|line| line.starts_with('╭')).unwrap();
+        let first_y = u16::try_from(
+            lines
+                .iter()
+                .position(|line| line.contains("▸  1 "))
+                .expect("first wrapped line of active remote"),
+        )
+        .unwrap();
+        let second_y = first_y + 1;
+        let inactive_y = u16::try_from(
+            lines
+                .iter()
+                .position(|line| line.contains("   2 me/lune"))
+                .expect("inactive remote row"),
+        )
+        .unwrap();
+        assert!(
+            second_y < inactive_y,
+            "selected remote should wrap: {lines:?}"
+        );
+
+        let left = u16::try_from(
+            lines[top]
+                .chars()
+                .position(|ch| ch == '╭')
+                .expect("left box border"),
+        )
+        .unwrap();
+        let glyph_x = left + 1;
+        let text_x = left + 4;
+
+        assert_eq!(buffer[(glyph_x, first_y)].symbol(), "▸");
+        assert_eq!(buffer[(glyph_x, first_y)].fg, ACCENT);
+        assert_eq!(buffer[(glyph_x, first_y)].bg, moonlight::SELECTION_BOX);
+
+        assert_eq!(buffer[(glyph_x, second_y)].symbol(), " ");
+        assert_eq!(buffer[(glyph_x, second_y)].bg, moonlight::SELECTION_BOX);
+        assert_eq!(buffer[(text_x, second_y)].bg, moonlight::SELECTION_BOX);
+
+        assert_eq!(buffer[(glyph_x, inactive_y)].symbol(), " ");
+        assert_eq!(buffer[(glyph_x, inactive_y)].bg, moonlight::LIFTED);
+
+        moonlight::assert_buffer_contrast(&buffer, "issue remote picker wrapped");
     }
 }
