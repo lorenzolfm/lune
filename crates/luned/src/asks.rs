@@ -204,9 +204,8 @@ pub const TALK_SYSTEM: &str = "You are lune's Talk: one lasting conversation wit
     pipes, no && and no ;. Report outcomes faithfully.";
 
 pub const TAILNET_TALK_SYSTEM: &str = "The user sent this turn from a remote tailnet device. lune \
-    start, lune ask, and lune prune are denied on it: when they ask for lune prune, tell them to \
-    use the dedicated prune flow or run it on this machine; when they ask for lune start or lune \
-    ask, say it has to be run on this machine.";
+    start, lune ask and lune prune are denied on it: when they ask for any of them, say it has to \
+    be run on this machine.";
 
 pub const SKILL: &str = include_str!("../../../skills/lune/SKILL.md");
 
@@ -229,10 +228,10 @@ pub const TAILNET_SYSTEM: &str = "You run in lune's ask box for a remote tailnet
     and where. Run one command in each call to Bash, with nothing around it: no $(…), no pipes, \
     no && and no ;. Only these run: lune agents, zoxide query, gh issue view and list, gh pr \
     view and list, and git worktree list. Any other command (including lune start, lune prune, \
-    luned worktree, and git worktree add) is denied over the tailnet; if they ask to prune \
-    worktrees, tell them to use the dedicated prune flow or run it on this machine. You cannot \
-    wait for the user in the middle of a turn: to ask them anything, such as which of two things \
-    they meant, end your turn with the question. Their answer comes as the next message.";
+    luned worktree, and git worktree add) is denied over the tailnet: when they ask to clean up \
+    merged worktrees, say lune prune has to be run on this machine. You cannot wait for the user \
+    in the middle of a turn: to ask them anything, such as which of two things they meant, end \
+    your turn with the question. Their answer comes as the next message.";
 
 const GATE: &str = include_str!("pi/gate.ts");
 
@@ -3831,8 +3830,8 @@ console.log(JSON.stringify(results));
             {"toolName": "bash", "input": {"command": "lune agents"}},
             {"toolName": "bash", "input": {"command": "git worktree list"}},
             {"toolName": "bash", "input": {"command": "lune start #42"}},
-            {"toolName": "bash", "input": {"command": "lune prune /tmp/unregistered"}},
-            {"toolName": "bash", "input": {"command": "lune prune /tmp/unregistered --yes deadbeef"}},
+            {"toolName": "bash", "input": {"command": "lune prune --repo /tmp/unregistered"}},
+            {"toolName": "bash", "input": {"command": "lune prune --repo /tmp/unregistered --yes deadbeef"}},
             {"toolName": "bash", "input": {"command": "luned worktree /tmp/evil"}},
             {"toolName": "bash", "input": {"command": "git worktree add /tmp/evil"}},
         ]);
