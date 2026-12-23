@@ -3215,6 +3215,7 @@ message AutomationRun {
   optional string summary = 8;
   optional string error = 9;
   optional int32 precheck_exit_code = 10;
+  string timezone = 11;
 }
 
 message AutomationSummary {
@@ -3268,6 +3269,7 @@ message ShowAutomationRequest {
 message ShowAutomationResponse {
   AutomationJob job = 1;
   repeated AutomationRun recent_runs = 2;
+  uint32 total_runs = 3;
 }
 
 message UpdateAutomationRequest {
@@ -3290,6 +3292,9 @@ message UpdateAutomationRequest {
   LaunchOptions launch_options = 17;
   repeated string extra_agent_args = 18;
   bool replace_extra_agent_args = 19;
+  bool clear_model = 20;
+  bool clear_effort = 21;
+  bool clear_permission_mode = 22;
 }
 
 message UpdateAutomationResponse {

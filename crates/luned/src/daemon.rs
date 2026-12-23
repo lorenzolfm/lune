@@ -2792,9 +2792,10 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.create_automation(forwarded).await;
         }
+        let resolved_project = self.resolve_automation_project(&req.project).await?;
         let spec = crate::automations::CreateSpec {
             name: req.name,
-            project: req.project,
+            project: resolved_project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -2870,6 +2871,44 @@ impl Daemon for Host {
             .map(|opts| LaunchOptions::of_api(Some(opts.clone())))
             .transpose()
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        let model_patch = match (
+            req.clear_model,
+            parsed_launch.as_ref().and_then(|opts| opts.model.clone()),
+        ) {
+            (true, Some(_)) => {
+                return Err(InvalidRequest::new("model and clear_model cannot both be set").into());
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(model)) => crate::automations::FieldPatch::Set(model),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let effort_patch = match (
+            req.clear_effort,
+            parsed_launch.as_ref().and_then(|opts| opts.effort),
+        ) {
+            (true, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("effort and clear_effort cannot both be set").into(),
+                );
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(effort)) => crate::automations::FieldPatch::Set(effort),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
+        let permission_mode_patch = match (
+            req.clear_permission_mode,
+            parsed_launch.as_ref().and_then(|opts| opts.permission_mode),
+        ) {
+            (true, Some(_)) => {
+                return Err(InvalidRequest::new(
+                    "permission_mode and clear_permission_mode cannot both be set",
+                )
+                .into());
+            }
+            (true, None) => crate::automations::FieldPatch::Clear,
+            (false, Some(mode)) => crate::automations::FieldPatch::Set(mode),
+            (false, None) => crate::automations::FieldPatch::Keep,
+        };
         let precheck_patch = match (req.clear_precheck, req.precheck.as_ref()) {
             (true, Some(_)) => {
                 return Err(
@@ -2905,10 +2944,14 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.update_automation(forwarded).await;
         }
+        let resolved_project = match req.project {
+            Some(raw) => Some(self.resolve_automation_project(&raw).await?),
+            None => None,
+        };
         let spec = crate::automations::UpdateSpec {
             target: req.target,
             name: req.name,
-            project: req.project,
+            project: resolved_project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -2919,7 +2962,9 @@ impl Daemon for Host {
             paused: req.paused,
             quiet: req.quiet,
             harness: harness_patch,
-            launch_options: parsed_launch,
+            model: model_patch,
+            effort: effort_patch,
+            permission_mode: permission_mode_patch,
             extra_agent_args: extra_agent_args_patch,
         };
         self.ask_automations(move |answer| crate::automations::Command::Update {
@@ -5146,6 +5191,50 @@ impl Host {
     ) -> Result<T, CoreError> {
         let answered = self.send_question(question)?;
         answered.await.map_err(|_| CoreError::Stopped)
+    }
+
+    async fn resolve_automation_project(&self, raw: &str) -> Result<String, Status> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(InvalidRequest::new("project is blank").into());
+        }
+        if trimmed.len() > crate::automations::store::PROJECT_BYTES_MAX {
+            return Err(InvalidRequest::new(format!(
+                "project exceeds {} bytes",
+                crate::automations::store::PROJECT_BYTES_MAX
+            ))
+            .into());
+        }
+        let lookup = trimmed.to_owned();
+        if let Some(dir) = self
+            .ask(move |answer| Command::ProjectDirByName {
+                name: lookup,
+                answer,
+            })
+            .await?
+        {
+            let dir_str = dir.as_str().to_owned();
+            let missing_name = trimmed.to_owned();
+            let resolved = blocking(move || {
+                crate::projects::found(&dir_str).map_err(|_| {
+                    InvalidRequest::new(format!(
+                        "registered project `{missing_name}` directory does not exist: {dir_str}"
+                    ))
+                })
+            })
+            .await??;
+            return Ok(resolved.as_str().to_owned());
+        }
+        let candidate = trimmed.to_owned();
+        let resolved = blocking(move || {
+            crate::projects::found(&candidate).map_err(|_| {
+                InvalidRequest::new(format!(
+                    "project `{candidate}` is not a registered Lune project or existing directory"
+                ))
+            })
+        })
+        .await??;
+        Ok(resolved.as_str().to_owned())
     }
 
     async fn ask_automations<T: Send + 'static>(

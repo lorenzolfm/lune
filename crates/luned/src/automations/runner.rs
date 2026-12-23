@@ -407,20 +407,14 @@ fn parse_agent_stdout(harness: Harness, stdout: &[u8]) -> Result<String, String>
 fn resolve_cwd(project: &str) -> Result<PathBuf, String> {
     let trimmed = project.trim();
     assert_ne!(trimmed, "");
+    if let Ok(dir) = crate::projects::found(trimmed) {
+        return Ok(PathBuf::from(dir.as_str()));
+    }
     let candidate = PathBuf::from(trimmed);
     if candidate.is_dir() {
         return Ok(candidate);
     }
-    let looks_like_path = trimmed.starts_with('/')
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.starts_with("./")
-        || trimmed.starts_with("../")
-        || trimmed.starts_with("~/");
-    if looks_like_path {
-        return Err(format!("project directory does not exist: {trimmed}"));
-    }
-    headless::bare_folder().map_err(|error| format!("unable to open fallback directory: {error}"))
+    Err(format!("project directory does not exist: {trimmed}"))
 }
 
 fn first_non_empty_line(bytes: &[u8]) -> Option<String> {
@@ -526,6 +520,26 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("project directory does not exist"))
         );
+    }
+
+    #[test]
+    fn unresolved_project_label_fails_instead_of_falling_back_to_scratch_folder() {
+        let job = sample_job(
+            "unregistered-project-label".to_owned(),
+            Some("exit 0".to_owned()),
+        );
+
+        let outcome = execute_job(
+            &job,
+            RunTrigger::Manual,
+            "run-unresolved".to_owned(),
+            SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(outcome.run.status, RunStatus::Failed);
+        assert!(outcome.run.error.as_deref().is_some_and(|e| {
+            e.contains("project directory does not exist")
+                && e.contains("unregistered-project-label")
+        }));
     }
 
     #[test]
