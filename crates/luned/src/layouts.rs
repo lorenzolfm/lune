@@ -2287,17 +2287,40 @@ impl Layouts {
                 terminal,
                 key,
                 at,
+                mcp_artifact,
+                mcp_warnings,
             } => {
+                for warning in mcp_warnings.launch {
+                    self.warn_of_launch(terminal, warning);
+                }
+                for trouble in mcp_warnings.troubles {
+                    self.troubles.say(trouble);
+                }
                 let making = self.awaiting.making.remove(&terminal);
                 let making = making.expect("lune-mux makes a terminal that is being made");
                 assert_eq!(
                     making.call, call,
                     "terminal {terminal} is made by the call that asked for it"
                 );
+                let made_key = key.as_ref().ok().copied();
                 match making.then {
                     OnMade::Open(opening, opener) => self.opened(opening, opener, key, at),
                     OnMade::Restore(restoring, remaker) => {
                         self.restored(restoring, remaker, key, at);
+                    }
+                }
+                if let Some(artifact) = mcp_artifact {
+                    let tracked = made_key.is_some_and(|key| {
+                        self.known
+                            .get(&terminal)
+                            .is_some_and(|known| known.key == key)
+                    });
+                    if tracked {
+                        if let Some(previous) = self.mcp_artifacts.insert(terminal, artifact) {
+                            crate::mcp::remove_ephemeral_file(&previous);
+                        }
+                    } else {
+                        crate::mcp::remove_ephemeral_file(&artifact);
                     }
                 }
             }
@@ -3260,13 +3283,11 @@ impl Layouts {
         &mut self,
         terminal: TerminalViewId,
         cwd: &Dir,
-        mut runs: RunsOwned,
+        runs: RunsOwned,
         inner: Size,
     ) -> Result<Pending<MakeCall, Opening>, String> {
-        if let RunsOwned::Command { program, args, .. } = &mut runs {
-            self.inject_mcp(terminal, program, args);
-        }
-        let Some(call) = self.make(terminal, cwd.clone(), runs, inner) else {
+        let mcp = self.mcp_context_for(terminal, &runs, calls::McpMode::Launch);
+        let Some(call) = self.make(terminal, cwd.clone(), runs, inner, mcp) else {
             self.unopened(terminal);
             return Err(calls::UNCALLED.to_owned());
         };
@@ -3276,110 +3297,32 @@ impl Layouts {
         })
     }
 
-    fn inject_mcp(
-        &mut self,
+    fn mcp_context_for(
+        &self,
         terminal: TerminalViewId,
-        program: &str,
-        args: &mut Vec<String>,
-    ) -> bool {
+        runs: &RunsOwned,
+        mode: calls::McpMode,
+    ) -> calls::McpContext {
         if self.mcp_runtime == McpRuntime::Disabled {
-            return false;
+            return calls::McpContext::Disabled;
         }
-        let Some(harness) = crate::mcp::harness_from_program(program) else {
-            return false;
-        };
-        if crate::mcp::should_skip_injection(harness, args) {
-            return false;
+        match (mode, runs) {
+            (calls::McpMode::Launch, RunsOwned::Command { .. })
+            | (
+                calls::McpMode::Resume,
+                RunsOwned::Command { .. } | RunsOwned::ResumeInShell { .. },
+            ) => calls::McpContext::Enabled {
+                project: self.project_name_for(terminal),
+                mode,
+            },
+            _ => calls::McpContext::Disabled,
         }
-        let project = self.project_name_for(terminal);
-        let prepared = crate::folder::find()
-            .map_err(|error| error.to_string())
-            .and_then(|runtime_dir| {
-                crate::mcp::prepare_for_launch(
-                    harness,
-                    project.as_deref(),
-                    &runtime_dir,
-                    terminal.view().get(),
-                )
-            });
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let program = harness.program();
-                self.warn_of_launch(
-                    terminal,
-                    format!("{program} opens without its MCP servers: {error}"),
-                );
-                return false;
-            }
-        };
-        if let Some(unsupported) = prepared.unsupported {
-            log::say(&unsupported);
-        }
-        if let Some(skipped) = crate::mcp::skipped_warning(harness, &prepared.skipped) {
-            self.warn_of_launch(terminal, skipped);
-        }
-        if prepared.args.is_empty() {
-            assert!(prepared.artifact.is_none());
-            return false;
-        }
-        lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
-        if let Some(artifact) = prepared.artifact
-            && let Some(previous) = self.mcp_artifacts.insert(terminal, artifact)
-        {
-            crate::mcp::remove_ephemeral_file(&previous);
-        }
-        true
     }
 
     fn warn_of_launch(&self, terminal: TerminalViewId, warning: String) {
         log::say(&format!("terminal {terminal}: {warning}"));
         if self.core.send(Core::LaunchWarning(warning)).is_err() {
             log::say("layouts could not tell core of a launch warning");
-        }
-    }
-
-    fn refresh_mcp_for_resume(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) {
-        if self.mcp_runtime == McpRuntime::Disabled {
-            return;
-        }
-        let runtime_dir = match crate::folder::find() {
-            Ok(dir) => dir,
-            Err(error) => {
-                self.troubles
-                    .say(format!("mcp runtime dir on resume of {terminal}: {error}"));
-                return;
-            }
-        };
-        match runs {
-            RunsOwned::Shell(_) => {}
-            RunsOwned::Command { program, args, .. } => {
-                if let Some(harness) = crate::mcp::harness_from_program(program) {
-                    let _ = crate::mcp::strip_ephemeral_mcp_args(harness, args, &runtime_dir);
-                }
-                self.inject_mcp(terminal, program, args);
-            }
-            RunsOwned::ResumeInShell { argv, .. } => {
-                let program = argv.program().to_owned();
-                let mut args = argv.args().to_vec();
-                let stripped = crate::mcp::harness_from_program(&program).is_some_and(|harness| {
-                    crate::mcp::strip_ephemeral_mcp_args(harness, &mut args, &runtime_dir)
-                });
-                let injected = self.inject_mcp(terminal, &program, &mut args);
-                if stripped || injected {
-                    let mut words = Vec::with_capacity(1 + args.len());
-                    words.push(program);
-                    words.extend(args);
-                    match ResumeArgv::parse(words) {
-                        Ok(updated) => *argv = updated,
-                        Err(error) => {
-                            self.cleanup_mcp_artifact(terminal);
-                            self.troubles
-                                .say(format!("mcp argv on resume of {terminal}: {error}"));
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -3465,6 +3408,7 @@ impl Layouts {
         cwd: Dir,
         runs: RunsOwned,
         size: Size,
+        mcp: calls::McpContext,
     ) -> Option<MakeCall> {
         assert!(
             !self.known.contains_key(&terminal),
@@ -3478,7 +3422,8 @@ impl Layouts {
             return None;
         }
         let codex_worktree = self.trust_runs(terminal, &cwd, &runs);
-        self.calls.make(terminal, cwd, runs, codex_worktree, size)
+        self.calls
+            .make(terminal, cwd, runs, codex_worktree, size, mcp)
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
@@ -6118,7 +6063,7 @@ impl Layouts {
         inner: Size,
     ) -> Result<Pending<MakeCall, Restoring>, String> {
         let call = self
-            .make(terminal, folder, runs, inner)
+            .make(terminal, folder, runs, inner, calls::McpContext::Disabled)
             .ok_or_else(|| calls::UNCALLED.to_owned())?;
         Ok(Pending {
             call,
@@ -6184,7 +6129,7 @@ impl Layouts {
             ran,
         };
         let call = self
-            .make(terminal, cwd, opened, inner)
+            .make(terminal, cwd, opened, inner, calls::McpContext::Disabled)
             .expect("calls.room() was checked before issuing restore call");
         Ok(Pending {
             call,
@@ -6262,7 +6207,7 @@ impl Layouts {
             }
         };
         let cwd = spawn_folder.clone();
-        let mut opened = match opened {
+        let opened = match opened {
             SavedOpen::Shell => RunsOwned::Shell(self.shell.clone()),
             SavedOpen::Root(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
@@ -6275,7 +6220,7 @@ impl Layouts {
                 argv,
             },
         };
-        self.refresh_mcp_for_resume(terminal, &mut opened);
+        let mcp = self.mcp_context_for(terminal, &opened, calls::McpMode::Resume);
         let forget_home = changed_folder || spawn_folder != *folder;
         let ran = (*runs != Runs::Shell).then_some(AftercareRan::Shell {
             folder: spawn_folder,
@@ -6286,7 +6231,7 @@ impl Layouts {
             ran,
         };
         let call = self
-            .make(terminal, cwd, opened, inner)
+            .make(terminal, cwd, opened, inner, mcp)
             .expect("calls.room() was checked before issuing restore call");
         Ok(Pending {
             call,
@@ -11643,6 +11588,8 @@ mod tests {
             terminal: log,
             key: Ok(key),
             at: Instant::now(),
+            mcp_artifact: None,
+            mcp_warnings: calls::McpWarnings::default(),
         });
         assert_eq!(layouts.known[&log].key, key);
     }
@@ -11861,6 +11808,8 @@ mod tests {
                 terminal,
                 key: Err("spawn failed".to_owned()),
                 at: Instant::now(),
+                mcp_artifact: None,
+                mcp_warnings: calls::McpWarnings::default(),
             });
             assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
             assert_eq!(lone_log(&layouts, worktree), log);
@@ -15001,5 +14950,167 @@ mod tests {
             AskState::TakenOver,
             "new input after post-restart baseline latches takeover"
         );
+    }
+
+    #[test]
+    fn spawned_runs_and_remade_saved_do_not_write_mcp_files_on_layouts_thread() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home_dir = scratch.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home_canon = std::fs::canonicalize(&home_dir).unwrap();
+        let home = Dir::parse(home_canon.to_str().unwrap()).unwrap();
+
+        let (core, _told) = mpsc::sync_channel(32);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _hold) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.mcp_runtime = McpRuntime::System;
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+
+        let launch_terminal = layouts.store.fresh_terminal().unwrap();
+        let runs = RunsOwned::Command {
+            program: "claude".to_owned(),
+            args: vec!["--model".to_owned(), "opus".to_owned()],
+            env: MuxEnv::new(),
+        };
+        let _ = layouts
+            .spawned_runs(launch_terminal, &home, runs, UNSHOWN_SIZE)
+            .unwrap();
+        assert!(layouts.mcp_artifacts.is_empty());
+
+        layouts.resume_store = ResumeStore::in_memory();
+        layouts.resume_config = resume_config::parse_config_toml(
+            "[resume.trust.claude]\ncommand = [\"claude\", \"--resume\", \"*\"]\n",
+            None,
+            Some(&home_canon),
+        );
+        let uid = rustix::process::getuid().as_raw();
+        let resume_terminal = layouts.store.fresh_terminal().unwrap();
+        let record = OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
+            lune_protocol::program_resume::ProcessPid::new(77).unwrap(),
+            lune_protocol::program_resume::ProcStart::parse("100".to_owned()).unwrap(),
+            uid,
+            lune_protocol::program_resume::ProcessName::from_os("claude"),
+            None,
+            None,
+            lune_protocol::program_resume::ProcessPlacement::Root,
+            ResumeArgv::parse(vec![
+                "claude".to_owned(),
+                "--resume".to_owned(),
+                "sess-1".to_owned(),
+            ])
+            .unwrap(),
+            Some(ResumeCwdSource::Explicit(
+                lune_protocol::program_resume::ResumeCwd::parse(home.as_str()).unwrap(),
+            )),
+            ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        ))
+        .unwrap();
+        layouts
+            .resume_store
+            .upsert(resume_terminal.view(), RecordSource::Osc7577, record)
+            .unwrap();
+        let stored = layouts
+            .resume_store
+            .get(resume_terminal.view())
+            .unwrap()
+            .clone();
+        let _ = layouts
+            .remade_saved(
+                resume_terminal,
+                &home,
+                false,
+                &Runs::Shell,
+                UNSHOWN_SIZE,
+                &stored,
+            )
+            .unwrap();
+        assert!(layouts.mcp_artifacts.is_empty());
+    }
+
+    #[test]
+    fn heard_answer_tracks_and_cleans_up_mcp_artifacts_and_forwards_warnings() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (core, told) = mpsc::sync_channel(16);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _hold) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+
+        let home_dir = scratch.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home_canon = std::fs::canonicalize(&home_dir).unwrap();
+        let home = Dir::parse(home_canon.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(home.clone(), None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("adding folder makes a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let (terminal, _result) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
+        let artifact = scratch.path().join("claude-tracked.json");
+        std::fs::write(&artifact, "{}").unwrap();
+        let call = layouts.awaiting.making[&terminal].call;
+        layouts.heard_answer(Answer::Made {
+            call,
+            terminal,
+            key: Ok(mux_key(1)),
+            at: Instant::now(),
+            mcp_artifact: Some(artifact.clone()),
+            mcp_warnings: calls::McpWarnings {
+                launch: vec!["claude opens without MCP server bad: missing var".to_owned()],
+                troubles: vec!["mcp argv on resume: bad".to_owned()],
+            },
+        });
+
+        assert_eq!(layouts.mcp_artifacts.get(&terminal), Some(&artifact));
+        let mut saw_launch_warning = false;
+        while let Ok(msg) = told.try_recv() {
+            if matches!(msg, Core::LaunchWarning(ref text) if text.contains("bad")) {
+                saw_launch_warning = true;
+            }
+        }
+        assert!(saw_launch_warning);
+        assert!(artifact.exists());
+
+        layouts.unopened(terminal);
+        assert!(!layouts.mcp_artifacts.contains_key(&terminal));
+        assert!(!artifact.exists());
+
+        let (failed_terminal, mut failed_result) =
+            open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
+        let orphan = scratch.path().join("claude-orphan.json");
+        std::fs::write(&orphan, "{}").unwrap();
+        let failed_call = layouts.awaiting.making[&failed_terminal].call;
+        layouts.heard_answer(Answer::Made {
+            call: failed_call,
+            terminal: failed_terminal,
+            key: Err("spawn failed".to_owned()),
+            at: Instant::now(),
+            mcp_artifact: Some(orphan.clone()),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert_eq!(
+            failed_result.try_recv().unwrap(),
+            Err("spawn failed".to_owned())
+        );
+        assert!(!layouts.mcp_artifacts.contains_key(&failed_terminal));
+        assert!(!orphan.exists());
     }
 }

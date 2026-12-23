@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use toml::Value;
 
-use crate::config_file::{CONFIG_BYTES_MAX, OwnerPolicy, config_path, read_config_file};
+use crate::config_file::{
+    CONFIG_BYTES_MAX, ConfigStamp, OwnerPolicy, config_path, read_config_file,
+    read_config_file_with_stamp,
+};
 use crate::log;
 use crate::state::{self, PrivateFileSpec, WriteDurability};
 
@@ -439,6 +442,12 @@ pub struct LoadedMcp {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StampedMcp {
+    pub loaded: LoadedMcp,
+    pub stamp: Option<ConfigStamp>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolutionSource {
     Global,
@@ -567,18 +576,37 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 #[must_use]
+pub fn stamp_of(path: &Path) -> Option<ConfigStamp> {
+    crate::config_file::stamp_of(path)
+}
+
+#[must_use]
 pub fn load() -> LoadedMcp {
     config_path().map_or_else(LoadedMcp::default, |path| load_from(&path))
 }
 
 #[must_use]
 pub fn load_from(path: &Path) -> LoadedMcp {
-    match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
-        Ok(Some(content)) => parse(&content),
-        Ok(None) => LoadedMcp::default(),
-        Err(error) => LoadedMcp {
-            registry: McpRegistry::default(),
-            warnings: vec![error.format_with_path(path)],
+    load_from_with_stamp(path).loaded
+}
+
+#[must_use]
+pub fn load_from_with_stamp(path: &Path) -> StampedMcp {
+    match read_config_file_with_stamp(path, OwnerPolicy::CurrentUserOrRoot) {
+        Ok(Some(read)) => StampedMcp {
+            loaded: parse(&read.content),
+            stamp: Some(read.stamp),
+        },
+        Ok(None) => StampedMcp {
+            loaded: LoadedMcp::default(),
+            stamp: None,
+        },
+        Err(failed) => StampedMcp {
+            loaded: LoadedMcp {
+                registry: McpRegistry::default(),
+                warnings: vec![failed.error.format_with_path(path)],
+            },
+            stamp: failed.stamp,
         },
     }
 }
@@ -1416,6 +1444,13 @@ pub fn should_skip_injection(harness: Harness, args: &[String]) -> bool {
     false
 }
 
+#[must_use]
+pub fn canonical_mcp_dir(runtime_dir: &Path) -> Option<PathBuf> {
+    fs::canonicalize(runtime_dir)
+        .ok()
+        .map(|root| root.join(MCP_DIR))
+}
+
 pub fn strip_ephemeral_mcp_args(
     harness: Harness,
     args: &mut Vec<String>,
@@ -1424,16 +1459,24 @@ pub fn strip_ephemeral_mcp_args(
     if harness != Harness::ClaudeCode {
         return false;
     }
+    let canonical = canonical_mcp_dir(runtime_dir);
+    strip_ephemeral_mcp_args_with_canonical(harness, args, runtime_dir, canonical.as_deref())
+}
+
+pub fn strip_ephemeral_mcp_args_with_canonical(
+    harness: Harness,
+    args: &mut Vec<String>,
+    runtime_dir: &Path,
+    canonical_mcp_dir: Option<&Path>,
+) -> bool {
+    if harness != Harness::ClaudeCode {
+        return false;
+    }
     let mcp_dir = runtime_dir.join(MCP_DIR);
-    let canonical_mcp_dir = fs::canonicalize(runtime_dir)
-        .ok()
-        .map(|root| root.join(MCP_DIR));
     let is_ephemeral = |candidate: &str| {
         let path = Path::new(candidate);
         let in_mcp_dir = path.starts_with(&mcp_dir)
-            || canonical_mcp_dir
-                .as_ref()
-                .is_some_and(|dir| path.starts_with(dir));
+            || canonical_mcp_dir.is_some_and(|dir| path.starts_with(dir));
         in_mcp_dir
             && path
                 .file_name()
