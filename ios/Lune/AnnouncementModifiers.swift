@@ -131,15 +131,22 @@ private struct ScrollbackAnnouncement: ViewModifier {
 
 private struct TurnAnnouncement: ViewModifier {
     let turn: AskTurn?
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var isVisible = false
 
     func body(content: Content) -> some View {
         content
             .onAppear { isVisible = true }
             .onDisappear { isVisible = false }
-            .onChange(of: turn) { before, now in
-                guard isVisible, let now else { return }
-                for spoken in now.spoken(since: before) {
+            .onChange(of: TurnAnnouncementKey(turn)) { before, _ in
+                let news = before.news(
+                    for: turn,
+                    isVisible: isVisible,
+                    voiceOverEnabled: voiceOverEnabled,
+                    switchControlEnabled: switchControlEnabled
+                )
+                for spoken in news {
                     spoken.post()
                 }
             }
