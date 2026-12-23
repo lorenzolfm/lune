@@ -454,6 +454,19 @@
             }
           );
 
+          voicelessDeps = craneLib.buildDepsOnly (
+            checksArgs
+            // {
+              pname = "lune-voiceless";
+              buildPhaseCargoCommand = "cargoWithProfile test --no-run --locked -p lune --lib --no-default-features";
+              doCheck = false;
+              disallowedRequisites = [
+                toolchain
+              ];
+              preInstall = scrubCargoDeps "voicelessDeps" [ toolchain ];
+            }
+          );
+
           releaseArgs = daemon // {
             CARGO_PROFILE = "release";
             cargoExtraArgs = "--locked ${daemonPackages}";
@@ -601,19 +614,16 @@
                 archive="$NIX_BUILD_TOP/tests.tar.zst"
                 cargo nextest archive --locked --cargo-profile "${checksProfile}" ${devPackages} \
                   --archive-file "$archive"
-                cargoWithProfile test --doc --locked ${devPackages}
-              '';
-              installPhaseCommand = ''
                 mkdir "$out"
-                ${pkgs.lib.getExe pkgs.zstd} -dc "$archive" | tar -x -C "$out" --strip-components=1
-              ''
-              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                find "$out/${checksProfile}" -maxdepth 2 -type f -executable -exec "$STRIP" --strip-debug {} +
+                ${pkgs.lib.getExe pkgs.zstd} -dc "$archive" | tar -x -C "$out" --strip-components=1 &
+                unpacking=$!
+                cargoWithProfile test --doc --locked ${devPackages}
+                wait "$unpacking"
               '';
             }
           );
 
-          testPartsCount = 2;
+          testPartsCount = if pkgs.stdenv.hostPlatform.isDarwin then 1 else 2;
 
           testedPart =
             part:
@@ -636,14 +646,14 @@
             testArgs
             // {
               pnameSuffix = "-tested-voiceless";
-              cargoArtifacts = checksDeps;
+              cargoArtifacts = voicelessDeps;
 
               buildPhaseCargoCommand = ''
                 ${requireChecksProfile}
                 ${setTestThreads}
                 ${testPath}
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
-                  --lib --no-default-features --filter-expr 'package(lune)' --test-threads "$test_threads"
+                  -p lune --lib --no-default-features --test-threads "$test_threads"
               '';
             }
           );
@@ -966,6 +976,7 @@
                   inherit checksProfile;
                   derivationProfiles = {
                     checksDeps = checksDeps.CARGO_PROFILE or null;
+                    voicelessDeps = voicelessDeps.CARGO_PROFILE or null;
                     testBuild = testBuild.CARGO_PROFILE or null;
                     testedVoiceless = testedVoiceless.CARGO_PROFILE or null;
                     clippy = clippy.CARGO_PROFILE or null;
@@ -1095,6 +1106,7 @@
           cachedArtifacts = [
             cargoVendorDir
             checksDeps
+            voicelessDeps
             releaseDeps
             compiled
             luned
