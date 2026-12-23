@@ -239,6 +239,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: actions/download-artifact v8, Garimpo image tarballs
@@ -261,12 +263,47 @@ jobs:
           password: ${{ github.token }}
 
       - name: Push revision and main tags
+        id: push
         run: |
           set -euo pipefail
+          if [[ -z ${GITHUB_OUTPUT:-} ]]; then
+            echo "publish: GITHUB_OUTPUT must be set" >&2
+            exit 1
+          fi
           for image in lune-fuzz lune-mutants; do
             for tag in "$GITHUB_SHA" main; do
               ref="ghcr.io/lorenzolfm/$image:$tag"
               docker tag "$image:local" "$ref"
               docker push "$ref"
             done
+            repo_digests="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "ghcr.io/lorenzolfm/$image:$GITHUB_SHA")"
+            prefix="ghcr.io/lorenzolfm/$image@"
+            digest=""
+            while IFS= read -r repo_digest; do
+              if [[ $repo_digest == "$prefix"* ]]; then
+                candidate="${repo_digest#"$prefix"}"
+                if [[ -n $digest && $digest != "$candidate" ]]; then
+                  echo "publish: multiple digests found for $image: $digest and $candidate" >&2
+                  exit 1
+                fi
+                digest="$candidate"
+              fi
+            done <<<"$repo_digests"
+            if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "publish: expected valid sha256 digest for $image, got: ${digest:-<empty>}" >&2
+              exit 1
+            fi
+            printf '%s-digest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
           done
+
+      - name: actions/attest-build-provenance v4.2.2, lune-fuzz
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ghcr.io/lorenzolfm/lune-fuzz
+          subject-digest: ${{ steps.push.outputs.lune-fuzz-digest }}
+
+      - name: actions/attest-build-provenance v4.2.2, lune-mutants
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ghcr.io/lorenzolfm/lune-mutants
+          subject-digest: ${{ steps.push.outputs.lune-mutants-digest }}
