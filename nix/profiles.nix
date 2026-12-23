@@ -183,6 +183,7 @@ let
           ];
     in
     checkDrv "checksDeps" checksProfile
+    ++ checkDrv "voicelessDeps" checksProfile
     ++ checkDrv "testBuild" checksProfile
     ++ checkDrv "testedVoiceless" checksProfile
     ++ checkDrv "clippy" checksProfile
@@ -204,7 +205,7 @@ let
         [ ]
       else
         [
-          "Cargo.toml: [profile.dev] must set debug = \"line-tables-only\", so panics name their file and line without full debuginfo filling target/ (got ${
+          "Cargo.toml: [profile.dev] must set debug = \"line-tables-only\", so backtraces name files and lines without full debuginfo filling target/ (got ${
             builtins.toJSON (devProfile.debug or null)
           })"
         ]
@@ -212,7 +213,7 @@ let
     ++ (
       if devProfile ? strip then
         [
-          "Cargo.toml: [profile.dev] must not set strip; checks and debugger inherit it, and any strip drops the line tables that name a panic's file and line"
+          "Cargo.toml: [profile.dev] must not set strip; checks and debugger inherit it, and any strip drops the line tables that name the files and lines in a backtrace"
         ]
       else
         [ ]
@@ -375,17 +376,19 @@ let
           ]
       )
       ++ (
-        if effective "debug" null == "line-tables-only" then
+        if (checks.debug or null) == false then
           [ ]
         else
           [
-            "Cargo.toml: effective debug for [profile.${checksProfile}] is ${builtins.toJSON (effective "debug" null)}; CI builds with debug = \"line-tables-only\", so its panics name their file and line without full debuginfo filling the cache"
+            "Cargo.toml: [profile.${checksProfile}] must set debug = false (got ${
+              builtins.toJSON (checks.debug or null)
+            }); a panic names its file and line without debuginfo, and CI's tests read no backtrace, so line tables only slow its builds"
           ]
       )
       ++ (
         if checks ? strip then
           [
-            "Cargo.toml: [profile.${checksProfile}] must not set strip; any strip drops the line tables that name a panic's file and line in CI"
+            "Cargo.toml: [profile.${checksProfile}] must not set strip; cargo already strips the standard library's debuginfo where debug = false, and stripping symbols would take the names out of a crash report"
           ]
         else
           [ ]

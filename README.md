@@ -527,11 +527,11 @@ Garimpo runs lune's checks, as [`ci.toml`](ci.toml) sets them up. Every
 ready-for-review pull request runs the `x86_64-linux` ones, and merging to
 `main` requires `garimpo / all`. Pushes to `main` repeat the
 checks and build the `luned` package for Garimpo's cache on `x86_64-linux` and
-`aarch64-darwin`. On a Mac that takes one job at a time, `macos` builds the
-package and runs the tests in one step so Garimpo only caches the
-package if the tests pass. The `ios` step builds the simulator app on the same
-Mac, for pull requests and pushes to `main` that change its inputs. No CI runs
-the `aarch64-linux` tests.
+`aarch64-darwin`. On a Mac that takes one job at a time, `macos` runs the
+tests, and `package-macos` builds the package once they pass, so Garimpo only
+caches a package whose tests passed. The `ios` step builds the simulator app on
+the same Mac, for pull requests and pushes to `main` that change its inputs. No
+CI runs the `aarch64-linux` tests.
 
 GitHub Actions (`.github/workflows/ci.yml`) builds, checksums and attests the
 release packages for all three systems on every push to `main` that changes more
@@ -563,8 +563,8 @@ until you run `dev hooks install --force`, and client-side hooks already in `.gi
 still run. Use `dev hooks status`, `dev hooks run`, or
 `dev hooks uninstall` to inspect, trigger, or remove the hook.
 
-Dev builds keep line tables, so panics and backtraces name the file and line,
-but no local variables. For a debugger, the `debugger` profile builds with full
+Dev builds keep line tables, so backtraces name files and lines, but no
+local variables. For a debugger, the `debugger` profile builds with full
 debuginfo into `target/debugger/`:
 `cargo build --profile debugger -p lune -p luned -p lune-mux` in `nix develop`
 for the binaries, and `dev test --cargo-profile debugger` for the tests.
