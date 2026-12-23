@@ -42,7 +42,7 @@ docker build site
 ```
 
 - `node --check site/app.js` verifies JavaScript syntax in `site/app.js`.
-- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks local asset URLs, runs the app’s startup assertions, and clicks each mode tab.
+- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks the markup, every local asset and font URL, text and focus contrast, and that all text shows without JavaScript. It then runs the app: with reduced motion, scrolling down and back up on wide and narrow screens, and with each copy button.
 - To check a document root you already have, pass its path. For example, `node site/validate.js site` checks the working tree without building an image.
 - `docker build site` validates the static site container image build without pushing.
 
@@ -78,5 +78,5 @@ No pull request check builds the daemon for macOS or runs the iOS tests, and no 
 - **No comments in source files**: Comments are forbidden in Rust (including `#[doc = ...]`), Nix (including `#` comments inside indented `'' ... ''` bash strings), Swift, TypeScript, JavaScript, Proto, TOML, YAML (including workflow `run:` blocks), Dockerfile, Fish, TLA+, CSS, HTML, JSON, and VHS tapes. Express intent through names, types, and tests.
 - **No standalone shell scripts**: Standalone `*.sh` and `*.bash` files are rejected, except the root `install.sh`, which must run without Nix. Other shell scripts must live inline in `.nix` files via `pkgs.writeShellApplication`.
 - **No rule suppressions**: `ast-grep-ignore` directives anywhere in checked files fail the check.
-- **Every tracked non-skipped file must have a matching rule**: Only `LICENSE`, `*.lock`, `*.md`, `*.png`, `*.svg`, and `*.webp` are skipped.
+- **Every tracked non-skipped file must have a matching rule**: Only `LICENSE`, `*.lock`, `*.md`, `*.png`, `*.svg`, `*.webp`, and `*.woff2` are skipped.
 - **Flake input parity**: Do not add new inputs to `flake.nix` without keeping exact 1:1 parity between `flake.lock` nodes and direct `flake.nix` inputs.
