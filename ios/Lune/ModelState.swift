@@ -1,5 +1,6 @@
 import Foundation
 import LunePhone
+import Synchronization
 
 struct ProjectSeat: Hashable {
     let machine: String
@@ -143,23 +144,23 @@ nonisolated private final class TerminalIDBox: Sendable {
     }
 }
 
-nonisolated private final class TerminalIDCache: @unchecked Sendable {
+nonisolated private final class TerminalIDCache: Sendable {
     static let shared = TerminalIDCache()
 
-    private let lock = NSLock()
-    private let boxes = NSMapTable<TerminalKey, TerminalIDBox>(
-        keyOptions: [.weakMemory, .objectPointerPersonality],
-        valueOptions: [.strongMemory])
+    private let boxes = Mutex(
+        NSMapTable<TerminalKey, TerminalIDBox>(
+            keyOptions: [.weakMemory, .objectPointerPersonality],
+            valueOptions: [.strongMemory]))
 
     func id(for terminal: TerminalKey) -> TerminalID {
-        lock.lock()
-        defer { lock.unlock() }
-        if let box = boxes.object(forKey: terminal) {
+        boxes.withLock { boxes in
+            if let box = boxes.object(forKey: terminal) {
+                return box.value
+            }
+            let box = TerminalIDBox(TerminalID(terminal))
+            boxes.setObject(box, forKey: terminal)
             return box.value
         }
-        let box = TerminalIDBox(TerminalID(terminal))
-        boxes.setObject(box, forKey: terminal)
-        return box.value
     }
 }
 

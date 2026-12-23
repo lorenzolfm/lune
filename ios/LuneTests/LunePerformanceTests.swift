@@ -301,12 +301,13 @@ extension LunePerformanceTests {
         #expect(sameModel(first.model, second.model))
         #expect(sameModel(first.model, second.model))
         let secondAll = second.terminals + second.orchestratorTerminals
-        #expect(firstAll.allSatisfy { $0.machineCalls <= 1 && $0.visitKeyCalls <= 1 })
-        #expect(secondAll.allSatisfy { $0.machineCalls <= 1 && $0.visitKeyCalls <= 1 })
+        #expect(firstAll.allSatisfy { $0.machineCalls == 1 && $0.visitKeyCalls == 1 })
+        #expect(secondAll.allSatisfy { $0.machineCalls == 1 && $0.visitKeyCalls == 1 })
 
-        let (base, variants) = makeViewEqualityDiffFixtures()
-        for variant in variants {
-            #expect(!sameModel(base, variant))
+        let fixtures = makeViewEqualityDiffFixtures()
+        #expect(fixtures.unvariedFields == [])
+        for variant in fixtures.variants {
+            #expect(!sameModel(fixtures.base, variant))
         }
     }
 
