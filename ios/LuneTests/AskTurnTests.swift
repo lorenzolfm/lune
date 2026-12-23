@@ -148,22 +148,9 @@ struct AskTurnTests {
         #expect(cancelled)
     }
 
-    @Test func talkSheetShowsDoneButtonOnlyWhenDismissHandlerOrOpeningIsPresent() {
-        let talk = AskPlace(machine: "desktop", target: .talk, title: "Talk")
-        let folder = AskPlace(machine: "desktop", target: .folder("/tmp/repo"), title: "repo")
-        let tackle = Opening.tackle(marked: Marked(issues: [], pulls: []), asked: "Tackle #7")
-
-        #expect(AskView.showsDoneButton(place: talk, opening: nil, hasDismissSheet: true))
-        #expect(!AskView.showsDoneButton(place: talk, opening: nil, hasDismissSheet: false))
-        #expect(AskView.showsDoneButton(place: talk, opening: tackle, hasDismissSheet: false))
-        #expect(AskView.showsDoneButton(place: folder, opening: nil, hasDismissSheet: false))
-        #expect(AskView.showsDoneButton(place: folder, opening: nil, hasDismissSheet: true))
-        #expect(AskView.showsDoneButton(place: folder, opening: tackle, hasDismissSheet: true))
-    }
-
     @Test func idleDismissalSkipsConfirmationAndDismissesImmediately() {
         var events: [String] = []
-        let confirmation = AskView.dismissConfirmation(
+        let confirmation = DestructiveConfirmation.closingTurn(
             busy: false,
             cancel: { events.append("cancel") },
             dismiss: { events.append("dismiss") }
@@ -175,7 +162,7 @@ struct AskTurnTests {
 
     @Test func busyDismissalRequiresCancelActiveTurnConfirmationBeforeDismissing() throws {
         var events: [String] = []
-        let pending = AskView.dismissConfirmation(
+        let pending = DestructiveConfirmation.closingTurn(
             busy: true,
             cancel: { events.append("cancel") },
             dismiss: { events.append("dismiss") }

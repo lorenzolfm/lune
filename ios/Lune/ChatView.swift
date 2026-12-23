@@ -75,7 +75,7 @@ struct ChatView: View {
         }
         .sheet(item: $brief) { place in
             NavigationStack {
-                AskView(place: place, opening: nil, onDismissSheet: { brief = nil })
+                AskView(place: place, opening: nil)
             }
         }
     }
