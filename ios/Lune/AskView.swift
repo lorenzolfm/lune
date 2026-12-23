@@ -137,9 +137,7 @@ extension AskView {
         return machines.first { $0.name == name }
     }
 
-    private var activeMachineIsReached: Bool {
-        activeMachineReach?.isReached ?? false
-    }
+    private var activeMachineIsReached: Bool { activeMachineReach?.isReached ?? false }
 
     private var talkSwitchAction: HostSwitchAction? {
         guard place.isTalk, let name = activeMachine,
@@ -250,11 +248,7 @@ extension AskView {
         guard !busy else { return }
         dictation.stop()
         dictation.clearNotice()
-        if outbox.loadDraft(words) {
-            typing = true
-        } else {
-            pendingEdit = words
-        }
+        if outbox.loadDraft(words) { typing = true } else { pendingEdit = words }
     }
 
     private func loadBrief(_ request: BriefRequest = .fetch) async {
