@@ -3062,6 +3062,11 @@ enum Effect {
     InspectReviewPost(review_post::Inspecting),
     CancelInspectReviewPost(ReviewPostId),
     PostReviewComments(review_post::Submitting),
+    SetReviewHidden {
+        on: Machine,
+        page: GitHubPullPage,
+        hidden: bool,
+    },
     UnwatchReview {
         on: Machine,
         page: GitHubPullPage,
@@ -4656,6 +4661,67 @@ impl Runner {
                         app.apply_at(submitting.into_refused(busy.to_string()), now);
                     }
                 }
+            }
+            Effect::SetReviewHidden { on, page, hidden } => {
+                let verb = if hidden { "hide" } else { "show" };
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("{verb}: {why}"), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("{verb}: {busy}"), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                let kind = if hidden {
+                    ActionKind::HideReview
+                } else {
+                    ActionKind::UnhideReview
+                };
+                self.keep_change(slot.run(move || {
+                    let result = caught(kind, || {
+                        Luned::at(&luned, &on, reach::ANSWER)?.set_review_hidden(&page, hidden)
+                    });
+                    let target = format!("{}#{}", page.repository(), page.number().get());
+                    match result {
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::Changed) => {
+                            let message = if hidden {
+                                format!("hid {target} (still watching)")
+                            } else {
+                                format!("showing {target}")
+                            };
+                            let note =
+                                Said::new(message).expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::Unchanged) => {
+                            let message = if hidden {
+                                format!("{target} is already hidden")
+                            } else {
+                                format!("{target} is already visible")
+                            };
+                            let note =
+                                Said::new(message).expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Ok(lune_domain::review_watch::SetHiddenOutcome::NotWatched) => {
+                            let note = Said::new(format!("{target} is not being watched"))
+                                .expect("set review hidden notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note = Said::new(format!("{verb} {target}: {why}"))
+                                .expect("set review hidden error notice is non-empty");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }));
             }
             Effect::UnwatchReview { on, page } => {
                 let luned = match self.luned() {
@@ -6599,6 +6665,10 @@ impl App {
             Effect::PostReviewComments(submitting) => {
                 self.apply_at(submitting.into_refused(why), now);
             }
+            Effect::SetReviewHidden { hidden, .. } => {
+                let verb = if hidden { "hide" } else { "show" };
+                self.notice_at(Level::Error, format!("{verb}: {why}"), now);
+            }
             Effect::UnwatchReview { .. } => {
                 self.notice_at(Level::Error, format!("unwatch: {why}"), now);
             }
@@ -7606,7 +7676,11 @@ impl App {
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_launch_warnings(launch_warnings);
                 changed |= self.hear_orchestrator_ends(now.system);
-                reviewed_worktrees.extend(self.check_watched_review_transitions());
+                let (ready_worktrees, any_ready_review) = self.check_watched_review_transitions();
+                reviewed_worktrees.extend(ready_worktrees);
+                if any_ready_review && self.sidebar.showing() == Showing::Reviews {
+                    self.ask_reviews(now.steady, true);
+                }
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
                     let mut refetch_ports = None;
@@ -12056,6 +12130,9 @@ impl App {
             Asked::PostReviewComments { on, page, dir } => {
                 self.open_review_post(on, page, dir, wall);
             }
+            Asked::SetReviewHidden { on, page, hidden } => {
+                self.queue_effect(Effect::SetReviewHidden { on, page, hidden });
+            }
             Asked::UnwatchReview { on, page } => {
                 self.queue_effect(Effect::UnwatchReview { on, page });
             }
@@ -12314,18 +12391,21 @@ impl App {
         reviewed
     }
 
-    fn check_watched_review_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
+    fn check_watched_review_transitions(&mut self) -> (Vec<(Machine, WorktreeId)>, bool) {
         let mut current = WatchedReviewStates::new();
         let mut newly_ready = Vec::new();
+        let mut any_newly_ready = false;
         for (machine, worktree_id, row) in self.sidebar.watched_reviews_ready() {
             let Some((head, step)) = row.ready_step() else {
                 continue;
             };
             let key = (machine.clone(), row.pr.url().to_owned());
             let next = (head.clone(), step);
-            if let Some(previous) = self.watched_review_ready.as_ref()
+            if !row.hidden
+                && let Some(previous) = self.watched_review_ready.as_ref()
                 && previous.get(&key) != Some(&next)
             {
+                any_newly_ready = true;
                 let notice = next.1.notice_text(&row.pr);
                 self.sidebar.notify(Level::Info, notice.clone());
                 self.desktop.tell(Told::flow(
@@ -12340,7 +12420,7 @@ impl App {
             current.insert(key, next);
         }
         self.watched_review_ready = Some(current);
-        newly_ready
+        (newly_ready, any_newly_ready)
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
@@ -22134,6 +22214,7 @@ mod tests {
                     last_reviewed_head: head.clone(),
                     state: WatchedReviewState::Quiet.into(),
                     ready_step: None,
+                    hidden: false,
                 }],
                 ..remote::Host::default()
             })),
@@ -32347,6 +32428,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                             },
                         )),
                     }),
+                    hidden: false,
                 }],
             ))),
             now,
@@ -32368,6 +32450,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                         head_sha: sha_b.clone(),
                         kind: Some(luned::api::watched_review_step::Kind::Ack(())),
                     }),
+                    hidden: false,
                 }],
             ))),
             now,
@@ -32465,6 +32548,92 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             other => panic!("expected PostAck, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn manual_unhide_of_ready_review_does_not_re_notify_while_new_cycle_does() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let pr_url = "https://github.com/cashubtc/cdk/pull/2736";
+
+        app.sidebar.show_section(Showing::Reviews, now.system);
+
+        let make_host = |seq: u64, watched: Vec<luned::api::WatchedReview>| luned::api::Host {
+            version: Some(luned::api::Version { pid: 1, seq }),
+            watched_reviews: watched,
+            ..luned::api::Host::default()
+        };
+        let ready_row = |head: &str, hidden: bool| luned::api::WatchedReview {
+            pr_url: pr_url.to_owned(),
+            last_reviewed_head: head.to_owned(),
+            worktree_dir: None,
+            state: luned::api::WatchedReviewState::Ready.into(),
+            ready_step: Some(luned::api::WatchedReviewStep {
+                head_sha: head.to_owned(),
+                kind: Some(luned::api::watched_review_step::Kind::Ack(())),
+            }),
+            hidden,
+        };
+
+        app.handle_at(Event::Daemon(Ok(make_host(1, Vec::new()))), now);
+        app.take_effects();
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(2, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
+        app.reviews_listing.in_flight = false;
+
+        app.sidebar.notify(
+            Level::Info,
+            "hid cashubtc/cdk#2736 (still watching)".to_owned(),
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(3, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.sidebar
+            .notify(Level::Info, "showing cashubtc/cdk#2736".to_owned());
+        app.handle_at(
+            Event::Daemon(Ok(make_host(4, vec![ready_row(&sha_a, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("showing cashubtc/cdk#2736")
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(5, vec![ready_row(&sha_a, true)]))),
+            now,
+        );
+        app.handle_at(
+            Event::Daemon(Ok(make_host(6, vec![ready_row(&sha_b, false)]))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListReviews(_)))
+        );
     }
 
     const ON_A_REVIEW_PR: &str = "https://github.com/lorenzolfm/lune/pull/42";

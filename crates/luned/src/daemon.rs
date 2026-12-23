@@ -78,13 +78,13 @@ use crate::api::{
     RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
     SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest, SetFlowHoldResponse,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest,
-    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
-    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest,
-    UpdateAskViewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse,
+    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
+    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -2033,6 +2033,39 @@ impl Daemon for Host {
         })
         .await??;
         Ok(Response::new(UnwatchReviewResponse { removed }))
+    }
+
+    async fn set_review_hidden(
+        &self,
+        request: Request<SetReviewHiddenRequest>,
+    ) -> Result<Response<SetReviewHiddenResponse>, Status> {
+        let SetReviewHiddenRequest { on, url, hidden } = request.into_inner();
+        let pr = lune_protocol::github::GitHubPullPage::parse(&url)
+            .map_err(|why| InvalidRequest::new(format!("url: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .set_review_hidden(SetReviewHiddenRequest {
+                    on: None,
+                    url,
+                    hidden,
+                })
+                .await;
+        }
+        let review_watch = self.review_watch.clone();
+        let outcome = blocking(
+            move || -> Result<lune_domain::review_watch::SetHiddenOutcome, DaemonError> {
+                review_watch::ask(&review_watch, |answer| review_watch::Command::SetHidden {
+                    pr,
+                    hidden,
+                    answer,
+                })
+                .map_err(|why| PreconditionFailed::new(why).into())
+            },
+        )
+        .await??;
+        Ok(Response::new(SetReviewHiddenResponse {
+            outcome: outcome.to_api().into(),
+        }))
     }
 
     async fn start_orchestrator(

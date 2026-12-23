@@ -411,7 +411,9 @@ actions! {
     ReviewActOnFindings,
     ReviewFileFollowUp,
     PostReviewComments,
+    HideReview,
     UnwatchReview,
+    ToggleHiddenReviews,
     Ask,
     FileIssue,
     IssueFromLink,
@@ -986,11 +988,25 @@ impl Action {
                 "Post comments",
                 &["pr", "pull", "github", "submit", "drafts"],
             ),
+            Action::HideReview => sub(
+                Domain::Review,
+                'H',
+                "Hide",
+                &[
+                    "unhide", "show", "snooze", "mute", "watch", "pr", "pull", "review",
+                ],
+            ),
             Action::UnwatchReview => sub(
                 Domain::Review,
                 'u',
                 "Unwatch",
                 &["stop", "watch", "pr", "pull", "review"],
+            ),
+            Action::ToggleHiddenReviews => sub(
+                Domain::Review,
+                'v',
+                "Show hidden reviews",
+                &["filter", "toggle", "pr", "pull", "watched"],
             ),
             Action::Ask => leaf(Domain::Ask, "Ask", &["question", "chat"]),
             Action::FileIssue => sub(

@@ -74,6 +74,7 @@ service Daemon {
   rpc PostReviewComments(PostReviewCommentsRequest) returns (stream PostReviewCommentsResponse);
   rpc WatchReview(WatchReviewRequest) returns (google.protobuf.Empty);
   rpc UnwatchReview(UnwatchReviewRequest) returns (UnwatchReviewResponse);
+  rpc SetReviewHidden(SetReviewHiddenRequest) returns (SetReviewHiddenResponse);
   rpc StartOrchestrator(StartOrchestratorRequest) returns (StartOrchestratorResponse);
   rpc StopOrchestrator(StopOrchestratorRequest) returns (StopOrchestratorResponse);
   rpc ListOrchestrators(ListOrchestratorsRequest) returns (ListOrchestratorsResponse);
@@ -2435,6 +2436,7 @@ message WatchedReview {
   optional string worktree_dir = 3;
   WatchedReviewState state = 4;
   optional WatchedReviewStep ready_step = 5;
+  bool hidden = 6;
 }
 
 message WatchReviewRequest {
@@ -2451,6 +2453,23 @@ message UnwatchReviewRequest {
 
 message UnwatchReviewResponse {
   bool removed = 1;
+}
+
+message SetReviewHiddenRequest {
+  On on = 1;
+  string url = 2;
+  bool hidden = 3;
+}
+
+enum SetReviewHiddenOutcome {
+  SET_REVIEW_HIDDEN_OUTCOME_UNSPECIFIED = 0;
+  SET_REVIEW_HIDDEN_OUTCOME_CHANGED = 1;
+  SET_REVIEW_HIDDEN_OUTCOME_UNCHANGED = 2;
+  SET_REVIEW_HIDDEN_OUTCOME_NOT_WATCHED = 3;
+}
+
+message SetReviewHiddenResponse {
+  SetReviewHiddenOutcome outcome = 1;
 }
 
 enum TerminalRole {

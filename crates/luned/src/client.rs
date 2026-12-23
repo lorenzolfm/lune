@@ -1061,6 +1061,17 @@ impl Shared {
         .await
     }
 
+    pub async fn set_review_hidden(
+        &self,
+        answer: Answer,
+        request: api::SetReviewHiddenRequest,
+    ) -> Result<api::SetReviewHiddenResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.set_review_hidden(request).await
+        })
+        .await
+    }
+
     pub async fn read_review_findings(
         &self,
         answer: Answer,
@@ -3013,6 +3024,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::UnwatchReviewRequest>,
         ) -> Result<GrpcResponse<api::UnwatchReviewResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn set_review_hidden(
+            &self,
+            _: GrpcRequest<api::SetReviewHiddenRequest>,
+        ) -> Result<GrpcResponse<api::SetReviewHiddenResponse>, Status> {
             Err(unserved())
         }
 
