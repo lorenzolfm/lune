@@ -127,9 +127,7 @@ struct FlowHoldTests {
                 == "Pause feat before landing until released.")
     }
 
-    @Test func confirmReleaseHoldReportsStaleFlowFailureWithNeutralUpdateTitle() async throws {
-        #expect(FlowControlFeedback.updateFailureTitle == "Couldn’t update flow")
-
+    @Test func confirmingReleaseOfAFlowThatIsGoneReportsTheChangeOnce() async throws {
         let heldFlow = flow(
             state: .held(noticeDismissed: false),
             detail: "wait for release window",
@@ -144,13 +142,11 @@ struct FlowHoldTests {
             terminal: nil
         )
         let target = FlowControlTarget(entry: entry)
-        var failure: ActionFailure?
+        var failures: [String] = []
         let feedback = FlowControlFeedback(
             announcements: AnnouncementBus(),
             onSensory: { _ in },
-            onFailure: {
-                failure = ActionFailure(FlowControlFeedback.updateFailureTitle, detail: $0)
-            }
+            onFailure: { failures.append($0) }
         )
 
         try await withLuned(
@@ -163,16 +159,13 @@ struct FlowHoldTests {
 
             coordinator.confirmReleaseHold(of: target, in: luned, feedback: feedback)
             #expect(coordinator.pendingReleaseHold == nil)
+            #expect(coordinator.isBusy(target.seat))
 
-            for _ in 0..<200 where failure == nil || coordinator.isBusy(target.seat) {
+            for _ in 0..<200 where coordinator.isBusy(target.seat) {
                 try? await Task.sleep(for: .milliseconds(5))
             }
 
-            #expect(
-                failure
-                    == ActionFailure(
-                        "Couldn’t update flow",
-                        detail: "The flow changed. Check its current state and try again."))
+            #expect(failures == ["The flow changed. Check its current state and try again."])
             #expect(!coordinator.isBusy(target.seat))
         }
     }
