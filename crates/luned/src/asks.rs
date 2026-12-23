@@ -105,9 +105,8 @@ pub const ALLOWED_COMMANDS: [&str; 11] = [
     "git worktree list",
 ];
 
-pub const TAILNET_ALLOWED_COMMANDS: [&str; 8] = [
+pub const TAILNET_ALLOWED_COMMANDS: [&str; 7] = [
     "lune agents",
-    "lune prune",
     "zoxide query",
     "gh issue view",
     "gh issue list",
@@ -177,7 +176,7 @@ pub const TALK_ALLOWED_COMMANDS: [&str; 25] = [
     "df",
 ];
 
-pub const TAILNET_TALK_ALLOWED_COMMANDS: [&str; 20] = [
+pub const TAILNET_TALK_ALLOWED_COMMANDS: [&str; 19] = [
     "lune journal",
     "lune flow list",
     "lune flow status",
@@ -187,7 +186,6 @@ pub const TAILNET_TALK_ALLOWED_COMMANDS: [&str; 20] = [
     "lune flow takeover",
     "lune flow start",
     "lune agents",
-    "lune prune",
     "gh pr list",
     "gh pr view",
     "gh pr checks",
@@ -206,8 +204,9 @@ pub const TALK_SYSTEM: &str = "You are lune's Talk: one lasting conversation wit
     pipes, no && and no ;. Report outcomes faithfully.";
 
 pub const TAILNET_TALK_SYSTEM: &str = "The user sent this turn from a remote tailnet device. lune \
-    start and lune ask are denied on it: when they ask for either, say it has to be run on this \
-    machine.";
+    start, lune ask, and lune prune are denied on it: when they ask for lune prune, tell them to \
+    use the dedicated prune flow or run it on this machine; when they ask for lune start or lune \
+    ask, say it has to be run on this machine.";
 
 pub const SKILL: &str = include_str!("../../../skills/lune/SKILL.md");
 
@@ -226,14 +225,14 @@ pub const SYSTEM: &str = "You run in lune's ask box. The user typed what they wa
 pub const TAILNET_SYSTEM: &str = "You run in lune's ask box for a remote tailnet device. The user \
     typed what they want on their phone, and reads what you say in a small box: write plain text \
     with no markdown, no headings, no tables and no code fences, and keep it short. Do what they \
-    ask with the allowed read-only and prune commands below, and end with a line or two on what \
-    you did, and where. Run one command in each call to Bash, with nothing around it: no $(…), no \
-    pipes, no && and no ;. Only these run: lune agents and prune, zoxide query, gh issue view and \
-    list, gh pr view and list, and git worktree list. Any other command (including lune start, \
-    luned worktree, and git worktree add) is denied over the tailnet. You cannot wait for the \
-    user in the middle of a turn: to ask them anything, as the skill has you ask before a prune, \
-    or which of two things they meant, end your turn with the question. Their answer comes as the \
-    next message. So a prune takes --yes only in the turn after the one that said its plan.";
+    ask with the allowed read-only commands below, and end with a line or two on what you did, \
+    and where. Run one command in each call to Bash, with nothing around it: no $(…), no pipes, \
+    no && and no ;. Only these run: lune agents, zoxide query, gh issue view and list, gh pr \
+    view and list, and git worktree list. Any other command (including lune start, lune prune, \
+    luned worktree, and git worktree add) is denied over the tailnet; if they ask to prune \
+    worktrees, tell them to use the dedicated prune flow or run it on this machine. You cannot \
+    wait for the user in the middle of a turn: to ask them anything, such as which of two things \
+    they meant, end your turn with the question. Their answer comes as the next message.";
 
 const GATE: &str = include_str!("pi/gate.ts");
 
@@ -365,9 +364,10 @@ const _: () = assert!(
 const _: () = assert!(
     !commands_permit(&TAILNET_ALLOWED_COMMANDS, "lune start")
         && !commands_permit(&TAILNET_ALLOWED_COMMANDS, "lune ask")
+        && !commands_permit(&TAILNET_ALLOWED_COMMANDS, "lune prune")
         && !commands_permit(&TAILNET_ALLOWED_COMMANDS, "luned worktree")
         && !commands_permit(&TAILNET_ALLOWED_COMMANDS, "git worktree add"),
-    "tailnet ask box excludes commands that add projects, create worktrees, or open shells"
+    "tailnet ask box excludes commands that add projects, create or prune worktrees, or open shells"
 );
 const _: () = assert!(
     all_commands_valid(&TAILNET_TALK_ALLOWED_COMMANDS),
@@ -375,8 +375,9 @@ const _: () = assert!(
 );
 const _: () = assert!(
     !commands_permit(&TAILNET_TALK_ALLOWED_COMMANDS, "lune start")
-        && !commands_permit(&TAILNET_TALK_ALLOWED_COMMANDS, "lune ask"),
-    "tailnet talk excludes commands that add projects, open shells, or hand work to another agent"
+        && !commands_permit(&TAILNET_TALK_ALLOWED_COMMANDS, "lune ask")
+        && !commands_permit(&TAILNET_TALK_ALLOWED_COMMANDS, "lune prune"),
+    "tailnet talk excludes commands that add projects, prune worktrees, open shells, or hand work to another agent"
 );
 const _: () = assert!(
     !has_nul(TAILNET_TALK_SYSTEM.as_bytes()),
@@ -3698,6 +3699,7 @@ console.log(JSON.stringify({ entries, results }));
     fn tailnet_ask_omits_shell_and_project_commands_and_strips_highlighted() {
         let tailnet_tools = claude_allowed_tools(AskScope::Tailnet);
         assert!(!tailnet_tools.iter().any(|tool| tool.contains("lune start")));
+        assert!(!tailnet_tools.iter().any(|tool| tool.contains("lune prune")));
         assert!(
             !tailnet_tools
                 .iter()
@@ -3740,6 +3742,7 @@ console.log(JSON.stringify({ entries, results }));
         assert!(
             !allowed_args.iter().any(|arg| {
                 arg.contains("lune start")
+                    || arg.contains("lune prune")
                     || arg.contains("luned worktree")
                     || arg.contains("git worktree add")
             }),
@@ -3801,6 +3804,7 @@ console.log(JSON.stringify({ entries, results }));
         let tailnet_gate = gate(AskScope::Tailnet).unwrap();
         let script = std::fs::read_to_string(tailnet_gate.path()).unwrap();
         assert!(!script.contains("lune start"), "{script}");
+        assert!(!script.contains("lune prune"), "{script}");
         assert!(!script.contains("luned worktree"), "{script}");
         assert!(!script.contains("git worktree add"), "{script}");
         assert!(script.contains("lune agents"), "{script}");
@@ -3827,6 +3831,8 @@ console.log(JSON.stringify(results));
             {"toolName": "bash", "input": {"command": "lune agents"}},
             {"toolName": "bash", "input": {"command": "git worktree list"}},
             {"toolName": "bash", "input": {"command": "lune start #42"}},
+            {"toolName": "bash", "input": {"command": "lune prune /tmp/unregistered"}},
+            {"toolName": "bash", "input": {"command": "lune prune /tmp/unregistered --yes deadbeef"}},
             {"toolName": "bash", "input": {"command": "luned worktree /tmp/evil"}},
             {"toolName": "bash", "input": {"command": "git worktree add /tmp/evil"}},
         ]);
@@ -5025,10 +5031,21 @@ console.log(JSON.stringify(results));
         };
         assert_eq!(model_of(&fresh_args), MODEL.as_str());
         assert_eq!(model_of(&tailnet_args), "opus");
+        let tailnet_talk_tools = claude_talk_allowed_tools(TalkTools::Interactive(*scope));
+        assert!(
+            !tailnet_talk_tools
+                .iter()
+                .any(|tool| tool.contains("lune prune")),
+            "{tailnet_talk_tools:?}"
+        );
         for allowed in ["Bash(lune journal:*)", "Bash(lune flow resume:*)"] {
             assert!(tailnet_args.iter().any(|arg| arg == allowed), "{allowed}");
         }
-        for forbidden in ["Bash(lune start:*)", "Bash(lune ask:*)"] {
+        for forbidden in [
+            "Bash(lune start:*)",
+            "Bash(lune ask:*)",
+            "Bash(lune prune:*)",
+        ] {
             assert!(
                 !tailnet_args.iter().any(|arg| arg == forbidden),
                 "a Talk turn from the tailnet must not grant {forbidden}"
