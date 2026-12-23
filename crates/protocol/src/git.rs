@@ -1,7 +1,6 @@
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::fmt;
 
+use crate::github::{ByDir, Parsed};
 use crate::said::Said;
 use crate::v1;
 
@@ -359,58 +358,21 @@ impl Changes {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ParsedGitStatuses<'a> {
-    pub by_dir: HashMap<&'a str, GitStatus>,
-    pub dropped_invalid: usize,
-    pub dropped_duplicate: usize,
-    pub truncated: usize,
-}
+impl ByDir for GitStatus {
+    type Api = v1::GitStatus;
+    const NAME: &'static str = "git statuses";
+    const MAX: usize = GIT_STATUSES_MAX;
 
-impl<'a> ParsedGitStatuses<'a> {
-    #[must_use]
-    pub fn of_api(statuses: &'a [v1::GitStatus]) -> Self {
-        let mut parsed = Self {
-            truncated: statuses.len().saturating_sub(GIT_STATUSES_MAX),
-            ..Self::default()
-        };
-        for status in statuses.iter().take(GIT_STATUSES_MAX) {
-            if status.dir.is_empty() {
-                parsed.dropped_invalid += 1;
-                continue;
-            }
-            let Some(read) = GitStatus::of_api(status) else {
-                parsed.dropped_invalid += 1;
-                continue;
-            };
-            match parsed.by_dir.entry(status.dir.as_str()) {
-                Entry::Vacant(slot) => {
-                    slot.insert(read);
-                }
-                Entry::Occupied(_) => parsed.dropped_duplicate += 1,
-            }
-        }
-        parsed
+    fn dir(api: &v1::GitStatus) -> &str {
+        &api.dir
     }
 
-    #[must_use]
-    pub fn anomalies(&self) -> Option<String> {
-        let mut notes = Vec::new();
-        if self.dropped_invalid > 0 {
-            notes.push(format!("{} unreadable", self.dropped_invalid));
-        }
-        if self.dropped_duplicate > 0 {
-            notes.push(format!("{} duplicate", self.dropped_duplicate));
-        }
-        if self.truncated > 0 {
-            notes.push(format!(
-                "{} past the {GIT_STATUSES_MAX} limit",
-                self.truncated
-            ));
-        }
-        (!notes.is_empty()).then(|| format!("git statuses dropped: {}", notes.join(", ")))
+    fn read(api: &v1::GitStatus) -> Option<Self> {
+        GitStatus::of_api(api)
     }
 }
+
+pub type ParsedGitStatuses<'a> = Parsed<'a, GitStatus>;
 
 #[cfg(test)]
 mod tests {
