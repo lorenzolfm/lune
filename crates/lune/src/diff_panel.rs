@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::ErrorKind;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -3519,9 +3520,9 @@ fn evict_watched_paths(
     watcher: &mut notify::RecommendedWatcher,
     roots: &[PathBuf],
     seen: &mut HashSet<PathBuf>,
-) {
+) -> bool {
     if roots.is_empty() || seen.is_empty() {
-        return;
+        return false;
     }
     let evicted: Vec<PathBuf> = seen
         .iter()
@@ -3529,7 +3530,7 @@ fn evict_watched_paths(
         .cloned()
         .collect();
     if evicted.is_empty() {
-        return;
+        return false;
     }
     for path in &evicted {
         seen.remove(path);
@@ -3541,6 +3542,7 @@ fn evict_watched_paths(
     if let Err(error) = paths.commit() {
         log::say(&format!("diff panel unwatch commit failed: {error}"));
     }
+    true
 }
 
 fn collect_watch_directories(
@@ -3560,15 +3562,18 @@ fn collect_watch_directories(
         if stopped.load(Ordering::Acquire) {
             return Vec::new();
         }
-        if seen.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
+        if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
             break;
         }
         if !is_real_directory(start) {
             continue;
         }
         let path = start.to_path_buf();
-        if seen.contains(&path) || !planned.insert(path.clone()) {
+        if !planned.insert(path.clone()) {
             continue;
+        }
+        if !seen.contains(&path) {
+            pending.push(path.clone());
         }
         queue.push_back(path);
     }
@@ -3579,11 +3584,10 @@ fn collect_watch_directories(
         if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
             break;
         }
-        pending.push(directory.clone());
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) => {
-                if !logged_error {
+                if !logged_error && error.kind() != ErrorKind::NotFound {
                     log::say(&format!(
                         "diff panel read_dir failed for {}: {error}",
                         directory.display()
@@ -3602,7 +3606,7 @@ fn collect_watch_directories(
                 break;
             }
             entries_scanned += 1;
-            if seen.len() + pending.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
+            if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
                 break;
             }
             let entry = match entry {
@@ -3629,11 +3633,11 @@ fn collect_watch_directories(
                 continue;
             }
             let child = entry.path();
-            if should_skip_directory(&child)
-                || seen.contains(&child)
-                || !planned.insert(child.clone())
-            {
+            if should_skip_directory(&child) || !planned.insert(child.clone()) {
                 continue;
+            }
+            if !seen.contains(&child) {
+                pending.push(child.clone());
             }
             queue.push_back(child);
         }
@@ -3654,15 +3658,16 @@ fn watch_trees(
     starts: &[&Path],
     seen: &mut HashSet<PathBuf>,
     stopped: &AtomicBool,
-) {
+) -> bool {
     assert!(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "watch table enters watch_trees within WATCH_DIRECTORIES_MAX"
     );
     let pending = collect_watch_directories(starts, seen, stopped);
     if pending.is_empty() || stopped.load(Ordering::Acquire) {
-        return;
+        return false;
     }
+    let watched_before = seen.len();
     let mut logged_error = false;
     let mut paths = watcher.paths_mut();
     for directory in pending {
@@ -3688,15 +3693,42 @@ fn watch_trees(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "diff panel watches stay within WATCH_DIRECTORIES_MAX"
     );
+    seen.len() > watched_before
 }
 
-fn watch_tree(
+fn watch_unwatched(
     watcher: &mut notify::RecommendedWatcher,
-    start: &Path,
+    root: &Path,
     seen: &mut HashSet<PathBuf>,
     stopped: &AtomicBool,
 ) {
-    watch_trees(watcher, &[start], seen, stopped);
+    while watch_trees(watcher, &[root], seen, stopped) {}
+}
+
+fn follow_directories(
+    watcher: &mut notify::RecommendedWatcher,
+    root: &Path,
+    removed_paths: Vec<PathBuf>,
+    created_directories: &[PathBuf],
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) {
+    let mut evict_roots = removed_paths;
+    for directory in created_directories {
+        if seen.contains(directory) {
+            evict_roots.push(directory.clone());
+        }
+    }
+    let evicted = evict_watched_paths(watcher, &evict_roots, seen);
+    let starts: Vec<&Path> = created_directories
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|directory| !should_skip_directory(directory))
+        .collect();
+    let added = watch_trees(watcher, &starts, seen, stopped);
+    if evicted || added {
+        watch_unwatched(watcher, root, seen, stopped);
+    }
 }
 
 fn record_watch_event(
@@ -3728,7 +3760,7 @@ fn run_watch(
     receiver: &mpsc::Receiver<WatchMessage>,
 ) {
     let mut seen = HashSet::new();
-    watch_tree(&mut watcher, root, &mut seen, stopped);
+    watch_unwatched(&mut watcher, root, &mut seen, stopped);
     while !stopped.load(Ordering::Acquire) {
         assert!(
             seen.len() <= WATCH_DIRECTORIES_MAX,
@@ -3765,19 +3797,14 @@ fn run_watch(
             created_directories.len() <= WATCH_QUEUE_MAX,
             "batched watch directories stay within WATCH_QUEUE_MAX"
         );
-        let mut evict_roots = removed_paths;
-        for directory in &created_directories {
-            if seen.contains(directory) {
-                evict_roots.push(directory.clone());
-            }
-        }
-        evict_watched_paths(&mut watcher, &evict_roots, &mut seen);
-        let starts: Vec<&Path> = created_directories
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|directory| !should_skip_directory(directory))
-            .collect();
-        watch_trees(&mut watcher, &starts, &mut seen, stopped);
+        follow_directories(
+            &mut watcher,
+            root,
+            removed_paths,
+            &created_directories,
+            &mut seen,
+            stopped,
+        );
         if stopped.load(Ordering::Acquire) {
             break;
         }
@@ -4134,7 +4161,7 @@ index 3333333..5555555 100644
 
     #[cfg(unix)]
     #[test]
-    fn watch_tree_ignores_directory_symlinks() {
+    fn watch_unwatched_ignores_directory_symlinks() {
         use std::os::unix::fs::symlink;
 
         let root = tempfile::tempdir().unwrap();
@@ -4150,17 +4177,20 @@ index 3333333..5555555 100644
         let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
-        watch_tree(&mut watcher, &linked, &mut seen, &running);
-        assert!(seen.is_empty(), "watch_tree never watches a symlink root");
-
-        let cancelled = AtomicBool::new(true);
-        watch_tree(&mut watcher, root.path(), &mut seen, &cancelled);
+        watch_unwatched(&mut watcher, &linked, &mut seen, &running);
         assert!(
             seen.is_empty(),
-            "watch_tree aborts immediately when stop flag is already set"
+            "watch_unwatched never watches a symlink root"
         );
 
-        watch_tree(&mut watcher, root.path(), &mut seen, &running);
+        let cancelled = AtomicBool::new(true);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &cancelled);
+        assert!(
+            seen.is_empty(),
+            "watch_unwatched aborts immediately when stop flag is already set"
+        );
+
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
         assert!(seen.contains(root.path()));
         assert!(seen.contains(&real_dir));
         assert!(!seen.contains(&linked));
@@ -4178,7 +4208,7 @@ index 3333333..5555555 100644
         let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
-        watch_tree(&mut watcher, root.path(), &mut seen, &running);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
         assert!(seen.contains(&removed_dir));
         assert!(seen.contains(&nested_dir));
         assert!(seen.contains(&sibling_dir));
@@ -4190,9 +4220,61 @@ index 3333333..5555555 100644
         assert!(seen.contains(&sibling_dir));
 
         fs::create_dir_all(&nested_dir).unwrap();
-        watch_tree(&mut watcher, &removed_dir, &mut seen, &running);
+        watch_unwatched(&mut watcher, &removed_dir, &mut seen, &running);
         assert!(seen.contains(&removed_dir));
         assert!(seen.contains(&nested_dir));
+    }
+
+    #[test]
+    fn a_directory_recreated_before_its_removal_is_handled_stays_watched() {
+        let root = tempfile::tempdir().unwrap();
+        let recreated = root.path().join("module");
+        let nested = recreated.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut seen = HashSet::new();
+        let running = AtomicBool::new(false);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
+        assert!(seen.contains(&nested));
+
+        fs::remove_dir_all(&recreated).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        follow_directories(
+            &mut watcher,
+            root.path(),
+            vec![recreated.clone()],
+            &[],
+            &mut seen,
+            &running,
+        );
+        assert!(seen.contains(root.path()));
+        assert!(seen.contains(&recreated));
+        assert!(seen.contains(&nested));
+    }
+
+    #[test]
+    fn a_directory_whose_creation_went_unheard_is_watched_with_the_next_one() {
+        let root = tempfile::tempdir().unwrap();
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut seen = HashSet::new();
+        let running = AtomicBool::new(false);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
+
+        let unheard = root.path().join("unheard");
+        let heard = root.path().join("heard");
+        fs::create_dir(&unheard).unwrap();
+        fs::create_dir(&heard).unwrap();
+        follow_directories(
+            &mut watcher,
+            root.path(),
+            Vec::new(),
+            std::slice::from_ref(&heard),
+            &mut seen,
+            &running,
+        );
+        assert!(seen.contains(&heard));
+        assert!(seen.contains(&unheard));
     }
 
     #[test]
