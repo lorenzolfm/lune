@@ -23,20 +23,12 @@ struct WorkReachability: Equatable {
         reach?.away
     }
 
-    func shouldAutoLoad(hasListing: Bool, hasFailure: Bool) -> Bool {
-        isReached && (!hasListing || hasFailure)
-    }
-
     func visibleError(_ failure: String?) -> String? {
         guard away == nil else { return nil }
         return failure
     }
 
     func canTackle(selectedCount: Int) -> Bool {
-        Self.canTackle(selectedCount: selectedCount, isReached: isReached)
-    }
-
-    static func canTackle(selectedCount: Int, isReached: Bool) -> Bool {
         precondition(selectedCount >= 0, "selected count must be non-negative")
         return isReached && selectedCount > 0
     }

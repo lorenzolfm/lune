@@ -7,17 +7,8 @@ struct WorkView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @State private var listing: Listing?
-    @State private var request = Request.idle
+    @State private var request = WorkRequest.due
     @State private var tackling: Marked?
-
-    private enum Request {
-        case idle
-        case loading
-        case failed(String)
-
-        var isLoading: Bool { if case .loading = self { true } else { false } }
-        var failure: String? { if case .failed(let why) = self { why } else { nil } }
-    }
 
     private var hostReachability: WorkReachability {
         WorkReachability(machine: machine, in: luned.machineReaches)
@@ -69,7 +60,7 @@ struct WorkView: View {
                     let selectedCount = listing?.selectedCount ?? 0
                     TackleBar(
                         selectedCount: selectedCount,
-                        isHostReached: hostReachability.isReached
+                        isEnabled: hostReachability.canTackle(selectedCount: selectedCount)
                     ) {
                         guard hostReachability.canTackle(selectedCount: selectedCount),
                             let marked = listing?.marked
@@ -95,18 +86,19 @@ struct WorkView: View {
             )
             .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle)
             .refreshable {
-                await luned.refresh()
                 if hostReachability.isReached {
-                    await load()
+                    await reload()
+                } else {
+                    request = .due
+                    await luned.refresh()
                 }
             }
-            .task(id: hostReachability.isReached) {
-                if hostReachability.shouldAutoLoad(
-                    hasListing: listing != nil,
-                    hasFailure: request.failure != nil
-                ) {
-                    await load()
+            .task(id: hostReachability.isReached) { [isReached = hostReachability.isReached] in
+                guard isReached else {
+                    request = request.disconnected
+                    return
                 }
+                if request.needsLoad { await load() }
             }
     }
 
@@ -115,7 +107,7 @@ struct WorkView: View {
         MoonList {
             if let failed = visibleError {
                 Section {
-                    ErrorNotice(failed, retry: { Task { await load() } })
+                    ErrorNotice(failed, retry: { Task { await reload() } })
                 }
             }
             if let current = listing {
@@ -142,7 +134,7 @@ struct WorkView: View {
                         )
                     }
                 }
-            } else if case .loading = request {
+            } else if request.isLoading {
                 LabeledProgressView("Loading issues and pull requests")
             }
         }
@@ -243,23 +235,23 @@ struct WorkView: View {
         }
     }
 
+    private func reload() async {
+        guard !request.isLoading else { return }
+        await load()
+    }
+
     private func load() async {
-        if case .loading = request { return }
-        request = .loading
+        let attempt = UUID()
+        request = .loading(attempt)
         do {
             let listed = try await luned.work(on: machine, project: project.tag.id)
-            guard !Task.isCancelled else {
-                request = .idle
-                return
-            }
+            guard request.awaits(attempt) else { return }
             listing = Listing(listed, keeping: listing)
-            request = .idle
+            request = .settled
         } catch {
-            guard !Task.isCancelled, !(error is CancellationError) else {
-                request = .idle
-                return
-            }
-            request = .failed(reason(error))
+            guard request.awaits(attempt) else { return }
+            let cancelled = Task.isCancelled || error is CancellationError
+            request = cancelled ? .due : .failed(reason(error))
         }
     }
 }
@@ -281,13 +273,13 @@ extension View {
 
 private struct TackleBar: View {
     let selectedCount: Int
-    let isHostReached: Bool
+    let isEnabled: Bool
     let action: () -> Void
 
-    init(selectedCount: Int, isHostReached: Bool, action: @escaping () -> Void) {
+    init(selectedCount: Int, isEnabled: Bool, action: @escaping () -> Void) {
         precondition(selectedCount >= 0, "selected count must be non-negative")
         self.selectedCount = selectedCount
-        self.isHostReached = isHostReached
+        self.isEnabled = isEnabled
         self.action = action
     }
 
@@ -300,12 +292,7 @@ private struct TackleBar: View {
                     .touchTarget()
             }
             .prominentAction()
-            .disabled(
-                !WorkReachability.canTackle(
-                    selectedCount: selectedCount,
-                    isReached: isHostReached
-                )
-            )
+            .disabled(!isEnabled)
             .padding()
         }
         .background(Palette.surface)

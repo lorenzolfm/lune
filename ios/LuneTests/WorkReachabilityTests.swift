@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import Testing
 
@@ -11,27 +12,41 @@ struct WorkReachabilityTests {
         WorkReachability(reach: MachineReach(name: "mac", via: "mac", reached: reached))
     }
 
-    @Test func autoLoadGatesOfflineStatesAndTriggersOnReconnect() {
-        let missing = WorkReachability(machine: "mac", in: [])
-        let reached = WorkReachability(
-            machine: "mac",
-            in: [MachineReach(name: "mac", via: "mac", reached: .reached)]
-        )
+    @Test func looksUpTheNamedHost() {
+        let machines = [
+            MachineReach(name: "nixos", via: "nixos", reached: offline),
+            MachineReach(name: "mac", via: "mac", reached: .reached),
+        ]
+        #expect(WorkReachability(machine: "mac", in: machines).isReached)
+        #expect(!WorkReachability(machine: "nixos", in: machines).isReached)
+        #expect(WorkReachability(machine: "gone", in: machines).reach == nil)
+        #expect(!reachability(.reaching).isReached)
+    }
 
-        for state in [reachability(offline), reachability(.reaching), missing] {
-            #expect(!state.isReached)
-            #expect(!state.shouldAutoLoad(hasListing: false, hasFailure: false))
-            #expect(!state.shouldAutoLoad(hasListing: false, hasFailure: true))
-            #expect(!state.shouldAutoLoad(hasListing: true, hasFailure: true))
-            #expect(!state.shouldAutoLoad(hasListing: true, hasFailure: false))
-        }
+    @Test func onlyASettledRequestSkipsTheLoadOnReconnect() {
+        #expect(WorkRequest.due.needsLoad)
+        #expect(WorkRequest.failed("GitHub rate limited").needsLoad)
+        #expect(WorkRequest.loading(UUID()).needsLoad)
+        #expect(!WorkRequest.settled.needsLoad)
+    }
 
-        #expect(reached.isReached)
-        #expect(reached.away == nil)
-        #expect(reached.shouldAutoLoad(hasListing: false, hasFailure: false))
-        #expect(reached.shouldAutoLoad(hasListing: false, hasFailure: true))
-        #expect(reached.shouldAutoLoad(hasListing: true, hasFailure: true))
-        #expect(!reached.shouldAutoLoad(hasListing: true, hasFailure: false))
+    @Test func disconnectingDropsTheAttemptAndItsFailure() {
+        let attempt = UUID()
+        let loading = WorkRequest.loading(attempt)
+        #expect(loading.awaits(attempt))
+        #expect(loading.disconnected == .due)
+        #expect(!loading.disconnected.awaits(attempt))
+        #expect(WorkRequest.failed("GitHub rate limited").disconnected == .due)
+        #expect(WorkRequest.due.disconnected == .due)
+        #expect(WorkRequest.settled.disconnected == .settled)
+    }
+
+    @Test func aLaterAttemptIgnoresTheEarlierAnswer() {
+        let orphan = UUID()
+        let current = UUID()
+        #expect(WorkRequest.loading(current).awaits(current))
+        #expect(!WorkRequest.loading(current).awaits(orphan))
+        #expect(!WorkRequest.settled.awaits(orphan))
     }
 
     @Test func suppressesErrorNoticeWhileHostIsAway() {
@@ -56,8 +71,6 @@ struct WorkReachabilityTests {
         #expect(!WorkReachability(reach: nil).canTackle(selectedCount: 2))
         #expect(!reachability(.reached).canTackle(selectedCount: 0))
         #expect(reachability(.reached).canTackle(selectedCount: 1))
-        #expect(WorkReachability.canTackle(selectedCount: 3, isReached: true))
-        #expect(!WorkReachability.canTackle(selectedCount: 3, isReached: false))
     }
 
     @Test func reconnectReloadRetainsExistingSelectionAndReenablesTackle() throws {
