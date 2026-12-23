@@ -10,6 +10,7 @@ import Testing
 struct LunePerformanceTests {
     @Test func modelGathererCoalescesRunsOffMainActorAndSkipsEqualModels() async {
         let offMainFlags = LockedBox<[Bool]>([])
+        let isEqualOffMainFlags = LockedBox<[Bool]>([])
         let computeCalls = LockedBox<Int>(0)
         var appliedModels: [Model?] = []
         var currentModel: Model?
@@ -26,7 +27,10 @@ struct LunePerformanceTests {
                 return Model(
                     machines: [], inbox: [agent], flows: [], needs: [], subscriptions: [])
             },
-            isEqual: sameModel,
+            isEqual: { lhs, rhs in
+                isEqualOffMainFlags.withLock { $0.append(!Thread.isMainThread) }
+                return sameModel(lhs, rhs)
+            },
             current: { currentModel },
             apply: { next in
                 currentModel = next
@@ -41,6 +45,7 @@ struct LunePerformanceTests {
 
         #expect(computeCalls.withLock { $0 } == 1)
         #expect(offMainFlags.withLock { $0 } == [true])
+        #expect(isEqualOffMainFlags.withLock { $0 } == [true])
         #expect(appliedModels.count == 1)
 
         latestCounter = 6
@@ -49,6 +54,7 @@ struct LunePerformanceTests {
 
         #expect(computeCalls.withLock { $0 } == 2)
         #expect(offMainFlags.withLock { $0 } == [true, true])
+        #expect(isEqualOffMainFlags.withLock { $0 } == [true, true])
         #expect(appliedModels.count == 1)
     }
 
@@ -256,8 +262,20 @@ extension LunePerformanceTests {
 
     @Test func aTerminalIsReadOnceAndNotAtAllAgainstItself() {
         let terminal = FakeTerminalKey(machine: "mac", visitKey: "1-100")
+        let view = sampleView(id: 1, found: .key(key: terminal))
+        let orch = samplePinnedOrchestrator(view: view)
+        let folderProject = sampleProject(
+            id: 2, name: "folder", worktrees: [],
+            folderWorktree: sampleWorktree(id: 20, name: "dir", views: [view]))
+        let cloneProject = sampleProject(
+            id: 1, name: "clone",
+            worktrees: [sampleWorktree(id: 10, name: "wt", views: [view])],
+            orchestrator: orch)
         let model = Model(
-            machines: [],
+            machines: [
+                sampleMachine(
+                    name: "mac", projects: [cloneProject, folderProject], mainOrchestrator: orch)
+            ],
             inbox: [sampleAgent(terminal: terminal)],
             flows: [sampleFlowEntry(terminal: terminal)],
             needs: [sampleNeed(terminal: terminal)],
@@ -271,6 +289,26 @@ extension LunePerformanceTests {
         #expect(terminal.terminalID == named)
         #expect(terminal.machineCalls == 1)
         #expect(terminal.visitKeyCalls == 1)
+    }
+
+    @Test func viewAndOrchestratorEqualityCachesReadsAndDetectsSingleFieldDiffs() {
+        let first = makeMultiWorktreeFixture()
+        let second = makeMultiWorktreeFixture()
+        #expect(sameModel(first.model, first.model))
+        let firstAll = first.terminals + first.orchestratorTerminals
+        #expect(firstAll.allSatisfy { $0.machineCalls == 0 && $0.visitKeyCalls == 0 })
+
+        #expect(sameModel(first.model, second.model))
+        #expect(sameModel(first.model, second.model))
+        let secondAll = second.terminals + second.orchestratorTerminals
+        #expect(firstAll.allSatisfy { $0.machineCalls == 1 && $0.visitKeyCalls == 1 })
+        #expect(secondAll.allSatisfy { $0.machineCalls == 1 && $0.visitKeyCalls == 1 })
+
+        let fixtures = makeViewEqualityDiffFixtures()
+        #expect(fixtures.unvariedFields == [])
+        for variant in fixtures.variants {
+            #expect(!sameModel(fixtures.base, variant))
+        }
     }
 
     @Test func terminalsInDifferentObjectsCompareByWhatTheyName() {
