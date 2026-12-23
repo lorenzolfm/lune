@@ -156,9 +156,7 @@ struct FlowControlTarget: Equatable {
     func matchesCurrent(
         in luned: Luned, offering control: FlowControl, harness: Harness? = nil
     ) -> Bool {
-        guard luned.isMachineReached(seat.machine),
-            let current = luned.model?.flows.first(where: { $0.seat == seat })
-        else {
+        guard let current = luned.model?.flows.first(where: { $0.seat == seat }) else {
             return false
         }
         let offered: Bool
@@ -178,6 +176,13 @@ struct FlowControlFeedback {
     let announcements: AnnouncementBus
     let onSensory: (SensoryFeedback) -> Void
     let onFailure: (String) -> Void
+
+    func confirmReached(_ machine: String, in luned: Luned) -> Bool {
+        guard let blocked = luned.blockedReason(on: machine) else { return true }
+        onFailure(blocked)
+        onSensory(.error)
+        return false
+    }
 }
 
 @Observable
@@ -202,12 +207,7 @@ final class FlowControlCoordinator {
             harness == nil || control.supportsHarnessSwitch,
             "only resume and retryStep accept a harness override")
         guard !busy.contains(target.seat) else { return }
-        if luned.model != nil, !luned.isMachineReached(target.seat.machine) {
-            feedback.onFailure(
-                MachineReachability.offlineActionReason(machine: target.seat.machine))
-            feedback.onSensory(.error)
-            return
-        }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         feedback.onSensory(.impact(weight: .light))
         if control == .abort {
             pendingAbort = target
@@ -259,12 +259,7 @@ final class FlowControlCoordinator {
         feedback: FlowControlFeedback
     ) {
         pendingHoldEdit = nil
-        guard luned.isMachineReached(target.seat.machine) else {
-            feedback.onFailure(
-                MachineReachability.offlineActionReason(machine: target.seat.machine))
-            feedback.onSensory(.error)
-            return
-        }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         runBusy(
             on: target.seat,
             sensory: .impact(weight: .light),
@@ -286,12 +281,7 @@ final class FlowControlCoordinator {
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
-        guard luned.isMachineReached(target.seat.machine) else {
-            feedback.onFailure(
-                MachineReachability.offlineActionReason(machine: target.seat.machine))
-            feedback.onSensory(.error)
-            return
-        }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         runBusy(
             on: target.seat,
             sensory: .impact(weight: .light),
@@ -322,12 +312,7 @@ final class FlowControlCoordinator {
         } else {
             precondition(target.flow.controls.contains(control))
         }
-        guard luned.isMachineReached(target.seat.machine) else {
-            feedback.onFailure(
-                MachineReachability.offlineActionReason(machine: target.seat.machine))
-            feedback.onSensory(.error)
-            return
-        }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         guard busy.insert(target.seat).inserted else { return }
         if control.isDestructive {
             feedback.onSensory(.warning)

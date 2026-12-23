@@ -28,11 +28,6 @@ extension FlowState {
     }
 }
 
-func staleOfflineFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {
-    MachineReachability.flowsStaleFooter(
-        hasStaleFlows: hasStaleFlows, hasStaleOvernight: hasStaleOvernight)
-}
-
 struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
@@ -64,7 +59,7 @@ struct FlowsView: View {
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
-                    staleFooter: staleOfflineFooter(
+                    staleFooter: MachineReachability.flowsStaleFooter(
                         hasStaleFlows: hasStaleFlows,
                         hasStaleOvernight: hasStaleOvernight)
                 )

@@ -146,10 +146,8 @@ extension ProjectView {
     }
 
     private func close(_ worktree: Worktree) {
-        guard luned.isMachineReached(seat.machine) else {
-            fail(
-                "Couldn’t close worktree",
-                detail: MachineReachability.offlineActionReason(machine: seat.machine))
+        if let blocked = luned.blockedReason(on: seat.machine) {
+            fail("Couldn’t close worktree", detail: blocked)
             return
         }
         let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
@@ -180,15 +178,8 @@ extension ProjectView {
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
         guard !closings.contains(worktree.id) else { return }
-        guard luned.isMachineReached(seat.machine) else {
-            let title: String
-            switch action {
-            case .start, .startHeld: title = "Couldn’t start flow"
-            case .control, .editHold, .clearHold: title = "Couldn’t update flow"
-            }
-            fail(title, detail: MachineReachability.offlineActionReason(machine: seat.machine))
-            return
-        }
+        let feedback = flowFeedback(failureTitle: action.failureTitle)
+        guard feedback.confirmReached(seat.machine, in: luned) else { return }
         switch action {
         case .start(let interactive, let landHold):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
@@ -198,7 +189,7 @@ extension ProjectView {
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
                 busyAnnouncement: Spoken.startingFlow(worktree: name, interactive: interactive),
-                feedback: flowFeedback(failureTitle: "Couldn’t start flow"),
+                feedback: feedback,
                 operation: {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: worktree.id, interactive: interactive,
@@ -215,18 +206,13 @@ extension ProjectView {
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
-                control, harness: harness, on: target, in: luned,
-                feedback: flowFeedback(failureTitle: "Couldn’t update flow")
-            )
+                control, harness: harness, on: target, in: luned, feedback: feedback)
         case .editHold(let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.beginHoldEdit(on: target)
         case .clearHold(let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
-            flowCoordinator.clearHold(
-                of: target, in: luned,
-                feedback: flowFeedback(failureTitle: "Couldn’t update flow")
-            )
+            flowCoordinator.clearHold(of: target, in: luned, feedback: feedback)
         }
     }
 

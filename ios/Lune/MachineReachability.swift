@@ -177,8 +177,13 @@ enum MachineReachability {
         reached && !busy
     }
 
-    static func offlineActionReason(machine: String) -> String {
-        "\(machine) is offline. Try again when it reconnects."
+    static func blockedReason(machine: String, reached: Reached?) -> String? {
+        switch reached {
+        case .reached: nil
+        case .reaching: "Still reaching \(machine). Try again when it connects."
+        case .unreached: "\(machine) is offline. Try again when it reconnects."
+        case nil: "The phone no longer shows \(machine)."
+        }
     }
 
     static func flowsStaleFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {

@@ -243,56 +243,31 @@ struct MachineReachabilityTests {
 }
 
 extension MachineReachabilityTests {
-    private func withLuned(
-        model: Model, host: String = "mac", _ body: (Luned) async throws -> Void
-    ) async throws {
-        let suiteName = "lune-reachability-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let luned = Luned(
-            defaults: defaults,
-            visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
-            gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
-            gatherCompute: { _ in model })
-        _ = try? luned.add(host)
-        await luned.waitForGather()
-        try await body(luned)
-    }
-
     @Test func indexedModelAndLunedLookupMachineReachability() async throws {
         let machines = [
-            Machine(
-                name: "mac", at: At(via: "mac", on: nil), reached: .reached,
-                mainOrchestrator: nil, held: .kept(projects: []),
-                tally: Tally(waiting: 0, dots: 0, busy: 0)),
-            Machine(
-                name: "linux", at: At(via: "linux", on: nil), reached: offline,
-                mainOrchestrator: nil, held: .kept(projects: []),
-                tally: Tally(waiting: 0, dots: 0, busy: 0)),
-            Machine(
-                name: "box", at: At(via: "box", on: nil), reached: .reaching,
-                mainOrchestrator: nil, held: .kept(projects: []),
-                tally: Tally(waiting: 0, dots: 0, busy: 0)),
-            Machine(
-                name: "linux", at: At(via: "linux", on: nil), reached: .reached,
-                mainOrchestrator: nil, held: .kept(projects: []),
-                tally: Tally(waiting: 0, dots: 0, busy: 0)),
+            emptyMachine("mac", reached: .reached),
+            emptyMachine("linux", reached: offline),
+            emptyMachine("box", reached: .reaching),
+            emptyMachine("linux", reached: .reached),
         ]
         let model = Model(
             machines: machines, inbox: [], flows: [], needs: [], subscriptions: [])
         let indexed = IndexedModel(model)
 
-        #expect(indexed.isMachineReached("mac"))
-        #expect(!indexed.isMachineReached("linux"))
-        #expect(!indexed.isMachineReached("box"))
-        #expect(!indexed.isMachineReached("unknown"))
+        #expect(indexed.reached("mac") == .reached)
+        #expect(indexed.reached("linux") == offline)
+        #expect(indexed.reached("box") == .reaching)
+        #expect(indexed.reached("unknown") == nil)
 
-        try await withLuned(model: model) { luned in
+        try await withLuned(watching: "mac", machines: machines) { luned in
             #expect(luned.isMachineReached("mac"))
             #expect(!luned.isMachineReached("linux"))
             #expect(!luned.isMachineReached("box"))
             #expect(!luned.isMachineReached("unknown"))
+            #expect(luned.blockedReason(on: "mac") == nil)
+            #expect(luned.blockedReason(on: "linux")?.contains("linux is offline") == true)
+            #expect(luned.blockedReason(on: "box")?.contains("reaching box") == true)
+            #expect(luned.blockedReason(on: "unknown")?.contains("no longer shows") == true)
 
             luned.remove("mac")
             #expect(!luned.isMachineReached("mac"))

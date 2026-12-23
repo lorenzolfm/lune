@@ -14,7 +14,11 @@ extension Luned {
     }
 
     func isMachineReached(_ machine: String) -> Bool {
-        indexed?.isMachineReached(machine) ?? false
+        indexed?.reached(machine)?.isReached ?? false
+    }
+
+    func blockedReason(on machine: String) -> String? {
+        MachineReachability.blockedReason(machine: machine, reached: indexed?.reached(machine))
     }
 
     func converse(on machine: String?, in cwd: String?) throws -> Conversation {

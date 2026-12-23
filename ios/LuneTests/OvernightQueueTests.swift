@@ -51,21 +51,6 @@ struct OvernightQueueTests {
         #expect(bulk.actionTitle == "Clear orders that need you")
     }
 
-    @Test func offlineStaleFooterCoversCachedOvernightQueuesWithoutActiveFlows() {
-        #expect(staleOfflineFooter(hasStaleFlows: false, hasStaleOvernight: false) == nil)
-        #expect(
-            staleOfflineFooter(hasStaleFlows: true, hasStaleOvernight: false)
-                == "Flows from offline machines may be out of date until they reconnect.")
-        #expect(
-            staleOfflineFooter(hasStaleFlows: false, hasStaleOvernight: true)
-                == "Overnight queues from offline machines may be out of date until they reconnect."
-        )
-        #expect(
-            staleOfflineFooter(hasStaleFlows: true, hasStaleOvernight: true)
-                == "Flows and overnight queues from offline machines may be out of date until they reconnect."
-        )
-    }
-
     @Test func overnightOrderCanRemoveAndIssueURLValidation() {
         let valid = OvernightOrder(
             issueUrl: "https://github.com/o/r/issues/7",
@@ -98,33 +83,11 @@ struct OvernightQueueTests {
         #expect(httpOnly.issueURL == nil)
     }
 
-    private func withLuned(
-        machine: String, reached: Reached, watchedHost: String = "other",
-        _ body: (Luned) async throws -> Void
-    ) async throws {
-        let suiteName = "lune-overnight-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let host = Machine(
-            name: machine, at: At(via: machine, on: nil), reached: reached,
-            mainOrchestrator: nil, held: .kept(projects: []),
-            tally: Tally(waiting: 0, dots: 0, busy: 0))
-        let model = Model(
-            machines: [host], inbox: [], flows: [], needs: [], subscriptions: [])
-        let luned = Luned(
-            defaults: defaults,
-            visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
-            gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
-            gatherCompute: { _ in model })
-        _ = try? luned.add(watchedHost)
-        await luned.waitForGather()
-        try await body(luned)
-    }
-
     @Test func coordinatorRejectsRemoveAndPruneWhenHostIsOffline() async throws {
         let offline = Reached.unreached(why: Explained("offline"), since: nil)
-        try await withLuned(machine: "nixos", reached: offline) { luned in
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: offline)]
+        ) { luned in
             let coordinator = OvernightQueueCoordinator()
             var failures: [String] = []
             let feedback = FlowControlFeedback(
@@ -153,7 +116,9 @@ struct OvernightQueueTests {
 
     @Test func coordinatorSkipsForcedReloadAfterFailureWhenHostIsUnreachable() async throws {
         let offline = Reached.unreached(why: Explained("offline"), since: nil)
-        try await withLuned(machine: "nixos", reached: offline) { offlineLuned in
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: offline)]
+        ) { offlineLuned in
             let offlineCoordinator = OvernightQueueCoordinator()
             await offlineCoordinator.reloadIfReached(
                 on: "nixos", in: offlineLuned, announcements: AnnouncementBus())
@@ -161,7 +126,9 @@ struct OvernightQueueTests {
             #expect(offlineCoordinator.loading.isEmpty)
         }
 
-        try await withLuned(machine: "nixos", reached: .reaching) { reachingLuned in
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: .reaching)]
+        ) { reachingLuned in
             let reachingCoordinator = OvernightQueueCoordinator()
             await reachingCoordinator.reloadIfReached(
                 on: "nixos", in: reachingLuned, announcements: AnnouncementBus())
@@ -169,7 +136,9 @@ struct OvernightQueueTests {
             #expect(reachingCoordinator.loading.isEmpty)
         }
 
-        try await withLuned(machine: "nixos", reached: .reached) { onlineLuned in
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: .reached)]
+        ) { onlineLuned in
             let onlineCoordinator = OvernightQueueCoordinator()
             await onlineCoordinator.reloadIfReached(
                 on: "nixos", in: onlineLuned, announcements: AnnouncementBus())

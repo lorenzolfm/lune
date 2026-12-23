@@ -202,90 +202,58 @@ struct FlowControlsTests {
 }
 
 extension FlowControlsTests {
-    private func withLuned(
-        machine: String, reached: Reached, flows: [FlowEntry], _ body: (Luned) async throws -> Void
-    ) async throws {
-        let suiteName = "lune-flow-controls-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let host = Machine(
-            name: machine, at: At(via: machine, on: nil), reached: reached,
-            mainOrchestrator: nil, held: .kept(projects: []),
-            tally: Tally(waiting: 0, dots: 0, busy: 0))
-        let model = Model(
-            machines: [host], inbox: [], flows: flows, needs: [], subscriptions: [])
-        let luned = Luned(
-            defaults: defaults,
-            visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
-            gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
-            gatherCompute: { _ in model })
-        _ = try? luned.add(machine)
-        await luned.waitForGather()
-        try await body(luned)
+    private func recordingFeedback(_ failures: LockedBox<[String]>) -> FlowControlFeedback {
+        FlowControlFeedback(
+            announcements: AnnouncementBus(),
+            onSensory: { _ in },
+            onFailure: { failure in failures.withLock { $0.append(failure) } }
+        )
     }
 
-    @Test func targetMatchesCurrentRequiresReachedMachine() async throws {
-        let activeFlow = flow(state: .running, controls: [.pause, .abort])
+    @Test func coordinatorRejectsEveryMutationUnlessTheMachineIsReached() async throws {
         let entry = FlowEntry(
             machine: "mac",
             project: ProjectTag(id: 1, name: "lune", colour: .blue),
             worktree: 7,
             worktreeName: "feat",
-            flow: activeFlow,
+            flow: flow(state: .running, controls: [.pause, .abort]),
             terminal: nil
         )
         let target = FlowControlTarget(entry: entry)
+        let away: [(machines: [Machine], reason: String)] = [
+            (
+                [emptyMachine("mac", reached: .unreached(why: Explained("lost"), since: nil))],
+                "mac is offline. Try again when it reconnects."
+            ),
+            (
+                [emptyMachine("mac", reached: .reaching)],
+                "Still reaching mac. Try again when it connects."
+            ),
+            ([], "The phone no longer shows mac."),
+        ]
+        for (machines, reason) in away {
+            try await withLuned(watching: "mac", machines: machines, flows: [entry]) { luned in
+                let coordinator = FlowControlCoordinator()
+                let failures = LockedBox<[String]>([])
+                let feedback = recordingFeedback(failures)
 
-        try await withLuned(machine: "mac", reached: .reached, flows: [entry]) { online in
-            #expect(target.matchesCurrent(in: online, offering: .pause))
-        }
-        try await withLuned(machine: "mac", reached: .reaching, flows: [entry]) { reaching in
-            #expect(!target.matchesCurrent(in: reaching, offering: .pause))
-        }
-        try await withLuned(
-            machine: "mac",
-            reached: .unreached(why: Explained("offline"), since: nil),
-            flows: [entry]
-        ) { offline in
-            #expect(!target.matchesCurrent(in: offline, offering: .pause))
-        }
-    }
+                coordinator.request(.pause, on: target, in: luned, feedback: feedback)
+                coordinator.request(.abort, on: target, in: luned, feedback: feedback)
+                coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
+                coordinator.submitHoldEdit(
+                    of: target, reason: "wait", in: luned, feedback: feedback)
+                coordinator.clearHold(of: target, in: luned, feedback: feedback)
 
-    @Test func coordinatorRejectsMutationsWhenMachineIsOffline() async throws {
-        let activeFlow = flow(state: .running, controls: [.pause, .abort])
-        let entry = FlowEntry(
-            machine: "mac",
-            project: ProjectTag(id: 1, name: "lune", colour: .blue),
-            worktree: 7,
-            worktreeName: "feat",
-            flow: activeFlow,
-            terminal: nil
-        )
-        let target = FlowControlTarget(entry: entry)
-        try await withLuned(
-            machine: "mac",
-            reached: .unreached(why: Explained("offline"), since: nil),
-            flows: [entry]
-        ) { luned in
-            let coordinator = FlowControlCoordinator()
-            var failures: [String] = []
-            let feedback = FlowControlFeedback(
-                announcements: AnnouncementBus(),
-                onSensory: { _ in },
-                onFailure: { failures.append($0) }
-            )
+                #expect(failures.withLock { $0 } == Array(repeating: reason, count: 5))
+                #expect(coordinator.pendingAbort == nil)
+                #expect(!coordinator.isBusy(target.seat))
 
-            coordinator.request(.pause, on: target, in: luned, feedback: feedback)
-            coordinator.request(.abort, on: target, in: luned, feedback: feedback)
-            coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
-            coordinator.submitHoldEdit(of: target, reason: "wait", in: luned, feedback: feedback)
-            coordinator.clearHold(of: target, in: luned, feedback: feedback)
-
-            #expect(failures.count == 5)
-            #expect(failures.allSatisfy { $0.contains("mac is offline") })
-            #expect(coordinator.pendingAbort == nil)
-            #expect(!coordinator.isBusy(target.seat))
+                luned.remove("mac")
+                #expect(luned.model == nil)
+                coordinator.request(.abort, on: target, in: luned, feedback: feedback)
+                #expect(failures.withLock { $0.last } == "The phone no longer shows mac.")
+                #expect(coordinator.pendingAbort == nil)
+            }
         }
     }
 }

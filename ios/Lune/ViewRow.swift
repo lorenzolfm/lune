@@ -12,11 +12,6 @@ struct ViewRow: View {
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
-        let closeDisabled =
-            view.key.map {
-                !MachineReachability.canMutate(
-                    reached: luned.isMachineReached($0.machine()), busy: closing)
-            } ?? true
         HStack {
             Group {
                 if let agent, let terminal = agent.terminal {
@@ -36,7 +31,7 @@ struct ViewRow: View {
                     Button("Close", systemImage: "xmark", role: .destructive) {
                         confirmClose(terminal)
                     }
-                    .disabled(closeDisabled)
+                    .disabled(!canClose(terminal))
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .accessibilityLabel("Actions for \(view.title)")
@@ -51,7 +46,7 @@ struct ViewRow: View {
                     confirmClose(terminal)
                 }
                 .tint(Palette.fillRed)
-                .disabled(closeDisabled)
+                .disabled(!canClose(terminal))
             }
         }
         .contextMenu {
@@ -59,17 +54,19 @@ struct ViewRow: View {
                 Button("Close", systemImage: "xmark", role: .destructive) {
                     confirmClose(terminal)
                 }
-                .disabled(closeDisabled)
+                .disabled(!canClose(terminal))
             }
         }
         .destructiveConfirmation($confirmation)
     }
 
+    private func canClose(_ terminal: TerminalKey) -> Bool {
+        MachineReachability.canMutate(
+            reached: luned.isMachineReached(terminal.terminalID.machine), busy: closing)
+    }
+
     private func confirmClose(_ terminal: TerminalKey) {
-        guard
-            MachineReachability.canMutate(
-                reached: luned.isMachineReached(terminal.machine()), busy: closing)
-        else { return }
+        guard canClose(terminal) else { return }
         confirmation = DestructiveConfirmation.closeView(view.title) {
             close(terminal)
         }
@@ -77,11 +74,8 @@ struct ViewRow: View {
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
-        let machine = terminal.machine()
-        guard luned.isMachineReached(machine) else {
-            failed = ActionFailure(
-                "Couldn’t close \(view.title)",
-                detail: MachineReachability.offlineActionReason(machine: machine))
+        if let blocked = luned.blockedReason(on: terminal.terminalID.machine) {
+            failed = ActionFailure("Couldn’t close \(view.title)", detail: blocked)
             sensory.fire(.error)
             return
         }

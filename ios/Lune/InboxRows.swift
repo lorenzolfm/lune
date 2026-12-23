@@ -163,10 +163,8 @@ struct NeedRow: View {
 
     private func resolve() {
         guard resolution == .open else { return }
-        guard luned.isMachineReached(need.machine) else {
-            failed = ActionFailure(
-                "Couldn’t mark done",
-                detail: MachineReachability.offlineActionReason(machine: need.machine))
+        if let blocked = luned.blockedReason(on: need.machine) {
+            failed = ActionFailure("Couldn’t mark done", detail: blocked)
             sensory.fire(.error)
             return
         }

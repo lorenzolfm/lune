@@ -15,13 +15,13 @@ struct IndexedModel {
     let model: Model
     private let agents: [TerminalID: Agent]
     private let worktrees: [WorktreeKey: Worktree]
-    private let machineReached: [String: Bool]
+    private let reachedByMachine: [String: Reached]
 
     init(_ model: Model) {
         self.model = model
         agents = IndexedModel.agents(in: model.inbox)
         worktrees = IndexedModel.worktrees(in: model.machines)
-        machineReached = IndexedModel.machineReached(in: model.machines)
+        reachedByMachine = IndexedModel.reachedByMachine(in: model.machines)
     }
 
     func agent(at terminal: TerminalKey) -> Agent? {
@@ -32,8 +32,8 @@ struct IndexedModel {
         worktrees[WorktreeKey(machine: machine, id: id)]
     }
 
-    func isMachineReached(_ machine: String) -> Bool {
-        machineReached[machine] ?? false
+    func reached(_ machine: String) -> Reached? {
+        reachedByMachine[machine]
     }
 
     private static func agents(in inbox: [Agent]) -> [TerminalID: Agent] {
@@ -62,12 +62,12 @@ struct IndexedModel {
         return worktrees
     }
 
-    private static func machineReached(in machines: [Machine]) -> [String: Bool] {
-        var reached: [String: Bool] = [:]
+    private static func reachedByMachine(in machines: [Machine]) -> [String: Reached] {
+        var reached: [String: Reached] = [:]
         reached.reserveCapacity(machines.count)
         for machine in machines {
             guard reached[machine.name] == nil else { continue }
-            reached[machine.name] = machine.reached.isReached
+            reached[machine.name] = machine.reached
         }
         return reached
     }

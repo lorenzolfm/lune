@@ -7,6 +7,13 @@ enum ProjectFlowAction {
     case control(FlowControl, harness: Harness?, flow: Flow)
     case editHold(flow: Flow)
     case clearHold(flow: Flow)
+
+    var failureTitle: String {
+        switch self {
+        case .start, .startHeld: "Couldn’t start flow"
+        case .control, .editHold, .clearHold: "Couldn’t update flow"
+        }
+    }
 }
 
 struct StartHeldFlowAlert: ViewModifier {
