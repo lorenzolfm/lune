@@ -12,7 +12,7 @@ private struct StagedComposer: View {
 
     var body: some View {
         AskComposer(
-            outbox: outbox, dictation: dictation, prompt: "Reply", enabled: false,
+            outbox: outbox, dictation: dictation, prompt: "Reply", access: .locked,
             typing: $typing, send: {}, toggleDictation: {}
         )
         .disabled(locksEverything)

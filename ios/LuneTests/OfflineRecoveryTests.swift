@@ -195,53 +195,39 @@ struct OfflineRecoveryTests {
         #expect(unreached.reached.pickerSymbol == "wifi.exclamationmark")
     }
 
-    @Test func composerAvailabilityGatesSendAndRetryOnReachabilityWhileKeepingDictationEnabled() {
-        let reached = ComposerAvailability(busy: false, reach: reach("mac", reached: .reached))
-        #expect(reached.canSend)
-        #expect(reached.canDictate)
-        #expect(reached.canRetry)
-
-        let reaching = ComposerAvailability(busy: false, reach: reach("mac", reached: .reaching))
-        #expect(!reaching.canSend)
-        #expect(reaching.canDictate)
-        #expect(!reaching.canRetry)
-
-        let unreached = ComposerAvailability(busy: false, reach: reach("mac", reached: offline))
-        #expect(!unreached.canSend)
-        #expect(unreached.canDictate)
-        #expect(!unreached.canRetry)
-
-        let missing = ComposerAvailability(busy: false, reach: nil)
-        #expect(!missing.canSend)
-        #expect(missing.canDictate)
-        #expect(!missing.canRetry)
+    @Test func anIdleComposerOnlyDraftsUntilItsMachineIsReached() {
+        for away in [reach("mac", reached: .reaching), reach("mac", reached: offline), nil] {
+            #expect(ComposerAccess(busy: false, reach: away) == .draftOnly)
+        }
+        #expect(ComposerAccess(busy: false, reach: reach("mac")) == .full)
     }
 
-    @Test func composerAvailabilityDisablesSendDictationAndRetryWhileBusy() {
-        let states: [MachineReach?] = [
-            reach("mac", reached: .reached),
-            reach("mac", reached: .reaching),
-            reach("mac", reached: offline),
-            nil,
+    @Test func aBusyComposerIsLockedWhateverItsMachineReach() {
+        let reaches = [
+            reach("mac"), reach("mac", reached: .reaching), reach("mac", reached: offline), nil,
         ]
-        for state in states {
-            let availability = ComposerAvailability(busy: true, reach: state)
-            #expect(!availability.canSend)
-            #expect(!availability.canDictate)
-            #expect(!availability.canRetry)
+        for reach in reaches {
+            #expect(ComposerAccess(busy: true, reach: reach) == .locked)
         }
     }
 
-    @Test func composerAvailabilityReenablesSendAndRetryWhenHostReconnects() {
-        let away = ComposerAvailability(busy: false, reach: reach("mac", reached: offline))
-        #expect(!away.canSend)
-        #expect(!away.canRetry)
-        #expect(away.canDictate)
+    @Test func draftingKeepsDictationButNotSending() {
+        #expect(ComposerAccess.full.canSend && ComposerAccess.full.canDictate)
+        #expect(!ComposerAccess.draftOnly.canSend && ComposerAccess.draftOnly.canDictate)
+        #expect(!ComposerAccess.locked.canSend && !ComposerAccess.locked.canDictate)
+    }
 
-        let back = ComposerAvailability(busy: false, reach: reach("mac", reached: .reached))
-        #expect(back.canSend)
-        #expect(back.canRetry)
-        #expect(back.canDictate)
-        #expect(back != away)
+    @Test func aChatDoesNotSendToAMachineThatIsNotReached() async throws {
+        let away = emptyMachine("mac", reached: offline)
+        try await withLuned(watching: "mac", machines: [away]) { luned in
+            let thread = ChatThread(machine: "mac", harness: .claudeCode)
+            thread.outbox.typed = "ship the fix"
+
+            thread.send(using: luned, announcements: AnnouncementBus(deliver: { _ in }))
+
+            #expect(!thread.busy)
+            #expect(thread.outbox.typed == "ship the fix")
+            #expect(thread.outbox.outgoing == .typing)
+        }
     }
 }

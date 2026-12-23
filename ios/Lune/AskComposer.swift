@@ -223,25 +223,30 @@ struct TalkHostMenu: View {
     }
 }
 
-struct ComposerAvailability: Equatable {
-    let canSend: Bool
-    let canDictate: Bool
-    let canRetry: Bool
+enum ComposerAccess: Equatable {
+    case locked
+    case draftOnly
+    case full
 
     init(busy: Bool, reach: MachineReach?) {
-        let reached = reach?.isReached ?? false
-        canSend = !busy && reached
-        canDictate = !busy
-        canRetry = !busy && reached
+        if busy {
+            self = .locked
+        } else if let reach, reach.isReached {
+            self = .full
+        } else {
+            self = .draftOnly
+        }
     }
+
+    var canSend: Bool { self == .full }
+    var canDictate: Bool { self != .locked }
 }
 
 struct AskComposer: View {
     @Bindable var outbox: Outbox
     let dictation: VoiceDictation
     let prompt: String
-    let enabled: Bool
-    let dictationEnabled: Bool
+    let access: ComposerAccess
     let typing: FocusState<Bool>.Binding
     let send: () -> Void
     let toggleDictation: () -> Void
@@ -249,7 +254,7 @@ struct AskComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            OutboxNote(outbox: outbox, enabled: enabled, retry: send)
+            OutboxNote(outbox: outbox, enabled: access.canSend, retry: send)
             DictationStatus(dictation: dictation)
             HStack(alignment: .bottom, spacing: 8) {
                 if typing.wrappedValue {
@@ -277,7 +282,7 @@ struct AskComposer: View {
                 DictationButton(
                     dictation: dictation,
                     outbox: outbox,
-                    enabled: dictationEnabled,
+                    enabled: access.canDictate,
                     start: toggleDictation
                 )
                 if let stop {
@@ -291,7 +296,7 @@ struct AskComposer: View {
                 } else {
                     SendButton(
                         title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                        enabled: enabled, touchTarget: true, action: send
+                        enabled: access.canSend, touchTarget: true, action: send
                     )
                     .labelStyle(.iconOnly)
                     .font(.title)
@@ -311,30 +316,5 @@ struct AskComposer: View {
                 .accessibilityHidden(true)
         }
         .background(Palette.ink)
-    }
-}
-
-extension AskComposer {
-    init(
-        outbox: Outbox,
-        dictation: VoiceDictation,
-        prompt: String,
-        enabled: Bool,
-        typing: FocusState<Bool>.Binding,
-        send: @escaping () -> Void,
-        toggleDictation: @escaping () -> Void,
-        stop: (() -> Void)? = nil
-    ) {
-        self.init(
-            outbox: outbox,
-            dictation: dictation,
-            prompt: prompt,
-            enabled: enabled,
-            dictationEnabled: enabled,
-            typing: typing,
-            send: send,
-            toggleDictation: toggleDictation,
-            stop: stop
-        )
     }
 }

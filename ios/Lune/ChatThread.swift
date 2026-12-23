@@ -28,7 +28,7 @@ final class ChatThread: Identifiable {
     var empty: Bool { turns.isEmpty && canDiscard }
 
     func send(using luned: Luned, announcements: AnnouncementBus) {
-        guard availability(in: luned).canSend, outbox.ready else { return }
+        guard access(in: luned).canSend, outbox.ready else { return }
         busy = true
         delivery = Task { await deliver(using: luned, announcements: announcements) }
     }
@@ -38,13 +38,13 @@ final class ChatThread: Identifiable {
     }
 
     func retry(_ turn: AskTurn, using luned: Luned) {
-        guard availability(in: luned).canRetry, let index = turns.restart(turn) else { return }
+        guard access(in: luned).canSend, let index = turns.restart(turn) else { return }
         busy = true
         delivery = Task { await redeliver(words: turn.words, into: index, using: luned) }
     }
 
-    private func availability(in luned: Luned) -> ComposerAvailability {
-        ComposerAvailability(
+    private func access(in luned: Luned) -> ComposerAccess {
+        ComposerAccess(
             busy: busy,
             reach: luned.machineReaches.first { $0.name == machine }
         )

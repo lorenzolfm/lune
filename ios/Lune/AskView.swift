@@ -75,8 +75,7 @@ struct AskView: View {
                 outbox: outbox,
                 dictation: dictation,
                 prompt: conversation?.resumes() == true ? "Answer" : "Ask",
-                enabled: composerAvailability.canSend,
-                dictationEnabled: composerAvailability.canDictate,
+                access: access,
                 typing: $typing,
                 send: send,
                 toggleDictation: toggleDictation,
@@ -151,8 +150,8 @@ extension AskView {
 
     private var busy: Bool { asking != nil || resending || outbox.locked }
 
-    private var composerAvailability: ComposerAvailability {
-        ComposerAvailability(busy: busy, reach: activeMachineReach)
+    private var access: ComposerAccess {
+        ComposerAccess(busy: busy, reach: activeMachineReach)
     }
 
     private var showEmptyHint: Bool { turns.isEmpty && (!place.isTalk || briefStatus.isEmpty) }
@@ -240,7 +239,7 @@ extension AskView {
     }
 
     private func retrying(_ turn: AskTurn) -> (() -> Void)? {
-        composerAvailability.canRetry ? { retry(turn) } : nil
+        access.canSend ? { retry(turn) } : nil
     }
 
     private func editing(_ turn: AskTurn) -> (() -> Void)? {
@@ -313,7 +312,7 @@ extension AskView {
     }
 
     private func send() {
-        guard composerAvailability.canSend, listener.sending == nil else { return }
+        guard access.canSend, listener.sending == nil else { return }
         dictation.stop()
         dictation.clearNotice()
         let keyboard = GCKeyboard.coalesced != nil
@@ -340,8 +339,7 @@ extension AskView {
     }
 
     private func retry(_ turn: AskTurn) {
-        guard composerAvailability.canRetry, listener.sending == nil,
-            let index = turns.restart(turn)
+        guard access.canSend, listener.sending == nil, let index = turns.restart(turn)
         else { return }
         dictation.stop()
         dictation.clearNotice()

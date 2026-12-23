@@ -171,7 +171,7 @@ private struct ChatTranscript: View {
                         ChatExchange(
                             turn: turn,
                             harness: thread.harness,
-                            retry: composerAvailability.canRetry ? { retry(turn) } : nil,
+                            retry: access.canSend ? { retry(turn) } : nil,
                             edit: thread.busy ? nil : { edit(turn.words) }
                         )
                     }
@@ -231,18 +231,16 @@ private struct ChatTranscript: View {
                 outbox: thread.outbox,
                 dictation: dictation,
                 prompt: "Message \(thread.harness.title)",
-                enabled: composerAvailability.canSend,
-                dictationEnabled: composerAvailability.canDictate,
+                access: access,
                 typing: $typing,
                 send: {
-                    guard composerAvailability.canSend else { return }
+                    guard access.canSend else { return }
                     dictation.stop()
                     dictation.clearNotice()
                     if GCKeyboard.coalesced == nil { typing = false }
                     thread.send(using: luned, announcements: announcements)
                 },
                 toggleDictation: {
-                    guard composerAvailability.canDictate else { return }
                     typing = false
                     dictation.toggle(into: thread.outbox)
                 },
@@ -271,8 +269,8 @@ private struct ChatTranscript: View {
         machines.first { $0.name == thread.machine }
     }
 
-    private var composerAvailability: ComposerAvailability {
-        ComposerAvailability(busy: thread.busy, reach: activeMachine)
+    private var access: ComposerAccess {
+        ComposerAccess(busy: thread.busy, reach: activeMachine)
     }
 
     private var switchAction: HostSwitchAction? {
@@ -296,7 +294,7 @@ private struct ChatTranscript: View {
     }
 
     private func retry(_ turn: AskTurn) {
-        guard composerAvailability.canRetry else { return }
+        guard access.canSend else { return }
         dictation.stop()
         dictation.clearNotice()
         if GCKeyboard.coalesced == nil { typing = false }
