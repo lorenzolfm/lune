@@ -14,6 +14,7 @@ struct TreeView: View {
         }
         .refreshable { await luned.refresh() }
         .actionFailureAlert($failed)
+        .announceOfflineMachines(model.machines)
     }
 }
 

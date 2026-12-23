@@ -125,6 +125,60 @@ struct SurfaceAnnouncementsTests {
         #expect(!bus.isFrontmost(tab))
     }
 
+    @Test func treeViewAndProjectViewHandoffSuppressesDuplicateOfflineAlerts() {
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let treeSurface = UUID()
+        let projectSurface = UUID()
+        let macOffline = Spoken("mac is offline", .high)
+        let macOnline = Spoken("mac is back online")
+        var treeOutages = MachineOutages([reach("mac", .reached), reach("linux", .reached)])
+
+        bus.uncover(treeSurface)
+        #expect(bus.isFrontmost(treeSurface))
+
+        for spoken in treeOutages.heard([reach("mac", offline), reach("linux", .reached)])
+        where bus.isFrontmost(treeSurface) {
+            bus.post(spoken)
+        }
+        #expect(delivered == [macOffline])
+
+        var projectOutages = MachineOutages([reach("mac", offline)])
+        bus.uncover(projectSurface)
+        #expect(bus.isFrontmost(projectSurface))
+        #expect(!bus.isFrontmost(treeSurface))
+
+        for spoken in treeOutages.heard([reach("mac", .reached), reach("linux", .reached)])
+        where bus.isFrontmost(treeSurface) {
+            bus.post(spoken)
+        }
+        for spoken in projectOutages.heard([reach("mac", .reached)])
+        where bus.isFrontmost(projectSurface) {
+            bus.post(spoken)
+        }
+        #expect(delivered == [macOffline, macOnline])
+
+        bus.close(projectSurface)
+        #expect(bus.isFrontmost(treeSurface))
+
+        for spoken in treeOutages.heard([reach("mac", offline), reach("linux", .reached)])
+        where bus.isFrontmost(treeSurface) {
+            bus.post(spoken)
+        }
+        #expect(delivered == [macOffline, macOnline, macOffline])
+    }
+
+    @Test func worktreeHeaderMenuAccessibilityLabelIncludesTrimmedNameOrFallsBack() {
+        #expect(
+            WorktreeHeader.menuAccessibilityLabel(for: "feature-login")
+                == "Worktree actions for feature-login")
+        #expect(
+            WorktreeHeader.menuAccessibilityLabel(for: "  fix-ci \n")
+                == "Worktree actions for fix-ci")
+        #expect(WorktreeHeader.menuAccessibilityLabel(for: "") == "Worktree actions")
+        #expect(WorktreeHeader.menuAccessibilityLabel(for: "   \t\n ") == "Worktree actions")
+    }
+
     @Test func filteredWorkSpeaksSearchCountsAndZeroResults() throws {
         let issue1 = LunePhone.Issue(number: StubIssueNumber(1), title: "Dark mode", labels: [])
         let issue2 = LunePhone.Issue(number: StubIssueNumber(2), title: "Dark theme", labels: [])
