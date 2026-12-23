@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -448,11 +450,17 @@ struct JobsDiskFile {
     jobs: BTreeMap<String, StoredJob>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunsDiskFile {
     version: u32,
     runs: BTreeMap<String, VecDeque<StoredRun>>,
+}
+
+#[derive(Serialize)]
+struct RunsDiskFileRef<'a> {
+    version: u32,
+    runs: &'a BTreeMap<String, VecDeque<StoredRun>>,
 }
 
 enum StoreBacking {
@@ -643,6 +651,13 @@ impl AutomationStore {
     }
 
     pub fn save_runs(&mut self) -> Result<(), String> {
+        self.save_runs_with(Self::serialize_runs)
+    }
+
+    fn save_runs_with(
+        &mut self,
+        mut serialize: impl FnMut(&Self) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
         assert!(self.runs.len() <= JOBS_MAX);
         for (key, queue) in &self.runs {
             assert!(queue.len() <= RUNS_PER_JOB_MAX);
@@ -655,17 +670,16 @@ impl AutomationStore {
             return Ok(());
         };
         let runs_path = runs.writable()?.to_owned();
-        let mut bytes = self.serialize_runs()?;
-        if bytes.len() > RUNS_BYTES_MAX {
-            for _ in 0..RUN_EVICTIONS_MAX {
-                if !self.evict_oldest_run() {
-                    break;
-                }
-                bytes = self.serialize_runs()?;
-                if bytes.len() <= RUNS_BYTES_MAX {
-                    break;
-                }
+        let mut bytes = serialize(self)?;
+        let mut remaining_budget = RUN_EVICTIONS_MAX;
+        while bytes.len() > RUNS_BYTES_MAX && remaining_budget > 0 {
+            let overflow = bytes.len() - RUNS_BYTES_MAX;
+            let evicted = self.evict_runs_for_bytes(overflow, remaining_budget)?;
+            if evicted == 0 {
+                break;
             }
+            remaining_budget = remaining_budget.saturating_sub(evicted);
+            bytes = serialize(self)?;
         }
         if bytes.len() > RUNS_BYTES_MAX {
             return Err(format!(
@@ -682,34 +696,108 @@ impl AutomationStore {
     }
 
     fn serialize_runs(&self) -> Result<Vec<u8>, String> {
-        let file = RunsDiskFile {
+        let file = RunsDiskFileRef {
             version: STORE_VERSION,
-            runs: self.runs.clone(),
+            runs: &self.runs,
         };
         let mut bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
         bytes.push(b'\n');
         Ok(bytes)
     }
 
-    fn evict_oldest_run(&mut self) -> bool {
-        let oldest_key = self
+    fn evict_runs_for_bytes(
+        &mut self,
+        target_bytes: usize,
+        budget: usize,
+    ) -> Result<usize, String> {
+        let mut heap: BinaryHeap<Reverse<(u64, String)>> = self
             .runs
             .iter()
-            .filter_map(|(key, queue)| queue.back().map(|run| (run.started_at_millis, key.clone())))
-            .min_by(|(a_ts, a_key), (b_ts, b_key)| a_ts.cmp(b_ts).then_with(|| a_key.cmp(b_key)))
-            .map(|(_, key)| key);
-        let Some(key) = oldest_key else {
-            return false;
-        };
-        if let Some(queue) = self.runs.get_mut(&key) {
-            let _ = queue.pop_back();
-            if queue.is_empty() {
-                self.runs.remove(&key);
+            .filter_map(|(key, queue)| {
+                queue
+                    .back()
+                    .map(|run| Reverse((run.started_at_millis, key.clone())))
+            })
+            .collect();
+        let mut freed = 0usize;
+        let mut evicted = 0usize;
+        while freed < target_bytes && evicted < budget {
+            let Some(Reverse((_, job_id))) = heap.pop() else {
+                break;
+            };
+            let (run, next_ts) = {
+                let Some(queue) = self.runs.get_mut(&job_id) else {
+                    continue;
+                };
+                let Some(run) = queue.pop_back() else {
+                    self.runs.remove(&job_id);
+                    continue;
+                };
+                let next_ts = queue.back().map(|next| next.started_at_millis);
+                (run, next_ts)
+            };
+            let bucket_emptied = next_ts.is_none();
+            if bucket_emptied {
+                self.runs.remove(&job_id);
             }
-            return true;
+            let delta = evicted_run_bytes(&job_id, &run, bucket_emptied, self.runs.is_empty())?;
+            freed = freed.saturating_add(delta);
+            evicted += 1;
+            if let Some(ts) = next_ts {
+                heap.push(Reverse((ts, job_id)));
+            }
         }
-        false
+        Ok(evicted)
     }
+}
+
+struct PrettyMeasure {
+    bytes: usize,
+    newlines: usize,
+}
+
+impl io::Write for PrettyMeasure {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        for &byte in buf {
+            if byte == b'\n' {
+                self.newlines = self.newlines.saturating_add(1);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn evicted_run_bytes(
+    job_id: &str,
+    run: &StoredRun,
+    bucket_emptied: bool,
+    store_emptied: bool,
+) -> Result<usize, String> {
+    let mut run_measure = PrettyMeasure {
+        bytes: 0,
+        newlines: 0,
+    };
+    serde_json::to_writer_pretty(&mut run_measure, run).map_err(|error| error.to_string())?;
+    let indented_run = run_measure
+        .bytes
+        .saturating_add(6usize.saturating_mul(run_measure.newlines.saturating_add(1)));
+    if !bucket_emptied {
+        return Ok(indented_run.saturating_add(2));
+    }
+    let mut key_measure = PrettyMeasure {
+        bytes: 0,
+        newlines: 0,
+    };
+    serde_json::to_writer(&mut key_measure, job_id).map_err(|error| error.to_string())?;
+    let wrapper = if store_emptied { 18 } else { 16 };
+    Ok(indented_run
+        .saturating_add(key_measure.bytes)
+        .saturating_add(wrapper))
 }
 
 #[must_use]
@@ -1010,5 +1098,234 @@ mod tests {
         let (reloaded, warning) = AutomationStore::open_at(jobs_path, runs_path);
         assert_eq!(warning, None);
         assert_eq!(reloaded.jobs().get("auto-1"), Some(&job));
+    }
+
+    fn sample_run(
+        id: &str,
+        job_id: &str,
+        job_name: &str,
+        started_at_millis: u64,
+        summary: Option<String>,
+        error: Option<String>,
+    ) -> StoredRun {
+        StoredRun {
+            id: id.to_owned(),
+            job_id: job_id.to_owned(),
+            job_name: job_name.to_owned(),
+            trigger: RunTrigger::Scheduled,
+            status: RunStatus::Succeeded,
+            started_at_millis,
+            finished_at_millis: Some(started_at_millis + 100),
+            summary,
+            error,
+            precheck_exit_code: None,
+        }
+    }
+
+    #[test]
+    fn evicted_run_bytes_matches_pretty_json_diff_across_bucket_states() {
+        let mut store = AutomationStore::in_memory();
+        let job_a = sample_job("job-\"a\"\\1", "job-a");
+        let job_b = sample_job("job-b", "job-b");
+        store.jobs_mut().insert(job_a.id.clone(), job_a.clone());
+        store.jobs_mut().insert(job_b.id.clone(), job_b.clone());
+
+        store.push_run(sample_run(
+            "run-1",
+            &job_a.id,
+            &job_a.name,
+            1_700_000_001_000,
+            Some("line1\n\"quoted\"\t\\slash".to_owned()),
+            None,
+        ));
+        store.push_run(sample_run(
+            "run-2",
+            &job_a.id,
+            &job_a.name,
+            1_700_000_002_000,
+            Some("second".to_owned()),
+            None,
+        ));
+        store.push_run(sample_run(
+            "run-3",
+            &job_b.id,
+            &job_b.name,
+            1_700_000_003_000,
+            Some("other bucket".to_owned()),
+            None,
+        ));
+
+        let before = store.serialize_runs().unwrap().len();
+        let popped = store.runs.get_mut(&job_a.id).unwrap().pop_back().unwrap();
+        let delta = evicted_run_bytes(&job_a.id, &popped, false, false).unwrap();
+        let after = store.serialize_runs().unwrap().len();
+        assert_eq!(before - after, delta);
+
+        let before = after;
+        let popped = store.runs.get_mut(&job_a.id).unwrap().pop_back().unwrap();
+        store.runs.remove(&job_a.id);
+        let delta = evicted_run_bytes(&job_a.id, &popped, true, false).unwrap();
+        let after = store.serialize_runs().unwrap().len();
+        assert_eq!(before - after, delta);
+
+        let before = after;
+        let popped = store.runs.get_mut(&job_b.id).unwrap().pop_back().unwrap();
+        store.runs.remove(&job_b.id);
+        let delta = evicted_run_bytes(&job_b.id, &popped, true, true).unwrap();
+        let after = store.serialize_runs().unwrap().len();
+        assert_eq!(before - after, delta);
+    }
+
+    #[test]
+    fn overflow_evicts_oldest_runs_in_batch_with_minimal_reserialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_path = dir.path().join(JOBS_FILE_NAME);
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+        let (mut store, warning) = AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+        assert_eq!(warning, None);
+
+        let bucket_ids: Vec<String> = (0..8).map(|idx| format!("job-{idx:02}")).collect();
+        for (idx, job_id) in bucket_ids.iter().enumerate() {
+            let job = sample_job(job_id, &format!("job-name-{idx:02}"));
+            store.jobs_mut().insert(job.id.clone(), job);
+        }
+        let solo_job = sample_job("job-solo", "job-solo");
+        store
+            .jobs_mut()
+            .insert(solo_job.id.clone(), solo_job.clone());
+        store.save_jobs().unwrap();
+
+        let mut expected_order: Vec<(u64, String, String)> = Vec::new();
+        let solo_ts = 1_700_000_000_000;
+        store.push_run(sample_run(
+            "old-solo",
+            &solo_job.id,
+            &solo_job.name,
+            solo_ts,
+            Some("s".to_owned()),
+            None,
+        ));
+        expected_order.push((solo_ts, solo_job.id.clone(), "old-solo".to_owned()));
+
+        for idx in 0..24usize {
+            let job_idx = idx % bucket_ids.len();
+            let job_id = &bucket_ids[job_idx];
+            let ts = 1_700_000_001_000 + u64::try_from(idx / 4).unwrap() * 1000;
+            let run_id = format!("old-{idx:04}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{job_idx:02}"),
+                ts,
+                Some("ok".to_owned()),
+                None,
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+        }
+
+        let big_summary = "x".repeat(SUMMARY_BYTES_MAX);
+        let mut fill_idx = 0usize;
+        let fill_probe_run = sample_run(
+            "fill-0000",
+            &bucket_ids[0],
+            "job-name-00",
+            1_700_100_000_000,
+            Some(big_summary.clone()),
+            None,
+        );
+        let per_fill_bytes = evicted_run_bytes(&bucket_ids[0], &fill_probe_run, false, false)
+            .unwrap()
+            .max(1);
+        let base_bytes = store.serialize_runs().unwrap().len();
+        let target_fill_runs = (RUNS_BYTES_MAX.saturating_sub(base_bytes + 8_192)) / per_fill_bytes;
+        for _ in 0..target_fill_runs {
+            let job_idx = fill_idx % bucket_ids.len();
+            let job_id = &bucket_ids[job_idx];
+            let ts = 1_700_100_000_000 + u64::try_from(fill_idx).unwrap() * 1000;
+            let run_id = format!("fill-{fill_idx:04}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{job_idx:02}"),
+                ts,
+                Some(big_summary.clone()),
+                None,
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+            fill_idx += 1;
+        }
+        while store.serialize_runs().unwrap().len() + 6_500 <= RUNS_BYTES_MAX {
+            let job_idx = fill_idx % bucket_ids.len();
+            let job_id = &bucket_ids[job_idx];
+            let ts = 1_700_100_000_000 + u64::try_from(fill_idx).unwrap() * 1000;
+            let run_id = format!("fill-{fill_idx:04}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{job_idx:02}"),
+                ts,
+                Some(big_summary.clone()),
+                None,
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+            fill_idx += 1;
+        }
+
+        for (extra, job_id) in bucket_ids.iter().enumerate().take(2) {
+            let ts = 1_700_999_000_000 + u64::try_from(extra).unwrap() * 1000;
+            let run_id = format!("trigger-big-{extra}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{extra:02}"),
+                ts,
+                Some(big_summary.clone()),
+                Some("e".repeat(ERROR_BYTES_MAX)),
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+        }
+
+        assert!(store.serialize_runs().unwrap().len() > RUNS_BYTES_MAX);
+        let total_before = expected_order.len();
+        expected_order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut serialize_calls = 0usize;
+        store
+            .save_runs_with(|this| {
+                serialize_calls += 1;
+                this.serialize_runs()
+            })
+            .unwrap();
+
+        let total_after: usize = store.all_runs().values().map(VecDeque::len).sum();
+        let evicted = total_before - total_after;
+        assert!(evicted >= 20, "expected >=20 evictions, got {evicted}");
+        assert_eq!(serialize_calls, 2);
+        assert!(store.runs_for(&solo_job.id).is_none());
+
+        let remaining_ids: HashSet<String> = store
+            .all_runs()
+            .values()
+            .flat_map(|queue| queue.iter().map(|run| run.id.clone()))
+            .collect();
+        for (_, _, evicted_id) in &expected_order[..evicted] {
+            assert!(
+                !remaining_ids.contains(evicted_id),
+                "expected {evicted_id} to be evicted"
+            );
+        }
+        for (_, _, kept_id) in &expected_order[evicted..] {
+            assert!(
+                remaining_ids.contains(kept_id),
+                "expected {kept_id} to remain"
+            );
+        }
+
+        let file_len = usize::try_from(fs::metadata(&runs_path).unwrap().len()).unwrap();
+        assert!(file_len <= RUNS_BYTES_MAX);
+
+        let (reloaded, reload_warning) = AutomationStore::open_at(jobs_path, runs_path);
+        assert_eq!(reload_warning, None);
+        assert_eq!(reloaded.all_runs(), store.all_runs());
     }
 }
