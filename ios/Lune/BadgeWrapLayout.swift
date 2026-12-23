@@ -51,12 +51,17 @@ extension LunePhone.Pull {
 }
 
 struct BadgeWrapLayout: Layout {
-    struct Cache {
-        var proposedWidth: CGFloat?
-        var frames: [CGRect] = []
-        var size: CGSize = .zero
-        var valid = false
+    struct Arrangement {
+        let proposedWidth: CGFloat?
+        let frames: [CGRect]
+        let size: CGSize
+
+        func fits(count: Int, width: CGFloat?) -> Bool {
+            frames.count == count && (proposedWidth == width || size.width == width)
+        }
     }
+
+    typealias Cache = Arrangement?
 
     let spacing: CGFloat
 
@@ -66,11 +71,11 @@ struct BadgeWrapLayout: Layout {
     }
 
     func makeCache(subviews: Subviews) -> Cache {
-        Cache()
+        nil
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        cache = Cache()
+        cache = nil
     }
 
     func sizeThatFits(
@@ -117,18 +122,12 @@ struct BadgeWrapLayout: Layout {
         proposedWidth: CGFloat?,
         cache: inout Cache,
         measure: (Int, ProposedViewSize) -> CGSize
-    ) -> (frames: [CGRect], size: CGSize) {
-        let widthMatches =
-            cache.proposedWidth == proposedWidth
-            || (proposedWidth != nil && cache.size.width == proposedWidth)
-        if cache.valid, cache.frames.count == count, widthMatches {
-            return (cache.frames, cache.size)
+    ) -> Arrangement {
+        if let cache, cache.fits(count: count, width: proposedWidth) {
+            return cache
         }
         let result = arrange(count: count, proposedWidth: proposedWidth, measure: measure)
-        cache.proposedWidth = proposedWidth
-        cache.frames = result.frames
-        cache.size = result.size
-        cache.valid = true
+        cache = result
         return result
     }
 
@@ -136,7 +135,7 @@ struct BadgeWrapLayout: Layout {
         count: Int,
         proposedWidth: CGFloat?,
         measure: (Int, ProposedViewSize) -> CGSize
-    ) -> (frames: [CGRect], size: CGSize) {
+    ) -> Arrangement {
         let maxWidth = proposedWidth ?? .infinity
         let itemProposal = ProposedViewSize(width: proposedWidth, height: nil)
         var frames: [CGRect] = []
@@ -162,6 +161,10 @@ struct BadgeWrapLayout: Layout {
         maxLineWidth = max(maxLineWidth, lineWidth)
         totalHeight += lineHeight
         let width = proposedWidth.map { min(maxLineWidth, $0) } ?? maxLineWidth
-        return (frames, CGSize(width: max(0, width), height: max(0, totalHeight)))
+        return Arrangement(
+            proposedWidth: proposedWidth,
+            frames: frames,
+            size: CGSize(width: max(0, width), height: max(0, totalHeight))
+        )
     }
 }

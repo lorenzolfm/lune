@@ -85,53 +85,10 @@ private struct PreparedWork {
 }
 
 struct FilteredWork {
-    let preparedIssues: PreparedIssues
-    let preparedPulls: [PreparedPull]
+    let issues: PreparedIssues
+    let pulls: [PreparedPull]
     let morePulls: Bool
     let mode: WorkFilterMode
-
-    init(
-        preparedIssues: PreparedIssues,
-        preparedPulls: [PreparedPull],
-        morePulls: Bool,
-        mode: WorkFilterMode
-    ) {
-        self.preparedIssues = preparedIssues
-        self.preparedPulls = preparedPulls
-        self.morePulls = morePulls
-        self.mode = mode
-    }
-
-    init(
-        issues: Issues,
-        pulls: [LunePhone.Pull],
-        morePulls: Bool,
-        mode: WorkFilterMode
-    ) {
-        self.preparedIssues =
-            switch issues {
-            case .open(let shown, let more):
-                .open(issues: shown.map(PreparedIssue.init), more: more)
-            case .off:
-                .off
-            }
-        self.preparedPulls = pulls.map(PreparedPull.init)
-        self.morePulls = morePulls
-        self.mode = mode
-    }
-
-    var issues: Issues {
-        switch preparedIssues {
-        case .open(let shown, let more):
-            .open(issues: shown.map(\.issue), more: more)
-        case .off:
-            .off
-        }
-    }
-
-    var pulls: [LunePhone.Pull] {
-        preparedPulls.map(\.pull)
-    }
 
     var isFiltering: Bool {
         if case .filtered = mode { true } else { false }
@@ -143,29 +100,36 @@ struct FilteredWork {
 
     var hasMatches: Bool {
         let hasMatchingIssues =
-            if case .open(let shown, _) = preparedIssues {
+            if case .open(let shown, _) = issues {
                 !shown.isEmpty
             } else {
                 false
             }
-        return hasMatchingIssues || !preparedPulls.isEmpty
+        return hasMatchingIssues || !pulls.isEmpty
     }
 }
 
 struct Listing {
     let listed: Listed
+    private(set) var shown: FilteredWork?
     private let prepared: PreparedWork?
-    private let validIssueIDs: Set<UInt32>
-    private let validPullIDs: Set<UInt32>
     private var selectedIssueIDs: Set<UInt32>
     private var selectedPullIDs: Set<UInt32>
 
+    var query: String {
+        didSet {
+            guard query != oldValue else { return }
+            shown = filtered(by: query)
+        }
+    }
+
     init(_ listed: Listed, keeping kept: Listing?) {
         self.listed = listed
-        let built = Self.prepare(listed)
-        self.prepared = built
-        self.validIssueIDs = built?.issueIDs ?? []
-        self.validPullIDs = built?.pullIDs ?? []
+        let prepared = Self.prepare(listed)
+        self.prepared = prepared
+        let validIssueIDs = prepared?.issueIDs ?? []
+        let validPullIDs = prepared?.pullIDs ?? []
+        query = ""
         if let kept, kept.selectedCount > 0 {
             selectedIssueIDs =
                 kept.selectedIssueIDs.isEmpty
@@ -185,10 +149,17 @@ struct Listing {
             selectedPullIDs.isSubset(of: validPullIDs),
             "selected pull requests must exist in the listing"
         )
-        if !hasSelectableItems {
+        if hasSelectableItems {
+            query = kept?.query ?? ""
+        } else {
             assert(selectedCount == 0, "an empty listing must not hold selections")
         }
+        shown = filtered(by: query)
     }
+
+    private var validIssueIDs: Set<UInt32> { prepared?.issueIDs ?? [] }
+
+    private var validPullIDs: Set<UInt32> { prepared?.pullIDs ?? [] }
 
     private static func prepare(_ listed: Listed) -> PreparedWork? {
         guard case .work(let open, let pulls, let morePulls) = listed else {
@@ -222,25 +193,12 @@ struct Listing {
         !validIssueIDs.isEmpty || !validPullIDs.isEmpty
     }
 
-    func isSelected(issue: IssueNumber) -> Bool {
-        isSelected(issueID: issue.raw())
-    }
-
     func isSelected(issueID: UInt32) -> Bool {
         selectedIssueIDs.contains(issueID)
     }
 
-    func isSelected(pull: PullNumber) -> Bool {
-        isSelected(pullID: pull.raw())
-    }
-
     func isSelected(pullID: UInt32) -> Bool {
         selectedPullIDs.contains(pullID)
-    }
-
-    @discardableResult
-    mutating func toggle(issue: IssueNumber) -> Bool {
-        toggle(issueID: issue.raw())
     }
 
     @discardableResult
@@ -254,11 +212,6 @@ struct Listing {
             "selected issues must exist in the listing"
         )
         return true
-    }
-
-    @discardableResult
-    mutating func toggle(pull: PullNumber) -> Bool {
-        toggle(pullID: pull.raw())
     }
 
     @discardableResult
@@ -337,8 +290,8 @@ struct Listing {
         guard let prepared else { return nil }
         guard let parsed = searchQuery(from: query) else {
             return FilteredWork(
-                preparedIssues: prepared.issues,
-                preparedPulls: prepared.pulls,
+                issues: prepared.issues,
+                pulls: prepared.pulls,
                 morePulls: prepared.morePulls,
                 mode: .unfiltered
             )
@@ -359,8 +312,8 @@ struct Listing {
             "filtered pulls cannot exceed open pulls"
         )
         return FilteredWork(
-            preparedIssues: filteredIssues,
-            preparedPulls: filteredPulls,
+            issues: filteredIssues,
+            pulls: filteredPulls,
             morePulls: false,
             mode: .filtered(query: parsed.trimmed)
         )

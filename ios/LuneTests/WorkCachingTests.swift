@@ -1,6 +1,7 @@
 import LunePhone
 import SwiftUI
 import Testing
+import UIKit
 
 @testable import Lune
 
@@ -31,7 +32,8 @@ struct WorkCachingTests {
             "item 25", "nonexistent multi term",
         ]
         for query in queries {
-            _ = try #require(listing.filtered(by: query))
+            listing.query = query
+            #expect(try #require(listing.shown).query == query)
         }
 
         #expect(fixture.rawCalls() == 100)
@@ -46,7 +48,7 @@ struct WorkCachingTests {
             CGSize(width: 50, height: 20),
             CGSize(width: 80, height: 20),
         ]
-        var cache = BadgeWrapLayout.Cache()
+        var cache: BadgeWrapLayout.Cache = nil
         var measureCalls = 0
         let measure: (Int, ProposedViewSize) -> CGSize = { index, _ in
             measureCalls += 1
@@ -80,11 +82,56 @@ struct WorkCachingTests {
         #expect(widened.frames.allSatisfy { $0.origin.y == 0 })
         #expect(widened.size == CGSize(width: 278, height: 20))
 
-        cache = BadgeWrapLayout.Cache()
+        cache = nil
         let invalidated = layout.arranged(
             count: badgeSizes.count, proposedWidth: 300, cache: &cache, measure: measure)
         #expect(measureCalls == 12)
         #expect(invalidated.frames == widened.frames)
+    }
+
+    @Test func hostedBadgesRemeasureWhenTextOrTypeSizeChanges() {
+        let short = ["ios", "ux", "bug"]
+        let long = ["accessibility", "needs-reproduction", "ux"]
+        let width: CGFloat = 220
+        let host = UIHostingController(rootView: BadgeRow(texts: short, typeSize: .large))
+        #expect(fitted(host, width: width) == fresh(short, .large, width: width))
+
+        for (texts, typeSize) in [
+            (long, DynamicTypeSize.large), (long, .accessibility3), (short, .accessibility3),
+            (Array(short.prefix(2)), .large),
+        ] {
+            let before = fitted(host, width: width)
+            host.rootView = BadgeRow(texts: texts, typeSize: typeSize)
+            let after = fitted(host, width: width)
+            #expect(after != before)
+            #expect(after == fresh(texts, typeSize, width: width))
+        }
+    }
+
+    private struct BadgeRow: View {
+        let texts: [String]
+        let typeSize: DynamicTypeSize
+
+        var body: some View {
+            BadgeWrapLayout(spacing: 6) {
+                ForEach(texts.indices, id: \.self) { index in
+                    Text(texts[index]).font(.caption2).padding(.horizontal, 8)
+                }
+            }
+            .dynamicTypeSize(typeSize)
+        }
+    }
+
+    private func fresh(
+        _ texts: [String], _ typeSize: DynamicTypeSize, width: CGFloat
+    ) -> CGSize {
+        fitted(
+            UIHostingController(rootView: BadgeRow(texts: texts, typeSize: typeSize)),
+            width: width)
+    }
+
+    private func fitted(_ host: UIHostingController<BadgeRow>, width: CGFloat) -> CGSize {
+        host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
     }
 
     private struct HundredItemFixture {

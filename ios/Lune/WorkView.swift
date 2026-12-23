@@ -7,10 +7,8 @@ struct WorkView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @State private var listing: Listing?
-    @State private var filteredWork: FilteredWork?
     @State private var request = Request.idle
     @State private var tackling: Marked?
-    @State private var searchText = ""
 
     private enum Request {
         case idle
@@ -27,7 +25,11 @@ struct WorkView: View {
 
     private var searchAnnouncement: Spoken? {
         guard hasSelectableItems else { return nil }
-        return filteredWork?.searchSpoken
+        return listing?.shown?.searchSpoken
+    }
+
+    private var searchText: Binding<String> {
+        Binding(get: { listing?.query ?? "" }, set: { listing?.query = $0 })
     }
 
     var body: some View {
@@ -36,7 +38,7 @@ struct WorkView: View {
             .navigationBarTitleDisplayMode(.inline)
             .searchableWhen(
                 hasSelectableItems,
-                text: $searchText,
+                text: searchText,
                 prompt: "Filter issues and pull requests"
             )
             .toolbar {
@@ -72,13 +74,6 @@ struct WorkView: View {
                 settles: AnnouncementBus.busySettle
             )
             .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle)
-            .onChange(of: searchText) { _, next in
-                if let listing, listing.hasSelectableItems {
-                    filteredWork = listing.filtered(by: next)
-                } else {
-                    filteredWork = nil
-                }
-            }
             .refreshable { await load() }
             .task { await load() }
     }
@@ -96,19 +91,19 @@ struct WorkView: View {
                     Section {
                         emptyState(for: current.listed)
                     }
-                } else if let filtered = filteredWork {
+                } else if let filtered = current.shown {
                     if case .filtered(let query) = filtered.mode, !filtered.hasMatches {
                         Section {
                             ContentUnavailableView.search(text: query)
                         }
                     } else {
                         issuesSection(
-                            filtered.preparedIssues,
+                            filtered.issues,
                             isFiltering: filtered.isFiltering,
                             current: current
                         )
                         pullsSection(
-                            filtered.preparedPulls,
+                            filtered.pulls,
                             morePulls: filtered.morePulls,
                             isFiltering: filtered.isFiltering,
                             current: current
@@ -225,14 +220,7 @@ struct WorkView: View {
                 request = .idle
                 return
             }
-            let updated = Listing(listed, keeping: listing)
-            listing = updated
-            if !updated.hasSelectableItems {
-                searchText = ""
-                filteredWork = nil
-            } else {
-                filteredWork = updated.filtered(by: searchText)
-            }
+            listing = Listing(listed, keeping: listing)
             request = .idle
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else {
