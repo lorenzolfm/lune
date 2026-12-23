@@ -1,18 +1,14 @@
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use super::Session;
 use super::push::{CAUSES_MAX, CauseKey};
 use super::schedule::SchedulerState;
 use super::tz::LocalDate;
+use crate::state::{self, PrivateFileSpec, WriteDurability};
 
 const PROACTIVE_FILE: &str = "proactive.json";
 const BRIEF_FILE: &str = "brief.json";
@@ -21,7 +17,7 @@ const STORE_VERSION: u32 = 1;
 const STORE_BYTES_MAX: usize = 512 * 1024;
 pub const BRIEF_BYTES_MAX: usize = 64 * 1024;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const PRIVATE_FILE: PrivateFileSpec = PrivateFileSpec::new("talk store", ".talk", STORE_BYTES_MAX);
 
 const JSON_ESCAPE_EXPANSION_MAX: usize = 6;
 
@@ -199,7 +195,13 @@ impl ProactiveStore {
                     }
                     return Ok(Saved::SameBytes);
                 }
-                write_private_atomic(path, &bytes)?;
+                state::write_private_in_standard_dir(
+                    path,
+                    &bytes,
+                    PRIVATE_FILE,
+                    WriteDurability::Durable,
+                )
+                .map_err(|error| format!("{}: {error}", path.display()))?;
                 *written = Some(bytes);
                 if state.scheduler != *scheduler {
                     state.scheduler = scheduler.clone();
@@ -215,7 +217,7 @@ impl ProactiveStore {
 
 pub fn load_brief(talk_root: &Path) -> Result<Option<PreparedBrief>, String> {
     let path = talk_root.join(BRIEF_FILE);
-    let Some(bytes) = read_private_file(&path, STORE_BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(&path, PRIVATE_FILE)? else {
         return Ok(None);
     };
     let disk: DiskBrief =
@@ -260,11 +262,13 @@ pub fn save_brief(talk_root: &Path, brief: &PreparedBrief) -> Result<(), String>
     let bytes = serde_json::to_vec_pretty(&disk)
         .map_err(|error| format!("talk brief did not serialize: {error}"))?;
     assert!(bytes.len() <= STORE_BYTES_MAX);
-    write_private_atomic(&talk_root.join(BRIEF_FILE), &bytes)
+    let path = talk_root.join(BRIEF_FILE);
+    state::write_private_in_standard_dir(&path, &bytes, PRIVATE_FILE, WriteDurability::Durable)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn load_proactive(path: &Path) -> Result<(StoredProactive, Option<Vec<u8>>), String> {
-    let Some(bytes) = read_private_file(path, STORE_BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(path, PRIVATE_FILE)? else {
         return Ok((StoredProactive::default(), None));
     };
     let disk: DiskProactive =
@@ -305,69 +309,6 @@ fn load_proactive(path: &Path) -> Result<(StoredProactive, Option<Vec<u8>>), Str
     Ok((state, Some(bytes)))
 }
 
-pub(super) fn read_private_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-    assert!(max_bytes > 0);
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    let stat = rustix::fs::fstat(&fd).map_err(|error| format!("{}: {error}", path.display()))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let uid = rustix::process::getuid().as_raw();
-    if stat.st_uid != uid {
-        return Err(format!(
-            "{} is owned by uid {}, not {uid}",
-            path.display(),
-            stat.st_uid
-        ));
-    }
-    if stat.st_mode & 0o077 != 0 {
-        return Err(format!(
-            "{} is accessible to group or others",
-            path.display()
-        ));
-    }
-    let file = File::from(fd);
-    let limit = u64::try_from(max_bytes).expect("max_bytes fits u64") + 1;
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > max_bytes {
-        return Err(format!("{} exceeds {max_bytes} bytes", path.display()));
-    }
-    Ok(Some(bytes))
-}
-
-pub(super) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Err(format!("{} has no parent directory", path.display()));
-    };
-    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".talk.{}.{seq}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|error| format!("{}: {error}", tmp.display()))?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("{}: {error}", tmp.display()));
-    }
-    drop(file);
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("{}: {error}", path.display()));
-    }
-    Ok(())
-}
-
 fn system_time_to_millis(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH)
         .ok()
@@ -391,6 +332,7 @@ fn clamp_utf8(text: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
