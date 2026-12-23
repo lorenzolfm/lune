@@ -1436,6 +1436,7 @@ impl DiffPanel {
         buffer: &mut Buffer,
         area: Rect,
         shortcuts: SingleKeyShortcuts,
+        has_free_agent: bool,
     ) -> Option<crate::cursor::CursorPlacement> {
         self.last_area = area;
         if area.is_empty() {
@@ -1557,7 +1558,9 @@ impl DiffPanel {
             return panel_editor.draw(buffer, inner);
         }
         if self.source_control.has_modal() {
-            return self.source_control.draw_modal(buffer, inner);
+            return self
+                .source_control
+                .draw_modal(buffer, inner, has_free_agent);
         }
         active_cursor.or_else(|| crate::cursor::navigation_on_row(buffer, inner, header.y))
     }
@@ -3866,7 +3869,7 @@ index 3333333..4444444 100644
     fn render_lines(panel: &mut DiffPanel, width: u16, height: u16) -> (Buffer, Vec<String>) {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
         let mut lines = Vec::new();
         for y in 0..height {
             let mut row = String::new();
@@ -4948,7 +4951,7 @@ new mode 100755\n";
         assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
         let mut buffer = Buffer::empty(area);
         let cursor = panel
-            .draw(&mut buffer, area, SingleKeyShortcuts::Enabled)
+            .draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false)
             .expect("a row is active");
         let y = cursor.position.y;
         let row_at =
@@ -4990,7 +4993,7 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 16);
         let mut active_buf = Buffer::empty(area);
-        panel.draw(&mut active_buf, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut active_buf, area, SingleKeyShortcuts::Enabled, false);
         moonlight::Look::Colourless.recolour(&mut active_buf);
         let active_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -5017,7 +5020,7 @@ new mode 100755\n";
 
         assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
         let mut inactive_buf = Buffer::empty(area);
-        panel.draw(&mut inactive_buf, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut inactive_buf, area, SingleKeyShortcuts::Enabled, false);
         moonlight::Look::Colourless.recolour(&mut inactive_buf);
         let inactive_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -5039,7 +5042,7 @@ new mode 100755\n";
         assert_eq!(panel.key(&key(KeyCode::Char('v'))), DiffPanelAction::None);
         assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
         let mut selected_buf = Buffer::empty(area);
-        panel.draw(&mut selected_buf, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut selected_buf, area, SingleKeyShortcuts::Enabled, false);
         moonlight::Look::Colourless.recolour(&mut selected_buf);
         let selected_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -5457,11 +5460,11 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 30);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
         let rebuilds_after_first = panel.comment_cache_rebuilds;
 
         for _ in 0..100 {
-            panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+            panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
         }
 
         assert_eq!(
@@ -5491,7 +5494,7 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 30);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
     }
 
     #[test]

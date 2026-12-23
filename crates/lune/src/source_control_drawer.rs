@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::git::ShortBranch;
@@ -376,6 +378,13 @@ impl SourceControlDrawer {
         self.modal.is_some()
     }
 
+    pub fn finish_commit_handoff(&mut self) {
+        if let Some(Modal::Commit { message, .. }) = &mut self.modal {
+            self.unsent_message = std::mem::take(message);
+            self.modal = None;
+        }
+    }
+
     #[must_use]
     pub fn open(&mut self) -> DrawerAction {
         self.open = true;
@@ -483,7 +492,7 @@ impl SourceControlDrawer {
                 let failed = committed.err().map(|why| Modal::Commit {
                     message,
                     amend,
-                    trouble: Some(Trouble::Commit(why)),
+                    trouble: Some(commit_trouble(why)),
                 });
                 self.show_failure(failed)
             }
@@ -742,15 +751,11 @@ impl SourceControlDrawer {
             (
                 'f',
                 Some(Modal::Commit {
-                    message,
                     trouble: Some(Trouble::Commit(why)),
                     ..
                 }),
             ) => {
-                let why = std::mem::take(why);
-                self.unsent_message = std::mem::take(message);
-                self.modal = None;
-                return DrawerAction::FixCommitWithAgent(why);
+                return DrawerAction::FixCommitWithAgent(why.clone());
             }
             (
                 's',
@@ -762,6 +767,17 @@ impl SourceControlDrawer {
             ) => {
                 if message.trim().is_empty() {
                     *trouble = Some(Trouble::Other("the commit message is empty".to_owned()));
+                    return DrawerAction::None;
+                }
+                if !*amend
+                    && self
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| staged_count(status) == 0)
+                {
+                    *trouble = Some(Trouble::Other(
+                        "nothing is staged to commit; press Esc and stage files first".to_owned(),
+                    ));
                     return DrawerAction::None;
                 }
                 *trouble = None;
@@ -903,7 +919,12 @@ impl SourceControlDrawer {
         cursor::navigation_on_row(buffer, area, selected_y)
     }
 
-    pub fn draw_modal(&self, buffer: &mut Buffer, area: Rect) -> Option<CursorPlacement> {
+    pub fn draw_modal(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        has_free_agent: bool,
+    ) -> Option<CursorPlacement> {
         let modal = self.modal.as_ref()?;
         let box_room = BoxRoom::of(area)?;
         let (inner, room) = (box_room.inner(), box_room.room());
@@ -947,15 +968,25 @@ impl SourceControlDrawer {
                 ("Push with --force-with-lease?", lines, None)
             }
         };
-        let footer = modal_footer(modal, inner, room);
+        let footer = modal_footer(modal, inner, room, has_free_agent);
         let content_room = room.saturating_sub(footer.len()).max(1);
         let cursor_row = text_cursor.map_or(0, |(row, _)| row);
         let start = (cursor_row + 1).saturating_sub(content_room);
         let mut lines: Vec<Line<'static>> =
             content.into_iter().skip(start).take(content_room).collect();
         lines.extend(footer);
-        let right = self.in_flight.as_ref().map_or("", SourceControlAsk::label);
-        let drawn = box_room.draw(buffer, title, right, &lines);
+        let right: Cow<'_, str> = if let Some(ask) = &self.in_flight {
+            Cow::Borrowed(ask.label())
+        } else if matches!(modal, Modal::Commit { .. }) {
+            match (&self.reading, &self.status) {
+                (_, Some(status)) => Cow::Owned(staged_summary(status)),
+                (Reading::InFlight, None) => Cow::Borrowed(SourceControlAsk::Status.label()),
+                (_, None) => Cow::Borrowed(""),
+            }
+        } else {
+            Cow::Borrowed("")
+        };
+        let drawn = box_room.draw(buffer, title, &right, &lines);
         let shown = cursor::box_content(drawn);
         match text_cursor {
             Some((row, column)) => CursorPlacement::text_input_at(shown, row - start, column),
@@ -964,13 +995,35 @@ impl SourceControlDrawer {
     }
 }
 
-fn counts(status: &WorktreeStatus) -> String {
-    let staged = status
+fn commit_trouble(why: String) -> Trouble {
+    if is_precondition_commit_error(&why) {
+        Trouble::Other(why)
+    } else {
+        Trouble::Commit(why)
+    }
+}
+
+fn is_precondition_commit_error(why: &str) -> bool {
+    why.contains("nothing to commit")
+        || why.contains("nothing added to commit")
+        || why.contains("no changes added to commit")
+        || why.contains("cannot commit while a git ")
+}
+
+fn staged_count(status: &WorktreeStatus) -> usize {
+    status
         .files
         .iter()
         .filter(|file| matches!(file.state, FileState::Staged | FileState::PartlyStaged))
-        .count();
-    let mut parts = vec![format!("{staged}/{} staged", status.files.len())];
+        .count()
+}
+
+fn staged_summary(status: &WorktreeStatus) -> String {
+    format!("{}/{} staged", staged_count(status), status.files.len())
+}
+
+fn counts(status: &WorktreeStatus) -> String {
+    let mut parts = vec![staged_summary(status)];
     if let Some(Divergence { ahead, behind }) = status.upstream {
         if ahead > 0 {
             parts.push(format!("↑{ahead}"));
@@ -1017,8 +1070,26 @@ fn pull_fields(
     (lines, at)
 }
 
-fn modal_footer(modal: &Modal, inner: usize, room: usize) -> Vec<Line<'static>> {
+fn modal_footer(
+    modal: &Modal,
+    inner: usize,
+    room: usize,
+    has_free_agent: bool,
+) -> Vec<Line<'static>> {
     let (trouble, keys): (Option<&str>, &[(Hint, &str)]) = match modal {
+        Modal::Commit {
+            trouble: Some(trouble @ Trouble::Commit(_)),
+            ..
+        } if has_free_agent => (
+            Some(trouble.why()),
+            &[
+                (Hint::Ctrl('s'), "Retry"),
+                (Hint::Ctrl('f'), "Fix with agent"),
+                (Hint::Ctrl('a'), "Amend"),
+                (Hint::Ctrl('g'), "AI draft"),
+                (Hint::Esc, "Cancel"),
+            ],
+        ),
         Modal::Commit {
             trouble: Some(trouble @ Trouble::Commit(_)),
             ..
@@ -1026,7 +1097,8 @@ fn modal_footer(modal: &Modal, inner: usize, room: usize) -> Vec<Line<'static>> 
             Some(trouble.why()),
             &[
                 (Hint::Ctrl('s'), "Retry"),
-                (Hint::Ctrl('f'), "Fix with agent"),
+                (Hint::Ctrl('a'), "Amend"),
+                (Hint::Ctrl('g'), "AI draft"),
                 (Hint::Esc, "Cancel"),
             ],
         ),
@@ -1112,11 +1184,19 @@ mod tests {
         }
     }
 
-    fn opened() -> SourceControlDrawer {
+    fn opened_with(state: FileState) -> SourceControlDrawer {
         let mut drawer = SourceControlDrawer::new();
         assert_eq!(drawer.open(), DrawerAction::Ask(SourceControlAsk::Status));
-        assert!(!drawer.answered(SourceControlAnswer::Status(Ok(status(FileState::Unstaged)))));
+        assert!(!drawer.answered(SourceControlAnswer::Status(Ok(status(state)))));
         drawer
+    }
+
+    fn opened() -> SourceControlDrawer {
+        opened_with(FileState::Unstaged)
+    }
+
+    fn opened_staged() -> SourceControlDrawer {
+        opened_with(FileState::Staged)
     }
 
     fn commit_of(message: &str) -> DrawerAction {
@@ -1130,15 +1210,19 @@ mod tests {
         SourceControlAnswer::Committed(Err("hook: rustfmt".to_owned()))
     }
 
-    fn shown(drawer: &SourceControlDrawer, area: Rect) -> String {
+    fn shown_modal(drawer: &SourceControlDrawer, area: Rect, has_free_agent: bool) -> String {
         let mut buffer = Buffer::empty(area);
         drawer.draw_drawer(&mut buffer, area);
-        drawer.draw_modal(&mut buffer, area);
+        drawer.draw_modal(&mut buffer, area, has_free_agent);
         buffer
             .content()
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect()
+    }
+
+    fn shown(drawer: &SourceControlDrawer, area: Rect) -> String {
+        shown_modal(drawer, area, true)
     }
 
     #[test]
@@ -1161,7 +1245,7 @@ mod tests {
 
     #[test]
     fn a_failed_commit_keeps_its_message_through_retry_and_handoff() {
-        let mut drawer = opened();
+        let mut drawer = opened_staged();
         drawer.key(&press(KeyCode::Char('c')), ON);
         typed(&mut drawer, "Add it");
         assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
@@ -1174,6 +1258,8 @@ mod tests {
             drawer.key(&ctrl('f'), ON),
             DrawerAction::FixCommitWithAgent("hook: rustfmt".to_owned())
         );
+        assert!(drawer.has_modal());
+        drawer.finish_commit_handoff();
         assert!(!drawer.has_modal());
         drawer.key(&press(KeyCode::Char('c')), ON);
         assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
@@ -1181,7 +1267,7 @@ mod tests {
 
     #[test]
     fn a_commit_in_flight_is_sent_once_and_comes_back_when_it_fails_unseen() {
-        let mut drawer = opened();
+        let mut drawer = opened_staged();
         drawer.key(&press(KeyCode::Char('c')), ON);
         typed(&mut drawer, "Add it");
         assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Add it"));
@@ -1202,7 +1288,7 @@ mod tests {
 
     #[test]
     fn an_answer_to_an_ask_of_an_earlier_panel_leaves_what_is_typed() {
-        let mut drawer = opened();
+        let mut drawer = opened_staged();
         drawer.key(&press(KeyCode::Char('c')), ON);
         typed(&mut drawer, "New");
         let committed = Committed {
@@ -1279,7 +1365,7 @@ mod tests {
 
     #[test]
     fn a_draft_left_with_esc_writes_over_nothing() {
-        let mut drawer = opened();
+        let mut drawer = opened_staged();
         drawer.key(&press(KeyCode::Char('c')), ON);
         drawer.key(&ctrl('g'), ON);
         drawer.key(&press(KeyCode::Esc), ON);
@@ -1336,7 +1422,7 @@ mod tests {
         assert!(drawer.paste("the\x1b end"));
         let area = Rect::new(0, 0, 60, 12);
         let mut buffer = Buffer::empty(area);
-        let cursor = drawer.draw_modal(&mut buffer, area).unwrap();
+        let cursor = drawer.draw_modal(&mut buffer, area, true).unwrap();
         assert_eq!(cursor.role, cursor::CursorRole::TextInput);
         let text = shown(&drawer, area);
         assert!(text.contains("the end"), "{text}");
@@ -1351,7 +1437,7 @@ mod tests {
 
     #[test]
     fn typed_text_is_bounded() {
-        let mut drawer = opened();
+        let mut drawer = opened_staged();
         drawer.key(&press(KeyCode::Char('c')), ON);
         assert!(drawer.paste(&"x".repeat(TEXT_BYTES_MAX + 1)));
         typed(&mut drawer, "y");
@@ -1361,5 +1447,101 @@ mod tests {
             panic!("the bounded message is committed");
         };
         assert_eq!(message.len(), TEXT_BYTES_MAX);
+    }
+
+    #[test]
+    fn rejected_commit_handoff_preserves_modal_and_error_text() {
+        let mut drawer = opened_staged();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "Keep me");
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Keep me"));
+        assert!(drawer.answered(hook_failed()));
+
+        assert_eq!(
+            drawer.key(&ctrl('f'), ON),
+            DrawerAction::FixCommitWithAgent("hook: rustfmt".to_owned())
+        );
+        assert!(drawer.has_modal());
+        let text = shown_modal(&drawer, Rect::new(0, 0, 72, 20), false);
+        assert!(text.contains("hook: rustfmt"), "{text}");
+        assert!(text.contains("Keep me"), "{text}");
+        assert_eq!(
+            drawer.key(&ctrl('f'), ON),
+            DrawerAction::FixCommitWithAgent("hook: rustfmt".to_owned())
+        );
+    }
+
+    #[test]
+    fn commit_error_footer_gates_agent_hint_and_keeps_active_shortcuts() {
+        let mut drawer = opened_staged();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "Fix it");
+        assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Fix it"));
+        assert!(drawer.answered(hook_failed()));
+
+        let area = Rect::new(0, 0, 72, 20);
+        let with_agent = shown_modal(&drawer, area, true);
+        for hint in ["Retry", "Fix with agent", "Amend", "AI draft", "Cancel"] {
+            assert!(with_agent.contains(hint), "{hint} in {with_agent}");
+        }
+
+        let without_agent = shown_modal(&drawer, area, false);
+        assert!(!without_agent.contains("Fix with agent"), "{without_agent}");
+        for hint in ["Retry", "Amend", "AI draft", "Cancel"] {
+            assert!(without_agent.contains(hint), "{hint} in {without_agent}");
+        }
+    }
+
+    #[test]
+    fn commit_modal_shows_staged_count_and_guards_empty_staging() {
+        let mut drawer = opened();
+        drawer.key(&press(KeyCode::Char('c')), ON);
+        typed(&mut drawer, "Nothing staged");
+        let area = Rect::new(0, 0, 72, 20);
+        let before = shown_modal(&drawer, area, true);
+        assert!(before.contains("0/1 staged"), "{before}");
+
+        assert_eq!(drawer.key(&ctrl('s'), ON), DrawerAction::None);
+        assert!(drawer.has_modal());
+        let blocked = shown_modal(&drawer, area, true);
+        assert!(blocked.contains("Esc"), "{blocked}");
+        assert!(blocked.contains("stage"), "{blocked}");
+        assert!(!blocked.contains("Fix with agent"), "{blocked}");
+        for hint in ["Commit", "Amend", "AI draft", "Cancel"] {
+            assert!(blocked.contains(hint), "{hint} in {blocked}");
+        }
+        assert_eq!(drawer.key(&ctrl('f'), ON), DrawerAction::None);
+
+        assert_eq!(drawer.key(&ctrl('a'), ON), DrawerAction::None);
+        assert_eq!(
+            drawer.key(&ctrl('s'), ON),
+            DrawerAction::Ask(SourceControlAsk::Commit {
+                message: "Nothing staged".to_owned(),
+                amend: true,
+            })
+        );
+    }
+
+    #[test]
+    fn commit_without_loaded_status_submits_and_classifies_precondition_errors() {
+        for error in [
+            "git commit failed: On branch feat\nnothing to commit, working tree clean",
+            "git commit failed: nothing added to commit but untracked files present",
+            "git commit failed: no changes added to commit (use \"git add\")",
+            "cannot commit while a git rebase is in progress in /tmp/repo; finish or abort it first",
+        ] {
+            let mut drawer = SourceControlDrawer::new();
+            let _ = drawer.open();
+            let _ = drawer.start(SourceControlIntent::Commit);
+            typed(&mut drawer, "Try commit");
+            assert_eq!(drawer.key(&ctrl('s'), ON), commit_of("Try commit"));
+            assert!(drawer.answered(SourceControlAnswer::Committed(Err(error.to_owned()))));
+            assert_eq!(drawer.key(&ctrl('f'), ON), DrawerAction::None);
+            let text = shown_modal(&drawer, Rect::new(0, 0, 72, 20), true);
+            assert!(!text.contains("Fix with agent"), "{error}: {text}");
+            for hint in ["Commit", "Amend", "AI draft", "Cancel"] {
+                assert!(text.contains(hint), "{hint} in {text}");
+            }
+        }
     }
 }

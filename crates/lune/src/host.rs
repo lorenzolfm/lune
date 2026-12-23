@@ -9859,7 +9859,7 @@ impl App {
                         self.ask_source_control(&on, worktree, ask, now);
                     }
                     DiffPanelAction::FixCommitWithAgent(why) => {
-                        self.fix_commit_with_agent(on, worktree, &why);
+                        self.fix_commit_with_agent(&on, worktree, &why);
                     }
                 }
                 true
@@ -12980,8 +12980,8 @@ impl App {
         }
     }
 
-    fn fix_commit_with_agent(&mut self, on: Machine, worktree: WorktreeId, why: &str) {
-        let agents = self.sidebar.worktree_agents(&on, worktree);
+    fn fix_commit_with_agent(&mut self, on: &Machine, worktree: WorktreeId, why: &str) {
+        let agents = self.sidebar.worktree_agents(on, worktree);
         let Some(target) = agents
             .into_iter()
             .find(|agent| agent.send_warning().is_none())
@@ -12993,7 +12993,7 @@ impl App {
             return;
         };
         self.queue_effect(Effect::SendCommitFix {
-            on,
+            on: on.clone(),
             key: target.key,
             label: target.label,
             prompt: format!(
@@ -13001,6 +13001,9 @@ impl App {
                  hooks, and leave the commit to me:\n\n{why}\n"
             ),
         });
+        if let Some(drawer) = self.source_control_of(on, worktree) {
+            drawer.finish_commit_handoff();
+        }
     }
 
     fn review_sync_busy(&mut self, generation: NonZeroU64) {
@@ -16617,10 +16620,16 @@ impl App {
                 }
             }
         }
-        let diff_cursor = self
-            .diff_panel
-            .as_mut()
-            .and_then(|open| open.panel.draw(buffer, diff_area, shortcuts));
+        let diff_cursor = self.diff_panel.as_mut().and_then(|open| {
+            let on = open.source.machine();
+            let has_free_agent = self
+                .sidebar
+                .worktree_agents(&on, open.worktree)
+                .into_iter()
+                .any(|agent| agent.send_warning().is_none());
+            open.panel
+                .draw(buffer, diff_area, shortcuts, has_free_agent)
+        });
         let (beside, log_cursor) = match &mut self.log {
             Some(open) => {
                 let (log_cadence, log_cursor) =
@@ -24508,6 +24517,96 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.close_diff_panel(now.system);
         let late = SourceControlAnswer::Status(Err("late".to_owned()));
         assert!(!answered(&mut app, late), "a closed panel drops its status");
+    }
+
+    #[test]
+    fn fix_commit_with_agent_keeps_modal_open_until_free_agent_accepts() {
+        let (mut app, _inbox, _state) = test_app(160, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let _ = app.take_effects();
+
+        app.follow(
+            Asked::SourceControl {
+                on: Machine::Local,
+                worktree,
+                intent: SourceControlIntent::Commit,
+            },
+            now,
+        );
+        let _ = app.take_effects();
+        let status = luned::source_control::WorktreeStatus {
+            branch: Some("work".to_owned()),
+            base_branch: None,
+            upstream: None,
+            files: vec![luned::source_control::WorktreeFile {
+                path: "a.txt".to_owned(),
+                state: luned::source_control::FileState::Staged,
+            }],
+            in_progress: None,
+        };
+        assert!(app.source_control_answered(
+            &Machine::Local,
+            worktree,
+            SourceControlAnswer::Status(Ok(status)),
+        ));
+
+        for ch in "Keep commit".chars() {
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::from(KeyCode::Char(ch)))),
+                now,
+            );
+        }
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.handle_at(Event::Input(Input::Key(ctrl_s)), now);
+        let _ = app.take_effects();
+
+        assert!(app.source_control_answered(
+            &Machine::Local,
+            worktree,
+            SourceControlAnswer::Committed(Err("hook: clippy".to_owned())),
+        ));
+        let screen = |app: &mut App| painted_text(&painted_buffer(app, 160, 30, now)).join("\n");
+        let screen_busy = screen(&mut app);
+        assert!(screen_busy.contains("hook: clippy"), "{screen_busy}");
+        assert!(!screen_busy.contains("Fix with agent"), "{screen_busy}");
+
+        let ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        app.handle_at(Event::Input(Input::Key(ctrl_f)), now);
+        assert!(
+            app.take_effects()
+                .into_iter()
+                .all(|effect| !matches!(effect, Effect::SendCommitFix { .. }))
+        );
+        assert!(
+            app.source_control_of(&Machine::Local, worktree)
+                .unwrap()
+                .has_modal()
+        );
+        let screen_after_reject = screen(&mut app);
+        assert!(
+            screen_after_reject.contains("hook: clippy"),
+            "{screen_after_reject}"
+        );
+
+        let mut free_host = busy_host(2, "work");
+        free_host.agents[0].reported_status = Some(luned::api::agent::ReportedStatus::Idle(()));
+        app.handle_at(Event::Daemon(Ok(free_host)), now);
+        let screen_free = screen(&mut app);
+        assert!(screen_free.contains("Fix with agent"), "{screen_free}");
+
+        app.handle_at(Event::Input(Input::Key(ctrl_f)), now);
+        assert!(
+            app.take_effects()
+                .into_iter()
+                .any(|effect| matches!(effect, Effect::SendCommitFix { .. }))
+        );
+        assert!(
+            !app.source_control_of(&Machine::Local, worktree)
+                .unwrap()
+                .has_modal()
+        );
     }
 
     #[test]
