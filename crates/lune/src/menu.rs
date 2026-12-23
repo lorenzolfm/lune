@@ -2616,6 +2616,7 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceControlIntent {
+    Inspect,
     Commit,
     Push,
     CreatePull,
@@ -3463,6 +3464,10 @@ impl Context {
             Action::Forward => Offer::Forward,
             Action::Update => Offer::Update,
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
+            Action::SourceControl => Offer::SourceControl(
+                self.worktree_row()?.place.worktree,
+                SourceControlIntent::Inspect,
+            ),
             Action::Commit => Offer::SourceControl(
                 self.worktree_row()?.place.worktree,
                 SourceControlIntent::Commit,
@@ -14144,5 +14149,42 @@ mod tests {
             closed(menu.key(&char('d'))),
             Done::Shortcut(Shortcut::Dictate)
         );
+    }
+
+    #[test]
+    fn git_menu_offers_source_control_inspect_without_changing_other_intents() {
+        let context = view_row();
+        assert!(context.offer(Action::SourceControl).is_some());
+        let (menu, wants) = stays(opened(context, Some('g')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        let lines = text(&menu.lines(40, 14, SpinnerFrame::REST).0);
+        assert!(
+            lines.iter().any(|line| line.contains(" s  Source control")),
+            "{lines:?}"
+        );
+        assert!(matches!(
+            closed(menu.key(&char('s'))),
+            Done::SourceControl {
+                on: Machine::Local,
+                intent: SourceControlIntent::Inspect,
+                ..
+            }
+        ));
+
+        for (key_ch, expected) in [
+            ('m', SourceControlIntent::Commit),
+            ('u', SourceControlIntent::Push),
+            ('n', SourceControlIntent::CreatePull),
+        ] {
+            let (git_menu, _) = stays(opened(view_row(), Some('g')));
+            assert!(matches!(
+                closed(git_menu.key(&char(key_ch))),
+                Done::SourceControl {
+                    on: Machine::Local,
+                    intent,
+                    ..
+                } if intent == expected
+            ));
+        }
     }
 }
