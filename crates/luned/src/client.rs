@@ -4608,8 +4608,10 @@ mod tests {
     #[test]
     fn bridged_tunnel_scales_past_fixed_window_ceiling_over_50ms_rtt() {
         const TOTAL_BYTES: usize = 16 * 1024 * 1024;
-        const ONE_WAY: Gap = Gap::of(Duration::from_millis(25));
-        const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
+        const ONE_WAY_TIME: Duration = Duration::from_millis(25);
+        const ONE_WAY: Gap = Gap::of(ONE_WAY_TIME);
+        const LOCAL_WINDOWS: u32 = TOTAL_BYTES as u32 / super::STREAM_WINDOW_BYTES;
+        const LOCAL_WINDOW_TIME: Duration = ONE_WAY_TIME.saturating_mul(2 * LOCAL_WINDOWS);
 
         let (_dir, folder) = temp_folder();
         let stub = Stub::own();
@@ -4638,20 +4640,20 @@ mod tests {
             );
 
             assert!(
-                dl_1.is_under(MAX_TRANSFER_TIME),
-                "1-conn download took {dl_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                dl_1.is_under(LOCAL_WINDOW_TIME),
+                "1-conn download took {dl_1:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
             assert!(
-                ul_1.is_under(MAX_TRANSFER_TIME),
-                "1-conn upload took {ul_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                ul_1.is_under(LOCAL_WINDOW_TIME),
+                "1-conn upload took {ul_1:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
             assert!(
-                dl_16.is_under(MAX_TRANSFER_TIME),
-                "16-conn download took {dl_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                dl_16.is_under(LOCAL_WINDOW_TIME),
+                "16-conn download took {dl_16:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
             assert!(
-                ul_16.is_under(MAX_TRANSFER_TIME),
-                "16-conn upload took {ul_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                ul_16.is_under(LOCAL_WINDOW_TIME),
+                "16-conn upload took {ul_16:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
 
             drop(test_bridge);
