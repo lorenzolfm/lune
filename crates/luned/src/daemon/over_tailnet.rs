@@ -26,10 +26,11 @@ use crate::api::{
     PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
     SearchSessionsResponse, SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest, UnwatchReviewResponse,
-    WaitingRequest, WaitingResponse, WatchReviewRequest,
+    SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest,
+    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest,
+    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
@@ -328,6 +329,13 @@ impl Daemon for OverTailnet {
         _: Request<UnwatchReviewRequest>,
     ) -> Result<Response<UnwatchReviewResponse>, Status> {
         Err(unserved("UnwatchReview").into())
+    }
+
+    async fn set_review_hidden(
+        &self,
+        _: Request<SetReviewHiddenRequest>,
+    ) -> Result<Response<SetReviewHiddenResponse>, Status> {
+        Err(unserved("SetReviewHidden").into())
     }
 
     async fn start_orchestrator(
@@ -1429,6 +1437,13 @@ mod tests {
                             .map(drop),
                     ),
                     (
+                        "SetReviewHidden",
+                        device
+                            .set_review_hidden(api::SetReviewHiddenRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
                         "ReadReviewFindings",
                         device
                             .read_review_findings(api::ReadReviewFindingsRequest::default())
@@ -1921,6 +1936,12 @@ mod tests {
                 &self,
                 _: Request<api::UnwatchReviewRequest>,
             ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn set_review_hidden(
+                &self,
+                _: Request<api::SetReviewHiddenRequest>,
+            ) -> Result<Response<api::SetReviewHiddenResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn start_orchestrator(

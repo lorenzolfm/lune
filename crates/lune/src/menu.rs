@@ -48,7 +48,9 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
-use crate::sections::{CLEAR_LEFT_ORDERS, OvernightOrderEntry, Section, Showing};
+use crate::sections::{
+    CLEAR_LEFT_ORDERS, HIDE_REVIEW, OvernightOrderEntry, Section, Showing, TOGGLE_HIDDEN_REVIEWS,
+};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -259,6 +261,14 @@ pub(crate) const OVERNIGHT_KEYS: [(Label, &str); 3] = [
     (
         Label::char(CLEAR_LEFT_ORDERS),
         "Clear orders that need you (Flows)",
+    ),
+];
+
+pub(crate) const REVIEWS_SECTION_KEYS: [(Label, &str); 2] = [
+    (Label::char(HIDE_REVIEW), "Hide or unhide review (Reviews)"),
+    (
+        Label::char(TOGGLE_HIDDEN_REVIEWS),
+        "Show or hide hidden reviews (Reviews)",
     ),
 ];
 
@@ -992,7 +1002,10 @@ impl BareKey {
         }
         if mode == SingleKeyShortcuts::Alt {
             character = plain_char(&ALT_REMAPS, character)?;
-            if Top::of(character).is_none() && character != CLEAR_LEFT_ORDERS {
+            if Top::of(character).is_none()
+                && character != CLEAR_LEFT_ORDERS
+                && character != TOGGLE_HIDDEN_REVIEWS
+            {
                 return None;
             }
         }
@@ -2230,7 +2243,9 @@ impl Chain {
             | Offer::YankIssue(_)
             | Offer::AckPull(..)
             | Offer::PostReviewComments(..)
+            | Offer::HideReview(..)
             | Offer::UnwatchReview(..)
+            | Offer::ToggleHiddenReviews
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
@@ -2417,12 +2432,19 @@ pub enum PaneLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedPrContext {
+    pub page: GitHubPullPage,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
     focus: Focus,
     origin: Origin,
     review_findings: ReviewFindingsContext,
-    watched_pr: Option<GitHubPullPage>,
+    watched_pr: Option<WatchedPrContext>,
+    hidden_reviews_shown: Option<bool>,
     hands_free: bool,
     can_dictate: bool,
     pane_layout: PaneLayout,
@@ -2632,7 +2654,9 @@ enum Offer<'t> {
     YankIssue(Option<&'t Issue>),
     AckPull(&'t PullPage, &'t Dir),
     PostReviewComments(GitHubPullPage, &'t Dir),
+    HideReview(&'t GitHubPullPage, bool),
     UnwatchReview(&'t GitHubPullPage),
+    ToggleHiddenReviews,
     FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -2718,6 +2742,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hidden_reviews_shown: None,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2733,6 +2758,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hidden_reviews_shown: None,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2756,6 +2782,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hidden_reviews_shown: None,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2781,6 +2808,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hidden_reviews_shown: None,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2808,6 +2836,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hidden_reviews_shown: None,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2835,6 +2864,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hidden_reviews_shown: None,
             hands_free: false,
             can_dictate: false,
             pane_layout: PaneLayout::Single,
@@ -2907,6 +2937,10 @@ impl Context {
             {
                 "Edit land hold…"
             }
+            Action::HideReview if self.watched_pr.as_ref().is_some_and(|w| w.hidden) => "Unhide",
+            Action::ToggleHiddenReviews if self.hidden_reviews_shown == Some(true) => {
+                "Hide hidden reviews"
+            }
             _ => action.name(),
         }
     }
@@ -2920,10 +2954,14 @@ impl Context {
     }
 
     #[must_use]
-    pub fn with_watched_pr(mut self, watched_pr: Option<GitHubPullPage>) -> Context {
-        if self.worktree_row().is_some() {
-            self.watched_pr = watched_pr;
-        }
+    pub fn with_watched_pr(mut self, watched_pr: Option<WatchedPrContext>) -> Context {
+        self.watched_pr = watched_pr;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hidden_reviews_toggle(mut self, shown: Option<bool>) -> Context {
+        self.hidden_reviews_shown = shown;
         self
     }
 
@@ -3335,9 +3373,17 @@ impl Context {
                 let page = GitHubPullPage::of(page.clone()).ok()?;
                 Offer::PostReviewComments(page, dir)
             }
+            Action::HideReview => {
+                let watched = self.watched_pr.as_ref()?;
+                Offer::HideReview(&watched.page, !watched.hidden)
+            }
             Action::UnwatchReview => {
-                let page = self.watched_pr.as_ref()?;
-                Offer::UnwatchReview(page)
+                let watched = self.watched_pr.as_ref()?;
+                Offer::UnwatchReview(&watched.page)
+            }
+            Action::ToggleHiddenReviews => {
+                let _ = self.hidden_reviews_shown?;
+                Offer::ToggleHiddenReviews
             }
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
@@ -3947,6 +3993,7 @@ pub enum InteractiveDid {
     Pulls(Pulling),
     Unread(Machine, ProjectId, ViewId),
     Section(Showing),
+    ToggleHiddenReviews,
     Closed(Done),
 }
 
@@ -4090,6 +4137,11 @@ pub enum Done {
         on: Machine,
         page: GitHubPullPage,
         dir: Dir,
+    },
+    SetReviewHidden {
+        on: Machine,
+        page: GitHubPullPage,
+        hidden: bool,
     },
     UnwatchReview {
         on: Machine,
@@ -5358,10 +5410,16 @@ impl InteractiveMenu {
                     dir: dir.clone(),
                 })
             }
+            Offer::HideReview(page, hidden) => InteractiveDid::Closed(Done::SetReviewHidden {
+                on: context.machine().clone(),
+                page: page.clone(),
+                hidden,
+            }),
             Offer::UnwatchReview(page) => InteractiveDid::Closed(Done::UnwatchReview {
                 on: context.machine().clone(),
                 page: page.clone(),
             }),
+            Offer::ToggleHiddenReviews => InteractiveDid::ToggleHiddenReviews,
             Offer::Shortcut(shortcut) => InteractiveDid::Closed(Done::Shortcut(shortcut)),
             Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => InteractiveDid::Closed(Done::StartFlow {
@@ -7695,7 +7753,7 @@ fn pane_single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
 }
 
 impl AllKeys {
-    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 11] {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 12] {
         let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -7804,6 +7862,7 @@ impl AllKeys {
             ("Move", named_normal(&MOVES)),
             ("Sections", named_normal(&SECTION_KEYS)),
             ("Overnight queue", named_normal(&OVERNIGHT_KEYS)),
+            ("Reviews", named_normal(&REVIEWS_SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -8491,6 +8550,9 @@ mod tests {
             InteractiveDid::Section(showing) => {
                 panic!("the menu switched to section {showing:?}")
             }
+            InteractiveDid::ToggleHiddenReviews => {
+                panic!("the menu toggled hidden reviews")
+            }
             InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -8539,6 +8601,7 @@ mod tests {
             InteractiveDid::Pulls(_) => "Pulls",
             InteractiveDid::Unread(..) => "Unread",
             InteractiveDid::Section(_) => "Section",
+            InteractiveDid::ToggleHiddenReviews => "ToggleHiddenReviews",
             InteractiveDid::Closed(_) => "Closed",
         }
     }
@@ -9041,9 +9104,11 @@ mod tests {
             with_open_pr,
             Origin::Sidebar,
         )
-        .with_watched_pr(Some(
-            GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
-        ));
+        .with_watched_pr(Some(WatchedPrContext {
+            page: GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
+            hidden: false,
+        }))
+        .with_hidden_reviews_toggle(Some(false));
         let contexts = [
             own_view(),
             own_view().with_pane_layout(PaneLayout::Split),
@@ -13021,11 +13086,17 @@ mod tests {
 
         let watched_page = GitHubPullPage::of(open_pr.page).unwrap();
         assert!(!make_ctx(None).fits(Action::UnwatchReview));
-        let watched_ctx = make_ctx(None).with_watched_pr(Some(watched_page.clone()));
+        assert!(!make_ctx(None).fits(Action::HideReview));
+        let watched_ctx = make_ctx(None).with_watched_pr(Some(WatchedPrContext {
+            page: watched_page.clone(),
+            hidden: false,
+        }));
         assert!(watched_ctx.fits(Action::UnwatchReview));
+        assert!(watched_ctx.fits(Action::HideReview));
+        assert_eq!(watched_ctx.action_label(Action::HideReview), "Hide");
         let menu = InteractiveMenu::new(
             MenuId::first(),
-            watched_ctx,
+            watched_ctx.clone(),
             Picked::ByYou(Harness::ClaudeCode),
         );
         let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
@@ -13036,9 +13107,69 @@ mod tests {
             closed(did),
             Done::UnwatchReview {
                 on: Machine::Local,
-                page: watched_page,
+                page: watched_page.clone(),
             }
         );
+
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            watched_ctx,
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        assert_eq!(
+            closed(menu.key(&char('H'))),
+            Done::SetReviewHidden {
+                on: Machine::Local,
+                page: watched_page.clone(),
+                hidden: true,
+            }
+        );
+
+        let hidden_review_ctx = Context::of_machine(Machine::Local, Origin::Sidebar)
+            .with_watched_pr(Some(WatchedPrContext {
+                page: watched_page.clone(),
+                hidden: true,
+            }))
+            .with_hidden_reviews_toggle(Some(true));
+        assert!(hidden_review_ctx.fits(Action::HideReview));
+        assert!(hidden_review_ctx.fits(Action::UnwatchReview));
+        assert!(hidden_review_ctx.fits(Action::ToggleHiddenReviews));
+        assert_eq!(hidden_review_ctx.action_label(Action::HideReview), "Unhide");
+        assert_eq!(
+            hidden_review_ctx.action_label(Action::ToggleHiddenReviews),
+            "Hide hidden reviews"
+        );
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            hidden_review_ctx.clone(),
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        assert_eq!(
+            closed(menu.key(&char('H'))),
+            Done::SetReviewHidden {
+                on: Machine::Local,
+                page: watched_page,
+                hidden: false,
+            }
+        );
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            hidden_review_ctx,
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        assert!(matches!(
+            menu.key(&char('v')),
+            InteractiveDid::ToggleHiddenReviews
+        ));
     }
 
     #[test]

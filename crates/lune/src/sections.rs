@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowStatus;
 use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
+use lune_domain::review_watch::{CycleStepReady, WatchedReviewRowState};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
 use lune_domain::rows::OrchestratorTerminal;
 use lune_protocol::agent_status::AgentStatus;
@@ -36,6 +37,8 @@ pub const DONE_FOR: Duration = Duration::from_hours(24);
 
 pub const ENTRIES_MAX: usize = 1024;
 pub const CLEAR_LEFT_ORDERS: char = 'P';
+pub const HIDE_REVIEW: char = 'h';
+pub const TOGGLE_HIDDEN_REVIEWS: char = 'H';
 
 const NAME_INDENT: usize = 1;
 
@@ -1701,16 +1704,105 @@ pub fn sorted_flows(mut flows: Vec<FlowEntry>, wall: SystemTime) -> Vec<FlowEntr
     flows
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewGroup {
+    NeedsPass,
+    Findings,
+    ReadyToPost,
+    Posted,
+    Acked,
+    Hidden,
+}
+
+impl ReviewGroup {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ReviewGroup::NeedsPass => "Needs another pass",
+            ReviewGroup::Findings => ReviewStage::Findings.name(),
+            ReviewGroup::ReadyToPost => ReviewStage::ReadyToPost.name(),
+            ReviewGroup::Posted => ReviewStage::Posted.name(),
+            ReviewGroup::Acked => ReviewStage::Acked.name(),
+            ReviewGroup::Hidden => "Hidden",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewWatchInfo {
+    pub state: WatchedReviewRowState,
+    pub hidden: bool,
+}
+
+impl ReviewWatchInfo {
+    #[must_use]
+    pub fn ready_step(&self) -> Option<CycleStepReady> {
+        match &self.state {
+            WatchedReviewRowState::Ready { step, .. } => Some(*step),
+            WatchedReviewRowState::Quiet
+            | WatchedReviewRowState::Debouncing
+            | WatchedReviewRowState::Running => None,
+        }
+    }
+}
+
+#[must_use]
+pub fn review_headers(
+    hidden_count: usize,
+    show_hidden: bool,
+    shortcuts: SingleKeyShortcuts,
+) -> Vec<String> {
+    if hidden_count == 0 && !show_hidden {
+        return Vec::new();
+    }
+    let toggle = match shortcuts {
+        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => crate::menu::single_key_label(
+            crate::menu::Label::char(TOGGLE_HIDDEN_REVIEWS),
+            shortcuts,
+        ),
+        SingleKeyShortcuts::Disabled => {
+            crate::menu::space_keys(crate::actions::Action::ToggleHiddenReviews)
+        }
+    };
+    let line = if show_hidden {
+        if hidden_count == 0 {
+            format!("showing hidden (none) · {toggle} hide hidden")
+        } else {
+            format!("showing {hidden_count} hidden · {toggle} hide hidden")
+        }
+    } else {
+        format!("{hidden_count} hidden · {toggle} show hidden")
+    };
+    vec![line]
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewEntry {
     pub saved: Arc<SavedReview>,
     pub worktree: Option<(Machine, WorktreeId)>,
+    pub watch: Option<ReviewWatchInfo>,
 }
 
 impl ReviewEntry {
     #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.watch.as_ref().is_some_and(|watch| watch.hidden)
+    }
+
+    #[must_use]
+    pub fn ready_step(&self) -> Option<CycleStepReady> {
+        self.watch
+            .as_ref()
+            .filter(|watch| !watch.hidden)
+            .and_then(ReviewWatchInfo::ready_step)
+    }
+
+    #[must_use]
     pub fn waits(&self) -> bool {
-        self.saved.stage.needs_you()
+        if self.is_hidden() {
+            return false;
+        }
+        self.ready_step().is_some() || self.saved.stage.needs_you()
     }
 
     fn named(&self) -> String {
@@ -1721,42 +1813,102 @@ impl ReviewEntry {
 
 impl Entry for ReviewEntry {
     type Key = String;
-    type Group = ReviewStage;
+    type Group = ReviewGroup;
 
     fn key(&self) -> String {
         self.saved.pr.url().to_owned()
     }
 
-    fn group(&self) -> ReviewStage {
-        self.saved.stage
+    fn group(&self) -> ReviewGroup {
+        if self.is_hidden() {
+            return ReviewGroup::Hidden;
+        }
+        if self.ready_step().is_some() {
+            return ReviewGroup::NeedsPass;
+        }
+        match self.saved.stage {
+            ReviewStage::Findings => ReviewGroup::Findings,
+            ReviewStage::ReadyToPost => ReviewGroup::ReadyToPost,
+            ReviewStage::Posted => ReviewGroup::Posted,
+            ReviewStage::Acked => ReviewGroup::Acked,
+        }
     }
 
-    fn heading(group: ReviewStage) -> Option<&'static str> {
+    fn heading(group: ReviewGroup) -> Option<&'static str> {
         Some(group.name())
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
-        let (glyph, hue) = match self.saved.stage {
-            ReviewStage::Findings => ("● ", moonlight::YELLOW),
-            ReviewStage::ReadyToPost => ("⇡ ", moonlight::ACCENT),
-            ReviewStage::Posted => ("✓ ", moonlight::GREEN),
-            ReviewStage::Acked => ("✓ ", moonlight::BLUE),
+        let group = self.group();
+        let (glyph, glyph_style, name_style) = match group {
+            ReviewGroup::NeedsPass => (
+                format!("{} ", indicators::WAITING_GLYPH),
+                Style::new()
+                    .fg(moonlight::GREEN)
+                    .add_modifier(Modifier::BOLD),
+                Style::new()
+                    .fg(moonlight::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ReviewGroup::Findings => (
+                "● ".to_owned(),
+                Style::new()
+                    .fg(moonlight::YELLOW)
+                    .add_modifier(Modifier::BOLD),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::ReadyToPost => (
+                "⇡ ".to_owned(),
+                Style::new()
+                    .fg(moonlight::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::Posted => (
+                "✓ ".to_owned(),
+                Style::new().fg(moonlight::GREEN),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::Acked => (
+                "✓ ".to_owned(),
+                Style::new().fg(moonlight::BLUE),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::Hidden => (
+                format!("{} ", indicators::ENDED_GLYPH),
+                Style::new().fg(moonlight::MUTE),
+                Style::new().fg(moonlight::MUTE),
+            ),
         };
-        let bold = if self.waits() {
-            Modifier::BOLD
-        } else {
-            Modifier::empty()
-        };
-        let glyph = Span::styled(glyph, Style::new().fg(hue).add_modifier(bold));
-        let name = Style::new().fg(moonlight::TEXT);
-        let mut lines = named_lines(&glyph, &self.named(), name, width);
+        let glyph = Span::styled(glyph, glyph_style);
+        let mut lines = named_lines(&glyph, &self.named(), name_style, width);
         let mute = Style::new().fg(moonlight::MUTE);
         let counts = self.saved.counts;
         let found = match counts.total {
             1 => "1 finding".to_owned(),
             total => format!("{total} findings"),
         };
-        let mut pieces = vec![Piece::kept(found, mute)];
+        let mut pieces = Vec::new();
+        if let Some(step) = self.ready_step() {
+            pieces.push(Piece::kept(
+                step.sidebar_badge(),
+                Style::new()
+                    .fg(moonlight::GREEN)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            pieces.push(Piece::shed(found, mute));
+        } else if self.is_hidden() {
+            pieces.push(Piece::kept("hidden".to_owned(), mute));
+            pieces.push(Piece::shed(found, mute));
+        } else {
+            pieces.push(Piece::kept(found, mute));
+            if matches!(
+                self.watch.as_ref().map(|watch| &watch.state),
+                Some(WatchedReviewRowState::Debouncing | WatchedReviewRowState::Running)
+            ) {
+                pieces.push(Piece::shed("updating".to_owned(), mute));
+            }
+        }
         if counts.posted > 0 {
             pieces.push(Piece::shed(format!("{} posted", counts.posted), mute));
         }
@@ -2161,6 +2313,7 @@ mod tests {
             .map(|saved| ReviewEntry {
                 saved,
                 worktree: None,
+                watch: None,
             })
             .collect();
         let listed: Vec<(u64, ReviewStage)> = entries
@@ -2186,6 +2339,66 @@ mod tests {
         }
         assert!(shown.contains("o/r #10"), "{shown}");
         assert!(shown.contains("3 findings"), "{shown}");
+    }
+
+    #[test]
+    fn review_entries_group_needs_pass_first_and_hidden_last_and_format_headers() {
+        let sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let ready = ReviewEntry {
+            saved: Arc::new(review(11, ReviewStage::Posted, 50)),
+            worktree: None,
+            watch: Some(ReviewWatchInfo {
+                state: WatchedReviewRowState::Ready {
+                    head_sha: sha,
+                    step: CycleStepReady::reply(2, 0).unwrap(),
+                },
+                hidden: false,
+            }),
+        };
+        let hidden = ReviewEntry {
+            saved: Arc::new(review(12, ReviewStage::Findings, 90)),
+            worktree: None,
+            watch: Some(ReviewWatchInfo {
+                state: WatchedReviewRowState::Quiet,
+                hidden: true,
+            }),
+        };
+        assert_eq!(ready.group(), ReviewGroup::NeedsPass);
+        assert!(ready.waits());
+        assert_eq!(hidden.group(), ReviewGroup::Hidden);
+        assert!(!hidden.waits());
+        assert!(ReviewGroup::NeedsPass < ReviewGroup::Findings);
+        assert!(ReviewGroup::Acked < ReviewGroup::Hidden);
+
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let mut sheet = Sheet::default();
+        sheet.set(vec![ready, hidden]);
+        let shown = text(&sheet.laid(40, wall, "").lines).join("\n");
+        assert!(shown.contains("Needs another pass 1"), "{shown}");
+        assert!(shown.contains("2 replies"), "{shown}");
+        assert!(shown.contains("Hidden 1"), "{shown}");
+        assert!(shown.contains("hidden"), "{shown}");
+
+        assert_eq!(
+            review_headers(0, false, SingleKeyShortcuts::Enabled),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            review_headers(2, false, SingleKeyShortcuts::Enabled),
+            vec!["2 hidden · H show hidden"]
+        );
+        assert_eq!(
+            review_headers(2, false, SingleKeyShortcuts::Alt),
+            vec!["2 hidden · Alt H show hidden"]
+        );
+        assert_eq!(
+            review_headers(2, false, SingleKeyShortcuts::Disabled),
+            vec!["2 hidden · Space r v show hidden"]
+        );
+        assert_eq!(
+            review_headers(1, true, SingleKeyShortcuts::Enabled),
+            vec!["showing 1 hidden · H hide hidden"]
+        );
     }
 
     #[test]
@@ -2587,6 +2800,7 @@ mod tests {
             .map(|saved| ReviewEntry {
                 saved,
                 worktree: None,
+                watch: None,
             })
             .collect(),
         );

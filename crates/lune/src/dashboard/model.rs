@@ -515,7 +515,7 @@ fn machine_work(
     let reviews = held
         .watched
         .iter()
-        .filter(|watched| watched.state == ready)
+        .filter(|watched| watched.state == ready && !watched.hidden)
         .map(|watched| ReviewLine {
             number: pull_number(&watched.pr_url),
             spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),

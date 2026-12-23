@@ -1128,6 +1128,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in watches no reviews"))
     }
 
+    async fn set_review_hidden(
+        &self,
+        _: Request<api::SetReviewHiddenRequest>,
+    ) -> Result<Response<api::SetReviewHiddenResponse>, Status> {
+        Err(Status::unimplemented("a stand-in watches no reviews"))
+    }
+
     async fn start_orchestrator(
         &self,
         _: Request<api::StartOrchestratorRequest>,

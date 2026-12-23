@@ -25,10 +25,10 @@ use luned::api::{
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
     ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
-    NeedDoneRequest, On, SearchSessionsRequest, StartFlowRequest, StartOrchestratorRequest,
-    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
+    NeedDoneRequest, On, SearchSessionsRequest, SetReviewHiddenRequest, StartFlowRequest,
+    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest,
+    UpdateMuxResponse, WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -552,6 +552,26 @@ impl Luned {
                 |daemon, patience| async move { daemon.unwatch_review(patience, request).await },
             )?;
         Ok(reply.removed)
+    }
+
+    pub fn set_review_hidden(
+        &mut self,
+        page: &GitHubPullPage,
+        hidden: bool,
+    ) -> Result<lune_domain::review_watch::SetHiddenOutcome, String> {
+        let request = SetReviewHiddenRequest {
+            on: self.asked_on(),
+            url: page.url().to_owned(),
+            hidden,
+        };
+        let reply = self.ask(|daemon, patience| async move {
+            daemon.set_review_hidden(patience, request).await
+        })?;
+        Ok(match (reply.watched, reply.changed) {
+            (false, _) => lune_domain::review_watch::SetHiddenOutcome::NotWatched,
+            (true, true) => lune_domain::review_watch::SetHiddenOutcome::Changed,
+            (true, false) => lune_domain::review_watch::SetHiddenOutcome::Unchanged,
+        })
     }
 
     pub fn read_review_findings(

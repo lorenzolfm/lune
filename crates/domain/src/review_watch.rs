@@ -441,6 +441,13 @@ pub enum WatchEffect {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetHiddenOutcome {
+    Changed,
+    Unchanged,
+    NotWatched,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WatchedPrOnDisk {
@@ -454,6 +461,8 @@ struct WatchedPrOnDisk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<PrActivitySnapshot>,
     phase: WatchPhase,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +474,7 @@ pub struct WatchedPr {
     harness: Option<FlowHarness>,
     baseline: Option<PrActivitySnapshot>,
     phase: WatchPhase,
+    hidden: bool,
 }
 
 impl TryFrom<WatchedPrOnDisk> for WatchedPr {
@@ -531,6 +541,7 @@ impl TryFrom<WatchedPrOnDisk> for WatchedPr {
             harness,
             baseline: raw.baseline,
             phase: raw.phase,
+            hidden: raw.hidden,
         })
     }
 }
@@ -544,6 +555,7 @@ impl From<WatchedPr> for WatchedPrOnDisk {
             harness: watched.harness.map(|harness| harness.program().to_owned()),
             baseline: watched.baseline,
             phase: watched.phase,
+            hidden: watched.hidden,
         }
     }
 }
@@ -577,6 +589,11 @@ impl WatchedPr {
     #[must_use]
     pub fn phase(&self) -> &WatchPhase {
         &self.phase
+    }
+
+    #[must_use]
+    pub const fn is_hidden(&self) -> bool {
+        self.hidden
     }
 
     #[must_use]
@@ -615,6 +632,7 @@ impl WatchedPr {
             worktree_dir: self.worktree_dir.as_ref().map(|d| d.as_str().to_owned()),
             state: state.into(),
             ready_step,
+            hidden: self.hidden,
         }
     }
 }
@@ -636,6 +654,7 @@ pub struct WatchedReviewRow {
     pub last_reviewed_head: GitOid,
     pub worktree_dir: Option<Dir>,
     pub state: WatchedReviewRowState,
+    pub hidden: bool,
 }
 
 impl WatchedReviewRow {
@@ -693,6 +712,7 @@ impl WatchedReviewRow {
             last_reviewed_head,
             worktree_dir,
             state,
+            hidden: said.hidden,
         })
     }
 }
@@ -834,6 +854,7 @@ impl WatchRegistry {
             existing.harness = existing.harness.or(harness);
             existing.baseline = None;
             existing.phase = WatchPhase::Quiet;
+            existing.hidden = false;
             return Ok(());
         }
         if self.watched.len() >= WATCHED_PRS_MAX {
@@ -850,6 +871,7 @@ impl WatchRegistry {
                 harness,
                 baseline: None,
                 phase: WatchPhase::Quiet,
+                hidden: false,
             },
         );
         assert!(self.watched.len() <= WATCHED_PRS_MAX);
@@ -870,6 +892,17 @@ impl WatchRegistry {
 
     pub fn unwatch(&mut self, pr: &GitHubPullPage) -> bool {
         self.watched.remove(&pr_key(pr)).is_some()
+    }
+
+    pub fn set_hidden(&mut self, pr: &GitHubPullPage, hidden: bool) -> SetHiddenOutcome {
+        let Some(existing) = self.watched.get_mut(&pr_key(pr)) else {
+            return SetHiddenOutcome::NotWatched;
+        };
+        if existing.hidden == hidden {
+            return SetHiddenOutcome::Unchanged;
+        }
+        existing.hidden = hidden;
+        SetHiddenOutcome::Changed
     }
 
     pub fn observe_snapshot(
@@ -1091,10 +1124,13 @@ impl WatchRegistry {
             return true;
         }
         item.phase = match step {
-            Some(step) => WatchPhase::CycleReady {
-                head_sha: reviewed_head,
-                step,
-            },
+            Some(step) => {
+                item.hidden = false;
+                WatchPhase::CycleReady {
+                    head_sha: reviewed_head,
+                    step,
+                }
+            }
             None => WatchPhase::Quiet,
         };
         true
@@ -1476,5 +1512,106 @@ mod tests {
             r#"{{"watched":[{{"pr":"https://github.com/cashubtc/cdk/pull/1","last_reviewed_head":"{sha_a}","phase":{{"phase":"cycle-ready","head_sha":"{sha_a}","step":{{"kind":"reply","reply_count":0,"comment_count":0}}}}}}]}}"#
         );
         assert!(WatchRegistry::parse_json(&bad_step).is_err());
+    }
+
+    #[test]
+    fn hiding_persists_keeps_watching_and_auto_unhides_on_cycle_ready() {
+        let mut reg = WatchRegistry::with_quiet_window(180);
+        let page = pr(1594);
+        let missing = pr(9999);
+
+        assert_eq!(reg.set_hidden(&missing, true), SetHiddenOutcome::NotWatched);
+        reg.on_user_posted(page.clone(), sha('a'), None, Some(FlowHarness::Pi))
+            .unwrap();
+        assert!(!reg.get(&page).unwrap().is_hidden());
+        assert_eq!(reg.set_hidden(&page, false), SetHiddenOutcome::Unchanged);
+        assert_eq!(reg.set_hidden(&page, true), SetHiddenOutcome::Changed);
+        assert!(reg.get(&page).unwrap().is_hidden());
+        assert_eq!(reg.set_hidden(&page, true), SetHiddenOutcome::Unchanged);
+
+        let wire = reg.get(&page).unwrap().to_api();
+        assert!(wire.hidden);
+        let decoded = WatchedReviewRow::of_api(&wire).unwrap();
+        assert!(decoded.hidden);
+
+        let encoded = reg.to_json().unwrap();
+        assert!(encoded.contains("\"hidden\": true"), "{encoded}");
+        let mut reloaded = WatchRegistry::parse_json(&encoded).unwrap();
+        reloaded.set_quiet_window_secs(180);
+        assert!(reloaded.get(&page).unwrap().is_hidden());
+
+        let legacy_json = format!(
+            r#"{{"watched":[{{"pr":"{}","last_reviewed_head":"{}","phase":{{"phase":"quiet"}}}}]}}"#,
+            page.url(),
+            sha('a')
+        );
+        let legacy = WatchRegistry::parse_json(&legacy_json).unwrap();
+        assert!(!legacy.get(&page).unwrap().is_hidden());
+
+        assert_eq!(
+            reloaded.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 100),
+            (Vec::new(), true)
+        );
+        assert_eq!(
+            reloaded.observe_snapshot(&page, PrActivitySnapshot::open(sha('b')), 200),
+            (Vec::new(), true)
+        );
+        assert_eq!(reloaded.tick(380).len(), 1);
+        assert!(reloaded.on_cycle_finished(&page, sha('b'), None));
+        assert!(
+            reloaded.get(&page).unwrap().is_hidden(),
+            "cycle finishing with no step keeps the review hidden"
+        );
+
+        assert_eq!(
+            reloaded.observe_snapshot(&page, PrActivitySnapshot::open(sha('c')), 500),
+            (Vec::new(), true)
+        );
+        assert_eq!(reloaded.tick(680).len(), 1);
+        assert_eq!(
+            reloaded.observe_snapshot(&page, PrActivitySnapshot::open(sha('d')), 700),
+            (Vec::new(), true)
+        );
+        let step = CycleStepReady::reply(2, 1).unwrap();
+        assert!(reloaded.on_cycle_finished(&page, sha('c'), Some(step)));
+        assert!(
+            reloaded.get(&page).unwrap().is_hidden(),
+            "pending activity re-debounces before coming back"
+        );
+        assert_eq!(reloaded.tick(880).len(), 1);
+        assert!(reloaded.on_cycle_finished(&page, sha('d'), Some(step)));
+        assert!(
+            !reloaded.get(&page).unwrap().is_hidden(),
+            "cycle-ready brings a hidden review back"
+        );
+        assert_eq!(
+            reloaded.get(&page).unwrap().phase(),
+            &WatchPhase::CycleReady {
+                head_sha: sha('d'),
+                step,
+            }
+        );
+
+        assert_eq!(reloaded.set_hidden(&page, true), SetHiddenOutcome::Changed);
+        assert!(reloaded.get(&page).unwrap().is_hidden());
+        reloaded
+            .on_user_posted(page.clone(), sha('d'), None, None)
+            .unwrap();
+        assert!(!reloaded.get(&page).unwrap().is_hidden());
+
+        assert_eq!(reloaded.set_hidden(&page, true), SetHiddenOutcome::Changed);
+        let mut merged = PrActivitySnapshot::open(sha('d'));
+        merged.state = PullActivityState::Merged;
+        assert_eq!(
+            reloaded.observe_snapshot(&page, merged, 900),
+            (
+                vec![WatchEffect::Unwatched {
+                    pr: page.clone(),
+                    reason: UnwatchReason::Merged,
+                }],
+                true
+            )
+        );
+        assert!(reloaded.get(&page).is_none());
     }
 }
