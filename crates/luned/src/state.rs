@@ -177,7 +177,11 @@ enum OpenDirError {
 
 fn open_dir(dir: &Path, policy: ParentDirPolicy, our_uid: u32) -> Result<OwnedFd, OpenDirError> {
     assert!(!dir.as_os_str().is_empty());
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let links = match policy {
+        ParentDirPolicy::Private0700 => OFlags::NOFOLLOW,
+        ParentDirPolicy::Standard => OFlags::empty(),
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | links;
     let fd = match rustix::fs::open(dir, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Err(OpenDirError::NotFound),
@@ -871,20 +875,6 @@ mod tests {
         let err = read_private_in_standard_dir(&link_file, SPEC).unwrap_err();
         assert!(err.contains("is not a regular file"), "{err}");
 
-        let link_dir = scratch.path().join("link_dir");
-        symlink(&standard_dir, &link_dir).unwrap();
-        assert!(read_private_in_standard_dir(&link_dir.join("data.json"), SPEC).is_err());
-        assert!(
-            write_private_in_standard_dir(
-                &link_dir.join("data.json"),
-                b"new",
-                SPEC,
-                WriteDurability::Ephemeral,
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(&file).unwrap(), b"kept");
-
         let fifo = standard_dir.join("pipe.json");
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo)
@@ -893,5 +883,31 @@ mod tests {
         assert!(status.success());
         let err = read_private_in_standard_dir(&fifo, SPEC).unwrap_err();
         assert!(err.contains("is not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn standard_dir_follows_a_symlinked_parent_and_keeps_the_link() {
+        let scratch = tempfile::tempdir().unwrap();
+        let real_dir = scratch.path().join("dotfiles");
+        fs::create_dir(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_dir = scratch.path().join("lune");
+        symlink(&real_dir, &link_dir).unwrap();
+        let through_link = link_dir.join("data.json");
+
+        for durability in [WriteDurability::Durable, WriteDurability::Ephemeral] {
+            let payload = format!("{durability:?}");
+            write_private_in_standard_dir(&through_link, payload.as_bytes(), SPEC, durability)
+                .unwrap();
+            assert_eq!(
+                fs::read(real_dir.join("data.json")).unwrap(),
+                payload.as_bytes()
+            );
+            assert_eq!(
+                read_private_in_standard_dir(&through_link, SPEC).unwrap(),
+                Some(payload.into_bytes())
+            );
+        }
+        assert!(fs::symlink_metadata(&link_dir).unwrap().is_symlink());
     }
 }

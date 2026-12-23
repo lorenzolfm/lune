@@ -459,10 +459,41 @@ enum StoreBacking {
     #[cfg(test)]
     Memory,
     Disk {
-        jobs_path: PathBuf,
-        runs_path: PathBuf,
+        jobs: StoreFile,
+        runs: StoreFile,
     },
     Unopened,
+}
+
+enum StoreFile {
+    Loaded(PathBuf),
+    Unread { path: PathBuf, why: String },
+}
+
+impl StoreFile {
+    fn load<T: Default>(path: PathBuf, load: impl FnOnce(&Path) -> Result<T, String>) -> (Self, T) {
+        match load(&path) {
+            Ok(found) => (Self::Loaded(path), found),
+            Err(why) => (Self::Unread { path, why }, T::default()),
+        }
+    }
+
+    fn unread(&self) -> Option<&str> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::Unread { why, .. } => Some(why),
+        }
+    }
+
+    fn writable(&self) -> Result<&Path, String> {
+        match self {
+            Self::Loaded(path) => Ok(path),
+            Self::Unread { path, why } => Err(format!(
+                "{} did not load, and so it is left as it is: {why}",
+                path.display()
+            )),
+        }
+    }
 }
 
 pub struct AutomationStore {
@@ -515,34 +546,21 @@ impl AutomationStore {
 
     #[must_use]
     pub fn open_at(jobs_path: PathBuf, runs_path: PathBuf) -> (Self, Option<String>) {
-        let mut warnings = Vec::new();
-        let jobs = match load_jobs(&jobs_path) {
-            Ok(jobs) => jobs,
-            Err(why) => {
-                warnings.push(why);
-                BTreeMap::new()
-            }
-        };
-        let mut runs = match load_runs(&runs_path) {
-            Ok(runs) => runs,
-            Err(why) => {
-                warnings.push(why);
-                BTreeMap::new()
-            }
-        };
+        let (jobs_file, jobs) = StoreFile::load(jobs_path, load_jobs);
+        let (runs_file, mut runs) = StoreFile::load(runs_path, load_runs);
         runs.retain(|job_id, queue| jobs.contains_key(job_id) && !queue.is_empty());
         assert!(jobs.len() <= JOBS_MAX);
         assert!(runs.len() <= JOBS_MAX);
-        let warning = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
-        };
+        let warnings: Vec<&str> = [&jobs_file, &runs_file]
+            .into_iter()
+            .filter_map(StoreFile::unread)
+            .collect();
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         (
             Self {
                 backing: StoreBacking::Disk {
-                    jobs_path,
-                    runs_path,
+                    jobs: jobs_file,
+                    runs: runs_file,
                 },
                 jobs,
                 runs,
@@ -602,9 +620,10 @@ impl AutomationStore {
             assert_eq!(key, &job.id);
             assert_eq!(job.validate_invariants(), Ok(()));
         }
-        let StoreBacking::Disk { jobs_path, .. } = &self.backing else {
+        let StoreBacking::Disk { jobs, .. } = &self.backing else {
             return Ok(());
         };
+        let jobs_path = jobs.writable()?;
         let file = JobsDiskFile {
             version: STORE_VERSION,
             jobs: self.jobs.clone(),
@@ -632,10 +651,10 @@ impl AutomationStore {
                 assert_eq!(run.validate_invariants(), Ok(()));
             }
         }
-        let StoreBacking::Disk { runs_path, .. } = &self.backing else {
+        let StoreBacking::Disk { runs, .. } = &self.backing else {
             return Ok(());
         };
-        let runs_path = runs_path.clone();
+        let runs_path = runs.writable()?.to_owned();
         let mut bytes = self.serialize_runs()?;
         if bytes.len() > RUNS_BYTES_MAX {
             for _ in 0..RUN_EVICTIONS_MAX {
@@ -954,5 +973,42 @@ mod tests {
                 .is_some_and(|why| why.contains("is not a regular file")),
             "{warning:?}"
         );
+    }
+
+    #[test]
+    fn a_store_that_does_not_load_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_path = dir.path().join(JOBS_FILE_NAME);
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+        let job = sample_job("auto-1", "morning-triage");
+        let (mut store, _) = AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+        store.jobs_mut().insert(job.id.clone(), job.clone());
+        store.save_jobs().unwrap();
+        store.save_runs().unwrap();
+
+        for path in [&jobs_path, &runs_path] {
+            let kept = fs::read(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (mut store, warning) =
+                AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+            assert!(warning.is_some());
+            store.jobs_mut().insert(job.id.clone(), job.clone());
+
+            let (refused, saved) = if path == &jobs_path {
+                (store.save_jobs(), store.save_runs())
+            } else {
+                (store.save_runs(), store.save_jobs())
+            };
+            let why = refused.unwrap_err();
+            assert!(why.contains("accessible to other users"), "{why}");
+            assert!(why.contains("left as it is"), "{why}");
+            assert_eq!(saved, Ok(()));
+            assert_eq!(fs::read(path).unwrap(), kept);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (reloaded, warning) = AutomationStore::open_at(jobs_path, runs_path);
+        assert_eq!(warning, None);
+        assert_eq!(reloaded.jobs().get("auto-1"), Some(&job));
     }
 }
