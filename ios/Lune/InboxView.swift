@@ -169,7 +169,7 @@ private struct InboxList: View {
             }
         }
         .refreshable { await luned.refresh() }
-        .announceOfflineMachines(shownMachines)
+        .announceOfflineMachines(model.machines, only: only)
     }
 
     private func row(_ agent: Agent, showProject: Bool) -> some View {

@@ -165,6 +165,7 @@ private struct ReachabilityAnnouncement: ViewModifier {
 
 private struct OfflineMachinesAnnouncement: ViewModifier {
     let reaches: [MachineReach]
+    let only: String?
     @Environment(AnnouncementBus.self) private var announcements
     @State private var surface = UUID()
     @State private var outages = MachineOutages([])
@@ -177,7 +178,7 @@ private struct OfflineMachinesAnnouncement: ViewModifier {
             }
             .onDisappear { announcements.close(surface) }
             .onChange(of: reaches) { _, now in
-                let news = outages.heard(now)
+                let news = outages.heard(now, only: only)
                 guard announcements.isFrontmost(surface) else { return }
                 for spoken in news {
                     spoken.post()
@@ -203,7 +204,7 @@ extension View {
         modifier(ReachabilityAnnouncement(machine: machine))
     }
 
-    func announceOfflineMachines(_ machines: [Machine]) -> some View {
-        modifier(OfflineMachinesAnnouncement(reaches: machines.map(MachineReach.init)))
+    func announceOfflineMachines(_ machines: [Machine], only: String? = nil) -> some View {
+        modifier(OfflineMachinesAnnouncement(reaches: machines.map(MachineReach.init), only: only))
     }
 }
