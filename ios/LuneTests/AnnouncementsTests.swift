@@ -46,6 +46,119 @@ struct AnnouncementsTests {
             Step.ran(id: "1", command: exact + "y").spoken == Spoken("Ran " + exact + "…", .low))
     }
 
+    @Test func turnAnnouncementKeyTracksIdentityStepCountAndStopState() {
+        let empty = TurnAnnouncementKey(nil)
+        var turn = AskTurn(words: "why", steps: [.said(text: "First")])
+        let first = TurnAnnouncementKey(turn)
+        let sameTurn = turn
+
+        #expect(first != empty)
+        #expect(first == TurnAnnouncementKey(sameTurn))
+        #expect(turn.spoken(since: empty) == [Spoken("First", .low)])
+        #expect(turn.spoken(since: first).isEmpty)
+
+        turn.steps.append(.ran(id: "1", command: "ls"))
+        let stepped = TurnAnnouncementKey(turn)
+        #expect(stepped != first)
+        #expect(turn.spoken(since: first) == [Spoken("Ran ls", .low)])
+
+        turn.stopped = .failed("offline")
+        let stopped = TurnAnnouncementKey(turn)
+        #expect(stopped != stepped)
+        #expect(turn.spoken(since: stepped) == [.error("offline")])
+        #expect(turn.spoken(since: stopped).isEmpty)
+
+        let nextTurn = AskTurn(words: "next", steps: [.said(text: "Fresh")])
+        #expect(TurnAnnouncementKey(nextTurn) != stopped)
+        #expect(nextTurn.spoken(since: stopped) == [Spoken("Fresh", .low)])
+    }
+
+    @Test func turnAnnouncementGatesOnAssistiveTechAndSpeaksOnlyNewStepsWhenEnabledMidTurn() {
+        var before = TurnAnnouncementKey(nil)
+        var turn = AskTurn(words: "why", steps: [.said(text: "First")])
+
+        #expect(
+            before.news(
+                for: turn,
+                isVisible: true,
+                voiceOverEnabled: false,
+                switchControlEnabled: false
+            ).isEmpty)
+        before = TurnAnnouncementKey(turn)
+
+        turn.steps.append(.said(text: "Second"))
+        #expect(
+            before.news(
+                for: turn,
+                isVisible: true,
+                voiceOverEnabled: false,
+                switchControlEnabled: false
+            ).isEmpty)
+        before = TurnAnnouncementKey(turn)
+
+        turn.steps.append(.said(text: "Third"))
+        #expect(
+            before.news(
+                for: turn,
+                isVisible: false,
+                voiceOverEnabled: true,
+                switchControlEnabled: true
+            ).isEmpty)
+        #expect(
+            before.news(
+                for: turn,
+                isVisible: true,
+                voiceOverEnabled: true,
+                switchControlEnabled: false
+            ) == [Spoken("Third", .low)])
+        before = TurnAnnouncementKey(turn)
+
+        turn.stopped = .cancelled
+        #expect(
+            before.news(
+                for: turn,
+                isVisible: true,
+                voiceOverEnabled: false,
+                switchControlEnabled: true
+            ) == [Spoken("Cancelled")])
+        #expect(
+            before.news(
+                for: nil,
+                isVisible: true,
+                voiceOverEnabled: true,
+                switchControlEnabled: true
+            ).isEmpty)
+    }
+
+    @Test func largeAndBoundaryPayloadsProduceBounded200CharacterSpokenOutput() {
+        let largeSaid =
+            "   \nSee **this** [page](https://example.com) "
+            + String(repeating: "a", count: 100_000)
+        let expectedSaid = "See this page " + String(repeating: "a", count: 186) + "…"
+        #expect(Step.said(text: largeSaid).spoken == Spoken(expectedSaid, .low))
+
+        let largeRan = "  echo   " + String(repeating: "b", count: 100_000)
+        let expectedRan = "Ran echo " + String(repeating: "b", count: 195) + "…"
+        #expect(Step.ran(id: "1", command: largeRan).spoken == Spoken(expectedRan, .low))
+
+        let exact = String(repeating: "x", count: 200)
+        #expect(Step.said(text: exact + "   \n ").spoken == Spoken(exact, .low))
+        #expect(Step.ran(id: "1", command: exact + "   \n ").spoken == Spoken("Ran " + exact, .low))
+
+        let oneShort = String(repeating: "x", count: 199)
+        #expect(Step.said(text: oneShort + "   more").spoken == Spoken(oneShort + " …", .low))
+
+        let padded = String(repeating: " ", count: 2048) + "**ready**"
+        #expect(Step.said(text: padded).spoken == Spoken("ready", .low))
+
+        let longLink =
+            "See [link](https://example.com/" + String(repeating: "z", count: 2000) + ")"
+        let spokenLink = Step.said(text: longLink).spoken
+        #expect(spokenLink?.priority == .low)
+        #expect(spokenLink?.text.count == 201)
+        #expect(spokenLink?.text.hasSuffix("…") == true)
+    }
+
     @Test func scrollingSpeaksButOutputArrivingBelowAHeldViewDoesNot() {
         let live = Scrollback(back: 0, total: 100)
         let scrolled = Scrollback(back: 10, total: 100)

@@ -227,6 +227,7 @@ final class AnnouncementBus {
 
 extension Step {
     private static let spokenCharactersMax = 200
+    private static let markdownCharactersMax = 1024
 
     var spoken: Spoken? {
         switch self {
@@ -241,18 +242,46 @@ extension Step {
     }
 
     private static func withoutMarkdown(_ text: String) -> String {
+        let trimmed = text.drop(while: \.isWhitespace)
+        guard !trimmed.isEmpty else { return "" }
+        let sample = String(trimmed.prefix(markdownCharactersMax))
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        guard let parsed = try? AttributedString(markdown: text, options: options) else {
-            return text
+        guard let parsed = try? AttributedString(markdown: sample, options: options) else {
+            return sample
         }
         return String(parsed.characters)
     }
 
     private static func clipped(_ text: String) -> String {
-        let collapsed = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard collapsed.count > spokenCharactersMax else { return collapsed }
-        return "\(collapsed.prefix(spokenCharactersMax))…"
+        var result = ""
+        result.reserveCapacity(spokenCharactersMax + 1)
+        var pendingSpace = false
+        var collected = 0
+        for character in text {
+            if character.isWhitespace {
+                if !result.isEmpty {
+                    pendingSpace = true
+                }
+                continue
+            }
+            if pendingSpace {
+                if collected == spokenCharactersMax {
+                    result.append("…")
+                    return result
+                }
+                result.append(" ")
+                collected += 1
+                pendingSpace = false
+            }
+            if collected == spokenCharactersMax {
+                result.append("…")
+                return result
+            }
+            result.append(character)
+            collected += 1
+        }
+        return result
     }
 }
 
@@ -370,12 +399,40 @@ extension FilteredWork {
     }
 }
 
+struct TurnAnnouncementKey: Equatable {
+    let turnID: AskTurn.ID?
+    let stepCount: Int
+    let stopped: TurnStop?
+
+    init(_ turn: AskTurn?) {
+        turnID = turn?.id
+        stepCount = turn?.steps.count ?? 0
+        stopped = turn?.stopped
+    }
+
+    func news(
+        for turn: AskTurn?,
+        isVisible: Bool,
+        voiceOverEnabled: Bool,
+        switchControlEnabled: Bool
+    ) -> [Spoken] {
+        guard isVisible, voiceOverEnabled || switchControlEnabled, let turn else { return [] }
+        return turn.spoken(since: self)
+    }
+}
+
 extension AskTurn {
     func spoken(since before: AskTurn?) -> [Spoken] {
-        let heard = before?.id == id ? before : nil
-        let steps = steps.dropFirst(heard?.steps.count ?? 0).compactMap(\.spoken)
-        guard let stopped, stopped != heard?.stopped else { return steps }
-        return steps + [stopped.spoken]
+        spoken(since: TurnAnnouncementKey(before))
+    }
+
+    func spoken(since before: TurnAnnouncementKey) -> [Spoken] {
+        let sameTurn = before.turnID == id
+        let heardSteps = sameTurn ? before.stepCount : 0
+        let heardStopped = sameTurn ? before.stopped : nil
+        let news = steps.dropFirst(heardSteps).compactMap(\.spoken)
+        guard let stopped, stopped != heardStopped else { return news }
+        return news + [stopped.spoken]
     }
 }
 
