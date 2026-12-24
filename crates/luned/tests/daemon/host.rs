@@ -16,6 +16,7 @@ use lune_waits::{PATIENCE, Patience, Span, built, eventually, eventually_async, 
 use luned::api;
 use luned::folder::{self, Folder};
 use luned::program;
+use luned::terminate::Program;
 use luned::{Answer, RoundTrip};
 use tempfile::TempDir;
 
@@ -942,6 +943,15 @@ impl Host {
         fs::create_dir_all(&config).unwrap();
         let kept = "[accessibility]\ntoast_auto_fade = false\n";
         fs::write(config.join("config.toml"), kept).unwrap();
+        self.hides_other_installed_builds();
+    }
+
+    fn hides_other_installed_builds(&self) {
+        for name in Program::ALL.map(Program::name) {
+            let built = Path::new(&*LUNED).with_file_name(name);
+            assert!(built.is_file(), "{} is built", built.display());
+            symlink(built, self.bin().join(name)).unwrap();
+        }
     }
 
     pub fn note_git(&self) -> NotedGit {
