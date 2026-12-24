@@ -91,21 +91,21 @@ fn a_terminal_takes_the_size_it_is_given_and_not_its_viewer_s() {
 }
 
 #[test]
-fn a_terminal_s_tag_changes_and_the_watch_says_so() {
+fn tagging_a_terminal_is_unimplemented() {
     run(async {
         let server = Server::start().await;
         let mut mux = server.client().await;
-        let mut watch = mux.watch(api::WatchRequest {}).await.unwrap().into_inner();
-        let key = new_terminal(&mut mux, shell(), b"before", size(40, 10)).await;
-        let tagged = api::TagTerminalRequest {
-            terminal: Some(key),
-            tag: b"after".to_vec(),
-        };
-        mux.tag_terminal(tagged).await.unwrap();
-        watched_until(&mut watch, "the new tag", |listing| {
-            terminal(listing, &key).is_some_and(|terminal| terminal.tag == b"after")
-        })
-        .await;
+        #[expect(deprecated, reason = "tests the retired TagTerminal RPC")]
+        let refusal = mux
+            .tag_terminal(api::TagTerminalRequest {})
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code(), Code::Unimplemented);
+        assert!(
+            refusal.message().contains("NewTerminal"),
+            "unexpected message: {}",
+            refusal.message()
+        );
     });
 }
 
@@ -219,22 +219,12 @@ fn a_terminal_named_with_another_time_is_not_found() {
             size: Some(size(20, 4)),
         };
         let sized = mux.size_terminal(sized).await;
-        let tagged = api::TagTerminalRequest {
-            terminal: other,
-            tag: b"u".to_vec(),
-        };
-        let tagged = mux.tag_terminal(tagged).await;
         let dumped = api::DumpRequest {
             dumped: api::Dumped::Text.into(),
             terminal: other,
         };
         let dumped = mux.dump(dumped).await;
-        let refusals = [
-            closed.unwrap_err(),
-            sized.unwrap_err(),
-            tagged.unwrap_err(),
-            dumped.unwrap_err(),
-        ];
+        let refusals = [closed.unwrap_err(), sized.unwrap_err(), dumped.unwrap_err()];
         for refusal in refusals {
             assert_eq!(
                 (refusal.code(), refusal.message()),

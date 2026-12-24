@@ -281,7 +281,8 @@ until the `Host` changes. The handler waits on core for 4s at most, and then
 answers that the version is unchanged. `lune watch --changes --after
 <pid>:<seq>` is the same call from the shell. Without `--changes`, it writes out
 the `Host` even when nothing changed. `Watch`, the call before `WatchChanges`,
-is retired: luned answers it as unimplemented.
+is retired: luned answers it as unimplemented. lune-mux answers its own retired
+`TagTerminal` the same way: a terminal's tag is set once, in `NewTerminal`.
 
 The frames of a terminal come another way. For one on this machine, lune asks
 luned which terminals the worktree's views are (`Show`) and then reads their
