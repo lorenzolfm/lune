@@ -606,11 +606,11 @@ fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_
                     before: None,
                     marked_issues: Vec::new(),
                     marked_pulls: Vec::new(),
-                    review_only: false,
                     harness: Some(luned::api::Harness::ClaudeCode.into()),
                     talk: false,
                     chat_words: None,
                     launch_options: None,
+                    ..AskRequest::default()
                 })
                 .await
                 .unwrap()

@@ -1335,6 +1335,10 @@ impl Asked {
     }
 
     pub fn of_scoped(request: AskRequest, scope: AskScope) -> Result<(Option<On>, Asked), String> {
+        #[expect(
+            deprecated,
+            reason = "rejects retired PROTOCOL = 1 review_only flag in favor of AskReview"
+        )]
         let AskRequest {
             on,
             cwd,
@@ -1351,6 +1355,9 @@ impl Asked {
             chat_words,
             launch_options,
         } = request;
+        if review_only {
+            return Err("review_only: review asks must use AskReview".to_owned());
+        }
         let launch_options = LaunchOptions::of_api(launch_options)
             .map_err(|why| format!("launch_options: {why}"))?;
         if launch_options.permission_mode.is_some() {
@@ -1358,7 +1365,6 @@ impl Asked {
         }
         if chat_words.is_some()
             && (talk
-                || review_only
                 || cwd.is_some()
                 || !words.is_empty()
                 || !highlighted.is_empty()
@@ -1380,9 +1386,6 @@ impl Asked {
             );
         }
         if talk {
-            if review_only {
-                return Err("talk: talk and review_only cannot both be set".to_owned());
-            }
             if cwd.is_some() {
                 return Err("talk: runs in lune's Talk folder, not a chosen cwd".to_owned());
             }
@@ -1439,9 +1442,6 @@ impl Asked {
             ));
         }
         let cwd = cwd.map(PathBuf::from);
-        if review_only {
-            return Err("review_only: review asks must use AskReview".to_owned());
-        }
         let turn = Turn::new(turn, before)?;
         let marked = Marked::read(marked_issues, marked_pulls)?;
         let harness = CommandHarness::from_picked(harness)?;
@@ -1486,11 +1486,11 @@ impl Asked {
                 before: turn.before(),
                 marked_issues: marked.issues().map(|number| number.get().get()).collect(),
                 marked_pulls: marked.pulls().map(|number| number.get().get()).collect(),
-                review_only: false,
                 harness: Some(harness.harness().to_api().into()),
                 talk: false,
                 chat_words: None,
                 launch_options: self.launch_options.to_api(),
+                ..AskRequest::default()
             }),
             AskKind::Chat {
                 words,
@@ -1518,11 +1518,11 @@ impl Asked {
                 before: turn.before(),
                 marked_issues: Vec::new(),
                 marked_pulls: Vec::new(),
-                review_only: false,
                 harness: Some(Harness::ClaudeCode.to_api().into()),
                 talk: true,
                 chat_words: None,
                 launch_options: self.launch_options.to_api(),
+                ..AskRequest::default()
             }),
             AskKind::Review { turn, harness } => AskWire::Review(
                 ReviewAsk {
@@ -3446,7 +3446,6 @@ mod tests {
 
         let legacy_agy_commands = AskRequest {
             harness: Some(Harness::Antigravity.to_api().into()),
-            review_only: false,
             ..general(Some("7c22"), CommandHarness::ClaudeCode)
                 .asked(None)
                 .unwrap()
@@ -3523,7 +3522,6 @@ mod tests {
         );
         let legacy_codex_commands = AskRequest {
             harness: Some(Harness::Codex.to_api().into()),
-            review_only: false,
             ..general(Some("7c22"), CommandHarness::ClaudeCode)
                 .asked(None)
                 .unwrap()
@@ -3582,13 +3580,24 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(Asked::of(unsaid).unwrap().1.runner(), Harness::ClaudeCode);
+        #[expect(
+            deprecated,
+            reason = "tests rejection of retired PROTOCOL = 1 review_only flag"
+        )]
         let legacy_review = AskRequest {
             review_only: true,
             ..general(None, CommandHarness::ClaudeCode)
                 .asked(None)
                 .unwrap()
         };
-        assert!(Asked::of(legacy_review).unwrap_err().contains("AskReview"));
+        assert_eq!(
+            Asked::of(legacy_review).unwrap_err(),
+            "review_only: review asks must use AskReview"
+        );
+        #[expect(
+            deprecated,
+            reason = "tests rejection of retired PROTOCOL = 1 review_only flag"
+        )]
         let marked_review = AskRequest {
             review_only: true,
             marked_issues: vec![12],
@@ -3596,7 +3605,10 @@ mod tests {
                 .asked(None)
                 .unwrap()
         };
-        assert!(Asked::of(marked_review).unwrap_err().contains("AskReview"));
+        assert_eq!(
+            Asked::of(marked_review).unwrap_err(),
+            "review_only: review asks must use AskReview"
+        );
     }
 
     #[test]
@@ -3722,11 +3734,11 @@ console.log(JSON.stringify({ entries, results }));
             before: None,
             marked_issues: Vec::new(),
             marked_pulls: Vec::new(),
-            review_only: false,
             harness: None,
             talk: false,
             chat_words: None,
             launch_options: None,
+            ..AskRequest::default()
         };
         let (_, asked) = Asked::of_scoped(request.clone(), AskScope::Tailnet).unwrap();
         assert_eq!(asked.mode(), AskMode::Tailnet);
@@ -4424,15 +4436,27 @@ console.log(JSON.stringify(results));
                 marked_issues: vec![12, 12],
                 ..request()
             },
+            #[expect(
+                deprecated,
+                reason = "tests rejection of retired PROTOCOL = 1 review_only flag"
+            )]
             AskRequest {
                 review_only: true,
                 ..request()
             },
+            #[expect(
+                deprecated,
+                reason = "tests rejection of retired PROTOCOL = 1 review_only flag"
+            )]
             AskRequest {
                 marked_issues: vec![12],
                 review_only: true,
                 ..request()
             },
+            #[expect(
+                deprecated,
+                reason = "tests rejection of retired PROTOCOL = 1 review_only flag"
+            )]
             AskRequest {
                 marked_pulls: vec![20],
                 review_only: true,
@@ -4836,11 +4860,11 @@ console.log(JSON.stringify(results));
             before: None,
             marked_issues: Vec::new(),
             marked_pulls: Vec::new(),
-            review_only: false,
             harness: Some(crate::api::Harness::ClaudeCode.into()),
             talk: false,
             chat_words: None,
             launch_options: None,
+            ..AskRequest::default()
         })
         .unwrap();
         assert_eq!(
@@ -4879,6 +4903,18 @@ console.log(JSON.stringify(results));
         let mut legacy = chat.asked(None).unwrap();
         legacy.chat_words = None;
         assert!(Asked::of(legacy).is_err());
+        #[expect(
+            deprecated,
+            reason = "tests rejection of retired PROTOCOL = 1 review_only flag"
+        )]
+        let legacy_review_chat = AskRequest {
+            review_only: true,
+            ..request.clone()
+        };
+        assert_eq!(
+            Asked::of(legacy_review_chat).unwrap_err(),
+            "review_only: review asks must use AskReview"
+        );
         for invalid in [
             AskRequest {
                 harness: None,
@@ -4886,10 +4922,6 @@ console.log(JSON.stringify(results));
             },
             AskRequest {
                 talk: true,
-                ..request.clone()
-            },
-            AskRequest {
-                review_only: true,
                 ..request.clone()
             },
             AskRequest {
@@ -4947,11 +4979,19 @@ console.log(JSON.stringify(results));
         assert_eq!(parsed.trust_target(), Some(AskTrustTarget::TalkFolder));
         assert_eq!(Asked::of(parsed.asked(None).unwrap()).unwrap().1, parsed);
 
+        #[expect(
+            deprecated,
+            reason = "tests rejection of retired PROTOCOL = 1 review_only flag"
+        )]
+        let legacy_review_talk = AskRequest {
+            review_only: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            Asked::of(legacy_review_talk).unwrap_err(),
+            "review_only: review asks must use AskReview"
+        );
         for invalid in [
-            AskRequest {
-                review_only: true,
-                ..base.clone()
-            },
             AskRequest {
                 cwd: Some("/tmp".to_owned()),
                 ..base.clone()
