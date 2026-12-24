@@ -13,9 +13,9 @@ use lune_protocol::program_resume::{ResumeArgv, ShellKind};
 use lune_protocol::tag::Tag;
 
 use super::{Command, tag, tagged};
-use crate::config_file::ConfigStamp;
+use crate::config_file::{self, ConfigStamp};
 use crate::log;
-use crate::mcp::{LoadedMcp, ProjectName};
+use crate::mcp::{EphemeralFile, McpRegistry, ProjectName};
 use crate::mux::Runs;
 use crate::mux::own::server::Terminals;
 use crate::shells::Shell;
@@ -116,13 +116,17 @@ pub enum Shut {
     Tagged(ViewId),
 }
 
+pub struct MadeTerminal {
+    pub key: TerminalKey,
+    pub mcp_artifact: Option<EphemeralFile>,
+}
+
 pub enum Answer {
     Made {
         call: MakeCall,
         terminal: TerminalViewId,
-        key: Result<TerminalKey, String>,
+        made: Result<MadeTerminal, String>,
         at: Instant,
-        mcp_artifact: Option<PathBuf>,
         mcp_warnings: McpWarnings,
     },
     Closed(CloseCall, Result<bool, Unclosed>),
@@ -277,47 +281,52 @@ impl Calls {
 
 #[derive(Default)]
 struct PreparedMake {
-    artifact: Option<PathBuf>,
+    artifact: Option<EphemeralFile>,
     warnings: McpWarnings,
+}
+
+struct CachedConfig {
+    path: PathBuf,
+    stamp: Option<ConfigStamp>,
+    registry: McpRegistry,
+}
+
+impl CachedConfig {
+    fn read(path: &Path) -> Option<CachedConfig> {
+        match crate::mcp::load_from_with_stamp(path) {
+            Ok(stamped) => {
+                for warning in &stamped.loaded.warnings {
+                    log::say(&format!("config.toml: {warning}"));
+                }
+                Some(CachedConfig {
+                    path: path.to_path_buf(),
+                    stamp: stamped.stamp,
+                    registry: stamped.loaded.registry,
+                })
+            }
+            Err(why) => {
+                log::say(&format!("config.toml: {why}"));
+                None
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct McpCache {
-    loaded_once: bool,
-    config_path: Option<PathBuf>,
-    config_stamp: Option<ConfigStamp>,
-    loaded: LoadedMcp,
+    config: Option<CachedConfig>,
     canonical_mcp_dir: Option<(PathBuf, PathBuf)>,
 }
 
 impl McpCache {
-    fn reload_config_from(&mut self, path: Option<&Path>) -> bool {
-        let Some(path) = path else {
-            if self.loaded_once && self.config_path.is_none() {
-                return false;
-            }
-            self.loaded_once = true;
-            self.config_path = None;
-            self.config_stamp = None;
-            self.loaded = LoadedMcp::default();
-            return true;
-        };
-        let stamp = crate::mcp::stamp_of(path);
-        if self.loaded_once
-            && self.config_path.as_deref() == Some(path)
-            && self.config_stamp == stamp
-        {
-            return false;
-        }
-        let stamped = crate::mcp::load_from_with_stamp(path);
-        for warning in &stamped.loaded.warnings {
-            log::say(&format!("config.toml: {warning}"));
-        }
-        self.loaded_once = true;
-        self.config_path = Some(path.to_path_buf());
-        self.config_stamp = stamped.stamp;
-        self.loaded = stamped.loaded;
-        true
+    fn registry(&mut self, path: Option<&Path>) -> Option<&McpRegistry> {
+        let stamp = path.and_then(config_file::stamp_of);
+        let kept = self
+            .config
+            .take()
+            .filter(|config| path == Some(config.path.as_path()) && config.stamp == stamp);
+        self.config = kept.or_else(|| path.and_then(CachedConfig::read));
+        self.config.as_ref().map(|config| &config.registry)
     }
 
     fn canonical_mcp_dir(&mut self, runtime_dir: &Path) -> Option<PathBuf> {
@@ -385,15 +394,17 @@ impl McpCache {
                         };
                     }
                 };
-                self.reload_config_from(config_path);
-                let (_, artifact) = self.inject_into_args(
-                    terminal,
-                    harness,
-                    args,
-                    project,
-                    &runtime_dir,
-                    &mut warnings,
-                );
+                let artifact = self.registry(config_path).and_then(|registry| {
+                    inject_mcp(
+                        registry,
+                        terminal,
+                        harness,
+                        args,
+                        project,
+                        &runtime_dir,
+                        &mut warnings,
+                    )
+                });
                 PreparedMake { artifact, warnings }
             }
             McpMode::Resume => {
@@ -422,7 +433,7 @@ impl McpCache {
                             };
                         };
                         let canonical = self.canonical_mcp_dir(&runtime_dir);
-                        let _ = crate::mcp::strip_ephemeral_mcp_args_with_canonical(
+                        let _ = crate::mcp::strip_ephemeral_mcp_args(
                             harness,
                             args,
                             &runtime_dir,
@@ -434,15 +445,17 @@ impl McpCache {
                                 warnings,
                             };
                         }
-                        self.reload_config_from(config_path);
-                        let (_, artifact) = self.inject_into_args(
-                            terminal,
-                            harness,
-                            args,
-                            project,
-                            &runtime_dir,
-                            &mut warnings,
-                        );
+                        let artifact = self.registry(config_path).and_then(|registry| {
+                            inject_mcp(
+                                registry,
+                                terminal,
+                                harness,
+                                args,
+                                project,
+                                &runtime_dir,
+                                &mut warnings,
+                            )
+                        });
                         PreparedMake { artifact, warnings }
                     }
                     RunsOwned::ResumeInShell { argv, .. } => {
@@ -455,18 +468,18 @@ impl McpCache {
                         };
                         let mut args = argv.args().to_vec();
                         let canonical = self.canonical_mcp_dir(&runtime_dir);
-                        let stripped = crate::mcp::strip_ephemeral_mcp_args_with_canonical(
+                        let _ = crate::mcp::strip_ephemeral_mcp_args(
                             harness,
                             &mut args,
                             &runtime_dir,
                             canonical.as_deref(),
                         );
-                        let (injected, mut artifact) =
-                            if crate::mcp::should_skip_injection(harness, &args) {
-                                (false, None)
-                            } else {
-                                self.reload_config_from(config_path);
-                                self.inject_into_args(
+                        let mut artifact = if crate::mcp::should_skip_injection(harness, &args) {
+                            None
+                        } else {
+                            self.registry(config_path).and_then(|registry| {
+                                inject_mcp(
+                                    registry,
                                     terminal,
                                     harness,
                                     &mut args,
@@ -474,17 +487,16 @@ impl McpCache {
                                     &runtime_dir,
                                     &mut warnings,
                                 )
-                            };
-                        if stripped || injected {
+                            })
+                        };
+                        if args != argv.args() {
                             let mut words = Vec::with_capacity(1 + args.len());
                             words.push(program);
                             words.extend(args);
                             match ResumeArgv::parse(words) {
                                 Ok(updated) => *argv = updated,
                                 Err(error) => {
-                                    if let Some(path) = artifact.take() {
-                                        crate::mcp::remove_ephemeral_file(&path);
-                                    }
+                                    artifact = None;
                                     warnings
                                         .troubles
                                         .push(format!("mcp argv on resume of {terminal}: {error}"));
@@ -497,48 +509,48 @@ impl McpCache {
             }
         }
     }
+}
 
-    fn inject_into_args(
-        &self,
-        terminal: TerminalViewId,
-        harness: Harness,
-        args: &mut Vec<String>,
-        project: Option<&str>,
-        runtime_dir: &Path,
-        warnings: &mut McpWarnings,
-    ) -> (bool, Option<PathBuf>) {
-        let project_name = project.and_then(|raw| ProjectName::parse(raw).ok());
-        let lookup = |name: &str| std::env::var(name).ok();
-        let prepared = match crate::mcp::prepare_from_registry(
-            &self.loaded.registry,
-            harness,
-            project_name.as_ref(),
-            runtime_dir,
-            terminal.view().get(),
-            &lookup,
-        ) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                warnings.launch.push(format!(
-                    "{} opens without its MCP servers: {error}",
-                    harness.program()
-                ));
-                return (false, None);
-            }
-        };
-        if let Some(unsupported) = prepared.unsupported {
-            log::say(&unsupported);
+fn inject_mcp(
+    registry: &McpRegistry,
+    terminal: TerminalViewId,
+    harness: Harness,
+    args: &mut Vec<String>,
+    project: Option<&str>,
+    runtime_dir: &Path,
+    warnings: &mut McpWarnings,
+) -> Option<EphemeralFile> {
+    let project_name = project.and_then(|raw| ProjectName::parse(raw).ok());
+    let lookup = |name: &str| std::env::var(name).ok();
+    let prepared = match crate::mcp::prepare_from_registry(
+        registry,
+        harness,
+        project_name.as_ref(),
+        runtime_dir,
+        terminal.view().get(),
+        &lookup,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            warnings.launch.push(format!(
+                "{} opens without its MCP servers: {error}",
+                harness.program()
+            ));
+            return None;
         }
-        if let Some(skipped) = crate::mcp::skipped_warning(harness, &prepared.skipped) {
-            warnings.launch.push(skipped);
-        }
-        if prepared.args.is_empty() {
-            assert!(prepared.artifact.is_none());
-            return (false, None);
-        }
-        lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
-        (true, prepared.artifact)
+    };
+    if let Some(unsupported) = prepared.unsupported {
+        log::say(&unsupported);
     }
+    if let Some(skipped) = crate::mcp::skipped_warning(harness, &prepared.skipped) {
+        warnings.launch.push(skipped);
+    }
+    if prepared.args.is_empty() {
+        assert!(prepared.artifact.is_none());
+        return None;
+    }
+    lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
+    prepared.artifact
 }
 
 fn run(
@@ -571,27 +583,23 @@ fn answer(id: CallId, call: Call, mcp_cache: &mut McpCache) -> Answer {
             mcp,
         } => {
             let prepared = mcp_cache.prepare(terminal, &mut runs, &mcp);
-            let key = Terminals::made_in_worktree(
+            let made = Terminals::made_in_worktree(
                 &cwd,
                 runs.runs(),
                 codex_worktree.as_ref(),
                 tag(terminal.view()),
                 size,
             );
-            let mcp_artifact = if key.is_ok() {
-                prepared.artifact
-            } else {
-                if let Some(path) = prepared.artifact {
-                    crate::mcp::remove_ephemeral_file(&path);
-                }
-                None
-            };
             Answer::Made {
                 call: MakeCall(id),
                 terminal,
-                key: key.map_err(|failure| failure.to_string()),
+                made: made
+                    .map(|key| MadeTerminal {
+                        key,
+                        mcp_artifact: prepared.artifact,
+                    })
+                    .map_err(|failure| failure.to_string()),
                 at: Instant::now(),
-                mcp_artifact,
                 mcp_warnings: prepared.warnings,
             }
         }
@@ -689,90 +697,109 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    const ALPHA: &str =
+        "[mcp.servers.alpha]\ncommand = \"npx\"\nargs = [\"-y\", \"alpha-server\"]\n";
+
+    fn launched_config(cache: &mut McpCache, config_path: &Path, runtime_dir: &Path) -> String {
+        let mut runs = RunsOwned::Command {
+            program: "claude".to_owned(),
+            args: vec!["--model".to_owned(), "opus".to_owned()],
+            env: MuxEnv::new(),
+        };
+        let prepared = cache.prepare_with_paths(
+            test_terminal(1),
+            &mut runs,
+            None,
+            McpMode::Launch,
+            Some(config_path),
+            || Ok(runtime_dir.to_path_buf()),
+        );
+        assert_eq!(prepared.warnings, McpWarnings::default());
+        let artifact = prepared.artifact.expect("claude launch writes artifact");
+        let mode = fs::metadata(artifact.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        fs::read_to_string(artifact.path()).unwrap()
+    }
+
     #[test]
-    fn mcp_cache_parses_config_once_when_unchanged_and_reloads_on_change() {
+    fn mcp_cache_keeps_the_registry_it_read_until_the_config_changes() {
         let scratch = tempfile::tempdir().unwrap();
         let config_path = scratch.path().join("config.toml");
         let runtime_dir = scratch.path().join("runtime");
-        write_private_config(
-            &config_path,
-            r#"
-[mcp.servers.alpha]
-command = "npx"
-args = ["-y", "alpha-server"]
-"#,
-        );
+        write_private_config(&config_path, ALPHA);
 
         let mut cache = McpCache::default();
-        assert!(cache.reload_config_from(Some(&config_path)));
+        assert!(launched_config(&mut cache, &config_path, &runtime_dir).contains("\"alpha\""));
 
-        for index in 1..=100u64 {
-            assert!(
-                !cache.reload_config_from(Some(&config_path)),
-                "unchanged config.toml must not re-parse on launch {index}"
-            );
-            let mut runs = RunsOwned::Command {
-                program: "claude".to_owned(),
-                args: vec!["--model".to_owned(), "opus".to_owned()],
-                env: MuxEnv::new(),
-            };
-            let prepared = cache.prepare_with_paths(
-                test_terminal(index),
-                &mut runs,
-                None,
-                McpMode::Launch,
-                Some(&config_path),
-                || Ok(runtime_dir.clone()),
-            );
-            assert_eq!(prepared.warnings, McpWarnings::default());
-            let artifact = prepared.artifact.expect("claude launch writes artifact");
-            let mode = fs::metadata(&artifact).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-            let json = fs::read_to_string(&artifact).unwrap();
-            assert!(json.contains("\"alpha\""));
-            assert!(!json.contains("\"beta\""));
-            crate::mcp::remove_ephemeral_file(&artifact);
-        }
+        let planted = crate::mcp::parse("[mcp.servers.planted]\ncommand = \"npx\"\n");
+        cache.config.as_mut().unwrap().registry = planted.registry;
+        let unchanged = launched_config(&mut cache, &config_path, &runtime_dir);
+        assert!(unchanged.contains("\"planted\""), "{unchanged}");
+        assert!(!unchanged.contains("\"alpha\""), "{unchanged}");
 
-        write_private_config(
-            &config_path,
-            r#"
-[mcp.servers.alpha]
-command = "npx"
-args = ["-y", "alpha-server"]
+        let beta = "[mcp.servers.beta]\nurl = \"https://beta.example.com/mcp\"\n";
+        write_private_config(&config_path, &format!("{ALPHA}{beta}"));
+        let changed = launched_config(&mut cache, &config_path, &runtime_dir);
+        assert!(changed.contains("\"alpha\""), "{changed}");
+        assert!(changed.contains("\"beta\""), "{changed}");
+        assert!(!changed.contains("\"planted\""), "{changed}");
+    }
 
-[mcp.servers.beta]
-url = "https://beta.example.com/mcp"
-"#,
-        );
+    #[test]
+    fn mcp_cache_forgets_a_config_it_cannot_read() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config_path = scratch.path().join("config.toml");
+        write_private_config(&config_path, ALPHA);
 
+        let mut cache = McpCache::default();
+        assert!(cache.registry(Some(&config_path)).is_some());
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(cache.registry(Some(&config_path)).is_none());
         assert!(
-            cache.reload_config_from(Some(&config_path)),
-            "modified config.toml must trigger reload"
+            cache.config.is_none(),
+            "a failed read is never kept as if the config were empty"
         );
-        assert!(
-            !cache.reload_config_from(Some(&config_path)),
-            "second check after reload must hit cache"
-        );
+    }
 
+    #[test]
+    fn an_answer_no_one_hears_leaves_no_mcp_config_behind() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config_path = scratch.path().join("config.toml");
+        let runtime_dir = scratch.path().join("runtime");
+        write_private_config(&config_path, ALPHA);
         let mut runs = RunsOwned::Command {
             program: "claude".to_owned(),
             args: Vec::new(),
             env: MuxEnv::new(),
         };
-        let prepared = cache.prepare_with_paths(
-            test_terminal(101),
+        let prepared = McpCache::default().prepare_with_paths(
+            test_terminal(1),
             &mut runs,
             None,
             McpMode::Launch,
             Some(&config_path),
-            || Ok(runtime_dir.clone()),
+            || Ok(runtime_dir),
         );
-        let artifact = prepared.artifact.expect("updated claude artifact");
-        let json = fs::read_to_string(&artifact).unwrap();
-        assert!(json.contains("\"alpha\""));
-        assert!(json.contains("\"beta\""));
-        crate::mcp::remove_ephemeral_file(&artifact);
+        let path = prepared.artifact.as_ref().unwrap().path().to_path_buf();
+        let (answered, answers) = mpsc::sync_channel(1);
+        answered
+            .send(Answer::Made {
+                call: MakeCall(CallId(1)),
+                terminal: test_terminal(1),
+                made: Ok(MadeTerminal {
+                    key: TerminalKey {
+                        id: 1.try_into().unwrap(),
+                        made: lune_domain::mux::OwnMade::from_nanos(1),
+                    },
+                    mcp_artifact: prepared.artifact,
+                }),
+                at: Instant::now(),
+                mcp_warnings: prepared.warnings,
+            })
+            .unwrap();
+        assert!(path.exists());
+        drop(answers);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -840,10 +867,9 @@ args = ["-y", "@modelcontextprotocol/server-github"]
             assert!(
                 argv.args()
                     .iter()
-                    .any(|arg| arg == &artifact.display().to_string()),
+                    .any(|arg| arg == &artifact.path().display().to_string()),
                 "fresh ephemeral path must be injected"
             );
-            crate::mcp::remove_ephemeral_file(&artifact);
         }
         assert!(cache.canonical_mcp_dir.is_some());
 
@@ -876,7 +902,7 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         let prepared = cache.prepare(test_terminal(1), &mut runs, &McpContext::Disabled);
         assert!(prepared.artifact.is_none());
         assert_eq!(prepared.warnings, McpWarnings::default());
-        assert!(!cache.loaded_once);
+        assert!(cache.config.is_none());
         assert!(cache.canonical_mcp_dir.is_none());
     }
 }

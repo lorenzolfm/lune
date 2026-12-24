@@ -66,8 +66,8 @@ use crate::watch::Troubles;
 use crate::{claude, log, shells};
 
 use calls::{
-    Answer, Calls, CloseCall, Closed, MakeCall, ReapCall, RunsOwned, Shut, ShutCall, SleepCall,
-    TagsCall, Unclosed,
+    Answer, Calls, CloseCall, Closed, MadeTerminal, MakeCall, ReapCall, RunsOwned, Shut, ShutCall,
+    SleepCall, TagsCall, Unclosed,
 };
 use errands::{Errands, Unrun};
 use homes::{Homes, LookTimeout};
@@ -1034,18 +1034,7 @@ struct Layouts {
     ask_input_baselines: BTreeMap<ViewId, AskInputBaseline>,
     trust: crate::trust::TrustStore,
     mcp_runtime: McpRuntime,
-    mcp_artifacts: BTreeMap<TerminalViewId, std::path::PathBuf>,
-}
-
-impl Drop for Layouts {
-    fn drop(&mut self) {
-        let paths: Vec<std::path::PathBuf> = std::mem::take(&mut self.mcp_artifacts)
-            .into_values()
-            .collect();
-        for path in paths {
-            crate::mcp::remove_ephemeral_file(&path);
-        }
-    }
+    mcp_artifacts: BTreeMap<TerminalViewId, crate::mcp::EphemeralFile>,
 }
 
 #[derive(Default)]
@@ -2285,9 +2274,8 @@ impl Layouts {
             Answer::Made {
                 call,
                 terminal,
-                key,
+                made,
                 at,
-                mcp_artifact,
                 mcp_warnings,
             } => {
                 for warning in mcp_warnings.launch {
@@ -2302,26 +2290,25 @@ impl Layouts {
                     making.call, call,
                     "terminal {terminal} is made by the call that asked for it"
                 );
-                let made_key = key.as_ref().ok().copied();
+                let (key, artifact) = match made {
+                    Ok(MadeTerminal { key, mcp_artifact }) => {
+                        (Ok(key), mcp_artifact.map(|file| (key, file)))
+                    }
+                    Err(why) => (Err(why), None),
+                };
                 match making.then {
                     OnMade::Open(opening, opener) => self.opened(opening, opener, key, at),
                     OnMade::Restore(restoring, remaker) => {
                         self.restored(restoring, remaker, key, at);
                     }
                 }
-                if let Some(artifact) = mcp_artifact {
-                    let tracked = made_key.is_some_and(|key| {
-                        self.known
-                            .get(&terminal)
-                            .is_some_and(|known| known.key == key)
-                    });
-                    if tracked {
-                        if let Some(previous) = self.mcp_artifacts.insert(terminal, artifact) {
-                            crate::mcp::remove_ephemeral_file(&previous);
-                        }
-                    } else {
-                        crate::mcp::remove_ephemeral_file(&artifact);
-                    }
+                if let Some((key, file)) = artifact
+                    && self
+                        .known
+                        .get(&terminal)
+                        .is_some_and(|known| known.key == key)
+                {
+                    self.mcp_artifacts.insert(terminal, file);
                 }
             }
             Answer::Closed(call, closed) => {
@@ -2912,13 +2899,7 @@ impl Layouts {
             .projects()
             .is_some_and(|projects| projects.holding_terminal(terminal.view()).is_some());
         if !still_held {
-            self.cleanup_mcp_artifact(terminal);
-        }
-    }
-
-    fn cleanup_mcp_artifact(&mut self, terminal: TerminalViewId) {
-        if let Some(path) = self.mcp_artifacts.remove(&terminal) {
-            crate::mcp::remove_ephemeral_file(&path);
+            self.mcp_artifacts.remove(&terminal);
         }
     }
 
@@ -3427,7 +3408,7 @@ impl Layouts {
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
-        self.cleanup_mcp_artifact(terminal);
+        self.mcp_artifacts.remove(&terminal);
         match self.holding(terminal) {
             Holding::Held => {}
             Holding::Unheld => {
@@ -11586,9 +11567,11 @@ mod tests {
         layouts.heard_answer(Answer::Made {
             call: layouts.awaiting.making[&log].call,
             terminal: log,
-            key: Ok(key),
+            made: Ok(MadeTerminal {
+                key,
+                mcp_artifact: None,
+            }),
             at: Instant::now(),
-            mcp_artifact: None,
             mcp_warnings: calls::McpWarnings::default(),
         });
         assert_eq!(layouts.known[&log].key, key);
@@ -11806,9 +11789,8 @@ mod tests {
             layouts.heard_answer(Answer::Made {
                 call: layouts.awaiting.making[&terminal].call,
                 terminal,
-                key: Err("spawn failed".to_owned()),
+                made: Err("spawn failed".to_owned()),
                 at: Instant::now(),
-                mcp_artifact: None,
                 mcp_warnings: calls::McpWarnings::default(),
             });
             assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
@@ -15029,8 +15011,23 @@ mod tests {
         assert!(layouts.mcp_artifacts.is_empty());
     }
 
+    fn written_mcp_config(runtime_dir: &Path) -> crate::mcp::EphemeralFile {
+        let config = crate::mcp::parse("[mcp.servers.demo]\ncommand = \"demo-mcp\"\n");
+        crate::mcp::prepare_from_registry(
+            &config.registry,
+            lune_domain::agent::Harness::ClaudeCode,
+            None,
+            runtime_dir,
+            1,
+            &|_: &str| None,
+        )
+        .unwrap()
+        .artifact
+        .unwrap()
+    }
+
     #[test]
-    fn heard_answer_tracks_and_cleans_up_mcp_artifacts_and_forwards_warnings() {
+    fn heard_answer_keeps_a_known_terminals_mcp_config_until_it_goes_and_forwards_warnings() {
         let scratch = tempfile::tempdir().unwrap();
         let (core, told) = mpsc::sync_channel(16);
         let (follower, _woken) = mpsc::sync_channel(1);
@@ -15064,22 +15061,25 @@ mod tests {
             .id();
 
         let (terminal, _result) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
-        let artifact = scratch.path().join("claude-tracked.json");
-        std::fs::write(&artifact, "{}").unwrap();
+        let runtime_dir = scratch.path().join("runtime");
+        let tracked = written_mcp_config(&runtime_dir);
+        let tracked_path = tracked.path().to_path_buf();
         let call = layouts.awaiting.making[&terminal].call;
         layouts.heard_answer(Answer::Made {
             call,
             terminal,
-            key: Ok(mux_key(1)),
+            made: Ok(MadeTerminal {
+                key: mux_key(1),
+                mcp_artifact: Some(tracked),
+            }),
             at: Instant::now(),
-            mcp_artifact: Some(artifact.clone()),
             mcp_warnings: calls::McpWarnings {
                 launch: vec!["claude opens without MCP server bad: missing var".to_owned()],
                 troubles: vec!["mcp argv on resume: bad".to_owned()],
             },
         });
 
-        assert_eq!(layouts.mcp_artifacts.get(&terminal), Some(&artifact));
+        assert!(layouts.mcp_artifacts.contains_key(&terminal));
         let mut saw_launch_warning = false;
         while let Ok(msg) = told.try_recv() {
             if matches!(msg, Core::LaunchWarning(ref text) if text.contains("bad")) {
@@ -15087,30 +15087,32 @@ mod tests {
             }
         }
         assert!(saw_launch_warning);
-        assert!(artifact.exists());
+        assert!(tracked_path.exists());
 
         layouts.unopened(terminal);
         assert!(!layouts.mcp_artifacts.contains_key(&terminal));
-        assert!(!artifact.exists());
+        assert!(!tracked_path.exists());
 
-        let (failed_terminal, mut failed_result) =
+        let (closed, mut closed_result) =
             open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
-        let orphan = scratch.path().join("claude-orphan.json");
-        std::fs::write(&orphan, "{}").unwrap();
-        let failed_call = layouts.awaiting.making[&failed_terminal].call;
+        layouts
+            .store
+            .change(Change::Unopen { terminal: closed })
+            .unwrap();
+        let orphan = written_mcp_config(&runtime_dir);
+        let orphan_path = orphan.path().to_path_buf();
         layouts.heard_answer(Answer::Made {
-            call: failed_call,
-            terminal: failed_terminal,
-            key: Err("spawn failed".to_owned()),
+            call: layouts.awaiting.making[&closed].call,
+            terminal: closed,
+            made: Ok(MadeTerminal {
+                key: mux_key(2),
+                mcp_artifact: Some(orphan),
+            }),
             at: Instant::now(),
-            mcp_artifact: Some(orphan.clone()),
             mcp_warnings: calls::McpWarnings::default(),
         });
-        assert_eq!(
-            failed_result.try_recv().unwrap(),
-            Err("spawn failed".to_owned())
-        );
-        assert!(!layouts.mcp_artifacts.contains_key(&failed_terminal));
-        assert!(!orphan.exists());
+        assert!(closed_result.try_recv().unwrap().is_err());
+        assert!(!layouts.mcp_artifacts.contains_key(&closed));
+        assert!(!orphan_path.exists());
     }
 }
