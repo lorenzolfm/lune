@@ -15,7 +15,7 @@ use crate::daemon;
 
 const BUFFER: usize = 64 * 1024;
 
-const REACHING: Duration = Duration::from_secs(6);
+const REACHING: Duration = Duration::from_secs(16);
 
 const _: () = assert!(daemon::START.as_millis() < REACHING.as_millis());
 const _: () =

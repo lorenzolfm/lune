@@ -137,7 +137,7 @@ pub fn note(text: &str, folder: &Path) -> ExitCode {
         text: text.to_owned(),
     };
     let noted = reached(folder, async |daemon: Shared| {
-        let answer = daemon.note_journal(luned::ANSWER, request).await;
+        let answer = daemon.note_journal(daemon::ASKING, request).await;
         answer.map_err(|error| causes(&error))
     });
     match noted {
@@ -165,7 +165,7 @@ pub fn needs(asked: &Needs, folder: &Path) -> ExitCode {
                 action: action.clone(),
             };
             let opened = reached(folder, async |daemon: Shared| {
-                let answer = daemon.need_you(luned::ANSWER, request).await;
+                let answer = daemon.need_you(daemon::ASKING, request).await;
                 answer.map_err(|error| causes(&error))
             });
             match opened {
@@ -190,7 +190,7 @@ pub fn needs(asked: &Needs, folder: &Path) -> ExitCode {
                 }),
             };
             let done = reached(folder, async |daemon: Shared| {
-                let answer = daemon.need_done(luned::ANSWER, request).await;
+                let answer = daemon.need_done(daemon::ASKING, request).await;
                 answer.map_err(|error| causes(&error))
             });
             match done {
@@ -248,7 +248,7 @@ async fn listed_needs(daemon: &Shared, on: Option<&Destination>) -> Result<Vec<T
                 destination: destination.as_str().to_owned(),
             }),
         };
-        let answer = match (daemon.list_needs(luned::ANSWER, request).await, &machine) {
+        let answer = match (daemon.list_needs(daemon::ASKING, request).await, &machine) {
             (Ok(answer), _) => answer,
             (Err(error), None) => return Err(causes(&error)),
             (Err(error), Some(destination)) if on.is_some() => {
@@ -388,7 +388,7 @@ async fn read(daemon: &Shared, args: &Args) -> Result<Read, String> {
                 .map(|kind| kind.name().to_owned())
                 .collect(),
         };
-        let answered = daemon.journal(luned::ANSWER, request).await;
+        let answered = daemon.journal(daemon::ASKING, request).await;
         let answer = match (answered, &machine) {
             (Ok(answer), _) => answer,
             (Err(error), None) => return Err(causes(&error)),

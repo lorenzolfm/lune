@@ -27,6 +27,8 @@ impl NonZeroDuration {
 
 pub const ANSWER: Duration = Duration::from_secs(10);
 
+pub const CHANGING: Duration = Duration::from_secs(30);
+
 pub const AGAIN: Duration = Duration::from_secs(2);
 
 pub const AGAIN_MOST: Duration = Duration::from_secs(32);
@@ -41,6 +43,8 @@ pub const LISTING: Duration = Duration::from_mins(1);
 
 const _: () = assert!(AGAIN.as_millis() < ANSWER.as_millis());
 
+const _: () = assert!(ANSWER.as_millis() < CHANGING.as_millis());
+
 const _: () = assert!(AGAIN.as_millis() <= AGAIN_MOST.as_millis() / 2);
 
 const _: () = assert!(PACE.as_millis() < AGAIN.as_millis());
@@ -48,7 +52,7 @@ const _: () = assert!(PACE.as_millis() < AGAIN.as_millis());
 pub(crate) mod positive {
     use std::time::Duration;
 
-    use super::{ANSWER, LISTING, MAKING, NonZeroDuration, TURN};
+    use super::{ANSWER, CHANGING, LISTING, MAKING, NonZeroDuration, TURN};
 
     const fn of(duration: Duration) -> NonZeroDuration {
         assert!(!duration.is_zero(), "wait constant must be positive");
@@ -56,6 +60,7 @@ pub(crate) mod positive {
     }
 
     pub(crate) const ANSWER_WAIT: NonZeroDuration = of(ANSWER);
+    pub(crate) const CHANGING_WAIT: NonZeroDuration = of(CHANGING);
     pub(crate) const TURN_WAIT: NonZeroDuration = of(TURN);
     pub(crate) const MAKING_WAIT: NonZeroDuration = of(MAKING);
     pub(crate) const LISTING_WAIT: NonZeroDuration = of(LISTING);

@@ -58,7 +58,13 @@ const CONNECT: Duration = Duration::from_millis(500);
 
 pub const ANSWER: Duration = Duration::from_millis(1500);
 
-const MADE: Duration = Duration::from_secs(4);
+const BUILD: Duration = Duration::from_secs(4);
+
+const _: () = assert!(ANSWER.as_millis() < BUILD.as_millis());
+
+const _: () = assert!(BUILD.as_millis() < crate::client::ANSWER.waits().as_millis());
+
+pub(crate) const MADE: Duration = Duration::from_secs(4);
 
 const _: () = assert!(ANSWER.as_millis() < MADE.as_millis());
 
@@ -411,8 +417,8 @@ async fn reached_within(socket: &Path, answer: Duration) -> io::Result<Reached> 
     if let Some(matched) = kept(socket) {
         return Ok(Reached::Matched(matched));
     }
-    let at = socket.to_owned();
-    let connected = tasks::shared().spawn(async move { connect_within(&at, answer).await });
+    let (at, build) = (socket.to_owned(), answer.max(BUILD));
+    let connected = tasks::shared().spawn(async move { connect_within(&at, build).await });
     let reached = connected.await.map_err(io::Error::other)??;
     if let Reached::Matched(matched) = &reached {
         keep(socket, matched);
@@ -964,7 +970,7 @@ fn peer_gone_on_cred(error: &io::Error) -> bool {
 }
 
 pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
-    connect_within(socket, ANSWER).await
+    connect_within(socket, BUILD).await
 }
 
 async fn connect_within(socket: &Path, answer: Duration) -> io::Result<Reached> {

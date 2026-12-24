@@ -1035,6 +1035,7 @@ fn the_phone_waits_for_each_verb_as_long_as_luned_may_work_at_it() {
         waits::ANSWER > luned::WATCH,
         "a watch parks for less than the phone waits"
     );
+    assert!(waits::CHANGING > luned::projects::CHANGE_MAX);
     assert!(waits::TURN >= luned::asks::TURN);
     assert!(waits::MAKING >= luned::links::WORKTREE_PATIENCE);
     assert!(waits::LISTING >= luned::work::ANSWERED_MAX);

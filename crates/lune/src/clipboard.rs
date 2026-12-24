@@ -13,7 +13,7 @@ use crate::browser::spawn_detached;
 use crate::jobs::{self, Busy, Job};
 
 const READ: Duration = Duration::from_secs(10);
-const WRITE: Duration = Duration::from_secs(2);
+const WRITE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(5);
 
 const PRINTED_MAX: u64 = 2 * images::BYTES_MAX + 32;

@@ -247,7 +247,7 @@ async fn open(
     }
     .to_api();
     let response = daemon
-        .open_forward(luned::ANSWER, request)
+        .open_forward(daemon::ASKING, request)
         .await
         .map_err(|error| causes(&error))?;
     let opened = OpenedForward::parse_api(&response)?;
@@ -273,7 +273,7 @@ async fn open(
 async fn list(daemon: Shared, machine: Option<&Destination>) -> Result<(), String> {
     let response = daemon
         .list_forwards(
-            luned::ANSWER,
+            daemon::ASKING,
             ListForwardsRequest {
                 destination: machine.map(|destination| destination.as_str().to_owned()),
             },
@@ -314,7 +314,7 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
     }
     assert!(destinations.len() <= HOSTS_MAX);
     let active_response = daemon
-        .list_forwards(luned::ANSWER, ListForwardsRequest { destination: None })
+        .list_forwards(daemon::ASKING, ListForwardsRequest { destination: None })
         .await
         .map_err(|error| causes(&error))?;
     if active_response.forwards.len() > FORWARDS_MAX {
@@ -334,7 +334,7 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
     for destination in destinations {
         let response = daemon
             .list_listening_ports(
-                luned::ANSWER,
+                daemon::ASKING,
                 ListListeningPortsRequest {
                     on: Some(On {
                         destination: destination.as_str().to_owned(),
@@ -373,7 +373,7 @@ async fn close(
         CloseTargetArg::Port(port) => CloseTarget::ByPort { destination, port },
     };
     let response = daemon
-        .close_forward(luned::ANSWER, close_target.to_api())
+        .close_forward(daemon::ASKING, close_target.to_api())
         .await
         .map_err(|error| causes(&error))?;
     match response.closed {
@@ -406,7 +406,7 @@ async fn sole_remote(daemon: &Shared) -> Result<Destination, String> {
 
 async fn remote_destinations(daemon: &Shared) -> Result<Vec<Destination>, String> {
     let host = daemon
-        .snapshot(luned::ANSWER, LocalWatch::Client)
+        .snapshot(daemon::ASKING, LocalWatch::Client)
         .await
         .map_err(|error| causes(&error))?
         .into_host();
@@ -423,7 +423,7 @@ async fn remote_destinations(daemon: &Shared) -> Result<Vec<Destination>, String
 
 pub(crate) async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
     let host = daemon
-        .snapshot(luned::ANSWER, LocalWatch::Client)
+        .snapshot(daemon::ASKING, LocalWatch::Client)
         .await
         .map_err(|error| causes(&error))?
         .into_host();

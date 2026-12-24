@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use lune_domain::agent::Harness;
 use lune_domain::projects::{Role, WorktreeId};
@@ -9,13 +9,11 @@ use luned::api::{
     self, ListOrchestratorsRequest, OrchestratorEntry, StartOrchestratorRequest,
     StopOrchestratorRequest,
 };
+use luned::log;
 use luned::orchestrators::Target;
-use luned::{Answer, log};
 
 use crate::daemon;
 use crate::start::StartHarness;
-
-pub const ASKING: Answer = Answer::of(Duration::from_secs(15));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -84,7 +82,7 @@ fn run_start(target: &Target, harness: Option<Harness>, folder: &Path) -> ExitCo
         harness: harness.map(|harness| harness.to_api().into()),
         launch_options: None,
     };
-    let response = match tasks.block_on(daemon.start_orchestrator(ASKING, request)) {
+    let response = match tasks.block_on(daemon.start_orchestrator(daemon::ASKING, request)) {
         Ok(response) => response,
         Err(unasked) => {
             eprintln!("lune: orchestrate: {}", unasked.said(None));
@@ -115,7 +113,7 @@ fn run_stop(target: &Target, folder: &Path) -> ExitCode {
         on: None,
         target: Some(target.to_api()),
     };
-    let response = match tasks.block_on(daemon.stop_orchestrator(ASKING, request)) {
+    let response = match tasks.block_on(daemon.stop_orchestrator(daemon::ASKING, request)) {
         Ok(response) => response,
         Err(unasked) => {
             eprintln!("lune: orchestrate: {}", unasked.said(None));
@@ -147,7 +145,7 @@ fn run_list(folder: &Path) -> ExitCode {
         }
     };
     let request = ListOrchestratorsRequest { on: None };
-    let response = match tasks.block_on(daemon.list_orchestrators(ASKING, request)) {
+    let response = match tasks.block_on(daemon.list_orchestrators(daemon::ASKING, request)) {
         Ok(response) => response,
         Err(unasked) => {
             eprintln!("lune: orchestrate: {}", unasked.said(None));

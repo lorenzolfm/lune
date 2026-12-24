@@ -555,7 +555,7 @@ fn asked_anew(
         }),
     };
     let opened = tasks
-        .block_on(daemon.open_terminal(luned::ANSWER, request))
+        .block_on(daemon.open_terminal(daemon::ASKING, request))
         .map_err(|error| {
             format!(
                 "no view opened for {}: {}",
@@ -689,7 +689,7 @@ async fn closed_ask(daemon: &Shared, to: Named) -> ExitCode {
         terminal: Some(key.into()),
         action: Some(update_ask_view_request::Action::Close(())),
     };
-    match daemon.update_ask_view(luned::ANSWER, request).await {
+    match daemon.update_ask_view(daemon::ASKING, request).await {
         Ok(response) => {
             if response.closed {
                 eprintln!("lune: closed ask view in terminal {}", key.id);
@@ -738,7 +738,7 @@ async fn start_ask_turn(daemon: &Shared, key: TerminalKey, keep: bool, why: Opti
             why,
         })),
     };
-    match daemon.update_ask_view(luned::ANSWER, request).await {
+    match daemon.update_ask_view(daemon::ASKING, request).await {
         Ok(_) => {}
         Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {}
         Err(error) => {
@@ -757,7 +757,7 @@ async fn mark_prompt_sent(daemon: &Shared, key: TerminalKey) {
         terminal: Some(key.into()),
         action: Some(update_ask_view_request::Action::PromptSent(())),
     };
-    match daemon.update_ask_view(luned::ANSWER, request).await {
+    match daemon.update_ask_view(daemon::ASKING, request).await {
         Ok(_) => {}
         Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {}
         Err(error) => {
@@ -787,7 +787,7 @@ async fn finish_ask(daemon: &Shared, key: TerminalKey, outcome: AskOutcome) -> A
             outcome: outcome.to_api().into(),
         })),
     };
-    let response = match daemon.update_ask_view(luned::ANSWER, request).await {
+    let response = match daemon.update_ask_view(daemon::ASKING, request).await {
         Ok(response) => response,
         Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {
             return AskFinish::Unsupported;
@@ -860,7 +860,7 @@ fn harness_of(agent: &api::Agent, key: TerminalKey) -> Result<AskHarness, String
 
 async fn agent_in(daemon: &Shared, to: Named) -> Result<(api::Agent, TerminalKey), Untyped> {
     let listed = daemon
-        .list_agents(luned::ANSWER)
+        .list_agents(daemon::ASKING)
         .await
         .map_err(|error| error.said(None))?;
     let mut same_id = false;
@@ -886,7 +886,7 @@ async fn agent_in(daemon: &Shared, to: Named) -> Result<(api::Agent, TerminalKey
 
 async fn projects_of(daemon: &Shared) -> Result<Vec<Project>, String> {
     let host = daemon
-        .snapshot(luned::ANSWER, LocalWatch::Client)
+        .snapshot(daemon::ASKING, LocalWatch::Client)
         .await
         .map_err(|error| error.said(None))?
         .into_host();
@@ -939,7 +939,7 @@ async fn ready_in(
     let program = harness.program();
     let until = Instant::now() + within;
     let mut watching = daemon
-        .watching(luned::ANSWER, LocalWatch::Client)
+        .watching(daemon::ASKING, LocalWatch::Client)
         .map_err(|unsent| unsent.to_string())?;
     let mut seated: Option<TerminalKey> = initial_key;
     for _ in 0..WATCHES_MAX {
@@ -1032,7 +1032,7 @@ async fn typed(
     for _ in 0..TYPINGS_MAX {
         let terminal = Some(api::TerminalKey::from(key));
         let waiting = daemon
-            .waiting(luned::ANSWER, WaitingRequest { on: None, terminal })
+            .waiting(daemon::ASKING, WaitingRequest { on: None, terminal })
             .await
             .map_err(|error| error.said(None))?;
         match waiting.asks {
@@ -1057,7 +1057,7 @@ async fn typed(
             shown: Some(waiting.shown),
             answer: Some(answer_request::Answer::Text(typing.0.clone())),
         };
-        match daemon.answer(luned::ANSWER, request).await {
+        match daemon.answer(daemon::ASKING, request).await {
             Ok(()) => {
                 mark_prompt_sent(daemon, key).await;
                 let asked = Asked {
@@ -1104,7 +1104,7 @@ async fn turn_end(daemon: &Shared, asked: &Asked, mut turn: Turn, until: Instant
     let began = Instant::now();
     let starting = began + STARTING;
     let mut found = Found::default();
-    let mut watching = match daemon.watching(luned::ANSWER, LocalWatch::Client) {
+    let mut watching = match daemon.watching(daemon::ASKING, LocalWatch::Client) {
         Ok(watching) => watching,
         Err(unsent) => return lost(unsent.to_string()),
     };
@@ -1283,7 +1283,7 @@ impl Transcript {
 
 fn transcript_now(daemon: &Shared, asked: &Asked) -> Option<Transcript> {
     let tasks = luned::tasks::shared();
-    let listed = match tasks.block_on(daemon.list_agents(luned::ANSWER)) {
+    let listed = match tasks.block_on(daemon.list_agents(daemon::ASKING)) {
         Ok(listed) => Some(listed),
         Err(error) => {
             eprintln!(

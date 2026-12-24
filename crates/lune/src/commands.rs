@@ -1347,7 +1347,7 @@ pub fn say(text: Option<&str>, now: bool, stop: bool, folder: &Path) -> ExitCode
     };
     let say = Some(Say { does: Some(does) });
     ask(folder, daemon::running(folder), |daemon| async move {
-        daemon.say(luned::ANSWER, SayRequest { say }).await?;
+        daemon.say(daemon::ASKING, SayRequest { say }).await?;
         Ok(())
     })
 }
@@ -1425,7 +1425,7 @@ async fn first_reach(
     let deadline = tokio::time::Instant::now() + luned::REACH + Duration::from_secs(5);
     let spelled = destination.to_string();
     assert!(!spelled.is_empty(), "a destination is not blank");
-    let mut watching = daemon.watching(luned::ANSWER, LocalWatch::Client)?;
+    let mut watching = daemon.watching(daemon::ASKING, LocalWatch::Client)?;
     for _ in 0..FIRST_REACH_WATCHES_MAX {
         let Ok(watched) = tokio::time::timeout_at(deadline, watching.next()).await else {
             return Ok(None);
@@ -1447,7 +1447,7 @@ pub fn listed_agents(folder: &Path) -> Result<ListAgentsResponse, String> {
     luned::tasks::shared().block_on(async {
         let daemon = daemon::running(folder).await?;
         daemon
-            .list_agents(luned::ANSWER)
+            .list_agents(daemon::ASKING)
             .await
             .map_err(|error| causes(&error))
     })
@@ -1485,7 +1485,7 @@ async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
         let request = luned::api::UpdateMuxRequest::default();
         let updated = current
             .daemon
-            .update_mux(luned::ANSWER, request)
+            .update_mux(daemon::ASKING, request)
             .await
             .map_err(|error| causes(&error))?;
         said.push(crate::update::mux_said(&updated)?);
@@ -1617,7 +1617,7 @@ fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {
 }
 
 async fn agents(daemon: Shared) -> Result<(), Box<dyn Error>> {
-    let listed = daemon.list_agents(luned::ANSWER).await?;
+    let listed = daemon.list_agents(daemon::ASKING).await?;
     let seated = |agent: &Agent| {
         seat_of(agent).unwrap_or_else(|(seat, why)| {
             eprintln!("lune: luned lists an agent in {why}");
@@ -1691,15 +1691,15 @@ async fn watch(
     let encoded = match output {
         WatchOutput::Host => {
             let host = match after {
-                None => daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?,
+                None => daemon.snapshot(daemon::ASKING, LocalWatch::Client).await?,
                 Some(seen) => match daemon
-                    .watching(luned::ANSWER, LocalWatch::Client)?
+                    .watching(daemon::ASKING, LocalWatch::Client)?
                     .once_changes(seen)
                     .await?
                 {
                     WatchedAfter::Host(host) => host,
                     WatchedAfter::Unchanged => {
-                        daemon.snapshot(luned::ANSWER, LocalWatch::Client).await?
+                        daemon.snapshot(daemon::ASKING, LocalWatch::Client).await?
                     }
                 },
             };
@@ -1708,11 +1708,11 @@ async fn watch(
         WatchOutput::Changes => {
             let response = match after {
                 None => daemon
-                    .snapshot(luned::ANSWER, LocalWatch::Client)
+                    .snapshot(daemon::ASKING, LocalWatch::Client)
                     .await?
                     .into_response(),
                 Some(seen) => daemon
-                    .watching(luned::ANSWER, LocalWatch::Client)?
+                    .watching(daemon::ASKING, LocalWatch::Client)?
                     .once_changes(seen)
                     .await?
                     .into_response(seen),

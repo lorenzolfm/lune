@@ -140,7 +140,7 @@ impl AuthEnv {
     }
 }
 
-const SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const PROBE_STDOUT_BYTES_MAX: u64 = 256 * 1024;
 

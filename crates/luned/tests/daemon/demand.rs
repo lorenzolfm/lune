@@ -565,7 +565,8 @@ fn a_lune_whose_luned_is_stopped_as_it_starts_says_it_was_stopped() {
     );
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{said}");
-    let timed_out = copy_format(CatalogEntry::Service(ServiceState::TimedOut { secs: 5 })).render();
+    let timed_out =
+        copy_format(CatalogEntry::Service(ServiceState::TimedOut { secs: 15 })).render();
     assert!(said.contains(&timed_out), "{said}");
     assert!(
         said.contains("the luned lune started was stopped"),

@@ -117,11 +117,13 @@ const CONTINUE_POLL: Duration = Duration::from_millis(200);
 
 const CONTINUE_WAIT_MAX: Duration = Duration::from_secs(30);
 
-const CONTINUE_SHELL_GRACE: Duration = Duration::from_secs(3);
+const CONTINUE_SHELL_GRACE: Duration = Duration::from_secs(15);
 
 const CONTINUE_WORKERS_MAX: usize = 8;
 
-const FOLDER_LOOK: LookTimeout = LookTimeout::of(Duration::from_secs(1));
+const FOLDER_LOOK: Duration = Duration::from_secs(4);
+
+const HOME_LOOK: LookTimeout = LookTimeout::of(projects::SPOT_ASKED);
 
 const UNSHOWN_SIZE: Size = Size {
     columns: Side::new(80).expect("80 is a side"),
@@ -145,6 +147,7 @@ const _: () = assert!(TYPING_WAIT.as_nanos() < TYPING_WAIT_MAX.as_nanos());
 const _: () = assert!(CONTINUE_POLL.as_millis() > 0);
 const _: () = assert!(CONTINUE_SHELL_GRACE.as_secs() < CONTINUE_WAIT_MAX.as_secs());
 const _: () = assert!(CONTINUE_WORKERS_MAX > 0);
+const _: () = assert!(FOLDER_LOOK.as_nanos() < crate::client::ANSWER.waits().as_nanos());
 
 pub type Out = answers::Sender<Result<api::ShowResponse, ShowEnded>>;
 
@@ -880,7 +883,7 @@ pub fn start(
     if let Some(why) = sleep_store_warning {
         log::say(&format!("sleep records: {why}"));
     }
-    let mut homes = Homes::start(FOLDER_LOOK)?;
+    let mut homes = Homes::start(HOME_LOOK)?;
     log_ships(&mut store, saved_steps);
     let trust = if store.projects().is_some() {
         crate::trust::TrustStore::system()
@@ -4992,7 +4995,7 @@ impl Layouts {
         argv: &Argv,
         replaced: Option<ViewId>,
     ) -> Result<OrchestratorOutcome, String> {
-        let spot = crate::projects::spot(folder.as_str())?;
+        let spot = projects::spot_within(folder.as_str(), FOLDER_LOOK)?;
         let made = self
             .store
             .change(Change::AddWorktree {
@@ -9987,7 +9990,7 @@ fn clone_listed_cached(
         clone_cache.insert(project, None);
         return Ok(None);
     }
-    let listed = match projects::subfolders_checked(root, projects::SPOT_LOOK) {
+    let listed = match projects::subfolders_checked(root, FOLDER_LOOK) {
         Ok(listed) => listed,
         Err(projects::Unlisted::Invalid(why)) => {
             log::say(&format!(
@@ -10031,8 +10034,8 @@ fn is_folder_cached(folder: &Dir, cache: &mut BTreeMap<Dir, bool>) -> Result<boo
 fn is_folder(folder: &Dir) -> Result<bool, String> {
     let mut test = process::Command::new("/bin/sh");
     test.args(["-c", r#"test -d "$1""#, "sh", folder.as_str()]);
-    let secs = FOLDER_LOOK.get().as_secs();
-    match program::run(&mut test, FOLDER_LOOK.get()) {
+    let secs = FOLDER_LOOK.as_secs();
+    match program::run(&mut test, FOLDER_LOOK) {
         Ok(Looked::Ended { status, .. }) => Ok(status.success()),
         Ok(Looked::Stuck) => Err(format!("{} did not answer in {secs}s", folder.as_str())),
         Err(error) => Err(format!("{} is not looked at: {error}", folder.as_str())),
@@ -11395,7 +11398,7 @@ mod tests {
             calls: Calls::start(mpsc::sync_channel(COMMANDS_MAX).0).unwrap(),
             awaiting: Awaiting::default(),
             errands: Errands::start(),
-            homes: Homes::start(FOLDER_LOOK).unwrap(),
+            homes: Homes::start(HOME_LOOK).unwrap(),
             clients: BTreeMap::new(),
             worktree_sizing: BTreeMap::new(),
             arrivals: 0,

@@ -15,7 +15,7 @@ use crate::program;
 use crate::release::{self, Build};
 use crate::terminate::Program;
 
-pub const VERSION_LIMIT: Duration = Duration::from_secs(2);
+pub const VERSION_LIMIT: Duration = Duration::from_secs(10);
 
 const READ_MAX: usize = 32;
 
