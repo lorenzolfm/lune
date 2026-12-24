@@ -31,6 +31,7 @@ pub mod status;
 pub mod tag;
 pub mod talk;
 pub mod telemetry;
+pub mod terminal;
 pub mod turn;
 pub mod unread;
 pub mod watch;

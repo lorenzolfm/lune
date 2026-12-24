@@ -17536,9 +17536,12 @@ mod tests {
         let terminals: Vec<api::Terminal> = (1..=views)
             .map(|id| api::Terminal {
                 id: u64::from(id),
-                found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id, made_at }),
+                    command: Some("claude".to_owned()),
+                    ..api::terminal::Running::default()
+                })),
                 folder: "/w/lune".to_owned(),
-                command: Some("claude".to_owned()),
                 ..api::Terminal::default()
             })
             .collect();
@@ -17602,9 +17605,12 @@ mod tests {
                     let key = api::TerminalKey { id, made_at };
                     terminals.push(api::Terminal {
                         id: u64::from(id),
-                        found: Some(api::terminal::Found::Key(key)),
+                        state: Some(api::terminal::State::Running(api::terminal::Running {
+                            key: Some(key),
+                            command: Some("claude".to_owned()),
+                            ..api::terminal::Running::default()
+                        })),
                         folder: folder.clone(),
-                        command: Some("claude".to_owned()),
                         ..api::Terminal::default()
                     });
                     agents.push(api::Agent {
@@ -20559,12 +20565,12 @@ mod tests {
             let made_at = Some(prost_types::Timestamp::default());
             let term = api::Terminal {
                 id: 1,
-                found: Some(api::terminal::Found::Key(api::TerminalKey {
-                    id: 1,
-                    made_at,
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id: 1, made_at }),
+                    command: Some("agy".to_owned()),
+                    ..api::terminal::Running::default()
                 })),
                 folder: "/w/lune".to_owned(),
-                command: Some("agy".to_owned()),
                 ..api::Terminal::default()
             };
             let worktree = api::Worktree {
@@ -27798,12 +27804,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 seen: Some(api::worktree::Seen::Unread(())),
                 terminals: vec![api::Terminal {
                     id: 30,
-                    found: Some(api::terminal::Found::Key(api::TerminalKey {
-                        id: 30,
-                        made_at,
+                    state: Some(api::terminal::State::Running(api::terminal::Running {
+                        key: Some(api::TerminalKey { id: 30, made_at }),
+                        command: Some("claude".to_owned()),
+                        ..api::terminal::Running::default()
                     })),
                     folder: talk.to_owned(),
-                    command: Some("claude".to_owned()),
                     ..api::Terminal::default()
                 }],
                 ..api::Worktree::default()
@@ -29171,12 +29177,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
             seen: Some(api::worktree::Seen::Unread(())),
             terminals: vec![api::Terminal {
                 id: 3,
-                found: Some(api::terminal::Found::Key(api::TerminalKey {
-                    id: 3,
-                    made_at,
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id: 3, made_at }),
+                    command: Some("claude".to_owned()),
+                    ..api::terminal::Running::default()
                 })),
                 folder: "/w/lune-issue-7".to_owned(),
-                command: Some("claude".to_owned()),
                 ..api::Terminal::default()
             }],
             ..api::Worktree::default()
@@ -30733,9 +30739,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let made_at = Some(prost_types::Timestamp::default());
         let terminal = |id: u32, folder: &str| api::Terminal {
             id: u64::from(id),
-            found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey { id, made_at }),
+                command: Some("fish".to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: folder.to_owned(),
-            command: Some("fish".to_owned()),
             ..api::Terminal::default()
         };
         let worktree =
@@ -31463,9 +31472,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let made_at = Some(prost_types::Timestamp::default());
         let terminal_row = |id: u32, folder: &str, command: &str| api::Terminal {
             id: u64::from(id),
-            found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey { id, made_at }),
+                command: Some(command.to_owned()),
+                ..api::terminal::Running::default()
+            })),
             folder: folder.to_owned(),
-            command: Some(command.to_owned()),
             ..api::Terminal::default()
         };
         let worktree_row =
@@ -35197,9 +35209,12 @@ diff --git a/src/lib.rs b/src/lib.rs
         let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
             .map(|id| api::Terminal {
                 id: u64::from(id),
-                found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+                state: Some(api::terminal::State::Running(api::terminal::Running {
+                    key: Some(api::TerminalKey { id, made_at }),
+                    command: Some(format!("agent-{id}")),
+                    ..api::terminal::Running::default()
+                })),
                 folder: "/w/lune".to_owned(),
-                command: Some(format!("agent-{id}")),
                 ..api::Terminal::default()
             })
             .collect();

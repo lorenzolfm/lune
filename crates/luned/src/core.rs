@@ -2502,10 +2502,10 @@ impl Known {
     }
 
     fn built_terminal(&self, terminal: &Terminal) -> api::Terminal {
-        use api::terminal::{Ended, Found as Told, Running, State};
+        use api::terminal::{Ended, Running, State};
         let id = terminal.id().view();
         let found = self.terminals.get(&id).unwrap_or(&Located::Looking);
-        let (told, state, folder, command, titled, shell, held) = match found {
+        let (state, folder) = match found {
             Located::Shown(Shown::Listed {
                 key,
                 cwd,
@@ -2518,7 +2518,7 @@ impl Known {
                     .and_then(Cwd::folder)
                     .unwrap_or_else(|| terminal.folder());
                 let titled = titled.as_ref().map(Titled::to_api);
-                match program {
+                let state = match program {
                     Program::Running { command, doing } => {
                         let command = if terminal.is_ship_log() {
                             terminal.name().map(|name| name.as_str().to_owned())
@@ -2526,75 +2526,34 @@ impl Known {
                             command.as_ref().map(|it| it.as_str().to_owned())
                         };
                         let shell = doing.as_ref().map(Doing::to_api);
-                        let state = State::Running(Running {
+                        State::Running(Running {
                             key: Some(api_key),
-                            command: command.clone(),
-                            titled: titled.clone(),
-                            shell: shell.clone(),
-                        });
-                        (
-                            Told::Key(api_key),
-                            state,
-                            folder,
                             command,
                             titled,
                             shell,
-                            false,
-                        )
+                        })
                     }
-                    Program::Ended => {
-                        let state = State::Ended(Ended {
-                            key: Some(api_key),
-                            titled: titled.clone(),
-                        });
-                        (Told::Key(api_key), state, folder, None, titled, None, true)
-                    }
-                }
+                    Program::Ended => State::Ended(Ended {
+                        key: Some(api_key),
+                        titled,
+                    }),
+                };
+                (state, folder)
             }
             Located::Shown(Shown::Unlisted(key)) => {
                 let api_key: api::TerminalKey = (*key).into();
-                let state = State::Unlisted(api_key);
-                (
-                    Told::Key(api_key),
-                    state,
-                    terminal.folder(),
-                    None,
-                    None,
-                    None,
-                    false,
-                )
+                (State::Unlisted(api_key), terminal.folder())
             }
             Located::Sleeping(asleep) => (
-                Told::Lost(()),
                 State::Sleeping(api::terminal::Sleeping {
                     harness: asleep.harness.to_api().into(),
                     topic: asleep.topic.as_ref().map(|topic| topic.as_str().to_owned()),
                     since: Some(asleep.since.to_timestamp()),
                 }),
                 terminal.folder(),
-                None,
-                None,
-                None,
-                false,
             ),
-            Located::Lost { .. } => (
-                Told::Lost(()),
-                State::StateLost(()),
-                terminal.folder(),
-                None,
-                None,
-                None,
-                false,
-            ),
-            Located::Looking => (
-                Told::Looking(()),
-                State::StateLooking(()),
-                terminal.folder(),
-                None,
-                None,
-                None,
-                false,
-            ),
+            Located::Lost { .. } => (State::StateLost(()), terminal.folder()),
+            Located::Looking => (State::StateLooking(()), terminal.folder()),
         };
         let role = terminal.role();
         let orchestrator = role.map(|_| {
@@ -2613,14 +2572,18 @@ impl Known {
                     .map(prost_types::Timestamp::from),
             }
         });
+        #[expect(
+            deprecated,
+            reason = "state alone says what a terminal does, so its legacy fields stay unset"
+        )]
         let built = api::Terminal {
             id: id.get(),
-            found: Some(told),
+            found: None,
             folder: folder.as_str().to_owned(),
-            command,
-            titled,
-            shell,
-            held,
+            command: None,
+            titled: None,
+            shell: None,
+            held: false,
             name: terminal.name().map(|name| name.as_str().to_owned()),
             state: Some(state),
             role: role.map(|role| role.to_api().into()),
@@ -2629,11 +2592,6 @@ impl Known {
             ask: terminal.ask().map(lune_domain::projects::AskView::to_api),
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
-        assert_eq!(
-            built.held,
-            matches!(built.state, Some(State::Ended(_))),
-            "legacy held flag matches ended state"
-        );
         if built.ask.is_some() {
             assert!(
                 built.role.is_none(),
@@ -4704,9 +4662,17 @@ osc_7501_app = "opencode"
             terminal.state,
             Some(api::terminal::State::Unlisted(term_key.into()))
         );
-        assert_eq!(terminal.command, None);
-        assert_eq!(terminal.shell, None);
-        assert!(!terminal.held);
+        #[expect(
+            deprecated,
+            reason = "verify emitted snapshots leave deprecated terminal fields unset"
+        )]
+        {
+            assert_eq!(terminal.found, None);
+            assert_eq!(terminal.command, None);
+            assert_eq!(terminal.titled, None);
+            assert_eq!(terminal.shell, None);
+            assert!(!terminal.held);
+        }
 
         core.send(Command::Terminals(BTreeMap::from([(
             view,
@@ -4719,13 +4685,17 @@ osc_7501_app = "opencode"
         };
         let terminal = &kept.projects[0].worktrees().unwrap()[0].terminals[0];
         assert_eq!(terminal.folder, "/w/lune/main/src");
-        assert_eq!(terminal.command.as_deref(), Some("claude --resume"));
-        assert_eq!(
-            terminal.titled.as_ref().and_then(|it| it.topic.as_deref()),
-            Some("Fixing the tests")
-        );
-        assert_eq!(terminal.shell, Some(Doing::Ready.to_api()));
-        assert!(!terminal.held);
+        #[expect(
+            deprecated,
+            reason = "verify emitted snapshots leave deprecated terminal fields unset"
+        )]
+        {
+            assert_eq!(terminal.found, None);
+            assert_eq!(terminal.command, None);
+            assert_eq!(terminal.titled, None);
+            assert_eq!(terminal.shell, None);
+            assert!(!terminal.held);
+        }
         assert!(matches!(
             &terminal.state,
             Some(api::terminal::State::Running(api::terminal::Running {
@@ -4765,13 +4735,17 @@ osc_7501_app = "opencode"
             panic!("projects kept");
         };
         let terminal = &kept.projects[0].worktrees().unwrap()[0].terminals[0];
-        assert_eq!(terminal.command, None);
-        assert_eq!(terminal.shell, None);
-        assert!(terminal.held);
-        assert_eq!(
-            terminal.titled.as_ref().and_then(|it| it.topic.as_deref()),
-            Some("Fixing the tests")
-        );
+        #[expect(
+            deprecated,
+            reason = "verify emitted snapshots leave deprecated terminal fields unset"
+        )]
+        {
+            assert_eq!(terminal.found, None);
+            assert_eq!(terminal.command, None);
+            assert_eq!(terminal.titled, None);
+            assert_eq!(terminal.shell, None);
+            assert!(!terminal.held);
+        }
         assert!(matches!(
             &terminal.state,
             Some(api::terminal::State::Ended(api::terminal::Ended {

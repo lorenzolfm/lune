@@ -1529,8 +1529,9 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             why: "no terminal key".to_owned(),
         },
     };
-    let (found, topic, command, shell) = match &view.state {
-        Some(terminal::State::Running(running)) => (
+    let said = view.said_state();
+    let (found, topic, command, shell) = match said.as_ref().map(Option::as_deref) {
+        Ok(Some(terminal::State::Running(running))) => (
             key_of(running.key.as_ref()),
             running
                 .titled
@@ -1539,7 +1540,7 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             running.command.clone(),
             running.shell.as_ref(),
         ),
-        Some(terminal::State::Ended(ended)) => (
+        Ok(Some(terminal::State::Ended(ended))) => (
             key_of(ended.key.as_ref()),
             ended
                 .titled
@@ -1548,10 +1549,10 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
             None,
             None,
         ),
-        Some(terminal::State::Unlisted(key)) => (key_of(Some(key)), None, None, None),
-        Some(terminal::State::StateLost(())) => (Found::Lost, None, None, None),
-        Some(terminal::State::StateLooking(())) => (Found::Looking, None, None, None),
-        Some(terminal::State::Sleeping(sleeping)) => {
+        Ok(Some(terminal::State::Unlisted(key))) => (key_of(Some(key)), None, None, None),
+        Ok(Some(terminal::State::StateLost(()))) => (Found::Lost, None, None, None),
+        Ok(Some(terminal::State::StateLooking(()))) => (Found::Looking, None, None, None),
+        Ok(Some(terminal::State::Sleeping(sleeping))) => {
             match lune_domain::agent::Harness::said(Some(sleeping.harness)) {
                 Ok(harness) => match &sleeping.topic {
                     Some(topic) if topic.trim().is_empty() => (
@@ -1574,16 +1575,15 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
                 Err(why) => (Found::Unread { why }, None, None, None),
             }
         }
-        None => {
-            let found = match &view.found {
-                Some(terminal::Found::Key(key)) => key_of(Some(key)),
-                Some(terminal::Found::Lost(())) => Found::Lost,
-                Some(terminal::Found::Looking(())) => Found::Looking,
-                None => Found::Untold,
-            };
-            let topic = view.titled.as_ref().and_then(|titled| titled.topic.clone());
-            (found, topic, view.command.clone(), view.shell.as_ref())
-        }
+        Ok(None) => (Found::Untold, None, None, None),
+        Err(why) => (
+            Found::Unread {
+                why: (*why).to_owned(),
+            },
+            None,
+            None,
+            None,
+        ),
     };
     let stamp = match &found {
         Found::Key { key } => noting.stamp(key, shell),
@@ -1930,7 +1930,10 @@ mod tests {
     fn worktree_with(id: u64, name: &str, terminal: u32) -> api::Worktree {
         let view = api::Terminal {
             id: u64::from(terminal) + 100,
-            found: Some(terminal::Found::Key(key(terminal))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(terminal)),
+                ..terminal::Running::default()
+            })),
             folder: format!("/w/lune/{name}"),
             ..api::Terminal::default()
         };
@@ -2985,26 +2988,32 @@ mod tests {
             .found
         };
         let three = TerminalKey::of("far", &key(3)).unwrap();
-        assert_eq!(
-            found(Some(terminal::Found::Key(key(3)))),
-            Found::Key { key: three.clone() }
-        );
-        assert_eq!(found(Some(terminal::Found::Lost(()))), Found::Lost);
-        assert_eq!(found(Some(terminal::Found::Looking(()))), Found::Looking);
-        assert_eq!(found(None), Found::Untold);
-        let unmade = [
-            api::TerminalKey {
-                made_at: None,
-                ..key(3)
-            },
-            key(0),
-        ];
-        for unmade in unmade {
-            let unread = found(Some(terminal::Found::Key(unmade)));
-            assert!(
-                matches!(unread, Found::Unread { .. }),
-                "{unmade:?}: {unread:?}"
+        #[expect(
+            deprecated,
+            reason = "a luned from before Terminal.state says a terminal in these fields alone"
+        )]
+        {
+            assert_eq!(
+                found(Some(terminal::Found::Key(key(3)))),
+                Found::Key { key: three.clone() }
             );
+            assert_eq!(found(Some(terminal::Found::Lost(()))), Found::Lost);
+            assert_eq!(found(Some(terminal::Found::Looking(()))), Found::Looking);
+            assert_eq!(found(None), Found::Untold);
+            let unmade = [
+                api::TerminalKey {
+                    made_at: None,
+                    ..key(3)
+                },
+                key(0),
+            ];
+            for unmade in unmade {
+                let unread = found(Some(terminal::Found::Key(unmade)));
+                assert!(
+                    matches!(unread, Found::Unread { .. }),
+                    "{unmade:?}: {unread:?}"
+                );
+            }
         }
 
         let running = view(
@@ -3025,6 +3034,26 @@ mod tests {
         assert_eq!(running.command.as_deref(), Some("claude"));
         assert_eq!(running.topic.as_deref(), Some("Fixing"));
 
+        #[expect(
+            deprecated,
+            reason = "an ended terminal that still runs a command is no state"
+        )]
+        let contradictory = view(
+            "far",
+            &api::Terminal {
+                found: Some(terminal::Found::Key(key(3))),
+                command: Some("claude".to_owned()),
+                held: true,
+                ..api::Terminal::default()
+            },
+        );
+        assert!(matches!(contradictory.found, Found::Unread { .. }));
+        assert_eq!(contradictory.command, None);
+
+        #[expect(
+            deprecated,
+            reason = "verify oneof state takes precedence over stale legacy terminal fields"
+        )]
         let ended = view(
             "far",
             &api::Terminal {
@@ -3858,7 +3887,10 @@ mod tests {
         let last_pass_lune = 1_700_000_240;
         let main_term = api::Terminal {
             id: 31,
-            found: Some(terminal::Found::Key(key(31))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(31)),
+                ..terminal::Running::default()
+            })),
             folder: "/state/Orchestrator".to_owned(),
             role: Some(api::TerminalRole::MainOrchestrator.into()),
             orchestrator: Some(api::OrchestratorStatus {
@@ -3873,7 +3905,10 @@ mod tests {
         };
         let lune_orch_term = api::Terminal {
             id: 13,
-            found: Some(terminal::Found::Key(key(13))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(13)),
+                ..terminal::Running::default()
+            })),
             folder: "/w/lune/main".to_owned(),
             role: Some(api::TerminalRole::ProjectOrchestrator.into()),
             orchestrator: Some(api::OrchestratorStatus {
@@ -3888,9 +3923,12 @@ mod tests {
         };
         let regular_term = api::Terminal {
             id: 12,
-            found: Some(terminal::Found::Key(key(12))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(12)),
+                command: Some("fish".to_owned()),
+                ..terminal::Running::default()
+            })),
             folder: "/w/lune/main".to_owned(),
-            command: Some("fish".to_owned()),
             ..api::Terminal::default()
         };
         let talk = api::Project {
@@ -4039,7 +4077,10 @@ mod tests {
     fn duplicate_orchestrators_on_phone_keep_first_pinned_without_dropping_extra_views() {
         let orch = |id: u32, role: api::TerminalRole| api::Terminal {
             id: u64::from(id),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             folder: "/w/lune/main".to_owned(),
             role: Some(role.into()),
             ..api::Terminal::default()
@@ -4111,7 +4152,10 @@ mod tests {
             id: u64::from(id),
             folder: "/w".to_owned(),
             role: Some(role.into()),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             ..api::Terminal::default()
         };
         let main_project = api::Project {
@@ -4330,7 +4374,10 @@ mod tests {
     fn agent_placement_prefers_main_orchestrator_then_project_orchestrator_then_first_view() {
         let terminal_with = |id: u64, key_id: u32, role: Option<api::TerminalRole>| api::Terminal {
             id,
-            found: Some(terminal::Found::Key(key(key_id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(key_id)),
+                ..terminal::Running::default()
+            })),
             folder: "/w".to_owned(),
             role: role.map(Into::into),
             ..api::Terminal::default()
@@ -4462,7 +4509,10 @@ mod tests {
             id: u64::from(id),
             folder: "/w".to_owned(),
             role: Some(role.into()),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             ..api::Terminal::default()
         };
         let project_with = |id: u64, name: &str, terminals: Vec<api::Terminal>| api::Project {
@@ -4603,7 +4653,10 @@ mod tests {
             id: u64::from(id),
             folder: "/w".to_owned(),
             role: Some(api::TerminalRole::ProjectOrchestrator.into()),
-            found: Some(terminal::Found::Key(key(id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(id)),
+                ..terminal::Running::default()
+            })),
             ..api::Terminal::default()
         };
         let local_project = api::Project {
@@ -4732,7 +4785,10 @@ mod tests {
                     id: 41,
                     folder: "/state/main".to_owned(),
                     role: Some(api::TerminalRole::MainOrchestrator.into()),
-                    found: Some(terminal::Found::Key(key(41))),
+                    state: Some(terminal::State::Running(terminal::Running {
+                        key: Some(key(41)),
+                        ..terminal::Running::default()
+                    })),
                     ..api::Terminal::default()
                 }],
                 ..api::Worktree::default()
