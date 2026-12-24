@@ -435,6 +435,7 @@ actions! {
     Forward,
     Update,
     Rebase,
+    SourceControl,
     Commit,
     Push,
     CreatePull,
@@ -1120,6 +1121,12 @@ impl Action {
                 'r',
                 "Rebase",
                 &["upstream", "update", "main", "conflicts", "branch"],
+            ),
+            Action::SourceControl => sub(
+                Domain::Git,
+                's',
+                "Source control",
+                &["status", "stage", "unstage", "files", "changes"],
             ),
             Action::Commit => sub(
                 Domain::Git,
