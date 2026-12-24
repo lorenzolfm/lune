@@ -1339,9 +1339,6 @@ impl Asked {
             deprecated,
             reason = "rejects retired PROTOCOL = 1 review_only flag in favor of AskReview"
         )]
-        if request.review_only {
-            return Err("review_only: review asks must use AskReview".to_owned());
-        }
         let AskRequest {
             on,
             cwd,
@@ -1352,12 +1349,15 @@ impl Asked {
             before,
             marked_issues,
             marked_pulls,
+            review_only,
             harness,
             talk,
             chat_words,
             launch_options,
-            ..
         } = request;
+        if review_only {
+            return Err("review_only: review asks must use AskReview".to_owned());
+        }
         let launch_options = LaunchOptions::of_api(launch_options)
             .map_err(|why| format!("launch_options: {why}"))?;
         if launch_options.permission_mode.is_some() {
