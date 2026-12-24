@@ -587,7 +587,11 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
                 line.push_span(separator);
                 line.extend(sidebar::harness_next_spans(item.flow.harness_next));
                 line.push_span(Span::styled(
-                    format!(" {} {}", item.flow.name, item.flow.step),
+                    format!(
+                        " {} {}",
+                        name_clipped(&item.flow.name, NAME_CELLS_MIN),
+                        item.flow.step
+                    ),
                     mute(),
                 ));
             }
@@ -2524,14 +2528,18 @@ fn name_width(widest: usize, past_name: usize, inner: usize) -> usize {
     widest.min(inner.saturating_sub(past_name).max(NAME_CELLS_MIN))
 }
 
-fn name_cell(name: &str, width: usize) -> String {
+fn name_clipped(name: &str, width: usize) -> String {
     if name.width() <= width {
-        return pad_right(name, width);
+        return name.to_owned();
     }
     let kept = clip_width(name, width.saturating_sub(1));
-    let cell = pad_right(&format!("{}…", kept.trim_end()), width);
-    assert!(cell.width() <= width.max(1));
-    cell
+    let clipped = format!("{}…", kept.trim_end());
+    assert!(clipped.width() <= width.max(1));
+    clipped
+}
+
+fn name_cell(name: &str, width: usize) -> String {
+    pad_right(&name_clipped(name, width), width)
 }
 
 fn pad_right(value: &str, width: usize) -> String {

@@ -2114,6 +2114,26 @@ fn a_flow_row_sheds_its_tracker_then_its_age_before_its_title_loses_too_much() {
 }
 
 #[test]
+fn a_folded_flows_heading_says_the_step_of_more_than_one_long_titled_flow() {
+    let agents = [("one", 4), ("two", 5)];
+    let agents =
+        agents.map(|(name, view)| simple_agent(name, State::Working, view, Cost::Unreported));
+    let flows = vec![
+        running_flow("Fix lost file events and held pipes on macOS", "issue-1601"),
+        running_flow("Lead ship flow rows with what they are doing", "issue-1602"),
+    ];
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(agents.into(), flows, Vec::new())));
+    let lines = screen(&mut pane, 80, 9);
+    let heading = lines.iter().find(|line| line.contains("Flows 2"));
+    let heading = heading.expect("the Flows heading");
+    for shown in ["Fix lost file events", "Lead ship flow rows"] {
+        assert!(heading.contains(shown), "{heading}");
+    }
+    assert_eq!(heading.matches("… 2/3").count(), 2, "{heading}");
+}
+
+#[test]
 fn a_flow_that_needs_you_leads_with_its_title_and_says_why_however_long_it_is() {
     let mut flow = running_flow(&"Lead with the title ".repeat(8), "issue-1602");
     flow.status = FlowStatus::Paused {

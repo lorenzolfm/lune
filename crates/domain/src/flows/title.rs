@@ -11,7 +11,7 @@ pub const FLOW_TITLE_CHARS_MAX: usize = 256;
 
 const _: () = assert!(FLOW_TITLE_CHARS_MAX > 1);
 
-const TACKLE: &str = "Tackle";
+pub const TACKLE: &str = "Tackle";
 
 const LINK_ENDS: [char; 4] = ['.', ',', ';', ':'];
 

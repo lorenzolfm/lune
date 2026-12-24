@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::agent::{
     Effort, FlowHarness, LaunchOptions, MODEL_BYTES_MAX, ModelName, PermissionMode,
 };
-use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
+use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills, TACKLE};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
@@ -361,8 +361,6 @@ const _: () = assert!(SEARCH_ROWS > 0);
 const _: () = assert!(TYPED_BYTES_MAX > projects::NAME_CHARS_MAX);
 
 const FLOATING: (usize, usize) = (24, 62);
-
-const TACKLE: &str = "Tackle";
 
 pub const NO_LINK: &str = "no pull request or issue on this row";
 

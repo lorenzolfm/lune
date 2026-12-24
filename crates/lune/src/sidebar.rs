@@ -7090,7 +7090,7 @@ impl SidebarState {
         }
     }
 
-    fn standing(&self) -> (Vec<(Topic, Level, Said)>, Vec<Destination>) {
+    fn standing(&self) -> (Vec<(Topic, Level, told::Words)>, Vec<Destination>) {
         let mut standing = Vec::new();
         let mut reaching = Vec::new();
         if let Some(away) = &self.away {
@@ -7183,9 +7183,9 @@ impl SidebarState {
                 };
                 let detail = flow.detail.as_deref().unwrap_or("waiting for you");
                 let named = flow.title_or(worktree.name.as_str());
-                let said = format!("{named} {}: {detail}", flow.badge);
+                let what = format!("{}: {detail}", flow.badge);
                 let topic = Topic::Flow(shelf.machine.clone(), worktree.place.worktree);
-                says(&mut standing, topic, level, said);
+                standing.extend(told::Words::named(named, what).map(|words| (topic, level, words)));
             }
         }
         if let Some(lost) = self.folds.lost() {
@@ -13827,10 +13827,8 @@ impl SidebarState {
     }
 }
 
-fn says(standing: &mut Vec<(Topic, Level, Said)>, topic: Topic, level: Level, text: String) {
-    if let Some(text) = Said::new(text) {
-        standing.push((topic, level, text));
-    }
+fn says(standing: &mut Vec<(Topic, Level, told::Words)>, topic: Topic, level: Level, text: String) {
+    standing.extend(told::Words::plain(text).map(|words| (topic, level, words)));
 }
 
 fn reveal(rows: &Rows, top: &mut usize, at: usize, room: usize) {
@@ -23828,6 +23826,38 @@ mod tests {
             let drawn = flow_line(false, &switching, width, SpinnerFrame::REST).width();
             assert!(drawn <= width.max(LABEL + 2), "{drawn} cells in {width}");
         }
+    }
+
+    #[test]
+    fn a_paused_flow_that_is_titled_later_toasts_nothing_again() {
+        let mut sidebar = own_two_sessions();
+        let mut toasts_as = |title: Option<&str>, detail: &str| {
+            sidebar.edit(|state| {
+                let shelf = state.shelves.first_mut().unwrap();
+                let known = shelf.projects_mut().first_mut().unwrap();
+                let worktree = known.worktrees_mut().first_mut().unwrap();
+                worktree.flow = Some(Box::new(FlowRow {
+                    title: title.and_then(FlowTitle::folded),
+                    detail: Some(detail.to_owned()),
+                    ..shown_flow(FlowStatus::ConfirmMerge)
+                }));
+            });
+            let toasts = toasted(&sidebar);
+            toasts.into_iter().map(|(_, said)| said).collect::<Vec<_>>()
+        };
+        let untitled = toasts_as(None, "checks passed");
+        assert_eq!(untitled.len(), 1, "{untitled:?}");
+        for title in ["Cache proofs between runs", "Cache each proof"] {
+            assert_eq!(toasts_as(Some(title), "checks passed"), untitled);
+        }
+        let news = toasts_as(Some("Cache each proof"), "one check failed");
+        assert_eq!(news.len(), 2, "{news:?}");
+        assert!(
+            news.iter()
+                .any(|said| said.starts_with("Cache each proof ")
+                    && said.ends_with("one check failed")),
+            "{news:?}"
+        );
     }
 
     #[test]

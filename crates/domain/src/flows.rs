@@ -265,7 +265,7 @@ pub use ship_log::{LOG_LINE_BYTES_MAX, LogLine, LogTone};
 
 mod title;
 
-pub use title::{FLOW_TITLE_CHARS_MAX, FlowTitle, PullNamed, PullTitle, issue_asked};
+pub use title::{FLOW_TITLE_CHARS_MAX, FlowTitle, PullNamed, PullTitle, TACKLE, issue_asked};
 
 pub mod git_oid {
     use lune_protocol::git::GitOid;
@@ -7486,7 +7486,7 @@ impl FlowRun {
                     .into_iter()
                     .flatten()
                     .any(|harness| !harness.allowed_for_overnight())
-                || prompt.as_str() != format!("Tackle {}", order.issue.url())
+                || prompt.as_str() != format!("{TACKLE} {}", order.issue.url())
             {
                 return Err("invalid overnight ship flow for this issue".to_owned());
             }
@@ -13306,7 +13306,7 @@ impl FlowRegistry {
         }
         let issue = GitHubIssuePage::on_github(issue.repository().clone(), issue.number());
         let entry = FlowEntry::Implement {
-            prompt: format!("Tackle {}", issue.url()),
+            prompt: format!("{TACKLE} {}", issue.url()),
             pr: PrOpening::Draft,
         };
         let effects = self.start_at(
