@@ -11,6 +11,7 @@ use luned::api::daemon_client::DaemonClient;
 use luned::api::projects::Held;
 use luned::api::remote::Reached;
 use luned::api::{On, RebaseRequest};
+use luned::program;
 use luned::rebases::{self, Came, Rebased, StatusRefresh};
 use serde_json::json;
 use tonic::Code;
@@ -115,7 +116,7 @@ fn tip(dir: &Path) -> String {
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"]);
-    String::from_utf8(git.output().unwrap().stdout).unwrap()
+    String::from_utf8(program::output(&mut git).unwrap().stdout).unwrap()
 }
 
 pub fn commit(dir: &Path, file: &str, text: &str) {

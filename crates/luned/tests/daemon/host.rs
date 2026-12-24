@@ -15,6 +15,7 @@ use std::thread;
 use lune_waits::{PATIENCE, Patience, Span, built, eventually, eventually_async, goes_quiet};
 use luned::api;
 use luned::folder::{self, Folder};
+use luned::program;
 use luned::{Answer, RoundTrip};
 use tempfile::TempDir;
 
@@ -160,12 +161,7 @@ fn shells_keep_path(home: &Path, bin: &Path) {
 
 pub fn install(from: &Path, to: &Path) {
     let mut install = Command::new("install");
-    let installed = install
-        .args(["-m", "755"])
-        .arg(from)
-        .arg(to)
-        .status()
-        .unwrap();
+    let installed = program::status(install.args(["-m", "755"]).arg(from).arg(to)).unwrap();
     assert!(
         installed.success(),
         "{} was not installed at {}",
@@ -240,7 +236,7 @@ fn shared_copy(text: &str) -> PathBuf {
     let draft = tempfile::tempdir_in(&tools).unwrap();
     let program = draft.path().join("tool");
     script(&program, text);
-    Command::new(&program).arg("--version").output().unwrap();
+    program::output(Command::new(&program).arg("--version")).unwrap();
     fs::rename(&program, &copy).unwrap();
     copy
 }
@@ -883,11 +879,8 @@ exec "{git}" "$@"
         );
         let path = bin.join("git");
         shared_script(&path, &text);
-        let ran = Command::new(&path)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
+        let ran =
+            program::status(Command::new(&path).arg("--version").stdout(Stdio::null())).unwrap();
         assert!(ran.success(), "the git of the test's own does not run");
         noted
     }
@@ -1016,7 +1009,7 @@ pub struct Running {
 impl Running {
     pub fn spawn(command: &mut Command) -> Self {
         Running {
-            child: command.spawn().unwrap(),
+            child: program::spawn(command).unwrap(),
         }
     }
 
@@ -1151,11 +1144,7 @@ pub fn start_as(mut luned: Command) -> Result<Daemon, (ExitStatus, String)> {
 }
 
 pub fn answered(command: &mut Command) -> Output {
-    let child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = program::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     let (tell, heard) = mpsc::channel();
     thread::spawn(move || tell.send(child.wait_with_output()));
     lune_waits::heard(
@@ -1166,7 +1155,7 @@ pub fn answered(command: &mut Command) -> Output {
 }
 
 pub fn info(vars: Vars) -> String {
-    let output = vars.command(&LUNE).arg("info").output().unwrap();
+    let output = program::output(vars.command(&LUNE).arg("info")).unwrap();
     let said = String::from_utf8(output.stdout).unwrap();
     let why = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "lune info failed: {why}");
@@ -1475,11 +1464,12 @@ fn effective_priority(test_name: &str, layers: &[&[NextestOverride]]) -> Nextest
 
 fn listed_daemon_tests(extra_args: &[&str]) -> BTreeSet<String> {
     let exe = std::env::current_exe().expect("test binary knows its own path");
-    let output = Command::new(&exe)
-        .args(["--list", "--format=terse"])
-        .args(extra_args)
-        .output()
-        .expect("test binary lists its tests");
+    let output = program::output(
+        Command::new(&exe)
+            .args(["--list", "--format=terse"])
+            .args(extra_args),
+    )
+    .expect("test binary lists its tests");
     assert!(
         output.status.success(),
         "test binary --list failed: {}",

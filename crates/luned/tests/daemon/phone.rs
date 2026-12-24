@@ -10,6 +10,7 @@ use lune_phone::{
     waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
+use luned::program;
 
 use crate::host::{Host, folder_in, script, start};
 use crate::own::Owned;
@@ -626,13 +627,13 @@ fn the_phone_completes_only_the_need_on_the_selected_machine() {
     let _here = start(here.vars()).unwrap();
     reached(&here, "far", |_| true);
     for host in [&here, &far] {
-        let output = host
-            .vars()
-            .command(&crate::host::LUNE)
-            .current_dir("/")
-            .args(["needs", "login required", "--do", "sign in"])
-            .output()
-            .unwrap();
+        let output = program::output(
+            host.vars()
+                .command(&crate::host::LUNE)
+                .current_dir("/")
+                .args(["needs", "login required", "--do", "sign in"]),
+        )
+        .unwrap();
         assert!(output.status.success(), "{output:?}");
     }
     let phone = Phone::of(&here);
@@ -934,9 +935,7 @@ fn claude_that_only_waits(host: &Host) -> PathBuf {
 }
 
 fn runs(pid: &str) -> bool {
-    Command::new("kill")
-        .args(["-0", pid.trim()])
-        .status()
+    program::status(Command::new("kill").args(["-0", pid.trim()]))
         .unwrap()
         .success()
 }

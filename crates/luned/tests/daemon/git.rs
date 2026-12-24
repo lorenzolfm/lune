@@ -3,7 +3,7 @@ use std::fs::{self, Permissions};
 use std::num::NonZeroU32;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 
 use lune_protocol::github::{Issue, IssueKind, IssueState};
@@ -15,6 +15,7 @@ use luned::api::git_status::{NoCheckout, Stands};
 use luned::api::projects::Held;
 use luned::api::{self, Branch, Changes, Checkout, Upstream};
 use luned::checks::PullPage;
+use luned::program;
 use luned::{GIT_STATUS_SWEEP, SETTLE, WATCH, parked_watch};
 use prost::Message as _;
 use serde_json::json;
@@ -35,7 +36,7 @@ impl Host {
             command.arg(format!("--after={after}"));
         }
         let asked = Began::now();
-        let output = command.stderr(Stdio::inherit()).output().unwrap();
+        let output = output(&mut command);
         let lasted = asked.lasted();
         assert!(output.status.success(), "lune watch failed");
         (api::Host::decode(output.stdout.as_slice()).unwrap(), lasted)
@@ -48,7 +49,7 @@ impl Host {
             command.arg(format!("--after={after}"));
         }
         let asked = Began::now();
-        let output = command.stderr(Stdio::inherit()).output().unwrap();
+        let output = output(&mut command);
         let lasted = asked.lasted();
         assert!(output.status.success(), "lune watch --changes failed");
         (
@@ -115,17 +116,24 @@ fn closed_worktree(host: &Host, worktree: u64) {
     .unwrap();
 }
 
+fn output(command: &mut Command) -> Output {
+    let output = program::output(command).unwrap();
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    output
+}
+
 fn git(dir: &Path, args: &[&str]) -> bool {
-    git_at(dir, args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+    program::status(
+        git_at(dir, args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .unwrap()
+    .success()
 }
 
 fn git_says(dir: &Path, args: &[&str]) -> String {
-    let said = git_at(dir, args).stderr(Stdio::inherit()).output().unwrap();
+    let said = output(&mut git_at(dir, args));
     assert!(said.status.success(), "git {args:?} in {}", dir.display());
     String::from_utf8(said.stdout)
         .unwrap()
@@ -2724,12 +2732,8 @@ fn lune_watch_waits_for_the_host_to_change_but_not_for_long() {
     let host = Host::new();
     let mut daemon = start(host.vars()).unwrap();
 
-    let zero_pid = host
-        .vars()
-        .command(&LUNE)
-        .args(["watch", "--after=0:0"])
-        .output()
-        .unwrap();
+    let zero_pid =
+        program::output(host.vars().command(&LUNE).args(["watch", "--after=0:0"])).unwrap();
     assert!(!zero_pid.status.success(), "lune watch refuses --after=0:0");
 
     let (first_host, _) = host.watch(None);

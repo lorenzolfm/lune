@@ -5,6 +5,7 @@ use std::process::Output;
 use lune_waits::eventually;
 use luned::api::say::Does;
 use luned::api::{self, Saying};
+use luned::program;
 use serde_json::Value;
 
 use crate::host::{Host, LUNE, Vars, start};
@@ -16,7 +17,7 @@ fn lune(vars: Vars, from: &Path, args: &[&str]) -> Output {
     let mut lune = vars.command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 fn said(output: &Output) -> String {

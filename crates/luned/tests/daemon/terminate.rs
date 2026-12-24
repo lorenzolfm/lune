@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use lune_waits::eventually;
 use luned::api::projects::Held;
 use luned::mux::own::api::terminal::Program;
+use luned::program;
 use rustix::process::{Pid, test_kill_process};
 
 use crate::host::{Host, LUNE, LUNED, Running, Vars, answered, start};
@@ -230,10 +231,7 @@ fn lune_terminate_ends_lune_on_each_machine_ssh_reaches_and_skips_the_others() {
 }
 
 fn named_bash(name: &str, at: &Path) -> std::path::PathBuf {
-    let found = Command::new("sh")
-        .args(["-c", "command -v bash"])
-        .output()
-        .unwrap();
+    let found = program::output(Command::new("sh").args(["-c", "command -v bash"])).unwrap();
     let bash = String::from_utf8(found.stdout).unwrap();
     let named = at.join(name);
     fs::copy(bash.trim(), &named).unwrap();

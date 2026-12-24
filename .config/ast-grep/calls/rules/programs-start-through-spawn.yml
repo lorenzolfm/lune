@@ -3,6 +3,7 @@ language: rust
 files:
   - crates/lune/src/**
   - crates/luned/src/**
+  - crates/luned/tests/**
 ignores:
   - crates/luned/src/program.rs
 message: >-

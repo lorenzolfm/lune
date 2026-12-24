@@ -3,6 +3,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
+use luned::program;
+
 use crate::host::{Host, LUNE, SOCKET, Vars, info, start, until_the_folder_is_let_go};
 
 type Case = for<'p> fn(&'p Path, &'p Path) -> (Vars<'p>, &'p Path);
@@ -149,7 +151,7 @@ fn the_cli_refuses_a_folder_that_is_not_yours_alone() {
     let _daemon = start(vars).unwrap();
     fs::set_permissions(root.path().join("lune"), Permissions::from_mode(0o755)).unwrap();
 
-    let output = vars.command(&LUNE).arg("info").output().unwrap();
+    let output = program::output(vars.command(&LUNE).arg("info")).unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{said}");
     assert!(said.contains("is open to other users"), "{said}");
@@ -159,7 +161,7 @@ fn the_cli_refuses_a_folder_that_is_not_yours_alone() {
 fn lune_info_says_how_much_of_a_low_github_quota_is_left_until_it_resets() {
     let host = Host::new();
     let _daemon = start(host.vars()).unwrap();
-    let output = host.vars().command(&LUNE).arg("info").output().unwrap();
+    let output = program::output(host.vars().command(&LUNE).arg("info")).unwrap();
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{out}");
     assert!(
@@ -168,7 +170,7 @@ fn lune_info_says_how_much_of_a_low_github_quota_is_left_until_it_resets() {
     );
 
     host.gh.graphql_resets_at(17 * 3600 + 46 * 60);
-    let output = host.vars().command(&LUNE).arg("info").output().unwrap();
+    let output = program::output(host.vars().command(&LUNE).arg("info")).unwrap();
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{out}");
     let low = out

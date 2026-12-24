@@ -2,6 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use luned::program;
+
 use crate::host::{LUNED, Vars};
 
 pub fn git(dir: &Path, args: &[&str]) {
@@ -32,7 +34,7 @@ pub fn git(dir: &Path, args: &[&str]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     assert!(
-        git.status().unwrap().success(),
+        program::status(&mut git).unwrap().success(),
         "git {args:?} in {}",
         dir.display()
     );
@@ -48,13 +50,7 @@ fn worktree_with(dir: &Path, words: &[&str], named: Option<(&str, &Path)>) -> Ou
     if let Some((name, repository)) = named {
         luned.env(name, repository);
     }
-    luned
-        .arg("worktree")
-        .arg("--repo")
-        .arg(dir)
-        .args(words)
-        .output()
-        .unwrap()
+    program::output(luned.arg("worktree").arg("--repo").arg(dir).args(words)).unwrap()
 }
 
 pub fn cloned_as_wt(scratch: &Path, up: &Path, clone: &Path) {
@@ -284,12 +280,13 @@ fn with_git_told_of_another_repository_nothing_follows() {
     let main = clone.join("main");
     let mut luned = Vars::default().command(&LUNED);
     luned::local_git(&mut luned);
-    let refused = luned
-        .env("GIT_DIR", plain.join(".git"))
-        .arg("follow")
-        .arg(&main)
-        .output()
-        .unwrap();
+    let refused = program::output(
+        luned
+            .env("GIT_DIR", plain.join(".git"))
+            .arg("follow")
+            .arg(&main),
+    )
+    .unwrap();
     assert!(!refused.status.success());
     let why = format!(
         "luned: GIT_DIR is set, and wt's git would not read {}'s repository as it is",

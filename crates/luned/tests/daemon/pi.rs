@@ -12,6 +12,7 @@ use luned::api::agent::ReportedStatus;
 use luned::api::{
     Agent, Harness, Name, Status, TranscriptEndsRequest, TranscriptEndsResponse, UnreadFile,
 };
+use luned::program;
 use serde_json::{Value, json};
 
 use crate::agents::{Host, MADE_NANOS, hidden, process, terminal};
@@ -766,7 +767,7 @@ fn a_file_that_does_not_read_is_counted_as_pi_s_while_its_process_runs() {
     assert_eq!(listed.unread_files, files);
     assert!(listed.agents.is_empty(), "{:?}", listed.agents);
 
-    let output = host.vars().command(&LUNE).arg("agents").output().unwrap();
+    let output = program::output(host.vars().command(&LUNE).arg("agents")).unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(
         said.contains("luned cannot read 2 of pi's status files, and its log says which"),

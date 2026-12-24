@@ -7,6 +7,7 @@ use lune_waits::eventually;
 use luned::api::projects::Held;
 use luned::api::say::Does;
 use luned::api::terminal::State;
+use luned::program;
 
 use crate::host::{Host, LUNE, answered, script, start};
 use crate::own::Owned;
@@ -186,7 +187,7 @@ fn stop_hook(host: &Host, json: &str) -> Output {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+    let mut child = program::spawn(&mut command).unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let (Ok(()) | Err(_)) = stdin.write_all(json.as_bytes());
     drop(stdin);

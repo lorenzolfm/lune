@@ -7,6 +7,7 @@ use luned::api::AskRequest;
 use luned::api::change_projects_request::{Change, CloseWorktree};
 use luned::asks::ReviewAsk;
 use luned::headless::Harness;
+use luned::program;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt as _;
 
@@ -37,7 +38,7 @@ fn lune(host: &Host, from: &Path, args: &[&str]) -> Output {
     let mut lune = host.vars().command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 fn said(output: &Output) -> String {

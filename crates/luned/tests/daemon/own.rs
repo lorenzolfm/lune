@@ -12,6 +12,7 @@ use lune_waits::{Awaited, Span, awaited, built, eventually, eventually_showing};
 use luned::mux::own::api::mux_client::MuxClient;
 use luned::mux::own::api::{self as mux_api, InfoRequest, InfoResponse, ListRequest, Listing};
 use luned::mux::own::server;
+use luned::program;
 use luned::{ALONE, PeerPid, ProcessExit, SWEEP, release};
 #[cfg(target_os = "macos")]
 use luned::{
@@ -1493,11 +1494,7 @@ fn the_server_listens_and_gives_way_as_the_daemon_has_it() {
     eventually("the first server listens", || socket.exists().then_some(()));
     let mut second = host.vars().command(program);
     second.arg(host.folder());
-    let second = second
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+    let second = program::status(second.stdin(Stdio::null()).stderr(Stdio::null())).unwrap();
     assert_eq!(second.code(), Some(i32::from(server::ANOTHER_RUNS)));
 }
 
@@ -1674,7 +1671,7 @@ fn kill_mux_clears_spawned_child_so_a_fresh_mux_can_spawn() {
 }
 
 fn doctored(host: &Host, name: &str) -> (bool, String) {
-    let output = host.vars().command(&LUNE).arg("doctor").output().unwrap();
+    let output = program::output(host.vars().command(&LUNE).arg("doctor")).unwrap();
     let out = String::from_utf8_lossy(&output.stdout);
     let mut lines = out
         .lines()
@@ -1733,12 +1730,13 @@ fn stand_in_mux_exits_with_another_runs_when_mux_lock_is_held() {
         .open(dir.path().join(LOCK))
         .unwrap();
     lock.try_lock().unwrap();
-    let status = Command::new(env::current_exe().unwrap())
-        .args(["own::stand_in_mux", "--exact", "--ignored"])
-        .env(STAND_IN_MUX, dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+    let status = program::status(
+        Command::new(env::current_exe().unwrap())
+            .args(["own::stand_in_mux", "--exact", "--ignored"])
+            .env(STAND_IN_MUX, dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     assert_eq!(status.code(), Some(i32::from(server::ANOTHER_RUNS)));
 }
