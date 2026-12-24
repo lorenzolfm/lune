@@ -15620,12 +15620,16 @@ fn flow_line_text(flow: &FlowRow) -> String {
             ),
             None => format!("{} {}", flow.step, flow.stage_label),
         }
-    } else if matches!(flow.status, FlowStatus::Held { .. })
-        && let Some(detail) = flow
-            .detail
-            .as_deref()
-            .map(str::trim)
-            .filter(|detail| !detail.is_empty())
+    } else if matches!(
+        flow.status,
+        FlowStatus::Held {
+            notice_dismissed: false
+        }
+    ) && let Some(detail) = flow
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
     {
         format!("{} · {detail}", flow.badge)
     } else if let Some(why) = flow.awaiting_idle.as_deref() {
@@ -23831,6 +23835,13 @@ mod tests {
             flow_line_text(&taken),
             "3/5 illegal-states · skill make-illegal-states-unrepresentable"
         );
+        let mut dismissed = taken.clone();
+        dismissed.status = FlowStatus::Held {
+            notice_dismissed: true,
+        };
+        dismissed.badge = "held".to_owned();
+        dismissed.detail = Some("wait for QA".to_owned());
+        assert_eq!(flow_line_text(&dismissed), "held");
         let mut held_pending = taken.clone();
         held_pending.pending_land_hold = Some("wait for QA".to_owned());
         assert_eq!(

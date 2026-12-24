@@ -1294,10 +1294,15 @@ impl Entry for FlowEntry {
         let group = match self.status {
             FlowStatus::Paused { .. } if self.status.needs_you() => FlowGroup::NeedsYou,
             FlowStatus::Paused { .. } if self.status.waits_for_limit() => FlowGroup::Waiting,
-            FlowStatus::Paused { .. } => FlowGroup::Paused,
-            FlowStatus::WaitingInteractive | FlowStatus::Held { .. } | FlowStatus::ConfirmMerge => {
-                FlowGroup::NeedsYou
+            FlowStatus::Paused { .. }
+            | FlowStatus::Held {
+                notice_dismissed: true,
+            } => FlowGroup::Paused,
+            FlowStatus::WaitingInteractive
+            | FlowStatus::Held {
+                notice_dismissed: false,
             }
+            | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
             FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => FlowGroup::Done,
             FlowStatus::Queued => FlowGroup::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
@@ -1357,14 +1362,17 @@ impl Entry for FlowEntry {
         indent.push_span(Span::raw(" ".repeat(gap)));
         assert!(indent.width() >= DETAIL_INDENT);
         lines.extend(pieced(pieces, DOT, indent, width));
-        let shows_detail = matches!(self.status, FlowStatus::Queued | FlowStatus::Held { .. })
-            || self.status.waits_for_limit()
+        let shows_detail = self.status.waits_for_limit()
             || matches!(
                 self.status,
-                FlowStatus::Paused {
-                    notice_dismissed: false,
-                    ..
-                }
+                FlowStatus::Queued
+                    | FlowStatus::Held {
+                        notice_dismissed: false,
+                    }
+                    | FlowStatus::Paused {
+                        notice_dismissed: false,
+                        ..
+                    }
             );
         if shows_detail
             && let Some(detail) = crate::local_time::flow_reset_detail(
@@ -2066,6 +2074,27 @@ mod tests {
         );
         let dismissed_text = text(&dismissed.lines(80, wall)).join("\n");
         assert!(!dismissed_text.contains("step failed"), "{dismissed_text}");
+    }
+
+    #[test]
+    fn a_held_flow_waits_on_you_until_its_notice_is_dismissed() {
+        let held = |notice_dismissed: bool| {
+            let mut held = flow(1, "issue-9", FlowStatus::Held { notice_dismissed }, 100);
+            held.badge = "held".to_owned();
+            held.detail = Some("waiting for the deploy".to_owned());
+            held
+        };
+        let shown = held(false);
+        assert_eq!(shown.group(), FlowGroup::NeedsYou);
+        assert!(shown.waits());
+        let lines = text(&shown.lines(80, SystemTime::UNIX_EPOCH)).join("\n");
+        assert!(lines.contains("waiting for the deploy"), "{lines}");
+
+        let dismissed = held(true);
+        assert_eq!(dismissed.group(), FlowGroup::Paused);
+        assert!(!dismissed.waits());
+        let lines = text(&dismissed.lines(80, SystemTime::UNIX_EPOCH)).join("\n");
+        assert!(!lines.contains("waiting for the deploy"), "{lines}");
     }
 
     fn review(number: u64, stage: ReviewStage, modified: u64) -> SavedReview {
