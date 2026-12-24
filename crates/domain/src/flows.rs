@@ -8849,8 +8849,14 @@ impl FlowRun {
         self.asked_issue()
     }
 
-    fn known_repository(&self) -> Option<String> {
+    fn own_pull(&self) -> Option<&PullPage> {
         FlowRegistry::known_pr(self)
+            .or(self.opened_draft.as_ref())
+            .or_else(|| self.pull_title().map(PullTitle::page))
+    }
+
+    fn known_repository(&self) -> Option<String> {
+        self.own_pull()
             .map(PullPage::repository_key)
             .or_else(|| match self.asked_issue()? {
                 IssuePage::GitHub(issue) => Some(issue.repository_key()),
@@ -8869,7 +8875,7 @@ impl FlowRun {
     fn number_seen_from(&self, other: &FlowRun) -> Option<String> {
         self.asked_issue()
             .map(|issue| issue.label())
-            .or_else(|| FlowRegistry::known_pr(self).map(|pr| other.names_pull(pr)))
+            .or_else(|| self.own_pull().map(|pr| other.names_pull(pr)))
     }
 
     fn pull_title(&self) -> Option<&PullTitle> {
@@ -13075,8 +13081,7 @@ impl FlowRegistry {
             Dependency::PullRequest { pr } => self
                 .flows
                 .iter()
-                .filter(|(_, run)| run.is_active())
-                .find(|(_, run)| Self::known_pr(run).is_some_and(|known| same_pull(known, pr)))
+                .find(|(_, run)| Self::pr_it_lands(run).is_some_and(|lands| same_pull(lands, pr)))
                 .map(|(&worktree, _)| worktree),
         }
     }
@@ -13090,9 +13095,10 @@ impl FlowRegistry {
             }
             Some(IssuePage::Linear(_)) | None => false,
         };
-        self.flows
-            .iter()
-            .find(|(_, run)| run.is_active() && implements(run))
+        let implementing = || self.flows.iter().filter(|(_, run)| implements(run));
+        implementing()
+            .find(|(_, run)| run.is_active())
+            .or_else(|| implementing().next())
             .map(|(&worktree, _)| worktree)
     }
 
@@ -13357,8 +13363,9 @@ impl FlowRegistry {
             .or(run.last_pr_url.as_ref())
     }
 
-    fn pr_it_lands(run: &FlowRun) -> Option<PullPage> {
-        run.is_active().then(|| Self::known_pr(run))?.cloned()
+    fn pr_it_lands(run: &FlowRun) -> Option<&PullPage> {
+        let lands = run.is_active() && run.can_land();
+        lands.then(|| run.own_pull())?
     }
 
     fn push_turn_taken_for(&self, worktree: WorktreeId) -> bool {
@@ -14457,7 +14464,7 @@ impl FlowRegistry {
         if let Some(ref run) = removed {
             self.cleanup_removed_from_batch(worktree, &run.phase, &mut effects);
             if !matches!(run.phase, FlowPhase::Done(FlowDone::Merged)) {
-                let pr = Self::pr_it_lands(run);
+                let pr = Self::pr_it_lands(run).cloned();
                 self.notify_aborted_dependency(worktree, pr.as_ref(), "was removed", &mut effects);
             }
         }
@@ -15917,7 +15924,7 @@ impl FlowRegistry {
             if let Some(run) = removed
                 && !matches!(run.phase, FlowPhase::Done(FlowDone::Merged))
             {
-                let pr = Self::pr_it_lands(&run);
+                let pr = Self::pr_it_lands(&run).cloned();
                 self.notify_aborted_dependency(worktree, pr.as_ref(), "was aborted", &mut effects);
             }
         }
@@ -16062,7 +16069,7 @@ impl FlowRegistry {
             .flows
             .iter()
             .filter(|&(&id, run)| !keep(id) && !run.recovers_missing_worktree())
-            .map(|(&id, run)| (id, run.phase.clone(), Self::pr_it_lands(run)))
+            .map(|(&id, run)| (id, run.phase.clone(), Self::pr_it_lands(run).cloned()))
             .collect();
         self.flows
             .retain(|&id, run| keep(id) || run.recovers_missing_worktree());
@@ -28821,6 +28828,108 @@ mod tests {
         assert!(catches_up(&registry.admit(), 3));
     }
 
+    fn implementing(registry: &mut FlowRegistry, worktree: u64, issue: &str) {
+        registry
+            .start(
+                wt(worktree),
+                queue_spec(false),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: format!("Tackle https://github.com/{issue}"),
+                    pr: PrOpening::Draft,
+                },
+            )
+            .unwrap();
+    }
+
+    fn named_on_github(registry: &mut FlowRegistry, worktree: u64, number: u32) {
+        let title = FlowTitle::folded("Cache proofs").unwrap();
+        let named = PullNamed {
+            title: PullTitle::new(pull_url(number), title),
+            open: true,
+        };
+        assert!(registry.name_pull(wt(worktree), &named));
+    }
+
+    fn starts_behind(registry: &FlowRegistry, worktree: u64) -> Option<WorktreeId> {
+        let summary = registry.summary(wt(worktree)).unwrap();
+        summary.start_after.unwrap().worktree
+    }
+
+    #[test]
+    fn a_pull_request_stands_for_its_flow_before_that_flow_lands() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        registry.place(BTreeMap::new());
+        implementing(&mut registry, 1, "acme/repo/issues/7");
+        let drafting = registry.flows.get_mut(&wt(1)).unwrap();
+        drafting.opened_draft = Some(pull_url(8));
+        drafting.assert_invariants();
+        started(&mut registry, 2, false);
+        named_on_github(&mut registry, 2, 9);
+        started_after(&mut registry, 3, on_pull(8)).unwrap();
+        started_after(&mut registry, 4, on_pull(9)).unwrap();
+        assert_eq!(starts_behind(&registry, 3), Some(wt(1)));
+        assert_eq!(starts_behind(&registry, 4), Some(wt(2)));
+
+        let before = registry.clone();
+        assert_eq!(
+            registry.set_land_hold(wt(1), Some(LandHold::After(on_worktree(3)))),
+            Err("--land-after would form a cycle".to_owned())
+        );
+        assert_eq!(
+            registry.set_start_after(wt(2), StartGate::After(on_worktree(4))),
+            Err("--start-after would form a cycle".to_owned())
+        );
+        assert_eq!(registry, before, "a refused dependency changes nothing");
+
+        registry.control(wt(1), FlowControl::Abort, 300).unwrap();
+        let _ = registry.remove(wt(2));
+        for (worktree, why) in [
+            (3, "https://github.com/acme/repo/pull/8 was aborted"),
+            (4, "https://github.com/acme/repo/pull/9 was removed"),
+        ] {
+            let summary = registry.summary(wt(worktree)).unwrap();
+            assert_eq!(
+                summary.status.pause_reason(),
+                Some(PauseReason::StartAfterFailed)
+            );
+            let detail = summary.detail.unwrap();
+            assert!(
+                detail.starts_with(&format!("the flow that lands {why}")),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flow_that_leaves_its_pull_request_open_is_not_the_one_awaited() {
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::new());
+        let mut stops = queue_spec(false);
+        stops.policy.interactive_land = InteractiveLandPolicy::StopWithPrOpen;
+        registry
+            .start(
+                wt(1),
+                stops,
+                FlowMode::Interactive,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+        named_on_github(&mut registry, 1, 8);
+        started_after(&mut registry, 2, on_pull(8)).unwrap();
+        assert_eq!(starts_behind(&registry, 2), None);
+
+        registry.control(wt(1), FlowControl::Abort, 300).unwrap();
+        assert_eq!(
+            queued_as(&registry, 2),
+            "starts after #8 lands",
+            "the pull request can still merge"
+        );
+    }
+
     #[test]
     fn a_branch_that_cannot_catch_up_pauses_and_a_lost_network_tries_again() {
         let mut registry = FlowRegistry::default();
@@ -28909,31 +29018,28 @@ mod tests {
     }
 
     #[test]
-    fn a_number_names_the_active_flow_that_works_on_that_issue() {
+    fn a_number_names_the_flow_of_that_issue_and_an_active_one_first() {
         let mut registry = FlowRegistry::default();
         registry.place(BTreeMap::new());
         started(&mut registry, 1, false);
-        for (worktree, issue) in [(2, "acme/repo/issues/11"), (3, "acme/other/issues/12")] {
-            registry
-                .start(
-                    wt(worktree),
-                    queue_spec(false),
-                    FlowMode::Unattended,
-                    FlowHarness::ClaudeCode,
-                    FlowEntry::Implement {
-                        prompt: format!("Tackle https://github.com/{issue}"),
-                        pr: PrOpening::Draft,
-                    },
-                )
-                .unwrap();
-        }
+        implementing(&mut registry, 2, "acme/repo/issues/11");
+        implementing(&mut registry, 3, "acme/other/issues/12");
         assert_eq!(registry.flow_of_issue(&pull_url(11)), Some(wt(2)));
         assert_eq!(
             registry.flow_of_issue(&pull_url(12)),
             None,
             "an issue of another repository has the same number"
         );
-        registry.control(wt(2), FlowControl::Abort, 10).unwrap();
+        registry.flows.get_mut(&wt(2)).unwrap().phase = FlowPhase::Done(FlowDone::Merged);
+        assert_eq!(
+            registry.flow_of_issue(&pull_url(11)),
+            Some(wt(2)),
+            "an issue whose flow landed is no pull request"
+        );
+        implementing(&mut registry, 4, "acme/repo/issues/11");
+        assert_eq!(registry.flow_of_issue(&pull_url(11)), Some(wt(4)));
+        let _ = registry.remove(wt(2));
+        registry.control(wt(4), FlowControl::Abort, 10).unwrap();
         assert_eq!(registry.flow_of_issue(&pull_url(11)), None);
     }
 

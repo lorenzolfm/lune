@@ -120,6 +120,11 @@ impl PullTitle {
     }
 
     #[must_use]
+    pub const fn page(&self) -> &PullPage {
+        &self.page
+    }
+
+    #[must_use]
     pub const fn title(&self) -> &FlowTitle {
         &self.title
     }
