@@ -2833,7 +2833,7 @@ fn talk(
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
+    let mut child = match program::spawn(&mut command) {
         Ok(child) => child,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let gone = command.get_current_dir().filter(|cwd| !cwd.is_dir());

@@ -693,17 +693,16 @@ impl Launched {
             command.env_remove(key);
         }
         command.args(&spec.args);
-        let child = command
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                format!(
-                    "could not launch {}: {error}; check [tray].terminal in config.toml",
-                    spec.display_name
-                )
-            })?;
+            .stderr(Stdio::null());
+        let child = luned::program::spawn(&mut command).map_err(|error| {
+            format!(
+                "could not launch {}: {error}; check [tray].terminal in config.toml",
+                spec.display_name
+            )
+        })?;
         Ok(Self {
             child: Some(child),
             name: spec.display_name.clone(),

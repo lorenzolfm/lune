@@ -718,13 +718,14 @@ fn start(folder: &Folder) -> Result<Started, String> {
     };
     let (log, from) = opened().map_err(|error| format!("{}: {error}", path.display()))?;
     let program = luned();
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .arg("--detached")
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(log)
-        .spawn()
+        .stderr(log);
+    let mut child = luned::program::spawn(&mut command)
         .map_err(|error| format!("{} could not be started: {error}", program.display()))?;
     let stdout = child.stdout.take().expect("its stdout is piped");
     let ready: Option<ReadyWake> = Some(Box::pin(luned::read_ready_line(stdout, LISTENING)));
