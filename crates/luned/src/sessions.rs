@@ -633,11 +633,21 @@ impl SessionIndex {
         }
         let deadline = started + ENUMERATION_TIME_BUDGET;
         let fresh = Arc::new(CachedEnumeration::collect(folders, wanted, now, deadline));
-        *self
+        self.keep_enumeration(&fresh);
+        fresh
+    }
+
+    fn keep_enumeration(&self, fresh: &Arc<CachedEnumeration>) {
+        let mut kept = self
             .enumeration
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&fresh));
-        fresh
+            .unwrap_or_else(PoisonError::into_inner);
+        if kept
+            .as_ref()
+            .is_none_or(|kept| kept.collected_at <= fresh.collected_at)
+        {
+            *kept = Some(Arc::clone(fresh));
+        }
     }
 
     fn scan_at(
@@ -693,33 +703,30 @@ impl SessionIndex {
             return Ok(meta);
         }
         let meta = Arc::new(extract_file_metadata(file)?);
+        self.keep_meta(file, &meta);
+        Ok(meta)
+    }
+
+    fn keep_meta(&self, file: &SessionFile, meta: &Arc<SessionMeta>) {
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.insert(
             file.path.clone(),
             CacheEntry {
                 size: file.size,
                 modified: file.modified,
-                meta: Arc::clone(&meta),
+                meta: Arc::clone(meta),
             },
         );
-        evict_if_needed(&mut entries);
-        Ok(meta)
-    }
-}
-
-fn evict_if_needed(entries: &mut HashMap<PathBuf, CacheEntry>) {
-    let excess = entries.len().saturating_sub(SESSION_CACHE_MAX);
-    if excess > 0 {
-        let mut by_age: Vec<(SystemTime, PathBuf)> = entries
-            .iter()
-            .map(|(path, entry)| (entry.modified, path.clone()))
-            .collect();
-        by_age.sort_unstable();
-        for (_, path) in by_age.into_iter().take(excess) {
-            entries.remove(&path);
+        if entries.len() > SESSION_CACHE_MAX {
+            let oldest = entries
+                .iter()
+                .min_by_key(|&(path, entry)| (entry.modified, path))
+                .map(|(path, _)| path.clone())
+                .expect("a cache over its cap holds an entry");
+            entries.remove(&oldest);
         }
+        assert!(entries.len() <= SESSION_CACHE_MAX);
     }
-    assert!(entries.len() <= SESSION_CACHE_MAX);
 }
 
 fn resolved_cwd<'a>(
@@ -2336,64 +2343,55 @@ mod tests {
     }
 
     #[test]
-    fn list_sessions_completes_while_search_sessions_is_in_flight() {
+    fn a_search_reads_metadata_while_another_request_holds_the_cache() {
         let (dir, folders) = temp_folders();
         let blocked_path = claude_file(&dir, 1);
         write_lines(&blocked_path, &[claude_user("/w", "alpha prompt")]);
-        write_lines(&claude_file(&dir, 2), &[claude_user("/w", "beta prompt")]);
+        let pi_id = "55555555-5555-4555-8555-555555555555";
+        write_lines(
+            &dir.path()
+                .join("pi/sessions/proj")
+                .join(format!("20261220_{pi_id}.jsonl")),
+            &[
+                json!({"type": "session", "version": 3, "id": pi_id, "cwd": "/w"}).to_string(),
+                json!({"type": "message", "message": {"role": "user", "content": "beta prompt"}})
+                    .to_string(),
+            ],
+        );
 
-        let index = Arc::new(SessionIndex::new());
+        let index = SessionIndex::new();
         let ctx = ProjectContext::default();
         let now = Instant::now();
-        let warmed = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), now);
-        assert_eq!(warmed.sessions.len(), 2);
+        let enumerated = index.enumeration_for(&folders, None, now, now);
+        assert_eq!(enumerated.files.len(), 2);
+        let only_pi = ListRequest {
+            harness: Some(Harness::Pi),
+            ..listing(SessionScope::All)
+        };
+        let listed = index.list_sessions_at(&folders, &ctx, &only_pi, now);
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(index.cached_len(), 1);
 
         fs::remove_file(&blocked_path).unwrap();
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &blocked_path,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
-
-        let started = Arc::new(std::sync::Barrier::new(2));
-        let search_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let search_index = Arc::clone(&index);
-        let search_folders = folders.clone();
-        let search_ctx = ctx.clone();
-        let search_started = Arc::clone(&started);
-        let search_finished = Arc::clone(&search_done);
-        let handle = std::thread::spawn(move || {
-            search_started.wait();
-            let page = search_index.search_sessions_at(
-                &search_folders,
-                &search_ctx,
-                &searching("beta"),
-                now,
-            );
-            search_finished.store(true, std::sync::atomic::Ordering::Release);
-            page
-        });
-
-        started.wait();
-        let listed = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), now);
-        assert_eq!(listed.sessions.len(), 2);
-        assert!(!search_done.load(std::sync::atomic::Ordering::Acquire));
-
-        let writer = fs::OpenOptions::new()
-            .write(true)
-            .open(&blocked_path)
+        let status = std::process::Command::new("mkfifo")
+            .arg(&blocked_path)
+            .status()
             .unwrap();
-        drop(writer);
+        assert!(status.success());
 
-        let searched = handle.join().unwrap();
-        assert!(search_done.load(std::sync::atomic::Ordering::Acquire));
+        let searched = std::thread::scope(|scope| {
+            let search =
+                scope.spawn(|| index.search_sessions_at(&folders, &ctx, &searching("beta"), now));
+            let held = index.entries.read().unwrap();
+            let writer = File::options().write(true).open(&blocked_path).unwrap();
+            drop(held);
+            let searched = search.join().unwrap();
+            drop(writer);
+            searched
+        });
         assert!(searched.truncated);
         assert_eq!(searched.sessions.len(), 1);
-        assert_eq!(
-            searched.sessions[0].first_prompt.as_deref(),
-            Some("beta prompt")
-        );
+        assert_eq!(searched.sessions[0].session_id.as_str(), pi_id);
     }
 
     #[test]
@@ -2434,53 +2432,73 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_inserts_enforce_session_cache_max() {
-        let batches: Vec<_> = (0..3_u32)
-            .map(|batch| {
-                let (dir, folders) = temp_folders();
-                let line = claude_user("/w", "cache pressure");
-                let parent = dir.path().join("claude/projects/p");
-                fs::create_dir_all(&parent).unwrap();
-                for number in 0..800_u32 {
-                    let id = batch * 1000 + number;
-                    let path = parent.join(format!("{id:08}-1111-4111-8111-111111111111.jsonl"));
-                    fs::write(&path, format!("{line}\n")).unwrap();
-                }
-                (dir, folders)
+    fn concurrent_inserts_keep_the_newest_sessions_within_the_cap() {
+        let over = 256;
+        let threads = 4;
+        let files: Vec<SessionFile> = (0..SESSION_CACHE_MAX + over)
+            .map(|number| SessionFile {
+                harness: TranscriptHarness::Claude,
+                session_id: SessionId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
+                path: PathBuf::from(format!("/sessions/{number}.jsonl")),
+                size: 1,
+                modified: SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(u64::try_from(number).unwrap()),
             })
             .collect();
+        let meta = Arc::new(SessionMeta {
+            cwd: None,
+            title: None,
+            first_prompt: None,
+            latest_reply: None,
+        });
 
-        let index = Arc::new(SessionIndex::new());
-        let ctx = ProjectContext::default();
-        let barrier = Arc::new(std::sync::Barrier::new(batches.len()));
-        let handles: Vec<_> = batches
-            .iter()
-            .map(|(_, folders)| {
-                let index = Arc::clone(&index);
-                let folders = folders.clone();
-                let ctx = ctx.clone();
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
+        let index = SessionIndex::new();
+        let barrier = std::sync::Barrier::new(threads);
+        std::thread::scope(|scope| {
+            for turn in 0..threads {
+                let (index, files, meta, barrier) = (&index, &files, &meta, &barrier);
+                scope.spawn(move || {
                     barrier.wait();
-                    index.list_sessions(
-                        &folders,
-                        &ctx,
-                        &ListRequest {
-                            scope: SessionScope::All,
-                            harness: None,
-                            limit: SESSIONS_SCAN_MAX,
-                        },
-                    )
-                })
-            })
-            .collect();
+                    for file in files.iter().skip(turn).step_by(threads) {
+                        index.keep_meta(file, meta);
+                        assert!(index.cached_len() <= SESSION_CACHE_MAX);
+                    }
+                });
+            }
+        });
 
-        for handle in handles {
-            let page = handle.join().unwrap();
-            assert_eq!(page.sessions.len(), 800);
-        }
-        assert!(index.cached_len() <= SESSION_CACHE_MAX);
-        assert_eq!(index.cached_len(), SESSION_CACHE_MAX);
+        let entries = index.entries.read().unwrap();
+        assert_eq!(entries.len(), SESSION_CACHE_MAX);
+        assert!(
+            files[over..]
+                .iter()
+                .all(|file| entries.contains_key(&file.path))
+        );
+    }
+
+    #[test]
+    fn a_slower_older_enumeration_does_not_replace_a_newer_one() {
+        let (dir, folders) = temp_folders();
+        write_lines(&claude_file(&dir, 1), &[claude_user("/w", "first session")]);
+        let index = SessionIndex::new();
+        let ctx = ProjectContext::default();
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(500);
+        let deadline = earlier + Duration::from_secs(60);
+        let older = Arc::new(CachedEnumeration::collect(
+            &folders, None, earlier, deadline,
+        ));
+
+        write_lines(
+            &claude_file(&dir, 2),
+            &[claude_user("/w", "second session")],
+        );
+        let seen = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), later);
+        assert_eq!(seen.sessions.len(), 2);
+
+        index.keep_enumeration(&older);
+        let still_seen = index.list_sessions_at(&folders, &ctx, &listing(SessionScope::All), later);
+        assert_eq!(still_seen.sessions.len(), 2);
     }
 
     #[test]

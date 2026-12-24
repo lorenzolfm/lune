@@ -241,7 +241,7 @@ struct AgyWorkspacesState {
     by_session: HashMap<SessionId, Dir>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub struct AgyWorkspacesSnapshot(Arc<AgyWorkspacesState>);
 
 impl AgyWorkspacesSnapshot {
@@ -257,8 +257,7 @@ pub struct AgyWorkspaces {
 }
 
 impl AgyWorkspaces {
-    #[must_use]
-    pub fn snapshot(&self) -> AgyWorkspacesSnapshot {
+    fn snapshot(&self) -> AgyWorkspacesSnapshot {
         AgyWorkspacesSnapshot(Arc::clone(
             &self.state.read().unwrap_or_else(PoisonError::into_inner),
         ))
