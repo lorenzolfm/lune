@@ -151,7 +151,8 @@ pub enum Command {
             long,
             help = "Start a worktree flow on the opened worktree without taking focus (unattended \
                     by default). Pass `--hold` or `--land-after` to hold before the land stage \
-                    instead of starting a separate flow without land"
+                    instead of starting a separate flow without land, and `--start-after` to \
+                    wait for another flow before the first step"
         )]
         ship: bool,
         #[arg(
@@ -220,6 +221,21 @@ pub enum Command {
                     merges or lands; pauses if it closes unmerged or aborts"
         )]
         land_after: Option<String>,
+        #[arg(
+            long,
+            value_name = "TARGET",
+            requires = "ship",
+            help = "Wait to start, taking no slot, until `<PR URL>`, `#N`, or `<worktree dir>` \
+                    merges or lands, then bring a branch with no commits of its own up to its \
+                    base; pauses if the target closes unmerged or aborts"
+        )]
+        start_after: Option<String>,
+        #[arg(
+            long,
+            requires = "ship",
+            help = "Put the flow before every other flow in the order instead of last"
+        )]
+        first: bool,
     },
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
@@ -348,7 +364,7 @@ pub enum Command {
         #[arg(
             value_enum,
             help = "Action: status, list, start, advance, auto, pause, resume, retry, skip, \
-                    takeover, dismiss, limit, report, or abort"
+                    takeover, dismiss, hold, move, limit, report, or abort"
         )]
         action: Option<flow::Action>,
         #[arg(
@@ -423,10 +439,37 @@ pub enum Command {
         land_after: Option<String>,
         #[arg(
             long,
-            conflicts_with_all = ["hold", "land_after"],
-            help = "Clear the pending or active land hold for `lune flow hold`"
+            value_name = "TARGET",
+            help = "With `lune flow start`, or `lune flow hold` on a flow that has not started, \
+                    wait to start, taking no slot, until `<PR URL>`, `#N`, or `<worktree dir>` \
+                    merges or lands; pauses if it closes unmerged or aborts"
+        )]
+        start_after: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["hold", "land_after", "start_after"],
+            help = "With `lune flow hold`, clear the land hold and what the flow starts after"
         )]
         clear: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["last", "before"],
+            help = "With `lune flow start` or `lune flow move`, put the flow before every other \
+                    flow in the order"
+        )]
+        first: bool,
+        #[arg(
+            long,
+            conflicts_with = "before",
+            help = "With `lune flow move`, put the flow after every other flow in the order"
+        )]
+        last: bool,
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "With `lune flow move`, put the flow just before the flow of this worktree"
+        )]
+        before: Option<String>,
         #[arg(
             long,
             value_name = "SECS",
@@ -1047,7 +1090,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             skills,
             hold,
             land_after,
+            start_after,
+            first,
         } => {
+            let terms = flow::TermFlags {
+                hold: hold.as_deref(),
+                land_after: land_after.as_deref(),
+                start_after: start_after.as_deref(),
+                first: *first,
+            };
             let mode = if *ship {
                 if model.is_some() || permission_mode.is_some() {
                     Err("--model and --permission-mode cannot be used with --ship".to_owned())
@@ -1063,18 +1114,13 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                         *harness,
                         skills.as_deref(),
                         *effort,
-                        hold.as_deref(),
-                        land_after.as_deref(),
+                        terms,
                     )
                 }
-            } else if flow.is_some()
-                || *interactive
-                || skills.is_some()
-                || hold.is_some()
-                || land_after.is_some()
-            {
+            } else if flow.is_some() || *interactive || skills.is_some() || terms.is_said() {
                 Err(
-                    "--flow, --interactive, --skills, --hold and --land-after require --ship"
+                    "--flow, --interactive, --skills, --hold, --land-after, --start-after and \
+                     --first require --ship"
                         .to_owned(),
                 )
             } else {
@@ -1140,7 +1186,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             skills,
             hold,
             land_after,
+            start_after,
             clear,
+            first,
+            last,
+            before,
             timeout_secs,
             idle_secs,
             project,
@@ -1158,6 +1208,12 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 skills: skills.clone(),
                 hold: hold.clone(),
                 land_after: land_after.clone(),
+                start_after: start_after.clone(),
+                order: flow::OrderArgs {
+                    first: *first,
+                    last: *last,
+                    before: before.clone(),
+                },
                 clear: *clear,
                 timeout_secs: *timeout_secs,
                 idle_secs: *idle_secs,

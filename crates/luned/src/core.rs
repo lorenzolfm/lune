@@ -2787,6 +2787,7 @@ impl Known {
                 let home = crate::layouts::Home {
                     dir,
                     project: project.id(),
+                    project_name: project.name().as_str().to_owned(),
                 };
                 dirs.insert(worktree.id(), home);
             }

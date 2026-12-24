@@ -3751,6 +3751,33 @@ fn fetch_base_oid(
     fetch_remote_branch(dir, &remote, &branch, tracking_ref.as_deref())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaughtUp {
+    Already,
+    Forward { base: GitOid },
+    OwnCommits,
+}
+
+pub fn catch_up_to_base(dir: &Dir, branch: &ShortBranch) -> Result<CaughtUp, String> {
+    let remote = push_remote(dir, branch)?;
+    let base = fetch_base_oid(dir, &remote, None)?;
+    let head = branch_commit_oid(dir, branch)?;
+    if is_ancestor(dir, base.as_str(), head.as_str())? {
+        return Ok(CaughtUp::Already);
+    }
+    if !is_ancestor(dir, head.as_str(), base.as_str())? {
+        return Ok(CaughtUp::OwnCommits);
+    }
+    fast_forward_to(dir, &base)?;
+    let updated = branch_commit_oid(dir, branch)?;
+    if updated != base {
+        return Err(format!(
+            "{branch} in {dir} is at {updated} after moving up to its base, expected {base}"
+        ));
+    }
+    Ok(CaughtUp::Forward { base })
+}
+
 fn verify_clean_branch_at(
     dir: &Dir,
     branch: &ShortBranch,
@@ -12083,6 +12110,59 @@ mod tests {
         let push_err = push_force_with_lease(work_dir, &signed_head).unwrap_err();
         assert!(push_err.contains("fatal:"), "{push_err}");
         assert!(!push_err.contains('\x1b'), "{push_err}");
+    }
+
+    #[test]
+    fn a_branch_with_no_commits_of_its_own_moves_up_to_the_base_and_one_with_some_stays() {
+        use super::{CaughtUp, catch_up_to_base};
+
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let (bare, work, other) = (root.join("origin.git"), root.join("work"), root.join("o"));
+        fs::create_dir(&bare).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
+        let feat = ShortBranch::parse("feat").unwrap();
+        let committed = |dir: &Path, said: &str| {
+            fs::write(dir.join("README"), said).unwrap();
+            scratch(dir, &["add", "README"]).unwrap();
+            scratch(dir, &["commit", "-q", "-m", said]).unwrap();
+        };
+        committed(&work, "one");
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&work, &["remote", "set-head", "origin", "-a"]).unwrap();
+        scratch(&root, &["clone", "-q", bare_str, other.to_str().unwrap()]).unwrap();
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        assert_eq!(catch_up_to_base(work_dir, &feat), Ok(CaughtUp::Already));
+
+        committed(&other, "two");
+        scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+        let landed = head_oid(&Dir::parse(other.to_str().unwrap()).unwrap()).unwrap();
+        fs::write(work.join("README"), "unsaved").unwrap();
+        let kept = catch_up_to_base(work_dir, &feat).unwrap_err();
+        assert!(kept.contains("Your local changes"), "{kept}");
+        assert_eq!(fs::read_to_string(work.join("README")).unwrap(), "unsaved");
+        scratch(&work, &["checkout", "-q", "README"]).unwrap();
+        assert_eq!(
+            catch_up_to_base(work_dir, &feat),
+            Ok(CaughtUp::Forward {
+                base: landed.clone()
+            })
+        );
+        assert_eq!(head_oid(work_dir).unwrap(), landed);
+        assert_eq!(fs::read_to_string(work.join("README")).unwrap(), "two");
+
+        fs::write(work.join("own"), "own").unwrap();
+        scratch(&work, &["add", "own"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "own"]).unwrap();
+        let own = head_oid(work_dir).unwrap();
+        assert_eq!(catch_up_to_base(work_dir, &feat), Ok(CaughtUp::Already));
+        committed(&other, "three");
+        scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+        assert_eq!(catch_up_to_base(work_dir, &feat), Ok(CaughtUp::OwnCommits));
+        assert_eq!(head_oid(work_dir).unwrap(), own);
     }
 
     #[test]

@@ -475,6 +475,7 @@ pub struct Rooted {
 pub struct Home {
     pub dir: Dir,
     pub project: ProjectId,
+    pub project_name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

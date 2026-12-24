@@ -94,8 +94,19 @@ and on the others you watch, and what the agent in each terminal is doing.
   or a terminal running a command.
   Flows run on `claude`, `pi`, `agy` and `codex`. `[running_flows]`
   in `config.toml` caps how many run at once on the machine (`machine_max`)
-  and in one project (`project_max`); flows past a cap wait, `queued`, and
-  start oldest first as running ones end.
+  and in one project (`project_max`); flows past a cap wait, `queued`.
+  Each machine keeps its flows in one order, and the place is the priority: it
+  decides which queued flow starts next and which pull request of a repository
+  lands next. New flows go last. In the Flows section, `Up next` numbers the
+  queued flows and says what each waits for; `v`, then `J`/`K`, moves one, and
+  `Space s f` moves it to the top. `lune flow move --first`, `--last` or
+  `--before <worktree dir>` does the same, and `--first` on a start puts the new
+  flow on top. A move never stops a running step.
+  Pass `--start-after <PR URL | #N | worktree dir>` on a start, or `lune flow
+  hold --start-after` on a queued flow (`Space s A`), to keep it queued until
+  that pull request merges or that flow lands. It takes no slot while it waits,
+  starts on the new base branch, and pauses if the target closes unmerged or
+  aborts.
 - **Journal**: luned keeps one event per thing that matters, as flows starting,
   pausing and landing, pull requests opening, failing checks and merging,
   agents waiting on you and ending, and reviews and ACKs posted.

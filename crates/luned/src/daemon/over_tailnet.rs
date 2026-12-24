@@ -855,6 +855,13 @@ impl Daemon for OverTailnet {
         Daemon::set_flow_hold(&*self.0, request).await
     }
 
+    async fn move_flow(
+        &self,
+        request: Request<api::MoveFlowRequest>,
+    ) -> Result<Response<api::MoveFlowResponse>, Status> {
+        Daemon::move_flow(&*self.0, request).await
+    }
+
     async fn report_flow_step(
         &self,
         _: Request<ReportFlowStepRequest>,
@@ -2384,6 +2391,12 @@ mod tests {
                 &self,
                 _: Request<SetFlowHoldRequest>,
             ) -> Result<Response<SetFlowHoldResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn move_flow(
+                &self,
+                _: Request<api::MoveFlowRequest>,
+            ) -> Result<Response<api::MoveFlowResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn report_flow_step(

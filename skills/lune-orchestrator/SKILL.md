@@ -100,6 +100,19 @@ lune start <pull request link> --ship --harness <claude|agy|pi|codex>
   flow with `lune flow advance --dir <worktree>`. `--land-after` releases itself
   once the target pull request merges or flow lands, and pauses if it closes
   unmerged or aborts.
+- When work builds on code that has not landed, don't wait to start it in a
+  later pass. Start it now with `--start-after`:
+
+  ```sh
+  lune start '#<issue>' --ship --start-after <PR link|#N|worktree dir> --harness <claude|agy|pi|codex>
+  ```
+
+  It stays `queued`, runs no agent and takes no slot until the target merges or
+  lands, then starts on the new base branch by its place in the order. It
+  pauses if the target closes unmerged or aborts. Set it on a flow already
+  queued with `lune flow hold --start-after <target> --dir <worktree>`, and
+  remove it with `lune flow hold --clear --dir <worktree>`. Use `--land-after`
+  when the work can be built now and only the merge must wait.
 - Always ship flows, never bare agents, so everything is reviewed.
 - Hard work (new subsystems, protocol, schema or state-machine changes,
   cross-crate refactors, concurrency) goes to the strongest harness your brief
@@ -108,10 +121,19 @@ lune start <pull request link> --ship --harness <claude|agy|pi|codex>
 - Don't count flows against a budget. lune caps them: `[running_flows]` in
   `config.toml` sets `machine_max` on this machine and `project_max` in one
   project. A start past either cap is **queued**, not refused: `lune flow
-  list` shows it `queued` with its place, and luned starts it once a running
-  flow lands or ends. A queued start is work started; don't retry it.
-- Never run two flows that touch the same files at once, and keep the landing
-  order your brief or the issues give.
+  list` shows it `queued` with its number and what it waits for, and luned
+  starts it once a running flow lands or ends. A queued start is work started;
+  don't retry it.
+- The number is the priority. Each machine keeps its flows in one order: the
+  first queued flow with a free slot starts next, and the first waiting pull
+  request of a repository lands next. New flows go last. Put urgent work on top
+  with `--first` on `lune start --ship`, and reorder with `lune flow move --dir
+  <worktree> --first`, `--last` or `--before <worktree dir>`. A move never stops
+  a running step. The user reorders too, so move a flow only when your brief or
+  the issues ask for it.
+- Never run two flows that touch the same files at once: start the second with
+  `--start-after` the first. Keep the landing order your brief or the issues
+  give.
 - An issue too big for one pull request: split it into issues first (`gh issue
   create`: Why, Scope, Acceptance, in short plain sentences), then ship the
   parts in order.

@@ -1588,6 +1588,17 @@ impl Shared {
         .await
     }
 
+    pub async fn move_flow(
+        &self,
+        answer: Answer,
+        request: api::MoveFlowRequest,
+    ) -> Result<api::MoveFlowResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.move_flow(request).await
+        })
+        .await
+    }
+
     pub async fn report_flow_step(
         &self,
         answer: Answer,
@@ -3346,6 +3357,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::SetFlowHoldRequest>,
         ) -> Result<GrpcResponse<api::SetFlowHoldResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn move_flow(
+            &self,
+            _: GrpcRequest<api::MoveFlowRequest>,
+        ) -> Result<GrpcResponse<api::MoveFlowResponse>, Status> {
             Err(unserved())
         }
 

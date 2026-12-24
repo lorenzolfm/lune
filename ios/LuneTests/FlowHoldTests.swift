@@ -10,7 +10,9 @@ struct FlowHoldTests {
         detail: String? = nil,
         controls: [FlowControl] = [],
         pendingLandHold: String? = nil,
-        landHoldEditable: Bool = false
+        landHoldEditable: Bool = false,
+        upNext: UInt32? = nil,
+        landAfter: String? = nil
     ) -> Flow {
         Flow(
             harness: .claudeCode,
@@ -29,7 +31,9 @@ struct FlowHoldTests {
             interactive: false,
             overnight: false,
             pendingLandHold: pendingLandHold,
-            landHoldEditable: landHoldEditable)
+            landHoldEditable: landHoldEditable,
+            upNext: upNext,
+            landAfter: landAfter)
     }
 
     @Test func advanceContextualizesOnlyForHeldFlowsAndExcludesSwipe() {
@@ -115,9 +119,11 @@ struct FlowHoldTests {
 
         let queuedHeld = flow(
             state: .queued,
-            pendingLandHold: "waiting for #42 to merge"
+            pendingLandHold: "lands after #42",
+            upNext: 1,
+            landAfter: "#42"
         )
-        #expect(queuedHeld.pendingLandHoldLine == "Hold before land: waiting for #42 to merge")
+        #expect(queuedHeld.pendingLandHoldLine == "Lands after #42")
 
         let paused = flow(
             state: .paused(noticeDismissed: false), detail: "you paused it at review",

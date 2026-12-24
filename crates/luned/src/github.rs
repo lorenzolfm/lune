@@ -1102,7 +1102,7 @@ pub(crate) fn pull_page_of_number(
     let said = client()
         .run_gh(
             Resource::GraphQl,
-            "flows::land_after",
+            "flows::dependency",
             &mut gh,
             &asked,
             LIMIT,

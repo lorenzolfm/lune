@@ -29,6 +29,8 @@ mod doctor;
 mod due;
 mod flash;
 mod flow;
+mod flow_moves;
+mod flow_pick;
 mod folds;
 mod forward_cli;
 mod forwards;
