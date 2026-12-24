@@ -527,11 +527,14 @@ Garimpo runs lune's checks, as [`ci.toml`](ci.toml) sets them up. Every
 ready-for-review pull request runs the `x86_64-linux` ones, and merging to
 `main` requires `garimpo / all`. Pushes to `main` repeat the
 checks and build the `luned` package for Garimpo's cache on `x86_64-linux` and
-`aarch64-darwin`. On a Mac that takes one job at a time, `macos` runs the
-tests, and `package-macos` builds the package once they pass, so Garimpo only
-caches a package whose tests passed. The `ios` step builds the simulator app on
-the same Mac, for pull requests and pushes to `main` that change its inputs. No
-CI runs the `aarch64-linux` tests.
+`aarch64-darwin`. On Linux, `package-linux-deps` builds and caches the release
+dependencies, and `package-linux` then builds the package. Garimpo caches only
+what a step's command names and what that refers to at run time, so the commands
+also name the dependencies and the build that `luned` is stamped from. On a Mac
+that takes one job at a time, `macos` runs the tests, and `package-macos` builds
+the package once they pass, so Garimpo only caches a package whose tests passed.
+The `ios` step builds the simulator app on the same Mac, for pull requests and
+pushes to `main` that change its inputs. No CI runs the `aarch64-linux` tests.
 
 GitHub Actions (`.github/workflows/ci.yml`) builds, checksums and attests the
 release packages for all three systems on every push to `main` that changes more

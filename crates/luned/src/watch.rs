@@ -573,32 +573,33 @@ fn folder_event(event: &notify::Result<Event>, names: FolderNames) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn told_folder(within: &Path) -> PathBuf {
+    let folder = within.join("told");
+    let (told, heard) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        let _ = told.send(event);
+    })
+    .unwrap();
+    watcher.watch(within, RecursiveMode::NonRecursive).unwrap();
+    fs::create_dir(&folder).unwrap();
+    lune_waits::Patience::begun().heard_first(
+        "the folder's own making is told before a watch on it starts",
+        &heard,
+        |event: notify::Result<Event>| {
+            let paths = event.unwrap().paths;
+            let made = paths.iter().any(|path| path.ends_with("told"));
+            made.then_some(folder.clone())
+        },
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use std::process::Command;
 
     use lune_waits::{OUTLASTING, eventually, goes_quiet, never};
 
     use super::*;
-
-    fn told_folder(within: &Path) -> PathBuf {
-        let folder = within.join("told");
-        let (told, heard) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = told.send(event);
-        })
-        .unwrap();
-        watcher.watch(within, RecursiveMode::NonRecursive).unwrap();
-        fs::create_dir(&folder).unwrap();
-        lune_waits::Patience::begun().heard_first(
-            "the folder's own making is told before a watch on it starts",
-            &heard,
-            |event: notify::Result<Event>| {
-                let paths = event.unwrap().paths;
-                let made = paths.iter().any(|path| path.ends_with("told"));
-                made.then_some(folder.clone())
-            },
-        )
-    }
 
     #[test]
     fn repeated_hook_repairs_wait_for_a_sweep_without_postponing_it() {
@@ -972,6 +973,7 @@ mod tests {
             lune_waits::heard("initial read before extra exists", &heard),
             (false, false)
         );
+        goes_quiet("what made the folders is heard", || heard.try_recv().ok());
         fs::write(root.path().join("unrelated"), "").unwrap();
         never(
             "missing extra target stays idle and ignores unrelated ancestor writes",
