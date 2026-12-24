@@ -30,7 +30,7 @@ use crate::client::{self, Unbridged};
 use crate::core::Command;
 use crate::log::{self, causes};
 use crate::watch::{self, Troubles};
-use crate::{release, state, tasks};
+use crate::{program, release, state, tasks};
 
 pub const FILE: &str = "hosts";
 
@@ -1419,7 +1419,7 @@ fn heard(
     destination: &Destination,
     said: &Arc<Mutex<Said>>,
 ) -> io::Result<(PipeWriter, oneshot::Receiver<SshSaid>)> {
-    let (heard, saying) = io::pipe()?;
+    let (heard, saying) = program::pipe()?;
     let (ends, ended) = mpsc::channel::<Infallible>();
     let (says_last, last) = oneshot::channel();
     let before = locked(said).last.replace(ended);

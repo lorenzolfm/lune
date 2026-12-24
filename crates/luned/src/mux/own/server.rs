@@ -2110,7 +2110,7 @@ impl Started {
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
-        let spawned = command.spawn();
+        let spawned = crate::program::spawn(&mut command);
         let unstarted = |error| Failure::Own(format!("{}: {error}", program.display()));
         let mut child = spawned.map_err(unstarted)?;
         let pid = Pid::from_child(&child);

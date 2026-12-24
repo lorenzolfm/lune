@@ -1,0 +1,13 @@
+id: programs-start-through-spawn
+valid:
+  - "fn f(command: &mut Command) { let child = program::spawn(command); }"
+  - "fn f() { let ends = program::pipe(); }"
+  - "fn f() { thread::Builder::new().spawn(move || work()); }"
+  - "fn f(command: &mut Command) { let child = { let _kept = program::keep_pipes(); command.kill_on_drop(true).spawn()? }; }"
+  - "mod tests { fn f() { let child = Command::new(\"sleep\").arg(\"60\").spawn().unwrap(); } }"
+  - "async fn f(tray: Tray) { let handle = tray.spawn().await; }"
+invalid:
+  - "fn f(command: &mut Command) { let child = command.spawn(); }"
+  - "fn f() { let child = Command::new(PROGRAM).stdin(Stdio::null()).spawn()?; }"
+  - "fn f() { let ends = io::pipe()?; }"
+  - "fn f() { let ends = std::io::pipe()?; }"

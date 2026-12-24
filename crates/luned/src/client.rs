@@ -33,7 +33,7 @@ use crate::daemon::{
     ANSWERING_MAX, BRIDGED_STREAM_WINDOW_BYTES, QUESTIONS_MAX, connection_window_bytes,
 };
 use crate::folder::{self, Claimed, Folder};
-use crate::{log, release, remote, tasks};
+use crate::{log, program, release, remote, tasks};
 
 const CONNECT: Duration = Duration::from_secs(1);
 
@@ -2356,7 +2356,10 @@ impl Piped {
         let deadline = Instant::now() + REACH;
         let mut command = tokio::process::Command::from(command);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut child = command.kill_on_drop(true).spawn()?;
+        let mut child = {
+            let _kept = program::keep_pipes();
+            command.kill_on_drop(true).spawn()?
+        };
         let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
             return Err(io::Error::other("a command spawned piped has no pipes").into());
         };

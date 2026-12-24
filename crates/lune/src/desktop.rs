@@ -804,6 +804,7 @@ mod freedesktop {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        let _kept = luned::program::keep_pipes();
         let _ = play.spawn();
     }
 

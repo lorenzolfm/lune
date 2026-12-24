@@ -1,0 +1,58 @@
+id: programs-start-through-spawn
+snapshots:
+  "fn f() { let child = Command::new(PROGRAM).stdin(Stdio::null()).spawn()?; }":
+    labels:
+    - source: Command::new(PROGRAM).stdin(Stdio::null()).spawn()
+      style: primary
+      start: 21
+      end: 71
+    - source: spawn
+      style: secondary
+      start: 64
+      end: 69
+    - source: Command::new(PROGRAM).stdin(Stdio::null()).spawn
+      style: secondary
+      start: 21
+      end: 69
+    - source: ()
+      style: secondary
+      start: 69
+      end: 71
+  "fn f() { let ends = io::pipe()?; }":
+    labels:
+    - source: io::pipe()
+      style: primary
+      start: 20
+      end: 30
+    - source: io::pipe
+      style: secondary
+      start: 20
+      end: 28
+  "fn f() { let ends = std::io::pipe()?; }":
+    labels:
+    - source: std::io::pipe()
+      style: primary
+      start: 20
+      end: 35
+    - source: std::io::pipe
+      style: secondary
+      start: 20
+      end: 33
+  "fn f(command: &mut Command) { let child = command.spawn(); }":
+    labels:
+    - source: command.spawn()
+      style: primary
+      start: 42
+      end: 57
+    - source: spawn
+      style: secondary
+      start: 50
+      end: 55
+    - source: command.spawn
+      style: secondary
+      start: 42
+      end: 55
+    - source: ()
+      style: secondary
+      start: 55
+      end: 57

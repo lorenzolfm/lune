@@ -488,13 +488,13 @@ fn format_port_row(
 }
 
 fn launch_browser(url: &ForwardUrl) -> Result<(), String> {
-    let child = Process::new(OPENER)
+    let mut opener = Process::new(OPENER);
+    opener
         .arg(url.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("{OPENER}: {error}"))?;
+        .stderr(Stdio::null());
+    let child = luned::program::spawn(&mut opener).map_err(|error| format!("{OPENER}: {error}"))?;
     drop(child);
     Ok(())
 }

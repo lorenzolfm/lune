@@ -1,13 +1,13 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write as _};
+use std::io::{self, PipeReader, PipeWriter, Read, Write as _};
 use std::mem;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -258,7 +258,7 @@ pub fn run_reading(command: &mut Command, limit: Duration, stdin: Stdio) -> io::
 }
 
 pub fn saying(words: &str) -> io::Result<Stdio> {
-    let (stdin, mut says) = io::pipe()?;
+    let (stdin, mut says) = pipe()?;
     let words = words.to_owned();
     in_thread(move || {
         let _ = says.write_all(words.as_bytes());
@@ -384,7 +384,7 @@ fn running(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = match kills {
-        Kills::Program => command.spawn()?,
+        Kills::Program => spawn(command)?,
         Kills::Group => spawn_alone(command)?,
     };
     finish(child, deadline, wanted, kills, keeps)
@@ -540,11 +540,27 @@ pub fn ends_with_its_starter(command: &mut Command) -> &mut Command {
     command
 }
 
-static FORKING: Mutex<()> = Mutex::new(());
+static STARTING: Mutex<()> = Mutex::new(());
+
+#[must_use]
+pub struct KeepsPipes(#[expect(dead_code, reason = "held for its drop")] MutexGuard<'static, ()>);
+
+pub fn keep_pipes() -> KeepsPipes {
+    KeepsPipes(STARTING.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    let _kept = keep_pipes();
+    command.spawn()
+}
+
+pub fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
+    let _kept = keep_pipes();
+    io::pipe()
+}
 
 fn spawn_alone(command: &mut Command) -> io::Result<Child> {
-    let _forking = FORKING.lock().unwrap_or_else(PoisonError::into_inner);
-    alone(command).spawn()
+    spawn(alone(command))
 }
 
 pub struct Alone(Child);
@@ -695,9 +711,10 @@ fn in_thread<T: Send + 'static>(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::{self, File, TryLockError};
+    use std::io::Read as _;
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -706,8 +723,8 @@ pub(crate) mod tests {
     use rustix::process::{self, Pid, Signal};
 
     use super::{
-        FIRST, Kills, Ran, SAID_MAX, Wanted, alone, cancel, finish, has_ended, run, run_reading,
-        run_tail, run_up_to, run_while, run_while_reading, saying, spawn_alone,
+        FIRST, Kills, Ran, SAID_MAX, Wanted, alone, cancel, finish, has_ended, keep_pipes, run,
+        run_reading, run_tail, run_up_to, run_while, run_while_reading, saying, spawn_alone,
     };
 
     const _: () = assert!(
@@ -745,6 +762,43 @@ pub(crate) mod tests {
         });
         cancel.give_up();
         lune_waits::heard(what, &heard)
+    }
+
+    fn leaves_a_pipe_made_beside_it(start: fn(&mut Command) -> std::io::Result<Child>) {
+        let kept = keep_pipes();
+        let (hears, says) = rustix::pipe::pipe().unwrap();
+        let (runs, running) = mpsc::channel();
+        let starting = thread::spawn(move || {
+            let mut sleeps = Command::new("sleep");
+            let child = start(sleeps.arg(OUTLASTING.as_secs().to_string())).unwrap();
+            runs.send(()).unwrap();
+            child
+        });
+        lune_waits::never("a program starts while a pipe is made", || {
+            running.try_recv().ok()
+        });
+        for end in [&hears, &says] {
+            rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC).unwrap();
+        }
+        drop(kept);
+        let mut child = starting.join().unwrap();
+        drop(says);
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || ended.send(File::from(hears).read(&mut [0]).unwrap()));
+        let read = lune_waits::heard("the pipe ends with its one writer", &end);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(read, 0);
+    }
+
+    #[test]
+    fn a_program_started_while_a_pipe_is_made_does_not_hold_it_open() {
+        leaves_a_pipe_made_beside_it(super::spawn);
+    }
+
+    #[test]
+    fn a_program_started_alone_while_a_pipe_is_made_does_not_hold_it_open() {
+        leaves_a_pipe_made_beside_it(spawn_alone);
     }
 
     #[test]
