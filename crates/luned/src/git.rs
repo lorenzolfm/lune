@@ -7885,7 +7885,7 @@ impl Drop for Pool {
 }
 
 struct Waiting {
-    request: Refresh,
+    done: SyncSender<RefreshReply>,
     plan: RefreshPlan,
     begun: Instant,
     results: BTreeMap<Dir, QueryResult>,
@@ -7903,7 +7903,6 @@ impl Waiting {
         match &self.plan {
             RefreshPlan::Resolving(_) => false,
             RefreshPlan::Failed => true,
-            RefreshPlan::Matched(_) if self.request.done.is_none() => true,
             RefreshPlan::Matched(dirs) => dirs.iter().all(|dir| self.results.contains_key(dir)),
         }
     }
@@ -7974,7 +7973,7 @@ struct Follow {
     flights: BTreeMap<Target, Flight>,
     waiting: Vec<Waiting>,
     verifying: BTreeMap<Dir, VerifyState>,
-    resolving_refreshes: BTreeSet<RefreshKey>,
+    resolving_refreshes: BTreeMap<RefreshKey, Option<Instant>>,
     flown: u64,
     sweep_gen: u64,
     sweep_gen_at: Instant,
@@ -7992,7 +7991,7 @@ impl Follow {
             flights: BTreeMap::new(),
             waiting: Vec::with_capacity(REFRESHES_MAX),
             verifying: BTreeMap::new(),
-            resolving_refreshes: BTreeSet::new(),
+            resolving_refreshes: BTreeMap::new(),
             flown: 0,
             sweep_gen: 1,
             sweep_gen_at: Instant::now(),
@@ -8370,7 +8369,10 @@ impl Follow {
                 }
             }
             PoolAnswer::RefreshResolved { key, outcome } => {
-                self.resolving_refreshes.remove(&key);
+                let nudged = self
+                    .resolving_refreshes
+                    .remove(&key)
+                    .expect("each resolved refresh was being placed");
                 let target = match outcome {
                     PlaceOutcome::In(found) => ResolvedTarget::In(found.top),
                     PlaceOutcome::Outside => ResolvedTarget::Outside,
@@ -8394,6 +8396,11 @@ impl Follow {
                     })
                     .collect();
                 let mut forced_begun: BTreeMap<Dir, Instant> = BTreeMap::new();
+                if let Some(begun) = nudged {
+                    let mut forced = BTreeSet::new();
+                    match_refresh_target(&key, &target, &tracked, &mut forced);
+                    forced_begun.extend(forced.into_iter().map(|dir| (dir, begun)));
+                }
                 for waiting in &mut self.waiting {
                     if let RefreshPlan::Resolving(pending_key) = &waiting.plan
                         && pending_key == &key
@@ -8549,15 +8556,22 @@ impl Follow {
             was.rerun(Cause::Forced, begun);
         }
         for (request, plan) in pending.drain(..).zip(plans) {
-            if request.done.is_none() && !matches!(plan, RefreshPlan::Resolving(_)) {
-                continue;
+            match (request.done, plan) {
+                (Some(done), plan) => self.waiting.push(Waiting {
+                    done,
+                    plan,
+                    begun,
+                    results: BTreeMap::new(),
+                }),
+                (None, RefreshPlan::Resolving(key)) => {
+                    let nudged = self
+                        .resolving_refreshes
+                        .get_mut(&key)
+                        .expect("a resolving nudge is being placed");
+                    *nudged = Some(begun);
+                }
+                (None, RefreshPlan::Matched(_) | RefreshPlan::Failed) => {}
             }
-            self.waiting.push(Waiting {
-                request,
-                plan,
-                begun,
-                results: BTreeMap::new(),
-            });
         }
         assert!(pending.is_empty());
         assert!(self.waiting.len() <= REFRESHES_MAX);
@@ -8572,9 +8586,6 @@ impl Follow {
             });
         self.waiting = left;
         for waiting in done {
-            let Some(ref reply_to) = waiting.request.done else {
-                continue;
-            };
             let reply = if waiting.answered() {
                 refresh_reply(&waiting.plan, &waiting.results)
             } else {
@@ -8582,7 +8593,7 @@ impl Follow {
             };
             assert!(
                 matches!(
-                    reply_to.try_send(reply),
+                    waiting.done.try_send(reply),
                     Ok(()) | Err(TrySendError::Disconnected(_))
                 ),
                 "each refresh acknowledges its waiter once"
@@ -8818,9 +8829,9 @@ impl Follow {
             }
             let cached = match self.resolve_cached_refresh_key(key) {
                 Some(target) => Some(target),
-                None if self.resolving_refreshes.contains(key) => None,
+                None if self.resolving_refreshes.contains_key(key) => None,
                 None if self.resolving_refreshes.len() < REFRESHES_MAX => {
-                    self.resolving_refreshes.insert(key.clone());
+                    self.resolving_refreshes.insert(key.clone(), None);
                     self.pool.submit_refresh_resolve(key.clone());
                     None
                 }
@@ -12399,73 +12410,37 @@ mod tests {
         assert_eq!(woken.try_recv(), Ok(()));
     }
 
-    #[test]
-    fn refresher_nudge_does_not_block_on_stalled_flight_and_publishes_once_unblocked() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = AbsPath::canonical(dir.path()).unwrap();
-        let repo = root.join("repo");
-        let started = root.join("started");
-        let released = root.join("released");
-        fs::create_dir_all(repo.as_path()).unwrap();
-        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
-        fs::write(repo.join(".gitattributes").as_path(), "file filter=held\n").unwrap();
-        fs::write(repo.join("file").as_path(), "held\n").unwrap();
-        assert!(git(repo.as_path(), &["add", "."]));
-        assert!(git(repo.as_path(), &["commit", "-q", "-m", "init"]));
+    fn nudged(follow: &mut super::Follow, dirs: &super::FollowDirs, dir: &Dir) {
+        let mut pending = vec![super::Refresh {
+            dir: dir.clone(),
+            done: None,
+        }];
+        follow.wait_for(dirs, &mut pending);
+        assert!(pending.is_empty());
+        assert!(follow.waiting.is_empty(), "nothing waits on a nudge");
+    }
 
-        let (wake_git, git_woken) = mpsc::sync_channel(1);
-        let core = core_following(&[&repo]);
-        let refresher =
-            super::follow(core.clone(), wake_git, git_woken, Duration::from_hours(1)).unwrap();
-        lune_waits::eventually("initial branch lands in core", || {
-            (branch_in(&core, &repo).as_deref() == Some("main")).then_some(())
+    fn land_until_quiet(
+        follow: &mut super::Follow,
+        core: &mpsc::SyncSender<crate::core::Command>,
+        quiet: &mpsc::Receiver<()>,
+    ) {
+        lune_waits::eventually("no git status is due before the next sweep", || {
+            assert!(follow.land(core));
+            let blocked = follow.dispatch(quiet, Duration::from_hours(1)).unwrap();
+            (blocked.is_empty() && follow.flights.is_empty()).then_some(())
         });
-
-        let held = format!(
-            ": > '{}'; i=0; while [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; cat",
-            started.display(),
-            released.display()
-        );
-        assert!(git(repo.as_path(), &["config", "filter.held.clean", &held]));
-        let later = SystemTime::now() + Duration::from_mins(1);
-        File::options()
-            .write(true)
-            .open(repo.join("file").as_path())
-            .unwrap()
-            .set_modified(later)
-            .unwrap();
-        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
-        refresher.nudge(&repo_dir);
-        lune_waits::eventually("stalled status flight enters clean filter", || {
-            started.as_path().exists().then_some(())
-        });
-
-        assert!(git(repo.as_path(), &["switch", "-q", "-c", "after-nudge"]));
-        refresher.nudge(&repo_dir);
-        assert!(
-            !released.as_path().exists(),
-            "nudge returns while the status flight is still stalled"
-        );
-
-        fs::write(released.as_path(), "").unwrap();
-        lune_waits::eventually(
-            "forced refresh after nudge publishes updated branch",
-            || (branch_in(&core, &repo).as_deref() == Some("after-nudge")).then_some(()),
-        );
     }
 
     #[test]
-    fn wait_for_does_not_retain_resolved_nudges_and_evicts_resolving_nudges() {
+    fn a_nudge_while_a_status_is_in_flight_reads_the_worktree_again() {
         let dir = tempfile::tempdir().unwrap();
-        let root = AbsPath::canonical(dir.path()).unwrap();
-        let repo = root.join("repo");
-        fs::create_dir_all(repo.as_path()).unwrap();
+        let repo = AbsPath::canonical(dir.path()).unwrap();
         assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
         assert!(git(
             repo.as_path(),
             &["commit", "-q", "--allow-empty", "-m", "init"]
         ));
-
         let core = core_following(&[&repo]);
         let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
         let (wake, _woken) = mpsc::sync_channel(1);
@@ -12473,50 +12448,78 @@ mod tests {
         let mut follow = super::Follow::new(wake).unwrap();
         let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
         follow.forget_stale(&dirs);
+        land_until_quiet(&mut follow, &core, &quiet);
+        assert_eq!(branch_in(&core, &repo).as_deref(), Some("main"));
 
-        let mut pending = vec![super::Refresh {
-            dir: repo_dir.clone(),
-            done: None,
-        }];
-        follow.wait_for(&dirs, &mut pending);
-        assert!(pending.is_empty());
-        assert_eq!(follow.waiting.len(), 1);
-        lune_waits::eventually("resolving nudge placement lands", || {
-            assert!(follow.land(&core));
-            matches!(follow.waiting[0].plan, super::RefreshPlan::Matched(_)).then_some(())
-        });
+        nudged(&mut follow, &dirs, &repo_dir);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(follow.flights.len(), 1, "a nudge reads before the sweep");
+        let first = follow.asked[&repo_dir].flight.clone().unwrap();
+        let landing = lune_waits::Patience::begun().heard("first status", &follow.pool.answers);
+
+        assert!(git(repo.as_path(), &["switch", "-q", "-c", "next"]));
+        nudged(&mut follow, &dirs, &repo_dir);
+        assert!(follow.land_answer(landing, &core));
+        land_all(&mut follow, &core);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        let second = follow.asked[&repo_dir].flight.clone().unwrap();
+        assert_ne!(first, second);
+        land_all(&mut follow, &core);
+        assert_eq!(branch_in(&core, &repo).as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_nudge_still_being_placed_reads_its_worktree_however_late_it_is_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = AbsPath::canonical(dir.path()).unwrap();
+        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(
+            repo.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"]
+        ));
+        let core = core_following(&[&repo]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        follow.forget_stale(&dirs);
+        land_until_quiet(&mut follow, &core, &quiet);
+        assert_eq!(follow.asked[&repo_dir].next, super::Next::Swept);
+
+        follow.trees.get_mut(&repo).unwrap().stamp = None;
+        nudged(&mut follow, &dirs, &repo_dir);
+        let key = super::RefreshKey::of(&repo_dir);
+        let begun = follow.resolving_refreshes[&key].expect("the nudge is being placed");
+        assert_eq!(follow.asked[&repo_dir].next, super::Next::Swept);
+        let sweep = Duration::from_hours(1);
+        assert!(
+            follow.rest(sweep, &BTreeSet::new()) > super::REFRESH_WAIT_MAX,
+            "a nudge has no deadline to be dropped at"
+        );
         follow.answer_waiting();
-        assert!(
-            follow.waiting.is_empty(),
-            "resolved nudge is evicted immediately by answer_waiting"
-        );
 
-        assert!(
-            follow
-                .dispatch(&quiet, Duration::from_hours(1))
-                .unwrap()
-                .is_empty()
+        lune_waits::eventually("the nudge is placed", || {
+            assert!(follow.land(&core));
+            follow.resolving_refreshes.is_empty().then_some(())
+        });
+        assert_eq!(
+            follow.asked[&repo_dir].next,
+            super::Next::After {
+                cause: super::Cause::Forced,
+                since: begun,
+            }
         );
-        land_all(&mut follow, &core);
-
-        let mut cached_nudge = vec![super::Refresh {
-            dir: repo_dir,
-            done: None,
-        }];
-        follow.wait_for(&dirs, &mut cached_nudge);
-        assert!(cached_nudge.is_empty());
-        assert!(
-            follow.waiting.is_empty(),
-            "already-resolved nudge never occupies a waiting slot"
-        );
-        assert!(
-            follow
-                .dispatch(&quiet, Duration::from_hours(1))
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(follow.flights.len(), 1);
-        land_all(&mut follow, &core);
     }
 
     #[test]
@@ -12722,10 +12725,7 @@ mod tests {
         let dir = Dir::parse("/tmp/lune-rest-test").unwrap();
         let (done, _replies) = mpsc::sync_channel(1);
         follow.waiting.push(super::Waiting {
-            request: super::Refresh {
-                dir: dir.clone(),
-                done: Some(done),
-            },
+            done,
             plan: super::RefreshPlan::Matched(vec![dir]),
             begun: std::time::Instant::now(),
             results: BTreeMap::new(),

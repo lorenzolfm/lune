@@ -6386,7 +6386,7 @@ mod tests {
     #[test]
     fn git_stage_and_git_commit_return_before_delayed_watcher_finishes() {
         use std::fs;
-        use std::time::{Duration, SystemTime};
+        use std::time::Duration;
 
         use lune_domain::projects::Dir;
         use tokio_stream::StreamExt as _;
@@ -6422,37 +6422,9 @@ mod tests {
         })
         .unwrap();
         let (git_refresher, pending) = crate::git::Refresher::stalled();
-        let (layouts, _laid) = mpsc::sync_channel(1);
-        let (flows, _flows) = mpsc::sync_channel(1);
-        let (review_watch, _review_watch) = mpsc::sync_channel(1);
-        let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
-        let bridges = Arc::default();
-        let forwards = Arc::new(crate::forwards::Forwards::new(
-            Arc::clone(&bridges),
-            core.clone(),
-            Arc::default(),
-        ));
         let host = Host {
-            started: SystemTime::now(),
-            machine: None,
-            folders: crate::transcripts::Folders::default(),
-            core,
-            watchers: Arc::default(),
-            bridges,
-            layouts,
-            flows,
-            review_watch,
-            orchestrators,
-            automations: mpsc::sync_channel(1).0,
-            talk: crate::talk::TalkHandle::disconnected(),
-            listings: Arc::default(),
             git_refresher,
-            ask_sessions: Arc::new(SessionModes::in_memory()),
-            hardware: Arc::default(),
-            cloning: Arc::default(),
-            ack_posts: Arc::default(),
-            forwards,
-            sessions: Arc::default(),
+            ..host_with(core, mpsc::sync_channel(1).0)
         };
 
         let dir = Dir::parse(repo.to_str().unwrap()).unwrap();
