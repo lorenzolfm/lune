@@ -495,7 +495,8 @@ struct AtOnce<'a> {
 impl AtOnce<'_> {
     fn shows(&mut self, what: &str, change: impl FnOnce(), shows: impl Fn(&Checkout) -> bool) {
         let heard = format!("luned: the watch on {} heard it change", self.cwd);
-        let heard = |line: &str| line == heard;
+        let heard_late = format!("{heard} after the sweep found it");
+        let heard = |line: &str| line == heard || line == heard_late;
         let before = self.daemon.said().iter().filter(|line| heard(line)).count();
         change();
         for times in before + 1..=before + HEARD_MAX {

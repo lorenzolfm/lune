@@ -1078,6 +1078,7 @@ struct Known {
     agent_presence: watch::Sender<bool>,
     terminals: BTreeMap<ViewId, Located>,
     statuses: BTreeMap<Dir, GitStatus>,
+    swept_unheard: BTreeSet<Dir>,
     on_github: BTreeMap<Dir, Found>,
     topics: [HashMap<SessionId, Said>; TranscriptHarness::ALL.len()],
     remotes: KnownRemotes,
@@ -1144,6 +1145,7 @@ impl Known {
             agent_presence: watch::Sender::default(),
             terminals: BTreeMap::new(),
             statuses: BTreeMap::new(),
+            swept_unheard: BTreeSet::new(),
             on_github: BTreeMap::new(),
             topics: std::array::from_fn(|_| HashMap::new()),
             remotes: KnownRemotes::new(),
@@ -1290,21 +1292,29 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 }
                 if known.statuses.get(&dir) == Some(&status) {
                     known.retry_flows_if_owed();
+                    let heard_late =
+                        why == Some(git::Why::Heard) && known.swept_unheard.remove(&dir);
                     let _ = answer.send(GitStatusStored::Published {
                         version: known.versions.local(),
-                        log: None,
+                        log: heard_late.then(|| git::heard_late(&dir)),
                     });
                     continue;
                 }
                 let was_absent = !known.statuses.contains_key(&dir);
                 let before = known.branch(&dir).map(str::to_owned);
                 known.statuses.insert(dir.clone(), status);
+                if !was_absent && why == Some(git::Why::Swept) {
+                    known.swept_unheard.insert(dir.clone());
+                } else {
+                    known.swept_unheard.remove(&dir);
+                }
                 let after = known.branch(&dir);
                 let branch_changed = before.as_deref() != after;
                 let notify_github = after.is_some_and(|now| before.as_deref() != Some(now));
                 known.update_git_status(was_absent, branch_changed);
                 assert!(known.statuses.contains_key(&dir));
                 assert!(known.statuses.len() <= FOLLOW_DIRS_MAX);
+                assert!(known.swept_unheard.len() <= known.statuses.len());
                 let log = why.filter(|_| !was_absent).map(|why| why.said(&dir));
                 let _ = answer.send(GitStatusStored::Published {
                     version: known.versions.local(),
@@ -1629,6 +1639,7 @@ impl Known {
         let dirs = self.dirs();
         let before = self.statuses.len();
         self.statuses.retain(|dir, _| dirs.contains(dir));
+        self.swept_unheard.retain(|dir| dirs.contains(dir));
         if before == self.statuses.len() {
             return false;
         }
@@ -5408,7 +5419,28 @@ osc_7501_app = "opencode"
         else {
             panic!("changed git status must publish: {modified:?}");
         };
-        assert!(modified_log.is_some());
+        assert_eq!(modified_log, Some(git::Why::Swept.said(&dir)));
+        let log_of_same = |why| {
+            let same = ask(&core, |answer| Command::GitStatus {
+                dir: dir.clone(),
+                status: checkout(2),
+                why: Some(why),
+                answer,
+            })
+            .unwrap();
+            let GitStatusStored::Published { version, log } = same else {
+                panic!("the same git status must publish: {same:?}");
+            };
+            assert_eq!(version, after_modified_version);
+            log
+        };
+        assert_eq!(log_of_same(git::Why::Swept), None);
+        assert_eq!(
+            log_of_same(git::Why::Heard),
+            Some(git::heard_late(&dir)),
+            "a change the sweep found first is said once the watch hears it"
+        );
+        assert_eq!(log_of_same(git::Why::Heard), None);
         assert!(after_modified_version.seq() > after_first_version.seq());
         let after_modified = ask(&core, Command::HostLocal).unwrap();
         assert!(!Arc::ptr_eq(

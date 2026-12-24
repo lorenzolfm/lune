@@ -67,6 +67,8 @@ const PATH_ANCESTORS_MAX: usize = PATH_BYTES_MAX / 2 + 2;
 
 const RECURSIVE_ADD_RETRIES: usize = 4;
 
+const EDITS_RESTART_THE_STREAM: bool = cfg!(target_os = "macos");
+
 const RELIST_ATTEMPTS_MAX: u8 = 4;
 
 const REFRESHES_MAX: usize = 16;
@@ -4868,6 +4870,7 @@ impl PathIndex {
 struct TreeTarget {
     heard: bool,
     dirs: Dirs,
+    dirs_unheard: bool,
     refs: Option<RefFilter>,
 }
 
@@ -5061,6 +5064,25 @@ impl Routing {
             target.heard = true;
         }
         !self.is_empty()
+    }
+
+    fn hear_the_rest(&mut self, caller: Option<WatchKey>) -> bool {
+        assert!(self.target_count() <= WATCHES_MAX);
+        let mut notified = false;
+        for (&id, target) in &mut self.trees {
+            if caller != Some(WatchKey::Tree(id)) {
+                target.heard = true;
+                target.dirs_unheard = true;
+                notified = true;
+            }
+        }
+        for (&id, target) in &mut self.outsides {
+            if caller != Some(WatchKey::Outside(id)) {
+                target.heard = true;
+                notified = true;
+            }
+        }
+        notified
     }
 
     fn clear(&mut self) {
@@ -5555,6 +5577,21 @@ impl Watches {
         target.dirs.take()
     }
 
+    fn take_dirs_unheard(&self, watch: &TreeWatch) -> bool {
+        let mut routing = locked(&self.routing);
+        let target = routing
+            .trees
+            .get_mut(&watch.id())
+            .expect("tree watch id must have a target");
+        mem::take(&mut target.dirs_unheard)
+    }
+
+    fn hear_the_rest(&self, caller: Option<WatchKey>) {
+        if locked(&self.routing).hear_the_rest(caller) {
+            wake_up(&self.wake);
+        }
+    }
+
     fn needs_relist(&self, watch: &TreeWatch) -> bool {
         let routing = locked(&self.routing);
         let target = routing
@@ -5595,6 +5632,7 @@ impl Watches {
                 TreeTarget {
                     heard: false,
                     dirs: Dirs::None,
+                    dirs_unheard: false,
                     refs: None,
                 },
             );
@@ -6050,6 +6088,9 @@ impl Watches {
                 wake_up(&self.wake);
             }
         }
+        if EDITS_RESTART_THE_STREAM && !needs_reset {
+            self.hear_the_rest(request.caller);
+        }
         assert!(self.active_len() <= active_bound);
         if let Some(error) = failed {
             return Err(error);
@@ -6455,6 +6496,28 @@ struct Tree {
 }
 
 impl Tree {
+    fn has_unwatched_dir(&self) -> bool {
+        let Some(watch) = self.watching.id() else {
+            return false;
+        };
+        let watched = watch.paths();
+        if git_folders(&self.place)
+            .keys()
+            .any(|path| !watched.contains_key(path))
+        {
+            return true;
+        }
+        let Watching::Whole { tracked, .. } = &self.watching else {
+            return false;
+        };
+        tracked
+            .iter()
+            .flat_map(|dir| [dir.clone(), dir.join(".git")])
+            .filter(|dir| !watched.contains_key(dir))
+            .filter_map(|dir| resolve_tracked_path(&dir))
+            .any(|actual| !watched.contains_key(&actual))
+    }
+
     fn needs_relist(&self, watches: &Watches) -> bool {
         if self.index != stamp(self.place.own.join("index").as_path()) {
             return true;
@@ -6611,10 +6674,17 @@ impl Tree {
         let index = stamp(place.own.join("index").as_path());
         let reuse = match before {
             Some(tree) => {
-                let dirs = tree
+                let mut dirs = tree
                     .watching
                     .id()
                     .map_or(Dirs::None, |id| watches.take_dirs(id));
+                let dirs_unheard = tree
+                    .watching
+                    .id()
+                    .is_some_and(|id| watches.take_dirs_unheard(id));
+                if dirs_unheard && tree.has_unwatched_dir() {
+                    dirs.all();
+                }
                 let same_place = tree.place == place;
                 let same_index = tree.index == index;
                 let trigger = if same_place {
@@ -6926,6 +6996,10 @@ impl Why {
             (Why::Swept, Why::Swept) => Why::Swept,
         }
     }
+}
+
+pub fn heard_late(dir: &Dir) -> String {
+    format!("{} after the sweep found it", Why::Heard.said(dir))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9885,6 +9959,99 @@ mod tests {
     }
 
     #[test]
+    fn a_change_in_one_tree_is_heard_while_the_watch_on_another_changes() {
+        const CHANGES: u32 = 60;
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (still, moving, extra) = (root.join("still"), root.join("moving"), root.join("extra"));
+        for path in [&still, &moving, &extra] {
+            fs::create_dir(path.as_path()).unwrap();
+        }
+        let folders = |paths: &[&AbsPath]| -> BTreeMap<AbsPath, RecursiveMode> {
+            paths
+                .iter()
+                .map(|&path| (path.clone(), RecursiveMode::NonRecursive))
+                .collect()
+        };
+        let (wake, woken) = mpsc::sync_channel(1);
+        let mut watches = Watches::new(wake);
+        let mut moving_watch = watches.add_tree(folders(&[&moving])).unwrap();
+        let still_watch = watches.add_tree(folders(&[&still])).unwrap();
+        for change in 0..CHANGES {
+            clear_heard(&watches, &woken);
+            fs::write(still.join("file").as_path(), change.to_string()).unwrap();
+            let paths = if change % 2 == 0 {
+                folders(&[&moving, &extra])
+            } else {
+                folders(&[&moving])
+            };
+            moving_watch = watches
+                .update_tree(moving_watch, paths, &BTreeSet::new())
+                .unwrap();
+            if cfg!(target_os = "macos") {
+                assert!(
+                    watches.take_heard().contains_tree(&still_watch),
+                    "change {change} was made before the stream restarted, which may have lost it"
+                );
+            } else {
+                wait_heard_tree(
+                    &format!("change {change} is heard"),
+                    &watches,
+                    &woken,
+                    &still_watch,
+                );
+            }
+        }
+        watches.remove_tree(moving_watch).unwrap();
+        watches.remove_tree(still_watch).unwrap();
+    }
+
+    #[test]
+    fn a_folder_made_unheard_is_watched_and_a_tree_with_none_keeps_its_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let src = root.join("src");
+        fs::create_dir(src.as_path()).unwrap();
+        assert!(git(root.as_path(), &["init", "-q", "-b", "main"]));
+        fs::write(src.join("lib.rs").as_path(), "start\n").unwrap();
+        assert!(git(root.as_path(), &["add", "src/lib.rs"]));
+        assert!(git(root.as_path(), &["commit", "-q", "-m", "start"]));
+        fs::remove_dir_all(src.as_path()).unwrap();
+
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut watches = Watches::new(wake);
+        let mut troubles = Troubles::default();
+        let at = root.to_str().unwrap();
+        let mut watch_again = |tree: Option<Tree>, watches: &mut Watches| {
+            let place = place(at).unwrap_in();
+            let (stamp, listing) = (place.stamp(), super::Listing::of(&place));
+            Tree::watch(tree, place, stamp, Some(listing), watches, &mut troubles)
+        };
+        let made = watch_again(None, &mut watches);
+        let id = made.tree.watching.id().unwrap().id();
+        assert!(!watches.active().unwrap().contains_key(src.as_path()));
+        let unheard = |watches: &Watches, tree: &Tree| {
+            let _ = watches.take_dirs(tree.watching.id().unwrap());
+            let other = Some(WatchKey::Tree(TreeId(u64::MAX)));
+            assert!(locked(&watches.routing).hear_the_rest(other));
+        };
+
+        fs::create_dir(src.as_path()).unwrap();
+        unheard(&watches, &made.tree);
+        let armed = watch_again(Some(made.tree), &mut watches);
+        assert!(armed.anew);
+        assert!(watches.active().unwrap().contains_key(src.as_path()));
+
+        unheard(&watches, &armed.tree);
+        let kept = watch_again(Some(armed.tree), &mut watches);
+        assert!(!kept.anew);
+        assert_eq!(kept.tree.watching.id().map(TreeWatch::id), Some(id));
+        watches
+            .remove_tree(kept.tree.watching.into_id().unwrap())
+            .unwrap();
+    }
+
+    #[test]
     fn shared_watches_reference_count_modes_and_clean_up_on_remove() {
         let dir = tempfile::tempdir().unwrap();
         let root = AbsPath::canonical(dir.path()).unwrap();
@@ -10159,6 +10326,7 @@ mod tests {
             TreeTarget {
                 heard: false,
                 dirs: Dirs::None,
+                dirs_unheard: false,
                 refs: None,
             },
         );
