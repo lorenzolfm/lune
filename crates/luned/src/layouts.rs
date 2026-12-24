@@ -5954,8 +5954,9 @@ impl Layouts {
     }
 
     fn restore_some(&mut self) {
+        let until = Instant::now() + FOLDER_LOOK;
         let mut remade = 0;
-        while remade < RESTORES_PER_PASS {
+        while remade < RESTORES_PER_PASS && Instant::now() < until {
             let Some(terminal) = self.restore_round.pop_first() else {
                 break;
             };

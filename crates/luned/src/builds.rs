@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::api::{self, builds_response};
 use crate::mux::own::server;
-use crate::program;
+use crate::program::{self, Ran};
 use crate::release::{self, Build};
 use crate::terminate::Program;
 
@@ -107,7 +107,9 @@ fn read(program: Program, found: &Path) -> Option<Build> {
     {
         return *build;
     }
-    let build = said(program, &real);
+    let Said::Answered(build) = said(program, &real) else {
+        return None;
+    };
     if cache.len() >= READ_MAX {
         cache.clear();
     }
@@ -116,14 +118,21 @@ fn read(program: Program, found: &Path) -> Option<Build> {
     build
 }
 
-fn said(program: Program, path: &Path) -> Option<Build> {
+enum Said {
+    Answered(Option<Build>),
+    Unanswered,
+}
+
+fn said(program: Program, path: &Path) -> Said {
     let mut asked = Command::new(path);
     asked.arg("--version");
-    let said = program::run(&mut asked, VERSION_LIMIT)
-        .ok()?
-        .answer()
-        .ok()?;
-    parse_version(program, &String::from_utf8_lossy(&said))
+    match program::run(&mut asked, VERSION_LIMIT) {
+        Ok(Ran::Ended { status, stdout, .. }) if status.success() => {
+            Said::Answered(parse_version(program, &String::from_utf8_lossy(&stdout)))
+        }
+        Ok(Ran::Ended { status, .. }) if status.code().is_some() => Said::Answered(None),
+        Ok(Ran::Ended { .. } | Ran::Stuck) | Err(_) => Said::Unanswered,
+    }
 }
 
 #[must_use]
@@ -218,6 +227,16 @@ mod tests {
         assert_eq!(read(Program::Mux, &path), Build::parse("0.3.0+6"));
         script(dir.path(), "lune-mux", "luned 0.3.0+7");
         assert_eq!(read(Program::Mux, &path), None, "another program's name");
+    }
+
+    #[test]
+    fn a_program_ended_before_it_said_its_version_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let ends_once = "$([ -e $0.ran ] || { : > $0.ran; kill -KILL $$; })";
+        let says = format!("lune-mux 0.3.0+5{ends_once}");
+        let path = script(dir.path(), "lune-mux", &says);
+        assert_eq!(read(Program::Mux, &path), None, "its first run is killed");
+        assert_eq!(read(Program::Mux, &path), Build::parse("0.3.0+5"));
     }
 
     #[test]

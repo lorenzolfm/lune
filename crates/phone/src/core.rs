@@ -543,12 +543,11 @@ impl Core {
             on,
             change: Some(change),
         };
+        let within = rpc.patience().max(positive::CHANGING_WAIT);
         self.on_runtime(async move {
-            rpc.unary_within(
-                positive::CHANGING_WAIT,
-                Refusals::Changes,
-                |mut daemon| async move { daemon.change_projects(request).await },
-            )
+            rpc.unary_within(within, Refusals::Changes, |mut daemon| async move {
+                daemon.change_projects(request).await
+            })
             .await
             .map(drop)
         })

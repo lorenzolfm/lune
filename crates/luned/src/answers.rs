@@ -503,17 +503,20 @@ pub fn dump_terminal(key: TerminalKey, dumped: mux::Dumped) -> Result<mux::DumpR
     Terminals.dumped(key, dumped)
 }
 
-fn paste_settled(key: TerminalKey, before: Shown) -> Result<(), Failure> {
+fn paste_settled(key: TerminalKey, before: Shown) {
     let until = Instant::now() + PASTE_SHOWN_MAX;
-    while Terminals.looked(key)?.shown == before && Instant::now() < until {
+    while Instant::now() < until {
+        let looked = Terminals.looked(key);
+        if looked.is_ok_and(|looked| looked.shown != before) {
+            break;
+        }
         thread::sleep(MOVED_LOOK);
     }
     thread::sleep(PASTE_SETTLE);
-    Ok(())
 }
 
 fn enter_after_raw_paste(key: TerminalKey, before: Shown) -> Result<(), Unanswered> {
-    paste_settled(key, before)?;
+    paste_settled(key, before);
     for _ in 0..MOVED_LOOKS_MAX {
         let looked = Terminals.looked(key)?;
         match Terminals.pressed(key, looked.shown, vec![named_key(Named::Enter)])? {
@@ -567,7 +570,7 @@ fn entered_after_paste(
     before: Shown,
     style: PromptStyle,
 ) -> Result<(), Unanswered> {
-    paste_settled(key, before)?;
+    paste_settled(key, before);
     for _ in 0..MOVED_LOOKS_MAX {
         let Looked { text, shown } = Terminals.looked(key)?;
         match Seen::of_style(&tail(&text, SCREEN_LINES_MAX), style) {

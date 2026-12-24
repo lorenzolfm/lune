@@ -62,7 +62,10 @@ const BUILD: Duration = Duration::from_secs(4);
 
 const _: () = assert!(ANSWER.as_millis() < BUILD.as_millis());
 
-const _: () = assert!(BUILD.as_millis() < crate::client::ANSWER.waits().as_millis());
+const _: () = assert!(
+    CONNECT.as_millis() + BUILD.as_millis() < crate::client::ANSWER.waits().as_millis(),
+    "a lune-mux that never says its build is told of within the time lune waits"
+);
 
 pub(crate) const MADE: Duration = Duration::from_secs(4);
 
@@ -74,7 +77,8 @@ const WAITS_PER_ANSWER_MAX: u128 = 2;
 
 const _: () = assert!(
     WAITS_PER_ANSWER_MAX * (CONNECT.as_millis() + ANSWER.as_millis())
-        < crate::client::ANSWER.waits().as_millis()
+        < crate::client::ANSWER.waits().as_millis(),
+    "a lune-mux whose build luned knows is asked again within the time lune waits"
 );
 
 const MAKING: Duration = Duration::from_secs(10);
