@@ -24,7 +24,8 @@ fn fake_claude(home: &Path) -> String {
          if [ \"$1\" = --session-id ]; then\n\
          echo '{{}}' > {home}/.claude/projects/-talk/$2.jsonl\n\
          fi\n\
-         printf '%s\\n' \"$@\" > {home}/claude-ran-$n\n\
+         printf '%s\\n' \"$@\" > {home}/claude-ran.part\n\
+         mv {home}/claude-ran.part {home}/claude-ran-$n\n\
          while read -r line; do :; done\n"
     )
 }
@@ -330,13 +331,15 @@ if [ "$headless" -eq 1 ]; then
         echo "mode=$mode"
         echo "session=$session"
         echo "words=$words"
-    }} > "{home}/claude-ran-$n"
+    }} > "{home}/claude-ran.part"
+    mv "{home}/claude-ran.part" "{home}/claude-ran-$n"
     printf '{{"type":"system","subtype":"init","session_id":"%s"}}\n' "$session"
     printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s"}}\n' "{reply}"
     exit 0
 fi
 echo $$ > "{home}/claude-pid"
-printf '%s\n' "$@" > "{home}/claude-ran-$n"
+printf '%s\n' "$@" > "{home}/claude-ran.part"
+mv "{home}/claude-ran.part" "{home}/claude-ran-$n"
 while read -r line; do :; done
 "#
     )

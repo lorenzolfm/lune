@@ -327,6 +327,14 @@ impl Window {
     }
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("lune shows:\n{}", self.screen().join("\n"));
+        }
+    }
+}
+
 pub fn mode(label: &str) -> String {
     format!("☾ \u{e0b6}{label}\u{e0b4}")
 }

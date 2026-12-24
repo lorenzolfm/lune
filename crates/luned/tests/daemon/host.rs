@@ -937,6 +937,13 @@ impl Host {
         self.bin.path()
     }
 
+    pub fn notices_stay(&self) {
+        let config = self.home.path().join(".config/lune");
+        fs::create_dir_all(&config).unwrap();
+        let kept = "[accessibility]\ntoast_auto_fade = false\n";
+        fs::write(config.join("config.toml"), kept).unwrap();
+    }
+
     pub fn note_git(&self) -> NotedGit {
         NotedGit::new(self.bin())
     }

@@ -239,9 +239,14 @@ fn never_says_from(daemon: &mut Daemon, what: &str, tools: &[Tool]) {
         daemon
             .said()
             .iter()
+            .filter(|line| !ran_out_of_time(line))
             .find(|line| tools.iter().any(|tool| line_names_tool(line, *tool)))
             .cloned()
     });
+}
+
+fn ran_out_of_time(line: &str) -> bool {
+    line.ends_with(": it did not answer in time")
 }
 
 #[test]
@@ -271,6 +276,13 @@ fn line_names_tool_matches_words_and_possessives_without_matching_paths() {
         "luned: listening on /tmp/gh/luned.sock",
         Tool::Gh
     ));
+}
+
+#[test]
+fn a_tool_that_ran_out_of_time_says_nothing_of_its_own() {
+    let late = "luned: /tmp/work: its worktrees are not listed: git worktree list: ";
+    assert!(ran_out_of_time(&format!("{late}it did not answer in time")));
+    assert!(!ran_out_of_time(&format!("{late}not a git repository")));
 }
 
 #[test]

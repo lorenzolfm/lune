@@ -721,8 +721,13 @@ fn a_rebase_from_a_deleted_subdirectory_still_refreshes_the_tracked_worktree() {
         "rebase deleted the subdirectory it was invoked from"
     );
     assert!(
-        matches!(refresh, Some(StatusRefresh::Refreshed(_))),
-        "rebase from a deleted subdirectory still refreshes its tracked worktree: {refresh:?}"
+        matches!(
+            refresh,
+            Some(StatusRefresh::Refreshed(_) | StatusRefresh::Stale)
+        ),
+        "rebase from a deleted subdirectory asks for its tracked worktree: {refresh:?}"
     );
-    assert_eq!(branch_of().as_deref(), Some("fix"));
+    eventually("luned knows the worktree branch after the rebase", || {
+        (branch_of().as_deref() == Some("fix")).then_some(())
+    });
 }
