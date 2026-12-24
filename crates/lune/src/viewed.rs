@@ -3408,6 +3408,14 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn is_drafting_in_findings(&self) -> bool {
+        self.layout
+            .findings
+            .values()
+            .any(FindingsPane::is_capturing_keys)
+    }
+
+    #[must_use]
     pub fn all_findings_pinned(&self) -> bool {
         !self.layout.findings.is_empty()
             && self.layout.findings.values().all(FindingsPane::is_pinned)

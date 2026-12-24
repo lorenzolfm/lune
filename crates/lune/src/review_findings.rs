@@ -210,6 +210,13 @@ pub enum LoadOutcome {
     Failed { error: String },
 }
 
+impl LoadOutcome {
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        matches!(self, LoadOutcome::Failed { .. })
+    }
+}
+
 #[must_use]
 pub fn load_review_dir(dir: &Path, expected_head: &GitOid) -> LoadOutcome {
     match review_store::load_review_dir(dir, expected_head) {
@@ -1146,6 +1153,19 @@ impl FindingsUnavailableReason {
     }
 
     #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            FindingsUnavailableReason::Unreachable { .. }
+            | FindingsUnavailableReason::DaemonTooOld { .. }
+            | FindingsUnavailableReason::Failed(_) => true,
+            FindingsUnavailableReason::Loading
+            | FindingsUnavailableReason::NoReviewYet
+            | FindingsUnavailableReason::PrUnknown
+            | FindingsUnavailableReason::HeadMoved { .. } => false,
+        }
+    }
+
+    #[must_use]
     pub fn diff_banner(&self) -> Option<String> {
         match self {
             FindingsUnavailableReason::Loading => Some("Loading review findings…".to_owned()),
@@ -1614,15 +1634,11 @@ impl FindingsPane {
             }
             return false;
         }
+        if self.is_capturing_keys() {
+            return false;
+        }
         match target {
-            FindingsSyncTarget::Unavailable(reason) => {
-                let changed = !matches!(
-                    &self.state,
-                    FindingsPaneState::Unavailable(current) if *current == reason
-                );
-                self.state = FindingsPaneState::Unavailable(reason);
-                changed
-            }
+            FindingsSyncTarget::Unavailable(reason) => self.set_unavailable(reason),
             FindingsSyncTarget::Available {
                 pr,
                 source,
@@ -1636,17 +1652,15 @@ impl FindingsPane {
                             && view.loaded.source == source
                             && *view.loaded.report.head_sha() == head_sha
                 );
-                if same_source && let FindingsPaneState::Loaded(view) = &mut self.state {
-                    if view.editor.is_some() {
-                        return false;
+                if same_source
+                    && !force
+                    && let FindingsPaneState::Loaded(view) = &mut self.state
+                {
+                    if view.worktree_head != worktree_head {
+                        view.worktree_head = worktree_head;
+                        return true;
                     }
-                    if !force {
-                        if view.worktree_head != worktree_head {
-                            view.worktree_head = worktree_head;
-                            return true;
-                        }
-                        return false;
-                    }
+                    return false;
                 }
                 let Some(outcome) = outcome else {
                     return false;
@@ -2371,13 +2385,7 @@ fn draw_unavailable_pane(
         }
         line.render(Rect::new(area.x, area.y + offset, area.width, 1), buffer);
     }
-    let can_retry = matches!(
-        reason,
-        FindingsUnavailableReason::Unreachable { .. }
-            | FindingsUnavailableReason::DaemonTooOld { .. }
-            | FindingsUnavailableReason::Failed(_)
-    );
-    if can_retry
+    if reason.is_retryable()
         && line_count < usize::from(area.height)
         && let Some(hint) = menu::pane_hint('r', shortcuts)
     {
@@ -4388,6 +4396,53 @@ mod tests {
             "transient disconnect must not overwrite an active draft editor"
         );
         assert!(pane.is_capturing_keys());
+    }
+
+    #[test]
+    fn a_sync_that_answers_late_keeps_an_open_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let save = |name: &str, head: &GitOid| {
+            let raw = format!(
+                r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Summary","findings":[
+                    {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}
+                ]}}"#
+            );
+            let review = dir.path().join(name);
+            let report = ReviewReport::parse(&raw).unwrap();
+            review_store::save_review_dir(&review, &report, Some("Summary")).unwrap();
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                source: ReviewSource::Local(review),
+                head_sha: head.clone(),
+                worktree_head: None,
+            }
+        };
+        let reviewed = save("reviewed", &GitOid::parse(&"a".repeat(40)).unwrap());
+        let newer = save("newer", &GitOid::parse(&"b".repeat(40)).unwrap());
+
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(&mut pane, reviewed, false));
+        let _ = pane.key(
+            &KeyEvent::from(KeyCode::Char('e')),
+            SingleKeyShortcuts::Enabled,
+        );
+        assert!(pane.paste(" unsaved draft"));
+
+        let unreachable = FindingsUnavailableReason::Unreachable {
+            machine: "far".to_owned(),
+        };
+        assert!(!pane.apply_sync(FindingsSyncTarget::Unavailable(unreachable), None, true));
+        assert!(pane.is_capturing_keys(), "an unreachable machine");
+
+        let failed = LoadOutcome::Failed {
+            error: "boom".to_owned(),
+        };
+        assert!(!pane.apply_sync(newer.clone(), Some(failed), true));
+        assert!(pane.is_capturing_keys(), "a review that cannot be read");
+
+        assert!(!sync_from_disk(&mut pane, newer, true));
+        assert!(pane.is_capturing_keys(), "a newer review");
     }
 
     #[test]
