@@ -146,7 +146,7 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(
         listed
             .lines()
-            .any(|line| line.starts_with(&format!("{dir}  default"))),
+            .any(|line| line.starts_with(&format!("  {dir}  default"))),
         "{listed}"
     );
 
@@ -158,7 +158,7 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(
         after_list
             .lines()
-            .any(|line| line.starts_with(&format!("{dir}  default"))),
+            .any(|line| line.starts_with(&format!("  {dir}  default"))),
         "{after_list}"
     );
     let after_status = said(&lune(&owned.host, &feat, &["flow", "status"]));
@@ -3739,6 +3739,115 @@ fn hold_stops_before_land_and_advance_lands_in_one_flow() {
         final_ship_log.contains("Held before land · waiting for deploy")
             && final_ship_log.contains("Landed"),
         "{final_ship_log}"
+    );
+}
+
+#[test]
+fn a_flow_goes_by_its_worktree_then_its_issue_then_its_pull_request_across_a_restart() {
+    const ISSUE: &str = "https://github.com/owner/repo/issues/662";
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    fake_claude(owned.host.bin());
+    owned.host.gh.hang_issue_title(662);
+
+    said(&lune(&owned.host, &main, &["start", "issue-662"]));
+    let shipping = clone.join("issue-662");
+    let prompt = format!("Tackle {ISSUE}\n\nKeep it small.");
+    let started = said(&lune(
+        &owned.host,
+        &shipping,
+        &["flow", "start", "--harness", "claude", "--prompt", &prompt],
+    ));
+    assert!(started.contains("title: issue-662\n"), "{started}");
+    said(&lune(&owned.host, &main, &["start", "typed"]));
+    let typed = clone.join("typed");
+    let started = said(&lune(
+        &owned.host,
+        &typed,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "\n  Cache proofs   between runs\nand measure it",
+        ],
+    ));
+    assert!(
+        started.contains("title: Cache proofs between runs\n"),
+        "{started}"
+    );
+
+    let goes_by = |host: &Host, title: &str| {
+        eventually_showing(&format!("the flow goes by {title:?}"), || {
+            let stands = said(&lune(host, &shipping, &["flow", "status"]));
+            let found = stands.contains(&format!("title: {title}\n"));
+            found.then_some(()).ok_or(stands)
+        });
+    };
+    eventually("gh is asked for the issue's title", || {
+        (owned.host.gh.issue_titles_asked() == [ISSUE]).then_some(())
+    });
+    owned
+        .host
+        .gh
+        .answer_issue_title(662, "Cache the proofs of a run");
+    goes_by(&owned.host, "Cache the proofs of a run");
+
+    fs::write(shipping.join("cache.txt"), "cache\n").unwrap();
+    git(&shipping, &["add", "cache.txt"]);
+    git(&shipping, &["commit", "-q", "-m", "cache"]);
+    let head = head_oid(&shipping);
+    let pull = |title: &str| {
+        json!({
+            "state": "OPEN",
+            "isDraft": true,
+            "url": "https://github.com/owner/repo/pull/700",
+            "title": title,
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "statusCheckRollup": [
+                { "__typename": "StatusContext", "context": "ci", "state": "PENDING" }
+            ]
+        })
+    };
+    git(&shipping, &["push", "-q", "-u", "origin", "issue-662"]);
+    owned.host.gh.hang("issue-662");
+    owned.stop_daemon();
+    owned.start_daemon();
+    goes_by(&owned.host, "Cache the proofs of a run");
+    owned.host.gh.open("issue-662", &pull("Cache proofs"));
+    owned.host.gh.answer("issue-662");
+    goes_by(&owned.host, "Cache proofs");
+    owned
+        .host
+        .gh
+        .open("issue-662", &pull("Cache proofs between two runs"));
+    goes_by(&owned.host, "Cache proofs between two runs");
+
+    owned.host.gh.fail("issue-662");
+    owned.stop_daemon();
+    owned.start_daemon();
+    goes_by(&owned.host, "Cache proofs between two runs");
+    let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
+    let mut lines = listed.lines();
+    assert!(
+        lines.any(|line| line == "Cache proofs between two runs"),
+        "{listed}"
+    );
+    let state = lines.next().unwrap_or_default();
+    assert!(
+        state.contains(&shipping.display().to_string()),
+        "the folder stands under the title: {listed}"
+    );
+    assert_eq!(
+        owned.host.gh.issue_titles_asked(),
+        [ISSUE],
+        "a title once read is not read again"
     );
 }
 

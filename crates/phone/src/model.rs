@@ -411,6 +411,7 @@ pub struct Flow {
     pub harness: Option<Harness>,
     pub harness_next: Option<Harness>,
     pub flow_name: String,
+    pub title: Option<String>,
     pub progress: String,
     pub active_view: Option<u64>,
     pub since: Option<SystemTime>,
@@ -648,6 +649,7 @@ pub struct Agent {
     pub session_cost_micro_usd: Option<u64>,
     pub terminal: Option<Arc<TerminalKey>>,
     pub name: String,
+    pub flow_title: Option<String>,
     pub placed: Option<Placed>,
     pub status: Status,
     pub mark: Mark,
@@ -1063,7 +1065,11 @@ fn flow_terminal(worktree: &Worktree, flow: &Flow) -> Option<FlowTerminal> {
     let (view, key) = active.or(fallback)?;
     Some(FlowTerminal {
         key: key.clone(),
-        title: view.title_or(&worktree.name).to_owned(),
+        title: flow
+            .title
+            .as_deref()
+            .unwrap_or_else(|| view.title_or(&worktree.name))
+            .to_owned(),
     })
 }
 
@@ -1498,6 +1504,11 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
             .harness_next
             .and_then(|next| lune_domain::agent::Harness::said(Some(next)).ok())
             .map(Into::into),
+        title: said
+            .title
+            .as_deref()
+            .and_then(lune_domain::flows::FlowTitle::folded)
+            .map(|title| title.to_string()),
         flow_name: flow_name.as_str().to_owned(),
         progress: if said.badge.starts_with(&step.to_string()) {
             said.badge.clone()
@@ -1633,6 +1644,15 @@ struct Placement<'a> {
     project: &'a ProjectTag,
     worktree: u64,
     worktree_name: &'a str,
+    flow_title: Option<&'a str>,
+}
+
+fn flow_title_of<'a>(worktree: &'a Worktree, view: &View) -> Option<&'a str> {
+    let WorktreeFlow::Active { flow } = &worktree.flow else {
+        return None;
+    };
+    let runs_the_flow = flow.active_view == Some(view.id) || view.ship_log == Some(true);
+    flow.title.as_deref().filter(|_| runs_the_flow)
 }
 
 impl Placement<'_> {
@@ -1695,6 +1715,7 @@ impl<'a> Placements<'a> {
                     project: &main.project,
                     worktree: main.worktree,
                     worktree_name: main.worktree_name.as_str(),
+                    flow_title: None,
                 },
             );
         }
@@ -1707,6 +1728,7 @@ impl<'a> Placements<'a> {
                             project: &project.tag,
                             worktree: orchestrator.worktree,
                             worktree_name: orchestrator.worktree_name.as_str(),
+                            flow_title: None,
                         },
                     );
                 }
@@ -1718,6 +1740,7 @@ impl<'a> Placements<'a> {
                                 project: &project.tag,
                                 worktree: worktree.id,
                                 worktree_name: worktree.name.as_str(),
+                                flow_title: flow_title_of(worktree, view),
                             },
                         );
                     }
@@ -1728,12 +1751,9 @@ impl<'a> Placements<'a> {
         Placements { machine, by_spot }
     }
 
-    fn get(&self, terminal: &TerminalKey) -> Option<Placed> {
+    fn get(&self, terminal: &TerminalKey) -> Option<Placement<'_>> {
         assert_eq!(terminal.machine_name(), self.machine);
-        self.by_spot
-            .get(&terminal.spot())
-            .copied()
-            .map(Placement::to_placed)
+        self.by_spot.get(&terminal.spot()).copied()
     }
 }
 
@@ -1768,7 +1788,10 @@ fn agent_of(
         session_cost_micro_usd: usage.as_ref().and_then(AgentUsage::session_cost_micro_usd),
         terminal,
         name: name_of(agent),
-        placed,
+        flow_title: placed
+            .and_then(|placed| placed.flow_title)
+            .map(str::to_owned),
+        placed: placed.map(Placement::to_placed),
         status: status_of(agent),
         mark: noted.stamp.mark,
         since: noted.stamp.since,
@@ -1955,6 +1978,7 @@ mod tests {
     fn paused(worktree: u64) -> api::FlowSummary {
         api::FlowSummary {
             worktree,
+            title: None,
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Unattended.into(),
             harness: api::Harness::ClaudeCode.into(),
@@ -2354,6 +2378,58 @@ mod tests {
             let target = entry.terminal.as_ref().unwrap();
             assert_eq!(target.key, TerminalKey::of("nixos", &key(11)).unwrap());
             assert_eq!(target.title, "Ship log");
+        }
+    }
+
+    #[test]
+    fn a_flow_s_title_leads_its_row_its_terminal_and_its_agent_in_the_inbox() {
+        let mut log = on(11, None);
+        log.ship_log = Some(true);
+        let mut tree = worktree_with(5, "issue-662", 7);
+        tree.terminals.push(log);
+        let titled = |title: Option<&str>| {
+            let mut tree = tree.clone();
+            tree.flow = Some(api::FlowSummary {
+                title: title.map(str::to_owned),
+                active_view: None,
+                status: Some(api::flow_summary::Status::Running(())),
+                controls: Vec::new(),
+                ..paused(5)
+            });
+            let host = api::Host {
+                projects: Some(kept(vec![clone_of(vec![tree])])),
+                agents: vec![
+                    agent(1, api::Status::Waiting, 100, Some(11)),
+                    agent(2, api::Status::Waiting, 90, Some(7)),
+                ],
+                ..api::Host::default()
+            };
+            told("nixos", &host)
+        };
+
+        let model = titled(Some("Cache proofs\u{1b}[2J\nbetween   runs"));
+        let shown = "Cache proofs[2J between runs";
+        let entry = &model.flows[0];
+        assert_eq!(entry.flow.title.as_deref(), Some(shown));
+        assert_eq!(entry.worktree_name, "issue-662");
+        assert_eq!(entry.terminal.as_ref().unwrap().title, shown);
+        let flow_title_of = |model: &Model, pid: u32| {
+            let mut inbox = model.inbox.iter();
+            let row = inbox.find(|row| row.pid == pid).expect("the agent's row");
+            assert_eq!(row.placed.as_ref().unwrap().worktree_name, "issue-662");
+            row.flow_title.clone()
+        };
+        assert_eq!(flow_title_of(&model, 1).as_deref(), Some(shown));
+        assert_eq!(
+            flow_title_of(&model, 2),
+            None,
+            "an agent of yours beside the flow keeps its own name"
+        );
+
+        for untitled in [None, Some(" \n\t ")] {
+            let model = titled(untitled);
+            assert_eq!(model.flows[0].flow.title, None);
+            assert_eq!(flow_title_of(&model, 1), None);
         }
     }
 
@@ -3288,6 +3364,7 @@ mod tests {
     #[test]
     fn a_flow_without_a_valid_status_is_rejected_and_marked_unread() {
         let summary = |status: Option<api::flow_summary::Status>| api::FlowSummary {
+            title: None,
             worktree: 5,
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Interactive.into(),

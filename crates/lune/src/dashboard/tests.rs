@@ -2034,6 +2034,127 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     assert!(!flow_line.ends_with("  queue"), "{flow_line}");
 }
 
+fn running_flow(name: &str, worktree: &str) -> FlowLine {
+    FlowLine {
+        harness: Some(Harness::ClaudeCode),
+        harness_next: None,
+        name: name.to_owned(),
+        place: place("lune", worktree),
+        step: StepAt::of(2, 3).unwrap(),
+        stage: "review".to_owned(),
+        badge: "2/3 review".to_owned(),
+        status: FlowStatus::Running,
+        detail: None,
+        awaiting_idle: None,
+        limit_resets_at: None,
+        since: Some(wall() - Duration::from_mins(41)),
+        jump: wt_jump(Machine::Local, 1),
+    }
+}
+
+#[test]
+fn a_flow_row_leads_with_its_title_and_keeps_its_worktree_and_step_however_long_it_is() {
+    let title = "Show what each ship flow is doing";
+    let long = "Lead ship flow rows with what they are doing ".repeat(5);
+    let wide = "修复会话标题在窄终端里的显示问题".repeat(4);
+    let flows = vec![
+        running_flow(title, "issue-1602"),
+        running_flow("issue-9", "issue-9"),
+        running_flow(&long, "issue-10"),
+        running_flow(&wide, "issue-11"),
+    ];
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(Vec::new(), flows, Vec::new())));
+    for width in [70u16, 80, 120, 200] {
+        let lines = screen(&mut pane, width, 40);
+        let text = lines.join("\n");
+        let row = |part: &str| {
+            let found = lines.iter().find(|line| line.contains(part));
+            found.unwrap_or_else(|| panic!("no row with {part:?} at {width}:\n{text}"))
+        };
+        for worktree in ["lune/issue-1602", "lune/issue-10", "lune/issue-11"] {
+            let line = row(worktree);
+            assert!(line.contains("2/3 review"), "{width}: {line}");
+            assert!(line.contains("41m"), "{width}: {line}");
+        }
+        let first = row("lune/issue-1602");
+        let leads = first.find("Show what each").expect("the title leads");
+        assert!(leads < first.find("lune/issue-1602").unwrap(), "{first}");
+        assert!(row("lune/issue-10").contains("Lead ship flow"), "{text}");
+        assert!(row("lune/issue-11").contains("修"), "{text}");
+        let once = row("issue-9");
+        assert_eq!(once.matches("issue-9").count(), 1, "{once}");
+        assert!(once.contains("lune"), "{once}");
+    }
+    let text = screen(&mut pane, 200, 40).join("\n");
+    assert!(text.contains(title), "{text}");
+}
+
+#[test]
+fn a_flow_row_sheds_its_tracker_then_its_age_before_its_title_loses_too_much() {
+    let title = "Lead ship flow rows with what they are doing, not the worktree name";
+    let flows = vec![running_flow(title, "cache-proofs")];
+    let board = Arc::new(board_single(Vec::new(), flows, Vec::new()));
+    let row_at = |width: u16| {
+        let mut pane = DashboardPane::default();
+        pane.show(Arc::clone(&board));
+        let lines = screen(&mut pane, width, 40);
+        let mut found = lines.into_iter().filter(|line| line.contains("lune/cache"));
+        found.next().expect("the flow's row")
+    };
+    let stage = "2/3 review";
+    for (width, tracker, age) in [(80, true, true), (64, false, true), (58, false, false)] {
+        let row = row_at(width);
+        assert!(row.contains("Lead ship flow rows wit"), "{width}: {row}");
+        assert!(row.contains("lune/cache-proofs"), "{width}: {row}");
+        assert!(row.contains(stage), "{width}: {row}");
+        assert_eq!(row.contains('▸'), tracker, "{width}: {row}");
+        assert_eq!(row.contains("41m"), age, "{width}: {row}");
+    }
+}
+
+#[test]
+fn a_folded_flows_heading_says_the_step_of_more_than_one_long_titled_flow() {
+    let agents = [("one", 4), ("two", 5)];
+    let agents =
+        agents.map(|(name, view)| simple_agent(name, State::Working, view, Cost::Unreported));
+    let flows = vec![
+        running_flow("Fix lost file events and held pipes on macOS", "issue-1601"),
+        running_flow("Lead ship flow rows with what they are doing", "issue-1602"),
+    ];
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(agents.into(), flows, Vec::new())));
+    let lines = screen(&mut pane, 80, 9);
+    let heading = lines.iter().find(|line| line.contains("Flows 2"));
+    let heading = heading.expect("the Flows heading");
+    for shown in ["Fix lost file events", "Lead ship flow rows"] {
+        assert!(heading.contains(shown), "{heading}");
+    }
+    assert_eq!(heading.matches("… 2/3").count(), 2, "{heading}");
+}
+
+#[test]
+fn a_flow_that_needs_you_leads_with_its_title_and_says_why_however_long_it_is() {
+    let mut flow = running_flow(&"Lead with the title ".repeat(8), "issue-1602");
+    flow.status = FlowStatus::Paused {
+        reason: PauseReason::StepFailed,
+        taken_over: false,
+        notice_dismissed: false,
+    };
+    flow.detail = Some("the step failed".to_owned());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board_single(Vec::new(), vec![flow], Vec::new())));
+    for width in [80u16, 120, 200] {
+        let lines = screen(&mut pane, width, 30);
+        let line = lines
+            .iter()
+            .find(|line| line.contains("lune/issue-1602"))
+            .unwrap_or_else(|| panic!("no row at {width}:\n{}", lines.join("\n")));
+        assert!(line.contains("Lead with the title"), "{width}: {line}");
+        assert!(line.contains("review"), "{width}: {line}");
+    }
+}
+
 #[test]
 fn dashboard_flow_row_shows_pending_harness_switch() {
     let flow = FlowLine {

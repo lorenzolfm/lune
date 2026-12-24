@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use lune_domain::agent::{Effort, FlowHarness, Harness, LaunchOptions, PermissionMode};
-use lune_domain::flows::FlowMode;
+use lune_domain::flows::{FlowMode, TACKLE};
 use lune_domain::projects::{Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
 use luned::journal::{self, Kind, Noted};
@@ -461,8 +461,6 @@ pub const UNFINISHED: u8 = 4;
 pub const ELSEWHERE: &str = "no lune is on this terminal";
 
 const ASKING: Duration = Duration::from_secs(30);
-
-const TACKLE: &str = "Tackle";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum What {

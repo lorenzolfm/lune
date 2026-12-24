@@ -5,6 +5,40 @@ use lune_protocol::said::Said;
 
 use crate::notices::Level;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Words {
+    name: Option<String>,
+    what: Said,
+}
+
+impl Words {
+    #[must_use]
+    pub fn plain(what: String) -> Option<Words> {
+        Some(Words {
+            name: None,
+            what: Said::new(what)?,
+        })
+    }
+
+    #[must_use]
+    pub fn named(name: &str, what: String) -> Option<Words> {
+        assert!(!name.is_empty(), "words are said of something with a name");
+        Some(Words {
+            name: Some(name.to_owned()),
+            what: Said::new(what)?,
+        })
+    }
+
+    fn whole(&self) -> Said {
+        match &self.name {
+            None => self.what.clone(),
+            Some(name) => {
+                Said::new(format!("{name} {}", self.what)).expect("named words say something")
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Told<T> {
     said: HashMap<T, (Level, Said)>,
@@ -21,19 +55,19 @@ impl<T> Default for Told<T> {
 impl<T: Hash + Eq> Told<T> {
     pub fn tell(
         &mut self,
-        standing: impl IntoIterator<Item = (T, Level, Said)>,
+        standing: impl IntoIterator<Item = (T, Level, Words)>,
         unseen: impl Fn(&T) -> bool,
     ) -> Vec<(Level, Said)> {
         let mut was = std::mem::take(&mut self.said);
         let mut news = Vec::new();
-        for (topic, level, text) in standing {
+        for (topic, level, words) in standing {
             let same = was
                 .remove(&topic)
-                .is_some_and(|(was_level, was_text)| was_level == level && was_text == text);
+                .is_some_and(|(was_level, was_what)| was_level == level && was_what == words.what);
             if !same {
-                news.push((level, text.clone()));
+                news.push((level, words.whole()));
             }
-            let twice = self.said.insert(topic, (level, text));
+            let twice = self.said.insert(topic, (level, words.what));
             assert!(twice.is_none(), "a topic is told once a turn");
         }
         for (topic, kept) in was {
@@ -59,9 +93,9 @@ impl<T: Hash + Eq> Told<T> {
 mod tests {
     use super::*;
 
-    fn says(topic: u8, level: Level, text: &str) -> (u8, Level, Said) {
-        let text = Said::new(text.to_owned()).expect("a test says something");
-        (topic, level, text)
+    fn says(topic: u8, level: Level, text: &str) -> (u8, Level, Words) {
+        let words = Words::plain(text.to_owned()).expect("a test says something");
+        (topic, level, words)
     }
 
     const NOTHING: [(Level, &str); 0] = [];
@@ -95,6 +129,24 @@ mod tests {
         assert_eq!(texts(&worded), [(Level::Warn, "farther")]);
         let levelled = told.tell([says(1, Level::Error, "farther")], seen);
         assert_eq!(texts(&levelled), [(Level::Error, "farther")]);
+    }
+
+    #[test]
+    fn a_new_name_tells_nothing_again_and_leads_the_next_news() {
+        let mut told = Told::default();
+        let named = |name: &str, what: &str| {
+            let words = Words::named(name, what.to_owned()).expect("a test says something");
+            (1, Level::Warn, words)
+        };
+        let first = told.tell([named("issue-7", "paused")], seen);
+        assert_eq!(texts(&first), [(Level::Warn, "issue-7 paused")]);
+        assert_eq!(
+            texts(&told.tell([named("Cache proofs", "paused")], seen)),
+            NOTHING
+        );
+        let next = told.tell([named("Cache proofs", "held")], seen);
+        assert_eq!(texts(&next), [(Level::Warn, "Cache proofs held")]);
+        assert_eq!(Words::named("issue-7", String::new()), None);
     }
 
     #[test]

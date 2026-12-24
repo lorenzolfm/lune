@@ -288,7 +288,7 @@ private struct FlowRow: View {
             if entry.flow.hasMenuActions {
                 FlowControlMenu(
                     flow: entry.flow,
-                    label: "Flow actions for \(entry.worktreeName)",
+                    label: "Flow actions for \(entry.headline)",
                     disabled: actionsDisabled,
                     perform: perform,
                     onEditHold: onEditHold,
@@ -321,7 +321,7 @@ private struct FlowRow: View {
         let flow = entry.flow
         return VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
-                Label(entry.worktreeName, systemImage: "arrow.triangle.branch")
+                Label(entry.headline, systemImage: "arrow.triangle.branch")
                     .font(Palette.Typography.rowTitle)
             } trailing: {
                 if busy {
@@ -366,7 +366,7 @@ private struct FlowRow: View {
             if let waiting = flow.awaitingIdleText {
                 InlineBusyLabel(waiting, announces: false)
             }
-            Text("\(entry.project.name) · \(entry.machine)")
+            Text(entry.placeLine)
                 .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)
         }

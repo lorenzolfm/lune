@@ -29,7 +29,7 @@ pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
     ASK_BY_BYTES_MAX, ASK_WHY_BYTES_MAX, ASK_WHY_RAW_BYTES_MAX, AskOutcome, AskState, AskView,
-    Role, Terminal, TerminalViewId,
+    Role, SHIP_LOG_NAME, Terminal, TerminalViewId,
 };
 pub use view::{
     Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs, SplitAt,

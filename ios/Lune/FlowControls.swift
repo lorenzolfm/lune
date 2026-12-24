@@ -11,6 +11,14 @@ extension FlowEntry {
     var seat: WorktreeSeat {
         WorktreeSeat(machine: machine, worktree: worktree)
     }
+
+    var headline: String { flow.title ?? worktreeName }
+
+    var placeLine: String {
+        headline == worktreeName
+            ? "\(project.name) · \(machine)"
+            : "\(project.name) · \(worktreeName) · \(machine)"
+    }
 }
 
 struct HarnessOption: Equatable {

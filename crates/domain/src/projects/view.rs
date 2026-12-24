@@ -19,7 +19,7 @@ const _: () = assert!(ASK_BY_BYTES_MAX >= 16);
 const _: () = assert!(ASK_WHY_BYTES_MAX >= 32);
 const _: () = assert!(ASK_WHY_RAW_BYTES_MAX >= ASK_WHY_BYTES_MAX);
 
-const SHIP_LOG_NAME: &str = "Ship log";
+pub const SHIP_LOG_NAME: &str = "Ship log";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TerminalViewId(ViewId);

@@ -2601,6 +2601,7 @@ mod tests {
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
             closes: crate::github::Closes::default(),
             statuses_pending: false,
+            title: None,
         }
     }
 

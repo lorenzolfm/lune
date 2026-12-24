@@ -16,6 +16,7 @@ struct FlowHoldTests {
             harness: .claudeCode,
             harnessNext: nil,
             flowName: "pr",
+            title: nil,
             progress: "1/3",
             activeView: nil,
             since: nil,

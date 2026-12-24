@@ -127,6 +127,17 @@ pub struct FlowLine {
     pub jump: Jump,
 }
 
+impl FlowLine {
+    #[must_use]
+    pub fn placed(&self) -> String {
+        if self.name == self.place.worktree {
+            self.place.project.clone()
+        } else {
+            self.place.named()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
     pub pending: u32,
@@ -671,7 +682,7 @@ fn flow_line(
     FlowLine {
         harness: flow.harness,
         harness_next: flow.harness_next,
-        name: sanitize_inline(flow.flow_name.as_ref()),
+        name: sanitize_inline(flow.title_or(worktree.name.as_str())),
         place: place(project, worktree),
         step: flow.step,
         stage: sanitize_inline(flow.stage_label.as_ref()),
@@ -870,6 +881,17 @@ pub(super) enum QuietFlowStatus {
     Held,
     Paused,
     Done,
+}
+
+impl QuietFlowStatus {
+    pub(super) const fn word(self) -> Option<&'static str> {
+        match self {
+            QuietFlowStatus::Queued => Some("queued"),
+            QuietFlowStatus::Held => Some("held"),
+            QuietFlowStatus::Waiting => Some("waiting"),
+            QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1075,7 +1097,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: format!(
                                 "paused at {} {}: {wide_reason}{wait}",
                                 flow.step, flow.stage
@@ -1096,7 +1118,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: wide,
                             why_narrow: format!("waiting {} {}", flow.step, flow.stage),
                             since: flow.since,
@@ -1114,7 +1136,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: wide,
                             why_narrow: "held".to_owned(),
                             since: flow.since,
@@ -1126,7 +1148,7 @@ impl<'a> BoardView<'a> {
                         needs.push(NeedsItem {
                             kind: NeedsKind::Flow(flow),
                             name: flow.name.as_str(),
-                            place: flow.place.named(),
+                            place: flow.placed(),
                             why_wide: format!("confirm merge at {} {}", flow.step, flow.stage),
                             why_narrow: format!("confirm merge {} {}", flow.step, flow.stage),
                             since: flow.since,

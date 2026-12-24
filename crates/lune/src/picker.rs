@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::agent::FlowHarness;
-use lune_domain::flows::{self, FlowMode, FlowSpec, ReviewSkills, ShipReviewSkills, SkillName};
+use lune_domain::flows::{
+    self, FlowMode, FlowSpec, FlowTitle, ReviewSkills, ShipReviewSkills, SkillName,
+};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
@@ -219,6 +221,7 @@ pub struct Worktree {
     pub named: sidebar::Named<Said>,
     pub folder: projects::Dir,
     pub used: Option<Used>,
+    pub flow_title: Option<FlowTitle>,
     pub terminals: Vec<TerminalKey>,
 }
 
@@ -5708,10 +5711,13 @@ impl Picker {
                 for worktree in housed.worktrees() {
                     let name = label::Named::placed(project, worktree.named.name());
                     let folder = sidebar::short_cwd(worktree.folder.as_str());
-                    let also = match worktree.named.apart() {
-                        Some(branch) => vec![branch.as_str().to_owned(), folder],
-                        None => vec![folder],
-                    };
+                    let branch = worktree
+                        .named
+                        .apart()
+                        .map(|branch| branch.as_str().to_owned());
+                    let title = worktree.flow_title.as_ref().map(FlowTitle::to_string);
+                    let also: Vec<String> =
+                        branch.into_iter().chain(title).chain([folder]).collect();
                     let key = Key::Worktree {
                         on: on.clone(),
                         place: housed.place(worktree.id),
@@ -8265,6 +8271,7 @@ mod tests {
             named: sidebar::Named::of(non_empty(name), None),
             folder: projects::Dir::parse(&format!("/home/you/{name}")).unwrap(),
             used: used.map(|at| Used::read(at * 1_000).unwrap()),
+            flow_title: None,
             terminals: terminals.iter().map(|id| terminal_key(*id)).collect(),
         }
     }
@@ -9638,6 +9645,16 @@ mod tests {
             "{:?}",
             rows(&picker)
         );
+    }
+
+    #[test]
+    fn a_worktree_is_found_by_the_title_of_its_flow_and_keeps_its_name() {
+        let mut listing = works();
+        let shipping = &mut worktrees_mut(&mut listing.shelves[0].projects[0])[2];
+        shipping.flow_title = FlowTitle::folded("Cache proofs between runs");
+        let mut picker = opened(listing);
+        typed(&mut picker, "proofs");
+        assert_eq!(rows(&picker)[0], "lune › docs");
     }
 
     #[test]
@@ -13925,6 +13942,7 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let mut wt_row = fix_worktree_row();
         wt_row.flow = Some(Box::new(lune_domain::rows::FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
