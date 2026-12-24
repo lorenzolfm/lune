@@ -95,21 +95,17 @@ fn tagging_a_terminal_is_unimplemented() {
     run(async {
         let server = Server::start().await;
         let mut mux = server.client().await;
-        let key = new_terminal(&mut mux, shell(), b"before", size(40, 10)).await;
-        let tagged = api::TagTerminalRequest {
-            terminal: Some(key),
-            tag: b"after".to_vec(),
-        };
-        #[expect(deprecated, reason = "tests the deprecated TagTerminal RPC")]
-        let refusal = mux.tag_terminal(tagged).await.unwrap_err();
+        #[expect(deprecated, reason = "tests the retired TagTerminal RPC")]
+        let refusal = mux
+            .tag_terminal(api::TagTerminalRequest {})
+            .await
+            .unwrap_err();
         assert_eq!(refusal.code(), Code::Unimplemented);
         assert!(
             refusal.message().contains("NewTerminal"),
             "unexpected message: {}",
             refusal.message()
         );
-        let listing = listed(&mut mux).await;
-        assert_eq!(terminal(&listing, &key).unwrap().tag, b"before");
     });
 }
 

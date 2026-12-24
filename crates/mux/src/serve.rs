@@ -169,7 +169,7 @@ impl mux_server::Mux for Service {
         _: Request<api::TagTerminalRequest>,
     ) -> Answer<api::TagTerminalResponse> {
         Err(Status::unimplemented(
-            "TagTerminal is deprecated; set tag in NewTerminal instead",
+            "TagTerminal is retired; set the tag in NewTerminal instead",
         ))
     }
 
