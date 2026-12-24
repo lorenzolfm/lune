@@ -674,6 +674,29 @@ mod populated {
                 file_index_target < files_count,
                 "target file index stays within files_count"
             );
+            self.jump_to_header(patch, comments, file_index_target, body);
+        }
+
+        pub(super) fn jump_to_path(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentCache,
+            selected: &str,
+            body: Rect,
+        ) {
+            let shown = patch.files.iter().position(|file| file.path() == selected);
+            if let Some(file_index) = shown {
+                self.jump_to_header(patch, comments, file_index, body);
+            }
+        }
+
+        fn jump_to_header(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentCache,
+            file_index_target: usize,
+            body: Rect,
+        ) {
             self.cursor = self
                 .entries
                 .iter()
@@ -687,35 +710,6 @@ mod populated {
             self.scroll = self.scroll.min(self.cursor);
             self.selection_anchor = None;
             self.keep_visible(patch, comments, body);
-        }
-
-        pub(super) fn jump_to_path(
-            &mut self,
-            patch: &Patch,
-            comments: &CommentCache,
-            target_path: &str,
-            body: Rect,
-        ) -> bool {
-            let Some(file_index_target) = patch
-                .files
-                .iter()
-                .position(|file| file.path().as_str() == target_path)
-            else {
-                return false;
-            };
-            let Some(header_row) = self.entries.iter().position(|entry| {
-                matches!(
-                    entry,
-                    PanelRow::File(FileRow::FileHeader { file_index }) if *file_index == file_index_target
-                )
-            }) else {
-                return false;
-            };
-            self.cursor = header_row;
-            self.scroll = self.scroll.min(self.cursor);
-            self.selection_anchor = None;
-            self.keep_visible(patch, comments, body);
-            true
         }
 
         pub(super) fn click_at(
@@ -1018,6 +1012,30 @@ enum PanelState {
     Loaded(LoadedState),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffStep {
+    NextFile,
+    PreviousFile,
+    PageDown,
+    PageUp,
+    HalfPageDown,
+    HalfPageUp,
+}
+
+impl DiffStep {
+    const fn of(key: PaneKey) -> Option<DiffStep> {
+        match key {
+            PaneKey::Shortcut('n') => Some(DiffStep::NextFile),
+            PaneKey::Shortcut('N') => Some(DiffStep::PreviousFile),
+            PaneKey::Bare(KeyCode::PageDown) => Some(DiffStep::PageDown),
+            PaneKey::Bare(KeyCode::PageUp) => Some(DiffStep::PageUp),
+            PaneKey::Ctrl('d') => Some(DiffStep::HalfPageDown),
+            PaneKey::Ctrl('u') => Some(DiffStep::HalfPageUp),
+            PaneKey::Shortcut(_) | PaneKey::Ctrl(_) | PaneKey::Bare(_) | PaneKey::Other => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DiffPanel {
     label: Said,
@@ -1155,24 +1173,16 @@ impl DiffPanel {
         if self.editor.is_some() {
             return self.modal_key(key, has_capacity, shortcuts);
         }
-        if self.source_control.is_open() {
-            let pane_key = PaneKey::of(key, shortcuts);
-            if !self.source_control.has_modal() && self.handle_drawer_diff_nav(pane_key) {
-                return DiffPanelAction::None;
-            }
-            let before = self.source_control.selected_path().map(str::to_owned);
-            let action = self.source_control.key(key, shortcuts);
-            if self.source_control.is_open() && !self.source_control.has_modal() {
-                let after = self.source_control.selected_path().map(str::to_owned);
-                if after != before
-                    && let Some(path) = after.as_deref()
-                {
-                    self.jump_to_path(path);
-                }
-            }
-            return action.into();
-        }
         let pane_key = PaneKey::of(key, shortcuts);
+        if !self.source_control.has_modal()
+            && let Some(step) = DiffStep::of(pane_key)
+        {
+            self.step(step);
+            return DiffPanelAction::None;
+        }
+        if self.source_control.is_open() {
+            return self.drawer_key(key, shortcuts);
+        }
         if pane_key == PaneKey::Shortcut('s') && key.kind == KeyEventKind::Press {
             return self.source_control.open().into();
         }
@@ -1200,12 +1210,6 @@ impl DiffPanel {
             return self.send_comments();
         }
         let body = self.content_body();
-        let page_rows = usize::from(body.height).max(1);
-        let half_rows = page_rows.div_ceil(2);
-        let page = isize::try_from(page_rows).expect("u16 body height fits in isize");
-        let half = isize::try_from(half_rows).expect("u16 half height fits in isize");
-        assert!(half >= 1, "half-page jump moves at least one row");
-        assert!(half <= page, "half-page jump never exceeds full page");
         if !matches!(
             self.state,
             PanelState::Loaded(LoadedState {
@@ -1244,48 +1248,6 @@ impl DiffPanel {
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.toggle_fold_at_cursor(patch, comments, body);
-            }
-            PaneKey::Shortcut('n') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.jump_file(patch, comments, true, body);
-            }
-            PaneKey::Shortcut('N') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.jump_file(patch, comments, false, body);
-            }
-            PaneKey::Bare(KeyCode::PageDown) => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, page, body);
-            }
-            PaneKey::Bare(KeyCode::PageUp) => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, -page, body);
-            }
-            PaneKey::Ctrl('d') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, half, body);
-            }
-            PaneKey::Ctrl('u') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, -half, body);
             }
             PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
                 let comments = self
@@ -1620,56 +1582,41 @@ impl DiffPanel {
         split_stale_banner(body, stale).1
     }
 
-    fn handle_drawer_diff_nav(&mut self, pane_key: PaneKey) -> bool {
-        if !matches!(
-            pane_key,
-            PaneKey::Ctrl('d' | 'u')
-                | PaneKey::Bare(KeyCode::PageDown | KeyCode::PageUp)
-                | PaneKey::Shortcut('n' | 'N')
-        ) {
-            return false;
+    fn drawer_key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> DiffPanelAction {
+        let before = self.source_control.selected_path().map(str::to_owned);
+        let action = self.source_control.key(key, shortcuts);
+        let after = self.source_control.selected_path().map(str::to_owned);
+        if after != before
+            && let Some(selected) = after
+        {
+            self.with_rows(|rows, patch, comments, body| {
+                rows.jump_to_path(patch, comments, &selected, body);
+            });
         }
-        let body = self.content_body();
-        let page_rows = usize::from(body.height).max(1);
-        let half_rows = page_rows.div_ceil(2);
-        let page = isize::try_from(page_rows).expect("u16 body height fits in isize");
-        let half = isize::try_from(half_rows).expect("u16 half height fits in isize");
-        assert!(half >= 1, "half-page jump moves at least one row");
-        assert!(half <= page, "half-page jump never exceeds full page");
-        if !matches!(
-            self.state,
-            PanelState::Loaded(LoadedState {
-                content: LoadedContent::Populated(_),
-                ..
-            })
-        ) {
-            return true;
-        }
-        self.ensure_comment_cache(usize::from(body.width));
-        let PanelState::Loaded(loaded) = &mut self.state else {
-            return true;
-        };
-        let LoadedContent::Populated(rows) = &mut loaded.content else {
-            return true;
-        };
-        let patch = loaded.diff.patch();
-        let comments = self
-            .comment_cache
-            .as_ref()
-            .expect("comment cache initialized");
-        match pane_key {
-            PaneKey::Shortcut('n') => rows.jump_file(patch, comments, true, body),
-            PaneKey::Shortcut('N') => rows.jump_file(patch, comments, false, body),
-            PaneKey::Bare(KeyCode::PageDown) => rows.move_by(patch, comments, page, body),
-            PaneKey::Bare(KeyCode::PageUp) => rows.move_by(patch, comments, -page, body),
-            PaneKey::Ctrl('d') => rows.move_by(patch, comments, half, body),
-            PaneKey::Ctrl('u') => rows.move_by(patch, comments, -half, body),
-            _ => unreachable!("drawer diff navigation key already matched"),
-        }
-        true
+        action.into()
     }
 
-    fn jump_to_path(&mut self, path: &str) {
+    fn step(&mut self, step: DiffStep) {
+        self.with_rows(|rows, patch, comments, body| {
+            let page_rows = usize::from(body.height).max(1);
+            let half_rows = page_rows.div_ceil(2);
+            let page = isize::try_from(page_rows).expect("u16 body height fits in isize");
+            let half = isize::try_from(half_rows).expect("u16 half height fits in isize");
+            assert!(half >= 1, "half-page jump moves at least one row");
+            assert!(half <= page, "half-page jump never exceeds full page");
+            match step {
+                DiffStep::NextFile => rows.jump_file(patch, comments, true, body),
+                DiffStep::PreviousFile => rows.jump_file(patch, comments, false, body),
+                DiffStep::PageDown => rows.move_by(patch, comments, page, body),
+                DiffStep::PageUp => rows.move_by(patch, comments, -page, body),
+                DiffStep::HalfPageDown => rows.move_by(patch, comments, half, body),
+                DiffStep::HalfPageUp => rows.move_by(patch, comments, -half, body),
+            }
+        });
+    }
+
+    fn with_rows(&mut self, act: impl FnOnce(&mut populated::Rows, &Patch, &CommentCache, Rect)) {
+        let body = self.content_body();
         if !matches!(
             self.state,
             PanelState::Loaded(LoadedState {
@@ -1679,19 +1626,16 @@ impl DiffPanel {
         ) {
             return;
         }
-        let body = self.content_body();
         self.ensure_comment_cache(usize::from(body.width));
-        let PanelState::Loaded(loaded) = &mut self.state else {
-            return;
-        };
-        let LoadedContent::Populated(rows) = &mut loaded.content else {
-            return;
-        };
-        let comments = self
-            .comment_cache
-            .as_ref()
-            .expect("comment cache initialized");
-        rows.jump_to_path(loaded.diff.patch(), comments, path, body);
+        if let PanelState::Loaded(loaded) = &mut self.state
+            && let LoadedContent::Populated(rows) = &mut loaded.content
+        {
+            let comments = self
+                .comment_cache
+                .as_ref()
+                .expect("comment cache initialized");
+            act(rows, loaded.diff.patch(), comments, body);
+        }
     }
 
     fn ensure_comment_cache(&mut self, body_width: usize) {
@@ -2644,9 +2588,12 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
         ),
         FooterMode::SourceControl => (
             &[
-                " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · r retry · s/Esc close",
+                " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · r retry · Esc close",
+                " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · s/Esc close",
                 " Enter stage · c commit · p push · P PR · r retry · s/Esc close",
+                " Enter stage · c commit · p push · P PR · s/Esc close",
                 " c commit · p push · P PR · r retry · Esc",
+                " c commit · p push · P PR · Esc",
                 " r retry · Esc",
                 " Esc close",
             ],
@@ -5778,8 +5725,14 @@ new mode 100755\n";
             panel.key(&key(KeyCode::Char('s'))),
             DiffPanelAction::SourceControl(SourceControlAsk::Status)
         );
-        let (_, drawer_wide) = render_lines(&mut panel, 110, 16);
-        assert!(drawer_wide[15].contains("r retry"), "{}", drawer_wide[15]);
+        let (_, drawer_wide) = render_lines(&mut panel, PANEL_WIDTH_MAX, 16);
+        for hint in ["a all", "U unstage all", "A amend", "r retry", "Esc close"] {
+            assert!(drawer_wide[15].contains(hint), "{}", drawer_wide[15]);
+        }
+        for (width, hint) in [(90, "A amend"), (56, "Enter stage"), (34, "c commit")] {
+            let (_, drawer) = render_lines(&mut panel, width, 16);
+            assert!(drawer[15].contains(hint), "{width}: {}", drawer[15]);
+        }
         let (_, drawer_medium) = render_lines(&mut panel, 50, 16);
         assert!(
             drawer_medium[15].contains("r retry"),
