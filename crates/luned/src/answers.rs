@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
@@ -26,10 +26,13 @@ const MOVED_LOOKS_MAX: u32 = 20;
 
 const MOVED_LOOK: Duration = Duration::from_millis(50);
 
+const PASTE_SHOWN_MAX: Duration = Duration::from_secs(3);
+
 const PASTE_SETTLE: Duration = Duration::from_millis(300);
 
 const _: () = assert!(
-    PASTE_SETTLE
+    PASTE_SHOWN_MAX
+        .saturating_add(PASTE_SETTLE)
         .saturating_add(MOVED_LOOK.saturating_mul(MOVED_LOOKS_MAX))
         .as_millis()
         < crate::client::ANSWER.waits().as_millis(),
@@ -179,7 +182,7 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
         (Asked::Text(text), Seen::Words) => {
             let pasted = pressed::Event::Paste(mux::Paste { text });
             press(key, shown, vec![pasted])?;
-            entered_after_paste(key, style)
+            entered_after_paste(key, shown, style)
         }
         (Asked::Choice { .. }, Seen::Words) => Err(Unanswered::Refused(
             "the screen shows no choices".to_owned(),
@@ -360,8 +363,8 @@ pub fn deliver_continue(
         match press(key, looked.shown, vec![pasted]) {
             Ok(()) => {
                 let sent = match style {
-                    Some(style) => entered_after_paste(key, style),
-                    None => enter_after_raw_paste(key),
+                    Some(style) => entered_after_paste(key, looked.shown, style),
+                    None => enter_after_raw_paste(key, looked.shown),
                 };
                 return sent.map_err(|err| ContinueSkip::Failed(err.to_string()));
             }
@@ -430,7 +433,7 @@ pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<
                     text: text.to_owned(),
                 });
                 match press(key, looked.shown, vec![pasted]) {
-                    Ok(()) => return enter_after_raw_paste(key),
+                    Ok(()) => return enter_after_raw_paste(key, looked.shown),
                     Err(Unanswered::Changed) => {
                         if attempt + 1 < DELIVER_TRIES_MAX {
                             thread::sleep(DELIVER_PAUSE);
@@ -500,8 +503,17 @@ pub fn dump_terminal(key: TerminalKey, dumped: mux::Dumped) -> Result<mux::DumpR
     Terminals.dumped(key, dumped)
 }
 
-fn enter_after_raw_paste(key: TerminalKey) -> Result<(), Unanswered> {
+fn paste_settled(key: TerminalKey, before: Shown) -> Result<(), Failure> {
+    let until = Instant::now() + PASTE_SHOWN_MAX;
+    while Terminals.looked(key)?.shown == before && Instant::now() < until {
+        thread::sleep(MOVED_LOOK);
+    }
     thread::sleep(PASTE_SETTLE);
+    Ok(())
+}
+
+fn enter_after_raw_paste(key: TerminalKey, before: Shown) -> Result<(), Unanswered> {
+    paste_settled(key, before)?;
     for _ in 0..MOVED_LOOKS_MAX {
         let looked = Terminals.looked(key)?;
         match Terminals.pressed(key, looked.shown, vec![named_key(Named::Enter)])? {
@@ -550,8 +562,12 @@ fn entered_at(
     Err(Unanswered::Refused(why))
 }
 
-fn entered_after_paste(key: TerminalKey, style: PromptStyle) -> Result<(), Unanswered> {
-    thread::sleep(PASTE_SETTLE);
+fn entered_after_paste(
+    key: TerminalKey,
+    before: Shown,
+    style: PromptStyle,
+) -> Result<(), Unanswered> {
+    paste_settled(key, before)?;
     for _ in 0..MOVED_LOOKS_MAX {
         let Looked { text, shown } = Terminals.looked(key)?;
         match Seen::of_style(&tail(&text, SCREEN_LINES_MAX), style) {
