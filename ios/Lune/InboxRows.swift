@@ -55,7 +55,7 @@ enum InboxTerminalDestination: Hashable {
             return .session(terminal)
         }
         if let terminal = agent.terminal {
-            return .terminal(TerminalPlace(terminal: terminal, title: agent.name))
+            return .terminal(TerminalPlace(terminal: terminal, title: agent.headline))
         }
         return nil
     }
@@ -261,7 +261,7 @@ struct AgentRow: View {
         VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
                 Label(
-                    agent.name,
+                    agent.headline,
                     systemImage: agent.waits
                         ? "bubble.left.and.exclamationmark.bubble.right" : "bubble.left"
                 )

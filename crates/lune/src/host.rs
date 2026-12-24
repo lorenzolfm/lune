@@ -16914,6 +16914,7 @@ fn flow_transition(
     flow: &rows::FlowRow,
     next: &FlowState,
 ) -> Option<FlowTransition> {
+    let name = flow.title_or(name);
     match flow.status {
         flows::FlowStatus::Paused {
             taken_over,
@@ -21697,6 +21698,7 @@ mod tests {
     fn take_over_notice_names_the_step_and_skill() {
         let summary =
             |step_number, stage_label: &str, skill: Option<&str>| luned::api::FlowSummary {
+                title: None,
                 worktree: 1,
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
@@ -21884,6 +21886,7 @@ mod tests {
     #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
@@ -21973,6 +21976,19 @@ mod tests {
         assert_eq!(
             flow_transition(Some(&pr_open_state), "feat", &pr_open_row, &pr_open_state),
             None
+        );
+
+        let titled_row = rows::FlowRow {
+            title: flows::FlowTitle::folded("Cache proofs between runs"),
+            ..row(flows::FlowStatus::Merged, None)
+        };
+        let titled_state = FlowState::of(titled_row.status, titled_row.detail.as_deref());
+        assert_eq!(
+            flow_transition(Some(&running_state), "feat", &titled_row, &titled_state),
+            Some(FlowTransition::Merged {
+                name: "Cache proofs between runs".to_owned(),
+            }),
+            "a toast and a desktop notification name the flow by its title"
         );
     }
 

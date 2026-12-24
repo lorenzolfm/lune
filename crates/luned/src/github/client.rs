@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lune_domain::flows::GitOid;
+use lune_domain::flows::{FlowTitle, GitOid};
 use lune_protocol::github::{PullNumber, PullPage, PullRequest, State};
 use lune_protocol::telemetry::parse_rfc3339_utc;
 use serde::Deserialize;
@@ -84,6 +84,7 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
                 state \
                 isDraft \
                 url \
+                title \
                 baseRefName \
                 headRefName \
                 headRefOid \
@@ -1862,6 +1863,8 @@ struct BatchPullNode {
     closing_issues_references: Option<BatchIssueRefConnection>,
     #[serde(default)]
     commits: Option<BatchCommitConnection>,
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -2114,6 +2117,7 @@ fn convert_batch_node(node: BatchPullNode) -> Option<CachedPagePull> {
             merge_state,
             closes,
             statuses_pending,
+            title: FlowTitle::folded(&node.title),
         },
         suites_checked,
     })
@@ -2173,6 +2177,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use lune_domain::flows::FlowTitle;
+
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex, mpsc};
@@ -2743,6 +2749,7 @@ mod tests {
                                 "state": "OPEN",
                                 "isDraft": false,
                                 "url": "https://github.com/acme/widget/pull/1",
+                                "title": "Lead with the work",
                                 "baseRefName": "main",
                                 "headRefName": "fix-bug",
                                 "headRefOid": oid1,
@@ -2818,6 +2825,10 @@ mod tests {
             pulls.len(),
             1,
             "PR with truncated check contexts must be omitted from batch cache"
+        );
+        assert_eq!(
+            pulls[0].pulled.title.as_ref().map(FlowTitle::as_str),
+            Some("Lead with the work")
         );
         assert!(
             client

@@ -119,6 +119,11 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
+- **Flow titles**: A flow goes by its pull request's title, else by the title
+  of the issue it started from, else by the first line of its prompt, else by
+  its worktree's name. luned reads a GitHub issue's title through `gh`. For a
+  Linear issue, it needs a Linear API key in `LINEAR_API_KEY`. Without one, the
+  flow goes by its worktree's name until it has a pull request.
 - **iPhone app**: The SwiftUI app (`ios/`) talks to luned over Tailscale.
   `Inbox` puts waiting agents first. `Work` lists projects and worktrees.
   `Flows` groups flows by state. Tap a flow to open its agent, or swipe left

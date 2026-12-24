@@ -14,7 +14,7 @@ use crossterm::event::{
 use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
-use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowStatus};
+use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowStatus, FlowTitle};
 #[cfg(test)]
 use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
@@ -2122,11 +2122,12 @@ enum KnownView {
 impl KnownView {
     fn of<'a>(
         view: &rows::View,
+        flow: Option<&FlowRow>,
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
         match view {
             rows::View::Terminal(terminal) => {
-                KnownView::Terminal(KnownTerminal::of(terminal, was_asleep))
+                KnownView::Terminal(KnownTerminal::of(terminal, flow, was_asleep))
             }
             rows::View::NonTerminal { id, kind } => KnownView::NonTerminal {
                 id: *id,
@@ -2221,10 +2222,14 @@ enum KnownTerminal {
 impl KnownTerminal {
     fn of<'a>(
         terminal: &rows::Terminal,
+        flow: Option<&FlowRow>,
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
         let orchestrator = terminal.orchestrator;
         let ask = terminal.ask.clone();
+        let ship_title = flow
+            .filter(|_| terminal.shows_ship_title())
+            .and_then(|flow| flow.title.clone());
         match &terminal.found {
             rows::Found::Running {
                 key,
@@ -2245,6 +2250,7 @@ impl KnownTerminal {
                 ended: false,
                 orchestrator,
                 ask,
+                ship_title,
             })),
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2260,6 +2266,7 @@ impl KnownTerminal {
                 ended: true,
                 orchestrator,
                 ask,
+                ship_title,
             })),
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
@@ -2272,6 +2279,7 @@ impl KnownTerminal {
                 ended: false,
                 orchestrator,
                 ask,
+                ship_title,
             })),
             rows::Found::Sleeping {
                 harness,
@@ -2388,6 +2396,7 @@ struct FoundTerminal {
     ended: bool,
     orchestrator: Option<OrchestratorTerminal>,
     ask: Option<AskView>,
+    ship_title: Option<FlowTitle>,
 }
 
 impl Known {
@@ -2415,7 +2424,7 @@ impl Known {
             views: worktree
                 .views
                 .iter()
-                .map(|view| KnownView::of(view, was_asleep))
+                .map(|view| KnownView::of(view, worktree.flow.as_deref(), was_asleep))
                 .collect(),
             arranged: worktree.arranged,
             flow: worktree.flow.clone(),
@@ -6895,6 +6904,7 @@ impl SidebarState {
                 named: Named::of(worktree.name.clone(), branch),
                 folder: worktree.folder.clone(),
                 used: worktree.used,
+                flow_title: worktree.flow.as_ref().and_then(|flow| flow.title.clone()),
                 terminals: terminals.collect(),
             }
         };
@@ -7172,7 +7182,8 @@ impl SidebarState {
                     | FlowStatus::Reviewed => continue,
                 };
                 let detail = flow.detail.as_deref().unwrap_or("waiting for you");
-                let said = format!("{} {}: {detail}", worktree.name.as_str(), flow.badge);
+                let named = flow.title_or(worktree.name.as_str());
+                let said = format!("{named} {}: {detail}", flow.badge);
                 let topic = Topic::Flow(shelf.machine.clone(), worktree.place.worktree);
                 says(&mut standing, topic, level, said);
             }
@@ -7411,6 +7422,7 @@ impl SidebarState {
                         go,
                         project: known.project.listed().name().to_string(),
                         name: worktree.name.as_str().to_owned(),
+                        title: flow.title.clone(),
                         step: flow.step.to_string(),
                         stage: flow.stage_label.to_string(),
                         badge: flow_line_text(flow),
@@ -8481,7 +8493,14 @@ impl SidebarState {
                         let branch = checkout.as_ref().map(|checkout| checkout.branch.as_str());
                         let (worktree_found, worktree_hits) = finder
                             .as_ref()
-                            .and_then(|finder| finder.worktree(&worktree.name, branch, dir))
+                            .and_then(|finder| {
+                                finder.worktree(
+                                    &worktree.name,
+                                    branch,
+                                    worktree.flow.as_deref(),
+                                    dir,
+                                )
+                            })
                             .unzip();
                         let mut shown = Vec::with_capacity(worktree.views.len());
                         let mut by_view = by_view.into_iter();
@@ -14239,6 +14258,9 @@ const fn orchestrator_label(role: Role) -> &'static str {
 }
 
 fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
+    if let Some(title) = &view.ship_title {
+        return title.to_string();
+    }
     let view_topic = view
         .topic
         .as_deref()
@@ -14441,10 +14463,15 @@ impl Finder {
         &self,
         name: &str,
         branch: Option<&str>,
+        flow: Option<&FlowRow>,
         folder: &str,
     ) -> Option<(Fit, Vec<usize>)> {
         let folder = short_cwd(folder);
-        self.find(name, &[branch, Some(folder.as_str())])
+        let title = flow.and_then(|flow| flow.title.as_ref());
+        self.find(
+            name,
+            &[branch, title.map(FlowTitle::as_str), Some(folder.as_str())],
+        )
     }
 
     fn view(
@@ -16062,6 +16089,7 @@ mod tests {
 
     fn known(view: &View) -> FoundTerminal {
         FoundTerminal {
+            ship_title: None,
             id: ViewId::of(u64::from(view.id)).unwrap(),
             key: TerminalKey::of(&key_in(1, view.id)).unwrap(),
             name: None,
@@ -18548,12 +18576,20 @@ mod tests {
     #[test]
     fn a_ship_s_log_goes_by_its_name_whether_or_not_a_step_s_agent_runs_in_it() {
         let log = FoundTerminal {
+            ship_title: None,
             name: Said::new("Ship log".to_owned()),
             ..known(&view(3, 0, "/w/lune/issue-1", "fish"))
         };
         assert_eq!(label(None, &log), "Ship log");
         let step = agent("s", 1, Status::Idle, None);
         assert_eq!(label(Some(&step), &log), "Ship log");
+        let titled = FoundTerminal {
+            ship_title: FlowTitle::folded("Cache proofs between runs"),
+            ..log
+        };
+        for agent in [None, Some(&step)] {
+            assert_eq!(label(agent, &titled), "Cache proofs between runs");
+        }
     }
 
     #[test]
@@ -23627,6 +23663,7 @@ mod tests {
     fn every_paused_flow_toasts_why_once_and_its_row_keeps_only_its_state() {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -23801,6 +23838,7 @@ mod tests {
         let single_skill =
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -31250,6 +31288,86 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_flow_s_title_names_its_ship_log_leads_its_flows_row_and_answers_a_search() {
+        let title = "Cache proofs between runs";
+        let mut views = vec![
+            view(1, 0, "/w/issue-662", "fish"),
+            view(2, 1, "/w/other", "fish"),
+        ];
+        views[0].tab_name = "issue-662".to_owned();
+        views[1].tab_name = "other".to_owned();
+        let mut host = host(vec![own_session("garimpo", 1, views)], Vec::new());
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("kept projects")
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone")
+        };
+        let worktree = &mut clone.worktrees[0];
+        worktree.terminals[0].ship_log = Some(true);
+        worktree.terminals[0].name = Some("Ship log".to_owned());
+        worktree.flow = Some(api::FlowSummary {
+            worktree: worktree.id,
+            title: Some(title.to_owned()),
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            harness: Harness::ClaudeCode.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            since_secs: Some(100),
+            ..api::FlowSummary::default()
+        });
+        let mut sidebar = fresh();
+        sidebar.hear(host.clone());
+        let work = drawn_whole(&mut sidebar, 60, 24);
+        let worktree_line = work.find("issue-662").expect("the worktree keeps its name");
+        let log_line = work.find(title).expect("the ship log goes by the title");
+        assert!(worktree_line < log_line, "{work}");
+        assert!(!work.contains("Ship log"), "{work}");
+
+        type_in(&mut sidebar, "/proofs");
+        let found = drawn_whole(&mut sidebar, 60, 24);
+        assert!(found.contains("issue-662"), "{found}");
+        assert!(!found.contains("other"), "{found}");
+
+        let mut sidebar = fresh();
+        sidebar.hear(host.clone());
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('2')),
+            Asked::Section(Showing::Flows)
+        );
+        let flows = drawn_whole(&mut sidebar, 60, 24);
+        let mut entry = flows.lines().skip_while(|line| !line.contains(title));
+        assert!(entry.next().is_some(), "{flows}");
+        let details = entry.next().unwrap();
+        assert!(
+            details.contains("1/3 implement") && details.contains("· garimpo · issue-662"),
+            "{details}"
+        );
+
+        let renamed = {
+            let mut host = host;
+            let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+            else {
+                panic!("kept projects")
+            };
+            let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+                panic!("a clone")
+            };
+            clone.worktrees[0].terminals[0].name = Some("my log".to_owned());
+            host
+        };
+        let mut sidebar = fresh();
+        sidebar.hear(renamed);
+        let work = drawn_whole(&mut sidebar, 60, 24);
+        assert!(work.contains("my log"), "a name you gave stays: {work}");
+    }
+
     fn saved_review(
         number: u64,
         stage: lune_domain::reviews::ReviewStage,
@@ -32576,6 +32694,7 @@ mod tests {
     fn shown_flow(status: FlowStatus) -> FlowRow {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -34557,6 +34676,7 @@ mod tests {
         assert_eq!(taken_over_waiting.aside(wall).as_deref(), Some("2m"));
 
         let fallback = FoundTerminal {
+            ship_title: None,
             id: ViewId::of(1).unwrap(),
             key: TerminalKey::of(&key_in(1, 1)).unwrap(),
             name: None,

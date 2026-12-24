@@ -110,6 +110,8 @@ extension Agent {
 
     var seatedTerminal: TerminalKey? { seated ? terminal : nil }
 
+    var headline: String { flowTitle ?? name }
+
     var waits: Bool {
         if case .waiting = status { true } else { false }
     }

@@ -4,7 +4,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use lune_protocol::github::{
-    Checks, GitHubIssuePage, GitHubPullPage, PULL_PAGE_BYTES_MAX, PullPage,
+    Checks, GitHubIssuePage, GitHubPullPage, IssuePage, PULL_PAGE_BYTES_MAX, PullPage,
 };
 use lune_protocol::moonlight::Hue;
 use lune_protocol::said::Said;
@@ -262,6 +262,10 @@ pub use lune_protocol::git::GitOid;
 mod ship_log;
 
 pub use ship_log::{LOG_LINE_BYTES_MAX, LogLine, LogTone};
+
+mod title;
+
+pub use title::{FLOW_TITLE_CHARS_MAX, FlowTitle, PullNamed, PullTitle, issue_asked};
 
 pub mod git_oid {
     use lune_protocol::git::GitOid;
@@ -6629,6 +6633,7 @@ pub struct FlowSummary {
     pub overnight: bool,
     pub pending_land_hold: Option<String>,
     pub land_hold_editable: bool,
+    pub title: Option<FlowTitle>,
 }
 
 impl FlowSummary {
@@ -6797,6 +6802,10 @@ pub struct FlowRun {
     handoff: Option<Handoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     land_hold: Option<PendingLandHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue_title: Option<FlowTitle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pull_title: Option<PullTitle>,
 }
 
 #[expect(
@@ -6857,6 +6866,10 @@ struct FlowRunOnDisk {
     handoff: Option<Handoff>,
     #[serde(default)]
     land_hold: Option<PendingLandHold>,
+    #[serde(default)]
+    issue_title: Option<FlowTitle>,
+    #[serde(default)]
+    pull_title: Option<PullTitle>,
     #[serde(default, rename = "landing_checkout")]
     _unlocated_checkout: Option<serde::de::IgnoredAny>,
 }
@@ -6934,6 +6947,8 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             harness_next: said.harness_next,
             handoff: said.handoff,
             land_hold: said.land_hold,
+            issue_title: said.issue_title,
+            pull_title: said.pull_title,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -7097,6 +7112,8 @@ impl FlowRun {
             harness_next: None,
             handoff: None,
             land_hold: None,
+            issue_title: None,
+            pull_title: None,
         };
         run.assert_invariants();
         run
@@ -8355,6 +8372,74 @@ impl FlowRun {
         self.overnight.as_ref().map(|order| order.issue.url())
     }
 
+    fn prompt(&self) -> Option<&ImplementPrompt> {
+        match &self.stages.first()?.kind {
+            RunStageKind::Agent(AgentStage::Implement { prompt, .. }) => Some(prompt),
+            RunStageKind::Agent(_)
+            | RunStageKind::Review(_)
+            | RunStageKind::ReviewFix
+            | RunStageKind::Land => None,
+        }
+    }
+
+    #[must_use]
+    pub fn asked_issue(&self) -> Option<IssuePage> {
+        issue_asked(self.prompt()?.as_str())
+    }
+
+    #[must_use]
+    pub fn untitled_issue(&self) -> Option<IssuePage> {
+        if !self.is_active() || self.issue_title.is_some() || self.pull_title().is_some() {
+            return None;
+        }
+        self.asked_issue()
+    }
+
+    fn pull_title(&self) -> Option<&PullTitle> {
+        let named = self.pull_title.as_ref()?;
+        self.last_pr_url()
+            .is_none_or(|known| named.names(known))
+            .then_some(named)
+    }
+
+    #[must_use]
+    pub fn title(&self) -> Option<FlowTitle> {
+        self.pull_title()
+            .map(PullTitle::title)
+            .or(self.issue_title.as_ref())
+            .cloned()
+            .or_else(|| self.typed_title())
+    }
+
+    fn typed_title(&self) -> Option<FlowTitle> {
+        let prompt = self.prompt()?.as_str();
+        match issue_asked(prompt) {
+            Some(_) => None,
+            None => FlowTitle::of_prompt(prompt),
+        }
+    }
+
+    fn name_issue(&mut self, issue: &IssuePage, title: FlowTitle) -> bool {
+        if self.asked_issue().as_ref() != Some(issue) || self.issue_title.as_ref() == Some(&title) {
+            return false;
+        }
+        self.issue_title = Some(title);
+        true
+    }
+
+    fn name_pull(&mut self, named: &PullNamed) -> bool {
+        let of_this_flow = match (self.last_pr_url(), &self.pull_title) {
+            (Some(known), _) => named.title.names(known),
+            (None, Some(kept)) if kept.names_same_pull(&named.title) => true,
+            (None, _) => named.open && self.is_active(),
+        };
+        if !of_this_flow || self.pull_title.as_ref() == Some(&named.title) {
+            return false;
+        }
+        self.pull_title = Some(named.title.clone());
+        true
+    }
+
     #[must_use]
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, FlowPhase::Done(_))
@@ -8728,6 +8813,7 @@ impl FlowRun {
                 overnight: self.overnight.is_some(),
                 pending_land_hold,
                 land_hold_editable: self.land_hold_refusal().is_none(),
+                title: self.title(),
             };
         }
         let (badge, status, detail) = match &self.phase {
@@ -8877,6 +8963,7 @@ impl FlowRun {
             overnight: self.overnight.is_some(),
             pending_land_hold,
             land_hold_editable: self.land_hold_refusal().is_none(),
+            title: self.title(),
         }
     }
 
@@ -13547,6 +13634,23 @@ impl FlowRegistry {
             |fix| (fix.dedup_key(), fix.pr(), fix.reviewed_head_sha()),
             |fix, order| FlowRun::queued_review_fix(worktree, policy, harness, fix, order),
         )
+    }
+
+    pub fn name_issue(
+        &mut self,
+        worktree: WorktreeId,
+        issue: &IssuePage,
+        title: FlowTitle,
+    ) -> bool {
+        self.flows
+            .get_mut(&worktree)
+            .is_some_and(|run| run.name_issue(issue, title))
+    }
+
+    pub fn name_pull(&mut self, worktree: WorktreeId, named: &PullNamed) -> bool {
+        self.flows
+            .get_mut(&worktree)
+            .is_some_and(|run| run.name_pull(named))
     }
 
     #[must_use]

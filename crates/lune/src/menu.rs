@@ -9015,6 +9015,7 @@ mod tests {
         let mut flowing = worktree_row_data();
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -9061,6 +9062,7 @@ mod tests {
         );
         let mut active_flowing = worktree_row_data();
         active_flowing.flow = Some(Box::new(FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -11860,6 +11862,7 @@ mod tests {
 
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -11940,6 +11943,7 @@ mod tests {
 
         let mut settling_wt = worktree_row_data();
         settling_wt.flow = Some(Box::new(FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -12009,6 +12013,7 @@ mod tests {
         let context_for = |status| {
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
                 flow_name: label("default"),
@@ -12065,6 +12070,7 @@ mod tests {
             );
             let mut wt_row = worktree_row_data();
             wt_row.flow = Some(Box::new(FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
                 flow_name: label("default"),
@@ -12143,6 +12149,7 @@ mod tests {
     fn flow_control_harness_picker_selects_any_flow_harness_for_resume_and_retry() {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
             flow_name: label("default"),
@@ -12223,6 +12230,7 @@ mod tests {
                            harness_next: Option<FlowHarness>,
                            overnight: bool| {
             let flow = FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next,
                 flow_name: label("default"),
@@ -12324,6 +12332,7 @@ mod tests {
         let make_with_controls = |status: lune_domain::flows::FlowStatus,
                                   controls: Vec<FlowControl>| {
             let flow = FlowRow {
+                title: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
                 harness_next: None,
                 flow_name: label("default"),

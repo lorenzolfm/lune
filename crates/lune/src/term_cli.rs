@@ -976,6 +976,7 @@ mod tests {
             folder: dir.clone(),
             tab: 0,
             views: vec![rows::View::Terminal(Box::new(Terminal {
+                ship_log: false,
                 id: ViewId::of(20).expect("non-zero view"),
                 name: None,
                 cwd: dir.clone(),

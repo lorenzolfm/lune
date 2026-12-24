@@ -28,6 +28,7 @@ pub const WIDE_MIN_WIDTH: u16 = 100;
 pub const WIDE_MIN_HEIGHT: u16 = 30;
 const WIDE_LEFT_MIN: usize = 58;
 const WIDE_RIGHT_MIN: usize = 38;
+const NAME_CELLS_MIN: usize = 24;
 const CONTEXT_METER_CELLS: usize = 8;
 const QUOTA_METER_WIDE: usize = 16;
 const QUOTA_METER_NARROW: usize = 9;
@@ -586,7 +587,7 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
                 line.push_span(separator);
                 line.extend(sidebar::harness_next_spans(item.flow.harness_next));
                 line.push_span(Span::styled(
-                    format!(" {} {}", item.flow.place.named(), item.flow.step),
+                    format!(" {} {}", item.flow.name, item.flow.step),
                     mute(),
                 ));
             }
@@ -1310,6 +1311,8 @@ fn build_needs_rows(
         why_w_narrow
     };
 
+    let past_name = full_need(show_machine, show_kind, why_col_w) - name_w;
+    let name_w = name_width(name_w, past_name, inner);
     let mut out = Vec::with_capacity(shown + usize::from(hidden > 0));
     for (item, waited) in slice.iter().zip(waited_strs) {
         out.push(format_needs_row(
@@ -1361,12 +1364,12 @@ fn format_needs_row(
             mute(),
         ));
         segs.push(Seg::new(
-            format!("  {}", pad_right(item.name, name_w)),
+            format!("  {}", name_cell(item.name, name_w)),
             text().add_modifier(Modifier::BOLD),
         ));
     } else {
         segs.push(Seg::new(
-            format!(" {}", pad_right(item.name, name_w)),
+            format!(" {}", name_cell(item.name, name_w)),
             text().add_modifier(Modifier::BOLD),
         ));
     }
@@ -1425,6 +1428,28 @@ fn switch_cell(next: Option<FlowHarness>) -> String {
     next.map_or_else(String::new, |next| format!("  → {}", next.program()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FlowShed {
+    Nothing,
+    Machine,
+    StatusToo,
+    TrackerToo,
+    AgeToo,
+}
+
+impl FlowShed {
+    fn fitting(widest_name: usize, inner: usize, past_name: impl Fn(FlowShed) -> usize) -> Self {
+        if widest_name + past_name(FlowShed::Nothing) <= inner {
+            return FlowShed::Nothing;
+        }
+        let name = widest_name.min(NAME_CELLS_MIN);
+        [FlowShed::Machine, FlowShed::StatusToo, FlowShed::TrackerToo]
+            .into_iter()
+            .find(|shed| name + past_name(*shed) <= inner)
+            .unwrap_or(FlowShed::AgeToo)
+    }
+}
+
 fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
     if view.flows.is_empty() && view.automations.is_empty() {
         return vec![RenderedRow::decorative(vec![Seg::new("no flows", mute())])];
@@ -1456,7 +1481,7 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
             .unwrap_or(0);
         let place_w = slice
             .iter()
-            .map(|item| item.flow.place.named().width())
+            .map(|item| item.flow.placed().width())
             .max()
             .unwrap_or(0);
         let tracker_w = slice
@@ -1496,51 +1521,64 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
             .max()
             .unwrap_or(0);
 
-        let need_with_machine = name_w
-            + 2
-            + place_w
-            + 2
-            + tracker_w
-            + 2
-            + stage_w
-            + if age_w > 0 { 2 + age_w } else { 0 }
-            + if machine_w > 0 { 2 + machine_w } else { 0 }
-            + switch_w;
-        let show_machine = view.many_machines && need_with_machine <= inner;
+        let status_w = slice
+            .iter()
+            .filter_map(|item| item.status.word())
+            .map(|word| 2 + word.width())
+            .max()
+            .unwrap_or(0);
+        let past_name = |shed: FlowShed| {
+            let columns = [
+                (machine_w, shed < FlowShed::Machine),
+                (tracker_w, shed < FlowShed::TrackerToo),
+                (age_w, shed < FlowShed::AgeToo),
+            ];
+            let kept = columns.iter().filter(|(cells, kept)| *kept && *cells > 0);
+            let kept: usize = kept.map(|(cells, _)| 2 + cells).sum();
+            let status = if shed < FlowShed::StatusToo {
+                status_w
+            } else {
+                0
+            };
+            2 + place_w + 2 + stage_w + kept + status + switch_w
+        };
+        let shed = FlowShed::fitting(name_w, inner, past_name);
+        let name_w = name_width(name_w, past_name(shed), inner);
 
         for ((item, stage), age) in slice.iter().zip(step_stage).zip(ages) {
             let mut segs = vec![
                 Seg::new(
-                    pad_right(&item.flow.name, name_w),
+                    name_cell(&item.flow.name, name_w),
                     text().add_modifier(Modifier::BOLD),
                 ),
                 Seg::new(
-                    format!("  {}", pad_right(&item.flow.place.named(), place_w)),
+                    format!("  {}", pad_right(&item.flow.placed(), place_w)),
                     text(),
                 ),
-                Seg::new("  ", mute()),
             ];
-            segs.extend(step_tracker(item.flow.step, item.flow.status));
-            let tracker_pad = tracker_w.saturating_sub(
-                usize::try_from(item.flow.step.total()).expect("flow stage count fits in usize"),
-            );
-            if tracker_pad > 0 {
-                segs.push(Seg::new(" ".repeat(tracker_pad), mute()));
+            if shed < FlowShed::TrackerToo {
+                segs.push(Seg::new("  ", mute()));
+                segs.extend(step_tracker(item.flow.step, item.flow.status));
+                let stages = item.flow.step.total();
+                let stages = usize::try_from(stages).expect("flow stage count fits in usize");
+                let tracker_pad = tracker_w.saturating_sub(stages);
+                if tracker_pad > 0 {
+                    segs.push(Seg::new(" ".repeat(tracker_pad), mute()));
+                }
             }
             segs.push(Seg::new(
                 format!("  {}", pad_right(&stage, stage_w)),
                 text(),
             ));
-            if age_w > 0 {
+            if shed < FlowShed::AgeToo && age_w > 0 {
                 segs.push(Seg::new(format!("  {}", pad_left(&age, age_w)), mute()));
             }
-            if show_machine {
+            if shed < FlowShed::Machine && machine_w > 0 {
                 segs.push(Seg::new(format!("  {}", item.machine), mute()));
             }
             segs.push(Seg::new(switch_cell(item.flow.harness_next), mute()));
             let inline = match item.status {
                 QuietFlowStatus::Queued => Some((
-                    "queued",
                     Style::new().fg(moonlight::YELLOW),
                     item.flow
                         .detail
@@ -1550,7 +1588,6 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                         .map(str::to_owned),
                 )),
                 QuietFlowStatus::Held => Some((
-                    "held",
                     mute(),
                     item.flow
                         .detail
@@ -1560,7 +1597,6 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                         .map(str::to_owned),
                 )),
                 QuietFlowStatus::Waiting => Some((
-                    "waiting",
                     mute(),
                     crate::local_time::flow_reset_detail(
                         item.flow.status,
@@ -1575,7 +1611,9 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                 )),
                 QuietFlowStatus::Running | QuietFlowStatus::Paused | QuietFlowStatus::Done => None,
             };
-            if let Some((label, style, detail)) = inline {
+            if let Some(label) = item.status.word()
+                && let Some((style, detail)) = inline
+            {
                 const DETAIL_SEP_CELLS: usize = 3;
                 let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
                 let avail = inner.saturating_sub(used).saturating_sub(2);
@@ -2480,6 +2518,20 @@ fn split_cap(len: usize, cap: Option<usize>) -> (usize, usize) {
 
 fn fold_row(section: Section, label: String) -> RenderedRow {
     RenderedRow::unfold(vec![Seg::new(label, mute())], section)
+}
+
+fn name_width(widest: usize, past_name: usize, inner: usize) -> usize {
+    widest.min(inner.saturating_sub(past_name).max(NAME_CELLS_MIN))
+}
+
+fn name_cell(name: &str, width: usize) -> String {
+    if name.width() <= width {
+        return pad_right(name, width);
+    }
+    let kept = clip_width(name, width.saturating_sub(1));
+    let cell = pad_right(&format!("{}…", kept.trim_end()), width);
+    assert!(cell.width() <= width.max(1));
+    cell
 }
 
 fn pad_right(value: &str, width: usize) -> String {

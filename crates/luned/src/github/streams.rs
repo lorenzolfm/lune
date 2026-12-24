@@ -904,6 +904,7 @@ mod tests {
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
             closes: Closes::default(),
             statuses_pending: false,
+            title: None,
         };
         let ttl = Duration::from_secs(15);
         client::shared().cache_pulled(&pulled);

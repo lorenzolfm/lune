@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::FlowStatus;
+use lune_domain::flows::{FlowStatus, FlowTitle};
 use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::review_watch::{CycleStepReady, WatchedReviewRowState};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
@@ -1248,6 +1248,7 @@ pub struct FlowEntry {
     pub go: Place,
     pub project: String,
     pub name: String,
+    pub title: Option<FlowTitle>,
     pub step: String,
     pub stage: String,
     pub badge: String,
@@ -1271,6 +1272,10 @@ impl FlowEntry {
                 wall.duration_since(since)
                     .is_ok_and(|done_for| done_for > DONE_FOR)
             })
+    }
+
+    fn headline(&self) -> &str {
+        self.title.as_ref().map_or(&self.name, FlowTitle::as_str)
     }
 
     fn told(&self) -> String {
@@ -1340,7 +1345,7 @@ impl Entry for FlowEntry {
         let name = Style::new().fg(moonlight::TEXT);
         let mut lines = named_lines(
             &Span::styled(format!("{glyph} "), hue),
-            &self.name,
+            self.headline(),
             name,
             width,
         );
@@ -1352,6 +1357,9 @@ impl Entry for FlowEntry {
         pieces.push(Piece::shed(self.project.clone(), mute));
         if let Some(machine) = &self.machine {
             pieces.push(Piece::shed(machine.clone(), mute));
+        }
+        if self.headline() != self.name {
+            pieces.push(Piece::shed(self.name.clone(), mute));
         }
         let mut indent = Line::raw(" ");
         if let Some(harness) = self.harness {
@@ -1986,6 +1994,7 @@ mod tests {
             at,
             project: "lune".to_owned(),
             name: name.to_owned(),
+            title: None,
             step: "2/3".to_owned(),
             stage: "review".to_owned(),
             badge: "2/3 review".to_owned(),
@@ -2095,6 +2104,72 @@ mod tests {
         assert!(!dismissed.waits());
         let lines = text(&dismissed.lines(80, SystemTime::UNIX_EPOCH)).join("\n");
         assert!(!lines.contains("waiting for the deploy"), "{lines}");
+    }
+
+    fn titled(name: &str, title: &str) -> FlowEntry {
+        let mut titled = flow(1, name, FlowStatus::Running, 60);
+        titled.title = Some(FlowTitle::folded(title).expect("a title that shows something"));
+        titled
+    }
+
+    #[test]
+    fn a_flow_leads_with_its_title_and_sheds_its_worktree_first() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_mins(42);
+        let entry = titled("issue-1602", "Show what each ship flow is doing");
+        let wide = text(&entry.lines(60, wall));
+        assert_eq!(wide.len(), 2, "{wide:?}");
+        assert!(
+            wide[0].ends_with("Show what each ship flow is doing"),
+            "{wide:?}"
+        );
+        assert!(
+            wide[1].ends_with("2/3 review · 41m · lune · issue-1602"),
+            "{wide:?}"
+        );
+
+        let narrow = text(&entry.lines(28, wall)).join("\n");
+        assert!(narrow.contains("2/3 review · 41m · lune"), "{narrow}");
+        assert!(!narrow.contains("issue-1602"), "{narrow}");
+    }
+
+    #[test]
+    fn a_title_that_is_the_worktree_name_shows_once() {
+        let named = titled("issue-1602", "issue-1602");
+        let untitled = flow(1, "issue-1602", FlowStatus::Running, 60);
+        for entry in [named, untitled] {
+            let lines = text(&entry.lines(80, SystemTime::UNIX_EPOCH)).join("\n");
+            assert_eq!(lines.matches("issue-1602").count(), 1, "{lines}");
+        }
+    }
+
+    #[test]
+    fn a_title_of_any_text_wraps_whole_within_a_narrow_row() {
+        let long = "word ".repeat(200);
+        let unbroken = "x".repeat(400);
+        for said in [
+            "Fix\u{1b}[31m the\r\n\tprompt\u{7}\u{202e}",
+            "修复 会话 标题 在 窄 终端 里 的 显示 问题",
+            "修复会话标题在窄终端里的显示问题",
+            "Ship 🚀 the 👩‍💻 row",
+            long.as_str(),
+            unbroken.as_str(),
+        ] {
+            let entry = titled("issue-9", said);
+            let title = entry.headline().to_owned();
+            assert!(!title.chars().any(char::is_control), "{title:?}");
+            for width in [12, 13, 20, 33, 46] {
+                let lines = entry.lines(width, SystemTime::UNIX_EPOCH);
+                for line in &lines {
+                    assert!(line.width() <= width, "{width}: {line:?}");
+                }
+                let shown: String = text(&lines).concat();
+                let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+                assert!(
+                    squeezed(&shown).contains(&squeezed(&title)),
+                    "{width}: {title:?} is whole in {shown:?}"
+                );
+            }
+        }
     }
 
     fn review(number: u64, stage: ReviewStage, modified: u64) -> SavedReview {

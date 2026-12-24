@@ -698,7 +698,12 @@ impl ListedFlow {
     }
 }
 
-struct Folders(BTreeMap<WorktreeId, String>);
+struct Folder {
+    name: String,
+    dir: String,
+}
+
+struct Folders(BTreeMap<WorktreeId, Folder>);
 
 impl Folders {
     fn kept(folder: &Path) -> Folders {
@@ -715,15 +720,28 @@ impl Folders {
         let folders = projects
             .iter()
             .flat_map(Project::worktrees)
-            .map(|worktree| (worktree.id, worktree.folder.as_str().to_owned()))
+            .map(|worktree| {
+                let folder = Folder {
+                    name: worktree.name.as_str().to_owned(),
+                    dir: worktree.folder.as_str().to_owned(),
+                };
+                (worktree.id, folder)
+            })
             .collect();
         Folders(folders)
     }
 
     fn named(&self, worktree: WorktreeId) -> String {
         match self.0.get(&worktree) {
-            Some(folder) => folder.clone(),
+            Some(folder) => folder.dir.clone(),
             None => format!("worktree {worktree}"),
+        }
+    }
+
+    fn titled(&self, flow: &ListedFlow) -> String {
+        match self.0.get(&flow.worktree) {
+            Some(folder) => flow.row.title_or(&folder.name).to_owned(),
+            None => flow.row.title_or(&self.named(flow.worktree)).to_owned(),
         }
     }
 }
@@ -1205,19 +1223,28 @@ fn format_github_budget(budget: &GitHubBudget, wall: SystemTime) -> Option<Strin
     Some(parts.join(" · "))
 }
 
-fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
+fn summary_headlines(listed: &ListedFlow, folders: &Folders) -> [String; 2] {
     let flow = &listed.row;
-    let mode = mode_label(flow.mode);
-    println!(
-        "{}  {} ({mode})  {}  {}{}",
+    let effort = listed
+        .effort
+        .map_or_else(String::new, |level| format!("  effort {}", level.as_str()));
+    let title = folders.titled(listed);
+    let state = format!(
+        "  {}  {} ({})  {}  {}{effort}",
         folders.named(listed.worktree),
         flow.flow_name,
-        listed.row.harness_said(),
+        mode_label(flow.mode),
+        flow.harness_said(),
         flow.badge,
-        listed
-            .effort
-            .map_or_else(String::new, |level| format!("  effort {}", level.as_str()))
     );
+    [title, state]
+}
+
+fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
+    let flow = &listed.row;
+    for line in summary_headlines(listed, folders) {
+        println!("{line}");
+    }
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
     }
@@ -1237,6 +1264,7 @@ fn waiting_said(flow: &FlowRow) -> Option<String> {
 
 fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
+    println!("title: {}", folders.titled(listed));
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
     println!("harness: {}", listed.row.harness_said());
@@ -1759,6 +1787,32 @@ mod tests {
             ..FlowSummary::default()
         };
         ListedFlow::of(&said).unwrap()
+    }
+
+    #[test]
+    fn a_listed_flow_leads_with_its_title_and_still_says_its_folder() {
+        let folder = Folder {
+            name: "issue-1602".to_owned(),
+            dir: "/w/lune/issue-1602".to_owned(),
+        };
+        let folders = Folders(BTreeMap::from([(WorktreeId::of(1).unwrap(), folder)]));
+        let mut flow = listed(1, Harness::ClaudeCode, None, "running");
+        let state = "  /w/lune/issue-1602  default (unattended)  claude  running";
+        assert_eq!(
+            summary_headlines(&flow, &folders),
+            ["issue-1602", state],
+            "a flow with no title goes by its worktree"
+        );
+        flow.row.title = flows::FlowTitle::folded("Show what each ship flow is doing");
+        assert_eq!(
+            summary_headlines(&flow, &folders),
+            ["Show what each ship flow is doing", state]
+        );
+        let unlisted = listed(2, Harness::ClaudeCode, None, "running");
+        assert_eq!(
+            summary_headlines(&unlisted, &folders)[0],
+            format!("worktree {}", unlisted.worktree)
+        );
     }
 
     #[test]

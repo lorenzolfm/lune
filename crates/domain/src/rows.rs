@@ -9,12 +9,13 @@ use lune_protocol::v1::{self as api, terminal};
 use crate::agent::{FlowHarness, Harness};
 
 use crate::flows::{
-    BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, ReviewSkills,
-    SessionId, StepAt, StepLimits,
+    BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, FlowTitle, REASON_BYTES_MAX,
+    ReviewSkills, SessionId, StepAt, StepLimits,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
-    AskView, Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolder, Used, ViewId,
+    AskView, Dir, Grouped, ProjectId, ProjectName, Role, SHIP_LOG_NAME, Seen, Subfolder, Used,
+    ViewId,
 };
 use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
@@ -43,9 +44,15 @@ pub struct FlowRow {
     pub pending_land_hold: Option<String>,
     pub land_hold_editable: bool,
     pub since: Option<SystemTime>,
+    pub title: Option<FlowTitle>,
 }
 
 impl FlowRow {
+    #[must_use]
+    pub fn title_or<'a>(&'a self, worktree: &'a str) -> &'a str {
+        self.title.as_ref().map_or(worktree, FlowTitle::as_str)
+    }
+
     pub fn of_api(said: &api::FlowSummary) -> Result<FlowRow, String> {
         let flow_name = FlowLabel::parse("flow name", &said.flow_name)?;
         let stage_label = FlowLabel::parse("stage label", &said.stage_label)?;
@@ -180,6 +187,7 @@ impl FlowRow {
                 .map(str::to_owned),
             land_hold_editable: said.land_hold_editable,
             since,
+            title: said.title.as_deref().and_then(FlowTitle::folded),
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
@@ -458,6 +466,7 @@ pub struct Terminal {
     pub found: Found,
     pub orchestrator: Option<OrchestratorTerminal>,
     pub ask: Option<AskView>,
+    pub ship_log: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,6 +510,15 @@ pub struct Project {
 }
 
 impl Terminal {
+    #[must_use]
+    pub fn shows_ship_title(&self) -> bool {
+        let renamed = self
+            .name
+            .as_ref()
+            .is_some_and(|name| name.as_str() != SHIP_LOG_NAME);
+        self.ship_log && !renamed
+    }
+
     #[must_use]
     pub fn key(&self) -> Option<TerminalKey> {
         match &self.found {
@@ -783,6 +801,7 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
         found,
         orchestrator,
         ask,
+        ship_log: terminal.ship_log == Some(true),
     })
 }
 
@@ -1577,9 +1596,22 @@ mod tests {
             pending_land_hold: None,
             land_hold_editable: false,
             since_secs: None,
+            title: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
+        assert_eq!(row.title, None);
+        assert_eq!(row.title_or("issue-7"), "issue-7");
+        for (said, shown) in [
+            ("Cache proofs between runs", "Cache proofs between runs"),
+            (" two\nlines\u{1b}\u{202e} ", "two lines"),
+            ("\u{7}\n", "issue-7"),
+        ] {
+            let mut titled = valid();
+            titled.title = Some(said.to_owned());
+            let row = FlowRow::of_api(&titled).unwrap();
+            assert_eq!(row.title_or("issue-7"), shown, "{said:?}");
+        }
         assert_eq!(
             row.stage_skills
                 .as_ref()

@@ -347,6 +347,13 @@ if [ "$1 $2 $4 $5" = "issue view --json url,state" ]; then
     echo "GraphQL: Could not resolve to an issue or pull request with the number of ${3##*/}." >&2
     exit 1
 fi
+if [ "$1 $2 $4 $5" = "issue view --json title" ]; then
+    echo "$3" >> "$pulls/issue-titles"
+    while [ -f "$pulls/title-${3##*/}.hung" ]; do sleep 0.05; done
+    [ -f "$pulls/title-${3##*/}" ] && exec cat "$pulls/title-${3##*/}"
+    echo "GraphQL: Could not resolve to an issue or pull request with the number of ${3##*/}." >&2
+    exit 1
+fi
 if [ "$1 $2" = "issue view" ]; then
     echo "$*" >> "$pulls/issues"
     while [ -f "$pulls/issue-$3.hung" ]; do sleep 0.05; done
@@ -430,7 +437,7 @@ if [ "$1 $2 $3" = "pr list --base" ]; then
     echo '[]'
     exit 0
 fi
-viewed="state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences"
+viewed="state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences,title"
 if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ]; then
     if [ -f "$pulls/switch" ]; then
         git switch -q "$(cat "$pulls/switch")" || exit 1
@@ -779,6 +786,24 @@ finish_pr_view "$?"
         let said = serde_json::json!({ "url": url, "state": state });
         fs::write(&writing, said.to_string()).unwrap();
         fs::rename(writing, path).unwrap();
+    }
+
+    pub fn hang_issue_title(&self, number: u32) {
+        fs::write(self.pulls.join(format!("title-{number}.hung")), "").unwrap();
+    }
+
+    pub fn answer_issue_title(&self, number: u32, title: &str) {
+        let said = serde_json::json!({ "title": title });
+        fs::write(self.pulls.join(format!("title-{number}")), said.to_string()).unwrap();
+        fs::remove_file(self.pulls.join(format!("title-{number}.hung"))).unwrap();
+    }
+
+    pub fn issue_titles_asked(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("issue-titles")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("the issue titles gh was asked for do not read: {error}"),
+        }
     }
 
     pub fn issue_states_asked(&self) -> Vec<String> {

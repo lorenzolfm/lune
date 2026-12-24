@@ -5,6 +5,7 @@ pub mod review_store;
 pub mod ship_log;
 mod ship_steps;
 pub mod store;
+mod titles;
 mod tracked;
 mod worktrees;
 
@@ -27,7 +28,7 @@ use lune_domain::flows::{
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LandHold,
     LandHoldChange, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
+    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed, RemoteHeadOutcome,
     ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
     STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits,
     StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
@@ -55,6 +56,7 @@ use crate::restart::{RestartFailure, SideOutcome};
 use self::config::{LoadedFlows, StampedConfig};
 use self::ship_log::{ShipLogs, StepOrder};
 use self::store::FlowStore;
+use self::titles::{PullsHeard, Titles};
 use self::tracked::Tracked;
 use self::worktrees::{Seen, Snapshot, Worktrees};
 
@@ -375,9 +377,14 @@ pub enum Command {
 pub struct Wake {
     commands: SyncSender<Command>,
     watched: Arc<Mutex<Vec<(PullPage, bool)>>>,
+    pulls_named: PullsHeard,
 }
 
 impl Wake {
+    pub(crate) fn name_pulls(&self, pulls: BTreeMap<Dir, PullNamed>) {
+        self.pulls_named.tell(pulls);
+    }
+
     pub fn event_on(&self, page: &PullPage) {
         match self.commands.try_send(Command::GitHubEvent(page.clone())) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
@@ -642,9 +649,11 @@ pub(crate) fn start(
 ) -> io::Result<(SyncSender<Command>, Wake)> {
     let (send, commands) = mpsc::sync_channel(COMMANDS_MAX);
     let watched = Arc::new(Mutex::new(Vec::new()));
+    let pulls_named = PullsHeard::default();
     let wake = Wake {
         commands: send.clone(),
         watched: Arc::clone(&watched),
+        pulls_named: pulls_named.clone(),
     };
     let stamped_config = config::load_with_stamp();
     log_config_warnings(&stamped_config.loaded.warnings);
@@ -673,6 +682,7 @@ pub(crate) fn start(
         log::say(&format!("ships' logs keep earlier orders: {why}"));
     }
     actor.watched_pulls = watched;
+    actor.titles = Titles::hearing(pulls_named);
     actor.sync_watched_pulls();
     actor.hold_alerts(restart.effects);
     actor.begin_restart_recovery(restart.to_resume, restart.limit_reached);
@@ -806,6 +816,7 @@ impl Actor {
             last_pr_poll: BTreeMap::new(),
             github_waits: Tracked::default(),
             watched_pulls: Arc::new(Mutex::new(Vec::new())),
+            titles: Titles::hearing(PullsHeard::default()),
             limit_resumes_tried: BTreeMap::new(),
             told_summaries: None,
             badges_since: BTreeMap::new(),
@@ -997,6 +1008,7 @@ struct Actor {
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     github_waits: Tracked<BTreeMap<WorktreeId, PendingGitHubRetry>>,
     watched_pulls: Arc<Mutex<Vec<(PullPage, bool)>>>,
+    titles: Titles,
     limit_resumes_tried: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
     badges_since: BTreeMap<WorktreeId, BadgeSince>,
@@ -1411,6 +1423,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
         actor.advance_restart_recovery(Instant::now(), &worker_tx);
         actor.admit_queued(&worker_tx);
         actor.wake_next_in_line(&worker_tx);
+        actor.name_flows();
         actor.flush_dirty();
         actor.sync_review_watch();
         actor.sync_watched_pulls();
@@ -2280,6 +2293,7 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.cleaning.forget_retry(worktree);
+        self.titles.forget(worktree);
         let queued = self
             .registry
             .summary(worktree)
@@ -6488,6 +6502,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         pending_land_hold: summary.pending_land_hold.clone(),
         land_hold_editable: summary.land_hold_editable,
         since_secs: None,
+        title: summary.title.as_ref().map(ToString::to_string),
     }
 }
 
@@ -6669,6 +6684,138 @@ mod tests {
         }
     }
 
+    const ISSUE: &str = "https://github.com/o/r/issues/7";
+
+    fn title_said(h: &Harnessed) -> Option<String> {
+        let summary = h.actor.summary_for(wt(1), 0).unwrap();
+        summary_to_api(&summary).title
+    }
+
+    fn pull_named(h: &Harnessed, title: &str, open: bool) -> BTreeMap<Dir, PullNamed> {
+        let page = PullPage::parse("https://github.com/o/r/pull/42").unwrap();
+        let title = lune_domain::flows::FlowTitle::folded(title).unwrap();
+        let title = lune_domain::flows::PullTitle::new(page, title);
+        BTreeMap::from([(Dir::parse(&h.dir()).unwrap(), PullNamed { title, open })])
+    }
+
+    fn name_flows_until<T>(
+        h: &mut Harnessed,
+        what: &str,
+        said: impl Fn(&Harnessed) -> Option<T>,
+    ) -> T {
+        lune_waits::eventually(what, || {
+            h.actor.name_flows();
+            said(h)
+        })
+    }
+
+    #[test]
+    fn a_slow_issue_read_holds_up_no_start_and_titles_the_flow_once_it_answers() {
+        let mut h = harnessed(FlowSpec::default_spec());
+        let (asked, was_asked) = mpsc::channel();
+        let (answer, answers) = mpsc::channel::<String>();
+        let answers = Mutex::new(answers);
+        h.actor.titles = Titles::reading(PullsHeard::default(), move |dir, issue| {
+            asked.send((dir.clone(), issue.url().to_owned())).unwrap();
+            let said = answers.lock().unwrap().recv().unwrap();
+            lune_domain::flows::FlowTitle::folded(&said).ok_or_else(|| "nothing".to_owned())
+        });
+
+        let started = h.start_prompted(&format!("Tackle {ISSUE}\n\nKeep it small."));
+        assert_eq!(started.title, None);
+        h.actor.name_flows();
+        assert_eq!(
+            was_asked.recv().unwrap(),
+            (Dir::parse(&h.dir()).unwrap(), ISSUE.to_owned())
+        );
+        let before = h.actor.state_changes();
+        h.actor.name_flows();
+        assert_eq!(h.actor.state_changes(), before);
+        assert_eq!(title_said(&h), None);
+
+        h.actor.flush_dirty();
+        answer
+            .send("Show what each ship is doing".to_owned())
+            .unwrap();
+        name_flows_until(&mut h, "the issue titles the flow", |h| {
+            (title_said(h).as_deref() == Some("Show what each ship is doing")).then_some(())
+        });
+        assert_ne!(h.actor.state_changes(), before);
+        assert!(h.actor.dirty);
+        h.actor.flush_dirty();
+        h.actor.name_flows();
+        assert!(!h.actor.dirty);
+        assert!(was_asked.try_recv().is_err());
+
+        let kept = h.actor.store.load().unwrap();
+        assert_eq!(
+            kept.summary(wt(1)).unwrap().title.map(String::from),
+            Some("Show what each ship is doing".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_failed_issue_read_leaves_the_flow_untitled_and_is_tried_again_after_a_restart() {
+        let mut h = harnessed(FlowSpec::default_spec());
+        let (asked, was_asked) = mpsc::channel();
+        let failing = |asked: mpsc::Sender<()>| {
+            Titles::reading(PullsHeard::default(), move |_, _| {
+                asked.send(()).unwrap();
+                Err("HTTP 502".to_owned())
+            })
+        };
+        h.actor.titles = failing(asked.clone());
+        h.start_prompted(&format!("Tackle {ISSUE}"));
+        let read = |h: &Harnessed| {
+            let idle = h.actor.titles.reads_active() == 0;
+            (idle && was_asked.try_recv().is_ok()).then_some(())
+        };
+        name_flows_until(&mut h, "the read fails", read);
+        for _ in 0..3 {
+            h.actor.name_flows();
+        }
+        assert_eq!(h.actor.titles.reads_active(), 0);
+        assert!(was_asked.try_recv().is_err(), "one read is tried a run");
+        assert_eq!(title_said(&h), None);
+
+        h.actor.registry = Tracked::of(h.actor.store.load().unwrap());
+        h.actor.titles = failing(asked);
+        name_flows_until(&mut h, "a restart reads it again", read);
+        assert_eq!(title_said(&h), None);
+    }
+
+    #[test]
+    fn a_flow_takes_its_pull_request_s_title_and_each_rename() {
+        let mut h = harnessed(FlowSpec::default_spec());
+        let pulls = PullsHeard::default();
+        h.actor.titles = Titles::reading(pulls.clone(), |_, _| Err("not asked".to_owned()));
+        pulls.tell(pull_named(&h, "An older change", false));
+        h.start_prompted("Cache proofs between runs");
+        h.actor.name_flows();
+        assert_eq!(title_said(&h).as_deref(), Some("Cache proofs between runs"));
+
+        for title in ["Cache each proof", "Cache each proof between runs"] {
+            pulls.tell(pull_named(&h, title, true));
+            h.actor.flush_dirty();
+            h.actor.name_flows();
+            assert_eq!(title_said(&h).as_deref(), Some(title));
+            assert!(h.actor.dirty);
+        }
+        h.actor.flush_dirty();
+        pulls.tell(BTreeMap::new());
+        h.actor.name_flows();
+        assert!(!h.actor.dirty);
+        let kept = h.actor.store.load().unwrap();
+        assert_eq!(
+            kept.summary(wt(1))
+                .unwrap()
+                .title
+                .map(String::from)
+                .as_deref(),
+            Some("Cache each proof between runs")
+        );
+    }
+
     fn land_spec() -> FlowSpec {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
@@ -6726,6 +6873,26 @@ mod tests {
                 None,
                 &self.worker_tx,
             )
+        }
+
+        fn start_prompted(&mut self, prompt: &str) -> api::FlowSummary {
+            let folder = self.folder_at(Revision::default());
+            self.actor
+                .start_flow(
+                    wt(1),
+                    folder,
+                    None,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::Implement {
+                        prompt: prompt.to_owned(),
+                        pr: lune_domain::flows::PrOpening::Ready,
+                    },
+                    &ShipReviewSkills::default(),
+                    None,
+                    &self.worker_tx,
+                )
+                .unwrap()
         }
 
         fn start(&mut self, spec: &FlowSpec, mode: FlowMode) {
