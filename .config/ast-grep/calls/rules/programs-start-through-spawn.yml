@@ -6,12 +6,11 @@ files:
 ignores:
   - crates/luned/src/program.rs
 message: >-
-  Start a program with luned::program::spawn, run it with one of
-  luned::program's runs, and make a pipe with luned::program::pipe. macOS
-  marks a pipe close-on-exec only after it is made, so a program started
-  in between holds that pipe open, and whoever reads it waits for the
-  program to end. Where only another crate can start it, hold
-  luned::program::keep_pipes over the start.
+  Start a program with luned::program::spawn, status or output, or
+  spawn_tokio for a tokio command, run it with one of luned::program's
+  runs, and make a pipe with luned::program::pipe. macOS marks a pipe
+  close-on-exec only after it is made, so a program started in between
+  holds that pipe open, and whoever reads it waits for the program to end.
 rule:
   all:
     - any:
@@ -26,24 +25,43 @@ rule:
             - has:
                 field: arguments
                 regex: ^\(\s*\)$
+          not:
+            inside:
+              kind: await_expression
+        - kind: call_expression
+          all:
+            - has:
+                field: function
+                kind: field_expression
+                has:
+                  field: field
+                  regex: ^output$
+            - has:
+                field: arguments
+                regex: ^\(\s*\)$
+        - kind: call_expression
+          all:
+            - has:
+                field: function
+                kind: field_expression
+                all:
+                  - has:
+                      field: field
+                      regex: ^status$
+                  - has:
+                      field: value
+                      regex: (Command::new\(|\.(args?|envs?|env_remove|current_dir|stdin|stdout|stderr)\(|(^|_)(command|cmd)$)
+            - has:
+                field: arguments
+                regex: ^\(\s*\)$
         - kind: call_expression
           has:
             field: function
-            regex: (^|::)io::pipe$
+            regex: (^|::)(io|pipe)::pipe(_with)?$
     - not:
         inside:
           kind: mod_item
           has:
             field: name
             regex: ^tests$
-          stopBy: end
-    - not:
-        inside:
-          kind: await_expression
-    - not:
-        inside:
-          kind: block
-          has:
-            kind: let_declaration
-            regex: program::keep_pipes\(\)
           stopBy: end

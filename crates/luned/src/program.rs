@@ -5,7 +5,7 @@ use std::io::{self, PipeReader, PipeWriter, Read, Write as _};
 use std::mem;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -542,16 +542,30 @@ pub fn ends_with_its_starter(command: &mut Command) -> &mut Command {
 
 static STARTING: Mutex<()> = Mutex::new(());
 
-#[must_use]
-pub struct KeepsPipes(#[expect(dead_code, reason = "held for its drop")] MutexGuard<'static, ()>);
-
-pub fn keep_pipes() -> KeepsPipes {
-    KeepsPipes(STARTING.lock().unwrap_or_else(PoisonError::into_inner))
+fn keep_pipes() -> MutexGuard<'static, ()> {
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
     let _kept = keep_pipes();
     command.spawn()
+}
+
+pub fn spawn_tokio(command: &mut tokio::process::Command) -> io::Result<tokio::process::Child> {
+    let _kept = keep_pipes();
+    command.spawn()
+}
+
+pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
+    spawn(command)?.wait()
+}
+
+pub fn output(command: &mut Command) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn(command)?.wait_with_output()
 }
 
 pub fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
@@ -711,7 +725,8 @@ fn in_thread<T: Send + 'static>(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::{self, File, TryLockError};
-    use std::io::Read as _;
+    use std::io::{self, Read as _};
+    use std::os::fd::AsFd as _;
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -720,6 +735,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use lune_waits::{Began, Lasted, OUTLASTING, eventually};
+    use rustix::io::{FdFlags, fcntl_setfd};
     use rustix::process::{self, Pid, Signal};
 
     use super::{
@@ -764,9 +780,15 @@ pub(crate) mod tests {
         lune_waits::heard(what, &heard)
     }
 
-    fn leaves_a_pipe_made_beside_it(start: fn(&mut Command) -> std::io::Result<Child>) {
+    fn leaves_a_pipe_made_beside_it(start: fn(&mut Command) -> io::Result<Child>) {
         let kept = keep_pipes();
-        let (hears, says) = rustix::pipe::pipe().unwrap();
+        let (mut hears, says) = io::pipe().unwrap();
+        let mark = |flags| {
+            for end in [hears.as_fd(), says.as_fd()] {
+                fcntl_setfd(end, flags).unwrap();
+            }
+        };
+        mark(FdFlags::empty());
         let (runs, running) = mpsc::channel();
         let starting = thread::spawn(move || {
             let mut sleeps = Command::new("sleep");
@@ -777,14 +799,12 @@ pub(crate) mod tests {
         lune_waits::never("a program starts while a pipe is made", || {
             running.try_recv().ok()
         });
-        for end in [&hears, &says] {
-            rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC).unwrap();
-        }
+        mark(FdFlags::CLOEXEC);
         drop(kept);
         let mut child = starting.join().unwrap();
         drop(says);
         let (ended, end) = mpsc::channel();
-        thread::spawn(move || ended.send(File::from(hears).read(&mut [0]).unwrap()));
+        thread::spawn(move || ended.send(hears.read(&mut [0]).unwrap()));
         let read = lune_waits::heard("the pipe ends with its one writer", &end);
         child.kill().unwrap();
         child.wait().unwrap();

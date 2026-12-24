@@ -804,8 +804,7 @@ mod freedesktop {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _kept = luned::program::keep_pipes();
-        let _ = play.spawn();
+        let _ = luned::program::spawn_tokio(&mut play);
     }
 
     pub async fn post_one_shot(title: &str, body: &str) -> zbus::Result<()> {
@@ -1495,12 +1494,13 @@ fn run_focus_hook(hook: &str, title: Option<&str>) -> Result<(), String> {
     } else {
         command.env_remove("LUNE_WINDOW_TITLE");
     }
-    let status = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("tray.focus_command failed to start: {error}"))?;
+    let status = luned::program::status(
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("tray.focus_command failed to start: {error}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1518,17 +1518,18 @@ pub fn raise_window(title: Option<&str>) -> Result<(), String> {
     {
         let _ = title;
         let bundle = crate::terminal::macos_bundle_id();
-        let status = std::process::Command::new("open")
-            .args(["-b", &bundle])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|error| {
-                format!(
-                    "could not activate {bundle} via open: {error}; check [tray].macos_bundle_id in config.toml"
-                )
-            })?;
+        let status = luned::program::status(
+            std::process::Command::new("open")
+                .args(["-b", &bundle])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .map_err(|error| {
+            format!(
+                "could not activate {bundle} via open: {error}; check [tray].macos_bundle_id in config.toml"
+            )
+        })?;
         if status.success() {
             Ok(())
         } else {
@@ -1567,12 +1568,13 @@ pub fn raise_window(title: Option<&str>) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn raise_hyprland(signature: &std::ffi::OsStr, title: Option<&str>) -> Result<(), String> {
-    let clients = std::process::Command::new("hyprctl")
-        .env(HYPRLAND_SIGNATURE, signature)
-        .args(["clients", "-j"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("hyprctl clients failed: {error}"))?;
+    let clients = luned::program::output(
+        std::process::Command::new("hyprctl")
+            .env(HYPRLAND_SIGNATURE, signature)
+            .args(["clients", "-j"])
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("hyprctl clients failed: {error}"))?;
     if !clients.status.success() {
         return Err(format!("hyprctl clients exited with {}", clients.status));
     }
@@ -1582,14 +1584,15 @@ fn raise_hyprland(signature: &std::ffi::OsStr, title: Option<&str>) -> Result<()
             "could not find an open lune window in Hyprland; set [tray].focus_command if your terminal overrides window titles"
                 .to_owned()
         })?;
-    let status = std::process::Command::new("hyprctl")
-        .env(HYPRLAND_SIGNATURE, signature)
-        .args(["dispatch", "focuswindow", &at])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("hyprctl focuswindow failed: {error}"))?;
+    let status = luned::program::status(
+        std::process::Command::new("hyprctl")
+            .env(HYPRLAND_SIGNATURE, signature)
+            .args(["dispatch", "focuswindow", &at])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("hyprctl focuswindow failed: {error}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1599,12 +1602,13 @@ fn raise_hyprland(signature: &std::ffi::OsStr, title: Option<&str>) -> Result<()
 
 #[cfg(not(target_os = "macos"))]
 fn raise_sway(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), String> {
-    let tree = std::process::Command::new("swaymsg")
-        .env(SWAY_SOCKET, socket)
-        .args(["-t", "get_tree"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("swaymsg get_tree failed: {error}"))?;
+    let tree = luned::program::output(
+        std::process::Command::new("swaymsg")
+            .env(SWAY_SOCKET, socket)
+            .args(["-t", "get_tree"])
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("swaymsg get_tree failed: {error}"))?;
     if !tree.status.success() {
         return Err(format!("swaymsg get_tree exited with {}", tree.status));
     }
@@ -1615,14 +1619,15 @@ fn raise_sway(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), Strin
                 .to_owned()
         })?;
     let criteria = format!("[con_id={id}] focus");
-    let status = std::process::Command::new("swaymsg")
-        .env(SWAY_SOCKET, socket)
-        .arg(&criteria)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("swaymsg focus failed: {error}"))?;
+    let status = luned::program::status(
+        std::process::Command::new("swaymsg")
+            .env(SWAY_SOCKET, socket)
+            .arg(&criteria)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("swaymsg focus failed: {error}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1632,12 +1637,13 @@ fn raise_sway(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), Strin
 
 #[cfg(not(target_os = "macos"))]
 fn raise_niri(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), String> {
-    let windows = std::process::Command::new("niri")
-        .env(NIRI_SOCKET, socket)
-        .args(["msg", "--json", "windows"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("niri msg windows failed: {error}"))?;
+    let windows = luned::program::output(
+        std::process::Command::new("niri")
+            .env(NIRI_SOCKET, socket)
+            .args(["msg", "--json", "windows"])
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("niri msg windows failed: {error}"))?;
     if !windows.status.success() {
         return Err(format!("niri msg windows exited with {}", windows.status));
     }
@@ -1648,14 +1654,15 @@ fn raise_niri(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), Strin
                 .to_owned()
         })?;
     let id_str = id.to_string();
-    let status = std::process::Command::new("niri")
-        .env(NIRI_SOCKET, socket)
-        .args(["msg", "action", "focus-window", "--id", &id_str])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("niri msg focus-window failed: {error}"))?;
+    let status = luned::program::status(
+        std::process::Command::new("niri")
+            .env(NIRI_SOCKET, socket)
+            .args(["msg", "action", "focus-window", "--id", &id_str])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("niri msg focus-window failed: {error}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1665,11 +1672,12 @@ fn raise_niri(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), Strin
 
 #[cfg(not(target_os = "macos"))]
 fn raise_wmctrl(title: Option<&str>) -> Result<(), String> {
-    let listed = std::process::Command::new("wmctrl")
-        .arg("-l")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("wmctrl -l failed: {error}"))?;
+    let listed = luned::program::output(
+        std::process::Command::new("wmctrl")
+            .arg("-l")
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("wmctrl -l failed: {error}"))?;
     if !listed.status.success() {
         return Err(format!("wmctrl -l exited with {}", listed.status));
     }
@@ -1678,13 +1686,14 @@ fn raise_wmctrl(title: Option<&str>) -> Result<(), String> {
         "could not find an open lune window via wmctrl; set [tray].focus_command if your terminal overrides window titles"
             .to_owned()
     })?;
-    let status = std::process::Command::new("wmctrl")
-        .args(["-i", "-a", &id])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("wmctrl focus failed: {error}"))?;
+    let status = luned::program::status(
+        std::process::Command::new("wmctrl")
+            .args(["-i", "-a", &id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("wmctrl focus failed: {error}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1695,11 +1704,12 @@ fn raise_wmctrl(title: Option<&str>) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn raise_xdotool(title: Option<&str>) -> Result<(), String> {
     let pattern = xdotool_name_pattern(title);
-    let listed = std::process::Command::new("xdotool")
-        .args(["search", "--name", &pattern])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("xdotool search failed: {error}"))?;
+    let listed = luned::program::output(
+        std::process::Command::new("xdotool")
+            .args(["search", "--name", &pattern])
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("xdotool search failed: {error}"))?;
     if !listed.status.success() {
         return Err(format!("xdotool search exited with {}", listed.status));
     }
@@ -1708,13 +1718,14 @@ fn raise_xdotool(title: Option<&str>) -> Result<(), String> {
         "could not find an open lune window via xdotool; set [tray].focus_command if your terminal overrides window titles"
             .to_owned()
     })?;
-    let status = std::process::Command::new("xdotool")
-        .args(["windowactivate", &id])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| format!("xdotool windowactivate failed: {error}"))?;
+    let status = luned::program::status(
+        std::process::Command::new("xdotool")
+            .args(["windowactivate", &id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .map_err(|error| format!("xdotool windowactivate failed: {error}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1861,7 +1872,7 @@ mod notifier {
     pub(super) fn run(args: &[String]) -> Result<(), String> {
         let mut notifier = Command::new("terminal-notifier");
         notifier.args(args).stdin(Stdio::null());
-        match notifier.output() {
+        match luned::program::output(&mut notifier) {
             Ok(output) if output.status.success() => Ok(()),
             Ok(output) => {
                 let said = String::from_utf8_lossy(&output.stderr);

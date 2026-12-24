@@ -1,13 +1,22 @@
 id: programs-start-through-spawn
 valid:
   - "fn f(command: &mut Command) { let child = program::spawn(command); }"
+  - "fn f(command: &mut tokio::process::Command) { let child = program::spawn_tokio(command); }"
+  - "fn f(command: &mut Command) { let status = program::status(command.stdin(Stdio::null())); }"
+  - "fn f() { let output = program::output(&mut Command::new(PROGRAM)); }"
   - "fn f() { let ends = program::pipe(); }"
   - "fn f() { thread::Builder::new().spawn(move || work()); }"
-  - "fn f(command: &mut Command) { let child = { let _kept = program::keep_pipes(); command.kill_on_drop(true).spawn()? }; }"
+  - "fn f(agent: &Agent) { let status = agent.standing.status(); }"
   - "mod tests { fn f() { let child = Command::new(\"sleep\").arg(\"60\").spawn().unwrap(); } }"
   - "async fn f(tray: Tray) { let handle = tray.spawn().await; }"
 invalid:
   - "fn f(command: &mut Command) { let child = command.spawn(); }"
   - "fn f() { let child = Command::new(PROGRAM).stdin(Stdio::null()).spawn()?; }"
+  - "fn f(command: &mut Command) { let _ = program::keep_pipes(); let child = command.spawn(); }"
+  - "fn f(command: &mut Command) { let output = command.output(); }"
+  - "async fn f(command: &mut Command) { let output = command.output().await; }"
+  - "fn f(command: &mut Command) { let status = command.status(); }"
+  - "fn f() { let status = Command::new(PROGRAM).stdin(Stdio::null()).status()?; }"
   - "fn f() { let ends = io::pipe()?; }"
   - "fn f() { let ends = std::io::pipe()?; }"
+  - "fn f() { let ends = rustix::pipe::pipe_with(flags)?; }"

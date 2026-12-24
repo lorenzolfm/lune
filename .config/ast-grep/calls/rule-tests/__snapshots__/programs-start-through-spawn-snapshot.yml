@@ -1,5 +1,23 @@
 id: programs-start-through-spawn
 snapshots:
+  "async fn f(command: &mut Command) { let output = command.output().await; }":
+    labels:
+    - source: command.output()
+      style: primary
+      start: 49
+      end: 65
+    - source: output
+      style: secondary
+      start: 57
+      end: 63
+    - source: command.output
+      style: secondary
+      start: 49
+      end: 63
+    - source: ()
+      style: secondary
+      start: 63
+      end: 65
   "fn f() { let child = Command::new(PROGRAM).stdin(Stdio::null()).spawn()?; }":
     labels:
     - source: Command::new(PROGRAM).stdin(Stdio::null()).spawn()
@@ -28,6 +46,16 @@ snapshots:
       style: secondary
       start: 20
       end: 28
+  "fn f() { let ends = rustix::pipe::pipe_with(flags)?; }":
+    labels:
+    - source: rustix::pipe::pipe_with(flags)
+      style: primary
+      start: 20
+      end: 50
+    - source: rustix::pipe::pipe_with
+      style: secondary
+      start: 20
+      end: 43
   "fn f() { let ends = std::io::pipe()?; }":
     labels:
     - source: std::io::pipe()
@@ -38,6 +66,46 @@ snapshots:
       style: secondary
       start: 20
       end: 33
+  "fn f() { let status = Command::new(PROGRAM).stdin(Stdio::null()).status()?; }":
+    labels:
+    - source: Command::new(PROGRAM).stdin(Stdio::null()).status()
+      style: primary
+      start: 22
+      end: 73
+    - source: status
+      style: secondary
+      start: 65
+      end: 71
+    - source: Command::new(PROGRAM).stdin(Stdio::null())
+      style: secondary
+      start: 22
+      end: 64
+    - source: Command::new(PROGRAM).stdin(Stdio::null()).status
+      style: secondary
+      start: 22
+      end: 71
+    - source: ()
+      style: secondary
+      start: 71
+      end: 73
+  "fn f(command: &mut Command) { let _ = program::keep_pipes(); let child = command.spawn(); }":
+    labels:
+    - source: command.spawn()
+      style: primary
+      start: 73
+      end: 88
+    - source: spawn
+      style: secondary
+      start: 81
+      end: 86
+    - source: command.spawn
+      style: secondary
+      start: 73
+      end: 86
+    - source: ()
+      style: secondary
+      start: 86
+      end: 88
   "fn f(command: &mut Command) { let child = command.spawn(); }":
     labels:
     - source: command.spawn()
@@ -56,3 +124,43 @@ snapshots:
       style: secondary
       start: 55
       end: 57
+  "fn f(command: &mut Command) { let output = command.output(); }":
+    labels:
+    - source: command.output()
+      style: primary
+      start: 43
+      end: 59
+    - source: output
+      style: secondary
+      start: 51
+      end: 57
+    - source: command.output
+      style: secondary
+      start: 43
+      end: 57
+    - source: ()
+      style: secondary
+      start: 57
+      end: 59
+  "fn f(command: &mut Command) { let status = command.status(); }":
+    labels:
+    - source: command.status()
+      style: primary
+      start: 43
+      end: 59
+    - source: status
+      style: secondary
+      start: 51
+      end: 57
+    - source: command
+      style: secondary
+      start: 43
+      end: 50
+    - source: command.status
+      style: secondary
+      start: 43
+      end: 57
+    - source: ()
+      style: secondary
+      start: 57
+      end: 59
