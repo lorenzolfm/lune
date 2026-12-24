@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::time::SystemTime;
 
 use lune_protocol::program_resume::ReportedAt;
@@ -9,8 +10,8 @@ use lune_protocol::v1::{self as api, terminal};
 use crate::agent::{FlowHarness, Harness};
 
 use crate::flows::{
-    BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, FlowTitle, REASON_BYTES_MAX,
-    ReviewSkills, SessionId, StepAt, StepLimits,
+    BADGE_BYTES_MAX, DependencySummary, FlowControl, FlowLabel, FlowMode, FlowStatus, FlowTitle,
+    REASON_BYTES_MAX, ReviewSkills, SessionId, StepAt, StepLimits,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
@@ -45,6 +46,9 @@ pub struct FlowRow {
     pub land_hold_editable: bool,
     pub since: Option<SystemTime>,
     pub title: Option<FlowTitle>,
+    pub up_next: Option<NonZeroU32>,
+    pub start_after: Option<DependencySummary>,
+    pub land_after: Option<DependencySummary>,
 }
 
 impl FlowRow {
@@ -138,6 +142,23 @@ impl FlowRow {
                     .ok_or_else(|| format!("flow since {secs}s is past what a clock reads"))?,
             ),
         };
+        let up_next = said
+            .up_next
+            .map(|number| {
+                NonZeroU32::new(number).ok_or_else(|| "a flow is number 0 in the order".to_owned())
+            })
+            .transpose()?;
+        if up_next.is_some() && status != FlowStatus::Queued {
+            return Err("only a queued flow has a number in the order".to_owned());
+        }
+        let after = |said: &Option<api::FlowDependency>| {
+            let said = said.as_ref();
+            said.map(DependencySummary::of_api).transpose()
+        };
+        let start_after = after(&said.start_after)?;
+        if start_after.is_some() && status != FlowStatus::Queued {
+            return Err("only a queued flow waits to start after another".to_owned());
+        }
         let limit_resets_at = match paused.and_then(|paused| paused.limit_resets_at_secs) {
             Some(secs) => {
                 if !status.waits_for_limit() {
@@ -188,6 +209,9 @@ impl FlowRow {
             land_hold_editable: said.land_hold_editable,
             since,
             title: said.title.as_deref().and_then(FlowTitle::folded),
+            up_next,
+            start_after,
+            land_after: after(&said.land_after)?,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
@@ -198,6 +222,11 @@ impl FlowRow {
     #[must_use]
     pub fn is_held(&self) -> bool {
         matches!(self.status, FlowStatus::Held { .. })
+    }
+
+    pub fn waits_for(&self) -> impl Iterator<Item = WorktreeId> {
+        let after = [self.start_after.as_ref(), self.land_after.as_ref()];
+        after.into_iter().flatten().filter_map(|it| it.worktree)
     }
 
     #[must_use]
@@ -1568,6 +1597,54 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_row_reads_its_number_and_what_it_waits_for() {
+        let said = |status, up_next, start_after: Option<(&str, Option<u64>)>| {
+            FlowRow::of_api(&api::FlowSummary {
+                worktree: 11,
+                flow_name: "ship".to_owned(),
+                mode: api::FlowMode::Unattended.into(),
+                harness: api::Harness::ClaudeCode.into(),
+                step_number: 1,
+                step_total: 3,
+                stage_label: "implement".to_owned(),
+                badge: "queued".to_owned(),
+                status: Some(status),
+                up_next,
+                start_after: start_after.map(|(target, worktree)| api::FlowDependency {
+                    target: target.to_owned(),
+                    worktree,
+                }),
+                land_after: Some(api::FlowDependency {
+                    target: "#7".to_owned(),
+                    worktree: Some(13),
+                }),
+                ..api::FlowSummary::default()
+            })
+        };
+        let queued = || api::flow_summary::Status::Queued(());
+        let running = || api::flow_summary::Status::Running(());
+
+        let row = said(queued(), Some(2), Some(("#1602", Some(12)))).unwrap();
+        assert_eq!(row.up_next, NonZeroU32::new(2));
+        assert_eq!(row.start_after.as_ref().unwrap().target, "#1602");
+        let waits_for: Vec<u64> = row.waits_for().map(WorktreeId::get).collect();
+        assert_eq!(waits_for, [12, 13]);
+
+        let unordered = said(queued(), None, None).unwrap();
+        assert_eq!(unordered.status, FlowStatus::Queued);
+        assert_eq!(unordered.up_next, None);
+        assert_eq!(said(running(), None, None).unwrap().waits_for().count(), 1);
+
+        assert!(said(queued(), Some(0), None).is_err());
+        assert!(said(running(), Some(1), None).is_err());
+        assert!(said(running(), None, Some(("#1602", None))).is_err());
+        assert!(said(queued(), None, Some((" ", None))).is_err());
+        assert!(said(queued(), None, Some(("#1602", Some(0)))).is_err());
+        let long = "x".repeat(REASON_BYTES_MAX + 1);
+        assert!(said(queued(), None, Some((&long, None))).is_err());
+    }
+
+    #[test]
     fn flow_row_accepts_valid_summary_and_rejects_illegal_wire_values() {
         let valid = || api::FlowSummary {
             worktree: 11,
@@ -1597,6 +1674,9 @@ mod tests {
             land_hold_editable: false,
             since_secs: None,
             title: None,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());

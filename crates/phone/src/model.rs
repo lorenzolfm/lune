@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::flows::DependencySummary;
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
@@ -425,6 +426,8 @@ pub struct Flow {
     pub overnight: bool,
     pub pending_land_hold: Option<String>,
     pub land_hold_editable: bool,
+    pub up_next: Option<u32>,
+    pub land_after: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -947,7 +950,11 @@ impl Model {
         inbox.sort_by_key(|agent| Reverse(agent.since));
         needs.sort_by_key(|need| Reverse(need.since));
         let mut flows: Vec<FlowEntry> = machines.iter().flat_map(flows_of).collect();
-        flows.sort_by_key(|entry| (entry.flow.since.is_none(), entry.flow.since));
+        flows.sort_by_cached_key(|entry| {
+            let flow = &entry.flow;
+            let up_next = flow.up_next.map(|number| (entry.machine.clone(), number));
+            (up_next, flow.since.is_none(), flow.since)
+        });
         Model {
             machines,
             inbox,
@@ -1392,6 +1399,18 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
     }
     let state = flow_state_of(said)?;
+    if said.up_next == Some(0) {
+        return Err("a waiting flow is numbered 0".to_owned());
+    }
+    if said.up_next.is_some() && state != FlowState::Queued {
+        return Err("only a waiting flow has a number".to_owned());
+    }
+    let land_after = said
+        .land_after
+        .as_ref()
+        .map(DependencySummary::of_api)
+        .transpose()?
+        .map(|after| after.target);
     let active_view = said
         .active_view
         .map(|id| ViewId::of(id).ok_or("flow active view has id 0"))
@@ -1527,6 +1546,8 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
         overnight: said.overnight,
         pending_land_hold,
         land_hold_editable: said.land_hold_editable,
+        up_next: said.up_next,
+        land_after,
     })
 }
 
@@ -2010,6 +2031,9 @@ mod tests {
             overnight: false,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
             since_secs: None,
         }
     }
@@ -3387,6 +3411,9 @@ mod tests {
             overnight: false,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
             since_secs: None,
         };
         let confirming = flow_of(
@@ -4371,6 +4398,56 @@ mod tests {
             Some(TerminalKey::of("devbox", &key(41)).unwrap())
         );
         assert_eq!(model.machines[0].at, At::bridged("nixos", "user@devbox"));
+    }
+
+    #[test]
+    fn waiting_flows_keep_their_machine_s_order_and_say_what_they_wait_for() {
+        let queued = |id: u64, up_next: Option<u32>| api::FlowSummary {
+            status: Some(api::flow_summary::Status::Queued(())),
+            badge: "queued".to_owned(),
+            detail: Some("starts after #7 lands".to_owned()),
+            since_secs: Some(100 - id),
+            up_next,
+            land_after: (id == 1).then(|| api::FlowDependency {
+                target: "#8".to_owned(),
+                worktree: None,
+            }),
+            ..paused(id)
+        };
+        let worktrees = [
+            (1, "first", Some(1)),
+            (2, "second", Some(2)),
+            (3, "old", None),
+        ]
+        .map(|(id, name, up_next)| {
+            let mut worktree = worktree_with(id, name, 10 + u32::try_from(id).unwrap());
+            worktree.flow = Some(queued(id, up_next));
+            worktree
+        });
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(worktrees.to_vec())])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let flows: Vec<_> = model
+            .flows
+            .iter()
+            .map(|entry| (entry.worktree_name.as_str(), entry.flow.up_next))
+            .collect();
+        assert_eq!(
+            flows,
+            [("old", None), ("first", Some(1)), ("second", Some(2))]
+        );
+        let first = &model.flows[1].flow;
+        assert_eq!(first.detail.as_deref(), Some("starts after #7 lands"));
+        assert_eq!(first.land_after.as_deref(), Some("#8"));
+
+        assert!(flow_of(1, &queued(1, Some(0))).is_err());
+        let running = api::FlowSummary {
+            status: Some(api::flow_summary::Status::Running(())),
+            ..queued(1, Some(1))
+        };
+        assert!(flow_of(1, &running).is_err());
     }
 
     #[test]

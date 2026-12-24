@@ -11,7 +11,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{self, GitOid};
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_domain::rows::{FlowRow, Project};
-use lune_protocol::github::{GitHubPullPage, PullPage};
+use lune_protocol::github::GitHubPullPage;
 use luned::api::{
     ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, ListFlowsRequest,
     ListFlowsResponse, ReportFlowStepRequest, SetFlowLimitsRequest,
@@ -39,6 +39,7 @@ pub enum Action {
     Takeover,
     Dismiss,
     Hold,
+    Move,
     Limit,
     Report,
     Abort,
@@ -56,6 +57,8 @@ pub struct Args {
     pub skills: Option<String>,
     pub hold: Option<String>,
     pub land_after: Option<String>,
+    pub start_after: Option<String>,
+    pub order: OrderArgs,
     pub clear: bool,
     pub timeout_secs: Option<u64>,
     pub idle_secs: Option<u64>,
@@ -63,12 +66,65 @@ pub struct Args {
     pub from: Option<StepHarness>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderArgs {
+    pub first: bool,
+    pub last: bool,
+    pub before: Option<String>,
+}
+
+impl OrderArgs {
+    fn is_said(&self) -> bool {
+        self.first || self.last || self.before.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliTarget {
+    Typed(flows::AskedDependency),
+    Dir(PathBuf),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliLandHold {
     Manual(Option<flows::HoldReason>),
-    AfterPr(PullPage),
-    AfterPrNumber(NonZeroU32),
-    AfterDir(PathBuf),
+    After(CliTarget),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliTerms {
+    pub land_hold: Option<CliLandHold>,
+    pub start_after: Option<CliTarget>,
+    pub first: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TermFlags<'a> {
+    pub hold: Option<&'a str>,
+    pub land_after: Option<&'a str>,
+    pub start_after: Option<&'a str>,
+    pub first: bool,
+}
+
+impl TermFlags<'_> {
+    #[must_use]
+    pub const fn is_said(&self) -> bool {
+        self.hold.is_some() || self.land_after.is_some() || self.start_after.is_some() || self.first
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HoldChange {
+    Land(CliLandHold),
+    Start(CliTarget),
+    Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CliMove {
+    First,
+    Last,
+    Before(PathBuf),
 }
 
 struct StartArgs<'a> {
@@ -79,7 +135,7 @@ struct StartArgs<'a> {
     flow_name: Option<&'a str>,
     prompt: Option<&'a str>,
     skills: flows::ShipReviewSkills,
-    land_hold: Option<CliLandHold>,
+    terms: Box<CliTerms>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +167,11 @@ enum ResolvedAction<'a> {
     },
     Hold {
         dir: Option<&'a Path>,
-        land_hold: Option<CliLandHold>,
+        change: HoldChange,
+    },
+    Move {
+        dir: Option<&'a Path>,
+        to: CliMove,
     },
     Limit {
         dir: Option<PathBuf>,
@@ -147,9 +207,8 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         ResolvedAction::Control { dir, control: kind } => {
             control(&tasks, &daemon, folder, dir, kind)
         }
-        ResolvedAction::Hold { dir, land_hold } => {
-            set_hold(&tasks, &daemon, folder, dir, land_hold.as_ref())
-        }
+        ResolvedAction::Hold { dir, change } => set_hold(&tasks, &daemon, folder, dir, &change),
+        ResolvedAction::Move { dir, to } => move_flow(&tasks, &daemon, folder, dir, &to),
         ResolvedAction::Limit { dir, update } => {
             set_limits(&tasks, &daemon, folder, dir.as_deref(), update)
         }
@@ -182,10 +241,24 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         );
     }
     if !matches!(action, Action::Start | Action::Hold)
-        && (args.hold.is_some() || args.land_after.is_some())
+        && (args.hold.is_some() || args.land_after.is_some() || args.start_after.is_some())
     {
         return Err(
-            "--hold and --land-after apply to `lune flow start` and `lune flow hold`".to_owned(),
+            "--hold, --land-after and --start-after apply to `lune flow start` and `lune flow \
+             hold`"
+                .to_owned(),
+        );
+    }
+    let placed = match action {
+        Action::Move => false,
+        Action::Start => args.order.last || args.order.before.is_some(),
+        _ => args.order.is_said(),
+    };
+    if placed {
+        return Err(
+            "--first applies to `lune flow start` and `lune flow move`, --last and --before to \
+             `lune flow move`"
+                .to_owned(),
         );
     }
     if !matches!(action, Action::Hold) && args.clear {
@@ -244,7 +317,12 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                 Some(raw) => parse_cli_ship_skills(raw)?,
                 None => flows::ShipReviewSkills::Default,
             };
-            let land_hold = parse_cli_land_hold(args.hold.as_deref(), args.land_after.as_deref())?;
+            let terms = parse_cli_terms(TermFlags {
+                hold: args.hold.as_deref(),
+                land_after: args.land_after.as_deref(),
+                start_after: args.start_after.as_deref(),
+                first: args.order.first,
+            })?;
             ResolvedAction::Start(StartArgs {
                 dir,
                 mode: if args.interactive {
@@ -257,7 +335,7 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                 flow_name: args.flow.as_deref(),
                 prompt: args.prompt.as_deref(),
                 skills,
-                land_hold,
+                terms: Box::new(terms),
             })
         }
         Action::Advance => ResolvedAction::Control {
@@ -292,33 +370,14 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             dir,
             control: FlowControl::DismissNotice,
         },
-        Action::Hold => {
-            let land_hold = if args.clear {
-                if !args.positional.is_empty() || args.hold.is_some() || args.land_after.is_some() {
-                    return Err(
-                        "`lune flow hold --clear` cannot be combined with a hold reason or \
-                         --land-after"
-                            .to_owned(),
-                    );
-                }
-                None
-            } else if !args.positional.is_empty() {
-                if args.hold.is_some() || args.land_after.is_some() {
-                    return Err(
-                        "pass either a positional reason or --hold / --land-after to `lune flow \
-                         hold`"
-                            .to_owned(),
-                    );
-                }
-                let joined = args.positional.join(" ");
-                parse_cli_land_hold(Some(&joined), None)?
-            } else if args.hold.is_some() || args.land_after.is_some() {
-                parse_cli_land_hold(args.hold.as_deref(), args.land_after.as_deref())?
-            } else {
-                Some(CliLandHold::Manual(None))
-            };
-            ResolvedAction::Hold { dir, land_hold }
-        }
+        Action::Hold => ResolvedAction::Hold {
+            dir,
+            change: resolve_hold(args)?,
+        },
+        Action::Move => ResolvedAction::Move {
+            dir,
+            to: resolve_move(&args.order)?,
+        },
         Action::Limit => {
             let (dir, update) = parse_limit_args(args)?;
             ResolvedAction::Limit { dir, update }
@@ -341,6 +400,56 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         },
     };
     Ok(resolved)
+}
+
+fn resolve_hold(args: &Args) -> Result<HoldChange, String> {
+    let targets = [&args.hold, &args.land_after, &args.start_after];
+    let flags = targets.into_iter().flatten().count();
+    if args.clear {
+        if !args.positional.is_empty() || flags > 0 {
+            return Err(
+                "`lune flow hold --clear` cannot be combined with a hold reason, --land-after or \
+                 --start-after"
+                    .to_owned(),
+            );
+        }
+        return Ok(HoldChange::Clear);
+    }
+    if flags + usize::from(!args.positional.is_empty()) > 1 {
+        return Err(
+            "pass one of a positional reason, --hold, --land-after or --start-after to `lune \
+             flow hold`"
+                .to_owned(),
+        );
+    }
+    let joined = args.positional.join(" ");
+    let hold = if args.positional.is_empty() {
+        args.hold.as_deref()
+    } else {
+        Some(joined.as_str())
+    };
+    let terms = parse_cli_terms(TermFlags {
+        hold,
+        land_after: args.land_after.as_deref(),
+        start_after: args.start_after.as_deref(),
+        first: false,
+    })?;
+    Ok(match (terms.start_after, terms.land_hold) {
+        (Some(after), _) => HoldChange::Start(after),
+        (None, Some(hold)) => HoldChange::Land(hold),
+        (None, None) => HoldChange::Land(CliLandHold::Manual(None)),
+    })
+}
+
+fn resolve_move(order: &OrderArgs) -> Result<CliMove, String> {
+    match (order.first, order.last, order.before.as_deref()) {
+        (true, false, None) => Ok(CliMove::First),
+        (false, true, None) => Ok(CliMove::Last),
+        (false, false, Some(dir)) => cli_dir(dir)
+            .map(CliMove::Before)
+            .ok_or_else(|| format!("{dir:?} is not a worktree directory")),
+        _ => Err("`lune flow move` takes one of --first, --last or --before <DIR>".to_owned()),
+    }
 }
 
 fn resolve_switch(args: &Args, action: Action, to: FlowHarness) -> Result<SwitchArgs<'_>, String> {
@@ -445,83 +554,163 @@ pub fn parse_cli_review_skills(raw: &str) -> Result<flows::ReviewSkills, String>
     flows::ReviewSkills::from_list(parsed)
 }
 
-pub fn parse_cli_land_hold(
-    hold: Option<&str>,
-    land_after: Option<&str>,
-) -> Result<Option<CliLandHold>, String> {
-    let cwd = env::current_dir().map_err(|error| format!("no working directory: {error}"))?;
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute());
-    parse_cli_land_hold_in(hold, land_after, &cwd, home.as_deref(), Path::is_dir)
+struct Where {
+    cwd: PathBuf,
+    home: Option<PathBuf>,
 }
 
-fn parse_cli_land_hold_in(
-    hold: Option<&str>,
-    land_after: Option<&str>,
-    cwd: &Path,
-    home: Option<&Path>,
-    is_dir: impl Fn(&Path) -> bool,
-) -> Result<Option<CliLandHold>, String> {
-    match (hold, land_after) {
-        (Some(_), Some(_)) => Err("--hold and --land-after cannot be used together".to_owned()),
-        (None, None) => Ok(None),
-        (Some(raw), None) => {
-            if raw.trim().is_empty() {
-                Ok(Some(CliLandHold::Manual(None)))
-            } else {
-                Ok(Some(CliLandHold::Manual(Some(flows::HoldReason::parse(
-                    raw,
-                )?))))
-            }
-        }
-        (None, Some(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(
-                    "--land-after needs a pull request URL, #N, or worktree directory".to_owned(),
-                );
-            }
-            if let Some(rest) = trimmed.strip_prefix('#') {
-                let digits = !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit());
-                let number = rest.parse::<NonZeroU32>().ok().filter(|_| digits);
-                return number
-                    .map(|number| Some(CliLandHold::AfterPrNumber(number)))
-                    .ok_or_else(|| format!("{trimmed} is not a pull request number"));
-            }
-            if let Ok(page) = luned::ack::parse_pull_link(trimmed) {
-                return Ok(Some(CliLandHold::AfterPr(page)));
-            }
-            let dir = match (Dir::below_home(trimmed), home) {
-                (Some(""), Some(home)) => home.to_path_buf(),
-                (Some(below), Some(home)) => home.join(below.trim_start_matches('/')),
-                _ => cwd.join(trimmed),
-            };
-            if is_dir(&dir) {
-                return Ok(Some(CliLandHold::AfterDir(dir)));
-            }
-            Err(format!(
-                "{trimmed:?} is not a pull request URL, #N, or existing worktree directory"
-            ))
+impl Where {
+    fn here() -> Result<Where, String> {
+        Ok(Where {
+            cwd: env::current_dir().map_err(|error| format!("no working directory: {error}"))?,
+            home: env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute()),
+        })
+    }
+
+    fn folder(&self, said: &str) -> PathBuf {
+        match (Dir::below_home(said), &self.home) {
+            (Some(""), Some(home)) => home.clone(),
+            (Some(below), Some(home)) => home.join(below.trim_start_matches('/')),
+            _ => self.cwd.join(said),
         }
     }
 }
 
+fn cli_dir(said: &str) -> Option<PathBuf> {
+    let dir = Where::here().ok()?.folder(said.trim());
+    dir.is_dir().then_some(dir)
+}
+
+pub fn parse_cli_terms(flags: TermFlags<'_>) -> Result<CliTerms, String> {
+    if !flags.is_said() {
+        return Ok(CliTerms::default());
+    }
+    parse_cli_terms_in(flags, &Where::here()?, Path::is_dir)
+}
+
+fn parse_cli_terms_in(
+    flags: TermFlags<'_>,
+    at: &Where,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<CliTerms, String> {
+    let land_hold = match (flags.hold, flags.land_after) {
+        (Some(_), Some(_)) => {
+            return Err("--hold and --land-after cannot be used together".to_owned());
+        }
+        (None, None) => None,
+        (Some(raw), None) if raw.trim().is_empty() => Some(CliLandHold::Manual(None)),
+        (Some(raw), None) => Some(CliLandHold::Manual(Some(flows::HoldReason::parse(raw)?))),
+        (None, Some(raw)) => Some(CliLandHold::After(parse_cli_target(
+            "--land-after",
+            raw,
+            at,
+            &is_dir,
+        )?)),
+    };
+    let start_after = flags
+        .start_after
+        .map(|raw| parse_cli_target("--start-after", raw, at, &is_dir))
+        .transpose()?;
+    Ok(CliTerms {
+        land_hold,
+        start_after,
+        first: flags.first,
+    })
+}
+
+pub fn typed_target(said: &str) -> Option<Result<flows::AskedDependency, String>> {
+    let said = said.trim();
+    if let Some(rest) = said.strip_prefix('#') {
+        let digits = !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit());
+        let number = rest.parse::<NonZeroU32>().ok().filter(|_| digits);
+        return Some(
+            number
+                .map(flows::AskedDependency::PrNumber)
+                .ok_or_else(|| format!("{said} is not a pull request number")),
+        );
+    }
+    let page = luned::ack::parse_pull_link(said).ok()?;
+    Some(Ok(flows::AskedDependency::Pr(page)))
+}
+
+fn parse_cli_target(
+    flag: &str,
+    raw: &str,
+    at: &Where,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<CliTarget, String> {
+    let said = raw.trim();
+    if said.is_empty() {
+        return Err(format!(
+            "{flag} needs a pull request URL, #N, or worktree directory"
+        ));
+    }
+    if let Some(typed) = typed_target(said) {
+        return typed.map(CliTarget::Typed);
+    }
+    let dir = at.folder(said);
+    if is_dir(&dir) {
+        return Ok(CliTarget::Dir(dir));
+    }
+    Err(format!(
+        "{said:?} is not a pull request URL, #N, or existing worktree directory"
+    ))
+}
+
+fn resolve_target(
+    projects: &[Project],
+    target: &CliTarget,
+) -> Result<flows::AskedDependency, String> {
+    Ok(match target {
+        CliTarget::Typed(asked) => asked.clone(),
+        CliTarget::Dir(dir) => {
+            flows::AskedDependency::Worktree(resolve_worktree(projects, Some(dir))?)
+        }
+    })
+}
+
 fn resolve_land_hold(
     projects: &[Project],
-    hold: Option<&CliLandHold>,
-) -> Result<Option<flows::StartLandHold>, String> {
-    match hold {
-        None => Ok(None),
-        Some(CliLandHold::Manual(reason)) => Ok(Some(flows::StartLandHold::Manual(reason.clone()))),
-        Some(CliLandHold::AfterPr(pr)) => Ok(Some(flows::StartLandHold::AfterPr(pr.clone()))),
-        Some(CliLandHold::AfterPrNumber(number)) => {
-            Ok(Some(flows::StartLandHold::AfterPrNumber(*number)))
+    hold: &CliLandHold,
+) -> Result<flows::StartLandHold, String> {
+    Ok(match hold {
+        CliLandHold::Manual(reason) => flows::StartLandHold::Manual(reason.clone()),
+        CliLandHold::After(target) => {
+            flows::StartLandHold::After(resolve_target(projects, target)?)
         }
-        Some(CliLandHold::AfterDir(dir)) => {
-            let target = resolve_worktree(projects, Some(dir))?;
-            Ok(Some(flows::StartLandHold::AfterWorktree(target)))
+    })
+}
+
+impl CliTerms {
+    fn names_a_dir(&self) -> bool {
+        matches!(self.land_hold, Some(CliLandHold::After(CliTarget::Dir(_))))
+            || matches!(self.start_after, Some(CliTarget::Dir(_)))
+    }
+
+    fn resolve(&self, folder: &Path) -> Result<flows::AskedTerms, String> {
+        if self.names_a_dir() {
+            self.resolve_in(&worktrees::kept(folder)?)
+        } else {
+            self.resolve_in(&[])
         }
+    }
+
+    fn resolve_in(&self, projects: &[Project]) -> Result<flows::AskedTerms, String> {
+        Ok(flows::AskedTerms {
+            land_hold: self
+                .land_hold
+                .as_ref()
+                .map(|hold| resolve_land_hold(projects, hold))
+                .transpose()?,
+            start_after: self
+                .start_after
+                .as_ref()
+                .map(|target| resolve_target(projects, target))
+                .transpose()?,
+            first: self.first,
+        })
     }
 }
 
@@ -531,7 +720,7 @@ pub enum FlowStart {
         mode: flows::FlowMode,
         prompt: Option<String>,
         skills: flows::ShipReviewSkills,
-        land_hold: Option<Box<flows::StartLandHold>>,
+        terms: Box<flows::AskedTerms>,
     },
     Review {
         pr: Box<GitHubPullPage>,
@@ -552,7 +741,7 @@ impl FlowStart {
                 mode,
                 prompt,
                 skills,
-                land_hold,
+                terms,
             } => {
                 let request = flows::start_request(
                     worktree,
@@ -562,7 +751,7 @@ impl FlowStart {
                     prompt.clone(),
                     skills,
                     None,
-                    land_hold.as_deref(),
+                    terms,
                 );
                 client.start_flow(request)
             }
@@ -597,24 +786,11 @@ pub fn start_on(
     prompt: Option<String>,
     skills: &flows::ShipReviewSkills,
     effort: Option<flows::Effort>,
-    land_hold: Option<&CliLandHold>,
+    terms: &CliTerms,
 ) -> Result<Option<FlowSummary>, String> {
-    let resolved_hold = match land_hold {
-        Some(CliLandHold::AfterDir(_)) => {
-            let projects = worktrees::kept(folder)?;
-            resolve_land_hold(&projects, land_hold)?
-        }
-        other => resolve_land_hold(&[], other)?,
-    };
+    let terms = terms.resolve(folder)?;
     let request = flows::start_request(
-        worktree,
-        mode,
-        harness,
-        flow_name,
-        prompt,
-        skills,
-        effort,
-        resolved_hold.as_ref(),
+        worktree, mode, harness, flow_name, prompt, skills, effort, &terms,
     );
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
 }
@@ -650,7 +826,7 @@ fn list(
     {
         println!("github: {line}");
     }
-    let listed = ListedFlow::all(&response.flows)?;
+    let listed = in_order(ListedFlow::all(&response.flows)?);
     if listed.is_empty() {
         println!("no active flows");
         return Ok(());
@@ -660,6 +836,14 @@ fn list(
         print_summary_line(flow, &folders);
     }
     Ok(())
+}
+
+fn in_order(mut flows: Vec<ListedFlow>) -> Vec<ListedFlow> {
+    flows.sort_by_key(|flow| {
+        let waits = flow.row.status == flows::FlowStatus::Queued;
+        (waits, flow.row.up_next.is_none(), flow.row.up_next)
+    });
+    flows
 }
 
 struct ListedFlow {
@@ -792,7 +976,7 @@ fn start(
         Some(named) => named.flow(),
         None => picked()?,
     };
-    let resolved_hold = resolve_land_hold(&projects, start_args.land_hold.as_ref())?;
+    let terms = start_args.terms.resolve_in(&projects)?;
     let request = flows::start_request(
         worktree,
         start_args.mode,
@@ -801,7 +985,7 @@ fn start(
         start_args.prompt.map(str::to_owned),
         &start_args.skills,
         start_args.effort,
-        resolved_hold.as_ref(),
+        &terms,
     );
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
@@ -969,22 +1153,79 @@ fn set_hold(
     daemon: &luned::Shared,
     folder: &Path,
     dir: Option<&Path>,
-    land_hold: Option<&CliLandHold>,
+    change: &HoldChange,
 ) -> Result<(), String> {
     let projects = worktrees::kept(folder)?;
     let worktree = resolve_worktree(&projects, dir)?;
-    let folders = Folders::of(&projects);
-    let resolved_hold = resolve_land_hold(&projects, land_hold)?;
-    let request = flows::set_hold_request(worktree, resolved_hold.as_ref());
+    let requests = match change {
+        HoldChange::Land(hold) => {
+            let hold = resolve_land_hold(&projects, hold)?;
+            vec![flows::set_hold_request(worktree, Some(&hold))]
+        }
+        HoldChange::Start(after) => {
+            let after = resolve_target(&projects, after)?;
+            vec![flows::set_start_after_request(worktree, Some(&after))]
+        }
+        HoldChange::Clear => {
+            let response = fetch_list(tasks, daemon)?;
+            let flow = ListedFlow::all(&response.flows)?
+                .into_iter()
+                .find(|flow| flow.worktree == worktree);
+            clear_requests(worktree, flow.as_ref().map(|flow| &flow.row))
+        }
+    };
+    let mut changed = None;
+    for request in requests {
+        let response = tasks
+            .block_on(daemon.set_flow_hold(luned::ANSWER, request))
+            .map_err(|unasked| unasked.said(None))?;
+        changed = response.flow;
+    }
+    let summary = changed
+        .as_ref()
+        .ok_or_else(|| "luned changed what the flow waits for without returning it".to_owned())?;
+    print_summary_detail(&ListedFlow::of(summary)?, &Folders::of(&projects));
+    Ok(())
+}
+
+fn clear_requests(
+    worktree: WorktreeId,
+    row: Option<&FlowRow>,
+) -> Vec<luned::api::SetFlowHoldRequest> {
+    let starts_after = row.is_some_and(|row| row.start_after.is_some());
+    let mut requests = Vec::with_capacity(2);
+    if starts_after {
+        requests.push(flows::set_start_after_request(worktree, None));
+    }
+    if !starts_after || row.is_some_and(FlowRow::has_land_hold) {
+        requests.push(flows::set_hold_request(worktree, None));
+    }
+    requests
+}
+
+fn move_flow(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    folder: &Path,
+    dir: Option<&Path>,
+    to: &CliMove,
+) -> Result<(), String> {
+    let projects = worktrees::kept(folder)?;
+    let worktree = resolve_worktree(&projects, dir)?;
+    let to = match to {
+        CliMove::First => flows::MoveTo::First,
+        CliMove::Last => flows::MoveTo::Last,
+        CliMove::Before(dir) => flows::MoveTo::Before(resolve_worktree(&projects, Some(dir))?),
+    };
+    let request = flows::move_request(worktree, to);
     let response = tasks
-        .block_on(daemon.set_flow_hold(luned::ANSWER, request))
+        .block_on(daemon.move_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
     let summary = response
         .flow
         .as_ref()
-        .ok_or_else(|| "luned updated land hold without returning the flow".to_owned())?;
-    let flow = ListedFlow::of(summary)?;
-    print_summary_detail(&flow, &folders);
+        .ok_or_else(|| "luned moved the flow without returning it".to_owned())?;
+    print_summary_line(&ListedFlow::of(summary)?, &Folders::of(&projects));
     Ok(())
 }
 
@@ -1229,6 +1470,10 @@ fn summary_headlines(listed: &ListedFlow, folders: &Folders) -> [String; 2] {
         .effort
         .map_or_else(String::new, |level| format!("  effort {}", level.as_str()));
     let title = folders.titled(listed);
+    let title = match flow.up_next {
+        Some(number) => format!("{number}. {title}"),
+        None => title.clone(),
+    };
     let state = format!(
         "  {}  {} ({})  {}  {}{effort}",
         folders.named(listed.worktree),
@@ -1248,12 +1493,20 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
     }
-    if let Some(hold) = &flow.pending_land_hold {
-        println!("  land hold: {hold}");
+    if let Some(hold) = land_hold_said(flow) {
+        println!("  {hold}");
     }
     if let Some(waiting) = waiting_said(flow) {
         println!("  {waiting}");
     }
+}
+
+fn land_hold_said(flow: &FlowRow) -> Option<String> {
+    let hold = flow.pending_land_hold.as_deref()?;
+    Some(match flow.land_after {
+        Some(_) => hold.to_owned(),
+        None => format!("land hold: {hold}"),
+    })
 }
 
 fn waiting_said(flow: &FlowRow) -> Option<String> {
@@ -1292,8 +1545,8 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     if let Some(detail) = &flow.detail {
         println!("detail: {detail}");
     }
-    if let Some(hold) = &flow.pending_land_hold {
-        println!("land hold: {hold}");
+    if let Some(hold) = land_hold_said(flow) {
+        println!("{hold}");
     }
     if let Some(waiting) = waiting_said(flow) {
         println!("{waiting}");
@@ -1388,8 +1641,11 @@ fn control_name(control: flows::FlowControl) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use lune_domain::flows::HoldReason;
+    use lune_protocol::github::PullPage;
     use luned::api;
+
+    use super::*;
 
     fn limit_args(
         limit: &[&str],
@@ -1409,6 +1665,8 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            start_after: None,
+            order: OrderArgs::default(),
             clear: false,
             timeout_secs,
             idle_secs,
@@ -1478,6 +1736,8 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            start_after: None,
+            order: OrderArgs::default(),
             clear: false,
             timeout_secs: None,
             idle_secs: None,
@@ -1498,6 +1758,8 @@ mod tests {
             skills: Some("tigerstyle, thermo-nuclear-review".to_owned()),
             hold: None,
             land_after: None,
+            start_after: None,
+            order: OrderArgs::default(),
             clear: false,
             timeout_secs: None,
             idle_secs: None,
@@ -1553,6 +1815,8 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            start_after: None,
+            order: OrderArgs::default(),
             clear: false,
             timeout_secs: None,
             idle_secs: None,
@@ -1593,6 +1857,8 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            start_after: None,
+            order: OrderArgs::default(),
             clear: false,
             timeout_secs: None,
             idle_secs: None,
@@ -1678,6 +1944,8 @@ mod tests {
             skills: None,
             hold: None,
             land_after: None,
+            start_after: None,
+            order: OrderArgs::default(),
             clear: false,
             timeout_secs: None,
             idle_secs: None,
@@ -1941,118 +2209,258 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_action_parses_flow_hold_variants_and_rejects_conflicts() {
-        let hold_args =
-            |positional: &[&str], hold: Option<&str>, land_after: Option<&str>, clear: bool| Args {
-                action: Some(Action::Hold),
-                positional: positional.iter().map(|s| (*s).to_owned()).collect(),
-                dir: Some(PathBuf::from("/wt")),
-                prompt: None,
-                flow: None,
-                interactive: false,
-                harness: None,
-                effort: None,
-                skills: None,
-                hold: hold.map(str::to_owned),
-                land_after: land_after.map(str::to_owned),
-                clear,
-                timeout_secs: None,
-                idle_secs: None,
-                project: None,
-                from: None,
-            };
+    fn action_args(action: Action) -> Args {
+        Args {
+            action: Some(action),
+            dir: Some(PathBuf::from("/wt")),
+            ..limit_args(&[], None, None, None)
+        }
+    }
 
-        let bare = hold_args(&[], None, None, false);
-        let ResolvedAction::Hold { dir, land_hold } = resolve_action(&bare).unwrap() else {
-            panic!("expected ResolvedAction::Hold");
-        };
-        assert_eq!(dir, Some(Path::new("/wt")));
-        assert_eq!(land_hold, Some(CliLandHold::Manual(None)));
-
-        let with_reason = hold_args(&["wait", "for", "QA"], None, None, false);
-        let ResolvedAction::Hold { land_hold, .. } = resolve_action(&with_reason).unwrap() else {
-            panic!("expected ResolvedAction::Hold");
-        };
-        assert_eq!(
-            land_hold,
-            Some(CliLandHold::Manual(Some(
-                flows::HoldReason::parse("wait for QA").unwrap()
-            )))
-        );
-
-        let cleared = hold_args(&[], None, None, true);
-        let ResolvedAction::Hold { land_hold, .. } = resolve_action(&cleared).unwrap() else {
-            panic!("expected ResolvedAction::Hold");
-        };
-        assert_eq!(land_hold, None);
-
-        let after_pr = hold_args(&[], None, Some("#42"), false);
-        let ResolvedAction::Hold { land_hold, .. } = resolve_action(&after_pr).unwrap() else {
-            panic!("expected ResolvedAction::Hold");
-        };
-        assert_eq!(
-            land_hold,
-            Some(CliLandHold::AfterPrNumber(NonZeroU32::new(42).unwrap()))
-        );
-
-        assert!(resolve_action(&hold_args(&["reason"], None, None, true)).is_err());
-        assert!(resolve_action(&hold_args(&[], Some("reason"), None, true)).is_err());
-        assert!(resolve_action(&hold_args(&[], None, Some("#42"), true)).is_err());
-        assert!(resolve_action(&hold_args(&["reason"], Some("other"), None, false)).is_err());
+    fn number(number: u32) -> flows::AskedDependency {
+        flows::AskedDependency::PrNumber(NonZeroU32::new(number).unwrap())
     }
 
     #[test]
-    fn parse_cli_land_hold_handles_manual_pr_url_number_dir_and_conflicts() {
-        let cwd = Path::new("/repo");
-        let home = Path::new("/home/user");
-        let is_dir =
-            |path: &Path| path == Path::new("/repo/wt-1") || path == Path::new("/home/user/wt-2");
+    fn resolve_action_parses_flow_hold_variants_and_rejects_conflicts() {
+        let hold_args = |positional: &[&str], hold: Option<&str>, land_after: Option<&str>| Args {
+            positional: positional.iter().map(|s| (*s).to_owned()).collect(),
+            hold: hold.map(str::to_owned),
+            land_after: land_after.map(str::to_owned),
+            ..action_args(Action::Hold)
+        };
+        let change = |args: &Args| {
+            let ResolvedAction::Hold { dir, change } = resolve_action(args)? else {
+                panic!("expected ResolvedAction::Hold");
+            };
+            assert_eq!(dir, Some(Path::new("/wt")));
+            Ok::<_, String>(change)
+        };
+        let reason =
+            |said| HoldChange::Land(CliLandHold::Manual(Some(HoldReason::parse(said).unwrap())));
 
         assert_eq!(
-            parse_cli_land_hold_in(None, None, cwd, Some(home), is_dir),
-            Ok(None)
+            change(&hold_args(&[], None, None)),
+            Ok(HoldChange::Land(CliLandHold::Manual(None)))
         );
         assert_eq!(
-            parse_cli_land_hold_in(Some(""), None, cwd, Some(home), is_dir),
-            Ok(Some(CliLandHold::Manual(None)))
+            change(&hold_args(&["wait", "for", "QA"], None, None)),
+            Ok(reason("wait for QA"))
         );
         assert_eq!(
-            parse_cli_land_hold_in(Some("  wait for deploy  "), None, cwd, Some(home), is_dir),
-            Ok(Some(CliLandHold::Manual(Some(
-                flows::HoldReason::parse("wait for deploy").unwrap()
+            change(&hold_args(&[], None, Some("#42"))),
+            Ok(HoldChange::Land(CliLandHold::After(CliTarget::Typed(
+                number(42)
             ))))
         );
+        let start_after = || Args {
+            start_after: Some("#42".to_owned()),
+            ..action_args(Action::Hold)
+        };
         assert_eq!(
-            parse_cli_land_hold_in(
-                None,
-                Some("https://github.com/acme/repo/pull/42"),
-                cwd,
-                Some(home),
-                is_dir
+            change(&start_after()),
+            Ok(HoldChange::Start(CliTarget::Typed(number(42))))
+        );
+
+        let cleared = |args: Args| {
+            change(&Args {
+                clear: true,
+                ..args
+            })
+        };
+        assert_eq!(cleared(hold_args(&[], None, None)), Ok(HoldChange::Clear));
+        assert!(cleared(hold_args(&["reason"], None, None)).is_err());
+        assert!(cleared(hold_args(&[], Some("reason"), None)).is_err());
+        assert!(cleared(hold_args(&[], None, Some("#42"))).is_err());
+        assert!(cleared(start_after()).is_err());
+        assert!(change(&hold_args(&["reason"], Some("other"), None)).is_err());
+        assert!(change(&hold_args(&[], Some("reason"), Some("#42"))).is_err());
+        let both = Args {
+            land_after: Some("#42".to_owned()),
+            ..start_after()
+        };
+        assert!(change(&both).is_err());
+    }
+
+    #[test]
+    fn a_move_takes_one_place_and_only_a_start_or_a_move_takes_first() {
+        let here = tempfile::tempdir().unwrap();
+        let order = |first, last, before: Option<&Path>| OrderArgs {
+            first,
+            last,
+            before: before.map(|dir| dir.display().to_string()),
+        };
+        let asked = |action, order| {
+            resolve_action(&Args {
+                order,
+                ..action_args(action)
+            })
+            .map(|resolved| match resolved {
+                ResolvedAction::Move { to, .. } => to,
+                _ => panic!("expected ResolvedAction::Move"),
+            })
+        };
+        assert_eq!(
+            asked(Action::Move, order(true, false, None)),
+            Ok(CliMove::First)
+        );
+        assert_eq!(
+            asked(Action::Move, order(false, true, None)),
+            Ok(CliMove::Last)
+        );
+        assert_eq!(
+            asked(Action::Move, order(false, false, Some(here.path()))),
+            Ok(CliMove::Before(here.path().to_owned()))
+        );
+        let nowhere = here.path().join("gone");
+        for refused in [
+            order(false, false, None),
+            order(true, true, None),
+            order(true, false, Some(here.path())),
+            order(false, false, Some(&nowhere)),
+        ] {
+            let why = asked(Action::Move, refused.clone());
+            assert!(why.is_err(), "{refused:?}");
+        }
+        for action in [Action::Hold, Action::Pause, Action::List] {
+            let why = asked(action, order(true, false, None)).unwrap_err();
+            assert!(why.contains("--first applies to"), "{why}");
+        }
+        let why = asked(Action::Start, order(false, true, None)).unwrap_err();
+        assert!(why.contains("--last and --before"), "{why}");
+    }
+
+    #[test]
+    fn a_start_says_what_it_waits_for_and_that_it_goes_first() {
+        let args = Args {
+            harness: Some(StepHarness::Claude),
+            start_after: Some("#1602".to_owned()),
+            land_after: Some("#7".to_owned()),
+            order: OrderArgs {
+                first: true,
+                ..OrderArgs::default()
+            },
+            ..action_args(Action::Start)
+        };
+        let ResolvedAction::Start(start) = resolve_action(&args).unwrap() else {
+            panic!("expected ResolvedAction::Start");
+        };
+        assert_eq!(
+            start.terms.resolve_in(&[]),
+            Ok(flows::AskedTerms {
+                land_hold: Some(flows::StartLandHold::After(number(7))),
+                start_after: Some(number(1602)),
+                first: true,
+            })
+        );
+    }
+
+    #[test]
+    fn clearing_a_hold_clears_each_dependency_the_flow_has() {
+        use luned::api::set_flow_hold_request::Hold;
+        let cleared = |row: Option<&FlowRow>| -> Vec<bool> {
+            clear_requests(WorktreeId::of(1).unwrap(), row)
+                .into_iter()
+                .map(|request| match request.hold {
+                    Some(Hold::ClearStartAfter(())) => true,
+                    Some(Hold::Clear(())) => false,
+                    other => panic!("{other:?} clears nothing"),
+                })
+                .collect()
+        };
+        let after = || flows::DependencySummary {
+            target: "#7".to_owned(),
+            worktree: None,
+        };
+        let mut row = listed(1, Harness::ClaudeCode, None, "queued").row;
+        assert_eq!(cleared(None), [false]);
+        assert_eq!(cleared(Some(&row)), [false]);
+        row.start_after = Some(after());
+        assert_eq!(cleared(Some(&row)), [true]);
+        row.land_after = Some(after());
+        row.pending_land_hold = Some("lands after #7".to_owned());
+        assert_eq!(cleared(Some(&row)), [true, false]);
+    }
+
+    #[test]
+    fn waiting_flows_list_last_in_the_order_they_start() {
+        let queued = |worktree, up_next| {
+            let mut flow = listed(worktree, Harness::ClaudeCode, None, "queued");
+            flow.row.status = flows::FlowStatus::Queued;
+            flow.row.up_next = NonZeroU32::new(up_next);
+            flow
+        };
+        let mut running = listed(9, Harness::ClaudeCode, None, "running");
+        running.row.status = flows::FlowStatus::Running;
+        let shown = in_order(vec![queued(1, 2), queued(2, 0), queued(3, 1), running]);
+        let shown: Vec<u64> = shown.iter().map(|flow| flow.worktree.get()).collect();
+        assert_eq!(shown, [9, 3, 1, 2]);
+    }
+
+    #[test]
+    fn terms_take_a_reason_a_pull_request_a_number_or_a_folder_and_refuse_conflicts() {
+        let at = Where {
+            cwd: PathBuf::from("/repo"),
+            home: Some(PathBuf::from("/home/user")),
+        };
+        let is_dir =
+            |path: &Path| path == Path::new("/repo/wt-1") || path == Path::new("/home/user/wt-2");
+        let terms = |flags: TermFlags<'_>| parse_cli_terms_in(flags, &at, is_dir);
+        let held = |hold| TermFlags {
+            hold: Some(hold),
+            ..TermFlags::default()
+        };
+        let land_after = |target| TermFlags {
+            land_after: Some(target),
+            ..TermFlags::default()
+        };
+        let start_after = |target| TermFlags {
+            start_after: Some(target),
+            ..TermFlags::default()
+        };
+
+        assert_eq!(terms(TermFlags::default()), Ok(CliTerms::default()));
+        assert_eq!(
+            terms(held("")).unwrap().land_hold,
+            Some(CliLandHold::Manual(None))
+        );
+        assert_eq!(
+            terms(held("  wait for deploy  ")).unwrap().land_hold,
+            Some(CliLandHold::Manual(Some(
+                HoldReason::parse("wait for deploy").unwrap()
+            )))
+        );
+        let url = "https://github.com/acme/repo/pull/42";
+        let targets = [
+            (
+                url,
+                CliTarget::Typed(flows::AskedDependency::Pr(PullPage::parse(url).unwrap())),
             ),
-            Ok(Some(CliLandHold::AfterPr(
-                PullPage::parse("https://github.com/acme/repo/pull/42").unwrap()
-            )))
+            ("#42", CliTarget::Typed(number(42))),
+            ("wt-1", CliTarget::Dir(PathBuf::from("/repo/wt-1"))),
+            ("~/wt-2", CliTarget::Dir(PathBuf::from("/home/user/wt-2"))),
+        ];
+        for (said, target) in targets {
+            assert_eq!(
+                terms(land_after(said)).unwrap().land_hold,
+                Some(CliLandHold::After(target.clone())),
+                "{said}"
+            );
+            assert_eq!(terms(start_after(said)).unwrap().start_after, Some(target));
+        }
+        assert!(
+            terms(TermFlags {
+                land_after: Some("#42"),
+                ..held("")
+            })
+            .is_err()
         );
-        assert_eq!(
-            parse_cli_land_hold_in(None, Some("#42"), cwd, Some(home), is_dir),
-            Ok(Some(CliLandHold::AfterPrNumber(
-                NonZeroU32::new(42).unwrap()
-            )))
-        );
-        assert_eq!(
-            parse_cli_land_hold_in(None, Some("wt-1"), cwd, Some(home), is_dir),
-            Ok(Some(CliLandHold::AfterDir(PathBuf::from("/repo/wt-1"))))
-        );
-        assert_eq!(
-            parse_cli_land_hold_in(None, Some("~/wt-2"), cwd, Some(home), is_dir),
-            Ok(Some(CliLandHold::AfterDir(PathBuf::from(
-                "/home/user/wt-2"
-            ))))
-        );
-        assert!(parse_cli_land_hold_in(Some(""), Some("#42"), cwd, Some(home), is_dir).is_err());
-        assert!(parse_cli_land_hold_in(None, Some("#0"), cwd, Some(home), is_dir).is_err());
-        assert!(parse_cli_land_hold_in(None, Some("not-a-dir"), cwd, Some(home), is_dir).is_err());
+        for refused in ["#0", "#", "#4x", "", "not-a-dir"] {
+            assert!(terms(land_after(refused)).is_err(), "{refused:?}");
+            let why = terms(start_after(refused)).unwrap_err();
+            assert!(refused.starts_with('#') || !why.is_empty(), "{refused:?}");
+        }
+        let why = terms(start_after("")).unwrap_err();
+        assert!(why.starts_with("--start-after"), "{why}");
     }
 }

@@ -791,6 +791,7 @@ pub enum Pick {
     ProjectRow(ProjectKey),
     HistoryRow(HistoryKey),
     Skill(skills::Name),
+    Flow(WorktreeId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1782,7 +1783,7 @@ impl FlowSkillsState {
                         mode,
                         prompt,
                         skills: to_ship(self.checked, self.touched),
-                        land_hold: None,
+                        terms: Box::default(),
                     },
                     go: None,
                 },
@@ -3205,6 +3206,7 @@ impl Picker {
         let pick = match pick {
             Pick::Key(key) => return self.key(&key),
             Pick::Skill(name) => return self.pick_skill(&name),
+            Pick::Flow(worktree) => return self.pick_flow(worktree),
             other => other,
         };
         match &mut self.mode {
@@ -3339,6 +3341,21 @@ impl Picker {
                     }
                 }
             }
+        }
+    }
+
+    fn pick_flow(&mut self, worktree: WorktreeId) -> Picked {
+        let Mode::Commands {
+            stage: CommandStage::Prompt { prompt, .. },
+            ..
+        } = &mut self.mode
+        else {
+            return Picked::Nothing;
+        };
+        if prompt.light_flow(worktree) {
+            self.key(&KeyEvent::from(KeyCode::Enter))
+        } else {
+            Picked::Nothing
         }
     }
 
@@ -4383,6 +4400,7 @@ impl Picker {
         prompt: &Prompt,
         aimed: &str,
     ) -> (Spots<Pick>, Option<crate::cursor::CursorPlacement>) {
+        let mut picked = Spots::default();
         if let Some(full) = layout.full {
             let inner = usize::from(full.width.saturating_sub(2));
             let harness_error = prompt.harness_error(self.palette.agent.harness());
@@ -4391,13 +4409,17 @@ impl Picker {
                 (_, Some(why)) => menu::Says::Wrong(why),
                 (menu::Says::Hint(hint), None) => menu::Says::Hint(hint),
             };
-            framed(
-                buffer,
-                full,
-                prompt.title(),
-                "",
-                menu::says_lines(says, inner),
+            let mut lines = menu::says_lines(says, inner);
+            let room = usize::from(full.height.saturating_sub(2)).saturating_sub(lines.len());
+            let (flows, picks) = prompt.flow_lines(inner, room);
+            picked.extend(
+                picks
+                    .map(Pick::Flow)
+                    .down(lines.len())
+                    .placed(full.inner(Margin::new(1, 1))),
             );
+            lines.extend(flows);
+            framed(buffer, full, prompt.title(), "", lines);
         }
         let width = usize::from(layout.input.width.saturating_sub(2));
         let (line, cursor_col) = typed(
@@ -4411,7 +4433,8 @@ impl Picker {
             ""
         };
         let cursor = draw_input(buffer, layout, aimed, right, line, cursor_col);
-        (self.draw_help(buffer, layout.help), cursor)
+        picked.extend(self.draw_help(buffer, layout.help));
+        (picked, cursor)
     }
 
     fn draw_skills_chain(
@@ -13654,7 +13677,7 @@ mod tests {
                         skills: ShipReviewSkills::Selected(ReviewSkills::single(skill_name(
                             "security-audit",
                         ))),
-                        land_hold: None,
+                        terms: Box::default(),
                     },
                     go: None,
                 },
@@ -13686,7 +13709,7 @@ mod tests {
                         mode: lune_domain::flows::FlowMode::Unattended,
                         prompt: None,
                         skills: ShipReviewSkills::Skip,
-                        land_hold: None,
+                        terms: Box::default(),
                     },
                     go: None,
                 },
@@ -13711,7 +13734,7 @@ mod tests {
                         mode: lune_domain::flows::FlowMode::Unattended,
                         prompt: None,
                         skills: ShipReviewSkills::Default,
-                        land_hold: None,
+                        terms: Box::default(),
                     },
                     go: None,
                 },
@@ -13971,6 +13994,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         }));
         let context = Context::of_worktree(
             Machine::Local,

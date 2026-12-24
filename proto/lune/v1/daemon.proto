@@ -59,6 +59,7 @@ service Daemon {
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
   rpc SetFlowLimits(SetFlowLimitsRequest) returns (SetFlowLimitsResponse);
   rpc SetFlowHold(SetFlowHoldRequest) returns (SetFlowHoldResponse);
+  rpc MoveFlow(MoveFlowRequest) returns (MoveFlowResponse);
   rpc ReportFlowStep(ReportFlowStepRequest) returns (ReportFlowStepResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
@@ -1863,6 +1864,7 @@ enum FlowPauseReason {
   FLOW_PAUSE_REASON_DAEMON_RESTART_ATTEMPTS_EXHAUSTED = 26;
   FLOW_PAUSE_REASON_AGENT_QUOTA_LIMITED = 27;
   FLOW_PAUSE_REASON_LAND_AFTER_FAILED = 28;
+  FLOW_PAUSE_REASON_START_AFTER_FAILED = 29;
 }
 
 message FlowPausedStatus {
@@ -1880,6 +1882,19 @@ message FlowHeldStatus {
 message FlowStepLimits {
   uint64 timeout_secs = 1;
   uint64 idle_secs = 2;
+}
+
+message FlowTarget {
+  oneof target {
+    string pr_url = 1;
+    uint32 pr_number = 2;
+    fixed64 worktree = 3;
+  }
+}
+
+message FlowDependency {
+  string target = 1;
+  optional fixed64 worktree = 2;
 }
 
 message FlowSummary {
@@ -1918,6 +1933,9 @@ message FlowSummary {
   optional string pending_land_hold = 37;
   bool land_hold_editable = 38;
   optional string title = 39;
+  optional uint32 up_next = 40;
+  optional FlowDependency start_after = 41;
+  optional FlowDependency land_after = 42;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -1949,6 +1967,7 @@ message StartFlowRequest {
     ImplementWithEffort implement_with_effort = 9;
     string pull_request_with_effort = 10;
     HeldStart held_start = 11;
+    OrderedStart ordered_start = 12;
   }
   optional ReviewSkillSelection review_skills = 8;
   message ImplementWithEffort {
@@ -1966,6 +1985,16 @@ message StartFlowRequest {
       string after_pr_url = 4;
       fixed64 after_worktree = 5;
       uint32 after_pr_number = 6;
+    }
+  }
+  message OrderedStart {
+    optional string implement_prompt = 1;
+    optional string effort = 2;
+    optional FlowTarget start_after = 3;
+    bool first = 4;
+    oneof land_hold {
+      ManualHold manual = 5;
+      FlowTarget land_after = 6;
     }
   }
 }
@@ -2016,6 +2045,8 @@ message SetFlowHoldRequest {
     string after_pr_url = 5;
     fixed64 after_worktree = 6;
     uint32 after_pr_number = 7;
+    FlowTarget start_after = 8;
+    google.protobuf.Empty clear_start_after = 9;
   }
   message ManualHold {
     optional string reason = 1;
@@ -2023,6 +2054,21 @@ message SetFlowHoldRequest {
 }
 
 message SetFlowHoldResponse {
+  FlowSummary flow = 1;
+}
+
+message MoveFlowRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  oneof to {
+    google.protobuf.Empty first = 3;
+    google.protobuf.Empty last = 4;
+    fixed64 before_worktree = 5;
+    fixed64 after_worktree = 6;
+  }
+}
+
+message MoveFlowResponse {
   FlowSummary flow = 1;
 }
 

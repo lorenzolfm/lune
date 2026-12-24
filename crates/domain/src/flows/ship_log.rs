@@ -2,7 +2,7 @@ use lune_protocol::github::PullPage;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FlowDone, FlowPhase, FlowRegistry, FlowRun, HeldLand, LandAfter, LandState, REASON_BYTES_MAX,
+    Dependency, FlowDone, FlowPhase, FlowRegistry, FlowRun, HeldLand, LandState, REASON_BYTES_MAX,
     WorktreeId, clamp_bytes,
 };
 
@@ -71,6 +71,10 @@ impl FlowRun {
         let agent = self.harness().program();
         let (tone, said) = match &self.phase {
             FlowPhase::Queued { .. } => (LogTone::Waiting, "Waiting to start".to_owned()),
+            FlowPhase::CatchingUp => (
+                LogTone::Working,
+                "Bringing the branch up to its base".to_owned(),
+            ),
             FlowPhase::OpeningInteractive { .. } | FlowPhase::RunningStage(_) => {
                 (LogTone::Working, format!("{stage} · running on {agent}"))
             }
@@ -111,19 +115,19 @@ impl FlowRun {
                 HeldLand::Manual { reason: None } => {
                     (LogTone::NeedsYou, self.with_page("Held before land"))
                 }
-                HeldLand::After(LandAfter::PullRequest { pr }) => (
+                HeldLand::After(Dependency::PullRequest { pr }) => (
                     LogTone::Waiting,
                     format!("Held before land · waiting for {} to merge", pr.url()),
                 ),
-                HeldLand::After(LandAfter::Worktree { label, .. }) => (
+                HeldLand::After(Dependency::Worktree { label, .. }) => (
                     LogTone::Waiting,
                     format!("Held before land · waiting for {label} to land"),
                 ),
-                HeldLand::WaitingSlot(LandAfter::PullRequest { pr }) => (
+                HeldLand::WaitingSlot(Dependency::PullRequest { pr }) => (
                     LogTone::Waiting,
                     format!("Waiting for a free slot to land · {} merged", pr.url()),
                 ),
-                HeldLand::WaitingSlot(LandAfter::Worktree { label, .. }) => (
+                HeldLand::WaitingSlot(Dependency::Worktree { label, .. }) => (
                     LogTone::Waiting,
                     format!("Waiting for a free slot to land · {label} landed"),
                 ),

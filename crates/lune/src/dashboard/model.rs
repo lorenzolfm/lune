@@ -123,6 +123,7 @@ pub struct FlowLine {
     pub detail: Option<String>,
     pub awaiting_idle: Option<String>,
     pub limit_resets_at: Option<SystemTime>,
+    pub up_next: Option<NonZeroU32>,
     pub since: Option<SystemTime>,
     pub jump: Jump,
 }
@@ -691,6 +692,7 @@ fn flow_line(
         detail: flow.detail.as_deref().map(sanitize_inline),
         awaiting_idle: flow.awaiting_idle.as_deref().map(sanitize_inline),
         limit_resets_at: flow.limit_resets_at,
+        up_next: flow.up_next,
         since: flow.since,
         jump,
     }
@@ -899,6 +901,16 @@ pub(super) struct FlowItem<'a> {
     pub flow: &'a FlowLine,
     pub status: QuietFlowStatus,
     pub machine: &'a str,
+}
+
+impl<'a> FlowItem<'a> {
+    fn waits_unnumbered(&self) -> bool {
+        self.flow.up_next.is_none()
+    }
+
+    fn numbered_on(&self) -> Option<&'a str> {
+        self.flow.up_next.map(|_| self.machine)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1286,6 +1298,9 @@ impl<'a> BoardView<'a> {
         flows.sort_by(|left, right| {
             left.status
                 .cmp(&right.status)
+                .then_with(|| left.waits_unnumbered().cmp(&right.waits_unnumbered()))
+                .then_with(|| left.numbered_on().cmp(&right.numbered_on()))
+                .then_with(|| left.flow.up_next.cmp(&right.flow.up_next))
                 .then_with(|| left.flow.since.is_none().cmp(&right.flow.since.is_none()))
                 .then_with(|| left.flow.since.cmp(&right.flow.since))
                 .then_with(|| left.flow.name.cmp(&right.flow.name))

@@ -93,6 +93,8 @@ use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::flash;
 use crate::flow::FlowStart;
+use crate::flow_moves::FlowMove;
+use crate::flow_pick::HoldChange;
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
 use crate::hands_free::{self, Mic, Talking};
@@ -319,6 +321,13 @@ pub enum Event {
         ticket: u64,
         order: Reorder,
         unmoved: Unchanged,
+    },
+    FlowMoved {
+        ticket: u64,
+    },
+    FlowUnmoved {
+        ticket: u64,
+        why: String,
     },
     Copy(Clip),
     Image(Went),
@@ -3221,7 +3230,7 @@ enum Effect {
     SetFlowHold {
         on: Machine,
         worktree: WorktreeId,
-        hold: Option<Box<lune_domain::flows::StartLandHold>>,
+        change: Box<HoldChange>,
     },
     ListOvernightQueue {
         on: Machine,
@@ -3241,6 +3250,11 @@ enum Effect {
         on: Machine,
         ticket: u64,
         order: Reorder,
+    },
+    MoveFlow {
+        on: Machine,
+        ticket: u64,
+        asked: FlowMove,
     },
     Rename {
         on: Machine,
@@ -4960,8 +4974,12 @@ impl Runner {
                 control,
                 harness,
             } => self.perform_control_flow(app, on, worktree, control, harness, now),
-            Effect::SetFlowHold { on, worktree, hold } => {
-                self.perform_set_flow_hold(app, on, worktree, hold.as_deref(), now);
+            Effect::SetFlowHold {
+                on,
+                worktree,
+                change,
+            } => {
+                self.perform_set_flow_hold(app, on, worktree, &change, now);
             }
             Effect::Move { on, ticket, order } => {
                 let luned = match self.luned() {
@@ -4972,11 +4990,28 @@ impl Runner {
                         return Ok(());
                     }
                 };
-                if let Err((Move { ticket, order }, refused)) =
-                    self.movers
-                        .send(&luned, &on, &self.events, Move { ticket, order })
-                {
-                    app.move_refused(ticket, &order, refused, now.system);
+                let moves = Move {
+                    ticket,
+                    moves: Moves::Rows(order),
+                };
+                if let Err((unsent, refused)) = self.movers.send(&luned, &on, &self.events, moves) {
+                    app.move_refused(&unsent, refused, now.system);
+                }
+            }
+            Effect::MoveFlow { on, ticket, asked } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.flow_unmoved(ticket, &why, now.system);
+                        return Ok(());
+                    }
+                };
+                let moves = Move {
+                    ticket,
+                    moves: Moves::Flow(asked),
+                };
+                if let Err((unsent, refused)) = self.movers.send(&luned, &on, &self.events, moves) {
+                    app.move_refused(&unsent, refused, now.system);
                 }
             }
             Effect::Rename { on, rename } => {
@@ -5907,7 +5942,7 @@ impl Runner {
         app: &mut App,
         on: Machine,
         worktree: WorktreeId,
-        hold: Option<&lune_domain::flows::StartLandHold>,
+        change: &HoldChange,
         now: Moment,
     ) {
         let luned = match self.luned() {
@@ -5925,20 +5960,15 @@ impl Runner {
             }
         };
         let events = self.events.to_loop();
-        let cleared = hold.is_none();
-        let request = lune_domain::flows::set_hold_request(worktree, hold);
+        let done = change.done();
+        let request = change.request(worktree);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.set_flow_hold(request)
             });
             match result {
                 Ok(_) => {
-                    let message = if cleared {
-                        "flow: land hold cleared"
-                    } else {
-                        "flow: land hold updated"
-                    };
-                    let note = Said::new(message.to_owned()).expect("a hold notice says what");
+                    let note = Said::new(done.to_owned()).expect("a hold notice says what");
                     events.deliver(Event::Notice(Level::Info, note));
                 }
                 Err(why) => {
@@ -6814,6 +6844,7 @@ impl App {
                 self.sidebar.unsent(ticket, &order, &why, now.system);
                 self.pacing.mark_dirty();
             }
+            Effect::MoveFlow { ticket, .. } => self.flow_unmoved(ticket, &why, now.system),
             Effect::Rename { rename, .. } => {
                 let notice = unrenamed(&rename, Unchanged::Refused(why));
                 self.sidebar.notify(Level::Error, notice);
@@ -7213,7 +7244,39 @@ type Renamers = WorkerPool<Renamer, RENAMERS_MAX>;
 
 struct Move {
     ticket: u64,
-    order: Reorder,
+    moves: Moves,
+}
+
+enum Moves {
+    Rows(Reorder),
+    Flow(FlowMove),
+}
+
+impl Moves {
+    fn asked(self, luned: &Path, on: &Machine, ticket: u64) -> Event {
+        match self {
+            Moves::Rows(order) => {
+                let asked = || worktrees::reordered(luned, on, &order);
+                match doubted(MOVE_PANICKED, asked) {
+                    Ok(kept) => Event::Moved { ticket, kept },
+                    Err(unmoved) => Event::Unmoved {
+                        on: on.clone(),
+                        ticket,
+                        order,
+                        unmoved,
+                    },
+                }
+            }
+            Moves::Flow(FlowMove { worktree, to }) => {
+                let request = flows::move_request(worktree, to);
+                let asked = || Luned::at(luned, on, reach::ANSWER)?.move_flow(request);
+                match caught(FLOW_PANICKED, asked) {
+                    Ok(_) => Event::FlowMoved { ticket },
+                    Err(why) => Event::FlowUnmoved { ticket, why },
+                }
+            }
+        }
+    }
 }
 
 const MOVE_PANICKED: ActionKind = ActionKind::Move;
@@ -7232,23 +7295,14 @@ impl MachineWorker for Mover {
         let (luned, on, events) = (luned.to_owned(), on.clone(), events.to_loop());
         let moving = thread::spawn(move || {
             let mut stopped = Stopped::default();
-            for Move { ticket, order } in asked {
+            for Move { ticket, moves } in asked {
                 if stopped.holds(ticket) {
                     continue;
                 }
-                let asked = || worktrees::reordered(&luned, &on, &order);
-                let event = match doubted(MOVE_PANICKED, asked) {
-                    Ok(kept) => Event::Moved { ticket, kept },
-                    Err(unmoved) => {
-                        stopped.stop(ticket);
-                        Event::Unmoved {
-                            on: on.clone(),
-                            ticket,
-                            order,
-                            unmoved,
-                        }
-                    }
-                };
+                let event = moves.asked(&luned, &on, ticket);
+                if matches!(event, Event::Unmoved { .. } | Event::FlowUnmoved { .. }) {
+                    stopped.stop(ticket);
+                }
                 if events.send(event).is_err() {
                     return;
                 }
@@ -7837,6 +7891,14 @@ impl App {
             } => {
                 let note = unmoved.said("not moved", "the rows may have moved");
                 self.sidebar.unmoved(&on, ticket, &order, note, now.system);
+                self.sidebar_changed()
+            }
+            Event::FlowMoved { ticket } => {
+                self.sidebar.flow_moved(ticket, now);
+                self.sidebar_changed()
+            }
+            Event::FlowUnmoved { ticket, why } => {
+                self.flow_unmoved(ticket, &why, now.system);
                 self.sidebar_changed()
             }
             Event::Copy(clip) => self.clip(clip),
@@ -10360,6 +10422,8 @@ impl App {
 
     fn palette(&self) -> Palette {
         let context = self.context();
+        let flows = self.sidebar.active_flows(context.machine());
+        let context = context.with_active_flows(flows);
         let agent = self.sidebar.agent_for(&context);
         Palette { context, agent }
     }
@@ -12023,8 +12087,16 @@ impl App {
             } => {
                 self.control_flow(on, worktree, control, harness);
             }
-            Asked::SetFlowHold { on, worktree, hold } => {
-                self.set_flow_hold(on, worktree, hold);
+            Asked::SetFlowHold {
+                on,
+                worktree,
+                change,
+            } => {
+                self.queue_effect(Effect::SetFlowHold {
+                    on,
+                    worktree,
+                    change,
+                });
             }
             Asked::RemoveOvernightOrder { on, issue } => {
                 self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
@@ -12227,6 +12299,19 @@ impl App {
                     self.retire_unconfigured_remote(&target);
                 }
             }
+            Asked::MoveFlow { on, asked } => {
+                let moved = self.sidebar.move_flow(&on, asked, wall);
+                self.pacing.mark_dirty();
+                let Some(ticket) = moved else {
+                    return;
+                };
+                let queued = self.effects.has_room();
+                let target = on.clone();
+                self.queue_effect(Effect::MoveFlow { on, ticket, asked });
+                if queued {
+                    self.retire_unconfigured_remote(&target);
+                }
+            }
             Asked::Quit => {
                 assert!(!self.quit_asked, "lune follows nothing once asked to quit");
                 self.ask_to_quit(None, wall);
@@ -12234,31 +12319,31 @@ impl App {
         }
     }
 
-    fn move_refused(
-        &mut self,
-        ticket: u64,
-        order: &Reorder,
-        refused: WorkerRefused,
-        wall: SystemTime,
-    ) {
-        match refused {
+    fn move_refused(&mut self, unsent: &Move, refused: WorkerRefused, wall: SystemTime) {
+        let why = match refused {
             WorkerRefused::Full => {
-                let why = format!("{} moves are on their way already", sidebar::MOVES_MAX);
-                self.sidebar.unsent(ticket, order, &why, wall);
+                format!("{} moves are on their way already", sidebar::MOVES_MAX)
             }
-            WorkerRefused::Disconnected => {
-                let why = "the moves have stopped: move it again";
-                self.sidebar.unsent(ticket, order, why, wall);
-            }
+            WorkerRefused::Disconnected => "the moves have stopped: move it again".to_owned(),
             WorkerRefused::Draining => {
-                let why = "previous moves for this machine are still finishing";
-                self.sidebar.unsent(ticket, order, why, wall);
+                "previous moves for this machine are still finishing".to_owned()
             }
             WorkerRefused::AtCapacity => {
-                let why = format!("lune moves on at most {MOVERS_MAX} machines at once");
-                self.sidebar.unsent(ticket, order, &why, wall);
+                format!("lune moves on at most {MOVERS_MAX} machines at once")
             }
+        };
+        match &unsent.moves {
+            Moves::Rows(order) => {
+                self.sidebar.unsent(unsent.ticket, order, &why, wall);
+                self.pacing.mark_dirty();
+            }
+            Moves::Flow(_) => self.flow_unmoved(unsent.ticket, &why, wall),
         }
+    }
+
+    fn flow_unmoved(&mut self, ticket: u64, why: &str, wall: SystemTime) {
+        let note = format!("flow not moved: {why}");
+        self.sidebar.flow_unmoved(ticket, note, wall);
         self.pacing.mark_dirty();
     }
 
@@ -12317,15 +12402,6 @@ impl App {
             control,
             harness,
         });
-    }
-
-    fn set_flow_hold(
-        &mut self,
-        on: Machine,
-        worktree: WorktreeId,
-        hold: Option<Box<lune_domain::flows::StartLandHold>>,
-    ) {
-        self.queue_effect(Effect::SetFlowHold { on, worktree, hold });
     }
 
     fn hear_restart_notices(&mut self, notices: Vec<(Machine, luned::api::RestartNotice)>) -> bool {
@@ -19442,7 +19518,7 @@ mod tests {
             &events,
             Move {
                 ticket: 1,
-                order: order.clone(),
+                moves: Moves::Rows(order.clone()),
             },
         );
         assert!(matches!(blocked, Err((_, WorkerRefused::Draining))));
@@ -19468,7 +19544,7 @@ mod tests {
             &events,
             Move {
                 ticket: 2,
-                order: order.clone(),
+                moves: Moves::Rows(order.clone()),
             },
         );
         assert!(matches!(at_cap, Err((_, WorkerRefused::AtCapacity))));
@@ -21816,6 +21892,9 @@ mod tests {
                 since_secs: None,
                 pending_land_hold: None,
                 land_hold_editable: false,
+                up_next: None,
+                start_after: None,
+                land_after: None,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -21878,6 +21957,39 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_move_goes_to_luned_and_a_refusal_comes_back_as_a_toast() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let wanted = FlowMove {
+            worktree: WorktreeId::of(7).unwrap(),
+            to: lune_domain::flows::MoveTo::First,
+        };
+        let _ = app.take_effects();
+        let ask = |app: &mut App| {
+            let on = Machine::Local;
+            app.follow(Asked::MoveFlow { on, asked: wanted }, now);
+            let asked = app.take_effects().into_iter().find_map(|it| match it {
+                Effect::MoveFlow { on, ticket, asked } => Some((on, ticket, asked)),
+                _ => None,
+            });
+            asked.expect("a move for luned")
+        };
+        let (on, first, asked) = ask(&mut app);
+        assert_eq!((&on, asked), (&Machine::Local, wanted));
+        let (_, again, _) = ask(&mut app);
+        assert_eq!(first, again, "moves not answered share a ticket");
+
+        let nowhere = Path::new("/nonexistent/luned.sock");
+        let refused = Moves::Flow(asked).asked(nowhere, &on, first);
+        assert!(matches!(&refused, Event::FlowUnmoved { ticket, .. } if *ticket == first));
+        app.handle_at(refused, now);
+        let toast = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(toast.starts_with("flow not moved: "), "{toast}");
+        let (_, next, _) = ask(&mut app);
+        assert_ne!(next, first, "a refusal ends its ticket");
+    }
+
+    #[test]
     fn a_flow_started_past_the_limit_says_it_is_queued_and_why() {
         let started = |status| luned::api::FlowSummary {
             worktree: 1,
@@ -21888,15 +22000,13 @@ mod tests {
             step_total: 2,
             stage_label: "review".to_owned(),
             badge: "queued".to_owned(),
-            detail: Some(
-                "#2 in the queue: this machine runs 4 flows, at its limit of 4".to_owned(),
-            ),
+            detail: Some("waits for a machine slot, 4 of 4 running".to_owned()),
             status: Some(status),
             ..luned::api::FlowSummary::default()
         };
         assert_eq!(
             queued_note(&started(luned::api::flow_summary::Status::Queued(()))).as_deref(),
-            Some("flow queued, #2 in the queue: this machine runs 4 flows, at its limit of 4")
+            Some("flow queued, waits for a machine slot, 4 of 4 running")
         );
         assert_eq!(
             queued_note(&started(luned::api::flow_summary::Status::Running(()))),
@@ -21992,6 +22102,9 @@ mod tests {
             since: None,
             pending_land_hold: None,
             land_hold_editable: false,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
             reason: flows::PauseReason::StepFailed,
@@ -23792,7 +23905,7 @@ mod tests {
                     mode: lune_domain::flows::FlowMode::Unattended,
                     prompt: None,
                     skills: lune_domain::flows::ShipReviewSkills::Default,
-                    land_hold: None,
+                    terms: Box::default(),
                 },
             );
             app.control_flow(Machine::Local, worktree, FlowControl::Pause, None);
@@ -36725,13 +36838,13 @@ diff --git a/src/lib.rs b/src/lib.rs
     fn review_fix_notice_reports_queued_state_when_flow_is_queued() {
         let queued = luned::api::FlowSummary {
             status: Some(luned::api::flow_summary::Status::Queued(())),
-            detail: Some("#1 in the queue: this machine runs 1 flow, at its limit of 1".to_owned()),
+            detail: Some("waits for a machine slot, 1 of 1 running".to_owned()),
             ..Default::default()
         };
         let queued_msg = review_fix_notice(Some(&queued), 2, FlowHarness::ClaudeCode);
         assert_eq!(
             queued_msg.as_str(),
-            "flow queued, #1 in the queue: this machine runs 1 flow, at its limit of 1"
+            "flow queued, waits for a machine slot, 1 of 1 running"
         );
 
         let running = luned::api::FlowSummary {

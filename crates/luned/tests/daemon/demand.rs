@@ -1486,6 +1486,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in runs no flows"))
     }
 
+    async fn move_flow(
+        &self,
+        _: Request<api::MoveFlowRequest>,
+    ) -> Result<Response<api::MoveFlowResponse>, Status> {
+        Err(Status::unimplemented("a stand-in runs no flows"))
+    }
+
     async fn report_flow_step(
         &self,
         _: Request<api::ReportFlowStepRequest>,

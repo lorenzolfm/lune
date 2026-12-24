@@ -61,6 +61,9 @@ extension Flow {
 
     var pendingLandHoldLine: String? {
         guard !isHeld, let hold = pendingLandHold else { return nil }
+        if let landAfter {
+            return "Lands after \(landAfter)"
+        }
         return "Hold before land: \(hold)"
     }
 

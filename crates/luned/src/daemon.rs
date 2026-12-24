@@ -70,8 +70,8 @@ use crate::api::{
     ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
     ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
-    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse,
-    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest,
+    MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
     OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
     PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
     PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
@@ -119,6 +119,7 @@ use crate::{
     work,
 };
 
+mod flow_terms;
 mod over_tailnet;
 pub(crate) mod status;
 mod watching;
@@ -3525,9 +3526,6 @@ impl Daemon for Host {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
-        use api::start_flow_request::{Entry, held_start};
-        use lune_domain::flows::{HoldReason, StartLandHold};
-        use lune_protocol::github::PullPage;
         let StartFlowRequest {
             on,
             worktree,
@@ -3555,62 +3553,11 @@ impl Daemon for Host {
             }
         };
         let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
-        let (prompt, effort, parsed_hold) = match &entry {
-            Some(Entry::ImplementPrompt(prompt)) => (Some(prompt.as_str()), None, None),
-            Some(Entry::PullRequest(())) => (None, None, None),
-            Some(Entry::ImplementWithEffort(implementation)) => (
-                Some(implementation.prompt.as_str()),
-                Some(implementation.effort.as_str()),
-                None,
-            ),
-            Some(Entry::PullRequestWithEffort(level)) => (None, Some(level.as_str()), None),
-            Some(Entry::HeldStart(held)) => {
-                let start_hold = match &held.hold {
-                    Some(held_start::Hold::Manual(manual)) => {
-                        let reason = manual
-                            .reason
-                            .as_deref()
-                            .map(HoldReason::parse)
-                            .transpose()
-                            .map_err(|why| InvalidRequest::new(format!("hold: {why}")))?;
-                        StartLandHold::Manual(reason)
-                    }
-                    Some(held_start::Hold::AfterPrUrl(url)) => {
-                        let pr = PullPage::parse(url)
-                            .map_err(|why| InvalidRequest::new(format!("after_pr_url: {why}")))?;
-                        StartLandHold::AfterPr(pr)
-                    }
-                    Some(held_start::Hold::AfterPrNumber(number)) => {
-                        let number = std::num::NonZeroU32::new(*number).ok_or_else(|| {
-                            InvalidRequest::new("after_pr_number: pull request number must be > 0")
-                        })?;
-                        StartLandHold::AfterPrNumber(number)
-                    }
-                    Some(held_start::Hold::AfterWorktree(raw)) => {
-                        let after_wt = layouts::id("after_worktree", *raw)
-                            .map(WorktreeId::new)
-                            .map_err(InvalidRequest::new)?;
-                        StartLandHold::AfterWorktree(after_wt)
-                    }
-                    None => {
-                        return Err(
-                            InvalidRequest::new("held_start: specify how to hold land").into()
-                        );
-                    }
-                };
-                (
-                    held.implement_prompt.as_deref(),
-                    held.effort.as_deref(),
-                    Some(start_hold),
-                )
-            }
-            None => {
-                return Err(InvalidRequest::new(
-                    "entry: say whether the flow implements a prompt or starts from the pull request",
-                )
-                .into());
-            }
-        };
+        let flow_terms::AskedStart {
+            prompt,
+            effort,
+            terms: asked_terms,
+        } = flow_terms::asked_start(entry.as_ref())?;
         let parsed_effort = effort
             .map(str::parse::<lune_domain::flows::Effort>)
             .transpose()
@@ -3659,14 +3606,14 @@ impl Daemon for Host {
                     return Err(PreconditionFailed::new(why).into());
                 }
             };
-            let own_pr = match parsed_entry {
-                FlowEntry::PullRequest => OwnPr::Read,
-                FlowEntry::Implement { .. } => OwnPr::NotOpened,
-            };
-            let land_hold = parsed_hold
-                .map(|hold| resolve_land_hold(&layouts, &flows, worktree_id, &folder, own_pr, hold))
-                .transpose()?
-                .flatten();
+            let terms = flow_terms::Resolver {
+                layouts: &layouts,
+                flows: &flows,
+                worktree: worktree_id,
+                folder: &folder,
+                own_pr: flow_terms::OwnPr::of_entry(&parsed_entry),
+            }
+            .terms(asked_terms)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -3676,7 +3623,7 @@ impl Daemon for Host {
                 entry: parsed_entry,
                 review_skills: parsed_review_skills,
                 effort: parsed_effort,
-                land_hold,
+                terms,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -3941,42 +3888,11 @@ impl Daemon for Host {
         &self,
         request: Request<SetFlowHoldRequest>,
     ) -> Result<Response<SetFlowHoldResponse>, Status> {
-        use lune_domain::flows::{HoldReason, StartLandHold};
-        use lune_protocol::github::PullPage;
         let SetFlowHoldRequest { on, worktree, hold } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
-        let parsed_hold = match hold.as_ref() {
-            Some(api::set_flow_hold_request::Hold::Clear(())) => None,
-            Some(api::set_flow_hold_request::Hold::Manual(manual)) => {
-                let reason = manual
-                    .reason
-                    .as_deref()
-                    .map(HoldReason::parse)
-                    .transpose()
-                    .map_err(InvalidRequest::new)?;
-                Some(StartLandHold::Manual(reason))
-            }
-            Some(api::set_flow_hold_request::Hold::AfterPrUrl(url)) => {
-                let pr = PullPage::parse(url).map_err(InvalidRequest::new)?;
-                Some(StartLandHold::AfterPr(pr))
-            }
-            Some(api::set_flow_hold_request::Hold::AfterPrNumber(raw)) => {
-                let number = std::num::NonZeroU32::new(*raw)
-                    .ok_or_else(|| InvalidRequest::new("pull request number must be positive"))?;
-                Some(StartLandHold::AfterPrNumber(number))
-            }
-            Some(api::set_flow_hold_request::Hold::AfterWorktree(raw)) => {
-                let after = layouts::id("worktree", *raw)
-                    .map(WorktreeId::new)
-                    .map_err(InvalidRequest::new)?;
-                Some(StartLandHold::AfterWorktree(after))
-            }
-            None => {
-                return Err(InvalidRequest::new("set flow hold request is missing hold").into());
-            }
-        };
+        let asked = flow_terms::asked_hold(hold.as_ref())?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .set_flow_hold(SetFlowHoldRequest {
@@ -3990,24 +3906,73 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let updated = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            let land_hold = parsed_hold
-                .map(|hold| {
-                    resolve_land_hold(&layouts, &flows, worktree_id, &folder, OwnPr::Read, hold)
-                })
-                .transpose()?
-                .flatten();
-            let result = flows::ask(&flows, |answer| flows::Command::SetHold {
+            let resolver = flow_terms::Resolver {
+                layouts: &layouts,
+                flows: &flows,
                 worktree: worktree_id,
-                folder,
-                hold: land_hold,
-                answer,
-            })?;
+                folder: &folder,
+                own_pr: flow_terms::OwnPr::Read,
+            };
+            let result = match asked {
+                flow_terms::AskedHold::Land(hold) => {
+                    let hold = resolver.land_hold(hold)?;
+                    flows::ask(&flows, |answer| flows::Command::SetHold {
+                        worktree: worktree_id,
+                        folder: folder.clone(),
+                        hold,
+                        answer,
+                    })?
+                }
+                flow_terms::AskedHold::Start(after) => {
+                    let gate = resolver.start_gate(after)?;
+                    flows::ask(&flows, |answer| flows::Command::SetStartAfter {
+                        worktree: worktree_id,
+                        folder: folder.clone(),
+                        gate,
+                        answer,
+                    })?
+                }
+            };
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
         Ok(Response::new(SetFlowHoldResponse {
             flow: Some(updated),
         }))
+    }
+
+    async fn move_flow(
+        &self,
+        request: Request<MoveFlowRequest>,
+    ) -> Result<Response<MoveFlowResponse>, Status> {
+        let MoveFlowRequest { on, worktree, to } = request.into_inner();
+        let worktree_id = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let asked = flow_terms::asked_move(to.as_ref())?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .move_flow(MoveFlowRequest {
+                    on: None,
+                    worktree,
+                    to,
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let moved = blocking(move || -> Result<_, DaemonError> {
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            let result = flows::ask(&flows, |answer| flows::Command::Move {
+                worktree: worktree_id,
+                folder,
+                to: asked,
+                answer,
+            })?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(MoveFlowResponse { flow: Some(moved) }))
     }
 
     async fn report_flow_step(
@@ -4779,143 +4744,6 @@ fn clone_target(
         answer,
     })?;
     target.map_err(|why| PreconditionFailed::new(why).into())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OwnPr {
-    Read,
-    NotOpened,
-}
-
-fn resolve_land_hold(
-    layouts: &SyncSender<layouts::Command>,
-    flows: &SyncSender<flows::Command>,
-    worktree_id: WorktreeId,
-    folder: &Rooted,
-    own_pr: OwnPr,
-    hold: lune_domain::flows::StartLandHold,
-) -> Result<Option<lune_domain::flows::LandHold>, DaemonError> {
-    use lune_domain::flows::{
-        FlowLabel, LandAfter, LandHold, NAME_BYTES_MAX, PrState, StartLandHold,
-    };
-    use lune_protocol::github::PullPage;
-    let reject_if_own_pr = |pr: &PullPage| -> Result<(), DaemonError> {
-        if own_pr == OwnPr::Read
-            && let Ok(flows::ops::PrPoll::Found(own)) = flows::ops::poll_pr_checked(
-                &folder.dir,
-                "flows::land_after",
-                Some(github::client().pr_cache_ttl()),
-            )
-            && own.url.same_repository(pr)
-            && own.url.number() == pr.number()
-        {
-            return Err(
-                PreconditionFailed::new("a flow cannot land after its own pull request").into(),
-            );
-        }
-        Ok(())
-    };
-    Ok(match hold {
-        StartLandHold::Manual(reason) => Some(LandHold::Manual { reason }),
-        StartLandHold::AfterPr(pr) => {
-            reject_if_own_pr(&pr)?;
-            Some(LandHold::After(LandAfter::PullRequest { pr }))
-        }
-        StartLandHold::AfterPrNumber(number) => {
-            let pr = github::pull_page_of_number(&folder.dir, number)
-                .map_err(PreconditionFailed::new)?;
-            reject_if_own_pr(&pr)?;
-            Some(LandHold::After(LandAfter::PullRequest { pr }))
-        }
-        StartLandHold::AfterWorktree(after_wt) => {
-            if after_wt == worktree_id {
-                return Err(PreconditionFailed::new("a flow cannot land after itself").into());
-            }
-            let after_folder = worktree_folder(layouts, after_wt)?;
-            let state = flows::ask(flows, |answer| flows::Command::LandAfterWorktree {
-                worktree: after_wt,
-                answer,
-            })?;
-            match state {
-                flows::LandAfterWorktreeState::Merged => None,
-                flows::LandAfterWorktreeState::ActiveNonLanding => {
-                    return Err(PreconditionFailed::new(format!(
-                        "worktree {} runs a flow that does not land",
-                        after_folder.dir
-                    ))
-                    .into());
-                }
-                flows::LandAfterWorktreeState::ActiveLanding => {
-                    let raw_name = after_folder
-                        .dir
-                        .as_path()
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or_else(|| after_folder.dir.as_str())
-                        .trim();
-                    let cleaned: String = raw_name.chars().filter(|c| !c.is_control()).collect();
-                    let end = cleaned.floor_char_boundary(cleaned.len().min(NAME_BYTES_MAX));
-                    let label_text = cleaned[..end].trim();
-                    let label = FlowLabel::parse(
-                        "worktree",
-                        if label_text.is_empty() {
-                            "worktree"
-                        } else {
-                            label_text
-                        },
-                    )
-                    .map_err(PreconditionFailed::new)?;
-                    Some(LandHold::After(LandAfter::Worktree {
-                        worktree: after_wt,
-                        label,
-                    }))
-                }
-                flows::LandAfterWorktreeState::NoActiveFlow => {
-                    match flows::ops::poll_pr_checked(&after_folder.dir, "flows::land_after", None)
-                    {
-                        Ok(flows::ops::PrPoll::Found(pr)) => match pr.state {
-                            PrState::Merged => None,
-                            PrState::Closed => {
-                                return Err(PreconditionFailed::new(format!(
-                                    "{} is already closed without merging",
-                                    pr.url.url()
-                                ))
-                                .into());
-                            }
-                            PrState::Open | PrState::Draft => {
-                                reject_if_own_pr(&pr.url)?;
-                                Some(LandHold::After(LandAfter::PullRequest { pr: pr.url }))
-                            }
-                        },
-                        Ok(flows::ops::PrPoll::NoPullRequest | flows::ops::PrPoll::Detached) => {
-                            return Err(PreconditionFailed::new(format!(
-                                "worktree {} has no active flow or pull request to land after",
-                                after_folder.dir
-                            ))
-                            .into());
-                        }
-                        Ok(
-                            flows::ops::PrPoll::Moved
-                            | flows::ops::PrPoll::UnreadableSelector { .. },
-                        ) => {
-                            return Err(PreconditionFailed::new(format!(
-                                "cannot read pull request for worktree {}",
-                                after_folder.dir
-                            ))
-                            .into());
-                        }
-                        Err(why) => {
-                            return Err(PreconditionFailed::new(format!(
-                                "cannot check pull request on {}: {why}",
-                                after_folder.dir
-                            ))
-                            .into());
-                        }
-                    }
-                }
-            }
-        }
-    })
 }
 
 fn worktree_folder(
@@ -6060,7 +5888,10 @@ mod tests {
     #[test]
     fn older_daemons_see_no_start_entry_when_they_cannot_honor_the_effort() {
         use lune_domain::agent::FlowHarness;
-        use lune_domain::flows::{FlowMode, ShipReviewSkills, start_request};
+        use lune_domain::flows::{
+            AskedDependency, AskedTerms, FlowMode, HoldReason, ShipReviewSkills, StartLandHold,
+            start_request,
+        };
         use lune_domain::projects::WorktreeId;
         use prost::Message as _;
 
@@ -6082,7 +5913,7 @@ mod tests {
                     prompt.clone(),
                     &ShipReviewSkills::Default,
                     effort,
-                    None,
+                    &AskedTerms::default(),
                 );
                 let bytes = request.encode_to_vec();
                 assert_eq!(
@@ -6097,19 +5928,37 @@ mod tests {
                     assert_eq!(legacy.pull_request.is_some(), prompt.is_none());
                 }
             }
-            for hold in [
-                lune_domain::flows::StartLandHold::Manual(None),
-                lune_domain::flows::StartLandHold::Manual(Some(
-                    lune_domain::flows::HoldReason::parse("waiting for deploy").unwrap(),
-                )),
-                lune_domain::flows::StartLandHold::AfterPr(
-                    lune_protocol::github::PullPage::parse("https://github.com/acme/repo/pull/7")
-                        .unwrap(),
-                ),
-                lune_domain::flows::StartLandHold::AfterPrNumber(
-                    std::num::NonZeroU32::new(7).unwrap(),
-                ),
-                lune_domain::flows::StartLandHold::AfterWorktree(WorktreeId::of(2).unwrap()),
+            let on_pull = AskedDependency::Pr(
+                lune_protocol::github::PullPage::parse("https://github.com/acme/repo/pull/7")
+                    .unwrap(),
+            );
+            let on_number = AskedDependency::PrNumber(std::num::NonZeroU32::new(7).unwrap());
+            let on_worktree = AskedDependency::Worktree(WorktreeId::of(2).unwrap());
+            let held = |hold: StartLandHold| AskedTerms {
+                land_hold: Some(hold),
+                ..AskedTerms::default()
+            };
+            let reason = HoldReason::parse("waiting for deploy").unwrap();
+            for terms in [
+                held(StartLandHold::Manual(None)),
+                held(StartLandHold::Manual(Some(reason.clone()))),
+                held(StartLandHold::After(on_pull.clone())),
+                held(StartLandHold::After(on_number.clone())),
+                held(StartLandHold::After(on_worktree.clone())),
+                AskedTerms {
+                    first: true,
+                    ..AskedTerms::default()
+                },
+                AskedTerms {
+                    land_hold: Some(StartLandHold::Manual(Some(reason))),
+                    start_after: Some(on_number),
+                    first: false,
+                },
+                AskedTerms {
+                    land_hold: Some(StartLandHold::After(on_pull)),
+                    start_after: Some(on_worktree),
+                    first: true,
+                },
             ] {
                 let held = start_request(
                     WorktreeId::of(1).unwrap(),
@@ -6119,7 +5968,7 @@ mod tests {
                     prompt.clone(),
                     &ShipReviewSkills::Default,
                     Some("high".parse().unwrap()),
-                    Some(&hold),
+                    &terms,
                 );
                 let bytes = held.encode_to_vec();
                 assert_eq!(
@@ -6129,8 +5978,12 @@ mod tests {
                 assert_eq!(
                     LegacyStart::decode(bytes.as_slice()).unwrap(),
                     LegacyStart::default(),
-                    "older daemon must refuse held starts instead of landing without holding"
+                    "an older daemon refuses a start whose terms it cannot keep"
                 );
+                let asked = super::flow_terms::asked_start(held.entry.as_ref()).unwrap();
+                assert_eq!(asked.terms, terms);
+                assert_eq!(asked.prompt, prompt.as_deref());
+                assert_eq!(asked.effort, Some("high"));
             }
         }
     }

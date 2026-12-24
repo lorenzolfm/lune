@@ -23,7 +23,9 @@ struct FlowDetailVisibilityTests {
             interactive: false,
             overnight: false,
             pendingLandHold: nil,
-            landHoldEditable: false)
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil)
     }
 
     @Test func aFlowLeadsWithItsTitleAndStillShowsItsWorktree() {
@@ -82,7 +84,7 @@ struct FlowDetailVisibilityTests {
             (.waitingForAgentQuota, .waiting),
             (.running, .running),
             (.landing, .landing),
-            (.queued, .queued),
+            (.queued, .upNext),
             (.merged, .done),
             (.readyToMerge, .done),
             (.reviewed, .done),

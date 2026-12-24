@@ -14,6 +14,11 @@ extension FlowEntry {
 
     var headline: String { flow.title ?? worktreeName }
 
+    var spokenHeadline: String {
+        guard let number = flow.upNext else { return headline }
+        return "\(number), \(headline)"
+    }
+
     var placeLine: String {
         headline == worktreeName
             ? "\(project.name) · \(machine)"

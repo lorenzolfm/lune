@@ -251,6 +251,7 @@ fn mock_fixture() -> Board {
                 detail: None,
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(18)),
                 jump: view_jump(Machine::Local, 12, 13),
             },
@@ -266,6 +267,7 @@ fn mock_fixture() -> Board {
                 detail: None,
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(2)),
                 jump: view_jump(Machine::Local, 14, 15),
             },
@@ -378,6 +380,7 @@ fn mock_fixture() -> Board {
                 detail: Some("the step failed".to_owned()),
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(40)),
                 jump: wt_jump(mac.clone(), 44),
             },
@@ -393,6 +396,7 @@ fn mock_fixture() -> Board {
                 detail: None,
                 awaiting_idle: None,
                 limit_resets_at: None,
+                up_next: None,
                 since: Some(now - Duration::from_mins(6)),
                 jump: view_jump(mac.clone(), 40, 41),
             },
@@ -1159,6 +1163,7 @@ fn paused_flow_waits_on_user_until_notice_is_dismissed() {
         detail: None,
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(600)),
         jump: view_jump(Machine::Local, 2, 3),
     };
@@ -1194,6 +1199,7 @@ fn a_paused_flow_that_needs_you_says_what_it_waits_for() {
         detail: Some("you paused it".to_owned()),
         awaiting_idle: Some("current step is still ending".to_owned()),
         limit_resets_at: None,
+        up_next: None,
         since: None,
         jump: view_jump(Machine::Local, 2, 3),
     };
@@ -1992,6 +1998,33 @@ fn step_tracker_distinguishes_queued_from_paused() {
 }
 
 #[test]
+fn waiting_flows_stand_in_the_order_they_start_and_not_by_age() {
+    let waiting = |name: &str, number: Option<u32>, age_secs: u64| FlowLine {
+        badge: "queued".to_owned(),
+        status: FlowStatus::Queued,
+        up_next: number.and_then(NonZeroU32::new),
+        since: Some(wall() - Duration::from_secs(age_secs)),
+        ..running_flow(name, name)
+    };
+    let flows = vec![
+        waiting("unnumbered", None, 900),
+        waiting("second", Some(2), 600),
+        waiting("first", Some(1), 60),
+    ];
+    let board = board_single(Vec::new(), flows, Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let shown = screen(&mut pane, 160, 32).join("\n");
+    let at = |name: &str| {
+        shown
+            .find(name)
+            .unwrap_or_else(|| panic!("{name}: {shown}"))
+    };
+    assert!(at("first") < at("second"), "{shown}");
+    assert!(at("second") < at("unnumbered"), "{shown}");
+}
+
+#[test]
 fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     let flow = FlowLine {
         harness: None,
@@ -2002,9 +2035,10 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
         stage: "implement".to_owned(),
         badge: "queued".to_owned(),
         status: FlowStatus::Queued,
-        detail: Some("#1 in the queue: this machine runs 2 flows, at its limit of 2".to_owned()),
+        detail: Some("waits for a machine slot, 2 of 2 running".to_owned()),
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2014,7 +2048,7 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     let wide = screen(&mut pane, 160, 32).join("\n");
     assert!(wide.contains("◦"), "{wide}");
     assert!(wide.contains("queued"), "{wide}");
-    assert!(wide.contains("#1 in the queue"), "{wide}");
+    assert!(wide.contains("waits for a machine slot"), "{wide}");
     assert!(!wide.contains('…'), "{wide}");
 
     let narrow = screen(&mut pane, 80, 26).join("\n");
@@ -2047,6 +2081,7 @@ fn running_flow(name: &str, worktree: &str) -> FlowLine {
         detail: None,
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_mins(41)),
         jump: wt_jump(Machine::Local, 1),
     }
@@ -2169,6 +2204,7 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
         detail: None,
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2193,6 +2229,7 @@ fn dashboard_shows_held_flow_in_needs_you_and_in_flows_once_dismissed() {
         detail: Some("waiting for deploy".to_owned()),
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(30)),
         jump: wt_jump(Machine::Local, 1),
     };
@@ -2234,6 +2271,7 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
         detail: Some("waiting for agent quota until 18:20 UTC: 5-hour limit reached".to_owned()),
         awaiting_idle: None,
         limit_resets_at: Some(wall() + Duration::from_secs(3600)),
+        up_next: None,
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 10),
     };
@@ -2253,6 +2291,7 @@ fn limit_waiting_flows_do_not_need_you_and_render_in_waiting_flows_pane() {
         detail: Some("waiting for GitHub's rate limit until 19:00 UTC: API rate limit".to_owned()),
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(120)),
         jump: wt_jump(Machine::Local, 11),
     };
@@ -2863,6 +2902,7 @@ fn step_tracker_renders_distinct_stage_glyphs_under_colourless() {
         detail: None,
         awaiting_idle: None,
         limit_resets_at: None,
+        up_next: None,
         since: Some(wall() - Duration::from_secs(60)),
         jump: wt_jump(Machine::Local, 1),
     };

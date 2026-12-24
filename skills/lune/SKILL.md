@@ -47,11 +47,11 @@ gh pr view          # the pull request of the branch you run on
 lune ask claude [--chrome] [--keep] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> [--keep] ["<follow-up>"] | --wait [--keep]
 lune ask --close <key>
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--model <model>] [--permission-mode <supervised|auto-accept-edits|auto|full-access>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] <folder|branch|'#issue'|issue or PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--model <model>] [--permission-mode <supervised|auto-accept-edits|auto|full-access>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--start-after <PR link|#N|dir>] [--first] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|hold|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--clear] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|hold|move|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--start-after <PR link|#N|dir>] [--clear] [--first] [--last] [--before <dir>] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -176,12 +176,25 @@ lune update [--mux]
   a flow with a land stage and persist across a `luned` restart. `lune flow hold
   [<why>]` (or `--hold`, `--land-after`, `--clear`) arms, updates, or clears the
   land hold on an active flow before landing begins; clearing a `held` flow
-  releases it into land. `[running_flows]` in `config.toml` caps the
+  releases it into land. Pass `--start-after <PR URL | #N | worktree dir>` on
+  `start --ship` or `flow start`, or on `flow hold` for a flow still queued, to
+  keep the flow queued, with no agent and no slot, until that pull request merges
+  or that flow lands. Then it starts by its place in the order, and a branch with
+  no commits of its own first moves up to the base branch. It pauses if the
+  target closes unmerged or aborts, and `resume` puts it back in the queue. `flow
+  hold --clear` clears it too. A cycle of start and land dependencies is refused.
+  `[running_flows]` in `config.toml` caps the
   flows that run at once: `machine_max` on this machine and `project_max` in
   one project (each unlimited unless set). `flow start` and `start --ship` past either cap queue the flow, which
-  shows as `queued` with its place in the queue and runs no agent; luned starts
-  the oldest queued flow that fits once a running flow lands, is aborted, or has
-  its pause dismissed. A paused flow keeps its place until then, and one whose
+  shows as `queued` with its number and what it waits for, and runs no agent;
+  luned starts the first queued flow that fits once a running flow lands, is
+  aborted, or has its pause dismissed. Each machine keeps its flows in one order,
+  where the place is the priority: it also decides which waiting pull request of a
+  repository lands next. New flows go last, or on top with `--first`. `lune flow
+  move [--dir <dir>] --first`, `--last` or `--before <dir>` moves a flow; it
+  never stops a running step or takes the landing turn from the flow that has it.
+  `flow list` prints the waiting flows last, in order. A paused flow keeps its
+  slot until then, and one whose
   notice was dismissed is refused `resume`, `retry`, `skip` and `takeover` while
   the caps are full. A control the flow does not offer at that moment (its `controls:` line) is
   refused. `pause`, `takeover` and `abort` stop an unattended step that is

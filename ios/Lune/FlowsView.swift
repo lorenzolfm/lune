@@ -6,7 +6,7 @@ enum FlowGroup: String, CaseIterable {
     case running = "Running"
     case landing = "Landing"
     case waiting = "Waiting"
-    case queued = "Queued"
+    case upNext = "Up next"
     case paused = "Paused"
     case done = "Done today"
 }
@@ -22,7 +22,7 @@ extension FlowState {
             .waiting
         case .running: .running
         case .landing: .landing
-        case .queued: .queued
+        case .queued: .upNext
         case .merged, .readyToMerge, .reviewed: .done
         }
     }
@@ -321,8 +321,17 @@ private struct FlowRow: View {
         let flow = entry.flow
         return VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
-                Label(entry.headline, systemImage: "arrow.triangle.branch")
-                    .font(Palette.Typography.rowTitle)
+                Label {
+                    Text(entry.headline)
+                } icon: {
+                    if let number = flow.upNext {
+                        Text("\(number)").monospacedDigit()
+                    } else {
+                        Image(systemName: "arrow.triangle.branch")
+                    }
+                }
+                .font(Palette.Typography.rowTitle)
+                .accessibilityLabel(entry.spokenHeadline)
             } trailing: {
                 if busy {
                     InlineBusyLabel("Updating…", announces: false)

@@ -636,7 +636,7 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     assert!(queued.contains("harness: claude\n"), "{queued}");
     assert!(queued.contains("status: queued\n"), "{queued}");
     assert!(
-        queued.contains("detail: #1 in the queue: this machine runs 1 flow, at its limit of 1\n"),
+        queued.contains("detail: waits for a machine slot, 1 of 1 running\n"),
         "{queued}"
     );
     assert!(queued.contains("controls: abort\n"), "{queued}");
@@ -4031,10 +4031,7 @@ fn land_after_pr_releases_on_merge_and_pauses_on_close() {
         ],
     ));
     assert!(started1.contains("status: held"), "{started1}");
-    assert!(
-        started1.contains("waiting for https://github.com/owner/repo/pull/10 to merge"),
-        "{started1}"
-    );
+    assert!(started1.contains("waits for #10 to land"), "{started1}");
     assert_eq!(owned.host.gh.merges(), 0);
 
     owned
@@ -4083,10 +4080,7 @@ fn land_after_pr_releases_on_merge_and_pauses_on_close() {
         ],
     ));
     assert!(started2.contains("status: held"), "{started2}");
-    assert!(
-        started2.contains("waiting for https://github.com/owner/repo/pull/11 to merge"),
-        "{started2}"
-    );
+    assert!(started2.contains("waits for #11 to land"), "{started2}");
 
     owned
         .host
@@ -4180,7 +4174,7 @@ fn land_after_worktree_releases_on_land_and_pauses_on_abort() {
     ));
     assert!(started_child1.contains("status: held"), "{started_child1}");
     assert!(
-        started_child1.contains("waiting for dep1 to land"),
+        started_child1.contains("waits for dep1 to land"),
         "{started_child1}"
     );
 
@@ -4226,7 +4220,7 @@ fn land_after_worktree_releases_on_land_and_pauses_on_abort() {
     ));
     assert!(started_child2.contains("status: held"), "{started_child2}");
     assert!(
-        started_child2.contains("waiting for dep2 to land"),
+        started_child2.contains("waits for dep2 to land"),
         "{started_child2}"
     );
 
@@ -4235,4 +4229,279 @@ fn land_after_worktree_releases_on_land_and_pauses_on_abort() {
         "advancing dep2 lands dep2 and then automatically releases and lands child2",
         || (owned.host.gh.merges() == 2).then_some(()),
     );
+}
+
+fn pull_in_state(number: u32, head: &str, state: &str) -> serde_json::Value {
+    json!({
+        "state": state,
+        "isDraft": false,
+        "url": format!("https://github.com/owner/repo/pull/{number}"),
+        "headRefOid": head,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [{
+            "__typename": "CheckRun",
+            "name": "ci",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS"
+        }]
+    })
+}
+
+fn step_opens(host: &Host, dir: &Path) -> bool {
+    logged(host).contains(&format!("flow {}: step implement opens", dir.display()))
+}
+
+#[test]
+fn a_flow_that_starts_after_a_pull_request_waits_through_a_restart_and_starts_on_the_new_base() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone, main) = github_clone(&scratch);
+    fake_claude(owned.host.bin());
+    said(&lune(&owned.host, &main, &["start", "late"]));
+    let late = clone.join("late");
+    let cut_at = head_oid(&late);
+    let target = |state: &str| {
+        owned.host.gh.open_in(
+            "github.com/owner/repo",
+            "10",
+            &pull_in_state(10, &cut_at, state),
+        );
+    };
+    target("OPEN");
+
+    let started = said(&lune(
+        &owned.host,
+        &late,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "build on it",
+            "--start-after",
+            "https://github.com/owner/repo/pull/10",
+        ],
+    ));
+    let waits = |status: &str| {
+        status.contains("status: queued\n") && status.contains("detail: starts after #10 lands\n")
+    };
+    assert!(waits(&started), "{started}");
+
+    let merged_as = cut_at.clone();
+    owned.stop_daemon();
+    owned.start_daemon();
+    eventually("the flow still waits after a restart", || {
+        let status = lune(&owned.host, &late, &["flow", "status"]);
+        waits(&String::from_utf8_lossy(&status.stdout)).then_some(())
+    });
+    assert!(!step_opens(&owned.host, &late), "{}", logged(&owned.host));
+    assert_eq!(head_oid(&late), cut_at);
+
+    fs::write(up.join("landed.txt"), "landed\n").unwrap();
+    git(&up, &["add", "landed.txt"]);
+    git(&up, &["commit", "-q", "-m", "landed"]);
+    let landed = head_oid(&up);
+    owned.host.gh.open_in(
+        "github.com/owner/repo",
+        "10",
+        &pull_in_state(10, &merged_as, "MERGED"),
+    );
+    eventually_or_stalled(
+        "the flow starts once the pull request merges",
+        || step_opens(&owned.host, &late).then_some(()),
+        || flow_stood(&owned.host, &late),
+    );
+    assert_eq!(head_oid(&late), landed, "{}", logged(&owned.host));
+    assert!(late.join("landed.txt").exists());
+    let log = logged(&owned.host);
+    let caught_up = log
+        .find("moves up to its base")
+        .unwrap_or_else(|| panic!("{log}"));
+    let opened = log.find("step implement opens").unwrap();
+    assert!(caught_up < opened, "{log}");
+}
+
+#[test]
+fn a_flow_whose_target_closes_or_is_aborted_pauses_without_a_start_and_says_why() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    fake_claude(owned.host.bin());
+    for name in ["ahead", "orphan", "child"] {
+        said(&lune(&owned.host, &main, &["start", name]));
+    }
+    let [ahead, orphan, child] = ["ahead", "orphan", "child"].map(|name| clone.join(name));
+    let head = head_oid(&main);
+    let target = |state: &str| pull_in_state(11, &head, state);
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "11", &target("OPEN"));
+    let starts = |dir: &Path, after: &str| {
+        lune(
+            &owned.host,
+            dir,
+            &[
+                "flow",
+                "start",
+                "--harness",
+                "claude",
+                "--prompt",
+                "go on",
+                "--start-after",
+                after,
+            ],
+        )
+    };
+    let ahead_waits = said(&starts(&ahead, "#11"));
+    assert!(
+        ahead_waits.contains("detail: starts after #11 lands\n"),
+        "{ahead_waits}"
+    );
+    let child_waits = said(&starts(&child, &ahead.display().to_string()));
+    assert!(
+        child_waits.contains("detail: starts after ahead lands\n"),
+        "{child_waits}"
+    );
+    let looped = lune(
+        &owned.host,
+        &ahead,
+        &[
+            "flow",
+            "hold",
+            "--start-after",
+            &child.display().to_string(),
+        ],
+    );
+    let refused = String::from_utf8_lossy(&looped.stderr);
+    assert!(!looped.status.success(), "a cycle is refused");
+    assert!(
+        refused.contains("--start-after would form a cycle"),
+        "{refused}"
+    );
+    said(&starts(&orphan, "#11"));
+
+    let paused = |dir: &Path, why: &str| {
+        eventually_or_stalled(
+            "the flow pauses without a start",
+            || {
+                let status = said(&lune(&owned.host, dir, &["flow", "status"]));
+                (status.contains("pause: not started") && status.contains(why)).then_some(())
+            },
+            || flow_stood(&owned.host, dir),
+        );
+        assert!(!step_opens(&owned.host, dir), "{}", logged(&owned.host));
+    };
+    said(&lune(&owned.host, &ahead, &["flow", "abort"]));
+    paused(&child, "ahead was aborted");
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "11", &target("CLOSED"));
+    paused(&orphan, "was closed without merging");
+}
+
+#[test]
+fn waiting_flows_start_in_the_order_they_are_moved_to() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    land_only(&owned.host);
+    fs::write(
+        owned.host.home.path().join(".config/lune/config.toml"),
+        "[running_flows]\nproject_max = 1\n\n[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+    fake_claude(owned.host.bin());
+    let names = ["one", "two", "three", "four"];
+    for (number, name) in (1..).zip(names) {
+        said(&lune(&owned.host, &main, &["start", name]));
+        let dir = clone.join(name);
+        fs::write(dir.join(format!("{name}.txt")), "changed\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", name]);
+        git(&dir, &["push", "-q", "-u", "origin", name]);
+        let pull = pull_in_state(number, &head_oid(&dir), "OPEN");
+        owned.host.gh.open(name, &pull);
+    }
+    let [one, two, three, four] = names.map(|name| clone.join(name));
+    let start = |host: &Host, dir: &Path, more: &[&str]| {
+        let args = ["flow", "start", "--flow", "land", "--harness", "claude"];
+        let args: Vec<&str> = args.iter().chain(more).copied().collect();
+        said(&lune(host, dir, &args))
+    };
+    let ready = |host: &Host, dir: &Path| {
+        eventually_or_stalled(
+            "the flow has the slot",
+            || {
+                let status = lune(host, dir, &["flow", "status"]);
+                let status = String::from_utf8_lossy(&status.stdout);
+                status.contains("ready to merge").then_some(())
+            },
+            || flow_stood(host, dir),
+        );
+    };
+    let waiting = |host: &Host| {
+        let listed = said(&lune(host, &main, &["flow", "list"]));
+        let numbered = listed.lines().filter(|line| line.contains(" queued"));
+        let order: Vec<String> = numbered
+            .map(|line| {
+                let name = names
+                    .into_iter()
+                    .find(|name| line.contains(&clone.join(name).display().to_string()));
+                name.unwrap_or_else(|| panic!("{line}")).to_owned()
+            })
+            .collect();
+        (order, listed)
+    };
+
+    start(&owned.host, &one, &["--interactive"]);
+    ready(&owned.host, &one);
+    start(&owned.host, &two, &["--interactive"]);
+    start(&owned.host, &three, &["--interactive"]);
+    start(&owned.host, &four, &["--interactive", "--first"]);
+    let (order, listed) = waiting(&owned.host);
+    assert_eq!(order, ["four", "two", "three"], "{listed}");
+    assert!(
+        listed.contains("waits for a n slot, 1 of 1 running"),
+        "{listed}"
+    );
+
+    said(&lune(
+        &owned.host,
+        &three,
+        &["flow", "move", "--before", &two.display().to_string()],
+    ));
+    said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "flow",
+            "move",
+            "--dir",
+            &four.display().to_string(),
+            "--last",
+        ],
+    ));
+    let (order, listed) = waiting(&owned.host);
+    assert_eq!(order, ["three", "two", "four"], "{listed}");
+
+    owned.stop_daemon();
+    owned.start_daemon();
+    ready(&owned.host, &one);
+    let (order, listed) = waiting(&owned.host);
+    assert_eq!(order, ["three", "two", "four"], "{listed}");
+    for (ends, starts) in [(&one, &three), (&three, &two), (&two, &four)] {
+        said(&lune(&owned.host, ends, &["flow", "abort"]));
+        ready(&owned.host, starts);
+    }
+    said(&lune(&owned.host, &four, &["flow", "abort"]));
 }
