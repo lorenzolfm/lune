@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
 use std::io;
@@ -450,17 +451,11 @@ struct JobsDiskFile {
     jobs: BTreeMap<String, StoredJob>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RunsDiskFile {
+struct RunsDiskFile<'a> {
     version: u32,
-    runs: BTreeMap<String, VecDeque<StoredRun>>,
-}
-
-#[derive(Serialize)]
-struct RunsDiskFileRef<'a> {
-    version: u32,
-    runs: &'a BTreeMap<String, VecDeque<StoredRun>>,
+    runs: Cow<'a, BTreeMap<String, VecDeque<StoredRun>>>,
 }
 
 enum StoreBacking {
@@ -696,9 +691,9 @@ impl AutomationStore {
     }
 
     fn serialize_runs(&self) -> Result<Vec<u8>, String> {
-        let file = RunsDiskFileRef {
+        let file = RunsDiskFile {
             version: STORE_VERSION,
-            runs: &self.runs,
+            runs: Cow::Borrowed(&self.runs),
         };
         let mut bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
         bytes.push(b'\n');
@@ -736,11 +731,17 @@ impl AutomationStore {
                 let next_ts = queue.back().map(|next| next.started_at_millis);
                 (run, next_ts)
             };
-            let bucket_emptied = next_ts.is_none();
-            if bucket_emptied {
+            let emptied = if next_ts.is_some() {
+                Emptied::Nothing
+            } else {
                 self.runs.remove(&job_id);
-            }
-            let delta = evicted_run_bytes(&job_id, &run, bucket_emptied, self.runs.is_empty())?;
+                if self.runs.is_empty() {
+                    Emptied::Store
+                } else {
+                    Emptied::Bucket
+                }
+            };
+            let delta = evicted_run_bytes(&job_id, &run, emptied)?;
             freed = freed.saturating_add(delta);
             evicted += 1;
             if let Some(ts) = next_ts {
@@ -749,6 +750,13 @@ impl AutomationStore {
         }
         Ok(evicted)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Emptied {
+    Nothing,
+    Bucket,
+    Store,
 }
 
 struct PrettyMeasure {
@@ -772,12 +780,7 @@ impl io::Write for PrettyMeasure {
     }
 }
 
-fn evicted_run_bytes(
-    job_id: &str,
-    run: &StoredRun,
-    bucket_emptied: bool,
-    store_emptied: bool,
-) -> Result<usize, String> {
+fn evicted_run_bytes(job_id: &str, run: &StoredRun, emptied: Emptied) -> Result<usize, String> {
     let mut run_measure = PrettyMeasure {
         bytes: 0,
         newlines: 0,
@@ -786,15 +789,16 @@ fn evicted_run_bytes(
     let indented_run = run_measure
         .bytes
         .saturating_add(6usize.saturating_mul(run_measure.newlines.saturating_add(1)));
-    if !bucket_emptied {
-        return Ok(indented_run.saturating_add(2));
-    }
+    let wrapper = match emptied {
+        Emptied::Nothing => return Ok(indented_run.saturating_add(2)),
+        Emptied::Bucket => 16,
+        Emptied::Store => 18,
+    };
     let mut key_measure = PrettyMeasure {
         bytes: 0,
         newlines: 0,
     };
     serde_json::to_writer(&mut key_measure, job_id).map_err(|error| error.to_string())?;
-    let wrapper = if store_emptied { 18 } else { 16 };
     Ok(indented_run
         .saturating_add(key_measure.bytes)
         .saturating_add(wrapper))
@@ -872,7 +876,7 @@ fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, Strin
     let Some(bytes) = state::read_private_in_standard_dir(path, RUNS_FILE_SPEC)? else {
         return Ok(BTreeMap::new());
     };
-    let mut parsed: RunsDiskFile = serde_json::from_slice(&bytes)
+    let parsed: RunsDiskFile<'_> = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid automation runs store {}: {error}", path.display()))?;
     if parsed.version != STORE_VERSION {
         return Err(format!(
@@ -881,13 +885,14 @@ fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, Strin
             path.display()
         ));
     }
-    if parsed.runs.len() > JOBS_MAX {
+    let mut runs = parsed.runs.into_owned();
+    if runs.len() > JOBS_MAX {
         return Err(format!(
             "automation runs store {} exceeds {JOBS_MAX} job buckets",
             path.display()
         ));
     }
-    for (key, queue) in &mut parsed.runs {
+    for (key, queue) in &mut runs {
         while queue.len() > RUNS_PER_JOB_MAX {
             let _ = queue.pop_back();
         }
@@ -902,7 +907,7 @@ fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, Strin
             run.validate_invariants()?;
         }
     }
-    Ok(parsed.runs)
+    Ok(runs)
 }
 
 #[cfg(test)]
@@ -1157,21 +1162,21 @@ mod tests {
 
         let before = store.serialize_runs().unwrap().len();
         let popped = store.runs.get_mut(&job_a.id).unwrap().pop_back().unwrap();
-        let delta = evicted_run_bytes(&job_a.id, &popped, false, false).unwrap();
+        let delta = evicted_run_bytes(&job_a.id, &popped, Emptied::Nothing).unwrap();
         let after = store.serialize_runs().unwrap().len();
         assert_eq!(before - after, delta);
 
         let before = after;
         let popped = store.runs.get_mut(&job_a.id).unwrap().pop_back().unwrap();
         store.runs.remove(&job_a.id);
-        let delta = evicted_run_bytes(&job_a.id, &popped, true, false).unwrap();
+        let delta = evicted_run_bytes(&job_a.id, &popped, Emptied::Bucket).unwrap();
         let after = store.serialize_runs().unwrap().len();
         assert_eq!(before - after, delta);
 
         let before = after;
         let popped = store.runs.get_mut(&job_b.id).unwrap().pop_back().unwrap();
         store.runs.remove(&job_b.id);
-        let delta = evicted_run_bytes(&job_b.id, &popped, true, true).unwrap();
+        let delta = evicted_run_bytes(&job_b.id, &popped, Emptied::Store).unwrap();
         let after = store.serialize_runs().unwrap().len();
         assert_eq!(before - after, delta);
     }
@@ -1233,7 +1238,7 @@ mod tests {
             Some(big_summary.clone()),
             None,
         );
-        let per_fill_bytes = evicted_run_bytes(&bucket_ids[0], &fill_probe_run, false, false)
+        let per_fill_bytes = evicted_run_bytes(&bucket_ids[0], &fill_probe_run, Emptied::Nothing)
             .unwrap()
             .max(1);
         let base_bytes = store.serialize_runs().unwrap().len();
