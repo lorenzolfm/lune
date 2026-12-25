@@ -1107,22 +1107,20 @@ struct Known {
     left: LeftAgents,
 }
 
-#[derive(Default)]
 struct LeftAgents {
     agents: Vec<api::Agent>,
-    looked: Option<Instant>,
+    looked: Instant,
 }
 
 impl LeftAgents {
     fn due(&self) -> Option<Instant> {
-        assert_eq!(self.agents.is_empty(), self.looked.is_none());
-        self.looked.map(|looked| looked + crate::SWEEP)
+        (!self.agents.is_empty()).then(|| self.looked + crate::SWEEP)
     }
 
     fn keep(&mut self, agents: Vec<api::Agent>, now: Instant) {
         assert!(agents.len() <= LEFT_AGENTS_MAX);
-        self.looked = (!agents.is_empty()).then_some(now);
         self.agents = agents;
+        self.looked = now;
     }
 }
 
@@ -1191,7 +1189,10 @@ impl Known {
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
-            left: LeftAgents::default(),
+            left: LeftAgents {
+                agents: Vec::new(),
+                looked: Instant::now(),
+            },
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -2936,16 +2937,22 @@ impl Known {
 
     fn note_agent_changes(&mut self, agents: &[api::Agent], now: Instant) {
         let was: Vec<&api::Agent> = self.local.agents.iter().chain(&self.left.agents).collect();
-        let AgentChanges { said, left } = agent_changes(&was, agents, still_runs);
+        let changes = agent_changes(&was, agents, still_runs);
+        self.journal_agent_changes(changes, now);
+    }
+
+    fn look_for_ends(&mut self, now: Instant) {
+        let left: Vec<&api::Agent> = self.left.agents.iter().collect();
+        let changes = agent_changes(&left, &[], still_runs);
+        self.journal_agent_changes(changes, now);
+    }
+
+    fn journal_agent_changes(&mut self, changes: AgentChanges, now: Instant) {
+        let AgentChanges { said, left } = changes;
         for (line, noted) in said {
             journal::say(&line, noted);
         }
         self.left.keep(left, now);
-    }
-
-    fn look_for_ends(&mut self, now: Instant) {
-        let agents = Arc::clone(&self.local.agents);
-        self.note_agent_changes(&agents, now);
     }
 
     fn publish_remotes(&mut self) {
