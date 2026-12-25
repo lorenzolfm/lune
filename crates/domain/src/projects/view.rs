@@ -492,6 +492,7 @@ pub enum View {
     Review(ViewId),
     Findings(ViewId),
     Dashboard(ViewId),
+    File(ViewId),
 }
 
 impl View {
@@ -499,7 +500,11 @@ impl View {
     pub fn terminal(&self) -> Option<&Terminal> {
         match self {
             View::Terminal(terminal) => Some(terminal),
-            View::Welcome(_) | View::Review(_) | View::Findings(_) | View::Dashboard(_) => None,
+            View::Welcome(_)
+            | View::Review(_)
+            | View::Findings(_)
+            | View::Dashboard(_)
+            | View::File(_) => None,
         }
     }
 }
@@ -508,7 +513,11 @@ impl Leaf for View {
     fn id(&self) -> ViewId {
         match self {
             View::Terminal(terminal) => terminal.id.view(),
-            View::Welcome(id) | View::Review(id) | View::Findings(id) | View::Dashboard(id) => *id,
+            View::Welcome(id)
+            | View::Review(id)
+            | View::Findings(id)
+            | View::Dashboard(id)
+            | View::File(id) => *id,
         }
     }
 }
@@ -1305,7 +1314,11 @@ impl Laid {
             .expect("its tab holds the terminal")
         {
             View::Terminal(held) => held,
-            View::Welcome(_) | View::Review(_) | View::Findings(_) | View::Dashboard(_) => {
+            View::Welcome(_)
+            | View::Review(_)
+            | View::Findings(_)
+            | View::Dashboard(_)
+            | View::File(_) => {
                 unreachable!("terminal {terminal} is made only as a terminal")
             }
         }

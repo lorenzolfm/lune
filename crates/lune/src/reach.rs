@@ -25,13 +25,15 @@ use luned::api::{
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
     ListRepositoriesResponse, ListSessionsRequest, ListSkillsRequest, ListSkillsResponse,
-    NeedDoneRequest, On, SearchSessionsRequest, SetReviewHiddenRequest, StartFlowRequest,
-    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
+    ListWorktreeFilesRequest, NeedDoneRequest, On, OpenTerminalRequest, ReadWorktreeFileRequest,
+    SearchSessionsRequest, SetReviewHiddenRequest, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
+use luned::files::{self, ListedWorktreeFiles, ReadFileContent};
 use luned::flows::review_store::UpdateOutcome;
 use luned::forwards::{CloseTarget, OpenSpec, OpenedForward};
 use luned::hardware::Use;
@@ -218,6 +220,57 @@ impl Luned {
         let listed = self
             .ask(|daemon, patience| async move { daemon.list_contents(patience, request).await })?;
         Ok(listed.listed)
+    }
+
+    pub fn list_worktree_files(
+        &mut self,
+        worktree: WorktreeId,
+    ) -> Result<ListedWorktreeFiles, String> {
+        let request = ListWorktreeFilesRequest {
+            on: self.asked_on(),
+            worktree: worktree.get(),
+        };
+        let listed = self.ask(|daemon, patience| async move {
+            daemon.list_worktree_files(patience, request).await
+        })?;
+        files::of_list_response(listed)
+    }
+
+    pub fn read_worktree_file(
+        &mut self,
+        worktree: WorktreeId,
+        path: &str,
+        max_bytes: Option<u32>,
+    ) -> Result<ReadFileContent, String> {
+        let request = ReadWorktreeFileRequest {
+            on: self.asked_on(),
+            worktree: worktree.get(),
+            path: path.to_owned(),
+            max_bytes,
+        };
+        let read = self.ask(|daemon, patience| async move {
+            daemon.read_worktree_file(patience, request).await
+        })?;
+        Ok(ReadFileContent::of_api(read))
+    }
+
+    pub fn open_editor_terminal(
+        &mut self,
+        worktree: WorktreeId,
+        argv: projects::Argv,
+        name: Option<String>,
+    ) -> Result<(), String> {
+        let request = OpenTerminalRequest {
+            on: self.asked_on(),
+            worktree: worktree.get(),
+            placement: luned::api::open_terminal_request::Placement::SplitRight.into(),
+            beside_terminal: None,
+            opens: Some(projects::Opens::Command(argv).to_api()),
+            name,
+            ask: None,
+        };
+        self.ask(|daemon, patience| async move { daemon.open_terminal(patience, request).await })?;
+        Ok(())
     }
 
     pub fn sessions(

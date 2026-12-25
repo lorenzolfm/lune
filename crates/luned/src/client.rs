@@ -771,6 +771,28 @@ impl Shared {
         .await
     }
 
+    pub async fn list_worktree_files(
+        &self,
+        answer: Answer,
+        request: api::ListWorktreeFilesRequest,
+    ) -> Result<api::ListWorktreeFilesResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_worktree_files(request).await
+        })
+        .await
+    }
+
+    pub async fn read_worktree_file(
+        &self,
+        answer: Answer,
+        request: api::ReadWorktreeFileRequest,
+    ) -> Result<api::ReadWorktreeFileResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.read_worktree_file(request).await
+        })
+        .await
+    }
+
     pub async fn hardware(
         &self,
         answer: Answer,
@@ -2773,6 +2795,23 @@ mod tests {
             Ok(GrpcResponse::new(ListContentsResponse {
                 listed: self.contents.clone(),
             }))
+        }
+
+        async fn list_worktree_files(
+            &self,
+            _: GrpcRequest<api::ListWorktreeFilesRequest>,
+        ) -> Result<GrpcResponse<api::ListWorktreeFilesResponse>, Status> {
+            Ok(GrpcResponse::new(api::ListWorktreeFilesResponse {
+                files: Vec::new(),
+                truncated: false,
+            }))
+        }
+
+        async fn read_worktree_file(
+            &self,
+            _: GrpcRequest<api::ReadWorktreeFileRequest>,
+        ) -> Result<GrpcResponse<api::ReadWorktreeFileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
         }
 
         async fn ask(

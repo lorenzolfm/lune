@@ -512,6 +512,12 @@ pub enum Event {
         revision: NonZeroU64,
         loaded: Result<Arc<LoadedDiff>, String>,
     },
+    FileLoaded {
+        on: Machine,
+        worktree: WorktreeId,
+        path: String,
+        read: Result<luned::files::ReadFileContent, String>,
+    },
     DiffPanelLoaded {
         on: Machine,
         worktree: WorktreeId,
@@ -1910,6 +1916,7 @@ impl Right {
             | viewed::FocusedKind::Welcome
             | viewed::FocusedKind::Review { .. }
             | viewed::FocusedKind::Findings { .. }
+            | viewed::FocusedKind::File { .. }
             | viewed::FocusedKind::Dashboard
             | viewed::FocusedKind::Sleeping => None,
         }
@@ -3138,6 +3145,17 @@ enum Effect {
         page: GitHubPullPage,
     },
     ResolveNeed(dashboard::NeedTarget),
+    ReadFile {
+        on: Machine,
+        worktree: WorktreeId,
+        path: String,
+    },
+    EditFile {
+        on: Machine,
+        worktree: WorktreeId,
+        argv: Argv,
+        title: Option<String>,
+    },
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -4857,6 +4875,80 @@ impl Runner {
                     if let Err(why) = result {
                         let note = Said::new(format!("need {}: {why}", target.id))
                             .expect("need done error notice is non-empty");
+                        events.deliver(Event::Notice(Level::Error, note));
+                    }
+                }));
+            }
+            Effect::ReadFile { on, worktree, path } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::FileLoaded {
+                                on,
+                                worktree,
+                                path,
+                                read: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::FileLoaded {
+                                on,
+                                worktree,
+                                path,
+                                read: Err(busy.to_string()),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let read = Luned::at(&luned, &on, reach::ANSWER)
+                        .and_then(|mut client| client.read_worktree_file(worktree, &path, None));
+                    events.deliver(Event::FileLoaded {
+                        on,
+                        worktree,
+                        path,
+                        read,
+                    });
+                }));
+            }
+            Effect::EditFile {
+                on,
+                worktree,
+                argv,
+                title,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("open editor: {why}"), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("open editor: {busy}"), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let result = Luned::at(&luned, &on, reach::ANSWER)
+                        .and_then(|mut client| client.open_editor_terminal(worktree, argv, title));
+                    if let Err(why) = result {
+                        let note = Said::new(format!("open editor: {why}"))
+                            .expect("editor error notice is non-empty");
                         events.deliver(Event::Notice(Level::Error, note));
                     }
                 }));
@@ -6762,6 +6854,20 @@ impl App {
             Effect::ResolveNeed(_) => {
                 self.notice_at(Level::Error, format!("mark need done: {why}"), now);
             }
+            Effect::ReadFile { on, worktree, path } => {
+                self.apply_at(
+                    Event::FileLoaded {
+                        on,
+                        worktree,
+                        path,
+                        read: Err(why),
+                    },
+                    now,
+                );
+            }
+            Effect::EditFile { .. } => {
+                self.notice_at(Level::Error, format!("open editor: {why}"), now);
+            }
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
                 self.apply_at(Event::Picker { number, heard }, now);
@@ -7581,6 +7687,21 @@ impl App {
                 dirty |= self.maybe_fetch_diff(refetch);
                 dirty
             }
+            Event::FileLoaded {
+                on,
+                worktree,
+                path,
+                read,
+            } => self
+                .pane
+                .with_viewed_mut(|right| {
+                    if *right.machine() == on && right.worktree() == worktree {
+                        right.file_loaded(worktree, &path, &read)
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false),
             Event::DiffPanelLoaded {
                 on,
                 worktree,
@@ -9488,9 +9609,9 @@ impl App {
                             self.paste(&text) | left
                         }
                         OpenHolder::Terminal(_)
-                            if self
-                                .viewed()
-                                .is_some_and(|v| v.reviews() || v.showing_findings()) =>
+                            if self.viewed().is_some_and(|v| {
+                                v.reviews() || v.showing_findings() || v.showing_file()
+                            }) =>
                         {
                             self.paste(&text) | left
                         }
@@ -9984,7 +10105,13 @@ impl App {
                 if self.viewed().is_some_and(Viewed::visual_pending_go) {
                     return self.visual_key(key) | dirty;
                 }
-                if chord == LEADER {
+                let file_capturing = self.viewed().is_some_and(|v| {
+                    matches!(
+                        v.focused_kind(),
+                        viewed::FocusedKind::File { capturing: true }
+                    )
+                });
+                if !file_capturing && chord == LEADER {
                     self.open_floating_menu();
                     return true;
                 }
@@ -9993,7 +10120,7 @@ impl App {
                 }
                 if self
                     .viewed()
-                    .is_some_and(|v| v.reviews() || v.showing_findings())
+                    .is_some_and(|v| v.reviews() || v.showing_findings() || v.showing_file())
                 {
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
@@ -10352,6 +10479,7 @@ impl App {
             Shortcut::Projects => self.open_picker(List::Projects, wall),
             Shortcut::Agents => self.open_picker(List::Agents, wall),
             Shortcut::History => self.open_picker(List::History, wall),
+            Shortcut::QuickOpen => self.open_picker(List::Files, wall),
             Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
             }
@@ -10649,6 +10777,33 @@ impl App {
             }
             ReviewAction::ResolveNeed(target) => {
                 self.queue_effect(Effect::ResolveNeed(target));
+                true
+            }
+            ReviewAction::EditFile { path, line } => {
+                let Some((on, worktree)) = self
+                    .viewed()
+                    .map(|viewed| (viewed.machine().clone(), viewed.worktree()))
+                else {
+                    return false;
+                };
+                match Argv::parse(crate::file_view::editor_argv(&path, line)) {
+                    Ok(argv) => {
+                        let title = Path::new(&path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_owned);
+                        self.queue_effect(Effect::EditFile {
+                            on,
+                            worktree,
+                            argv,
+                            title,
+                        });
+                    }
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("open editor: {why}"));
+                    }
+                }
                 true
             }
         }
@@ -14522,6 +14677,12 @@ impl App {
             } => {
                 self.make_worktree(MakeWorktree::ToResume { on, folder, argv });
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
+            Picked::OpenFile { on, worktree, path } => {
+                self.go_worktree(&on, worktree, None, wall);
+                self.with_shown(|right| right.open_file(path.clone()));
+                self.queue_effect(Effect::ReadFile { on, worktree, path });
+                self.give(self.pane.side().session(ViewMode::Normal), None, wall);
             }
         }
     }

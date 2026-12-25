@@ -14417,6 +14417,10 @@ fn build_view_status(
             Some(non_terminal_icon(NonTerminalKind::Findings)),
             title.clone(),
         )),
+        FocusedView::File { title } => Some(statusbar::ViewInfo::labeled(
+            Some(non_terminal_icon(NonTerminalKind::File)),
+            title.clone(),
+        )),
         FocusedView::Sleeping { id, harness } => {
             let worktree = worktree?;
             let icon = icons::harness(worktree.flow_harness(*id).unwrap_or(*harness));
@@ -15043,6 +15047,7 @@ const fn non_terminal_icon(kind: NonTerminalKind) -> &'static str {
         NonTerminalKind::Review => icons::DIFF,
         NonTerminalKind::Findings => icons::FINDINGS,
         NonTerminalKind::Dashboard => icons::DASHBOARD,
+        NonTerminalKind::File => icons::FILE,
     }
 }
 
@@ -23296,10 +23301,11 @@ mod tests {
         type_in(&mut sidebar, " w");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 18, moment(160_000));
         assert_eq!(
-            lines[9..],
+            lines[8..],
             [
                 "─ Worktree ──────── lune/main ─",
                 " s  Switch",
+                " f  Quick open file…",
                 " n  New…",
                 " i  New in…",
                 " o  Open unopened",
@@ -33728,6 +33734,7 @@ mod tests {
             (NonTerminalKind::Review, icons::DIFF),
             (NonTerminalKind::Findings, icons::FINDINGS),
             (NonTerminalKind::Dashboard, icons::DASHBOARD),
+            (NonTerminalKind::File, icons::FILE),
         ] {
             let row = Row::NonTerminal {
                 machine: Machine::Local,

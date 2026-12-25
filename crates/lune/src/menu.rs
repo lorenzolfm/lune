@@ -3554,6 +3554,7 @@ impl Context {
             },
             Action::Agents => Offer::Shortcut(Shortcut::Agents),
             Action::SessionHistory => Offer::Shortcut(Shortcut::History),
+            Action::QuickOpen => Offer::Shortcut(Shortcut::QuickOpen),
             Action::SearchSkills => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     Offer::SearchSkills(SkillsIn::View(ViewAt { worktree, view }))

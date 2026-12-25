@@ -45,6 +45,8 @@ pub const REVIEW: &str = "\u{f06e}";
 
 pub const DIFF: &str = "\u{eae1}";
 
+pub const FILE: &str = "\u{f15b}";
+
 pub const FINDINGS: &str = "\u{eab3}";
 
 pub const WELCOME: &str = "\u{f186}";
@@ -58,7 +60,7 @@ pub const MEMORY: &str = "\u{efc5}";
 pub const DISK: &str = "\u{f0a0}";
 
 #[cfg(test)]
-const ROWS: [&str; 15] = [
+const ROWS: [&str; 16] = [
     PROJECT,
     PROJECT_FOLDED,
     WORKTREE,
@@ -67,6 +69,7 @@ const ROWS: [&str; 15] = [
     PULL_REQUEST,
     REVIEW,
     DIFF,
+    FILE,
     FINDINGS,
     DASHBOARD,
     WELCOME,

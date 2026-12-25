@@ -178,6 +178,10 @@ pub enum ReviewAction {
     AckPull {
         pr: Option<lune_protocol::github::GitHubPullPage>,
     },
+    EditFile {
+        path: String,
+        line: usize,
+    },
     FileFollowUp {
         pr: Option<lune_protocol::github::GitHubPullPage>,
         source: ReviewSource,

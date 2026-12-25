@@ -25,6 +25,7 @@ mod devices;
 mod discovery;
 pub mod eza;
 mod fetches;
+pub mod files;
 pub mod flows;
 pub mod folder;
 pub mod forwards;

@@ -27,6 +27,7 @@ mod dictation;
 mod diff_panel;
 mod doctor;
 mod due;
+mod file_view;
 mod flash;
 mod flow;
 mod flow_moves;

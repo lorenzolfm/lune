@@ -47,6 +47,7 @@ use crate::attached::{
 };
 use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
+use crate::file_view::{self, FileAction, FilePane};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, RuntimeFolder, ToLoop, no_service};
 use crate::icons;
@@ -175,6 +176,9 @@ pub enum FocusedView {
         title: String,
     },
     Dashboard,
+    File {
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -848,6 +852,8 @@ struct Layout {
     reviews: BTreeMap<ViewId, ReviewPane>,
     findings: BTreeMap<ViewId, FindingsPane>,
     dashboards: BTreeMap<ViewId, DashboardPane>,
+    files: BTreeMap<ViewId, FilePane>,
+    pending_files: VecDeque<String>,
     pointer: Pointer,
     visual: Option<VisualSession>,
     go_prefix: GoPrefix,
@@ -866,6 +872,7 @@ pub enum FocusedKind {
     Review { searching: bool },
     Findings { capturing: bool },
     Dashboard,
+    File { capturing: bool },
     Sleeping,
     Unlaid,
 }
@@ -1083,6 +1090,8 @@ impl Layout {
             reviews: BTreeMap::new(),
             findings: BTreeMap::new(),
             dashboards: BTreeMap::new(),
+            files: BTreeMap::new(),
+            pending_files: VecDeque::new(),
             pointer: Pointer::Free,
             visual: None,
             go_prefix: GoPrefix::Idle,
@@ -1232,6 +1241,14 @@ impl Layout {
                 .is_some_and(|view| view.found == Found::Dashboard)
     }
 
+    fn showing_file(&self) -> bool {
+        self.awaiting.is_none()
+            && self
+                .laid()
+                .and_then(Laid::focused)
+                .is_some_and(|view| view.found == Found::File)
+    }
+
     fn has_review(&self) -> bool {
         !self.reviews.is_empty()
     }
@@ -1247,7 +1264,9 @@ impl Layout {
     fn review_searching(&self) -> bool {
         matches!(
             self.focused_kind(),
-            FocusedKind::Review { searching: true } | FocusedKind::Findings { capturing: true }
+            FocusedKind::Review { searching: true }
+                | FocusedKind::Findings { capturing: true }
+                | FocusedKind::File { capturing: true }
         )
     }
 
@@ -1279,6 +1298,12 @@ impl Layout {
                     .is_some_and(FindingsPane::is_capturing_keys),
             },
             Found::Dashboard => FocusedKind::Dashboard,
+            Found::File => FocusedKind::File {
+                capturing: self
+                    .files
+                    .get(&view.id)
+                    .is_some_and(FilePane::is_capturing_keys),
+            },
         }
     }
 
@@ -1295,6 +1320,7 @@ impl Layout {
                     | FocusedKind::Review { .. }
                     | FocusedKind::Findings { .. }
                     | FocusedKind::Dashboard
+                    | FocusedKind::File { .. }
                     | FocusedKind::Sleeping
             ),
             "only a focused view without a running terminal handles d d"
@@ -1361,7 +1387,8 @@ impl Layout {
             | Found::Welcome
             | Found::Review
             | Found::Findings
-            | Found::Dashboard => None,
+            | Found::Dashboard
+            | Found::File => None,
         }
     }
 
@@ -1392,7 +1419,8 @@ impl Layout {
             | Found::Welcome
             | Found::Review
             | Found::Findings
-            | Found::Dashboard => Typing::Never,
+            | Found::Dashboard
+            | Found::File => Typing::Never,
         }
     }
 
@@ -1641,6 +1669,21 @@ impl Layout {
         self.dashboards.retain(|id, _| dashboard_ids.contains(id));
         for id in dashboard_ids {
             self.dashboards.entry(id).or_default();
+        }
+        let file_ids: BTreeSet<ViewId> = laid
+            .views()
+            .filter(|view| view.found == Found::File)
+            .map(|view| view.id)
+            .collect();
+        self.files.retain(|id, _| file_ids.contains(id));
+        for id in file_ids {
+            self.files.entry(id).or_insert_with(|| {
+                if let Some(path) = self.pending_files.pop_front() {
+                    FilePane::loading(path)
+                } else {
+                    FilePane::empty()
+                }
+            });
         }
         self.laid = Some(laid);
         let wanted = self.wanted();
@@ -2044,6 +2087,16 @@ impl Layout {
                         .get(&view.id)
                         .map_or_else(|| review_findings::TAB.to_owned(), FindingsPane::tab_label)
                 }),
+            Found::File => self
+                .titles
+                .get(&view.id)
+                .filter(|it| !it.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    self.files
+                        .get(&view.id)
+                        .map_or_else(|| file_view::TAB.to_owned(), FilePane::tab_label)
+                }),
             Found::Key { .. } | Found::Lost | Found::Looking => self
                 .titles
                 .get(&view.id)
@@ -2124,7 +2177,7 @@ impl Layout {
             return Moused::Nothing;
         }
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
-            && matches!(view.found, Found::Review | Found::Dashboard)
+            && matches!(view.found, Found::Review | Found::Dashboard | Found::File)
         {
             let inner_layout = screen_rect(placed_rect(placed));
             if let Some((seen, _, _)) = crop.clip_rect(inner_layout)
@@ -2132,13 +2185,23 @@ impl Layout {
             {
                 let local = Position::new(spot.x - seen.x, spot.y - seen.y);
                 let id = view.id;
-                let review = view.found == Found::Review;
-                if review {
-                    if let Some(pane) = self.reviews.get_mut(&id) {
-                        pane.mouse(mouse, local);
+                match view.found {
+                    Found::Review => {
+                        if let Some(pane) = self.reviews.get_mut(&id) {
+                            pane.mouse(mouse, local);
+                        }
                     }
-                } else if let Some(pane) = self.dashboards.get_mut(&id) {
-                    pane.mouse(mouse, local);
+                    Found::Dashboard => {
+                        if let Some(pane) = self.dashboards.get_mut(&id) {
+                            pane.mouse(mouse, local);
+                        }
+                    }
+                    Found::File => {
+                        if let Some(pane) = self.files.get_mut(&id) {
+                            pane.mouse(mouse, local);
+                        }
+                    }
+                    _ => {}
                 }
             }
             return Moused::Nothing;
@@ -2381,6 +2444,16 @@ impl Layout {
                             FindingsPane::tab_label,
                         )
                     }),
+                Found::File => self
+                    .titles
+                    .get(&view_id)
+                    .filter(|t| !t.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        self.files
+                            .get(&view_id)
+                            .map_or_else(|| file_view::TAB.to_owned(), FilePane::tab_label)
+                    }),
                 _ => self.titles.get(&view_id).cloned().unwrap_or_default(),
             };
             let title = if tabs.is_empty() { titled.as_str() } else { "" };
@@ -2549,6 +2622,15 @@ impl Layout {
                         let dash_cursor = pane.draw(buffer, seen, mine, shortcuts);
                         if mine {
                             cursor = dash_cursor;
+                        }
+                    }
+                    continue;
+                }
+                Found::File => {
+                    if let Some(pane) = self.files.get_mut(&view_id) {
+                        let file_cursor = pane.draw(buffer, seen, mine, shortcuts);
+                        if mine {
+                            cursor = file_cursor;
                         }
                     }
                     continue;
@@ -3259,6 +3341,10 @@ impl Viewed {
         self.layout.showing_dashboard()
     }
 
+    pub fn showing_file(&self) -> bool {
+        self.layout.showing_file()
+    }
+
     pub fn has_review(&self) -> bool {
         self.layout.has_review()
     }
@@ -3709,6 +3795,13 @@ impl Viewed {
                 ),
             },
             Found::Dashboard => FocusedView::Dashboard,
+            Found::File => FocusedView::File {
+                title: self
+                    .layout
+                    .files
+                    .get(&view.id)
+                    .map_or_else(|| file_view::TAB.to_owned(), FilePane::status_title),
+            },
         })
     }
 
@@ -3978,7 +4071,8 @@ impl Viewed {
             FocusAsked::Welcome
             | FocusAsked::Review
             | FocusAsked::Findings
-            | FocusAsked::Dashboard => WaitKind::NonTerminal,
+            | FocusAsked::Dashboard
+            | FocusAsked::File => WaitKind::NonTerminal,
             FocusAsked::Go(_)
             | FocusAsked::Tab(_)
             | FocusAsked::Open { .. }
@@ -4208,6 +4302,40 @@ impl Viewed {
         self.ask_focus(FocusAsked::Dashboard);
     }
 
+    pub fn open_file(&mut self, path: String) {
+        let existing = self
+            .layout
+            .files
+            .iter()
+            .find(|(_, pane)| pane.path() == Some(path.as_str()))
+            .map(|(id, _)| *id);
+        if let Some(view) = existing {
+            self.focus_view(view);
+            return;
+        }
+        self.layout.pending_files.push_back(path);
+        self.mark_opening();
+        self.ask_focus(FocusAsked::File);
+    }
+
+    pub fn file_loaded(
+        &mut self,
+        worktree: WorktreeId,
+        path: &str,
+        result: &Result<luned::files::ReadFileContent, String>,
+    ) -> bool {
+        if self.layout.worktree != worktree {
+            return false;
+        }
+        let mut changed = false;
+        for pane in self.layout.files.values_mut() {
+            if pane.path() == Some(path) {
+                changed |= pane.apply_loaded(result.clone());
+            }
+        }
+        changed
+    }
+
     #[must_use]
     pub fn has_dashboard(&self) -> bool {
         !self.layout.dashboards.is_empty()
@@ -4395,6 +4523,34 @@ impl Viewed {
                 DashboardAction::Jump(jump) => (Heeded::Changed, ReviewAction::Jump(jump)),
                 DashboardAction::ResolveNeed(target) => {
                     (Heeded::Changed, ReviewAction::ResolveNeed(target))
+                }
+            };
+        }
+        if self.layout.showing_file() {
+            let Some(view) = self.layout.focused() else {
+                return (plain, ReviewAction::None);
+            };
+            let capturing = self
+                .layout
+                .files
+                .get(&view)
+                .is_some_and(FilePane::is_capturing_keys);
+            if capturing {
+                self.layout.disarm_close();
+            } else if let Some(closed) = self.layout.closes(key, input, shortcuts) {
+                self.ask_focus(FocusAsked::Close(closed));
+                return (plain, ReviewAction::None);
+            }
+            let action = self
+                .layout
+                .files
+                .get_mut(&view)
+                .map_or(FileAction::None, |pane| pane.key(*key, shortcuts));
+            return match action {
+                FileAction::None => (plain, ReviewAction::None),
+                FileAction::Redraw => (Heeded::Changed, ReviewAction::None),
+                FileAction::Edit { path, line } => {
+                    (Heeded::Changed, ReviewAction::EditFile { path, line })
                 }
             };
         }

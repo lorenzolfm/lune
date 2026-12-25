@@ -392,6 +392,7 @@ fn key(view: &View) -> Option<TerminalKey> {
             | Found::Review(())
             | Found::Findings(())
             | Found::Dashboard(())
+            | Found::File(())
             | Found::Sleeping(_),
         )
         | None => None,
