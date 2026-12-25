@@ -290,6 +290,34 @@ pub fn local_at_in_zone(zone: &str, unix_secs: i64) -> Option<LocalDateTime> {
     Some(LocalDateTime::from_unix_with_offset(unix_secs, offset))
 }
 
+#[must_use]
+pub fn format_in_zone(at: SystemTime, zone: &str) -> String {
+    let unix_secs = system_time_to_unix_secs(at);
+    let offset_secs = offset_secs_for_zone(zone, unix_secs).unwrap_or(0);
+    format_unix_with_offset(unix_secs, offset_secs)
+}
+
+#[must_use]
+fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
+    let local = LocalDateTime::from_unix_with_offset(unix_secs, offset_secs);
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let abs_secs = offset_secs.unsigned_abs();
+    let offset_hours = abs_secs / 3600;
+    let offset_minutes = (abs_secs % 3600) / 60;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}",
+        local.date.year(),
+        local.date.month(),
+        local.date.day(),
+        local.time.hour(),
+        local.time.minute(),
+        local.second,
+        sign,
+        offset_hours,
+        offset_minutes,
+    )
+}
+
 pub fn validate_zone(zone: &str) -> Result<(), String> {
     if zone.chars().any(char::is_control) {
         return Err(format!("invalid timezone `{zone}`"));
@@ -1266,5 +1294,23 @@ mod tests {
         }
         assert_eq!(offset_secs_for_zone("UT\nC", 0), None);
         assert_eq!(offset_secs_for_zone("UTC\0", 0), None);
+    }
+
+    #[test]
+    fn format_in_zone_renders_explicit_numeric_offsets() {
+        let winter = unix_secs_to_system_time(1_768_485_600);
+        assert_eq!(format_in_zone(winter, "UTC"), "2026-01-15T14:00:00+00:00");
+        assert_eq!(
+            format_in_zone(winter, "EST5EDT,M3.2.0,M11.1.0"),
+            "2026-01-15T09:00:00-05:00"
+        );
+        assert_eq!(
+            format_in_zone(winter, "IST-5:30"),
+            "2026-01-15T19:30:00+05:30"
+        );
+        assert_eq!(
+            format_in_zone(winter, "Invalid/Zone"),
+            "2026-01-15T14:00:00+00:00"
+        );
     }
 }

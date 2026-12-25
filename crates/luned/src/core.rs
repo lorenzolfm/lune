@@ -446,6 +446,10 @@ pub enum Command {
         answer: oneshot::Sender<Option<TerminalKey>>,
     },
     KeptProjectDirs(oneshot::Sender<Result<Vec<Dir>, String>>),
+    ProjectDirByName {
+        name: String,
+        answer: oneshot::Sender<Result<Option<Dir>, String>>,
+    },
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
     Branches(oneshot::Sender<BTreeMap<Dir, Said>>),
@@ -1472,6 +1476,18 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     })
                     .map_err(Clone::clone);
                 let _ = answer.send(dirs);
+            }
+            Command::ProjectDirByName { name, answer } => {
+                let dir = known
+                    .projects
+                    .as_ref()
+                    .map(|projects| {
+                        projects
+                            .project_named(&name)
+                            .map(|project| project.dir().clone())
+                    })
+                    .map_err(Clone::clone);
+                let _ = answer.send(dir);
             }
             Command::Plain(answer) => {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::plain).collect());

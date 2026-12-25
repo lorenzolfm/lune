@@ -2792,9 +2792,10 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.create_automation(forwarded).await;
         }
+        let project = self.automation_project(req.project).await?;
         let spec = crate::automations::CreateSpec {
             name: req.name,
-            project: req.project,
+            project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -2864,32 +2865,21 @@ impl Daemon for Host {
             .map(|harness| Harness::said(Some(harness)))
             .transpose()
             .map_err(InvalidRequest::new)?;
-        let parsed_launch = req
-            .launch_options
-            .as_ref()
-            .map(|opts| LaunchOptions::of_api(Some(opts.clone())))
-            .transpose()
+        let LaunchOptions {
+            model,
+            effort,
+            permission_mode,
+        } = LaunchOptions::of_api(req.launch_options.clone())
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
-        let precheck_patch = match (req.clear_precheck, req.precheck.as_ref()) {
-            (true, Some(_)) => {
-                return Err(
-                    InvalidRequest::new("precheck and clear_precheck cannot both be set").into(),
-                );
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(cmd)) => crate::automations::FieldPatch::Set(cmd.clone()),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
-        let harness_patch = match (req.clear_harness, parsed_harness) {
-            (true, Some(_)) => {
-                return Err(
-                    InvalidRequest::new("harness and clear_harness cannot both be set").into(),
-                );
-            }
-            (true, None) => crate::automations::FieldPatch::Clear,
-            (false, Some(harness)) => crate::automations::FieldPatch::Set(harness),
-            (false, None) => crate::automations::FieldPatch::Keep,
-        };
+        let model_patch = field_patch("model", model, req.clear_model)?;
+        let effort_patch = field_patch("effort", effort, req.clear_effort)?;
+        let permission_mode_patch = field_patch(
+            "permission_mode",
+            permission_mode,
+            req.clear_permission_mode,
+        )?;
+        let precheck_patch = field_patch("precheck", req.precheck.clone(), req.clear_precheck)?;
+        let harness_patch = field_patch("harness", parsed_harness, req.clear_harness)?;
         let extra_agent_args_patch = if req.replace_extra_agent_args {
             Some(req.extra_agent_args.clone())
         } else if !req.extra_agent_args.is_empty() {
@@ -2905,10 +2895,14 @@ impl Daemon for Host {
             forwarded.on = None;
             return daemon.update_automation(forwarded).await;
         }
+        let project = match req.project {
+            Some(asked) => Some(self.automation_project(asked).await?),
+            None => None,
+        };
         let spec = crate::automations::UpdateSpec {
             target: req.target,
             name: req.name,
-            project: req.project,
+            project,
             prompt: req.prompt,
             schedule: parsed_schedule,
             timezone: req.timezone,
@@ -2919,7 +2913,9 @@ impl Daemon for Host {
             paused: req.paused,
             quiet: req.quiet,
             harness: harness_patch,
-            launch_options: parsed_launch,
+            model: model_patch,
+            effort: effort_patch,
+            permission_mode: permission_mode_patch,
             extra_agent_args: extra_agent_args_patch,
         };
         self.ask_automations(move |answer| crate::automations::Command::Update {
@@ -5148,6 +5144,18 @@ impl Host {
         answered.await.map_err(|_| CoreError::Stopped)
     }
 
+    async fn automation_project(&self, asked: String) -> Result<Dir, Status> {
+        let name = asked.trim().to_owned();
+        let registered = self
+            .ask(|answer| Command::ProjectDirByName { name, answer })
+            .await?;
+        let found = blocking(move || {
+            crate::automations::find_project(&asked, registered).map_err(automation_daemon_error)
+        })
+        .await??;
+        Ok(found)
+    }
+
     async fn ask_automations<T: Send + 'static>(
         &self,
         question: impl FnOnce(
@@ -5360,6 +5368,21 @@ fn overnight_queue_to_api(
         orders,
         admission: Some(admission),
         notices: snapshot.notices,
+    }
+}
+
+fn field_patch<T>(
+    field: &str,
+    set: Option<T>,
+    clear: bool,
+) -> Result<crate::automations::FieldPatch<T>, InvalidRequest> {
+    match (set, clear) {
+        (Some(_), true) => Err(InvalidRequest::new(format!(
+            "{field} and clear_{field} cannot both be set"
+        ))),
+        (Some(value), false) => Ok(crate::automations::FieldPatch::Set(value)),
+        (None, true) => Ok(crate::automations::FieldPatch::Clear),
+        (None, false) => Ok(crate::automations::FieldPatch::Keep),
     }
 }
 
