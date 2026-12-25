@@ -318,5 +318,48 @@ extension MachineReachabilityTests {
             MachineReachability.inboxStaleFooter(hasStaleNeeds: true, hasStaleAgents: true)
                 == "Needs and agents from offline machines may be out of date until they reconnect."
         )
+
+        #expect(MachineReachability.treeStaleFooter(hasCachedContent: false) == nil)
+        #expect(
+            MachineReachability.treeStaleFooter(hasCachedContent: true)
+                == "Projects and counts shown here may be out of date until this machine reconnects."
+        )
+    }
+
+    @Test func treeCachedContentDetectsOrchestratorOrNonEmptyProjects() {
+        #expect(!emptyMachine("mac", reached: offline).hasTreeCachedContent)
+
+        let unkept = Machine(
+            name: "mac", at: At(via: "mac", on: nil), reached: offline,
+            mainOrchestrator: nil, held: .unkept(why: "denied"),
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+        #expect(!unkept.hasTreeCachedContent)
+
+        let untold = Machine(
+            name: "mac", at: At(via: "mac", on: nil), reached: offline,
+            mainOrchestrator: nil, held: .untold,
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+        #expect(!untold.hasTreeCachedContent)
+
+        let withProject = sampleMachine(
+            name: "mac", projects: [sampleProject(id: 1, name: "lune", worktrees: [])])
+        #expect(withProject.hasTreeCachedContent)
+
+        let withOrchestrator = sampleMachine(
+            name: "mac",
+            projects: [],
+            mainOrchestrator: samplePinnedOrchestrator(view: sampleView(id: 1, found: .untold)))
+        #expect(withOrchestrator.hasTreeCachedContent)
+    }
+
+    @Test func canRetryListingDisablesWhileReachingOrRetrying() {
+        #expect(MachineReachability.canRetryListing(reached: .reached, retrying: false))
+        #expect(MachineReachability.canRetryListing(reached: offline, retrying: false))
+        #expect(MachineReachability.canRetryListing(reached: nil, retrying: false))
+        #expect(!MachineReachability.canRetryListing(reached: .reaching, retrying: false))
+        #expect(!MachineReachability.canRetryListing(reached: .reached, retrying: true))
+        #expect(!MachineReachability.canRetryListing(reached: offline, retrying: true))
+        #expect(!MachineReachability.canRetryListing(reached: .reaching, retrying: true))
+        #expect(!MachineReachability.canRetryListing(reached: nil, retrying: true))
     }
 }

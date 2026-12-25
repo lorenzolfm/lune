@@ -16,6 +16,9 @@ struct ProjectView: View {
     @State private var queuedFlow: String?
     @State private var heldStartWorktree: Worktree?
     @State private var sensory = SensoryCue()
+    @State private var retryingUnlisted = false
+    @State private var retryTask: Task<Void, Never>?
+    @State private var pendingRetry: PendingAnnouncement?
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -34,7 +37,15 @@ struct ProjectView: View {
             if let project {
                 if let why = project.holds.unlisted {
                     Section {
-                        ErrorNotice(why, retry: { retryUnlisted(via: machine?.at.via) })
+                        ErrorNotice(
+                            why,
+                            retry: {
+                                retryUnlisted(via: machine?.at.via, project: project.tag.name)
+                            },
+                            retryEnabled: MachineReachability.canRetryListing(
+                                reached: machine?.reached, retrying: retryingUnlisted),
+                            retrying: retryingUnlisted
+                        )
                     }
                 }
                 if let orchestrator = project.orchestrator {
@@ -131,6 +142,7 @@ struct ProjectView: View {
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
+        .onDisappear(perform: cancelRetryUnlisted)
         .announceOfflineMachines(machine.map { [$0] } ?? [])
     }
 }
@@ -235,12 +247,40 @@ extension ProjectView {
         sensory.fire(.error)
     }
 
-    private func retryUnlisted(via host: String?) {
-        if let host {
-            luned.refresh(via: host)
-        } else {
-            Task { await luned.refresh() }
+    private func retryUnlisted(via host: String?, project: String) {
+        let reached = luned.model?.machines.first { $0.name == seat.machine }?.reached
+        guard MachineReachability.canRetryListing(reached: reached, retrying: retryingUnlisted)
+        else { return }
+        retryingUnlisted = true
+        sensory.fire(.impact(weight: .light))
+        let pending = announcements.post(
+            Spoken.retryingWorktrees(in: project), settles: AnnouncementBus.busySettle)
+        pendingRetry = pending
+        retryTask = Task {
+            defer {
+                announcements.cancel(pending)
+                if pendingRetry == pending {
+                    pendingRetry = nil
+                    retryingUnlisted = false
+                    retryTask = nil
+                }
+            }
+            if let host {
+                await luned.refreshHost(via: host)
+            } else {
+                await luned.refresh()
+            }
         }
+    }
+
+    private func cancelRetryUnlisted() {
+        retryTask?.cancel()
+        retryTask = nil
+        if let pending = pendingRetry {
+            announcements.cancel(pending)
+            pendingRetry = nil
+        }
+        retryingUnlisted = false
     }
 
     private func worktreeBusy(for worktree: Worktree) -> WorktreeBusy? {

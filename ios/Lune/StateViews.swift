@@ -5,17 +5,20 @@ struct ErrorNotice: View {
     let message: String
     let retry: (() -> Void)?
     let retryEnabled: Bool
+    let retrying: Bool
     let dismiss: (() -> Void)?
 
     init(
         _ message: String,
         retry: (() -> Void)? = nil,
         retryEnabled: Bool = true,
+        retrying: Bool = false,
         dismiss: (() -> Void)? = nil
     ) {
         self.message = message
         self.retry = retry
         self.retryEnabled = retryEnabled
+        self.retrying = retrying
         self.dismiss = dismiss
     }
 
@@ -28,14 +31,27 @@ struct ErrorNotice: View {
             if retry != nil || dismiss != nil {
                 HStack(spacing: 12) {
                     if let retry {
+                        let enabled = retryEnabled && !retrying
                         Button(action: retry) {
-                            Label("Retry", systemImage: "arrow.clockwise")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(retryEnabled ? Palette.accent : Palette.mute)
+                            if retrying {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .accessibilityHidden(true)
+                                    Text("Retrying…")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(Palette.mute)
+                                }
                                 .touchTarget()
+                            } else {
+                                Label("Retry", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(enabled ? Palette.accent : Palette.mute)
+                                    .touchTarget()
+                            }
                         }
                         .buttonStyle(.borderless)
-                        .disabled(!retryEnabled)
+                        .disabled(!enabled)
                     }
                     if let dismiss {
                         Button(action: dismiss) {
