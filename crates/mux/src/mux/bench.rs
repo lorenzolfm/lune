@@ -53,6 +53,7 @@ fn setup_env(terminal_count: usize, viewer_count: usize) -> BenchEnv {
                 Greeting {
                     colours: Colours::default(),
                     runs_in: None,
+                    scroll_frames: true,
                 },
                 out,
                 gone,

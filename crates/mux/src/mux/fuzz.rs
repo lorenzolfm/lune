@@ -868,7 +868,12 @@ impl Harness {
         } else {
             Some(self.pick_terminal_key(rng))
         };
-        let greeting = Greeting { colours, runs_in };
+        let scroll_frames = rng.next_usize(2) == 1;
+        let greeting = Greeting {
+            colours,
+            runs_in,
+            scroll_frames,
+        };
         let (out, going) = viewer_channel();
         let (gone, let_go) = oneshot::channel();
         let result = self.mux.view(greeting, out, gone);

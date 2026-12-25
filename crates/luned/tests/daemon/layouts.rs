@@ -3783,6 +3783,7 @@ fn a_bridge_holds_its_most_shows_and_layouts_open_and_keeps_room_for_questions()
         let greeting = Some(mux_api::Greeting {
             colours: None,
             runs_in: None,
+            scroll_frames: false,
         });
         let hello = frames_request::Hello { on: on(), greeting };
         let words = vec![FramesRequest {
@@ -3920,6 +3921,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
     let greeted = Some(mux_api::Greeting {
         colours: None,
         runs_in: None,
+        scroll_frames: false,
     });
     let hello = |on: Option<&str>, greeting: Option<mux_api::Greeting>| {
         let on = on.map(|destination| On {
@@ -3997,6 +3999,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
     let greeted_here = Some(mux_api::Greeting {
         colours: None,
         runs_in,
+        scroll_frames: false,
     });
     let runs_in_on = invalid("runs_in names a terminal of this machine, and on names another");
     assert_eq!(refused(vec![hello(Some("far"), greeted_here)]), runs_in_on);
@@ -4155,6 +4158,17 @@ fn seen_and_typed_into(folder: Folder, at: Where, reach: Reach, worktree: Worktr
             match rows {
                 Rows::Whole(whole) => lines = whole,
                 Rows::Changed(rows) => {
+                    for (row, line) in rows {
+                        lines[usize::from(row)] = line;
+                    }
+                }
+                Rows::Scrolled { by, rows } => {
+                    let shift = usize::try_from(by.unsigned_abs()).unwrap();
+                    if by > 0 {
+                        lines.rotate_left(shift);
+                    } else {
+                        lines.rotate_right(shift);
+                    }
                     for (row, line) in rows {
                         lines[usize::from(row)] = line;
                     }

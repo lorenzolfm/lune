@@ -403,6 +403,30 @@ impl Screen {
                     Applied::Unchanged
                 })
             }
+            Rows::Scrolled { by, rows } => {
+                let Some(screen) = screens.get_mut(&terminal) else {
+                    return Ok(Applied::Ignored);
+                };
+                if screen.size != size {
+                    let sides = |size: Size| format!("{}x{}", size.columns, size.rows);
+                    let (had, sides) = (sides(screen.size), sides(size));
+                    return Err(format!("a frame of {sides} scrolls the rows of {had}"));
+                }
+                let shift = usize::try_from(by.unsigned_abs()).expect("scroll shift fits in usize");
+                assert!(shift > 0 && shift < screen.lines.len());
+                if by > 0 {
+                    screen.lines.rotate_left(shift);
+                } else {
+                    screen.lines.rotate_right(shift);
+                }
+                for (index, line) in rows {
+                    screen.lines[usize::from(index)].replace(line);
+                }
+                screen.cursor = cursor;
+                screen.tracks_mouse = tracks_mouse;
+                screen.scrollback = scrollback;
+                Ok(Applied::Kept)
+            }
         }
     }
 }
@@ -2027,6 +2051,173 @@ mod tests {
         assert_eq!(
             Screen::apply(&mut screens, wrong_size).unwrap_err(),
             "a frame of 1x2 changes the rows of 1x1"
+        );
+    }
+
+    #[test]
+    fn screen_apply_scrolled_matches_whole_frame_cell_for_cell() {
+        use std::num::NonZeroU32;
+
+        use luned::mux::own::OwnMade;
+
+        let key = TerminalKey {
+            id: NonZeroU32::new(2).unwrap(),
+            made: OwnMade::from_nanos(0),
+        };
+        let size = |columns, rows| Size {
+            columns: side(columns),
+            rows: side(rows),
+        };
+        let one = |ch: &str, ending: Ending| {
+            let glyph = frames::Glyph {
+                shows: Shows::Narrow(grapheme(ch)),
+                style: frames::Style::PLAIN,
+            };
+            Line::new(vec![glyph], ending, Side::new(1).unwrap()).unwrap()
+        };
+
+        let mut scrolled_screens = BTreeMap::new();
+        let early = Frame::new(
+            key,
+            size(1, 4),
+            Rows::Scrolled {
+                by: 1,
+                rows: vec![(3, one("e", Ending::Here))],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            Screen::apply(&mut scrolled_screens, early),
+            Ok(Applied::Ignored)
+        );
+
+        let initial_lines = vec![
+            one("a", Ending::Here),
+            one("b", Ending::Wraps),
+            one("c", Ending::Here),
+            one("d", Ending::Here),
+        ];
+        let initial = Frame::new(key, size(1, 4), Rows::Whole(initial_lines), None, false).unwrap();
+        assert_eq!(
+            Screen::apply(&mut scrolled_screens, initial),
+            Ok(Applied::Resized)
+        );
+
+        let cursor_up = Some(Cursor {
+            row: 3,
+            column: 0,
+            shape: frames::CursorShape::Bar,
+            blinking: true,
+        });
+        let sb_up = Scrollback::new(10, 0).unwrap();
+        let scroll_up = Frame::new(
+            key,
+            size(1, 4),
+            Rows::Scrolled {
+                by: 1,
+                rows: vec![(3, one("e", Ending::Here))],
+            },
+            cursor_up,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(sb_up);
+        assert_eq!(
+            Screen::apply(&mut scrolled_screens, scroll_up),
+            Ok(Applied::Kept)
+        );
+
+        let mut whole_screens = BTreeMap::new();
+        let expected_up = Frame::new(
+            key,
+            size(1, 4),
+            Rows::Whole(vec![
+                one("b", Ending::Wraps),
+                one("c", Ending::Here),
+                one("d", Ending::Here),
+                one("e", Ending::Here),
+            ]),
+            cursor_up,
+            true,
+        )
+        .unwrap()
+        .with_scrollback(sb_up);
+        assert_eq!(
+            Screen::apply(&mut whole_screens, expected_up),
+            Ok(Applied::Resized)
+        );
+        assert_eq!(scrolled_screens[&key].lines(), whole_screens[&key].lines());
+        assert_eq!(
+            scrolled_screens[&key].cursor(),
+            whole_screens[&key].cursor()
+        );
+        assert_eq!(
+            scrolled_screens[&key].tracks_mouse(),
+            whole_screens[&key].tracks_mouse()
+        );
+        assert_eq!(
+            scrolled_screens[&key].scrollback_state(),
+            whole_screens[&key].scrollback_state()
+        );
+
+        let sb_down = Scrollback::new(10, 2).unwrap();
+        let scroll_down = Frame::new(
+            key,
+            size(1, 4),
+            Rows::Scrolled {
+                by: -2,
+                rows: vec![(0, one("x", Ending::Here)), (1, one("y", Ending::Wraps))],
+            },
+            None,
+            false,
+        )
+        .unwrap()
+        .with_scrollback(sb_down);
+        assert_eq!(
+            Screen::apply(&mut scrolled_screens, scroll_down),
+            Ok(Applied::Kept)
+        );
+
+        let expected_down = Frame::new(
+            key,
+            size(1, 4),
+            Rows::Whole(vec![
+                one("x", Ending::Here),
+                one("y", Ending::Wraps),
+                one("b", Ending::Wraps),
+                one("c", Ending::Here),
+            ]),
+            None,
+            false,
+        )
+        .unwrap()
+        .with_scrollback(sb_down);
+        assert_eq!(
+            Screen::apply(&mut whole_screens, expected_down),
+            Ok(Applied::Kept)
+        );
+        assert_eq!(scrolled_screens[&key].lines(), whole_screens[&key].lines());
+        assert_eq!(
+            scrolled_screens[&key].scrollback_state(),
+            whole_screens[&key].scrollback_state()
+        );
+
+        let wrong_size = Frame::new(
+            key,
+            size(1, 3),
+            Rows::Scrolled {
+                by: 1,
+                rows: vec![(2, one("z", Ending::Here))],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            Screen::apply(&mut scrolled_screens, wrong_size).unwrap_err(),
+            "a frame of 1x3 scrolls the rows of 1x4"
         );
     }
 

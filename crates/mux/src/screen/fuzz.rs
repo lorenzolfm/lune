@@ -454,6 +454,56 @@ fn apply_frame(
             }
             next
         }
+        api::frame::Rows::Scrolled(api::Scrolled { by, rows: changed }) => {
+            let previous = previous.ok_or("scrolled frame arrived before any whole frame")?;
+            if previous.size != size {
+                return Err(format!(
+                    "scrolled frame size {size:?} differs from previous {:?}",
+                    previous.size
+                ));
+            }
+            if *by == 0 {
+                return Err("scrolled frame has zero shift".to_owned());
+            }
+            let shift = usize::try_from(by.unsigned_abs())
+                .map_err(|_| format!("scroll shift {by} overflows usize"))?;
+            if shift >= row_count {
+                return Err(format!("scroll shift {by} out of {row_count}"));
+            }
+            if changed.len() > row_count {
+                return Err(format!(
+                    "scrolled frame has {} rows for {row_count} rows",
+                    changed.len()
+                ));
+            }
+            let mut next = previous.lines.clone();
+            if *by > 0 {
+                next.rotate_left(shift);
+            } else {
+                next.rotate_right(shift);
+            }
+            let mut previous_index: Option<usize> = None;
+            for row in changed {
+                let index = usize::try_from(row.index)
+                    .map_err(|_| format!("row index {} overflows usize", row.index))?;
+                if index >= row_count {
+                    return Err(format!("row index {index} out of {row_count}"));
+                }
+                if let Some(last) = previous_index
+                    && index <= last
+                {
+                    return Err(format!("row indices not ascending: {index} after {last}"));
+                }
+                previous_index = Some(index);
+                let line = row
+                    .line
+                    .as_ref()
+                    .ok_or_else(|| format!("scrolled row {index} has no line"))?;
+                validate_wire_line(line, columns)?;
+                next[index] = line.clone();
+            }
+            next
+        }
     };
     assert_eq!(lines.len(), row_count);
     Ok(AssembledFrame {

@@ -508,6 +508,17 @@ fn assert_frame_bounds(frame: &Frame, wire_len: usize) {
                 assert_line_bounds(line, columns, wire_len);
             }
         }
+        Rows::Scrolled { by, rows: changed } => {
+            assert_ne!(*by, 0);
+            assert!(by.unsigned_abs() < u32::from(rows));
+            assert!(changed.len() <= usize::from(rows));
+            let mut seen = vec![false; usize::from(rows)];
+            for (index, line) in changed {
+                assert!(*index < rows);
+                assert!(!std::mem::replace(&mut seen[usize::from(*index)], true));
+                assert_line_bounds(line, columns, wire_len);
+            }
+        }
     }
     if let Some(cursor) = frame.cursor() {
         assert!(cursor.row < rows);

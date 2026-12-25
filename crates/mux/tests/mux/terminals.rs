@@ -189,6 +189,7 @@ fn a_viewer_never_shows_the_terminal_it_runs_in() {
         let greeting = api::Greeting {
             colours: None,
             runs_in: Some(home),
+            scroll_frames: false,
         };
         let mut viewer = Viewer::hello(&mut mux, greeting).await.unwrap();
         viewer.show(&[home]).await;

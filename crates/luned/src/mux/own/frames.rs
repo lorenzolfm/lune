@@ -269,6 +269,7 @@ fn colour_heard(colour: Option<api::Colour>) -> Result<Option<Colour>, String> {
 pub enum Rows {
     Whole(Vec<Line>),
     Changed(Vec<(u16, Line)>),
+    Scrolled { by: i32, rows: Vec<(u16, Line)> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,22 +467,12 @@ impl Frame {
                 lines.iter().collect()
             }
             Rows::Changed(rows) => {
-                if rows.len() > rows_max {
-                    return Err(format!(
-                        "a frame of {} rows changes {}",
-                        size.rows,
-                        rows.len()
-                    ));
-                }
-                let mut changed = vec![false; rows_max];
-                for (index, _) in rows {
-                    let Some(seen) = changed.get_mut(usize::from(*index)) else {
-                        return Err(format!("a frame has no row {index}"));
-                    };
-                    if std::mem::replace(seen, true) {
-                        return Err(format!("a frame changes row {index} twice"));
-                    }
-                }
+                validate_changed_rows(rows, size)?;
+                rows.iter().map(|(_, line)| line).collect()
+            }
+            Rows::Scrolled { by, rows } => {
+                validate_scroll_by(*by, size)?;
+                validate_changed_rows(rows, size)?;
                 rows.iter().map(|(_, line)| line).collect()
             }
         };
@@ -591,31 +582,14 @@ impl Frame {
                 Rows::Whole(lines.collect::<Result<_, _>>()?)
             }
             api::frame::Rows::Changed(api::Changed { rows }) => {
-                let rows_max = usize::from(size.rows.get());
-                if rows.len() > rows_max {
-                    return Err(format!(
-                        "a frame of {} rows changes {}",
-                        size.rows,
-                        rows.len()
-                    ));
+                Rows::Changed(changed_rows_heard(rows, size)?)
+            }
+            api::frame::Rows::Scrolled(api::Scrolled { by, rows }) => {
+                validate_scroll_by(by, size)?;
+                Rows::Scrolled {
+                    by,
+                    rows: changed_rows_heard(rows, size)?,
                 }
-                let expected_count = rows.len();
-                assert!(expected_count <= rows_max);
-                let mut seen = vec![false; rows_max];
-                let mut changed = Vec::with_capacity(expected_count);
-                for row in rows {
-                    let index = u16::try_from(row.index)
-                        .ok()
-                        .filter(|it| *it < size.rows.get())
-                        .ok_or_else(|| format!("a frame has no row {}", row.index))?;
-                    if std::mem::replace(&mut seen[usize::from(index)], true) {
-                        return Err(format!("a frame changes row {index} twice"));
-                    }
-                    changed.push((index, Line::heard(row.line, size.columns)?));
-                }
-                assert_eq!(changed.len(), expected_count);
-                assert!(changed.len() <= rows_max);
-                Rows::Changed(changed)
             }
         };
         let cursor = frame
@@ -632,6 +606,68 @@ impl Frame {
             scrollback,
         })
     }
+}
+
+fn validate_scroll_by(by: i32, size: Size) -> Result<(), String> {
+    if by == 0 {
+        return Err("a scrolled frame shifts by 0 rows".to_owned());
+    }
+    if by.unsigned_abs() >= u32::from(size.rows.get()) {
+        return Err(format!(
+            "a frame of {} rows cannot scroll by {by}",
+            size.rows
+        ));
+    }
+    Ok(())
+}
+
+fn validate_changed_rows(rows: &[(u16, Line)], size: Size) -> Result<(), String> {
+    let rows_max = usize::from(size.rows.get());
+    if rows.len() > rows_max {
+        return Err(format!(
+            "a frame of {} rows changes {}",
+            size.rows,
+            rows.len()
+        ));
+    }
+    let mut changed = vec![false; rows_max];
+    for (index, _) in rows {
+        let Some(seen) = changed.get_mut(usize::from(*index)) else {
+            return Err(format!("a frame has no row {index}"));
+        };
+        if std::mem::replace(seen, true) {
+            return Err(format!("a frame changes row {index} twice"));
+        }
+    }
+    Ok(())
+}
+
+fn changed_rows_heard(rows: Vec<api::Row>, size: Size) -> Result<Vec<(u16, Line)>, String> {
+    let rows_max = usize::from(size.rows.get());
+    if rows.len() > rows_max {
+        return Err(format!(
+            "a frame of {} rows changes {}",
+            size.rows,
+            rows.len()
+        ));
+    }
+    let expected_count = rows.len();
+    assert!(expected_count <= rows_max);
+    let mut seen = vec![false; rows_max];
+    let mut changed = Vec::with_capacity(expected_count);
+    for row in rows {
+        let index = u16::try_from(row.index)
+            .ok()
+            .filter(|it| *it < size.rows.get())
+            .ok_or_else(|| format!("a frame has no row {}", row.index))?;
+        if std::mem::replace(&mut seen[usize::from(index)], true) {
+            return Err(format!("a frame changes row {index} twice"));
+        }
+        changed.push((index, Line::heard(row.line, size.columns)?));
+    }
+    assert_eq!(changed.len(), expected_count);
+    assert!(changed.len() <= rows_max);
+    Ok(changed)
 }
 
 fn cursor_in_bounds(cursor: Option<Cursor>, size: Size) -> Result<Option<Cursor>, String> {
@@ -1070,5 +1106,126 @@ mod tests {
             text: "a".repeat(lune_protocol::CLIPBOARD_BYTES_MAX + 1),
         });
         assert!(huge.unwrap_err().contains("over"));
+    }
+
+    #[test]
+    fn a_scrolled_frame_validates_shift_range_and_row_indices() {
+        let size_proto = Some(api::Size {
+            columns: 2,
+            rows: 3,
+        });
+        let row_proto = |index: u32, ch: &str| api::Row {
+            index,
+            line: Some(api::Line {
+                glyphs: vec![narrow(ch), narrow(" ")],
+                ending: api::Ending::Here.into(),
+            }),
+        };
+        let frame_proto = |by: i32, rows: Vec<api::Row>| api::Frame {
+            terminal: Some(key().said()),
+            size: size_proto,
+            rows: Some(api::frame::Rows::Scrolled(api::Scrolled { by, rows })),
+            cursor: None,
+            clusters: true,
+            mouse_tracking: false,
+            scrolled_back: 0,
+            scrollback: 0,
+        };
+
+        let up = Frame::heard(frame_proto(1, vec![row_proto(2, "a")])).unwrap();
+        assert!(matches!(
+            up.rows(),
+            Rows::Scrolled { by: 1, rows } if rows.len() == 1 && rows[0].0 == 2
+        ));
+
+        let down =
+            Frame::heard(frame_proto(-2, vec![row_proto(0, "x"), row_proto(1, "y")])).unwrap();
+        assert!(matches!(
+            down.rows(),
+            Rows::Scrolled { by: -2, rows } if rows.len() == 2
+        ));
+
+        assert_eq!(
+            Frame::heard(frame_proto(0, vec![row_proto(0, "a")])).unwrap_err(),
+            "a scrolled frame shifts by 0 rows"
+        );
+        assert_eq!(
+            Frame::heard(frame_proto(3, vec![row_proto(0, "a")])).unwrap_err(),
+            "a frame of 3 rows cannot scroll by 3"
+        );
+        assert_eq!(
+            Frame::heard(frame_proto(-3, vec![row_proto(0, "a")])).unwrap_err(),
+            "a frame of 3 rows cannot scroll by -3"
+        );
+        assert_eq!(
+            Frame::heard(frame_proto(i32::MIN, vec![row_proto(0, "a")])).unwrap_err(),
+            format!("a frame of 3 rows cannot scroll by {}", i32::MIN)
+        );
+        assert_eq!(
+            Frame::heard(frame_proto(1, vec![row_proto(3, "a")])).unwrap_err(),
+            "a frame has no row 3"
+        );
+        assert_eq!(
+            Frame::heard(frame_proto(1, vec![row_proto(2, "a"), row_proto(2, "b")])).unwrap_err(),
+            "a frame changes row 2 twice"
+        );
+
+        let three_rows = Size {
+            columns: Side::new(2).unwrap(),
+            rows: Side::new(3).unwrap(),
+        };
+        let two = Line::new(
+            vec![
+                Glyph {
+                    shows: Shows::Blank,
+                    style: Style::PLAIN,
+                };
+                2
+            ],
+            Ending::Here,
+            Side::new(2).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            Frame::new(
+                key(),
+                three_rows,
+                Rows::Scrolled {
+                    by: 1,
+                    rows: vec![(2, two.clone())],
+                },
+                None,
+                false,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            Frame::new(
+                key(),
+                three_rows,
+                Rows::Scrolled {
+                    by: 0,
+                    rows: vec![(2, two.clone())],
+                },
+                None,
+                false,
+            )
+            .unwrap_err(),
+            "a scrolled frame shifts by 0 rows"
+        );
+        assert_eq!(
+            Frame::new(
+                key(),
+                three_rows,
+                Rows::Scrolled {
+                    by: 3,
+                    rows: vec![(2, two)],
+                },
+                None,
+                false,
+            )
+            .unwrap_err(),
+            "a frame of 3 rows cannot scroll by 3"
+        );
     }
 }

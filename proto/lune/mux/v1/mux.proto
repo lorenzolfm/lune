@@ -501,6 +501,7 @@ message FromViewer {
 message Greeting {
   Colours colours = 1;
   TerminalKey runs_in = 2;
+  bool scroll_frames = 3;
 }
 
 message Showing {
@@ -546,6 +547,7 @@ message Frame {
   oneof rows {
     Whole whole = 3;
     Changed changed = 4;
+    Scrolled scrolled = 10;
   }
   Cursor cursor = 5;
   bool clusters = 6;
@@ -560,6 +562,11 @@ message Whole {
 
 message Changed {
   repeated Row rows = 1;
+}
+
+message Scrolled {
+  sint32 by = 1;
+  repeated Row rows = 2;
 }
 
 message Row {

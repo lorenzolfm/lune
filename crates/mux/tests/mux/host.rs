@@ -444,6 +444,22 @@ fn applied(screens: &mut Screens, frame: &api::Frame) {
             }
             *last = frame.clone();
         }
+        api::frame::Rows::Scrolled(scrolled) => {
+            let Some((rows, last)) = screens.get_mut(&terminal) else {
+                return;
+            };
+            let shift = usize::try_from(scrolled.by.unsigned_abs()).unwrap();
+            if scrolled.by > 0 {
+                rows.rotate_left(shift);
+            } else {
+                rows.rotate_right(shift);
+            }
+            for row in &scrolled.rows {
+                let index = usize::try_from(row.index).unwrap();
+                rows[index] = line_text(row.line.as_ref().unwrap());
+            }
+            *last = frame.clone();
+        }
     }
 }
 

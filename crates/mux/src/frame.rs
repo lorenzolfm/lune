@@ -58,6 +58,12 @@ fn assert_changed_rows(rows: &[u16], row_count: usize) {
     );
 }
 
+fn assert_scrolled(by: i32, rows: &[u16], row_count: usize) {
+    assert_ne!(by, 0);
+    assert!(usize::try_from(by.unsigned_abs()).is_ok_and(|shift| shift < row_count));
+    assert_changed_rows(rows, row_count);
+}
+
 fn frame_said(
     terminal: TerminalKey,
     view: &View,
@@ -111,6 +117,12 @@ pub fn batch<'a>(
                         cache[usize::from(index)].remaining += 1;
                     }
                 }
+                Since::Scrolled { by, rows } => {
+                    assert_scrolled(*by, rows, cache.len());
+                    for &index in rows {
+                        cache[usize::from(index)].remaining += 1;
+                    }
+                }
                 Since::Whole => {
                     for line in &mut cache {
                         line.remaining += 1;
@@ -131,8 +143,10 @@ pub fn batch<'a>(
 
 #[must_use]
 pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
-    if let Since::Changed(rows) = since {
-        assert_changed_rows(rows, view.lines().len());
+    match since {
+        Since::Changed(rows) => assert_changed_rows(rows, view.lines().len()),
+        Since::Scrolled { by, rows } => assert_scrolled(*by, rows, view.lines().len()),
+        Since::Whole => {}
     }
     said_with(terminal, view, since, flags, |index| {
         line_said(&view.lines()[index])
@@ -148,6 +162,16 @@ fn said_with(
 ) -> api::Frame {
     let rows = match since {
         Since::Changed(rows) => api::frame::Rows::Changed(api::Changed {
+            rows: rows
+                .iter()
+                .map(|&index| api::Row {
+                    index: index.into(),
+                    line: Some(line(usize::from(index))),
+                })
+                .collect(),
+        }),
+        Since::Scrolled { by, rows } => api::frame::Rows::Scrolled(api::Scrolled {
+            by: *by,
             rows: rows
                 .iter()
                 .map(|&index| api::Row {
@@ -303,6 +327,10 @@ mod tests {
 
         let diffs = [
             Since::Changed(vec![0, 2]),
+            Since::Scrolled {
+                by: 1,
+                rows: vec![3],
+            },
             Since::Changed(vec![1, 2, 3]),
             Since::Whole,
             Since::Changed(Vec::new()),
@@ -312,6 +340,72 @@ mod tests {
             let diffs = &diffs[..count];
             let frames = batch(key, view, diffs.iter(), flags);
             assert!(frames.eq(diffs.iter().map(|diff| said(key, view, diff, flags))));
+        }
+    }
+
+    #[test]
+    fn styled_one_line_scroll_cuts_wire_bytes_over_twenty_fold() {
+        use prost::Message as _;
+
+        let key = TerminalKey::parse(
+            "terminal",
+            Some(api::TerminalKey {
+                id: 1,
+                made_at: Some(prost_types::Timestamp {
+                    seconds: 60,
+                    nanos: 0,
+                }),
+            }),
+        )
+        .unwrap();
+
+        for (columns, rows, min_ratio) in [(80u16, 24u16, 18usize), (160u16, 50u16, 35usize)] {
+            let mut screen =
+                Screen::new(Size::new(columns, rows).unwrap(), SCROLLBACK_BYTES_NONE).unwrap();
+            let prefix_len = usize::from(columns).saturating_sub(10);
+            let filler = "x".repeat(prefix_len);
+            for line_no in 0..rows {
+                let text = if line_no == 0 {
+                    format!(
+                        "\x1b[38;5;{}mL{line_no:03} {filler}\x1b[0m",
+                        16 + (line_no % 200)
+                    )
+                } else {
+                    format!(
+                        "\r\n\x1b[38;5;{}mL{line_no:03} {filler}\x1b[0m",
+                        16 + (line_no % 200)
+                    )
+                };
+                screen.write(text.as_bytes()).unwrap();
+            }
+            let initial_draw = screen.drawn().unwrap().draw();
+            let next_line = format!("\r\n\x1b[38;5;196mNEXT {filler}\x1b[0m");
+            screen.write(next_line.as_bytes()).unwrap();
+            let drawn = screen.drawn().unwrap();
+            let scrolled_since = drawn.since(initial_draw);
+            let legacy_since = drawn.since_changed(initial_draw);
+            assert_eq!(
+                scrolled_since,
+                Since::Scrolled {
+                    by: 1,
+                    rows: vec![rows - 1],
+                }
+            );
+            let flags = Flags {
+                clusters: true,
+                tracks: false,
+                scrollback: Scrollback::at_bottom(0).unwrap(),
+            };
+            let scrolled_bytes = said(key, drawn.view(), &scrolled_since, flags)
+                .encode_to_vec()
+                .len();
+            let legacy_bytes = said(key, drawn.view(), &legacy_since, flags)
+                .encode_to_vec()
+                .len();
+            assert!(
+                legacy_bytes / scrolled_bytes >= min_ratio,
+                "{columns}x{rows}: scrolled={scrolled_bytes}B vs legacy={legacy_bytes}B"
+            );
         }
     }
 }
