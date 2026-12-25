@@ -10,11 +10,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-pub use luned::state::Unset;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-
 use luned::log;
+pub use luned::state::Unset;
 
+use crate::folder_watch::Watch;
 use crate::host::{Event, ToLoop};
 
 pub const PATHS_MAX: usize = 64;
@@ -483,43 +482,39 @@ pub fn watch(
     dirs: &[&Path],
     events: ToLoop,
     mut load: impl FnMut(&Changes) -> Loaded + Send + 'static,
-) -> notify::Result<RecommendedWatcher> {
+) -> notify::Result<Watch> {
     if dirs.is_empty() {
-        return notify::recommended_watcher(|_| {});
+        return Ok(Watch::idle());
     }
     let queue = Queue::new();
-    let close = CloseOnDrop(Arc::clone(&queue));
-    let mut watcher = notify::recommended_watcher(move |change: notify::Result<notify::Event>| {
-        close.0.push(change);
-    })?;
-    for dir in dirs {
-        watcher.watch(dir, RecursiveMode::NonRecursive)?;
-    }
-    let worker_queue = Arc::clone(&queue);
+    let heard = Arc::new(CloseOnDrop(Arc::clone(&queue)));
+    let polled = Arc::clone(&heard);
+    let watch = Watch::on(
+        dirs,
+        |_| true,
+        move |change| heard.0.push(change),
+        move || polled.0.requeue(Changes::Rescan),
+    )?;
     thread::spawn(move || {
-        while let Some(changes) = worker_queue.take() {
+        while let Some(changes) = queue.take() {
             let loaded = load(&changes);
             if loaded.raced {
                 thread::sleep(RACE_REQUEUE_DELAY);
-                worker_queue.requeue(changes);
+                queue.requeue(changes);
             }
             let Some(event) = loaded.event else {
                 continue;
             };
             if events.send(event).is_err() {
-                worker_queue.close();
+                queue.close();
                 return;
             }
         }
     });
-    Ok(watcher)
+    Ok(watch)
 }
 
-pub fn watch_file(
-    file: &Path,
-    events: ToLoop,
-    event: fn() -> Event,
-) -> notify::Result<RecommendedWatcher> {
+pub fn watch_file(file: &Path, events: ToLoop, event: fn() -> Event) -> notify::Result<Watch> {
     let dir = file
         .parent()
         .ok_or_else(|| notify::Error::generic("a file in no folder"))?;
@@ -527,19 +522,7 @@ pub fn watch_file(
         .file_name()
         .ok_or_else(|| notify::Error::generic("a file with no name"))?;
     let name = name.to_owned();
-    let wanted = move |change: &notify::Event| {
-        let named = |path: &PathBuf| path.file_name() == Some(name.as_os_str());
-        change.paths.is_empty() || change.paths.iter().any(named)
-    };
-    watching(&[dir], wanted, events, event)
-}
-
-fn watching(
-    dirs: &[&Path],
-    wanted: impl Fn(&notify::Event) -> bool + Send + 'static,
-    events: ToLoop,
-    event: fn() -> Event,
-) -> notify::Result<RecommendedWatcher> {
+    let wanted = move |path: &Path| path.file_name() == Some(name.as_os_str());
     let (nudge, nudged) = mpsc::sync_channel::<()>(1);
     thread::spawn(move || {
         for () in nudged {
@@ -548,21 +531,25 @@ fn watching(
             }
         }
     });
-    let mut watcher = notify::recommended_watcher(move |change: notify::Result<notify::Event>| {
-        if change.is_ok_and(|change| change.kind.is_access() || !wanted(&change)) {
-            return;
+    let polled = move || match nudge.try_send(()) {
+        Ok(()) | Err(TrySendError::Full(())) => {}
+        Err(TrySendError::Disconnected(())) => {
+            log::say("a change was not heard: lune's events are gone");
         }
-        match nudge.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => {}
-            Err(TrySendError::Disconnected(())) => {
-                log::say("a change was not heard: lune's events are gone");
+    };
+    let heard = {
+        let (wanted, nudge) = (wanted.clone(), polled.clone());
+        move |change: notify::Result<notify::Event>| {
+            let passed_over = |change: notify::Event| {
+                let named = change.paths.is_empty() || change.paths.iter().any(|path| wanted(path));
+                change.kind.is_access() || !named
+            };
+            if !change.is_ok_and(passed_over) {
+                nudge();
             }
         }
-    })?;
-    for dir in dirs {
-        watcher.watch(dir, RecursiveMode::NonRecursive)?;
-    }
-    Ok(watcher)
+    };
+    Watch::on(&[dir], wanted, heard, polled)
 }
 
 #[cfg(test)]

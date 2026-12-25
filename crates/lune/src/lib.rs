@@ -31,6 +31,7 @@ mod flash;
 mod flow;
 mod flow_moves;
 mod flow_pick;
+mod folder_watch;
 mod folds;
 mod forward_cli;
 mod forwards;
