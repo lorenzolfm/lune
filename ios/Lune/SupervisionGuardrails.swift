@@ -150,6 +150,29 @@ struct DestructiveConfirmation {
         }
     }
 
+    static func switchingHost(
+        to target: String,
+        busy: Bool,
+        cancel: @escaping () -> Void,
+        switchHost: @escaping () -> Void
+    ) -> Self? {
+        assert(!target.isEmpty)
+        guard busy else {
+            switchHost()
+            return nil
+        }
+        return Self(
+            title: "Switch to \(target)?",
+            actionTitle: "Cancel turn and switch",
+            message:
+                "Switching to \(target) cancels the active turn and clears the current transcript.",
+            action: {
+                cancel()
+                switchHost()
+            }
+        )
+    }
+
     static func discardNewAgentDraft(action: @escaping () -> Void) -> Self {
         Self(
             title: "Discard new agent draft?",

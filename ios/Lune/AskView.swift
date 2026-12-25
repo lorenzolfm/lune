@@ -55,7 +55,7 @@ struct AskView: View {
         .toolbar {
             if place.isTalk, machines.count > 1, let current = activeMachine {
                 ToolbarItem(placement: .topBarTrailing) {
-                    TalkHostMenu(machines: machines, current: current) { selectedHost = $0 }
+                    TalkHostMenu(machines: machines, current: current, select: requestHostSwitch)
                 }
             }
             ToolbarItem(placement: .confirmationAction) {
@@ -143,7 +143,7 @@ extension AskView {
         guard place.isTalk, let name = activeMachine,
             let target = MachineReachability.alternateOnlineHost(in: machines, excluding: name)
         else { return nil }
-        return HostSwitchAction(target: target) { selectedHost = target }
+        return HostSwitchAction(target: target) { requestHostSwitch(to: target) }
     }
 
     private var busy: Bool { asking != nil || resending || outbox.locked }
@@ -218,6 +218,13 @@ extension AskView {
             cancel: { listener.cancelAll() },
             dismiss: { performDismiss() }
         )
+    }
+
+    private func requestHostSwitch(to target: String) {
+        guard target != activeMachine else { return }
+        confirmation = DestructiveConfirmation.switchingHost(
+            to: target, busy: busy, cancel: { listener.cancelAll() },
+            switchHost: { selectedHost = target })
     }
 
     private func performDismiss() {
