@@ -96,6 +96,7 @@ use crate::flash;
 use crate::flow::FlowStart;
 use crate::flow_moves::FlowMove;
 use crate::flow_pick::HoldChange;
+use crate::folder_watch;
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
 use crate::hands_free::{self, Mic, Talking};
@@ -4058,7 +4059,7 @@ struct Runner {
         )
     )]
     watch: Option<AbortOnDrop<()>>,
-    _watching: Vec<notify::RecommendedWatcher>,
+    _watching: Vec<folder_watch::Watch>,
     diff_panel_watch: Option<WorktreeWatch>,
     last_input_noted: Option<Instant>,
 }
@@ -4068,7 +4069,7 @@ impl Runner {
         luned: Option<RuntimeFolder>,
         events: Events,
         watch: Option<AbortOnDrop<()>>,
-        watching: Vec<notify::RecommendedWatcher>,
+        watching: Vec<folder_watch::Watch>,
     ) -> Runner {
         Runner {
             luned,

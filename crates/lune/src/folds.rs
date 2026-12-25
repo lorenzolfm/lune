@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use lune_domain::projects::{ProjectId, WorktreeId};
 use luned::Destination;
-use notify::RecommendedWatcher;
 
+use crate::folder_watch::Watch;
 use crate::host::{Event, ToLoop};
 use crate::machines::Machine;
 use crate::state::{
@@ -464,7 +464,7 @@ impl Targets {
     }
 }
 
-pub fn watch(folds: &Folds, events: ToLoop) -> notify::Result<RecommendedWatcher> {
+pub fn watch(folds: &Folds, events: ToLoop) -> notify::Result<Watch> {
     let dirs = folds.dirs();
     let targets = folds.targets();
     state::watch(&dirs, events, move |changes| {

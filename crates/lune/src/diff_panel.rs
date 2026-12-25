@@ -6,8 +6,9 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::thread;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
@@ -16,7 +17,7 @@ use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::said::Said;
 use luned::keys::SingleKeyShortcuts;
 use luned::log;
-use notify::{EventKind, RecursiveMode, Watcher as _};
+use notify::{EventKind, PathsMut, RecursiveMode, Watcher};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -25,6 +26,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::actions::DIFF_PANEL;
+use crate::folder_watch::{self, Poll};
 use crate::host::{Event, ToLoop};
 use crate::menu::{self, PaneKey};
 use crate::moonlight;
@@ -40,7 +42,7 @@ use crate::source_control_drawer::{DrawerAction, SourceControlAsk, SourceControl
 pub const PANEL_WIDTH_MAX: u16 = 96;
 
 const WATCH_DIRECTORIES_MAX: usize = 512;
-const WATCH_ENTRIES_PER_DIRECTORY_MAX: usize = 4096;
+const WATCH_ENTRIES_PER_DIRECTORY_MAX: usize = folder_watch::ENTRIES_MAX;
 const WATCH_QUEUE_MAX: usize = 64;
 
 const SKIP_DIRECTORIES: [&str; 9] = [
@@ -3506,49 +3508,28 @@ impl WorktreeWatch {
         worktree: WorktreeId,
         events: ToLoop,
     ) -> Result<WorktreeWatch, String> {
+        WorktreeWatch::on(root, worktree, events, |heard| {
+            notify::recommended_watcher(heard).map(TreeStream::of)
+        })
+    }
+
+    fn on(
+        root: &Dir,
+        worktree: WorktreeId,
+        events: ToLoop,
+        stream: impl FnOnce(HeardBy) -> notify::Result<TreeStream>,
+    ) -> Result<WorktreeWatch, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel::<WatchMessage>(WATCH_QUEUE_MAX);
-        let callback_sender = sender.clone();
-        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            let event = match result {
-                Ok(event) => event,
-                Err(error) => {
-                    log::say(&format!("diff panel watch error: {error}"));
-                    match callback_sender.try_send(WatchMessage::Changed(WatchEvent::Plain)) {
-                        Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-                    }
-                    return;
-                }
-            };
-            if is_ignored_event(&event) {
-                return;
-            }
-            let watch_event = match event.kind {
-                EventKind::Create(_) => event
-                    .paths
-                    .iter()
-                    .find(|path| !should_skip_directory(path) && is_real_directory(path))
-                    .cloned()
-                    .map_or(WatchEvent::Plain, WatchEvent::Created),
-                EventKind::Remove(_) => event
-                    .paths
-                    .first()
-                    .cloned()
-                    .map_or(WatchEvent::Plain, WatchEvent::Removed),
-                _ => WatchEvent::Plain,
-            };
-            match callback_sender.try_send(WatchMessage::Changed(watch_event)) {
-                Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-            }
-        })
-        .map_err(|error| format!("diff panel watch could not start: {error}"))?;
+        let stream = stream(HeardBy(sender.clone()))
+            .map_err(|error| format!("diff panel watch could not start: {error}"))?;
         let root_path = PathBuf::from(root.as_str());
         let worker_stop = Arc::clone(&stopped);
         thread::Builder::new()
             .name("diff-watch".to_owned())
             .spawn(move || {
                 run_watch(
-                    watcher,
+                    stream,
                     &root_path,
                     worktree,
                     &events,
@@ -3558,6 +3539,46 @@ impl WorktreeWatch {
             })
             .map_err(|error| format!("diff panel watch did not start: {error}"))?;
         Ok(WorktreeWatch { stopped, sender })
+    }
+}
+
+struct HeardBy(mpsc::SyncSender<WatchMessage>);
+
+impl HeardBy {
+    fn tell(&self, event: WatchEvent) {
+        match self.0.try_send(WatchMessage::Changed(event)) {
+            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+impl notify::EventHandler for HeardBy {
+    fn handle_event(&mut self, event: notify::Result<notify::Event>) {
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => {
+                log::say(&format!("diff panel watch error: {error}"));
+                self.tell(WatchEvent::Plain);
+                return;
+            }
+        };
+        if is_ignored_event(&event) {
+            return;
+        }
+        self.tell(match event.kind {
+            EventKind::Create(_) => event
+                .paths
+                .iter()
+                .find(|path| !should_skip_directory(path) && is_real_directory(path))
+                .cloned()
+                .map_or(WatchEvent::Plain, WatchEvent::Created),
+            EventKind::Remove(_) => event
+                .paths
+                .first()
+                .cloned()
+                .map_or(WatchEvent::Plain, WatchEvent::Removed),
+            _ => WatchEvent::Plain,
+        });
     }
 }
 
@@ -3588,15 +3609,50 @@ fn is_ignored_event(event: &notify::Event) -> bool {
     if event.kind.is_access() {
         return true;
     }
-    !event.paths.is_empty()
-        && event.paths.iter().all(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("lock"))
-        })
+    !event.paths.is_empty() && !event.paths.iter().any(|path| is_heard(path))
+}
+
+fn is_heard(path: &Path) -> bool {
+    path.extension()
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("lock"))
+}
+
+struct TreeStream {
+    watcher: Box<dyn Watcher + Send>,
+    refused: bool,
+}
+
+impl TreeStream {
+    fn of(watcher: impl Watcher + Send + 'static) -> TreeStream {
+        TreeStream {
+            watcher: Box::new(watcher),
+            refused: false,
+        }
+    }
+
+    fn edit(&mut self, edit: impl FnOnce(&mut dyn PathsMut)) {
+        let mut paths = self.watcher.paths_mut();
+        edit(&mut *paths);
+        match paths.commit() {
+            Ok(()) if self.refused => {
+                log::say("the diff panel's worktree is watched again");
+                self.refused = false;
+            }
+            Ok(()) => {}
+            Err(error) => {
+                if !self.refused {
+                    log::say(&format!(
+                        "the diff panel's worktree is polled, as no watch starts: {error}"
+                    ));
+                }
+                self.refused = true;
+            }
+        }
+    }
 }
 
 fn evict_watched_paths(
-    watcher: &mut notify::RecommendedWatcher,
+    stream: &mut TreeStream,
     roots: &[PathBuf],
     seen: &mut HashSet<PathBuf>,
 ) -> bool {
@@ -3614,13 +3670,11 @@ fn evict_watched_paths(
     for path in &evicted {
         seen.remove(path);
     }
-    let mut paths = watcher.paths_mut();
-    for path in &evicted {
-        let _ = paths.remove(path);
-    }
-    if let Err(error) = paths.commit() {
-        log::say(&format!("diff panel unwatch commit failed: {error}"));
-    }
+    stream.edit(|paths| {
+        for path in &evicted {
+            let _ = paths.remove(path);
+        }
+    });
     true
 }
 
@@ -3733,7 +3787,7 @@ fn collect_watch_directories(
 }
 
 fn watch_trees(
-    watcher: &mut notify::RecommendedWatcher,
+    stream: &mut TreeStream,
     starts: &[&Path],
     seen: &mut HashSet<PathBuf>,
     stopped: &AtomicBool,
@@ -3748,26 +3802,24 @@ fn watch_trees(
     }
     let watched_before = seen.len();
     let mut logged_error = false;
-    let mut paths = watcher.paths_mut();
-    for directory in pending {
-        match paths.add(&directory, RecursiveMode::NonRecursive) {
-            Ok(()) => {
-                seen.insert(directory);
-            }
-            Err(error) => {
-                if !logged_error {
-                    log::say(&format!(
-                        "diff panel watch failed for {}: {error}",
-                        directory.display()
-                    ));
-                    logged_error = true;
+    stream.edit(|paths| {
+        for directory in pending {
+            match paths.add(&directory, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    seen.insert(directory);
+                }
+                Err(error) => {
+                    if !logged_error {
+                        log::say(&format!(
+                            "diff panel watch failed for {}: {error}",
+                            directory.display()
+                        ));
+                        logged_error = true;
+                    }
                 }
             }
         }
-    }
-    if let Err(error) = paths.commit() {
-        log::say(&format!("diff panel watch commit failed: {error}"));
-    }
+    });
     assert!(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "diff panel watches stay within WATCH_DIRECTORIES_MAX"
@@ -3776,16 +3828,16 @@ fn watch_trees(
 }
 
 fn watch_unwatched(
-    watcher: &mut notify::RecommendedWatcher,
+    stream: &mut TreeStream,
     root: &Path,
     seen: &mut HashSet<PathBuf>,
     stopped: &AtomicBool,
 ) {
-    while watch_trees(watcher, &[root], seen, stopped) {}
+    while watch_trees(stream, &[root], seen, stopped) {}
 }
 
 fn follow_directories(
-    watcher: &mut notify::RecommendedWatcher,
+    stream: &mut TreeStream,
     root: &Path,
     removed_paths: Vec<PathBuf>,
     created_directories: &[PathBuf],
@@ -3798,15 +3850,15 @@ fn follow_directories(
             evict_roots.push(directory.clone());
         }
     }
-    let evicted = evict_watched_paths(watcher, &evict_roots, seen);
+    let evicted = evict_watched_paths(stream, &evict_roots, seen);
     let starts: Vec<&Path> = created_directories
         .iter()
         .map(PathBuf::as_path)
         .filter(|directory| !should_skip_directory(directory))
         .collect();
-    let added = watch_trees(watcher, &starts, seen, stopped);
+    let added = watch_trees(stream, &starts, seen, stopped);
     if evicted || added {
-        watch_unwatched(watcher, root, seen, stopped);
+        watch_unwatched(stream, root, seen, stopped);
     }
 }
 
@@ -3830,8 +3882,77 @@ fn record_watch_event(
     }
 }
 
+fn look_again(
+    stream: &mut TreeStream,
+    root: &Path,
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+    poll: &mut Poll,
+) -> bool {
+    assert!(stream.refused, "a worktree that is watched is not polled");
+    let began = Instant::now();
+    let gone: Vec<PathBuf> = seen
+        .iter()
+        .filter(|directory| !is_real_directory(directory))
+        .cloned()
+        .collect();
+    evict_watched_paths(stream, &gone, seen);
+    watch_unwatched(stream, root, seen, stopped);
+    if stream.refused {
+        stream.edit(|_| {});
+    }
+    poll.changed(began, seen.iter().map(PathBuf::as_path), &is_heard)
+}
+
+enum Drained {
+    Changed,
+    Stopped,
+}
+
+fn follow_events(
+    first: WatchEvent,
+    stream: &mut TreeStream,
+    root: &Path,
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+    receiver: &mpsc::Receiver<WatchMessage>,
+) -> Drained {
+    let mut removed_paths = Vec::new();
+    let mut created_directories = Vec::new();
+    record_watch_event(first, &mut removed_paths, &mut created_directories);
+    for _ in 0..WATCH_QUEUE_MAX {
+        match receiver.try_recv() {
+            Ok(WatchMessage::Stop) | Err(TryRecvError::Disconnected) => return Drained::Stopped,
+            Ok(WatchMessage::Changed(event)) => {
+                record_watch_event(event, &mut removed_paths, &mut created_directories);
+            }
+            Err(TryRecvError::Empty) => break,
+        }
+    }
+    if stopped.load(Ordering::Acquire) {
+        return Drained::Stopped;
+    }
+    assert!(
+        removed_paths.len() <= WATCH_QUEUE_MAX,
+        "batched removed watch paths stay within WATCH_QUEUE_MAX"
+    );
+    assert!(
+        created_directories.len() <= WATCH_QUEUE_MAX,
+        "batched watch directories stay within WATCH_QUEUE_MAX"
+    );
+    follow_directories(
+        stream,
+        root,
+        removed_paths,
+        &created_directories,
+        seen,
+        stopped,
+    );
+    Drained::Changed
+}
+
 fn run_watch(
-    mut watcher: notify::RecommendedWatcher,
+    mut stream: TreeStream,
     root: &Path,
     worktree: WorktreeId,
     events: &ToLoop,
@@ -3839,58 +3960,54 @@ fn run_watch(
     receiver: &mpsc::Receiver<WatchMessage>,
 ) {
     let mut seen = HashSet::new();
-    watch_unwatched(&mut watcher, root, &mut seen, stopped);
+    watch_unwatched(&mut stream, root, &mut seen, stopped);
+    let mut polled = polled_while_refused(&stream, &seen, None);
+    let tell = || {
+        !stopped.load(Ordering::Acquire)
+            && events.send(Event::DiffPanelChanged { worktree }).is_ok()
+    };
     while !stopped.load(Ordering::Acquire) {
         assert!(
             seen.len() <= WATCH_DIRECTORIES_MAX,
             "watcher event loop keeps watched directories bounded"
         );
-        let first = match receiver.recv() {
-            Ok(WatchMessage::Stop) | Err(_) => break,
-            Ok(WatchMessage::Changed(event)) => event,
+        let heard = match &mut polled {
+            None => receiver.recv().ok(),
+            Some(poll) => match receiver.recv_timeout(poll.rest()) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Disconnected) => None,
+                Err(RecvTimeoutError::Timeout) => {
+                    let changed = look_again(&mut stream, root, &mut seen, stopped, poll);
+                    polled = polled_while_refused(&stream, &seen, polled);
+                    if changed && !tell() {
+                        break;
+                    }
+                    continue;
+                }
+            },
         };
-        let mut removed_paths = Vec::new();
-        let mut created_directories = Vec::new();
-        record_watch_event(first, &mut removed_paths, &mut created_directories);
-        let mut should_stop = stopped.load(Ordering::Acquire);
-        for _ in 0..WATCH_QUEUE_MAX {
-            match receiver.try_recv() {
-                Ok(WatchMessage::Stop) | Err(TryRecvError::Disconnected) => {
-                    should_stop = true;
-                    break;
-                }
-                Ok(WatchMessage::Changed(event)) => {
-                    record_watch_event(event, &mut removed_paths, &mut created_directories);
-                }
-                Err(TryRecvError::Empty) => break,
-            }
-        }
-        if should_stop {
+        let Some(WatchMessage::Changed(first)) = heard else {
             break;
+        };
+        match follow_events(first, &mut stream, root, &mut seen, stopped, receiver) {
+            Drained::Changed => {}
+            Drained::Stopped => break,
         }
-        assert!(
-            removed_paths.len() <= WATCH_QUEUE_MAX,
-            "batched removed watch paths stay within WATCH_QUEUE_MAX"
-        );
-        assert!(
-            created_directories.len() <= WATCH_QUEUE_MAX,
-            "batched watch directories stay within WATCH_QUEUE_MAX"
-        );
-        follow_directories(
-            &mut watcher,
-            root,
-            removed_paths,
-            &created_directories,
-            &mut seen,
-            stopped,
-        );
-        if stopped.load(Ordering::Acquire) {
-            break;
-        }
-        if events.send(Event::DiffPanelChanged { worktree }).is_err() {
+        polled = polled_while_refused(&stream, &seen, polled);
+        if !tell() {
             break;
         }
     }
+}
+
+fn polled_while_refused(
+    stream: &TreeStream,
+    seen: &HashSet<PathBuf>,
+    polled: Option<Poll>,
+) -> Option<Poll> {
+    stream.refused.then(|| {
+        polled.unwrap_or_else(|| Poll::begun(seen.iter().map(PathBuf::as_path), &is_heard))
+    })
 }
 
 #[cfg(test)]
@@ -4253,7 +4370,7 @@ index 3333333..5555555 100644
         assert!(is_real_directory(&real_dir));
         assert!(!is_real_directory(&linked));
 
-        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
         watch_unwatched(&mut watcher, &linked, &mut seen, &running);
@@ -4284,7 +4401,7 @@ index 3333333..5555555 100644
         fs::create_dir_all(&nested_dir).unwrap();
         fs::create_dir_all(&sibling_dir).unwrap();
 
-        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
         watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
@@ -4311,7 +4428,7 @@ index 3333333..5555555 100644
         let nested = recreated.join("nested");
         fs::create_dir_all(&nested).unwrap();
 
-        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
         watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
@@ -4335,7 +4452,7 @@ index 3333333..5555555 100644
     #[test]
     fn a_directory_whose_creation_went_unheard_is_watched_with_the_next_one() {
         let root = tempfile::tempdir().unwrap();
-        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
         watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
@@ -4409,6 +4526,162 @@ index 3333333..5555555 100644
             }
             None
         });
+        drop(watch);
+    }
+
+    #[derive(Default)]
+    struct System {
+        full: AtomicBool,
+        started: AtomicBool,
+    }
+
+    struct RefusedWhileFull {
+        native: Box<dyn Watcher + Send>,
+        system: Arc<System>,
+    }
+
+    impl RefusedWhileFull {
+        fn on(mut heard: HeardBy, system: &Arc<System>) -> notify::Result<TreeStream> {
+            let hearing = Arc::clone(system);
+            let native = notify::recommended_watcher(move |event| {
+                if hearing.started.load(Ordering::SeqCst) {
+                    notify::EventHandler::handle_event(&mut heard, event);
+                }
+            })?;
+            Ok(TreeStream::of(RefusedWhileFull {
+                native: Box::new(native),
+                system: Arc::clone(system),
+            }))
+        }
+    }
+
+    impl Watcher for RefusedWhileFull {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!("made with the system it asks")
+        }
+
+        fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+            unreachable!("paths are watched a batch at a time")
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            unreachable!("paths are let go a batch at a time")
+        }
+
+        fn paths_mut<'me>(&'me mut self) -> Box<dyn PathsMut + 'me> {
+            Box::new(RefusedEdits {
+                native: self.native.paths_mut(),
+                system: &self.system,
+            })
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    struct RefusedEdits<'a> {
+        native: Box<dyn PathsMut + 'a>,
+        system: &'a System,
+    }
+
+    impl PathsMut for RefusedEdits<'_> {
+        fn add(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            self.native.add(path, mode)
+        }
+
+        fn remove(&mut self, path: &Path) -> notify::Result<()> {
+            self.native.remove(path)
+        }
+
+        fn commit(self: Box<Self>) -> notify::Result<()> {
+            let full = self.system.full.load(Ordering::SeqCst);
+            self.system.started.store(!full, Ordering::SeqCst);
+            if full {
+                return Err(notify::Error::generic("unable to start FSEvent stream"));
+            }
+            self.native.commit()
+        }
+    }
+
+    #[test]
+    fn a_worktree_the_system_refuses_to_watch_is_polled_until_it_has_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(11).unwrap();
+        let system = Arc::new(System::default());
+        system.full.store(true, Ordering::SeqCst);
+        let watch = WorktreeWatch::on(&watch_dir, worktree, events.to_loop(), |told| {
+            RefusedWhileFull::on(told, &system)
+        })
+        .unwrap();
+        let changed = || {
+            std::iter::from_fn(|| heard.try_recv().ok()).any(
+                |event| matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree),
+            )
+        };
+        let mut seq = 0u32;
+        let mut told_of_writes_to = |file: &Path, what: &str| {
+            changed();
+            lune_waits::eventually(what, || {
+                seq += 1;
+                fs::write(file, format!("const N: u32 = {seq};\n")).unwrap();
+                changed().then_some(())
+            });
+        };
+
+        told_of_writes_to(&dir.path().join("agent.rs"), "a write is polled");
+        let module = dir.path().join("module");
+        fs::create_dir(&module).unwrap();
+        lune_waits::eventually("a new folder is polled", || changed().then_some(()));
+        told_of_writes_to(&module.join("lib.rs"), "a write in a new folder is polled");
+        assert!(!system.started.load(Ordering::SeqCst));
+
+        system.full.store(false, Ordering::SeqCst);
+        lune_waits::eventually("the worktree is watched once there is room", || {
+            system.started.load(Ordering::SeqCst).then_some(())
+        });
+        told_of_writes_to(&module.join("lib.rs"), "a write is heard");
+        drop(watch);
+    }
+
+    #[test]
+    fn a_write_right_after_the_watch_is_refused_is_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in 0..32 {
+            let folder = dir.path().join(format!("folder-{folder}"));
+            fs::create_dir(&folder).unwrap();
+            for file in 0..256 {
+                fs::write(folder.join(format!("{file}.rs")), "").unwrap();
+            }
+        }
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(12).unwrap();
+        let system = Arc::new(System::default());
+        let watch = WorktreeWatch::on(&watch_dir, worktree, events.to_loop(), |told| {
+            RefusedWhileFull::on(told, &system)
+        })
+        .unwrap();
+        let changed =
+            || matches!(heard.try_recv(), Ok(Event::DiffPanelChanged { .. })).then_some(());
+        lune_waits::eventually("the worktree is watched", || {
+            system.started.load(Ordering::SeqCst).then_some(())
+        });
+        lune_waits::eventually("a write is heard", || {
+            fs::write(dir.path().join("agent.rs"), "").unwrap();
+            changed()
+        });
+        lune_waits::goes_quiet("the writes are all told of", changed);
+
+        system.full.store(true, Ordering::SeqCst);
+        fs::create_dir(dir.path().join("module")).unwrap();
+        let told = heard.wait("the new folder is heard");
+        assert!(matches!(told, Event::DiffPanelChanged { .. }));
+        fs::write(dir.path().join("folder-0/0.rs"), "written").unwrap();
+        assert!(!system.started.load(Ordering::SeqCst));
+        lune_waits::eventually("a write right after the refusal is polled", changed);
         drop(watch);
     }
 

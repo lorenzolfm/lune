@@ -27,7 +27,7 @@ lune-mux = { path = "../mux" }
 lune-protocol = { path = "../protocol" }
 lune-voice = { path = "../voice", optional = true }
 luned = { path = "../luned" }
-notify = "8.2.0"
+notify = "8.2.2"
 prost = "0.14.4"
 prost-types = "0.14.4"
 pulldown-cmark = { version = "0.13.6", default-features = false }

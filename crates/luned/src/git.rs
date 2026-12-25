@@ -30,7 +30,7 @@ use lune_protocol::said::Said;
 use lune_protocol::watch::LocalVersion;
 use lune_protocol::{UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX, UNTRACKED_TOTAL_BYTES_MAX};
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
-use notify::{Event, EventKind, PathsMut, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::{Event, EventKind, PathsMut, RecommendedWatcher, RecursiveMode, Watcher};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
@@ -81,6 +81,8 @@ const STATUS_CACHE_MAX: usize = 4096;
 
 const SWEEP_REF_TTL: Duration = Duration::from_secs(5);
 
+const WATCH_AGAIN: Duration = Duration::from_secs(30);
+
 const BRANCH_REFS_MAX: usize = 3;
 
 const DEFAULTS_CONSULTED_MAX: usize = DEFAULTS_COUNT + 1;
@@ -103,6 +105,7 @@ const _: () = assert!(WATCHES_MAX <= u32::MAX as usize);
 const _: () = assert!(PATH_ANCESTORS_MAX > 0);
 const _: () = assert!(RECURSIVE_ADD_RETRIES > 0);
 const _: () = assert!(RELIST_ATTEMPTS_MAX > 0);
+const _: () = assert!(WATCH_AGAIN.as_millis() > crate::GIT_STATUS_SWEEP.as_millis());
 const _: () = assert!(REFRESHES_MAX > 0);
 const _: () = assert!(STATUS_WORKERS_MIN >= 2);
 const _: () = assert!(STATUS_WORKERS_MIN <= STATUS_WORKERS_MAX);
@@ -5408,17 +5411,19 @@ fn handle_event(event: notify::Result<Event>, routing: &Mutex<Routing>, wake: &S
     }
 }
 
-fn make_watcher(
-    routing: &Arc<Mutex<Routing>>,
-    wake: &SyncSender<()>,
-) -> notify::Result<RecommendedWatcher> {
+type Stream = Box<dyn Watcher + Send>;
+
+type MakeStream =
+    Box<dyn Fn(&Arc<Mutex<Routing>>, &SyncSender<()>) -> notify::Result<Stream> + Send>;
+
+fn make_stream(routing: &Arc<Mutex<Routing>>, wake: &SyncSender<()>) -> notify::Result<Stream> {
     let routing = routing.clone();
     let wake = wake.clone();
     let handler = move |event: notify::Result<Event>| {
         handle_event(event, &routing, &wake);
     };
     let config = notify::Config::default().with_follow_symlinks(false);
-    RecommendedWatcher::new(handler, config)
+    Ok(Box::new(RecommendedWatcher::new(handler, config)?))
 }
 
 enum AddOutcome {
@@ -5551,7 +5556,7 @@ impl Heard {
 enum WatchEngine {
     Idle,
     Running {
-        watcher: RecommendedWatcher,
+        watcher: Stream,
         active: BTreeMap<AbsPath, RecursiveMode>,
     },
     NeedsRebuild,
@@ -5559,6 +5564,7 @@ enum WatchEngine {
 
 struct Watches {
     engine: WatchEngine,
+    make: MakeStream,
     routing: Arc<Mutex<Routing>>,
     wake: SyncSender<()>,
     next_id: u64,
@@ -5566,8 +5572,13 @@ struct Watches {
 
 impl Watches {
     fn new(wake: SyncSender<()>) -> Self {
+        Watches::made_by(Box::new(make_stream), wake)
+    }
+
+    fn made_by(make: MakeStream, wake: SyncSender<()>) -> Self {
         Watches {
             engine: WatchEngine::Idle,
+            make,
             routing: Arc::new(Mutex::new(Routing::default())),
             wake,
             next_id: 0,
@@ -5585,7 +5596,7 @@ impl Watches {
 
     fn ensure_running(&mut self) -> notify::Result<()> {
         if matches!(self.engine, WatchEngine::Idle) {
-            let watcher = make_watcher(&self.routing, &self.wake)?;
+            let watcher = (self.make)(&self.routing, &self.wake)?;
             self.engine = WatchEngine::Running {
                 watcher,
                 active: BTreeMap::new(),
@@ -5893,7 +5904,7 @@ impl Watches {
             }
             routing.desired_paths()
         };
-        let mut watcher = make_watcher(&self.routing, &self.wake)?;
+        let mut watcher = (self.make)(&self.routing, &self.wake)?;
         let mut active = BTreeMap::new();
         let mut failed_paths = Vec::new();
         let mut reset_error = None;
@@ -6610,7 +6621,7 @@ impl Tree {
                 why: FoldersOnly::Unlisted(_),
                 ..
             }
-            | Watching::Sweep { .. } => false,
+            | Watching::Sweep(_) => false,
         }
     }
 }
@@ -6665,6 +6676,24 @@ impl Tracked {
     }
 }
 
+struct Unwatched {
+    why: String,
+    again: Instant,
+}
+
+impl Unwatched {
+    fn now(place: impl fmt::Display, error: &dyn fmt::Display) -> Unwatched {
+        Unwatched {
+            why: format!("{place} is read on the sweep alone: {error}"),
+            again: Instant::now() + WATCH_AGAIN,
+        }
+    }
+
+    fn is_tried_again(&self) -> bool {
+        self.again <= Instant::now()
+    }
+}
+
 enum Watching {
     Whole {
         id: TreeWatch,
@@ -6675,23 +6704,21 @@ enum Watching {
         id: TreeWatch,
         why: FoldersOnly,
     },
-    Sweep {
-        why: String,
-    },
+    Sweep(Unwatched),
 }
 
 impl Watching {
     fn id(&self) -> Option<&TreeWatch> {
         match self {
             Watching::Whole { id, .. } | Watching::Folders { id, .. } => Some(id),
-            Watching::Sweep { .. } => None,
+            Watching::Sweep(_) => None,
         }
     }
 
     fn into_id(self) -> Option<TreeWatch> {
         match self {
             Watching::Whole { id, .. } | Watching::Folders { id, .. } => Some(id),
-            Watching::Sweep { .. } => None,
+            Watching::Sweep(_) => None,
         }
     }
 
@@ -6699,7 +6726,14 @@ impl Watching {
         match self {
             Watching::Whole { .. } => None,
             Watching::Folders { why, .. } => Some(why.trouble(top)),
-            Watching::Sweep { why } => Some(why.clone()),
+            Watching::Sweep(unwatched) => Some(unwatched.why.clone()),
+        }
+    }
+
+    fn is_tried_again(&self) -> bool {
+        match self {
+            Watching::Whole { .. } | Watching::Folders { .. } => false,
+            Watching::Sweep(unwatched) => unwatched.is_tried_again(),
         }
     }
 }
@@ -6765,7 +6799,7 @@ impl Tree {
                 }
                 let same_place = tree.place == place;
                 let same_index = tree.index == index;
-                let trigger = if same_place {
+                let trigger = if same_place && !tree.watching.is_tried_again() {
                     match (same_index, dirs) {
                         (true, Dirs::None) => {
                             return WatchedTree {
@@ -6809,7 +6843,7 @@ impl Tree {
                         note_watch_trouble(watches, troubles, synced);
                         None
                     }
-                    (Watching::Sweep { .. }, _) => None,
+                    (Watching::Sweep(_), _) => None,
                 }
             }
             None => None,
@@ -6885,25 +6919,20 @@ impl Tree {
                 aliases,
             },
             (Ok(id), Tracked::FoldersOnly(why)) => Watching::Folders { id, why },
-            (Err(error), _) => Watching::Sweep {
-                why: format!(
-                    "{} is read on the sweep alone: {error}",
-                    place.top.display()
-                ),
-            },
+            (Err(error), _) => Watching::Sweep(Unwatched::now(place.top.display(), &error)),
         };
         if let Some(trouble) = watching.trouble(&place.top) {
             troubles.say(trouble);
         }
-        assert_eq!(
-            watching.id().is_some(),
-            !matches!(watching, Watching::Sweep { .. })
-        );
+        let heard = watching.id().is_some();
+        assert_eq!(heard, !matches!(watching, Watching::Sweep(_)));
+        let (anew, needs_relist) = (heard && anew, heard && needs_relist);
+        let index = if heard { effective_index } else { index };
         WatchedTree {
             tree: Tree {
                 place,
                 stamp: place_stamp,
-                index: effective_index,
+                index,
                 watching,
             },
             anew,
@@ -6934,9 +6963,15 @@ impl Ground {
 }
 
 enum Beginning {
-    Watched { id: OutsideWatch, ground: Ground },
+    Watched {
+        id: OutsideWatch,
+        ground: Ground,
+    },
     Gone,
-    Sweep { ground: Option<Ground>, why: String },
+    Sweep {
+        ground: Option<Ground>,
+        unwatched: Unwatched,
+    },
 }
 
 impl Beginning {
@@ -6966,10 +7001,10 @@ impl Beginning {
             (
                 Beginning::Sweep {
                     ground: Some(ground),
-                    ..
+                    unwatched,
                 },
                 Ok(Some(now)),
-            ) => ground == now,
+            ) => ground == now && !unwatched.is_tried_again(),
             (Beginning::Gone, Ok(None)) => true,
             (Beginning::Watched { .. } | Beginning::Gone | Beginning::Sweep { .. }, _) => false,
         }
@@ -6978,7 +7013,7 @@ impl Beginning {
     fn trouble(&self) -> Option<&String> {
         match self {
             Beginning::Watched { .. } | Beginning::Gone => None,
-            Beginning::Sweep { why, .. } => Some(why),
+            Beginning::Sweep { unwatched, .. } => Some(&unwatched.why),
         }
     }
 }
@@ -7005,7 +7040,7 @@ impl Outside {
         };
         let sweep = |ground: Option<Ground>, error: &dyn fmt::Display| Beginning::Sweep {
             ground,
-            why: format!("{} is read on the sweep alone: {error}", dir.as_str()),
+            unwatched: Unwatched::now(dir, error),
         };
         let watching = match now {
             Ok(Some(ground)) => match watches.add_outside(&ground, went) {
@@ -9169,13 +9204,14 @@ mod tests {
     use std::mem;
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, SystemTime};
 
     use lune_domain::projects::Dir;
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind, RenameMode};
     use notify::{
-        ErrorKind, Event, EventKind, PathsMut, RecommendedWatcher, RecursiveMode, Watcher as _,
+        ErrorKind, Event, EventKind, PathsMut, RecommendedWatcher, RecursiveMode, Watcher,
     };
 
     use super::{
@@ -10121,7 +10157,7 @@ mod tests {
         let mut watches = Watches::new(wake);
         let deaf = |_: notify::Result<Event>| {};
         watches.engine = super::WatchEngine::Running {
-            watcher: RecommendedWatcher::new(deaf, notify::Config::default()).unwrap(),
+            watcher: Box::new(RecommendedWatcher::new(deaf, notify::Config::default()).unwrap()),
             active: BTreeMap::new(),
         };
         let mut troubles = Troubles::default();
@@ -13031,6 +13067,194 @@ mod tests {
             assert!(follow.land(core));
             follow.flights.is_empty().then_some(())
         });
+    }
+
+    struct RefusedWhileFull {
+        native: super::Stream,
+        full: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+    }
+
+    impl RefusedWhileFull {
+        fn made_while(full: &Arc<AtomicBool>) -> super::MakeStream {
+            let full = full.clone();
+            Box::new(move |routing, wake| {
+                let started = Arc::new(AtomicBool::new(false));
+                let (routing, wake, hearing) = (routing.clone(), wake.clone(), started.clone());
+                let native = notify::recommended_watcher(move |event| {
+                    if hearing.load(Ordering::SeqCst) {
+                        super::handle_event(event, &routing, &wake);
+                    }
+                })?;
+                Ok(Box::new(RefusedWhileFull {
+                    native: Box::new(native),
+                    full: full.clone(),
+                    started,
+                }))
+            })
+        }
+    }
+
+    impl Watcher for RefusedWhileFull {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!("made by what says when the system is full")
+        }
+
+        fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+            unreachable!("paths are watched a batch at a time")
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            unreachable!("paths are let go a batch at a time")
+        }
+
+        fn paths_mut<'me>(&'me mut self) -> Box<dyn notify::PathsMut + 'me> {
+            Box::new(RefusedEdits {
+                native: self.native.paths_mut(),
+                full: &self.full,
+                started: &self.started,
+            })
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    struct RefusedEdits<'a> {
+        native: Box<dyn notify::PathsMut + 'a>,
+        full: &'a AtomicBool,
+        started: &'a AtomicBool,
+    }
+
+    impl notify::PathsMut for RefusedEdits<'_> {
+        fn add(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            self.native.add(path, mode)
+        }
+
+        fn remove(&mut self, path: &Path) -> notify::Result<()> {
+            self.native.remove(path)
+        }
+
+        fn commit(self: Box<Self>) -> notify::Result<()> {
+            let full = self.full.load(Ordering::SeqCst);
+            self.started.store(!full, Ordering::SeqCst);
+            if full {
+                return Err(notify::Error::generic("unable to start FSEvent stream"));
+            }
+            self.native.commit()
+        }
+    }
+
+    #[test]
+    fn worktrees_the_system_refuses_to_watch_are_swept_until_it_has_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (one, two) = (root.join("one"), root.join("two"));
+        for repo in [&one, &two] {
+            fs::create_dir(repo.as_path()).unwrap();
+            assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+            fs::write(repo.join("lib.rs").as_path(), "start\n").unwrap();
+            assert!(git(repo.as_path(), &["add", "lib.rs"]));
+            assert!(git(repo.as_path(), &["commit", "-q", "-m", "start"]));
+        }
+        let core = core_following(&[&one, &two]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let full = Arc::new(AtomicBool::new(true));
+        let mut follow = super::Follow::new(wake.clone()).unwrap();
+        follow.watches = Watches::made_by(RefusedWhileFull::made_while(&full), wake);
+        follow.forget_stale(&dirs);
+
+        let quiet_until_swept = |follow: &mut super::Follow| {
+            lune_waits::eventually("each worktree waits for the sweep", || {
+                follow.hear();
+                assert!(follow.land(&core));
+                let hour = Duration::from_hours(1);
+                assert!(follow.dispatch(&quiet, hour).unwrap().is_empty());
+                let mut asked = follow.asked.values();
+                let swept = asked.all(|was| was.next == super::Next::Swept);
+                (swept && follow.flights.is_empty()).then_some(())
+            });
+        };
+        let sweep = |follow: &mut super::Follow| {
+            for was in follow.asked.values_mut() {
+                was.last.as_mut().unwrap().took = Duration::ZERO;
+            }
+            assert!(follow.dispatch(&quiet, Duration::ZERO).unwrap().is_empty());
+            land_all(follow, &core);
+            quiet_until_swept(follow);
+        };
+        let swept_alone = |follow: &super::Follow| {
+            follow
+                .trees
+                .values()
+                .all(|tree| matches!(tree.watching, Watching::Sweep(_)))
+        };
+        let try_again = |follow: &mut super::Follow| {
+            for tree in follow.trees.values_mut() {
+                let Watching::Sweep(unwatched) = &mut tree.watching else {
+                    panic!("{} is watched", tree.place.top.display());
+                };
+                assert!(!unwatched.is_tried_again());
+                unwatched.again = std::time::Instant::now();
+            }
+            sweep(follow);
+        };
+        let watched = |follow: &super::Follow| {
+            follow
+                .trees
+                .values()
+                .all(|tree| matches!(tree.watching, Watching::Whole { .. }))
+        };
+        let switch = |repo: &AbsPath, branch: &str| {
+            assert!(git(repo.as_path(), &["switch", "-q", "-c", branch]));
+        };
+
+        quiet_until_swept(&mut follow);
+        assert_eq!(follow.trees.len(), 2);
+        assert!(swept_alone(&follow));
+        switch(&one, "unheard");
+        sweep(&mut follow);
+        assert_eq!(branch_in(&core, &one).as_deref(), Some("unheard"));
+        assert!(swept_alone(&follow));
+
+        try_again(&mut follow);
+        assert!(swept_alone(&follow));
+
+        full.store(false, Ordering::SeqCst);
+        sweep(&mut follow);
+        assert!(
+            swept_alone(&follow),
+            "a refused watch is not tried again at each sweep"
+        );
+        try_again(&mut follow);
+        assert!(watched(&follow), "a refused watch takes the room there is");
+        for (repo, branch) in [(&one, "heard-one"), (&two, "heard-two")] {
+            switch(repo, branch);
+            lune_waits::eventually("a watched worktree is read as it changes", || {
+                quiet_until_swept(&mut follow);
+                (branch_in(&core, repo).as_deref() == Some(branch)).then_some(())
+            });
+        }
+
+        full.store(true, Ordering::SeqCst);
+        let folder = one.join("src");
+        fs::create_dir(folder.as_path()).unwrap();
+        fs::write(folder.join("lib.rs").as_path(), "start\n").unwrap();
+        assert!(git(one.as_path(), &["add", "src/lib.rs"]));
+        lune_waits::eventually("a refused edit leaves no worktree deaf", || {
+            sweep(&mut follow);
+            swept_alone(&follow).then_some(())
+        });
+        switch(&two, "unheard-two");
+        sweep(&mut follow);
+        assert_eq!(branch_in(&core, &two).as_deref(), Some("unheard-two"));
+
+        full.store(false, Ordering::SeqCst);
+        try_again(&mut follow);
+        assert!(watched(&follow), "each worktree is watched again");
     }
 
     #[test]

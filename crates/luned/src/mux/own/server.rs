@@ -81,9 +81,11 @@ const _: () = assert!(
     "a lune-mux whose build luned knows is asked again within the time lune waits"
 );
 
-const MAKING: Duration = Duration::from_secs(10);
+const MAKING: Duration = Duration::from_secs(20);
 
 const _: () = assert!(MADE.as_millis() < MAKING.as_millis());
+
+pub const MADE_MAX: Duration = MAKING.saturating_add(MADE);
 
 const STOPPING: Duration = Duration::from_secs(2);
 
@@ -93,7 +95,7 @@ const BIND_RETRIES_MAX: u8 = 2;
 
 const STOP_CHECKS_MAX: usize = 256;
 
-const START_SPAWNS_MAX: usize = 128;
+const START_SPAWNS_MAX: usize = 256;
 
 const START_WAITS_MAX: usize = 256;
 

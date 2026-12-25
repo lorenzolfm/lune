@@ -17,7 +17,7 @@ clap = { version = "4.6.6", features = ["derive"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 lune-domain = { path = "../domain" }
 lune-protocol = { path = "../protocol" }
-notify = "8.2.0"
+notify = "8.2.2"
 prost = "0.14.4"
 prost-types = "0.14.4"
 rustix = { version = "1.1.4", features = ["event", "fs", "param", "process", "pty", "stdio", "system", "termios", "time"] }

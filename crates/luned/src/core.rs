@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
@@ -41,7 +41,9 @@ use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
 use crate::restart::{RestartTracker, SideOutcome};
 use crate::sayings::{Sayings, ToSay};
-use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, Statuses, Subagent};
+use crate::statuses::{
+    ActiveStatus, Proof, Report, ReportedAgent, SOURCE_AGENTS_MAX, Statuses, Subagent,
+};
 use crate::titles::{self, Titled};
 use crate::topics::TopicKey;
 use crate::transcripts::{SessionId, TranscriptHarness};
@@ -744,6 +746,8 @@ const COMMANDS_MAX: usize = 64;
 
 const WAITING_MAX: usize = 256;
 
+const LEFT_AGENTS_MAX: usize = SOURCE_AGENTS_MAX;
+
 pub fn ask<T>(
     core: &SyncSender<Command>,
     question: impl FnOnce(oneshot::Sender<T>) -> Command,
@@ -1100,6 +1104,24 @@ struct Known {
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
     orchestrators: BTreeMap<ViewId, PublicStatus>,
+    left: LeftAgents,
+}
+
+struct LeftAgents {
+    agents: Vec<api::Agent>,
+    looked: Instant,
+}
+
+impl LeftAgents {
+    fn due(&self) -> Option<Instant> {
+        (!self.agents.is_empty()).then(|| self.looked + crate::SWEEP)
+    }
+
+    fn keep(&mut self, agents: Vec<api::Agent>, now: Instant) {
+        assert!(agents.len() <= LEFT_AGENTS_MAX);
+        self.agents = agents;
+        self.looked = now;
+    }
 }
 
 impl Known {
@@ -1167,15 +1189,37 @@ impl Known {
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
+            left: LeftAgents {
+                agents: Vec::new(),
+                looked: Instant::now(),
+            },
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
     }
 }
 
+fn next_command(commands: &Receiver<Command>, known: &mut Known) -> Option<Command> {
+    loop {
+        let Some(due) = known.left.due() else {
+            return commands.recv().ok();
+        };
+        let now = Instant::now();
+        if due <= now {
+            known.look_for_ends(now);
+            continue;
+        }
+        match commands.recv_timeout(due.duration_since(now)) {
+            Ok(command) => return Some(command),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     let mut known = Known::new();
-    for command in commands {
+    while let Some(command) = next_command(commands, &mut known) {
         match command {
             Command::Agents(now) if now == known.found => known.retry_flows_if_owed(),
             Command::Agents(now) => {
@@ -2882,15 +2926,33 @@ impl Known {
             assert_eq!(previous, !self.local.agents.is_empty());
         }
         if !Arc::ptr_eq(&self.local.agents, &local.agents) {
-            for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
-                journal::say(&said, noted);
-            }
+            self.note_agent_changes(&local.agents, Instant::now());
         }
         self.versions.bump_local();
         self.local = Arc::new(local);
         let all = self.all_snapshot();
         let only_local = self.local_snapshot();
         self.waiters.wake_both(&all, &only_local);
+    }
+
+    fn note_agent_changes(&mut self, agents: &[api::Agent], now: Instant) {
+        let was: Vec<&api::Agent> = self.local.agents.iter().chain(&self.left.agents).collect();
+        let changes = agent_changes(&was, agents, still_runs);
+        self.journal_agent_changes(changes, now);
+    }
+
+    fn look_for_ends(&mut self, now: Instant) {
+        let left: Vec<&api::Agent> = self.left.agents.iter().collect();
+        let changes = agent_changes(&left, &[], still_runs);
+        self.journal_agent_changes(changes, now);
+    }
+
+    fn journal_agent_changes(&mut self, changes: AgentChanges, now: Instant) {
+        let AgentChanges { said, left } = changes;
+        for (line, noted) in said {
+            journal::say(&line, noted);
+        }
+        self.left.keep(left, now);
     }
 
     fn publish_remotes(&mut self) {
@@ -3289,32 +3351,39 @@ fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
     (line, noted)
 }
 
+struct AgentChanges {
+    said: Vec<(String, Noted)>,
+    left: Vec<api::Agent>,
+}
+
 fn agent_changes(
-    was: &[api::Agent],
+    was: &[&api::Agent],
     now: &[api::Agent],
     runs: impl Fn(u32) -> bool,
-) -> Vec<(String, Noted)> {
+) -> AgentChanges {
     let now_by_pid: HashMap<u32, &api::Agent> =
         now.iter().map(|agent| (agent.pid, agent)).collect();
-    let mut changes = Vec::new();
-    for agent in was {
+    let mut said = Vec::new();
+    let mut left = Vec::new();
+    for &agent in was {
         match now_by_pid.get(&agent.pid) {
             Some(after) => match (AgentStatus::of_api(agent), AgentStatus::of_api(after)) {
                 (AgentStatus::Blocked { .. }, AgentStatus::Blocked { .. }) => {}
                 (_, AgentStatus::Blocked { reason, .. }) => {
-                    changes.push(agent_change(after, AgentChange::Waits(reason)));
+                    said.push(agent_change(after, AgentChange::Waits(reason)));
                 }
                 (AgentStatus::Blocked { .. }, _) => {
-                    changes.push(agent_change(after, AgentChange::StopsWaiting));
+                    said.push(agent_change(after, AgentChange::StopsWaiting));
                 }
                 _ => {}
             },
-            None if runs(agent.pid) => {}
-            None => changes.push(agent_change(agent, AgentChange::Ends)),
+            None if !runs(agent.pid) => said.push(agent_change(agent, AgentChange::Ends)),
+            None if left.len() < LEFT_AGENTS_MAX => left.push(agent.clone()),
+            None => {}
         }
     }
-    assert!(changes.len() <= was.len());
-    changes
+    assert!(said.len() + left.len() <= was.len());
+    AgentChanges { said, left }
 }
 
 #[cfg(test)]
@@ -3470,7 +3539,13 @@ mod tests {
             agent(6, waiting(None)),
         ];
         let runs = |pid| pid == 4;
-        let changes = agent_changes(&was, &now, runs);
+        let was: Vec<&api::Agent> = was.iter().collect();
+        let AgentChanges {
+            said: changes,
+            left,
+        } = agent_changes(&was, &now, runs);
+        let left: Vec<u32> = left.iter().map(|agent| agent.pid).collect();
+        assert_eq!(left, [4], "it left the list and still runs");
         let told: Vec<(Kind, Option<&str>, Option<&str>)> = changes
             .iter()
             .map(|(_, noted)| (noted.kind, noted.agent.as_deref(), noted.detail.as_deref()))
@@ -3495,7 +3570,8 @@ mod tests {
             assert!(!format!("{noted:?}").contains("session-"), "{noted:?}");
         }
         assert_eq!(noted.worktree.as_deref(), Some("/w/1"));
-        assert_eq!(agent_changes(&[], &now, runs), Vec::new());
+        let nothing = agent_changes(&[], &now, runs);
+        assert!(nothing.said.is_empty() && nothing.left.is_empty());
     }
 
     fn key(id: u32) -> TerminalKey {

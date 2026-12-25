@@ -47,12 +47,14 @@ const GITHUB: &str = "github.com";
 
 const MAKING: Duration = Duration::from_mins(3);
 
-const ANSWER: Duration = Duration::from_secs(5);
+const ANSWER: Duration = SPOT_ASKED;
 
 const READ_BY_WORKTREES: &str = "lune reads a bare repository only through its worktrees, as \
                                  a clone can hold one committed as plain files";
 
 const ASKING: Duration = Duration::from_secs(30);
+
+const _: () = assert!(ANSWER.as_millis() < ASKING.as_millis());
 
 pub const PATIENCE: Duration =
     Duration::from_secs(BASING_MOST.as_secs() + MAKING.as_secs() + ASKING.as_secs() + 60);

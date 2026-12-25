@@ -1435,6 +1435,7 @@ fn osc_7501_reports_flow_from_lune_mux_to_luned_and_outrank_session_files() {
                     && agent.session_id.as_deref() == Some("osc-session")
                     && matches!(AgentStatus::of_api(agent), AgentStatus::Blocked { .. })
                     && agent.status_rung == Some(StatusRung::Osc7501.into())
+                    && !agent.subagents.is_empty()
             })
         },
     );
