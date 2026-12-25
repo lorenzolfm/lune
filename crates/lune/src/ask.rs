@@ -213,19 +213,27 @@ impl<const N: usize> PartialEq<[Said; N]> for Talk {
 #[derive(Debug, Default)]
 struct Typed {
     text: String,
+    cursor: usize,
     version: u64,
 }
 
 impl Typed {
     fn new(initial: Option<&str>) -> Self {
+        let text = initial.unwrap_or("").to_owned();
+        let cursor = text.len();
         Self {
-            text: initial.unwrap_or("").to_owned(),
+            text,
+            cursor,
             version: 0,
         }
     }
 
     fn as_str(&self) -> &str {
         &self.text
+    }
+
+    const fn cursor(&self) -> usize {
+        self.cursor
     }
 
     const fn version(&self) -> u64 {
@@ -239,44 +247,90 @@ impl Typed {
             .expect("typed versions do not wrap");
     }
 
-    fn push(&mut self, ch: char) {
-        self.text.push(ch);
+    fn insert_char(&mut self, ch: char) {
+        crate::cursor::insert_char(&mut self.text, &mut self.cursor, ch);
         self.bump();
     }
 
-    fn pop(&mut self) {
-        if self.text.pop().is_some() {
+    fn backspace(&mut self) -> bool {
+        if crate::cursor::backspace(&mut self.text, &mut self.cursor) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delete(&mut self) -> bool {
+        if crate::cursor::delete(&mut self.text, &mut self.cursor) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delete_to_start(&mut self) -> bool {
+        if crate::cursor::delete_to_line_start(&mut self.text, &mut self.cursor) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delete_prev_word(&mut self) -> bool {
+        if crate::cursor::delete_prev_word(&mut self.text, &mut self.cursor) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_left(&mut self) -> bool {
+        let prev = crate::cursor::prev_char_boundary(&self.text, self.cursor);
+        let moved = prev != self.cursor;
+        self.cursor = prev;
+        moved
+    }
+
+    fn move_right(&mut self) -> bool {
+        let next = crate::cursor::next_char_boundary(&self.text, self.cursor);
+        let moved = next != self.cursor;
+        self.cursor = next;
+        moved
+    }
+
+    fn move_home(&mut self) -> bool {
+        let start = crate::cursor::line_start(&self.text, self.cursor);
+        let moved = start != self.cursor;
+        self.cursor = start;
+        moved
+    }
+
+    fn move_end(&mut self) -> bool {
+        let end = crate::cursor::line_end(&self.text, self.cursor);
+        let moved = end != self.cursor;
+        self.cursor = end;
+        moved
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        if crate::cursor::insert_str(&mut self.text, &mut self.cursor, text) {
             self.bump();
         }
     }
 
-    fn clear(&mut self) {
-        if !self.text.is_empty() {
-            self.text.clear();
+    fn insert_dictated(&mut self, text: &str) {
+        if crate::cursor::insert_dictated(&mut self.text, &mut self.cursor, text) {
             self.bump();
         }
-    }
-
-    fn push_str(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.text.push_str(text);
-            self.bump();
-        }
-    }
-
-    fn push_dictated(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if !self.text.is_empty() && !self.text.ends_with(' ') {
-            self.text.push(' ');
-        }
-        self.text.push_str(text);
-        self.bump();
     }
 
     fn take(&mut self) -> String {
         let taken = std::mem::take(&mut self.text);
+        self.cursor = 0;
         if !taken.is_empty() {
             self.bump();
         }
@@ -284,7 +338,10 @@ impl Typed {
     }
 
     fn restore(&mut self, text: String) {
-        if self.text != text {
+        if self.text == text {
+            self.cursor = self.text.len();
+        } else {
+            self.cursor = text.len();
             self.text = text;
             self.bump();
         }
@@ -447,13 +504,19 @@ struct BodyRow {
 
 struct Body {
     rows: Vec<BodyRow>,
+    prompt_rows: usize,
 }
 
 impl Body {
-    fn truncate(&mut self, rows_max: usize) -> bool {
+    fn truncate(&mut self, rows_max: usize) -> (bool, usize) {
+        let mut prompt_trimmed = 0usize;
         if self.rows.len() > rows_max {
             let kept = rows_max.saturating_sub(1);
             let drained = self.rows.len() - kept;
+            let prompt_start_before = self.rows.len().saturating_sub(self.prompt_rows);
+            prompt_trimmed = drained
+                .saturating_sub(prompt_start_before)
+                .min(self.prompt_rows);
             self.rows.drain(..drained);
             if rows_max > 0 {
                 if let Some(first_kept) = self.rows.first_mut() {
@@ -478,7 +541,7 @@ impl Body {
             self.rows.first().is_none_or(|row| row.join.is_none()),
             "the first visible body row never joins upward"
         );
-        self.rows.iter().any(|row| row.spinner)
+        (self.rows.iter().any(|row| row.spinner), prompt_trimmed)
     }
 }
 
@@ -548,6 +611,8 @@ impl BodyCacheKey {
 struct BodyCache {
     key: BodyCacheKey,
     rows: Vec<BodyRow>,
+    prompt_rows: usize,
+    prompt_trimmed: usize,
     kept_spinner: bool,
 }
 
@@ -604,7 +669,7 @@ impl LayoutCache {
                 typed,
                 key,
             );
-            let kept_spinner = body.truncate(rows_max);
+            let (kept_spinner, prompt_trimmed) = body.truncate(rows_max);
             #[cfg(test)]
             {
                 self.stats.body_rebuilds += 1;
@@ -612,6 +677,8 @@ impl LayoutCache {
             BodyCache {
                 key,
                 rows: body.rows,
+                prompt_rows: body.prompt_rows,
+                prompt_trimmed,
                 kept_spinner,
             }
         });
@@ -740,6 +807,7 @@ pub struct Ask {
     turn: Option<ActiveTurn>,
     talk: Talk,
     typed: Typed,
+    confirm_discard: bool,
     layout: Option<Box<LayoutCache>>,
     drawn: DrawnAsk,
 }
@@ -767,6 +835,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::default(),
+            confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
         }
@@ -797,6 +866,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::default(),
+            confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
         }
@@ -860,6 +930,7 @@ impl Ask {
             turn: None,
             talk: Talk::default(),
             typed: Typed::new(initial),
+            confirm_discard: false,
             layout: None,
             drawn: DrawnAsk::Unshown,
         }
@@ -910,26 +981,69 @@ impl Ask {
         if self.turning() {
             return Edited::Ignored;
         }
-        let bare = key.modifiers().difference(KeyModifiers::SHIFT).is_empty();
+        let bare = key.modifiers().is_empty();
+        let shift_or_bare = key.modifiers().difference(KeyModifiers::SHIFT).is_empty();
         let control = key.modifiers() == KeyModifiers::CONTROL;
         match key.code() {
-            KeyCode::Enter if bare && key.is_press() && !self.typed.as_str().trim().is_empty() => {
+            KeyCode::Enter
+                if shift_or_bare && key.is_press() && !self.typed.as_str().trim().is_empty() =>
+            {
                 self.clear_selection();
                 Edited::Send
             }
-            KeyCode::Backspace if bare => {
+            KeyCode::Backspace if shift_or_bare => {
                 self.clear_selection();
-                self.typed.pop();
+                self.typed.backspace();
+                Edited::Changed
+            }
+            KeyCode::Delete if bare => {
+                self.clear_selection();
+                self.typed.delete();
+                Edited::Changed
+            }
+            KeyCode::Left if bare => {
+                self.clear_selection();
+                self.typed.move_left();
+                Edited::Changed
+            }
+            KeyCode::Right if bare => {
+                self.clear_selection();
+                self.typed.move_right();
+                Edited::Changed
+            }
+            KeyCode::Home if bare => {
+                self.clear_selection();
+                self.typed.move_home();
+                Edited::Changed
+            }
+            KeyCode::End if bare => {
+                self.clear_selection();
+                self.typed.move_end();
+                Edited::Changed
+            }
+            KeyCode::Char('a') if control => {
+                self.clear_selection();
+                self.typed.move_home();
+                Edited::Changed
+            }
+            KeyCode::Char('e') if control => {
+                self.clear_selection();
+                self.typed.move_end();
                 Edited::Changed
             }
             KeyCode::Char('u') if control => {
                 self.clear_selection();
-                self.typed.clear();
+                self.typed.delete_to_start();
                 Edited::Changed
             }
-            KeyCode::Char(c) if bare => {
+            KeyCode::Char('w') if control => {
                 self.clear_selection();
-                self.typed.push(c);
+                self.typed.delete_prev_word();
+                Edited::Changed
+            }
+            KeyCode::Char(c) if shift_or_bare && !c.is_control() => {
+                self.clear_selection();
+                self.typed.insert_char(c);
                 Edited::Changed
             }
             _ => Edited::Ignored,
@@ -943,12 +1057,25 @@ impl Ask {
     pub fn key(&mut self, key: &PressedKey) -> Keyed {
         let bare = key.modifiers().is_empty();
         let control = key.modifiers() == KeyModifiers::CONTROL;
-        if key.is_press()
-            && ((key.code() == KeyCode::Esc && bare)
-                || (key.code() == KeyCode::Char('c') && control))
-        {
+        if key.is_press() && key.code() == KeyCode::Char('c') && control {
             self.clear_selection();
+            self.confirm_discard = false;
             return Keyed::Dismiss;
+        }
+        if key.code() == KeyCode::Esc && bare {
+            if !key.is_press() {
+                return Keyed::Nothing;
+            }
+            self.clear_selection();
+            if self.typed.as_str().is_empty() || self.confirm_discard {
+                self.confirm_discard = false;
+                return Keyed::Dismiss;
+            }
+            self.confirm_discard = true;
+            return Keyed::Nothing;
+        }
+        if key.is_press() {
+            self.confirm_discard = false;
         }
         if key.is_press() && key.code() == KeyCode::Tab && bare && self.switches_agent() {
             self.clear_selection();
@@ -966,7 +1093,11 @@ impl Ask {
             && key.code() == KeyCode::Char('c')
             && key.modifiers() == KeyModifiers::CONTROL
         {
+            self.confirm_discard = false;
             return DockedKeyed::Interrupt;
+        }
+        if key.is_press() {
+            self.confirm_discard = false;
         }
         match self.edit_key(key) {
             Edited::Ignored => DockedKeyed::Ignored,
@@ -978,17 +1109,19 @@ impl Ask {
 
     pub fn paste(&mut self, text: &str) {
         self.clear_selection();
+        self.confirm_discard = false;
         if !self.turning() {
-            self.typed.push_str(&plain(text));
+            self.typed.insert_str(&plain(text));
         }
     }
 
     pub fn dictated(&mut self, text: &str) {
         self.clear_selection();
+        self.confirm_discard = false;
         if self.turning() {
             return;
         }
-        self.typed.push_dictated(&plain(text));
+        self.typed.insert_dictated(&plain(text));
     }
 
     pub fn prepare_turn(
@@ -1331,6 +1464,8 @@ impl Ask {
         let mut footer = vec![Line::default()];
         let mut keys = if self.turning() {
             vec![(Hint::Esc, "Close")]
+        } else if self.confirm_discard {
+            vec![(Hint::Esc, "Press again to discard")]
         } else if let Some(why) = &unsupported {
             footer.extend(menu::says_lines(menu::Says::Wrong(why), inner));
             vec![(Hint::Tab, "Switch"), (Hint::Esc, "Close")]
@@ -1341,7 +1476,7 @@ impl Ask {
                 (Hint::Esc, "Close"),
             ]
         };
-        if self.has_reply() {
+        if self.has_reply() && !self.confirm_discard {
             keys.insert(keys.len() - 1, (Hint::Alt('y'), "Copy"));
         }
         if switches && (unsupported.is_some() || room >= AGENT_ROOM_MIN) {
@@ -1381,7 +1516,7 @@ impl Ask {
         );
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
-        let cursor = cursor_placement(buffer, box_area, body, self.turn.is_some());
+        let cursor = cursor_placement(buffer, box_area, body, &self.typed, self.turn.is_some());
         if finish_draw(&mut self.drawn, buffer, box_area, body, footer.len(), spots) {
             #[cfg(test)]
             {
@@ -1443,7 +1578,7 @@ impl Ask {
             .collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
         let placement = cursor
-            .then(|| cursor_placement(buffer, asked, body, self.turn.is_some()))
+            .then(|| cursor_placement(buffer, asked, body, &self.typed, self.turn.is_some()))
             .flatten();
         if finish_draw(&mut self.drawn, buffer, asked, body, footer.len(), spots) {
             #[cfg(test)]
@@ -1467,12 +1602,16 @@ fn cursor_placement(
     buffer: &Buffer,
     box_area: Rect,
     body: &BodyCache,
+    typed: &Typed,
     turning: bool,
 ) -> Option<crate::cursor::CursorPlacement> {
     let content_area = crate::cursor::box_content(box_area);
-    if !turning && let Some(last) = body.rows.last() {
-        let row = body.rows.len() - 1;
-        let col = u16::try_from(last.line.width()).unwrap_or(u16::MAX);
+    if !turning && body.prompt_rows > 0 {
+        let (wrapped_row, col) =
+            crate::cursor::wrapped_cursor("› ", typed.as_str(), typed.cursor(), body.key.inner);
+        let visible_prompt_rows = body.prompt_rows.saturating_sub(body.prompt_trimmed);
+        let prompt_start = body.rows.len().saturating_sub(visible_prompt_rows);
+        let row = prompt_start + wrapped_row.saturating_sub(body.prompt_trimmed);
         return crate::cursor::CursorPlacement::text_input_at(content_area, row, col);
     }
     crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
@@ -1554,14 +1693,17 @@ fn build_body(
     key: BodyCacheKey,
 ) -> Body {
     if key.rows_max == 0 {
-        return Body { rows: Vec::new() };
+        return Body {
+            rows: Vec::new(),
+            prompt_rows: 0,
+        };
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
     let yours = Style::new().fg(ACCENT);
-    let tail = match key.tail {
+    let (tail, prompt_row_count) = match key.tail {
         BodyTailKey::Turning { harness, frame } => {
             let asked = headless::writer(harness, asks::MODEL);
-            menu::waiting(&format!("Asking {asked}…"), key.inner, dim, frame)
+            let rows = menu::waiting(&format!("Asking {asked}…"), key.inner, dim, frame)
                 .into_iter()
                 .enumerate()
                 .map(|(index, line)| BodyRow {
@@ -1570,10 +1712,14 @@ fn build_body(
                     cut: None,
                     spinner: index == 0,
                 })
-                .collect()
+                .collect();
+            (rows, 0)
         }
         BodyTailKey::Prompt { .. } => {
-            prompt_rows(typed.as_str(), !talk.is_empty(), key.inner, yours)
+            let after_talk = !talk.is_empty();
+            let rows = prompt_rows(typed.as_str(), after_talk, key.inner, yours);
+            let count = rows.len().saturating_sub(usize::from(after_talk));
+            (rows, count)
         }
     };
     let talk_rows = cached_talk_rows(
@@ -1595,7 +1741,10 @@ fn build_body(
         expected_len,
         "built ask body combines talk and tail rows"
     );
-    Body { rows }
+    Body {
+        rows,
+        prompt_rows: prompt_row_count,
+    }
 }
 
 fn cached_talk_rows<'a>(
@@ -3519,5 +3668,134 @@ mod tests {
             lines.iter().any(|line| line.contains("› status? ")),
             "trimmed prompt renders after refusal: {lines:#?}"
         );
+    }
+
+    #[test]
+    fn cursor_editing_paste_dictation_and_wrapped_cursor_placement() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        typed(&mut ask, "café bug");
+        let area = Rect::new(0, 0, 50, 12);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut buf = Buffer::empty(area);
+        let (_, end_cursor) = ask.draw(&mut buf, area, Harness::ClaudeCode, t0);
+        let end_cursor = end_cursor.expect("prompt reports cursor");
+
+        assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
+        let stats_before_move = ask.layout_stats();
+        let mut after_left_buf = Buffer::empty(area);
+        let (_, left_cursor) = ask.draw(&mut after_left_buf, area, Harness::ClaudeCode, t0);
+        let left_cursor = left_cursor.expect("cursor after Left");
+        assert_eq!(left_cursor.position.y, end_cursor.position.y);
+        assert_eq!(left_cursor.position.x, end_cursor.position.x - 3);
+        assert_eq!(
+            ask.layout_stats().body_rebuilds,
+            stats_before_move.body_rebuilds
+        );
+
+        ask.paste("red");
+        assert_eq!(ask.key(&key(KeyCode::Char(' '))), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "café red bug");
+
+        assert_eq!(ask.key(&key(KeyCode::Home)), Keyed::Nothing);
+        let mut home_buf = Buffer::empty(area);
+        let (_, home_cursor) = ask.draw(&mut home_buf, area, Harness::ClaudeCode, t0);
+        let home_cursor = home_cursor.expect("cursor after Home");
+        assert_eq!(home_cursor.position.y, end_cursor.position.y);
+        assert_eq!(home_cursor.position.x, end_cursor.position.x - 8);
+
+        ask.dictated("fix");
+        assert_eq!(ask.typed.as_str(), "fix café red bug");
+
+        let mut docked_buf = Buffer::empty(area);
+        let (_, _, docked_before) =
+            ask.draw_docked(&mut docked_buf, area, 8, "home", &[], true, t0);
+        let docked_before = docked_before.expect("docked prompt reports cursor");
+        let docked_rebuilds = ask.layout_stats().body_rebuilds;
+        assert_eq!(ask.key_docked(&key(KeyCode::Home)), DockedKeyed::Changed);
+        let mut docked_after_buf = Buffer::empty(area);
+        let (_, _, docked_after) =
+            ask.draw_docked(&mut docked_after_buf, area, 8, "home", &[], true, t0);
+        let docked_after = docked_after.expect("docked cursor after Home");
+        assert_eq!(docked_after.position.y, docked_before.position.y);
+        assert!(docked_after.position.x < docked_before.position.x);
+        assert_eq!(ask.layout_stats().body_rebuilds, docked_rebuilds);
+
+        assert_eq!(ask.key(&key(KeyCode::End)), Keyed::Nothing);
+        assert_eq!(
+            ask.key(&key_event(
+                KeyCode::Char('w'),
+                KeyModifiers::CONTROL,
+                crossterm::event::KeyEventKind::Press,
+            )),
+            Keyed::Nothing
+        );
+        assert_eq!(ask.typed.as_str(), "fix café red ");
+        assert_eq!(
+            ask.key(&key_event(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL,
+                crossterm::event::KeyEventKind::Press,
+            )),
+            Keyed::Nothing
+        );
+        assert_eq!(ask.key(&key(KeyCode::Delete)), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "ix café red ");
+        assert_eq!(
+            ask.key(&key_event(
+                KeyCode::Char('e'),
+                KeyModifiers::CONTROL,
+                crossterm::event::KeyEventKind::Press,
+            )),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            ask.key(&key_event(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                crossterm::event::KeyEventKind::Press,
+            )),
+            Keyed::Nothing
+        );
+        assert_eq!(ask.typed.as_str(), "");
+    }
+
+    #[test]
+    fn esc_discard_guard_requires_second_esc_for_non_empty_draft() {
+        let mut empty = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        assert_eq!(empty.key(&key(KeyCode::Esc)), Keyed::Dismiss);
+
+        let mut ask = Ask::new(AskId::of(2), &view_row(), Path::new("/w"));
+        typed(&mut ask, "draft");
+        assert_eq!(ask.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        let armed_lines = shown(&mut ask, 50, 10);
+        assert!(
+            armed_lines
+                .iter()
+                .any(|line| line.contains("Press again to discard")),
+            "footer hint should ask for second Esc: {armed_lines:#?}"
+        );
+
+        assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
+        let disarmed_lines = shown(&mut ask, 50, 10);
+        assert!(
+            !disarmed_lines
+                .iter()
+                .any(|line| line.contains("Press again to discard")),
+            "another key disarms confirmation: {disarmed_lines:#?}"
+        );
+
+        assert_eq!(ask.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(ask.key(&key(KeyCode::Esc)), Keyed::Dismiss);
+
+        let mut ctrl_c = Ask::new(AskId::of(3), &view_row(), Path::new("/w"));
+        typed(&mut ctrl_c, "draft");
+        let interrupt = key_event(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+        );
+        assert_eq!(ctrl_c.key(&interrupt), Keyed::Dismiss);
     }
 }
