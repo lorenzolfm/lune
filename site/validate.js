@@ -609,8 +609,36 @@ function resourceReferences(elements) {
     if (element.tagName === "LINK" && element.getAttribute("rel") !== "canonical") {
       references.push(element.getAttribute("href"));
     }
+    if (element.getAttribute("property") === "og:image") references.push(element.getAttribute("content"));
   }
   return references;
+}
+
+function validateShareCard(root, document, elements) {
+  const read = (attribute, name) => {
+    const tags = elements.filter((element) => element.tagName === "META" && element.getAttribute(attribute) === name);
+    assert.equal(tags.length, 1, "expected one " + name + " tag");
+    const content = tags[0].getAttribute("content");
+    assert(content?.trim(), "empty " + name + " tag");
+    return content;
+  };
+  const canonical = elements.find((element) => element.getAttribute("rel") === "canonical")?.getAttribute("href");
+  assert(canonical, "missing canonical link");
+  assert.equal(new URL(read("property", "og:url")).href, new URL(canonical).href, "og:url is not the canonical link");
+  assert.equal(read("property", "og:title"), document.querySelector("title").textContent, "og:title is not the page title");
+  assert.equal(read("property", "og:description"), read("name", "description"), "og:description is not the page description");
+
+  const reference = read("property", "og:image");
+  assert(URL.canParse(reference), "og:image must be an absolute URL: " + reference);
+  const image = fs.readFileSync(siteFile(root, new URL(reference).pathname));
+  assert.equal(image.toString("latin1", 0, 8), "\x89PNG\r\n\x1a\n", "not a PNG image: " + reference);
+  assert.equal(read("property", "og:image:width"), String(image.readUInt32BE(16)), "og:image:width is not the width of the image");
+  assert.equal(read("property", "og:image:height"), String(image.readUInt32BE(20)), "og:image:height is not the height of the image");
+
+  assert.equal(read("name", "twitter:card"), "summary_large_image");
+  for (const name of ["image", "image:alt"]) {
+    assert.equal(read("name", "twitter:" + name), read("property", "og:" + name), "twitter:" + name + " is not og:" + name);
+  }
 }
 
 function validateCss(root, elements) {
@@ -887,6 +915,7 @@ async function validateSite(directory) {
   assert(!document.documentElement.classList.contains("live"), "the page must start static, without JavaScript");
   validateLandmarks(document, elements);
   validateCss(root, elements);
+  validateShareCard(root, document, elements);
   const appFile = siteFile(root, "/app.js");
   const appScript = validateReferences(root, document, elements, appFile);
   const source = { html, appScript, appSource: fs.readFileSync(appFile, "utf8") };
