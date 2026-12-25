@@ -1,4 +1,5 @@
 import LunePhone
+import SwiftUI
 import Testing
 
 @testable import Lune
@@ -60,6 +61,40 @@ struct InboxTerminalRoutingTests {
     @Test func agentWithoutTerminalHasNoTerminalActionDestination() {
         let agent = sampleAgent(terminal: nil, seated: false)
         #expect(InboxTerminalDestination.forAgent(agent) == nil)
+    }
+
+    @Test func agentRowLinkPushesSessionForSeatedAgent() {
+        let terminal = FakeTerminalKey(machine: "mac", visitKey: "7-700")
+        let agent = sampleAgent(terminal: terminal, name: "claude", seated: true)
+        let link = AgentRowLink(agent: agent) { EmptyView() }
+
+        switch link.destination {
+        case .session(let target):
+            #expect(target === terminal)
+        case .terminal, nil:
+            Issue.record("expected session tap destination for seated agent")
+        }
+    }
+
+    @Test func agentRowLinkPushesTerminalPlaceForUnseatedAgent() {
+        let terminal = FakeTerminalKey(machine: "mac", visitKey: "8-800")
+        let agent = sampleAgent(
+            terminal: terminal, name: "codex", flowTitle: "Fix routing", seated: false)
+        let link = AgentRowLink(agent: agent) { EmptyView() }
+
+        switch link.destination {
+        case .terminal(let place):
+            #expect(place.terminal === terminal)
+            #expect(place.title == "Fix routing")
+        case .session, nil:
+            Issue.record("expected TerminalPlace tap destination for unseated agent")
+        }
+    }
+
+    @Test func agentRowLinkLeavesAgentWithoutTerminalUnlinked() {
+        let agent = sampleAgent(terminal: nil, seated: false)
+        let link = AgentRowLink(agent: agent) { EmptyView() }
+        #expect(link.destination == nil)
     }
 
     @Test func needRowRoutesSeatedAgentTerminalsToAgentSessionInTerminalMode() {

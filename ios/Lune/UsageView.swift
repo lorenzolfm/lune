@@ -102,9 +102,7 @@ private struct CostRow: View {
     let agent: Agent
 
     var body: some View {
-        if let terminal = agent.seatedTerminal {
-            NavigationLink(value: terminal) { row }
-        } else {
+        AgentRowLink(agent: agent) {
             row
         }
     }

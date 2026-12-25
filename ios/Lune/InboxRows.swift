@@ -69,6 +69,32 @@ enum InboxTerminalDestination: Hashable {
     }
 }
 
+struct AgentRowLink<Label: View>: View {
+    let destination: InboxTerminalDestination?
+    @ViewBuilder let label: () -> Label
+
+    init(agent: Agent, @ViewBuilder label: @escaping () -> Label) {
+        destination = InboxTerminalDestination.forAgent(agent)
+        self.label = label
+    }
+
+    init(destination: InboxTerminalDestination?, @ViewBuilder label: @escaping () -> Label) {
+        self.destination = destination
+        self.label = label
+    }
+
+    var body: some View {
+        switch destination {
+        case .session(let terminal):
+            NavigationLink(value: terminal, label: label)
+        case .terminal(let place):
+            NavigationLink(value: place, label: label)
+        case nil:
+            label()
+        }
+    }
+}
+
 struct NeedRow: View {
     let need: Need
     @Binding var failed: ActionFailure?
@@ -224,12 +250,8 @@ struct AgentRow: View {
 
     var body: some View {
         let terminalDestination = InboxTerminalDestination.forAgent(agent)
-        Group {
-            if let terminal = agent.seatedTerminal {
-                NavigationLink(value: terminal) { row }
-            } else {
-                row
-            }
+        AgentRowLink(destination: terminalDestination) {
+            row
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             if let terminalDestination {
