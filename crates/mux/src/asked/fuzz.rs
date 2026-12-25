@@ -202,16 +202,6 @@ fn corpus() -> Vec<Vec<u8>> {
     assert!(Size::parse("size", decoded_size.size).is_ok());
     push_checked(size_bytes);
 
-    let tag_bytes = api::TagTerminalRequest {
-        terminal: Some(valid_key()),
-        tag: b"renamed".to_vec(),
-    }
-    .encode_to_vec();
-    let decoded_tag = api::TagTerminalRequest::decode(tag_bytes.as_slice()).unwrap();
-    assert!(TerminalKey::parse("terminal", decoded_tag.terminal).is_ok());
-    assert!(asked::tag_heard("tag", decoded_tag.tag).is_ok());
-    push_checked(tag_bytes);
-
     let hello_bytes = api::FromViewer {
         event: Some(api::from_viewer::Event::Hello(api::Greeting {
             colours: Some(api::Colours {
@@ -483,21 +473,6 @@ fn fuzz_all_requests(seed: u64, iteration: usize, bytes: &[u8]) {
             suite: SUITE_NAME,
             seed,
             iteration,
-            target: "TagTerminalRequest",
-            bytes,
-        };
-        if let Ok(request) = api::TagTerminalRequest::decode(bytes) {
-            let _ = TerminalKey::parse("terminal", request.terminal);
-            if let Ok(tag) = asked::tag_heard("tag", request.tag) {
-                assert_tag_bounds(&tag);
-            }
-        }
-    }
-    {
-        let _guard = SeedGuard {
-            suite: SUITE_NAME,
-            seed,
-            iteration,
             target: "FromViewer",
             bytes,
         };
@@ -584,13 +559,14 @@ fn repeated_empty_wire_elements_refuse_past_their_bounds() {
     let decoded = api::FromViewer::decode(many_shown.as_slice()).unwrap();
     assert!(asked::viewer_heard(decoded).is_err());
 
-    let huge_tag = api::TagTerminalRequest {
-        terminal: Some(valid_key()),
+    let huge_tag = api::NewTerminalRequest {
+        opens: None,
         tag: vec![b't'; TAG_BYTES_MAX + 1],
+        size: Some(valid_size()),
     }
     .encode_to_vec();
     assert!(huge_tag.len() <= MESSAGE_BYTES_MAX);
-    let decoded = api::TagTerminalRequest::decode(huge_tag.as_slice()).unwrap();
+    let decoded = api::NewTerminalRequest::decode(huge_tag.as_slice()).unwrap();
     assert!(asked::tag_heard("tag", decoded.tag).is_err());
 }
 

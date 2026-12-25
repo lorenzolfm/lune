@@ -5,6 +5,7 @@ pub mod review_store;
 pub mod ship_log;
 mod ship_steps;
 pub mod store;
+mod titles;
 mod tracked;
 mod worktrees;
 
@@ -12,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -22,16 +23,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort,
-    FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl,
-    FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
-    FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LandHold,
-    LandHoldChange, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
-    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
-    STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits,
-    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
-    TerminalExit, UnattendedStage, review_stages_for, step_and_skill,
+    AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome,
+    DependencySummary, Effort, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
+    FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy,
+    FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, Handoff,
+    HarnessSwitch, LandHold, LandHoldChange, LateView, MergeMethod, MergeOutcome, MoveTo,
+    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed,
+    RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
+    ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, ShipReviewSkills, StackedMember,
+    StartGate, StartTerms, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid,
+    StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for,
+    step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -55,6 +57,7 @@ use crate::restart::{RestartFailure, SideOutcome};
 use self::config::{LoadedFlows, StampedConfig};
 use self::ship_log::{ShipLogs, StepOrder};
 use self::store::FlowStore;
+use self::titles::{PullsHeard, Titles};
 use self::tracked::Tracked;
 use self::worktrees::{Seen, Snapshot, Worktrees};
 
@@ -269,7 +272,7 @@ pub enum OvernightStart {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LandAfterWorktreeState {
+pub enum DependencyState {
     ActiveLanding,
     ActiveNonLanding,
     Merged,
@@ -297,12 +300,16 @@ pub enum Command {
         entry: FlowEntry,
         review_skills: ShipReviewSkills,
         effort: Option<Effort>,
-        land_hold: Option<LandHold>,
+        terms: StartTerms,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
-    LandAfterWorktree {
+    DependencyState {
         worktree: WorktreeId,
-        answer: oneshot::Sender<LandAfterWorktreeState>,
+        answer: oneshot::Sender<DependencyState>,
+    },
+    FlowOfIssue {
+        page: PullPage,
+        answer: oneshot::Sender<Option<WorktreeId>>,
     },
     StartReview {
         worktree: WorktreeId,
@@ -335,6 +342,18 @@ pub enum Command {
         worktree: WorktreeId,
         folder: Rooted,
         hold: Option<LandHold>,
+        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
+    SetStartAfter {
+        worktree: WorktreeId,
+        folder: Rooted,
+        gate: StartGate,
+        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
+    Move {
+        worktree: WorktreeId,
+        folder: Rooted,
+        to: MoveTo,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     Switch {
@@ -378,9 +397,14 @@ pub enum Command {
 pub struct Wake {
     commands: SyncSender<Command>,
     watched: Arc<Mutex<Vec<(PullPage, bool)>>>,
+    pulls_named: PullsHeard,
 }
 
 impl Wake {
+    pub(crate) fn name_pulls(&self, pulls: BTreeMap<Dir, PullNamed>) {
+        self.pulls_named.tell(pulls);
+    }
+
     pub fn event_on(&self, page: &PullPage) {
         match self.commands.try_send(Command::GitHubEvent(page.clone())) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
@@ -431,7 +455,7 @@ enum RetryableGitHub {
         riders: Vec<StackedMember>,
     },
     PollPr,
-    CheckLandAfter {
+    CheckDependency {
         pr: PullPage,
     },
     PushIfAhead {
@@ -652,9 +676,11 @@ pub(crate) fn start(
 ) -> io::Result<(SyncSender<Command>, Wake)> {
     let (send, commands) = mpsc::sync_channel(COMMANDS_MAX);
     let watched = Arc::new(Mutex::new(Vec::new()));
+    let pulls_named = PullsHeard::default();
     let wake = Wake {
         commands: send.clone(),
         watched: Arc::clone(&watched),
+        pulls_named: pulls_named.clone(),
     };
     let stamped_config = config::load_with_stamp();
     log_config_warnings(&stamped_config.loaded.warnings);
@@ -683,6 +709,7 @@ pub(crate) fn start(
         log::say(&format!("ships' logs keep earlier orders: {why}"));
     }
     actor.watched_pulls = watched;
+    actor.titles = Titles::hearing(pulls_named);
     actor.sync_watched_pulls();
     actor.hold_alerts(restart.effects);
     actor.begin_restart_recovery(restart.to_resume, restart.limit_reached);
@@ -815,6 +842,7 @@ impl Actor {
             last_selector_check: BTreeMap::new(),
             github_waits: Tracked::default(),
             watched_pulls: Arc::new(Mutex::new(Vec::new())),
+            titles: Titles::hearing(PullsHeard::default()),
             limit_resumes_tried: BTreeMap::new(),
             told_summaries: None,
             badges_since: BTreeMap::new(),
@@ -1009,6 +1037,7 @@ struct Actor {
     last_selector_check: BTreeMap<WorktreeId, Instant>,
     github_waits: Tracked<BTreeMap<WorktreeId, PendingGitHubRetry>>,
     watched_pulls: Arc<Mutex<Vec<(PullPage, bool)>>>,
+    titles: Titles,
     limit_resumes_tried: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
     badges_since: BTreeMap<WorktreeId, BadgeSince>,
@@ -1427,6 +1456,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
         actor.advance_restart_recovery(Instant::now(), &worker_tx);
         actor.admit_queued(&worker_tx);
         actor.wake_next_in_line(&worker_tx);
+        actor.name_flows();
         actor.flush_dirty();
         actor.sync_review_watch();
         actor.sync_watched_pulls();
@@ -1668,8 +1698,12 @@ impl Actor {
                     | FlowEffect::RunRebase { .. }
                     | FlowEffect::PushIfAhead { .. }
                     | FlowEffect::PushForceWithLease { .. }
+                    | FlowEffect::CatchUpBranch { .. }
                     | FlowEffect::Alert {
-                        about: Alerted::Resumed | Alerted::Paused(PauseReason::LandAfterFailed),
+                        about: Alerted::Resumed
+                            | Alerted::Paused(
+                                PauseReason::LandAfterFailed | PauseReason::StartAfterFailed
+                            ),
                         ..
                     }
             ) {
@@ -1795,7 +1829,7 @@ impl Actor {
     }
 
     fn wake_next_in_line(&mut self, worker_tx: &SyncSender<WorkerDone>) {
-        let ready = self.registry.next_in_line_due(unix_now_secs());
+        let ready = self.registry.next_in_line_due();
         for worktree in ready {
             if !self.pr_poll_in_flight.contains_key(&worktree)
                 && !self.github_waits.contains_key(&worktree)
@@ -1995,11 +2029,19 @@ impl Actor {
         }
     }
 
+    fn place_worktrees(&mut self) {
+        let Some(projects) = self.worktrees.projects() else {
+            return;
+        };
+        let names = self.worktrees.project_names();
+        let registry = self.registry.change();
+        registry.place(projects);
+        registry.name_projects(names);
+    }
+
     fn saw(&mut self, worktree: WorktreeId, folder: Rooted) -> Seen {
         let seen = self.worktrees.change().saw(worktree, folder);
-        if let Some(projects) = self.worktrees.projects() {
-            self.registry.change().place(projects);
-        }
+        self.place_worktrees();
         if seen == Seen::Gone {
             assert!(
                 self.registry
@@ -2076,9 +2118,9 @@ impl Actor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "flow start carries worktree, config overrides, entry, optional hold, and worker channel"
+        reason = "flow start carries worktree, config overrides, entry, terms, and worker channel"
     )]
-    fn start_flow_with_hold(
+    fn start_flow_on_terms(
         &mut self,
         worktree: WorktreeId,
         folder: Rooted,
@@ -2088,7 +2130,7 @@ impl Actor {
         entry: FlowEntry,
         review_skills: &ShipReviewSkills,
         effort: Option<Effort>,
-        land_hold: Option<LandHold>,
+        terms: StartTerms,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
@@ -2103,12 +2145,9 @@ impl Actor {
             .iter()
             .map(|stage| stage.label.as_str())
             .collect();
-        let hold_said = land_hold
-            .as_ref()
-            .map(|hold| format!("; {}", hold.describe_for_start()))
-            .unwrap_or_default();
+        let terms_said = terms.describe();
         let started = format!(
-            "{name} starts {} {}, on {}, through {}{hold_said}; a step without you stops when it \
+            "{name} starts {} {}, on {}, through {}{terms_said}; a step without you stops when it \
              prints nothing for {}s, or after {}s",
             mode_word(mode),
             entry_said(&entry),
@@ -2118,14 +2157,14 @@ impl Actor {
             spec.policy.step_timeout.secs(),
         );
         let queued = self.registry.queued();
-        let effects = self.registry.change().start_at_with_hold(
+        let effects = self.registry.change().start_on_terms(
             worktree,
             spec,
             mode,
             harness,
             entry,
             unix_now_secs(),
-            land_hold,
+            terms,
         )?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
@@ -2148,7 +2187,7 @@ impl Actor {
         effort: Option<Effort>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        self.start_flow_with_hold(
+        self.start_flow_on_terms(
             worktree,
             folder,
             flow_name,
@@ -2157,7 +2196,7 @@ impl Actor {
             entry,
             review_skills,
             effort,
-            None,
+            StartTerms::default(),
             worker_tx,
         )
     }
@@ -2294,6 +2333,7 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.cleaning.forget_retry(worktree);
+        self.titles.forget(worktree);
         let queued = self
             .registry
             .summary(worktree)
@@ -2427,6 +2467,44 @@ impl Actor {
             summary.pending_land_hold.as_deref()
         };
         self.say(worktree, &format!("land hold: {}", kept.unwrap_or("none")));
+        Ok(summary_to_api(&summary))
+    }
+
+    fn set_start_after(
+        &mut self,
+        worktree: WorktreeId,
+        gate: StartGate,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<api::FlowSummary, String> {
+        let effects = self.registry.change().set_start_after(worktree, gate)?;
+        self.dirty = true;
+        self.bump_generation(worktree);
+        self.dispatch(effects, worker_tx);
+        self.flush_dirty();
+        let summary = self
+            .summary_for(worktree, unix_now_secs())
+            .expect("a flow whose start dependency just changed is active");
+        let waits = summary.detail.as_deref().unwrap_or("nothing");
+        self.say(worktree, &format!("start dependency changed: {waits}"));
+        Ok(summary_to_api(&summary))
+    }
+
+    fn move_flow(&mut self, worktree: WorktreeId, to: MoveTo) -> Result<api::FlowSummary, String> {
+        let moved = self.registry.change().move_flow(worktree, to)?;
+        let summary = self
+            .summary_for(worktree, unix_now_secs())
+            .expect("a flow that just moved is active");
+        if moved {
+            self.dirty = true;
+            self.flush_dirty();
+            self.say(
+                worktree,
+                &match summary.up_next {
+                    Some(number) => format!("moves to number {number} of the flows that wait"),
+                    None => "moves in the order".to_owned(),
+                },
+            );
+        }
         Ok(summary_to_api(&summary))
     }
 
@@ -2890,12 +2968,12 @@ impl Actor {
                 entry,
                 review_skills,
                 effort,
-                land_hold,
+                terms,
                 answer,
             } => {
                 self.load_config();
                 log_config_warnings(&self.config.warnings);
-                let result = self.start_flow_with_hold(
+                let result = self.start_flow_on_terms(
                     worktree,
                     folder,
                     flow_name.as_deref(),
@@ -2904,7 +2982,7 @@ impl Actor {
                     entry,
                     &review_skills,
                     effort,
-                    land_hold,
+                    terms,
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -2913,7 +2991,7 @@ impl Actor {
                 }
                 let _ = answer.send(result);
             }
-            Command::LandAfterWorktree { worktree, answer } => {
+            Command::DependencyState { worktree, answer } => {
                 let state = match self.registry.get(worktree) {
                     Some(run)
                         if matches!(
@@ -2921,14 +2999,17 @@ impl Actor {
                             FlowPhase::Done(lune_domain::flows::FlowDone::Merged)
                         ) =>
                     {
-                        LandAfterWorktreeState::Merged
+                        DependencyState::Merged
                     }
-                    Some(run) if !run.is_active() => LandAfterWorktreeState::NoActiveFlow,
-                    Some(run) if run.can_land() => LandAfterWorktreeState::ActiveLanding,
-                    Some(_) => LandAfterWorktreeState::ActiveNonLanding,
-                    None => LandAfterWorktreeState::NoActiveFlow,
+                    Some(run) if !run.is_active() => DependencyState::NoActiveFlow,
+                    Some(run) if run.can_land() => DependencyState::ActiveLanding,
+                    Some(_) => DependencyState::ActiveNonLanding,
+                    None => DependencyState::NoActiveFlow,
                 };
                 let _ = answer.send(state);
+            }
+            Command::FlowOfIssue { page, answer } => {
+                let _ = answer.send(self.registry.flow_of_issue(&page));
             }
             Command::ShipUnstarted { worktree, why } => {
                 self.say(worktree, &format!("does not start: {why}"));
@@ -3040,6 +3121,36 @@ impl Actor {
                 };
                 let _caller_dropped = answer.send(result);
             }
+            Command::SetStartAfter {
+                worktree,
+                folder,
+                gate,
+                answer,
+            } => {
+                let result = match self.saw(worktree, folder) {
+                    Seen::Gone => Err(unknown_worktree(worktree)),
+                    Seen::Known => self.set_start_after(worktree, gate, worker_tx),
+                };
+                if let Err(why) = &result {
+                    self.say(worktree, &format!("start dependency refused: {why}"));
+                }
+                let _caller_dropped = answer.send(result);
+            }
+            Command::Move {
+                worktree,
+                folder,
+                to,
+                answer,
+            } => {
+                let result = match self.saw(worktree, folder) {
+                    Seen::Gone => Err(unknown_worktree(worktree)),
+                    Seen::Known => self.move_flow(worktree, to),
+                };
+                if let Err(why) = &result {
+                    self.say(worktree, &format!("move refused: {why}"));
+                }
+                let _caller_dropped = answer.send(result);
+            }
             Command::ReportStep {
                 worktree,
                 folder,
@@ -3101,11 +3212,7 @@ impl Actor {
                 if self.worktrees.change().known_at(dirs, revision) == Snapshot::Older {
                     return;
                 }
-                let projects = self
-                    .worktrees
-                    .projects()
-                    .expect("a snapshot was just taken");
-                self.registry.change().place(projects);
+                self.place_worktrees();
                 self.say_held_alerts();
                 let before = self.registry.len();
                 let mut removed_files: Vec<WorktreeId> = self
@@ -3170,7 +3277,7 @@ impl Actor {
                     .registry
                     .iter()
                     .filter_map(|(worktree, _)| {
-                        let watched = self.registry.watched_land_after_pr(worktree)?;
+                        let watched = self.registry.watched_dependency(worktree)?;
                         (watched.same_repository(&page) && watched.number() == page.number())
                             .then_some((worktree, watched))
                     })
@@ -3179,7 +3286,7 @@ impl Actor {
                     if !self.pr_poll_in_flight.contains_key(&worktree)
                         && !self.github_waits.contains_key(&worktree)
                     {
-                        self.dispatch_land_after_check(worktree, watched, worker_tx, None);
+                        self.dispatch_dependency_check(worktree, watched, worker_tx, None);
                     }
                 }
                 let matching: Vec<WorktreeId> = self
@@ -3286,7 +3393,7 @@ impl Actor {
             report,
             WorkerReport::PrPoll(_)
                 | WorkerReport::GitHubRateLimited {
-                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckLandAfter { .. },
+                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckDependency { .. },
                     ..
                 }
         );
@@ -3349,7 +3456,7 @@ impl Actor {
                 }
                 self.selector_check_in_flight.remove(&worktree);
                 if self.worktrees.folder(worktree) != Some(&dir)
-                    || !self.registry.awaits_turn_behind_another(worktree, now_secs)
+                    || !self.registry.awaits_turn_behind_another(worktree)
                 {
                     return;
                 }
@@ -3376,7 +3483,7 @@ impl Actor {
             if matches!(
                 self.github_waits.get(&worktree),
                 Some(PendingGitHubRetry {
-                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckLandAfter { .. },
+                    effect: RetryableGitHub::PollPr | RetryableGitHub::CheckDependency { .. },
                     ..
                 })
             ) {
@@ -3698,7 +3805,7 @@ impl Actor {
             })
         });
         let mut due_polls = Vec::new();
-        let mut due_land_after = Vec::new();
+        let mut due_dependencies = Vec::new();
         let mut due_trust_checks = Vec::new();
         let mut due_selector_checks = Vec::new();
         for worktree in worktrees {
@@ -3772,7 +3879,7 @@ impl Actor {
             {
                 continue;
             }
-            if let Some(pr) = self.registry.watched_land_after_pr(worktree) {
+            if let Some(pr) = self.registry.watched_dependency(worktree) {
                 let interval = if github::client().is_stream_listening(&pr) {
                     LAND_STREAMED_POLL_INTERVAL
                 } else {
@@ -3786,11 +3893,11 @@ impl Actor {
                     let max_age = github::client()
                         .pr_cache_ttl()
                         .min(interval.saturating_sub(Duration::from_secs(1)));
-                    due_land_after.push((worktree, pr, max_age));
+                    due_dependencies.push((worktree, pr, max_age));
                 }
                 continue;
             }
-            if self.registry.awaits_turn_behind_another(worktree, now_secs) {
+            if self.registry.awaits_turn_behind_another(worktree) {
                 if !self.selector_check_in_flight.contains_key(&worktree)
                     && self.last_selector_check.get(&worktree).is_none_or(|at| {
                         now.saturating_duration_since(*at) >= SELECTOR_CHECK_INTERVAL
@@ -3832,8 +3939,8 @@ impl Actor {
         }
         self.dispatch_selector_checks(due_selector_checks, now, worker_tx);
         self.dispatch_due_pr_polls(&due_polls, worker_tx);
-        for (worktree, pr, max_age) in due_land_after {
-            self.dispatch_land_after_check(worktree, pr, worker_tx, Some(max_age));
+        for (worktree, pr, max_age) in due_dependencies {
+            self.dispatch_dependency_check(worktree, pr, worker_tx, Some(max_age));
         }
     }
 
@@ -3894,8 +4001,8 @@ impl Actor {
                 self.dispatch_pr_poll(worktree, worker_tx, Some(github::client().pr_cache_ttl()));
                 return;
             }
-            RetryableGitHub::CheckLandAfter { pr } => {
-                self.dispatch_land_after_check(
+            RetryableGitHub::CheckDependency { pr } => {
+                self.dispatch_dependency_check(
                     worktree,
                     pr,
                     worker_tx,
@@ -4591,10 +4698,25 @@ impl Actor {
                 self.dispatch_pr_poll(worktree, worker_tx, None);
                 Vec::new()
             }
-            FlowEffect::CheckLandAfter { worktree, pr } => {
+            FlowEffect::CheckDependency { worktree, pr } => {
                 let _ = self.wake_github.try_send(());
-                self.dispatch_land_after_check(worktree, pr, worker_tx, None);
+                self.dispatch_dependency_check(worktree, pr, worker_tx, None);
                 Vec::new()
+            }
+            FlowEffect::CatchUpBranch { worktree } => {
+                let generation = self.current_generation(worktree);
+                let dir = self.worktree_dir(worktree);
+                self.spawn_worker(
+                    worktree,
+                    generation,
+                    WorkerReport::Operation,
+                    worker_tx,
+                    move || {
+                        FlowEvent::BranchCaughtUp(dir.and_then(|dir| {
+                            ops::retried_while_transient(|| ops::catch_up(&dir), thread::sleep)
+                        }))
+                    },
+                )
             }
             FlowEffect::RunRebase { worktree } => {
                 let generation = self.current_generation(worktree);
@@ -5499,7 +5621,7 @@ impl Actor {
         }
     }
 
-    fn dispatch_land_after_check(
+    fn dispatch_dependency_check(
         &mut self,
         worktree: WorktreeId,
         pr: PullPage,
@@ -5509,34 +5631,34 @@ impl Actor {
         if self.dispatch_poll_worker(
             worktree,
             worker_tx,
-            "flow-land-after",
-            "land-after check",
+            "flow-dependency",
+            "dependency check",
             move || {
                 let checked = panics::contained(|| {
-                    github::pull_state_checked(&pr, "flows::land_after", cache_max_age)
+                    github::pull_state_checked(&pr, "flows::dependency", cache_max_age)
                 })
                 .unwrap_or_else(|Panicked| {
                     Err(github::GitHubError::Failed(
-                        "land-after PR check panicked".to_owned(),
+                        "dependency check panicked".to_owned(),
                     ))
                 });
                 match checked {
                     Ok(Some(state)) => {
-                        WorkerReport::PrPoll(Some(FlowEvent::LandAfterChecked { pr, state }))
+                        WorkerReport::PrPoll(Some(FlowEvent::DependencyChecked { pr, state }))
                     }
-                    Ok(None) => WorkerReport::PrPoll(Some(FlowEvent::LandAfterMissing { pr })),
+                    Ok(None) => WorkerReport::PrPoll(Some(FlowEvent::DependencyMissing { pr })),
                     Err(github::GitHubError::RateLimited(hit)) => WorkerReport::GitHubRateLimited {
-                        effect: RetryableGitHub::CheckLandAfter { pr },
+                        effect: RetryableGitHub::CheckDependency { pr },
                         hit,
                     },
                     Err(github::GitHubError::Failed(why)) => {
-                        log::say(&format!("land-after check for {} failed: {why}", pr.url()));
+                        log::say(&format!("dependency check for {} failed: {why}", pr.url()));
                         WorkerReport::PrPoll(None)
                     }
                 }
             },
             || {
-                log::say("flows actor stopped before land-after check finished");
+                log::say("flows actor stopped before dependency check finished");
             },
         ) {
             self.last_pr_poll.insert(worktree, Instant::now());
@@ -6526,6 +6648,10 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         pending_land_hold: summary.pending_land_hold.clone(),
         land_hold_editable: summary.land_hold_editable,
         since_secs: None,
+        title: summary.title.as_ref().map(ToString::to_string),
+        up_next: summary.up_next.map(NonZeroU32::get),
+        start_after: summary.start_after.as_ref().map(DependencySummary::to_api),
+        land_after: summary.land_after.as_ref().map(DependencySummary::to_api),
     }
 }
 
@@ -6535,8 +6661,8 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use lune_domain::flows::{
-        FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageGatePass,
-        StageKind, StageSpec,
+        Dependency, FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName,
+        StageGatePass, StageKind, StageSpec,
     };
 
     use super::*;
@@ -6707,6 +6833,138 @@ mod tests {
         }
     }
 
+    const ISSUE: &str = "https://github.com/o/r/issues/7";
+
+    fn title_said(h: &Harnessed) -> Option<String> {
+        let summary = h.actor.summary_for(wt(1), 0).unwrap();
+        summary_to_api(&summary).title
+    }
+
+    fn pull_named(h: &Harnessed, title: &str, open: bool) -> BTreeMap<Dir, PullNamed> {
+        let page = PullPage::parse("https://github.com/o/r/pull/42").unwrap();
+        let title = lune_domain::flows::FlowTitle::folded(title).unwrap();
+        let title = lune_domain::flows::PullTitle::new(page, title);
+        BTreeMap::from([(Dir::parse(&h.dir()).unwrap(), PullNamed { title, open })])
+    }
+
+    fn name_flows_until<T>(
+        h: &mut Harnessed,
+        what: &str,
+        said: impl Fn(&Harnessed) -> Option<T>,
+    ) -> T {
+        lune_waits::eventually(what, || {
+            h.actor.name_flows();
+            said(h)
+        })
+    }
+
+    #[test]
+    fn a_slow_issue_read_holds_up_no_start_and_titles_the_flow_once_it_answers() {
+        let mut h = harnessed(FlowSpec::default_spec());
+        let (asked, was_asked) = mpsc::channel();
+        let (answer, answers) = mpsc::channel::<String>();
+        let answers = Mutex::new(answers);
+        h.actor.titles = Titles::reading(PullsHeard::default(), move |dir, issue| {
+            asked.send((dir.clone(), issue.url().to_owned())).unwrap();
+            let said = answers.lock().unwrap().recv().unwrap();
+            lune_domain::flows::FlowTitle::folded(&said).ok_or_else(|| "nothing".to_owned())
+        });
+
+        let started = h.start_prompted(&format!("Tackle {ISSUE}\n\nKeep it small."));
+        assert_eq!(started.title, None);
+        h.actor.name_flows();
+        assert_eq!(
+            was_asked.recv().unwrap(),
+            (Dir::parse(&h.dir()).unwrap(), ISSUE.to_owned())
+        );
+        let before = h.actor.state_changes();
+        h.actor.name_flows();
+        assert_eq!(h.actor.state_changes(), before);
+        assert_eq!(title_said(&h), None);
+
+        h.actor.flush_dirty();
+        answer
+            .send("Show what each ship is doing".to_owned())
+            .unwrap();
+        name_flows_until(&mut h, "the issue titles the flow", |h| {
+            (title_said(h).as_deref() == Some("Show what each ship is doing")).then_some(())
+        });
+        assert_ne!(h.actor.state_changes(), before);
+        assert!(h.actor.dirty);
+        h.actor.flush_dirty();
+        h.actor.name_flows();
+        assert!(!h.actor.dirty);
+        assert!(was_asked.try_recv().is_err());
+
+        let kept = h.actor.store.load().unwrap();
+        assert_eq!(
+            kept.summary(wt(1)).unwrap().title.map(String::from),
+            Some("Show what each ship is doing".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_failed_issue_read_leaves_the_flow_untitled_and_is_tried_again_after_a_restart() {
+        let mut h = harnessed(FlowSpec::default_spec());
+        let (asked, was_asked) = mpsc::channel();
+        let failing = |asked: mpsc::Sender<()>| {
+            Titles::reading(PullsHeard::default(), move |_, _| {
+                asked.send(()).unwrap();
+                Err("HTTP 502".to_owned())
+            })
+        };
+        h.actor.titles = failing(asked.clone());
+        h.start_prompted(&format!("Tackle {ISSUE}"));
+        let read = |h: &Harnessed| {
+            let idle = h.actor.titles.reads_active() == 0;
+            (idle && was_asked.try_recv().is_ok()).then_some(())
+        };
+        name_flows_until(&mut h, "the read fails", read);
+        for _ in 0..3 {
+            h.actor.name_flows();
+        }
+        assert_eq!(h.actor.titles.reads_active(), 0);
+        assert!(was_asked.try_recv().is_err(), "one read is tried a run");
+        assert_eq!(title_said(&h), None);
+
+        h.actor.registry = Tracked::of(h.actor.store.load().unwrap());
+        h.actor.titles = failing(asked);
+        name_flows_until(&mut h, "a restart reads it again", read);
+        assert_eq!(title_said(&h), None);
+    }
+
+    #[test]
+    fn a_flow_takes_its_pull_request_s_title_and_each_rename() {
+        let mut h = harnessed(FlowSpec::default_spec());
+        let pulls = PullsHeard::default();
+        h.actor.titles = Titles::reading(pulls.clone(), |_, _| Err("not asked".to_owned()));
+        pulls.tell(pull_named(&h, "An older change", false));
+        h.start_prompted("Cache proofs between runs");
+        h.actor.name_flows();
+        assert_eq!(title_said(&h).as_deref(), Some("Cache proofs between runs"));
+
+        for title in ["Cache each proof", "Cache each proof between runs"] {
+            pulls.tell(pull_named(&h, title, true));
+            h.actor.flush_dirty();
+            h.actor.name_flows();
+            assert_eq!(title_said(&h).as_deref(), Some(title));
+            assert!(h.actor.dirty);
+        }
+        h.actor.flush_dirty();
+        pulls.tell(BTreeMap::new());
+        h.actor.name_flows();
+        assert!(!h.actor.dirty);
+        let kept = h.actor.store.load().unwrap();
+        assert_eq!(
+            kept.summary(wt(1))
+                .unwrap()
+                .title
+                .map(String::from)
+                .as_deref(),
+            Some("Cache each proof between runs")
+        );
+    }
+
     fn land_spec() -> FlowSpec {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
@@ -6766,6 +7024,26 @@ mod tests {
             )
         }
 
+        fn start_prompted(&mut self, prompt: &str) -> api::FlowSummary {
+            let folder = self.folder_at(Revision::default());
+            self.actor
+                .start_flow(
+                    wt(1),
+                    folder,
+                    None,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::Implement {
+                        prompt: prompt.to_owned(),
+                        pr: lune_domain::flows::PrOpening::Ready,
+                    },
+                    &ShipReviewSkills::default(),
+                    None,
+                    &self.worker_tx,
+                )
+                .unwrap()
+        }
+
         fn start(&mut self, spec: &FlowSpec, mode: FlowMode) {
             self.start_at(spec, mode, Revision::default()).unwrap();
         }
@@ -6793,6 +7071,7 @@ mod tests {
                     let home = Home {
                         dir: Dir::parse(&dir).unwrap(),
                         project: project(1),
+                        project_name: "lune".to_owned(),
                     };
                     (worktree, home)
                 })
@@ -7437,7 +7716,7 @@ mod tests {
         let listed = h.actor.registry.summary(wt(3)).unwrap();
         assert_eq!(
             listed.detail.as_deref(),
-            Some("#2 in the queue: this machine runs 1 flow, at its limit of 1")
+            Some("waits for a machine slot, 1 of 1 running")
         );
 
         h.step_ended(first_view, TerminalExit::Code(1));
@@ -10729,6 +11008,7 @@ mod tests {
                     layouts::Home {
                         project: project(1),
                         dir: Dir::parse(&dir_str).unwrap(),
+                        project_name: "lune".to_owned(),
                     },
                 )]),
                 revision: revision(2),
@@ -10936,12 +11216,10 @@ mod tests {
                 t0 + id,
             );
         }
-        assert!(!h.actor.registry.awaits_turn_behind_another(wt(1), t0 + 100));
+        assert!(!h.actor.registry.awaits_turn_behind_another(wt(1)));
         for id in 2..=count {
             assert!(
-                h.actor
-                    .registry
-                    .awaits_turn_behind_another(wt(id), t0 + 100),
+                h.actor.registry.awaits_turn_behind_another(wt(id)),
                 "wt({id}) should await its turn behind wt(1)"
             );
         }
@@ -11089,7 +11367,7 @@ mod tests {
             t0 + 105,
             &h.worker_tx,
         );
-        assert!(h.actor.registry.awaits_turn_behind_another(wt(2), t0 + 105));
+        assert!(h.actor.registry.awaits_turn_behind_another(wt(2)));
         assert!(!h.actor.selector_check_in_flight.contains_key(&wt(2)));
 
         h.actor.selector_check_in_flight.insert(wt(2), fresh_gen);
@@ -11231,6 +11509,7 @@ mod tests {
                     layouts::Home {
                         project: project(id),
                         dir: Dir::parse(&dir_str).unwrap(),
+                        project_name: "lune".to_owned(),
                     },
                 )
             })
@@ -11974,6 +12253,7 @@ mod tests {
                     Home {
                         dir: Dir::parse(&dir).unwrap(),
                         project: project(1),
+                        project_name: "lune".to_owned(),
                     },
                 )]),
                 revision: Revision::default(),
@@ -12045,6 +12325,7 @@ mod tests {
                     Home {
                         dir: Dir::parse(&dir).unwrap(),
                         project: project(1),
+                        project_name: "lune".to_owned(),
                     },
                 )]),
                 revision: Revision::default(),
@@ -12181,6 +12462,7 @@ mod tests {
                 Home {
                     dir: Dir::parse(&dir).unwrap(),
                     project: project(1),
+                    project_name: "lune".to_owned(),
                 },
             );
         }
@@ -12262,7 +12544,7 @@ mod tests {
         let dep_pr = PullPage::parse("https://github.com/acme/repo/pull/55").unwrap();
         let summary = h
             .actor
-            .start_flow_with_hold(
+            .start_flow_on_terms(
                 wt(1),
                 folder,
                 Some("land"),
@@ -12271,9 +12553,10 @@ mod tests {
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
                 None,
-                Some(LandHold::After(
-                    lune_domain::flows::LandAfter::PullRequest { pr: dep_pr },
-                )),
+                StartTerms {
+                    land_hold: Some(LandHold::After(Dependency::PullRequest { pr: dep_pr })),
+                    ..StartTerms::default()
+                },
                 &h.worker_tx,
             )
             .unwrap();
@@ -12316,7 +12599,7 @@ mod tests {
         let folder = h.folder_at(Revision::default());
         let started = h
             .actor
-            .start_flow_with_hold(
+            .start_flow_on_terms(
                 wt(1),
                 folder,
                 Some("ship"),
@@ -12325,7 +12608,7 @@ mod tests {
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
                 None,
-                None,
+                StartTerms::default(),
                 &h.worker_tx,
             )
             .unwrap();
@@ -12367,14 +12650,17 @@ mod tests {
                 .actor
                 .registry
                 .change()
-                .start_at_with_hold(
+                .start_on_terms(
                     worktree,
                     spec.clone(),
                     FlowMode::Unattended,
                     FlowHarness::ClaudeCode,
                     FlowEntry::PullRequest,
                     1000,
-                    hold,
+                    StartTerms {
+                        land_hold: hold,
+                        ..StartTerms::default()
+                    },
                 )
                 .unwrap();
         }
@@ -12654,7 +12940,7 @@ mod tests {
         assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
         let dep_pr = PullPage::parse("https://github.com/acme/repo/pull/55").unwrap();
         h.actor
-            .dispatch_land_after_check(wt(1), dep_pr.clone(), &h.worker_tx, None);
+            .dispatch_dependency_check(wt(1), dep_pr.clone(), &h.worker_tx, None);
         assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
         drop(held_slots);
 
@@ -12667,13 +12953,13 @@ mod tests {
         h.actor.last_pr_poll.remove(&wt(1));
 
         h.actor
-            .dispatch_land_after_check(wt(1), dep_pr, &h.worker_tx, None);
+            .dispatch_dependency_check(wt(1), dep_pr, &h.worker_tx, None);
         assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
         assert!(h.actor.last_pr_poll.contains_key(&wt(1)));
-        let done = patience.heard("land-after check reply", &h.worker_rx);
+        let done = patience.heard("dependency check reply", &h.worker_rx);
         assert!(matches!(
             done.report,
-            WorkerReport::PrPoll(Some(FlowEvent::LandAfterChecked {
+            WorkerReport::PrPoll(Some(FlowEvent::DependencyChecked {
                 state: lune_domain::flows::PrState::Merged,
                 ..
             }))
@@ -12773,17 +13059,9 @@ mod tests {
                 t0 + id,
             );
         }
-        assert!(
-            !h.actor
-                .registry
-                .awaits_turn_behind_another(wt(leader), t0 + 200)
-        );
+        assert!(!h.actor.registry.awaits_turn_behind_another(wt(leader)));
         for id in (leader + 1)..=total {
-            assert!(
-                h.actor
-                    .registry
-                    .awaits_turn_behind_another(wt(id), t0 + 200)
-            );
+            assert!(h.actor.registry.awaits_turn_behind_another(wt(id)));
         }
 
         h.actor.session_file_reads.set(0);
@@ -12959,9 +13237,9 @@ mod tests {
                 t0 + id,
             );
         }
-        assert!(!h.actor.registry.awaits_turn_behind_another(wt(1), t0 + 100));
-        assert!(h.actor.registry.awaits_turn_behind_another(wt(2), t0 + 100));
-        assert!(h.actor.registry.awaits_turn_behind_another(wt(3), t0 + 100));
+        assert!(!h.actor.registry.awaits_turn_behind_another(wt(1)));
+        assert!(h.actor.registry.awaits_turn_behind_another(wt(2)));
+        assert!(h.actor.registry.awaits_turn_behind_another(wt(3)));
 
         let base = Instant::now();
         let patience = lune_waits::Patience::begun();

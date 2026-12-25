@@ -34,7 +34,7 @@ use luned::links::{self, Branch, Unready};
 use luned::projects::Opened;
 use luned::repositories::{CLONE_PATIENCE, NewFolder, OWNED_FOLDER};
 use luned::work::{self, Listed};
-use luned::{Answer, AskNumber, Beside, Echoed, FocusAsked, Heard, Laid, Shared, Unasked};
+use luned::{AskNumber, Beside, Echoed, FocusAsked, Heard, Laid, Shared, Unasked};
 use tonic::{Code, Status};
 
 use crate::daemon;
@@ -42,9 +42,7 @@ use crate::machines::Machine;
 use crate::review::LoadedDiff;
 use crate::sidebar::Reorder;
 
-const ASKING: Answer = Answer::of(Duration::from_secs(15));
-
-const WORK_PATIENCE: Duration = work::ANSWERED_MAX.saturating_add(ASKING.waits());
+const WORK_PATIENCE: Duration = work::ANSWERED_MAX.saturating_add(daemon::ASKING.waits());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Folder {
@@ -172,7 +170,7 @@ pub fn holders(path: &Path) -> Result<Holders, String> {
 fn kept_as_said(path: &Path) -> Result<Vec<api::Project>, String> {
     on_current(path, async |daemon| {
         let host = daemon
-            .snapshot(ASKING, luned::LocalWatch::Client)
+            .snapshot(daemon::ASKING, luned::LocalWatch::Client)
             .await
             .map_err(|error| error.said(None))?
             .into_host();
@@ -203,7 +201,7 @@ fn change_answered<E: From<Unchanged>>(
     };
     let answered = on_current(path, async |daemon| {
         daemon
-            .change_projects(ASKING, request)
+            .change_projects(daemon::ASKING, request)
             .await
             .map_err(|unasked| read(&unasked))
     });
@@ -297,7 +295,7 @@ fn branched_target(
     let late = |late: String| Unready::InDoubt(format!("{late}, so the worktree may be made"));
     let asking = async |daemon: &Shared| {
         let mut answer = daemon
-            .make_worktree(luned::ANSWER, request)
+            .make_worktree(daemon::ASKING, request)
             .await
             .map_err(|unasked| unbranched_asked(&unasked))?;
         let answered = answered_within(
@@ -351,7 +349,7 @@ pub fn work(path: &Path, machine: &Machine, project: ProjectId) -> Result<Listed
     };
     let asking = async |daemon: &Shared| {
         let mut answer = daemon
-            .list_work(luned::ANSWER, request)
+            .list_work(daemon::ASKING, request)
             .await
             .map_err(|unasked| unasked.said(None))?;
         let listed = answered_within(
@@ -392,7 +390,7 @@ pub fn read_diff(
     };
     let asking = async |daemon: &Shared| {
         let mut answer = daemon
-            .read_diff(luned::ANSWER, request)
+            .read_diff(daemon::ASKING, request)
             .await
             .map_err(|unasked| unasked.said(None))?;
         let read = answered_within(
@@ -776,7 +774,7 @@ pub fn cloned(
     let late = |late: String| Unready::InDoubt(format!("{late}, so {repository} may be cloned"));
     let asking = async |daemon: &Shared| {
         let mut answer = daemon
-            .clone_repository(luned::ANSWER, request)
+            .clone_repository(daemon::ASKING, request)
             .await
             .map_err(|unasked| unbranched_asked(&unasked))?;
         let answered = answered_within(
@@ -826,7 +824,7 @@ pub fn made_new(
     let late = |late: String| Unready::InDoubt(format!("{late}, so {named} may be made"));
     let asking = async |daemon: &Shared| {
         let mut answer = daemon
-            .new_project(luned::ANSWER, request)
+            .new_project(daemon::ASKING, request)
             .await
             .map_err(|unasked| unbranched_asked(&unasked))?;
         let answered = answered_within(

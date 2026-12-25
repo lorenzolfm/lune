@@ -30,7 +30,7 @@ use lune_protocol::said::Said;
 use lune_protocol::watch::LocalVersion;
 use lune_protocol::{UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX, UNTRACKED_TOTAL_BYTES_MAX};
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
-use notify::{Event, EventKind, PathsMut, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::{Event, EventKind, PathsMut, RecommendedWatcher, RecursiveMode, Watcher};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
@@ -67,6 +67,8 @@ const PATH_ANCESTORS_MAX: usize = PATH_BYTES_MAX / 2 + 2;
 
 const RECURSIVE_ADD_RETRIES: usize = 4;
 
+const EDITS_RESTART_THE_STREAM: bool = cfg!(target_os = "macos");
+
 const RELIST_ATTEMPTS_MAX: u8 = 4;
 
 const REFRESHES_MAX: usize = 16;
@@ -78,6 +80,8 @@ const STATUS_WORKERS_MAX: usize = 16;
 const STATUS_CACHE_MAX: usize = 4096;
 
 const SWEEP_REF_TTL: Duration = Duration::from_secs(5);
+
+const WATCH_AGAIN: Duration = Duration::from_secs(30);
 
 const BRANCH_REFS_MAX: usize = 3;
 
@@ -101,6 +105,7 @@ const _: () = assert!(WATCHES_MAX <= u32::MAX as usize);
 const _: () = assert!(PATH_ANCESTORS_MAX > 0);
 const _: () = assert!(RECURSIVE_ADD_RETRIES > 0);
 const _: () = assert!(RELIST_ATTEMPTS_MAX > 0);
+const _: () = assert!(WATCH_AGAIN.as_millis() > crate::GIT_STATUS_SWEEP.as_millis());
 const _: () = assert!(REFRESHES_MAX > 0);
 const _: () = assert!(STATUS_WORKERS_MIN >= 2);
 const _: () = assert!(STATUS_WORKERS_MIN <= STATUS_WORKERS_MAX);
@@ -2301,6 +2306,16 @@ pub enum FileState {
     PartlyStaged,
 }
 
+impl FileState {
+    #[must_use]
+    pub const fn is_staged(self) -> bool {
+        match self {
+            FileState::Staged | FileState::PartlyStaged => true,
+            FileState::Untracked | FileState::Unstaged => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeFile {
     pub path: String,
@@ -2327,6 +2342,22 @@ pub struct Committed {
     pub oid: GitOid,
     pub summary: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Uncommitted {
+    Rejected(String),
+    Other(String),
+}
+
+impl fmt::Display for Uncommitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Uncommitted::Rejected(why) | Uncommitted::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Uncommitted {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManualPush {
@@ -2385,79 +2416,139 @@ pub enum StageChange {
     Unstage,
 }
 
-fn parse_porcelain_z(raw: &[u8]) -> Result<Vec<WorktreeFile>, String> {
-    let mut files = Vec::new();
-    for record in raw.split(|&byte| byte == 0) {
-        if record.is_empty() {
-            continue;
-        }
-        let [index, worktree, b' ', path @ ..] = record else {
-            return Err(format!(
-                "{:?} is no status record",
-                String::from_utf8_lossy(record)
-            ));
-        };
-        if path.is_empty() {
-            return Err("a status record names no path".to_owned());
-        }
-        let state = match (index, worktree) {
-            (b'?', b'?') => FileState::Untracked,
-            (b' ', _) => FileState::Unstaged,
-            (_, b' ') => FileState::Staged,
-            _ => FileState::PartlyStaged,
-        };
-        files.push(WorktreeFile {
-            path: String::from_utf8_lossy(path).into_owned(),
-            state,
-        });
+const HEADS_WITH_NO_BRANCH: [&[u8]; 3] = [b"(detached)", b"(unknown)", b"(null)"];
+
+#[derive(Debug, PartialEq, Eq)]
+struct BranchStatus {
+    name: String,
+    upstream: Option<Divergence>,
+}
+
+fn status_records(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    raw.split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+}
+
+fn unread_record(record: &[u8]) -> String {
+    format!("{:?} is no status record", String::from_utf8_lossy(record))
+}
+
+fn parse_changed_record(record: &[u8]) -> Option<(FileState, &[u8])> {
+    let (fields_before_path, changed) = match record {
+        [b'1', b' ', changed @ ..] => (6, changed),
+        [b'u', b' ', changed @ ..] => (8, changed),
+        _ => return None,
+    };
+    let [index, worktree, b' ', rest @ ..] = changed else {
+        return None;
+    };
+    let state = match (index, worktree) {
+        (b'.', b'.') => return None,
+        (b'.', _) => FileState::Unstaged,
+        (_, b'.') => FileState::Staged,
+        _ => FileState::PartlyStaged,
+    };
+    let path = rest
+        .splitn(fields_before_path + 1, |&byte| byte == b' ')
+        .nth(fields_before_path)?;
+    Some((state, path))
+}
+
+fn parse_file_record(record: &[u8]) -> Result<WorktreeFile, String> {
+    let (state, path) = match record.strip_prefix(b"? ") {
+        Some(path) => (FileState::Untracked, path),
+        None => parse_changed_record(record).ok_or_else(|| unread_record(record))?,
+    };
+    if path.is_empty() {
+        return Err("a status record names no path".to_owned());
     }
+    Ok(WorktreeFile {
+        path: String::from_utf8_lossy(path).into_owned(),
+        state,
+    })
+}
+
+fn parse_files(raw: &[u8]) -> Result<Vec<WorktreeFile>, String> {
+    let mut files = status_records(raw)
+        .filter(|record| !record.starts_with(b"# "))
+        .map(parse_file_record)
+        .collect::<Result<Vec<_>, _>>()?;
+    let untracked = |file: &WorktreeFile| file.state == FileState::Untracked;
+    files.sort_by(|a, b| (untracked(a), &a.path).cmp(&(untracked(b), &b.path)));
     Ok(files)
 }
 
-pub fn worktree_files(dir: &Dir) -> Result<Vec<WorktreeFile>, String> {
+fn parse_divergence(ab: &[u8]) -> Option<Divergence> {
+    let (ahead, behind) = std::str::from_utf8(ab).ok()?.split_once(' ')?;
+    Some(Divergence {
+        ahead: ahead.strip_prefix('+')?.parse().ok()?,
+        behind: behind.strip_prefix('-')?.parse().ok()?,
+    })
+}
+
+fn parse_branch(raw: &[u8]) -> Result<Option<BranchStatus>, String> {
+    let header = |name: &[u8]| status_records(raw).find_map(|record| record.strip_prefix(name));
+    let head = header(b"# branch.head ")
+        .filter(|head| !head.is_empty())
+        .ok_or_else(|| "it named no branch head".to_owned())?;
+    if HEADS_WITH_NO_BRANCH.contains(&head) {
+        return Ok(None);
+    }
+    let upstream = header(b"# branch.ab ")
+        .map(|ab| parse_divergence(ab).ok_or_else(|| unread_record(ab)))
+        .transpose()?;
+    Ok(Some(BranchStatus {
+        name: String::from_utf8_lossy(head).into_owned(),
+        upstream,
+    }))
+}
+
+fn parse_branch_and_files(raw: &[u8]) -> Result<(Option<BranchStatus>, Vec<WorktreeFile>), String> {
+    Ok((parse_branch(raw)?, parse_files(raw)?))
+}
+
+fn read_status<T>(
+    dir: &Dir,
+    words: &[&'static str],
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
     let mut git = Git::at(dir, "status");
-    git.args(["--porcelain=v1", "-z", "-uall", "--no-renames"]);
+    git.args(["--porcelain=v2", "-z", "--no-renames"])
+        .args(words.iter().copied());
     let ran = git
         .run(LIMIT)
         .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
     ran.answer()
-        .and_then(|stdout| parse_porcelain_z(&stdout))
+        .and_then(|stdout| parse(&stdout))
         .map_err(|why| format!("git status in {dir}: {why}"))
 }
 
-fn upstream_divergence(dir: &Dir) -> Result<Option<Divergence>, String> {
-    let mut git = Git::at(dir, "rev-list");
-    git.args(["--left-right", "--count", "HEAD...@{upstream}"]);
-    let ran = git
-        .run(LIMIT)
-        .map_err(|error| format!("git rev-list in {dir} could not be run: {error}"))?;
-    match ran {
-        Ran::Ended { status, stdout, .. } if status.success() => {
-            let text = String::from_utf8_lossy(&stdout);
-            let counts = text
-                .trim()
-                .split_once('\t')
-                .and_then(|(ahead, behind)| Some((ahead.parse().ok()?, behind.parse().ok()?)));
-            let Some((ahead, behind)) = counts else {
-                return Err(format!(
-                    "git rev-list in {dir} said {text:?}, no two counts"
-                ));
-            };
-            Ok(Some(Divergence { ahead, behind }))
-        }
-        Ran::Ended { .. } => Ok(None),
-        Ran::Stuck => Err(format!("git rev-list in {dir}: it did not answer in time")),
-    }
+pub fn worktree_files(dir: &Dir) -> Result<Vec<WorktreeFile>, String> {
+    status_files(dir, "-unormal")
+}
+
+fn has_staged(dir: &Dir) -> Result<bool, String> {
+    let tracked = status_files(dir, "-uno")?;
+    Ok(tracked.iter().any(|file| file.state.is_staged()))
+}
+
+fn status_files(dir: &Dir, untracked: &'static str) -> Result<Vec<WorktreeFile>, String> {
+    read_status(dir, &[untracked], parse_files)
 }
 
 pub fn worktree_status(dir: &Dir) -> Result<WorktreeStatus, String> {
+    let (checked_out, files) = read_status(dir, &["--branch", "-unormal"], parse_branch_and_files)?;
+    let (branch, upstream) = match checked_out {
+        Some(BranchStatus { name, upstream }) => (Some(name), upstream),
+        None => (None, None),
+    };
     Ok(WorktreeStatus {
-        branch: branch(dir)?.map(|name| name.to_string()),
+        branch,
         base_branch: default_branch(dir, LIMIT)
             .ok()
             .map(|base| base.branch().to_owned()),
-        upstream: upstream_divergence(dir)?,
-        files: worktree_files(dir)?,
+        upstream,
+        files,
         in_progress: in_progress_operation(dir)?,
     })
 }
@@ -2495,21 +2586,31 @@ fn last_bytes(text: &str, bytes_max: usize) -> &str {
     kept
 }
 
-pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed, String> {
-    if let Some(operation) = in_progress_operation(dir)? {
-        return Err(format!(
+pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed, Uncommitted> {
+    if let Some(operation) = in_progress_operation(dir).map_err(Uncommitted::Other)? {
+        return Err(Uncommitted::Other(format!(
             "cannot commit while a git {operation} is in progress in {dir}; finish or abort it \
              first"
-        ));
+        )));
     }
     if message.trim().is_empty() {
-        return Err("commit message must not be empty".to_owned());
+        return Err(Uncommitted::Other(
+            "commit message must not be empty".to_owned(),
+        ));
     }
     if message.contains('\0') {
-        return Err("commit message must not contain NUL bytes".to_owned());
+        return Err(Uncommitted::Other(
+            "commit message must not contain NUL bytes".to_owned(),
+        ));
     }
-    let stdin = program::saying(message)
-        .map_err(|error| format!("git commit message could not be piped: {error}"))?;
+    if !amend && !has_staged(dir).map_err(Uncommitted::Other)? {
+        return Err(Uncommitted::Other(format!(
+            "nothing is staged to commit in {dir}; stage files first"
+        )));
+    }
+    let stdin = program::saying(message).map_err(|error| {
+        Uncommitted::Other(format!("git commit message could not be piped: {error}"))
+    })?;
     let mut git = Git::at(dir, "commit");
     git.saying_in_english().editing_nothing();
     if amend {
@@ -2519,7 +2620,9 @@ pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed
     let ran = git
         .named(std::iter::empty::<&str>())
         .run_alone_reading(PUSH_LIMIT, stdin)
-        .map_err(|error| format!("git commit in {dir} could not be run: {error}"))?;
+        .map_err(|error| {
+            Uncommitted::Other(format!("git commit in {dir} could not be run: {error}"))
+        })?;
     match ran {
         Ran::Ended { status, .. } if status.success() => {}
         Ran::Ended {
@@ -2532,17 +2635,22 @@ pub fn commit_changes(dir: &Dir, message: &str, amend: bool) -> Result<Committed
                 .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
                 .find(|text| !text.is_empty())
                 .unwrap_or_else(|| format!("exited with {status}"));
-            return Err(format!(
+            return Err(Uncommitted::Rejected(format!(
                 "git commit failed: {}",
                 last_bytes(&said, COMMIT_FAILURE_BYTES_MAX)
-            ));
+            )));
         }
         Ran::Stuck => {
-            return Err(format!("git commit in {dir}: it did not answer in time"));
+            return Err(Uncommitted::Rejected(format!(
+                "git commit in {dir}: it did not answer in time"
+            )));
         }
     }
-    let oid = commit_oid(dir, "HEAD")?
-        .ok_or_else(|| format!("git commit succeeded in {dir} but HEAD has no commit"))?;
+    let oid = commit_oid(dir, "HEAD")
+        .and_then(|head| {
+            head.ok_or_else(|| format!("git commit succeeded in {dir} but HEAD has no commit"))
+        })
+        .map_err(Uncommitted::Other)?;
     let summary = message
         .trim()
         .lines()
@@ -3697,6 +3805,33 @@ fn fetch_base_oid(
     fetch_remote_branch(dir, &remote, &branch, tracking_ref.as_deref())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaughtUp {
+    Already,
+    Forward { base: GitOid },
+    OwnCommits,
+}
+
+pub fn catch_up_to_base(dir: &Dir, branch: &ShortBranch) -> Result<CaughtUp, String> {
+    let remote = push_remote(dir, branch)?;
+    let base = fetch_base_oid(dir, &remote, None)?;
+    let head = branch_commit_oid(dir, branch)?;
+    if is_ancestor(dir, base.as_str(), head.as_str())? {
+        return Ok(CaughtUp::Already);
+    }
+    if !is_ancestor(dir, head.as_str(), base.as_str())? {
+        return Ok(CaughtUp::OwnCommits);
+    }
+    fast_forward_to(dir, &base)?;
+    let updated = branch_commit_oid(dir, branch)?;
+    if updated != base {
+        return Err(format!(
+            "{branch} in {dir} is at {updated} after moving up to its base, expected {base}"
+        ));
+    }
+    Ok(CaughtUp::Forward { base })
+}
+
 fn verify_clean_branch_at(
     dir: &Dir,
     branch: &ShortBranch,
@@ -4816,6 +4951,7 @@ impl PathIndex {
 struct TreeTarget {
     heard: bool,
     dirs: Dirs,
+    dirs_unheard: bool,
     refs: Option<RefFilter>,
 }
 
@@ -5009,6 +5145,25 @@ impl Routing {
             target.heard = true;
         }
         !self.is_empty()
+    }
+
+    fn hear_restart(&mut self, caller: Option<WatchKey>) -> bool {
+        assert!(self.target_count() <= WATCHES_MAX);
+        let mut notified = false;
+        for (&id, target) in &mut self.trees {
+            target.dirs_unheard = true;
+            if caller != Some(WatchKey::Tree(id)) {
+                target.heard = true;
+                notified = true;
+            }
+        }
+        for (&id, target) in &mut self.outsides {
+            if caller != Some(WatchKey::Outside(id)) {
+                target.heard = true;
+                notified = true;
+            }
+        }
+        notified
     }
 
     fn clear(&mut self) {
@@ -5256,17 +5411,19 @@ fn handle_event(event: notify::Result<Event>, routing: &Mutex<Routing>, wake: &S
     }
 }
 
-fn make_watcher(
-    routing: &Arc<Mutex<Routing>>,
-    wake: &SyncSender<()>,
-) -> notify::Result<RecommendedWatcher> {
+type Stream = Box<dyn Watcher + Send>;
+
+type MakeStream =
+    Box<dyn Fn(&Arc<Mutex<Routing>>, &SyncSender<()>) -> notify::Result<Stream> + Send>;
+
+fn make_stream(routing: &Arc<Mutex<Routing>>, wake: &SyncSender<()>) -> notify::Result<Stream> {
     let routing = routing.clone();
     let wake = wake.clone();
     let handler = move |event: notify::Result<Event>| {
         handle_event(event, &routing, &wake);
     };
     let config = notify::Config::default().with_follow_symlinks(false);
-    RecommendedWatcher::new(handler, config)
+    Ok(Box::new(RecommendedWatcher::new(handler, config)?))
 }
 
 enum AddOutcome {
@@ -5399,7 +5556,7 @@ impl Heard {
 enum WatchEngine {
     Idle,
     Running {
-        watcher: RecommendedWatcher,
+        watcher: Stream,
         active: BTreeMap<AbsPath, RecursiveMode>,
     },
     NeedsRebuild,
@@ -5407,6 +5564,7 @@ enum WatchEngine {
 
 struct Watches {
     engine: WatchEngine,
+    make: MakeStream,
     routing: Arc<Mutex<Routing>>,
     wake: SyncSender<()>,
     next_id: u64,
@@ -5414,8 +5572,13 @@ struct Watches {
 
 impl Watches {
     fn new(wake: SyncSender<()>) -> Self {
+        Watches::made_by(Box::new(make_stream), wake)
+    }
+
+    fn made_by(make: MakeStream, wake: SyncSender<()>) -> Self {
         Watches {
             engine: WatchEngine::Idle,
+            make,
             routing: Arc::new(Mutex::new(Routing::default())),
             wake,
             next_id: 0,
@@ -5433,7 +5596,7 @@ impl Watches {
 
     fn ensure_running(&mut self) -> notify::Result<()> {
         if matches!(self.engine, WatchEngine::Idle) {
-            let watcher = make_watcher(&self.routing, &self.wake)?;
+            let watcher = (self.make)(&self.routing, &self.wake)?;
             self.engine = WatchEngine::Running {
                 watcher,
                 active: BTreeMap::new(),
@@ -5503,6 +5666,21 @@ impl Watches {
         target.dirs.take()
     }
 
+    fn take_dirs_unheard(&self, watch: &TreeWatch) -> bool {
+        let mut routing = locked(&self.routing);
+        let target = routing
+            .trees
+            .get_mut(&watch.id())
+            .expect("tree watch id must have a target");
+        mem::take(&mut target.dirs_unheard)
+    }
+
+    fn hear_restart(&self, caller: Option<WatchKey>) {
+        if locked(&self.routing).hear_restart(caller) {
+            wake_up(&self.wake);
+        }
+    }
+
     fn needs_relist(&self, watch: &TreeWatch) -> bool {
         let routing = locked(&self.routing);
         let target = routing
@@ -5543,6 +5721,7 @@ impl Watches {
                 TreeTarget {
                     heard: false,
                     dirs: Dirs::None,
+                    dirs_unheard: false,
                     refs: None,
                 },
             );
@@ -5725,7 +5904,7 @@ impl Watches {
             }
             routing.desired_paths()
         };
-        let mut watcher = make_watcher(&self.routing, &self.wake)?;
+        let mut watcher = (self.make)(&self.routing, &self.wake)?;
         let mut active = BTreeMap::new();
         let mut failed_paths = Vec::new();
         let mut reset_error = None;
@@ -5997,6 +6176,9 @@ impl Watches {
             if rescanned {
                 wake_up(&self.wake);
             }
+        }
+        if EDITS_RESTART_THE_STREAM && !needs_reset {
+            self.hear_restart(request.caller);
         }
         assert!(self.active_len() <= active_bound);
         if let Some(error) = failed {
@@ -6403,6 +6585,28 @@ struct Tree {
 }
 
 impl Tree {
+    fn has_unwatched_dir(&self) -> bool {
+        let Some(watch) = self.watching.id() else {
+            return false;
+        };
+        let watched = watch.paths();
+        if git_folders(&self.place)
+            .keys()
+            .any(|path| !watched.contains_key(path))
+        {
+            return true;
+        }
+        let Watching::Whole { tracked, .. } = &self.watching else {
+            return false;
+        };
+        tracked
+            .iter()
+            .flat_map(|dir| [dir.clone(), dir.join(".git")])
+            .filter(|dir| !watched.contains_key(dir))
+            .filter_map(|dir| resolve_tracked_path(&dir))
+            .any(|actual| !watched.contains_key(&actual))
+    }
+
     fn needs_relist(&self, watches: &Watches) -> bool {
         if self.index != stamp(self.place.own.join("index").as_path()) {
             return true;
@@ -6417,7 +6621,7 @@ impl Tree {
                 why: FoldersOnly::Unlisted(_),
                 ..
             }
-            | Watching::Sweep { .. } => false,
+            | Watching::Sweep(_) => false,
         }
     }
 }
@@ -6472,6 +6676,24 @@ impl Tracked {
     }
 }
 
+struct Unwatched {
+    why: String,
+    again: Instant,
+}
+
+impl Unwatched {
+    fn now(place: impl fmt::Display, error: &dyn fmt::Display) -> Unwatched {
+        Unwatched {
+            why: format!("{place} is read on the sweep alone: {error}"),
+            again: Instant::now() + WATCH_AGAIN,
+        }
+    }
+
+    fn is_tried_again(&self) -> bool {
+        self.again <= Instant::now()
+    }
+}
+
 enum Watching {
     Whole {
         id: TreeWatch,
@@ -6482,23 +6704,21 @@ enum Watching {
         id: TreeWatch,
         why: FoldersOnly,
     },
-    Sweep {
-        why: String,
-    },
+    Sweep(Unwatched),
 }
 
 impl Watching {
     fn id(&self) -> Option<&TreeWatch> {
         match self {
             Watching::Whole { id, .. } | Watching::Folders { id, .. } => Some(id),
-            Watching::Sweep { .. } => None,
+            Watching::Sweep(_) => None,
         }
     }
 
     fn into_id(self) -> Option<TreeWatch> {
         match self {
             Watching::Whole { id, .. } | Watching::Folders { id, .. } => Some(id),
-            Watching::Sweep { .. } => None,
+            Watching::Sweep(_) => None,
         }
     }
 
@@ -6506,7 +6726,14 @@ impl Watching {
         match self {
             Watching::Whole { .. } => None,
             Watching::Folders { why, .. } => Some(why.trouble(top)),
-            Watching::Sweep { why } => Some(why.clone()),
+            Watching::Sweep(unwatched) => Some(unwatched.why.clone()),
+        }
+    }
+
+    fn is_tried_again(&self) -> bool {
+        match self {
+            Watching::Whole { .. } | Watching::Folders { .. } => false,
+            Watching::Sweep(unwatched) => unwatched.is_tried_again(),
         }
     }
 }
@@ -6559,13 +6786,20 @@ impl Tree {
         let index = stamp(place.own.join("index").as_path());
         let reuse = match before {
             Some(tree) => {
-                let dirs = tree
+                let mut dirs = tree
                     .watching
                     .id()
                     .map_or(Dirs::None, |id| watches.take_dirs(id));
+                let dirs_unheard = tree
+                    .watching
+                    .id()
+                    .is_some_and(|id| watches.take_dirs_unheard(id));
+                if dirs_unheard && tree.has_unwatched_dir() {
+                    dirs.all();
+                }
                 let same_place = tree.place == place;
                 let same_index = tree.index == index;
-                let trigger = if same_place {
+                let trigger = if same_place && !tree.watching.is_tried_again() {
                     match (same_index, dirs) {
                         (true, Dirs::None) => {
                             return WatchedTree {
@@ -6609,7 +6843,7 @@ impl Tree {
                         note_watch_trouble(watches, troubles, synced);
                         None
                     }
-                    (Watching::Sweep { .. }, _) => None,
+                    (Watching::Sweep(_), _) => None,
                 }
             }
             None => None,
@@ -6685,25 +6919,20 @@ impl Tree {
                 aliases,
             },
             (Ok(id), Tracked::FoldersOnly(why)) => Watching::Folders { id, why },
-            (Err(error), _) => Watching::Sweep {
-                why: format!(
-                    "{} is read on the sweep alone: {error}",
-                    place.top.display()
-                ),
-            },
+            (Err(error), _) => Watching::Sweep(Unwatched::now(place.top.display(), &error)),
         };
         if let Some(trouble) = watching.trouble(&place.top) {
             troubles.say(trouble);
         }
-        assert_eq!(
-            watching.id().is_some(),
-            !matches!(watching, Watching::Sweep { .. })
-        );
+        let heard = watching.id().is_some();
+        assert_eq!(heard, !matches!(watching, Watching::Sweep(_)));
+        let (anew, needs_relist) = (heard && anew, heard && needs_relist);
+        let index = if heard { effective_index } else { index };
         WatchedTree {
             tree: Tree {
                 place,
                 stamp: place_stamp,
-                index: effective_index,
+                index,
                 watching,
             },
             anew,
@@ -6734,9 +6963,15 @@ impl Ground {
 }
 
 enum Beginning {
-    Watched { id: OutsideWatch, ground: Ground },
+    Watched {
+        id: OutsideWatch,
+        ground: Ground,
+    },
     Gone,
-    Sweep { ground: Option<Ground>, why: String },
+    Sweep {
+        ground: Option<Ground>,
+        unwatched: Unwatched,
+    },
 }
 
 impl Beginning {
@@ -6766,10 +7001,10 @@ impl Beginning {
             (
                 Beginning::Sweep {
                     ground: Some(ground),
-                    ..
+                    unwatched,
                 },
                 Ok(Some(now)),
-            ) => ground == now,
+            ) => ground == now && !unwatched.is_tried_again(),
             (Beginning::Gone, Ok(None)) => true,
             (Beginning::Watched { .. } | Beginning::Gone | Beginning::Sweep { .. }, _) => false,
         }
@@ -6778,7 +7013,7 @@ impl Beginning {
     fn trouble(&self) -> Option<&String> {
         match self {
             Beginning::Watched { .. } | Beginning::Gone => None,
-            Beginning::Sweep { why, .. } => Some(why),
+            Beginning::Sweep { unwatched, .. } => Some(&unwatched.why),
         }
     }
 }
@@ -6805,7 +7040,7 @@ impl Outside {
         };
         let sweep = |ground: Option<Ground>, error: &dyn fmt::Display| Beginning::Sweep {
             ground,
-            why: format!("{} is read on the sweep alone: {error}", dir.as_str()),
+            unwatched: Unwatched::now(dir, error),
         };
         let watching = match now {
             Ok(Some(ground)) => match watches.add_outside(&ground, went) {
@@ -6874,6 +7109,10 @@ impl Why {
             (Why::Swept, Why::Swept) => Why::Swept,
         }
     }
+}
+
+pub fn heard_late(dir: &Dir) -> String {
+    format!("{} after the sweep found it", Why::Heard.said(dir))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7147,11 +7386,12 @@ enum RefreshReply {
     Refreshed(LocalVersion),
     Untracked,
     Failed,
+    TimedOut,
 }
 
 struct Refresh {
     dir: Dir,
-    done: SyncSender<RefreshReply>,
+    done: Option<SyncSender<RefreshReply>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7182,9 +7422,26 @@ impl Refresher {
         refresher
     }
 
+    #[cfg(test)]
+    pub(crate) fn stalled() -> (Self, PendingRefreshes) {
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, requests) = Self::pair(wake);
+        (refresher, PendingRefreshes { requests, woken })
+    }
+
     #[must_use]
     pub(crate) fn refresh(&self, dir: &Dir) -> RefreshOutcome {
         self.refresh_within(dir, REFRESH_WAIT_MAX)
+    }
+
+    pub(crate) fn nudge(&self, dir: &Dir) {
+        match self.requests.try_send(Refresh {
+            dir: dir.clone(),
+            done: None,
+        }) {
+            Ok(()) | Err(TrySendError::Full(_)) => wake_up(&self.wake),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
     }
 
     fn refresh_within(&self, dir: &Dir, wait: Duration) -> RefreshOutcome {
@@ -7192,7 +7449,7 @@ impl Refresher {
         let (done, waited) = mpsc::sync_channel(1);
         match self.requests.try_send(Refresh {
             dir: dir.clone(),
-            done,
+            done: Some(done),
         }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -7208,9 +7465,28 @@ impl Refresher {
             Ok(RefreshReply::Refreshed(version)) => RefreshOutcome::Refreshed(version),
             Ok(RefreshReply::Untracked) => RefreshOutcome::Untracked,
             Ok(RefreshReply::Failed) => RefreshOutcome::Failed,
-            Err(RecvTimeoutError::Timeout) => RefreshOutcome::TimedOut,
+            Ok(RefreshReply::TimedOut) | Err(RecvTimeoutError::Timeout) => RefreshOutcome::TimedOut,
             Err(RecvTimeoutError::Disconnected) => RefreshOutcome::Disconnected,
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct PendingRefreshes {
+    requests: Receiver<Refresh>,
+    woken: Receiver<()>,
+}
+
+#[cfg(test)]
+impl PendingRefreshes {
+    pub(crate) fn recv_nudge(&self) -> Dir {
+        let request = self
+            .requests
+            .try_recv()
+            .expect("nudge request was enqueued before RPC returned");
+        assert!(request.done.is_none());
+        assert_eq!(self.woken.try_recv(), Ok(()));
+        request.dir
     }
 }
 
@@ -7797,7 +8073,7 @@ impl Drop for Pool {
 }
 
 struct Waiting {
-    request: Refresh,
+    done: SyncSender<RefreshReply>,
     plan: RefreshPlan,
     begun: Instant,
     results: BTreeMap<Dir, QueryResult>,
@@ -7885,7 +8161,7 @@ struct Follow {
     flights: BTreeMap<Target, Flight>,
     waiting: Vec<Waiting>,
     verifying: BTreeMap<Dir, VerifyState>,
-    resolving_refreshes: BTreeSet<RefreshKey>,
+    resolving_refreshes: BTreeMap<RefreshKey, Option<Instant>>,
     flown: u64,
     sweep_gen: u64,
     sweep_gen_at: Instant,
@@ -7903,7 +8179,7 @@ impl Follow {
             flights: BTreeMap::new(),
             waiting: Vec::with_capacity(REFRESHES_MAX),
             verifying: BTreeMap::new(),
-            resolving_refreshes: BTreeSet::new(),
+            resolving_refreshes: BTreeMap::new(),
             flown: 0,
             sweep_gen: 1,
             sweep_gen_at: Instant::now(),
@@ -8177,7 +8453,7 @@ impl Follow {
                     self.troubles.say(trouble.clone());
                 }
                 let mut landed_top: Option<AbsPath> = None;
-                let mut needs_relist = false;
+                let mut read_before_watched = false;
                 let mut publish_members: Vec<(Dir, Option<Why>)> =
                     Vec::with_capacity(flight.members.len());
                 for (dir, member) in flight.members {
@@ -8207,13 +8483,14 @@ impl Follow {
                         answered.ended,
                         Recheck::Apart(why.unwrap_or(Why::Heard)),
                     );
-                    needs_relist |= located.needs_relist;
+                    let armed_tree = located.anew && located.top.is_some();
+                    read_before_watched |= located.needs_relist || armed_tree;
                     if located.top.is_some() {
                         landed_top = located.top;
                     }
                     publish_members.push((dir, why));
                 }
-                if needs_relist {
+                if read_before_watched {
                     for (dir, _) in &publish_members {
                         let was = self.asked.get_mut(dir).expect("a member is asked");
                         was.rerun(Cause::Heard, answered.ended);
@@ -8280,7 +8557,10 @@ impl Follow {
                 }
             }
             PoolAnswer::RefreshResolved { key, outcome } => {
-                self.resolving_refreshes.remove(&key);
+                let nudged = self
+                    .resolving_refreshes
+                    .remove(&key)
+                    .expect("each resolved refresh was being placed");
                 let target = match outcome {
                     PlaceOutcome::In(found) => ResolvedTarget::In(found.top),
                     PlaceOutcome::Outside => ResolvedTarget::Outside,
@@ -8304,6 +8584,11 @@ impl Follow {
                     })
                     .collect();
                 let mut forced_begun: BTreeMap<Dir, Instant> = BTreeMap::new();
+                if let Some(begun) = nudged {
+                    let mut forced = BTreeSet::new();
+                    match_refresh_target(&key, &target, &tracked, &mut forced);
+                    forced_begun.extend(forced.into_iter().map(|dir| (dir, begun)));
+                }
                 for waiting in &mut self.waiting {
                     if let RefreshPlan::Resolving(pending_key) = &waiting.plan
                         && pending_key == &key
@@ -8459,12 +8744,22 @@ impl Follow {
             was.rerun(Cause::Forced, begun);
         }
         for (request, plan) in pending.drain(..).zip(plans) {
-            self.waiting.push(Waiting {
-                request,
-                plan,
-                begun,
-                results: BTreeMap::new(),
-            });
+            match (request.done, plan) {
+                (Some(done), plan) => self.waiting.push(Waiting {
+                    done,
+                    plan,
+                    begun,
+                    results: BTreeMap::new(),
+                }),
+                (None, RefreshPlan::Resolving(key)) => {
+                    let nudged = self
+                        .resolving_refreshes
+                        .get_mut(&key)
+                        .expect("a resolving nudge is being placed");
+                    *nudged = Some(begun);
+                }
+                (None, RefreshPlan::Matched(_) | RefreshPlan::Failed) => {}
+            }
         }
         assert!(pending.is_empty());
         assert!(self.waiting.len() <= REFRESHES_MAX);
@@ -8482,11 +8777,11 @@ impl Follow {
             let reply = if waiting.answered() {
                 refresh_reply(&waiting.plan, &waiting.results)
             } else {
-                RefreshReply::Failed
+                RefreshReply::TimedOut
             };
             assert!(
                 matches!(
-                    waiting.request.done.try_send(reply),
+                    waiting.done.try_send(reply),
                     Ok(()) | Err(TrySendError::Disconnected(_))
                 ),
                 "each refresh acknowledges its waiter once"
@@ -8722,9 +9017,9 @@ impl Follow {
             }
             let cached = match self.resolve_cached_refresh_key(key) {
                 Some(target) => Some(target),
-                None if self.resolving_refreshes.contains(key) => None,
+                None if self.resolving_refreshes.contains_key(key) => None,
                 None if self.resolving_refreshes.len() < REFRESHES_MAX => {
-                    self.resolving_refreshes.insert(key.clone());
+                    self.resolving_refreshes.insert(key.clone(), None);
                     self.pool.submit_refresh_resolve(key.clone());
                     None
                 }
@@ -8909,12 +9204,15 @@ mod tests {
     use std::mem;
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, SystemTime};
 
     use lune_domain::projects::Dir;
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind, RenameMode};
-    use notify::{ErrorKind, Event, EventKind, PathsMut, RecursiveMode};
+    use notify::{
+        ErrorKind, Event, EventKind, PathsMut, RecommendedWatcher, RecursiveMode, Watcher,
+    };
 
     use super::{
         AbsPath, AddOutcome, BARE_UNREAD, Changed, Common, DIR_EVENTS_MAX, DefaultBranch,
@@ -8946,6 +9244,21 @@ mod tests {
         push_branch_force_with_lease(dir, &branch, expected_head)
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    fn refresh(refresher: &super::Refresher, dir: &Dir) -> super::RefreshOutcome {
+        let what = format!("{dir} is read again");
+        lune_waits::eventually(&what, || {
+            let outcome = refresher.refresh(dir);
+            (outcome != super::RefreshOutcome::TimedOut).then_some(outcome)
+        })
+    }
+
+    fn refreshed(refresher: &super::Refresher, dir: &Dir) -> super::LocalVersion {
+        match refresh(refresher, dir) {
+            super::RefreshOutcome::Refreshed(version) => version,
+            outcome => panic!("refresh failed for {dir}: {outcome:?}"),
+        }
     }
 
     fn git(dir: &Path, args: &[&str]) -> bool {
@@ -9665,11 +9978,10 @@ mod tests {
     fn a_commit_with_no_new_folder_keeps_the_tree_watch_and_a_new_folder_updates_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = AbsPath::canonical(dir.path()).unwrap();
-        let src = root.join("src");
-        fs::create_dir(src.as_path()).unwrap();
         assert!(git(root.as_path(), &["init", "-q", "-b", "main"]));
-        fs::write(src.join("lib.rs").as_path(), "start\n").unwrap();
-        assert!(git(root.as_path(), &["add", "src/lib.rs"]));
+        let told = AbsPath::canonical(&crate::watch::told_folder(root.as_path())).unwrap();
+        fs::write(told.join("lib.rs").as_path(), "start\n").unwrap();
+        assert!(git(root.as_path(), &["add", "told/lib.rs"]));
         assert!(git(root.as_path(), &["commit", "-q", "-m", "start"]));
 
         let (wake, _woken) = mpsc::sync_channel(1);
@@ -9696,10 +10008,10 @@ mod tests {
             panic!("expected whole tree watch");
         };
         let id = id.id();
-        assert!(watches.active().unwrap().contains_key(src.as_path()));
+        assert!(watches.active().unwrap().contains_key(told.as_path()));
 
-        fs::write(src.join("lib.rs").as_path(), "edited\n").unwrap();
-        assert!(git(root.as_path(), &["add", "src/lib.rs"]));
+        fs::write(told.join("lib.rs").as_path(), "edited\n").unwrap();
+        assert!(git(root.as_path(), &["add", "told/lib.rs"]));
         assert!(git(root.as_path(), &["commit", "-q", "-m", "edit"]));
         assert_ne!(stamp(tree.place.own.join("index").as_path()), tree.index);
         let next = place(at).unwrap_in();
@@ -9764,7 +10076,7 @@ mod tests {
         assert!(!needs_relist);
         assert_eq!(tree.watching.id().map(TreeWatch::id), Some(id));
         assert!(!watches.active().unwrap().contains_key(extra.as_path()));
-        assert!(watches.active().unwrap().contains_key(src.as_path()));
+        assert!(watches.active().unwrap().contains_key(told.as_path()));
 
         watches
             .remove_tree(tree.watching.into_id().unwrap())
@@ -9775,6 +10087,113 @@ mod tests {
         assert!(routing.outsides.is_empty());
         assert!(routing.direct.is_empty());
         assert!(routing.recursive.is_empty());
+    }
+
+    #[test]
+    fn a_change_in_one_tree_is_heard_while_the_watch_on_another_changes() {
+        const CHANGES: u32 = 60;
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (still, moving, extra) = (root.join("still"), root.join("moving"), root.join("extra"));
+        for path in [&still, &moving, &extra] {
+            fs::create_dir(path.as_path()).unwrap();
+        }
+        let folders = |paths: &[&AbsPath]| -> BTreeMap<AbsPath, RecursiveMode> {
+            paths
+                .iter()
+                .map(|&path| (path.clone(), RecursiveMode::NonRecursive))
+                .collect()
+        };
+        let (wake, woken) = mpsc::sync_channel(1);
+        let mut watches = Watches::new(wake);
+        let mut moving_watch = watches.add_tree(folders(&[&moving])).unwrap();
+        let still_watch = watches.add_tree(folders(&[&still])).unwrap();
+        for change in 0..CHANGES {
+            clear_heard(&watches, &woken);
+            fs::write(still.join("file").as_path(), change.to_string()).unwrap();
+            let paths = if change % 2 == 0 {
+                folders(&[&moving, &extra])
+            } else {
+                folders(&[&moving])
+            };
+            moving_watch = watches
+                .update_tree(moving_watch, paths, &BTreeSet::new())
+                .unwrap();
+            if cfg!(target_os = "macos") {
+                assert!(
+                    watches.take_heard().contains_tree(&still_watch),
+                    "change {change} was made before the stream restarted, which may have lost it"
+                );
+            } else {
+                wait_heard_tree(
+                    &format!("change {change} is heard"),
+                    &watches,
+                    &woken,
+                    &still_watch,
+                );
+            }
+        }
+        watches.remove_tree(moving_watch).unwrap();
+        watches.remove_tree(still_watch).unwrap();
+    }
+
+    #[test]
+    fn a_folder_made_unheard_is_watched_and_a_tree_with_none_keeps_its_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (beside, own) = (root.join("beside"), root.join("own"));
+        assert!(git(root.as_path(), &["init", "-q", "-b", "main"]));
+        for folder in [&beside, &own] {
+            fs::create_dir(folder.as_path()).unwrap();
+            fs::write(folder.join("lib.rs").as_path(), "start\n").unwrap();
+        }
+        assert!(git(root.as_path(), &["add", "beside/lib.rs", "own/lib.rs"]));
+        assert!(git(root.as_path(), &["commit", "-q", "-m", "start"]));
+        for folder in [&beside, &own] {
+            fs::remove_dir_all(folder.as_path()).unwrap();
+        }
+
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut watches = Watches::new(wake);
+        let deaf = |_: notify::Result<Event>| {};
+        watches.engine = super::WatchEngine::Running {
+            watcher: Box::new(RecommendedWatcher::new(deaf, notify::Config::default()).unwrap()),
+            active: BTreeMap::new(),
+        };
+        let mut troubles = Troubles::default();
+        let at = root.to_str().unwrap();
+        let mut watch_again = |tree: Option<Tree>, watches: &mut Watches| {
+            let place = place(at).unwrap_in();
+            let (stamp, listing) = (place.stamp(), super::Listing::of(&place));
+            Tree::watch(tree, place, stamp, Some(listing), watches, &mut troubles)
+        };
+        let mut tree = watch_again(None, &mut watches).tree;
+        let id = tree.watching.id().unwrap().id();
+        let restarts = [
+            (&beside, WatchKey::Tree(TreeId(u64::MAX))),
+            (&own, WatchKey::Tree(id)),
+        ];
+        for (folder, caller) in restarts {
+            let restart = |watches: &Watches| {
+                locked(&watches.routing).hear_restart(Some(caller));
+            };
+            assert!(!watches.active().unwrap().contains_key(folder.as_path()));
+
+            fs::create_dir(folder.as_path()).unwrap();
+            restart(&watches);
+            let armed = watch_again(Some(tree), &mut watches);
+            assert!(armed.anew, "{caller:?} restarted the stream");
+            assert!(watches.active().unwrap().contains_key(folder.as_path()));
+
+            restart(&watches);
+            let kept = watch_again(Some(armed.tree), &mut watches);
+            assert!(!kept.anew, "{caller:?} restarted the stream");
+            assert_eq!(kept.tree.watching.id().map(TreeWatch::id), Some(id));
+            tree = kept.tree;
+        }
+        watches
+            .remove_tree(tree.watching.into_id().unwrap())
+            .unwrap();
     }
 
     #[test]
@@ -10052,6 +10471,7 @@ mod tests {
             TreeTarget {
                 heard: false,
                 dirs: Dirs::None,
+                dirs_unheard: false,
                 refs: None,
             },
         );
@@ -11795,6 +12215,59 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_with_no_commits_of_its_own_moves_up_to_the_base_and_one_with_some_stays() {
+        use super::{CaughtUp, catch_up_to_base};
+
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let (bare, work, other) = (root.join("origin.git"), root.join("work"), root.join("o"));
+        fs::create_dir(&bare).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
+        let feat = ShortBranch::parse("feat").unwrap();
+        let committed = |dir: &Path, said: &str| {
+            fs::write(dir.join("README"), said).unwrap();
+            scratch(dir, &["add", "README"]).unwrap();
+            scratch(dir, &["commit", "-q", "-m", said]).unwrap();
+        };
+        committed(&work, "one");
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&work, &["remote", "set-head", "origin", "-a"]).unwrap();
+        scratch(&root, &["clone", "-q", bare_str, other.to_str().unwrap()]).unwrap();
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        assert_eq!(catch_up_to_base(work_dir, &feat), Ok(CaughtUp::Already));
+
+        committed(&other, "two");
+        scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+        let landed = head_oid(&Dir::parse(other.to_str().unwrap()).unwrap()).unwrap();
+        fs::write(work.join("README"), "unsaved").unwrap();
+        let kept = catch_up_to_base(work_dir, &feat).unwrap_err();
+        assert!(kept.contains("Your local changes"), "{kept}");
+        assert_eq!(fs::read_to_string(work.join("README")).unwrap(), "unsaved");
+        scratch(&work, &["checkout", "-q", "README"]).unwrap();
+        assert_eq!(
+            catch_up_to_base(work_dir, &feat),
+            Ok(CaughtUp::Forward {
+                base: landed.clone()
+            })
+        );
+        assert_eq!(head_oid(work_dir).unwrap(), landed);
+        assert_eq!(fs::read_to_string(work.join("README")).unwrap(), "two");
+
+        fs::write(work.join("own"), "own").unwrap();
+        scratch(&work, &["add", "own"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "own"]).unwrap();
+        let own = head_oid(work_dir).unwrap();
+        assert_eq!(catch_up_to_base(work_dir, &feat), Ok(CaughtUp::Already));
+        committed(&other, "three");
+        scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+        assert_eq!(catch_up_to_base(work_dir, &feat), Ok(CaughtUp::OwnCommits));
+        assert_eq!(head_oid(work_dir).unwrap(), own);
+    }
+
+    #[test]
     fn reconcile_remote_head_fast_forwards_adopts_same_tree_and_rejects_divergence() {
         use lune_domain::flows::GitOid;
 
@@ -12062,10 +12535,7 @@ mod tests {
 
         fs::create_dir(later_sub.as_path()).unwrap();
         let sub_dir = Dir::parse(sub.to_str().unwrap()).unwrap();
-        let outcome = refresher.refresh(&sub_dir);
-        let super::RefreshOutcome::Refreshed(version) = outcome else {
-            panic!("refresh must return Refreshed with local version, got {outcome:?}");
-        };
+        let version = refreshed(&refresher, &sub_dir);
         assert_eq!(
             version,
             crate::core::ask(&core, crate::core::Command::HostLocal)
@@ -12103,13 +12573,7 @@ mod tests {
         let symlink = root.join("sub-link");
         std::os::unix::fs::symlink(sub.as_path(), symlink.as_path()).unwrap();
         let symlink_dir = Dir::parse(symlink.to_str().unwrap()).unwrap();
-        assert!(
-            matches!(
-                refresher.refresh(&symlink_dir),
-                super::RefreshOutcome::Refreshed(_)
-            ),
-            "refresh accepts valid symlinked directories"
-        );
+        refreshed(&refresher, &symlink_dir);
         assert_eq!(
             branch_of(&core, &repo_dir).as_deref(),
             Some("fix"),
@@ -12118,7 +12582,7 @@ mod tests {
 
         let untracked_dir = Dir::parse(untracked.to_str().unwrap()).unwrap();
         assert_eq!(
-            refresher.refresh(&untracked_dir),
+            refresh(&refresher, &untracked_dir),
             super::RefreshOutcome::Untracked,
             "untracked directory reports Untracked rather than Refreshed"
         );
@@ -12126,7 +12590,7 @@ mod tests {
 
         let missing_dir = Dir::parse(root.join("missing").to_str().unwrap()).unwrap();
         assert_eq!(
-            refresher.refresh(&missing_dir),
+            refresh(&refresher, &missing_dir),
             super::RefreshOutcome::Untracked,
             "nonexistent untracked path reports Untracked"
         );
@@ -12184,7 +12648,7 @@ mod tests {
         fs::write(repo.join(".git/index").as_path(), b"corrupt").unwrap();
         let dir_req = Dir::parse(repo.to_str().unwrap()).unwrap();
         assert_eq!(
-            refresher.refresh(&dir_req),
+            refresh(&refresher, &dir_req),
             super::RefreshOutcome::Failed,
             "failed git status reports Failed instead of Refreshed"
         );
@@ -12203,7 +12667,10 @@ mod tests {
         let (done, _waited) = mpsc::sync_channel(1);
         refresher
             .requests
-            .try_send(super::Refresh { dir, done })
+            .try_send(super::Refresh {
+                dir,
+                done: Some(done),
+            })
             .unwrap();
         super::wake_up(&wake);
         assert_eq!(handle.join().unwrap(), 1);
@@ -12244,7 +12711,7 @@ mod tests {
                 .requests
                 .try_send(super::Refresh {
                     dir: dir.clone(),
-                    done,
+                    done: Some(done),
                 })
                 .unwrap();
             held.push(waiter);
@@ -12265,6 +12732,151 @@ mod tests {
             "unacknowledged refresh reports TimedOut"
         );
         assert_eq!(woken.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn refresher_nudge_returns_immediately_when_full_or_disconnected() {
+        let dir = Dir::parse("/tmp/lune-nudge-test").unwrap();
+
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, requests) = super::Refresher::pair(wake);
+        drop(requests);
+        refresher.nudge(&dir);
+        assert_eq!(woken.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, requests) = super::Refresher::pair(wake);
+        refresher.nudge(&dir);
+        let queued = lune_waits::heard("nudge enqueues refresh request", &requests);
+        assert_eq!(queued.dir, dir);
+        assert!(queued.done.is_none());
+        assert_eq!(woken.try_recv(), Ok(()));
+
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (refresher, _requests) = super::Refresher::pair(wake);
+        for _ in 0..super::REFRESHES_MAX {
+            refresher
+                .requests
+                .try_send(super::Refresh {
+                    dir: dir.clone(),
+                    done: None,
+                })
+                .unwrap();
+        }
+        refresher.nudge(&dir);
+        assert_eq!(woken.try_recv(), Ok(()));
+    }
+
+    fn nudged(follow: &mut super::Follow, dirs: &super::FollowDirs, dir: &Dir) {
+        let mut pending = vec![super::Refresh {
+            dir: dir.clone(),
+            done: None,
+        }];
+        follow.wait_for(dirs, &mut pending);
+        assert!(pending.is_empty());
+        assert!(follow.waiting.is_empty(), "nothing waits on a nudge");
+    }
+
+    fn land_until_quiet(
+        follow: &mut super::Follow,
+        core: &mpsc::SyncSender<crate::core::Command>,
+        quiet: &mpsc::Receiver<()>,
+    ) {
+        lune_waits::eventually("no git status is due before the next sweep", || {
+            assert!(follow.land(core));
+            let blocked = follow.dispatch(quiet, Duration::from_hours(1)).unwrap();
+            (blocked.is_empty() && follow.flights.is_empty()).then_some(())
+        });
+    }
+
+    #[test]
+    fn a_nudge_while_a_status_is_in_flight_reads_the_worktree_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = AbsPath::canonical(dir.path()).unwrap();
+        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(
+            repo.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"]
+        ));
+        let core = core_following(&[&repo]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        follow.forget_stale(&dirs);
+        land_until_quiet(&mut follow, &core, &quiet);
+        assert_eq!(branch_in(&core, &repo).as_deref(), Some("main"));
+
+        nudged(&mut follow, &dirs, &repo_dir);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(follow.flights.len(), 1, "a nudge reads before the sweep");
+        let first = follow.asked[&repo_dir].flight.clone().unwrap();
+        let landing = lune_waits::Patience::begun().heard("first status", &follow.pool.answers);
+
+        assert!(git(repo.as_path(), &["switch", "-q", "-c", "next"]));
+        nudged(&mut follow, &dirs, &repo_dir);
+        assert!(follow.land_answer(landing, &core));
+        land_all(&mut follow, &core);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        let second = follow.asked[&repo_dir].flight.clone().unwrap();
+        assert_ne!(first, second);
+        land_all(&mut follow, &core);
+        assert_eq!(branch_in(&core, &repo).as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_nudge_still_being_placed_reads_its_worktree_however_late_it_is_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = AbsPath::canonical(dir.path()).unwrap();
+        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(
+            repo.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"]
+        ));
+        let core = core_following(&[&repo]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        follow.forget_stale(&dirs);
+        land_until_quiet(&mut follow, &core, &quiet);
+        assert_eq!(follow.asked[&repo_dir].next, super::Next::Swept);
+
+        follow.trees.get_mut(&repo).unwrap().stamp = None;
+        nudged(&mut follow, &dirs, &repo_dir);
+        let key = super::RefreshKey::of(&repo_dir);
+        let begun = follow.resolving_refreshes[&key].expect("the nudge is being placed");
+        assert_eq!(follow.asked[&repo_dir].next, super::Next::Swept);
+        let sweep = Duration::from_hours(1);
+        assert!(
+            follow.rest(sweep, &BTreeSet::new()) > super::REFRESH_WAIT_MAX,
+            "a nudge has no deadline to be dropped at"
+        );
+        follow.answer_waiting();
+
+        lune_waits::eventually("the nudge is placed", || {
+            assert!(follow.land(&core));
+            follow.resolving_refreshes.is_empty().then_some(())
+        });
+        assert_eq!(
+            follow.asked[&repo_dir].next,
+            super::Next::After {
+                cause: super::Cause::Forced,
+                since: begun,
+            }
+        );
     }
 
     #[test]
@@ -12292,7 +12904,7 @@ mod tests {
         fs::write(invalid_gitfile.join(".git").as_path(), "not a gitdir\n").unwrap();
 
         assert!(matches!(
-            super::place_within(repo.as_path(), super::REFRESH_WAIT_MAX),
+            super::place_within(repo.as_path(), super::LIMIT),
             super::PlaceOutcome::In(_)
         ));
         for outside in [
@@ -12303,16 +12915,14 @@ mod tests {
             bare.as_path(),
         ] {
             assert!(
-                super::place_within(outside, super::REFRESH_WAIT_MAX)
-                    == super::PlaceOutcome::Outside,
+                super::place_within(outside, super::LIMIT) == super::PlaceOutcome::Outside,
                 "{} should classify as Outside",
                 outside.display()
             );
         }
         for broken in [broken_gitfile.as_path(), invalid_gitfile.as_path()] {
             assert!(
-                super::place_within(broken, super::REFRESH_WAIT_MAX)
-                    == super::PlaceOutcome::Unanswered,
+                super::place_within(broken, super::LIMIT) == super::PlaceOutcome::Unanswered,
                 "{} should classify as Unanswered",
                 broken.display()
             );
@@ -12383,7 +12993,7 @@ mod tests {
         let (done, _waited) = mpsc::sync_channel(1);
         let mut pending = vec![super::Refresh {
             dir: Dir::parse(repo.to_str().unwrap()).unwrap(),
-            done,
+            done: Some(done),
         }];
 
         follow.wait_for(&dirs, &mut pending);
@@ -12459,6 +13069,194 @@ mod tests {
         });
     }
 
+    struct RefusedWhileFull {
+        native: super::Stream,
+        full: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+    }
+
+    impl RefusedWhileFull {
+        fn made_while(full: &Arc<AtomicBool>) -> super::MakeStream {
+            let full = full.clone();
+            Box::new(move |routing, wake| {
+                let started = Arc::new(AtomicBool::new(false));
+                let (routing, wake, hearing) = (routing.clone(), wake.clone(), started.clone());
+                let native = notify::recommended_watcher(move |event| {
+                    if hearing.load(Ordering::SeqCst) {
+                        super::handle_event(event, &routing, &wake);
+                    }
+                })?;
+                Ok(Box::new(RefusedWhileFull {
+                    native: Box::new(native),
+                    full: full.clone(),
+                    started,
+                }))
+            })
+        }
+    }
+
+    impl Watcher for RefusedWhileFull {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!("made by what says when the system is full")
+        }
+
+        fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+            unreachable!("paths are watched a batch at a time")
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            unreachable!("paths are let go a batch at a time")
+        }
+
+        fn paths_mut<'me>(&'me mut self) -> Box<dyn notify::PathsMut + 'me> {
+            Box::new(RefusedEdits {
+                native: self.native.paths_mut(),
+                full: &self.full,
+                started: &self.started,
+            })
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    struct RefusedEdits<'a> {
+        native: Box<dyn notify::PathsMut + 'a>,
+        full: &'a AtomicBool,
+        started: &'a AtomicBool,
+    }
+
+    impl notify::PathsMut for RefusedEdits<'_> {
+        fn add(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            self.native.add(path, mode)
+        }
+
+        fn remove(&mut self, path: &Path) -> notify::Result<()> {
+            self.native.remove(path)
+        }
+
+        fn commit(self: Box<Self>) -> notify::Result<()> {
+            let full = self.full.load(Ordering::SeqCst);
+            self.started.store(!full, Ordering::SeqCst);
+            if full {
+                return Err(notify::Error::generic("unable to start FSEvent stream"));
+            }
+            self.native.commit()
+        }
+    }
+
+    #[test]
+    fn worktrees_the_system_refuses_to_watch_are_swept_until_it_has_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (one, two) = (root.join("one"), root.join("two"));
+        for repo in [&one, &two] {
+            fs::create_dir(repo.as_path()).unwrap();
+            assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+            fs::write(repo.join("lib.rs").as_path(), "start\n").unwrap();
+            assert!(git(repo.as_path(), &["add", "lib.rs"]));
+            assert!(git(repo.as_path(), &["commit", "-q", "-m", "start"]));
+        }
+        let core = core_following(&[&one, &two]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let full = Arc::new(AtomicBool::new(true));
+        let mut follow = super::Follow::new(wake.clone()).unwrap();
+        follow.watches = Watches::made_by(RefusedWhileFull::made_while(&full), wake);
+        follow.forget_stale(&dirs);
+
+        let quiet_until_swept = |follow: &mut super::Follow| {
+            lune_waits::eventually("each worktree waits for the sweep", || {
+                follow.hear();
+                assert!(follow.land(&core));
+                let hour = Duration::from_hours(1);
+                assert!(follow.dispatch(&quiet, hour).unwrap().is_empty());
+                let mut asked = follow.asked.values();
+                let swept = asked.all(|was| was.next == super::Next::Swept);
+                (swept && follow.flights.is_empty()).then_some(())
+            });
+        };
+        let sweep = |follow: &mut super::Follow| {
+            for was in follow.asked.values_mut() {
+                was.last.as_mut().unwrap().took = Duration::ZERO;
+            }
+            assert!(follow.dispatch(&quiet, Duration::ZERO).unwrap().is_empty());
+            land_all(follow, &core);
+            quiet_until_swept(follow);
+        };
+        let swept_alone = |follow: &super::Follow| {
+            follow
+                .trees
+                .values()
+                .all(|tree| matches!(tree.watching, Watching::Sweep(_)))
+        };
+        let try_again = |follow: &mut super::Follow| {
+            for tree in follow.trees.values_mut() {
+                let Watching::Sweep(unwatched) = &mut tree.watching else {
+                    panic!("{} is watched", tree.place.top.display());
+                };
+                assert!(!unwatched.is_tried_again());
+                unwatched.again = std::time::Instant::now();
+            }
+            sweep(follow);
+        };
+        let watched = |follow: &super::Follow| {
+            follow
+                .trees
+                .values()
+                .all(|tree| matches!(tree.watching, Watching::Whole { .. }))
+        };
+        let switch = |repo: &AbsPath, branch: &str| {
+            assert!(git(repo.as_path(), &["switch", "-q", "-c", branch]));
+        };
+
+        quiet_until_swept(&mut follow);
+        assert_eq!(follow.trees.len(), 2);
+        assert!(swept_alone(&follow));
+        switch(&one, "unheard");
+        sweep(&mut follow);
+        assert_eq!(branch_in(&core, &one).as_deref(), Some("unheard"));
+        assert!(swept_alone(&follow));
+
+        try_again(&mut follow);
+        assert!(swept_alone(&follow));
+
+        full.store(false, Ordering::SeqCst);
+        sweep(&mut follow);
+        assert!(
+            swept_alone(&follow),
+            "a refused watch is not tried again at each sweep"
+        );
+        try_again(&mut follow);
+        assert!(watched(&follow), "a refused watch takes the room there is");
+        for (repo, branch) in [(&one, "heard-one"), (&two, "heard-two")] {
+            switch(repo, branch);
+            lune_waits::eventually("a watched worktree is read as it changes", || {
+                quiet_until_swept(&mut follow);
+                (branch_in(&core, repo).as_deref() == Some(branch)).then_some(())
+            });
+        }
+
+        full.store(true, Ordering::SeqCst);
+        let folder = one.join("src");
+        fs::create_dir(folder.as_path()).unwrap();
+        fs::write(folder.join("lib.rs").as_path(), "start\n").unwrap();
+        assert!(git(one.as_path(), &["add", "src/lib.rs"]));
+        lune_waits::eventually("a refused edit leaves no worktree deaf", || {
+            sweep(&mut follow);
+            swept_alone(&follow).then_some(())
+        });
+        switch(&two, "unheard-two");
+        sweep(&mut follow);
+        assert_eq!(branch_in(&core, &two).as_deref(), Some("unheard-two"));
+
+        full.store(false, Ordering::SeqCst);
+        try_again(&mut follow);
+        assert!(watched(&follow), "each worktree is watched again");
+    }
+
     #[test]
     fn a_waiting_refresh_wakes_the_follow_thread_by_its_deadline() {
         let (wake, _woken) = mpsc::sync_channel(1);
@@ -12470,10 +13268,7 @@ mod tests {
         let dir = Dir::parse("/tmp/lune-rest-test").unwrap();
         let (done, _replies) = mpsc::sync_channel(1);
         follow.waiting.push(super::Waiting {
-            request: super::Refresh {
-                dir: dir.clone(),
-                done,
-            },
+            done,
             plan: super::RefreshPlan::Matched(vec![dir]),
             begun: std::time::Instant::now(),
             results: BTreeMap::new(),
@@ -12869,6 +13664,63 @@ mod tests {
             Some(super::Why::Heard)
         );
         land_all(&mut follow, &core);
+    }
+
+    #[test]
+    fn a_folder_watched_only_after_its_status_was_read_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let src = root.join("src");
+        let file = src.join("lib.rs");
+        fs::create_dir(src.as_path()).unwrap();
+        fs::write(file.as_path(), "start\n").unwrap();
+        assert!(git(root.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(root.as_path(), &["add", "src/lib.rs"]));
+        assert!(git(root.as_path(), &["commit", "-q", "-m", "start"]));
+
+        let core = core_following(&[&root]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let root_dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(8);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        follow.forget_stale(&dirs);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        land_all(&mut follow, &core);
+
+        fs::remove_dir_all(src.as_path()).unwrap();
+        fs::create_dir(src.as_path()).unwrap();
+        let tree_id = follow.trees[&root].watching.id().unwrap().id();
+        lune_waits::eventually("the watch hears src made anew", || {
+            let routing = locked(&follow.watches.routing);
+            matches!(routing.trees[&tree_id].dirs, Dirs::Under(_)).then_some(())
+        });
+        follow.hear();
+        let was = follow.asked.get_mut(&root_dir).unwrap();
+        assert_eq!(was.why(), Some(super::Why::Heard));
+        was.last.as_mut().unwrap().took = Duration::ZERO;
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        let status = lune_waits::Patience::begun()
+            .heard("a status read before src is watched", &follow.pool.answers);
+        assert!(matches!(status, super::PoolAnswer::Status(_)));
+
+        fs::write(file.as_path(), "start\n").unwrap();
+        assert!(follow.land_answer(status, &core));
+        assert_eq!(
+            follow.asked[&root_dir].why(),
+            Some(super::Why::Heard),
+            "a file written in src before its watch began is not left to the sweep"
+        );
     }
 
     #[test]
@@ -13488,11 +14340,7 @@ mod tests {
 
         let mut refresh_latencies = Vec::with_capacity(20);
         for wt_dir in target_dirs.iter().take(20) {
-            let (outcome, latency) = measure_span(|| refresher.refresh(wt_dir));
-            assert!(
-                matches!(outcome, super::RefreshOutcome::Refreshed(_)),
-                "refresh failed for {wt_dir}: {outcome:?}"
-            );
+            let (_, latency) = measure_span(|| refreshed(&refresher, wt_dir));
             refresh_latencies.push(latency);
         }
         refresh_latencies.sort();
@@ -13803,5 +14651,253 @@ mod tests {
             matches!(stale, Err(super::PushRejection::Stale { .. })),
             "retried push must keep original lease and reject diverged remote: {stale:?}"
         );
+    }
+
+    fn status_file(path: &str, state: super::FileState) -> super::WorktreeFile {
+        super::WorktreeFile {
+            path: path.to_owned(),
+            state,
+        }
+    }
+
+    #[test]
+    fn a_status_reads_its_branch_and_each_file_in_path_order() {
+        use super::FileState::{PartlyStaged, Staged, Unstaged, Untracked};
+
+        let old = "1".repeat(40);
+        let new = "2".repeat(40);
+        let mut raw = Vec::new();
+        for record in [
+            format!("# branch.oid {old}"),
+            "# branch.head feat/porcelain".to_owned(),
+            "# branch.upstream origin/feat/porcelain".to_owned(),
+            "# branch.ab +3 -2".to_owned(),
+            "# stash 1".to_owned(),
+            format!("1 A. N... 000000 100644 100644 {old} {new} added.rs"),
+            format!("1 .D N... 100644 100644 000000 {old} {old} deleted.rs"),
+            format!("1 .M N... 100644 100644 100644 {old} {old} dir with spaces/caf\u{e9}.rs"),
+            format!("1 MM N... 100644 100644 100644 {old} {new} partly.rs"),
+            format!("1 M. N... 100644 100644 100644 {old} {new} staged.rs"),
+            format!("u UU N... 100644 100644 100644 100644 {old} {new} {new} a conflict.txt"),
+            "? new dir/".to_owned(),
+            "? new file.txt".to_owned(),
+        ] {
+            raw.extend_from_slice(record.as_bytes());
+            raw.push(0);
+        }
+        raw.extend_from_slice(b"? raw/\xffbytes.txt\0");
+
+        let (branch, files) = super::parse_branch_and_files(&raw).unwrap();
+        assert_eq!(
+            branch,
+            Some(super::BranchStatus {
+                name: "feat/porcelain".to_owned(),
+                upstream: Some(super::Divergence {
+                    ahead: 3,
+                    behind: 2
+                }),
+            })
+        );
+        assert_eq!(
+            files,
+            [
+                status_file("a conflict.txt", PartlyStaged),
+                status_file("added.rs", Staged),
+                status_file("deleted.rs", Unstaged),
+                status_file("dir with spaces/caf\u{e9}.rs", Unstaged),
+                status_file("partly.rs", PartlyStaged),
+                status_file("staged.rs", Staged),
+                status_file("new dir/", Untracked),
+                status_file("new file.txt", Untracked),
+                status_file("raw/\u{fffd}bytes.txt", Untracked),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_status_that_does_not_read_is_refused() {
+        for unread in [
+            "",
+            "? new\0",
+            "# branch.head \0",
+            "# branch.head main\0# branch.ab +1\0",
+            "# branch.head main\0# branch.ab +? -?\0",
+            "# branch.head main\0? \0",
+            "# branch.head main\0! ignored\0",
+            "# branch.head main\x001 .. N... 100644 100644 100644 1111 2222 a.rs\0",
+            "# branch.head main\x001 M. N... 100644 100644 100644 1111 2222 \0",
+            "# branch.head main\x001 M. N... 100644 100644 100644 1111 a.rs\0",
+            "# branch.head main\x002 R. N... 100644 100644 100644 1111 2222 R100 b.rs\0a.rs\0",
+        ] {
+            assert!(
+                super::parse_branch_and_files(unread.as_bytes()).is_err(),
+                "{unread:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_status_and_files_collapse_nested_untracked_dir_and_stage_it() {
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        scratch(&root, &["init", "-q", "-b", "main"]).unwrap();
+        let dir = Dir::parse(root.to_str().unwrap()).unwrap();
+
+        fs::write(root.join("README.md"), "init\n").unwrap();
+        scratch(&root, &["add", "README.md"]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "initial"]).unwrap();
+
+        let nested = root.join("bulk_untracked");
+        for group in 0..10 {
+            let sub = nested.join(format!("sub_{group:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for item in 0..20 {
+                fs::write(sub.join(format!("file_{item:02}.txt")), "payload\n").unwrap();
+            }
+        }
+
+        let expected = [status_file("bulk_untracked/", super::FileState::Untracked)];
+        let status = super::worktree_status(&dir).unwrap();
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.files, expected);
+        assert_eq!(super::worktree_files(&dir).unwrap(), expected);
+
+        let target = super::StageTarget::Paths(
+            super::StagePaths::parse(vec!["bulk_untracked/".to_owned()]).unwrap(),
+        );
+        super::change_stage(&dir, &target, super::StageChange::Stage).unwrap();
+
+        let staged_files = super::worktree_files(&dir).unwrap();
+        assert_eq!(staged_files.len(), 200);
+        assert!(
+            staged_files
+                .iter()
+                .all(|file| file.state == super::FileState::Staged
+                    && file.path.starts_with("bulk_untracked/"))
+        );
+    }
+
+    #[test]
+    fn worktree_status_reads_unborn_detached_and_diverged_branches() {
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        let origin = root.join("origin.git");
+        let work = root.join("work");
+        let other = root.join("other");
+        fs::create_dir(&origin).unwrap();
+        scratch(&origin, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+
+        let unborn_path = root.join("unborn");
+        fs::create_dir(&unborn_path).unwrap();
+        scratch(&unborn_path, &["init", "-q", "-b", "fresh"]).unwrap();
+        let unborn_dir = Dir::parse(unborn_path.to_str().unwrap()).unwrap();
+        let unborn_status = super::worktree_status(&unborn_dir).unwrap();
+        assert_eq!(unborn_status.branch.as_deref(), Some("fresh"));
+        assert_eq!(unborn_status.upstream, None);
+
+        let origin_str = origin.to_str().unwrap();
+        scratch(&root, &["clone", "-q", origin_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = Dir::parse(work.to_str().unwrap()).unwrap();
+        fs::write(work.join("base.txt"), "v1\n").unwrap();
+        scratch(&work, &["add", "base.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "base"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        scratch(&root, &["clone", "-q", origin_str, other.to_str().unwrap()]).unwrap();
+        fs::write(other.join("remote.txt"), "r1\n").unwrap();
+        scratch(&other, &["add", "remote.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "remote commit"]).unwrap();
+        scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+
+        fs::write(work.join("local.txt"), "l1\n").unwrap();
+        scratch(&work, &["add", "local.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "local commit"]).unwrap();
+        scratch(&work, &["fetch", "-q", "origin"]).unwrap();
+
+        let diverged = super::worktree_status(&work_dir).unwrap();
+        assert_eq!(diverged.branch.as_deref(), Some("main"));
+        assert_eq!(
+            diverged.upstream,
+            Some(super::Divergence {
+                ahead: 1,
+                behind: 1
+            })
+        );
+
+        scratch(&work, &["tag", "main"]).unwrap();
+        for away in [
+            ["checkout", "-q", "--detach", "refs/heads/main"].as_slice(),
+            &["checkout", "-q", "--detach", "tags/main"],
+            &["symbolic-ref", "HEAD", "refs/remotes/origin/main"],
+        ] {
+            scratch(&work, away).unwrap();
+            let status = super::worktree_status(&work_dir).unwrap();
+            assert_eq!((status.branch, status.upstream), (None, None), "{away:?}");
+        }
+    }
+
+    #[test]
+    fn a_status_set_to_show_stashes_lists_its_files_alone() {
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        let dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        scratch(&root, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(root.join("a"), "base\n").unwrap();
+        scratch(&root, &["add", "a"]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "base"]).unwrap();
+        fs::write(root.join("a"), "stashed\n").unwrap();
+        scratch(&root, &["stash", "-q"]).unwrap();
+        scratch(&root, &["config", "status.showStash", "true"]).unwrap();
+        fs::write(root.join("a"), "changed\n").unwrap();
+
+        let changed = [status_file("a", super::FileState::Unstaged)];
+        assert_eq!(super::worktree_files(&dir).unwrap(), changed);
+        assert_eq!(super::worktree_status(&dir).unwrap().files, changed);
+        assert!(!super::has_staged(&dir).unwrap());
+    }
+
+    #[test]
+    fn a_file_keeps_its_place_in_the_list_when_a_conflict_is_staged() {
+        use super::FileState::{PartlyStaged, Staged, Untracked};
+
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        let dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        let write_all = |names: &[&str], text: &str| {
+            for name in names {
+                fs::write(root.join(name), text).unwrap();
+            }
+        };
+        scratch(&root, &["init", "-q", "-b", "main"]).unwrap();
+        write_all(&["a", "b", "c", "d"], "base\n");
+        scratch(&root, &["add", "."]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "base"]).unwrap();
+        scratch(&root, &["checkout", "-q", "-b", "side"]).unwrap();
+        write_all(&["a", "b", "c", "d"], "side\n");
+        scratch(&root, &["commit", "-q", "-a", "-m", "side"]).unwrap();
+        scratch(&root, &["checkout", "-q", "main"]).unwrap();
+        write_all(&["b", "d"], "main\n");
+        scratch(&root, &["commit", "-q", "-a", "-m", "main"]).unwrap();
+        scratch(&root, &["merge", "-q", "side"]).unwrap_err();
+        write_all(&["0 new"], "new\n");
+
+        let listed = |b| {
+            [
+                status_file("a", Staged),
+                status_file("b", b),
+                status_file("c", Staged),
+                status_file("d", PartlyStaged),
+                status_file("0 new", Untracked),
+            ]
+        };
+        assert_eq!(
+            super::worktree_status(&dir).unwrap().files,
+            listed(PartlyStaged)
+        );
+        let target =
+            super::StageTarget::Paths(super::StagePaths::parse(vec!["b".to_owned()]).unwrap());
+        super::change_stage(&dir, &target, super::StageChange::Stage).unwrap();
+        assert_eq!(super::worktree_files(&dir).unwrap(), listed(Staged));
+        assert_eq!(super::worktree_status(&dir).unwrap().files, listed(Staged));
     }
 }

@@ -106,7 +106,7 @@ impl Opening {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn spawn_detached(opener: &mut Command) -> io::Result<Opening> {
-    opener.process_group(0).spawn().map(Opening)
+    luned::program::spawn(opener.process_group(0)).map(Opening)
 }
 
 #[cfg(not(target_os = "macos"))]

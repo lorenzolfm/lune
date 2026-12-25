@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use lune_domain::flows::GitOid;
+use lune_domain::flows::{FlowTitle, GitOid, PullNamed, PullTitle};
 use lune_domain::projects::Dir;
 use lune_protocol::github::{
     GitHubIssuePage, GitHubOwner, Issue, IssuePage, IssueState, Mergeability, NameWithOwner,
@@ -100,7 +100,7 @@ impl Found {
 const VIEWED: &str = concat!(
     "state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,",
     "headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,",
-    "closingIssuesReferences",
+    "closingIssuesReferences,title",
 );
 
 const STORED_ISSUE: &str = "lune-issue";
@@ -130,6 +130,8 @@ struct Viewed {
     review_decision: Option<GhReviewDecision>,
     #[serde(default)]
     closing_issues_references: Vec<ClosingIssue>,
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +205,7 @@ pub struct Pulled {
     pub merge_state: lune_domain::flows::MergeStateStatus,
     pub closes: Closes,
     pub statuses_pending: bool,
+    pub title: Option<FlowTitle>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +330,7 @@ pub(crate) fn parse(said: &[u8]) -> Result<Pulled, String> {
         merge_state,
         closes,
         statuses_pending,
+        title: FlowTitle::folded(&viewed.title),
     })
 }
 
@@ -1098,7 +1102,7 @@ pub(crate) fn pull_page_of_number(
     let said = client()
         .run_gh(
             Resource::GraphQl,
-            "flows::land_after",
+            "flows::dependency",
             &mut gh,
             &asked,
             LIMIT,
@@ -2018,6 +2022,33 @@ pub(crate) fn issue_state(
     issue_viewed(&said).map_err(|why| format!("{asked} said what does not read: {why}"))
 }
 
+#[derive(Deserialize)]
+struct IssueTitleViewed {
+    title: String,
+}
+
+pub(crate) fn issue_title(dir: &Dir, issue: &GitHubIssuePage) -> Result<FlowTitle, String> {
+    let asked = format!("gh issue view {}", issue.url());
+    let mut gh = Command::new("gh");
+    git::local(
+        gh.args(["issue", "view", issue.url(), "--json", "title"])
+            .current_dir(dir),
+    );
+    let said = client()
+        .run_gh(
+            Resource::GraphQl,
+            "github::issue_title",
+            &mut gh,
+            &asked,
+            LIMIT,
+        )
+        .map_err(|error| error.to_string())?;
+    let viewed: IssueTitleViewed = serde_json::from_slice(&said)
+        .map_err(|why| format!("{asked} said what does not read: {why}"))?;
+    FlowTitle::folded(&viewed.title)
+        .ok_or_else(|| format!("{asked} said a title that shows nothing"))
+}
+
 fn closes_wanted(said: &Result<Answer, String>) -> Option<Closes> {
     match said {
         Ok(Answer::Stayed(pulled) | Answer::Partly { own: pulled, .. }) => {
@@ -2154,6 +2185,7 @@ impl Said {
 struct PullRequestAt {
     pull_request: PullRequest,
     head: GitOid,
+    title: Option<FlowTitle>,
 }
 
 impl PullRequestAt {
@@ -2161,6 +2193,7 @@ impl PullRequestAt {
         PullRequestAt {
             pull_request: pulled.pull_request,
             head: pulled.head,
+            title: pulled.title,
         }
     }
 }
@@ -2187,6 +2220,14 @@ impl Asked {
         Some(PullRequest {
             stale: self.failed > 0,
             ..found
+        })
+    }
+
+    fn named(&self) -> Option<PullNamed> {
+        let found = self.said.as_ref()?.found.as_ref()?;
+        Some(PullNamed {
+            title: PullTitle::new(found.pull_request.page.clone(), found.title.clone()?),
+            open: found.pull_request.is_open(),
         })
     }
 
@@ -2662,6 +2703,9 @@ pub fn follow(
                     .as_ref()
                     .map_or_else(Vec::new, flows::Wake::watched_pulls);
                 streams.want(&streamed(on, &asked, &extra_watched, &flow_watched), now);
+                if let Some(flows) = &flow_wake {
+                    flows.name_pulls(pulls_named(on, &asked));
+                }
                 if !tell(&core, on, &asked, &issues) {
                     return;
                 }
@@ -3293,6 +3337,20 @@ impl Locations {
     }
 }
 
+fn pulls_named(
+    on: &BTreeMap<Branch, Vec<Dir>>,
+    asked: &HashMap<Branch, Ask>,
+) -> BTreeMap<Dir, PullNamed> {
+    let mut named = BTreeMap::new();
+    for (branch, dirs) in on {
+        let asked = asked.get(branch).and_then(Ask::asked);
+        if let Some(pull) = asked.and_then(Asked::named) {
+            named.extend(dirs.iter().map(|dir| (dir.clone(), pull.clone())));
+        }
+    }
+    named
+}
+
 fn tell(
     core: &SyncSender<core::Command>,
     on: &BTreeMap<Branch, Vec<Dir>>,
@@ -3514,6 +3572,7 @@ mod tests {
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
             closes: Closes::default(),
             statuses_pending: false,
+            title: None,
         }
     }
 
@@ -4015,6 +4074,55 @@ mod tests {
                 super::parse_default_branch(&repo, json(bad).as_bytes()).is_err(),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_pull_request_names_every_folder_on_its_branch() {
+        let viewed = |state: &str, title: &str| {
+            let said = format!(
+                r#"{{"isDraft":false,"state":"{state}","baseRefName":"main","headRefName":"fix",
+                "headRefOid":"abcabcabcabcabcabcabcabcabcabcabcabcabca","author":null,
+                "headRepository":null,"headRepositoryOwner":null{title},
+                "url":"https://github.com/o/r/pull/7"}}"#
+            );
+            parse(said.as_bytes()).unwrap()
+        };
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
+        let common = OsDir::parse("/r/.bare").unwrap();
+        let branch = (common, said::Said::new("fix".to_owned()).unwrap());
+        let dirs = ["/r/one", "/r/two"].map(|dir| Dir::parse(dir).unwrap());
+        let on = BTreeMap::from([(branch.clone(), dirs.to_vec())]);
+        let named = |pulled: Option<Pulled>| {
+            let asked = answered(None, Ok(Answer::Stayed(pulled)), rests);
+            super::pulls_named(
+                &on,
+                &std::collections::HashMap::from([(branch.clone(), super::Ask::Resting(asked))]),
+            )
+        };
+
+        let open = named(Some(viewed("OPEN", r#","title":" Lead with\nthe work ""#)));
+        assert_eq!(open.keys().cloned().collect::<Vec<_>>(), dirs);
+        for pull in open.values() {
+            assert_eq!(pull.title.title().as_str(), "Lead with the work");
+            assert!(pull.open);
+        }
+        let merged = named(Some(viewed("MERGED", r#","title":"Lead with the work""#)));
+        assert!(merged.values().all(|pull| !pull.open));
+        assert_eq!(merged.len(), dirs.len());
+
+        for unnamed in [
+            named(Some(viewed("OPEN", ""))),
+            named(Some(viewed("OPEN", r#","title":" ""#))),
+            named(None),
+            super::pulls_named(&on, &std::collections::HashMap::new()),
+        ] {
+            assert_eq!(unnamed, BTreeMap::new());
         }
     }
 
@@ -5422,6 +5530,7 @@ mod tests {
             merge_state: lune_domain::flows::MergeStateStatus::Clean,
             closes: Closes::default(),
             statuses_pending: false,
+            title: None,
         }
     }
 

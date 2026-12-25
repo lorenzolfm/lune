@@ -1,14 +1,16 @@
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::FlowStatus;
+use lune_domain::flows::{DependencySummary, FlowStatus, FlowTitle};
 use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
+use lune_domain::review_watch::{CycleStepReady, WatchedReviewRowState};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
 use lune_domain::rows::OrchestratorTerminal;
 use lune_protocol::agent_status::AgentStatus;
@@ -36,6 +38,8 @@ pub const DONE_FOR: Duration = Duration::from_hours(24);
 
 pub const ENTRIES_MAX: usize = 1024;
 pub const CLEAR_LEFT_ORDERS: char = 'P';
+pub const HIDE_REVIEW: char = 'h';
+pub const TOGGLE_HIDDEN_REVIEWS: char = 'H';
 
 const NAME_INDENT: usize = 1;
 
@@ -410,17 +414,69 @@ pub trait Entry {
     const LIMIT: usize = ENTRIES_MAX;
 
     type Key: Clone + PartialEq + fmt::Debug;
-    type Group: Copy + PartialEq + fmt::Debug;
+    type Group: Clone + PartialEq + fmt::Debug;
 
     fn key(&self) -> Self::Key;
 
     fn group(&self) -> Self::Group;
 
-    fn heading(group: Self::Group) -> Option<&'static str>;
+    fn heading(group: &Self::Group) -> Option<String>;
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>>;
 
     fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)>;
+
+    fn relation_to(&self, _lit: &Self) -> Option<Relation> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    AwaitedBy,
+    WaitsOn,
+}
+
+impl Relation {
+    pub const AWAITED_BY: &'static str = "↑";
+    pub const WAITS_ON: &'static str = "↓";
+
+    const fn mark(self) -> &'static str {
+        match self {
+            Relation::AwaitedBy => Relation::AWAITED_BY,
+            Relation::WaitsOn => Relation::WAITS_ON,
+        }
+    }
+}
+
+fn mark_relation(lines: &mut [Line<'static>], relation: Relation) {
+    let first = lines.first_mut().expect("an entry takes a line at least");
+    let was = first.width();
+    let indent = first
+        .spans
+        .first_mut()
+        .filter(|span| *span.content == *" ".repeat(NAME_INDENT))
+        .expect("an entry with relations starts with its indent");
+    *indent = Span::styled(
+        relation.mark(),
+        Style::new()
+            .fg(moonlight::ACCENT)
+            .add_modifier(Modifier::BOLD),
+    );
+    assert_eq!(first.width(), was, "a mark takes the place of the indent");
+}
+
+fn related_lines<E: Entry>(
+    entry: &E,
+    lit: Option<&E>,
+    width: usize,
+    wall: SystemTime,
+) -> Vec<Line<'static>> {
+    let mut lines = entry.lines(width, wall);
+    if let Some(relation) = lit.and_then(|lit| entry.relation_to(lit)) {
+        mark_relation(&mut lines, relation);
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -438,7 +494,7 @@ pub struct Viewport {
 }
 
 struct HeadingSpan {
-    title: &'static str,
+    title: String,
     count: usize,
     span: Range<usize>,
 }
@@ -522,21 +578,21 @@ impl SheetGeometry {
         let mut group = None;
         for (at, entry) in entries.iter().enumerate() {
             let this = entry.group();
-            if group != Some(this)
-                && let Some(title) = E::heading(this)
+            if group.as_ref() != Some(&this)
+                && let Some(title) = E::heading(&this)
             {
                 if group.is_some() {
                     cursor += 1;
                 }
                 let count = count_of(&counts, &this);
                 let start = cursor;
-                cursor += heading(title, count, width).len();
+                cursor += heading(&title, count, width).len();
                 headings.push(HeadingSpan {
                     title,
                     count,
                     span: start..cursor,
                 });
-                group = Some(this);
+                group = Some(this.clone());
             }
             let start = cursor;
             let height = entry.lines(width, SystemTime::UNIX_EPOCH).len();
@@ -682,6 +738,7 @@ impl<E: Entry> Sheet<E> {
             "the geometry spans every listed entry"
         );
         let top = self.top;
+        let lit_entry = self.lit();
         let lit = self.lit_index().map(|at| geometry.entries[at].span.clone());
         let end = top.saturating_add(room).min(geometry.total_lines);
         let shown = top.min(end)..end;
@@ -713,7 +770,7 @@ impl<E: Entry> Sheet<E> {
             if span.start >= shown.end {
                 break;
             }
-            let rendered = entry.lines(geometry.width, wall);
+            let rendered = related_lines(entry, lit_entry, geometry.width, wall);
             fill_shown(&mut lines, &shown, span, rendered);
             sinces.extend(
                 entry
@@ -770,18 +827,18 @@ impl<E: Entry> Sheet<E> {
         let mut group = None;
         for entry in &self.entries {
             let this = entry.group();
-            if group != Some(this)
-                && let Some(title) = E::heading(this)
+            if group.as_ref() != Some(&this)
+                && let Some(title) = E::heading(&this)
             {
                 if group.is_some() {
                     lines.push(Line::default());
                 }
                 let count = count_of(&counts, &this);
-                lines.extend(heading(title, count, width));
+                lines.extend(heading(&title, count, width));
                 group = Some(this);
             }
             let start = lines.len();
-            lines.extend(entry.lines(width, wall));
+            lines.extend(related_lines(entry, self.lit(), width, wall));
             assert!(lines.len() > start, "an entry takes a line at least");
             let span = start..lines.len();
             sinces.extend(entry.age_at(span.clone()));
@@ -1119,7 +1176,7 @@ impl Entry for OrchestratorEntry {
 
     fn group(&self) {}
 
-    fn heading((): ()) -> Option<&'static str> {
+    fn heading((): &()) -> Option<String> {
         None
     }
 
@@ -1235,6 +1292,46 @@ pub enum FlowGroup {
     Done,
 }
 
+impl FlowGroup {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            FlowGroup::NeedsYou => "Needs you",
+            FlowGroup::Running => "Running",
+            FlowGroup::Landing => "Landing",
+            FlowGroup::Waiting => "Waiting",
+            FlowGroup::Queued => "Up next",
+            FlowGroup::Paused => "Paused",
+            FlowGroup::Overnight => "Overnight queue",
+            FlowGroup::Done => "Done today",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowSection {
+    group: FlowGroup,
+    order_of: Option<String>,
+}
+
+impl FlowSection {
+    fn shared(group: FlowGroup) -> FlowSection {
+        assert_ne!(group, FlowGroup::Queued, "each machine orders its own");
+        FlowSection {
+            group,
+            order_of: None,
+        }
+    }
+
+    fn title(&self) -> String {
+        let name = self.group.name();
+        match &self.order_of {
+            Some(machine) => format!("{name} on {machine}"),
+            None => name.to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowEntry {
     pub harness: Option<Harness>,
@@ -1245,6 +1342,7 @@ pub struct FlowEntry {
     pub go: Place,
     pub project: String,
     pub name: String,
+    pub title: Option<FlowTitle>,
     pub step: String,
     pub stage: String,
     pub badge: String,
@@ -1253,6 +1351,11 @@ pub struct FlowEntry {
     pub status: FlowStatus,
     pub landing: bool,
     pub since: Option<SystemTime>,
+    pub up_next: Option<NonZeroU32>,
+    pub order_of: Option<String>,
+    pub start_after: Option<DependencySummary>,
+    pub land_after: Option<DependencySummary>,
+    pub waited_on_by: usize,
 }
 
 impl FlowEntry {
@@ -1263,11 +1366,15 @@ impl FlowEntry {
 
     #[must_use]
     pub fn done_long_ago(&self, wall: SystemTime) -> bool {
-        self.group() == FlowGroup::Done
+        self.standing() == FlowGroup::Done
             && self.since.is_some_and(|since| {
                 wall.duration_since(since)
                     .is_ok_and(|done_for| done_for > DONE_FOR)
             })
+    }
+
+    fn headline(&self) -> &str {
+        self.title.as_ref().map_or(&self.name, FlowTitle::as_str)
     }
 
     fn told(&self) -> String {
@@ -1277,24 +1384,29 @@ impl FlowEntry {
             format!("{} {}{DOT}{}", self.step, self.stage, self.badge)
         }
     }
-}
 
-impl Entry for FlowEntry {
-    type Key = (Machine, WorktreeId);
-    type Group = FlowGroup;
-
-    fn key(&self) -> (Machine, WorktreeId) {
-        (self.on.clone(), self.at.worktree)
+    #[must_use]
+    pub fn waits_on(&self, other: WorktreeId) -> bool {
+        [&self.start_after, &self.land_after]
+            .into_iter()
+            .flatten()
+            .any(|after| after.worktree == Some(other))
     }
 
-    fn group(&self) -> FlowGroup {
+    #[must_use]
+    pub fn standing(&self) -> FlowGroup {
         let group = match self.status {
             FlowStatus::Paused { .. } if self.status.needs_you() => FlowGroup::NeedsYou,
             FlowStatus::Paused { .. } if self.status.waits_for_limit() => FlowGroup::Waiting,
-            FlowStatus::Paused { .. } => FlowGroup::Paused,
-            FlowStatus::WaitingInteractive | FlowStatus::Held { .. } | FlowStatus::ConfirmMerge => {
-                FlowGroup::NeedsYou
+            FlowStatus::Paused { .. }
+            | FlowStatus::Held {
+                notice_dismissed: true,
+            } => FlowGroup::Paused,
+            FlowStatus::WaitingInteractive
+            | FlowStatus::Held {
+                notice_dismissed: false,
             }
+            | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
             FlowStatus::Merged | FlowStatus::PrOpen | FlowStatus::Reviewed => FlowGroup::Done,
             FlowStatus::Queued => FlowGroup::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
@@ -1306,20 +1418,81 @@ impl Entry for FlowEntry {
         group
     }
 
-    fn heading(group: FlowGroup) -> Option<&'static str> {
-        Some(match group {
-            FlowGroup::NeedsYou => "Needs you",
-            FlowGroup::Running => "Running",
-            FlowGroup::Landing => "Landing",
-            FlowGroup::Waiting => "Waiting",
-            FlowGroup::Queued => "Queued",
-            FlowGroup::Paused => "Paused",
-            FlowGroup::Overnight => "Overnight queue",
-            FlowGroup::Done => "Done today",
-        })
+    fn told_indent(&self, name: Style) -> Line<'static> {
+        let mut indent = Line::raw(" ");
+        if let Some(harness) = self.harness {
+            indent.push_span(Span::styled(icons::harness(harness), name));
+        }
+        indent.extend(sidebar::harness_next_spans(self.harness_next));
+        let gap = DETAIL_INDENT.saturating_sub(indent.width()).max(1);
+        indent.push_span(Span::raw(" ".repeat(gap)));
+        assert!(indent.width() >= DETAIL_INDENT);
+        indent
+    }
+
+    fn waited_on_lines(&self, width: usize) -> Vec<Line<'static>> {
+        match self.waited_on_by {
+            0 => Vec::new(),
+            1 => detail_lines("1 flow waits on this", width),
+            count => detail_lines(&format!("{count} flows wait on this"), width),
+        }
+    }
+
+    fn numbered_lines(&self, number: NonZeroU32, width: usize) -> Vec<Line<'static>> {
+        assert_eq!(self.status, FlowStatus::Queued, "only a queued flow waits");
+        let hue = Style::new()
+            .fg(moonlight::hue(self.status.hue()))
+            .add_modifier(Modifier::BOLD);
+        let name = Style::new().fg(moonlight::TEXT);
+        let mute = Style::new().fg(moonlight::MUTE);
+        let mut lines = named_lines(
+            &Span::styled(format!("{number} "), hue),
+            self.headline(),
+            name,
+            width,
+        );
+        let waits = self.detail.as_deref().map(one_line);
+        let waits = waits
+            .filter(|waits| !waits.is_empty())
+            .unwrap_or_else(|| self.badge.clone());
+        let names_project = waits.contains(&self.project);
+        let mut pieces = vec![Piece::kept(waits, mute)];
+        if let Some(after) = &self.land_after {
+            pieces.push(Piece::kept(format!("lands after {}", after.target), mute));
+        }
+        if !names_project {
+            pieces.push(Piece::shed(self.project.clone(), mute));
+        }
+        lines.extend(pieced(pieces, DOT, self.told_indent(name), width));
+        lines.extend(self.waited_on_lines(width));
+        lines
+    }
+}
+
+impl Entry for FlowEntry {
+    type Key = (Machine, WorktreeId);
+    type Group = FlowSection;
+
+    fn key(&self) -> (Machine, WorktreeId) {
+        (self.on.clone(), self.at.worktree)
+    }
+
+    fn group(&self) -> FlowSection {
+        let group = self.standing();
+        FlowSection {
+            group,
+            order_of: self.order_of.clone().filter(|_| group == FlowGroup::Queued),
+        }
+    }
+
+    fn heading(group: &FlowSection) -> Option<String> {
+        Some(group.title())
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
+        if let Some(number) = self.up_next {
+            return self.numbered_lines(number, width);
+        }
         let (glyph, bold) = indicators::flow_status_glyph(self.status.kind());
         let weight = if bold && self.waits() {
             Modifier::BOLD
@@ -1332,7 +1505,7 @@ impl Entry for FlowEntry {
         let name = Style::new().fg(moonlight::TEXT);
         let mut lines = named_lines(
             &Span::styled(format!("{glyph} "), hue),
-            &self.name,
+            self.headline(),
             name,
             width,
         );
@@ -1345,23 +1518,21 @@ impl Entry for FlowEntry {
         if let Some(machine) = &self.machine {
             pieces.push(Piece::shed(machine.clone(), mute));
         }
-        let mut indent = Line::raw(" ");
-        if let Some(harness) = self.harness {
-            indent.push_span(Span::styled(icons::harness(harness), name));
+        if self.headline() != self.name {
+            pieces.push(Piece::shed(self.name.clone(), mute));
         }
-        indent.extend(sidebar::harness_next_spans(self.harness_next));
-        let gap = DETAIL_INDENT.saturating_sub(indent.width()).max(1);
-        indent.push_span(Span::raw(" ".repeat(gap)));
-        assert!(indent.width() >= DETAIL_INDENT);
-        lines.extend(pieced(pieces, DOT, indent, width));
-        let shows_detail = matches!(self.status, FlowStatus::Queued | FlowStatus::Held { .. })
-            || self.status.waits_for_limit()
+        lines.extend(pieced(pieces, DOT, self.told_indent(name), width));
+        let shows_detail = self.status.waits_for_limit()
             || matches!(
                 self.status,
-                FlowStatus::Paused {
-                    notice_dismissed: false,
-                    ..
-                }
+                FlowStatus::Queued
+                    | FlowStatus::Held {
+                        notice_dismissed: false,
+                    }
+                    | FlowStatus::Paused {
+                        notice_dismissed: false,
+                        ..
+                    }
             );
         if shows_detail
             && let Some(detail) = crate::local_time::flow_reset_detail(
@@ -1373,11 +1544,23 @@ impl Entry for FlowEntry {
         {
             lines.extend(detail_lines(&detail, width));
         }
+        lines.extend(self.waited_on_lines(width));
         lines
     }
 
     fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
-        Some((lines.start, self.since?))
+        let since = self.since.filter(|_| self.up_next.is_none())?;
+        Some((lines.start, since))
+    }
+
+    fn relation_to(&self, lit: &FlowEntry) -> Option<Relation> {
+        if self.on != lit.on || self.at.worktree == lit.at.worktree {
+            return None;
+        }
+        if lit.waits_on(self.at.worktree) {
+            return Some(Relation::AwaitedBy);
+        }
+        self.waits_on(lit.at.worktree).then_some(Relation::WaitsOn)
     }
 }
 
@@ -1585,7 +1768,7 @@ pub enum FlowItemKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowItem {
-    Flow(FlowEntry),
+    Flow(Box<FlowEntry>),
     Overnight(OvernightOrderEntry),
 }
 
@@ -1625,7 +1808,7 @@ impl FlowItem {
 
 impl Entry for FlowItem {
     type Key = FlowItemKey;
-    type Group = FlowGroup;
+    type Group = FlowSection;
 
     fn key(&self) -> FlowItemKey {
         match self {
@@ -1636,14 +1819,14 @@ impl Entry for FlowItem {
         }
     }
 
-    fn group(&self) -> FlowGroup {
+    fn group(&self) -> FlowSection {
         match self {
             FlowItem::Flow(flow) => flow.group(),
-            FlowItem::Overnight(_) => FlowGroup::Overnight,
+            FlowItem::Overnight(_) => FlowSection::shared(FlowGroup::Overnight),
         }
     }
 
-    fn heading(group: FlowGroup) -> Option<&'static str> {
+    fn heading(group: &FlowSection) -> Option<String> {
         FlowEntry::heading(group)
     }
 
@@ -1660,6 +1843,10 @@ impl Entry for FlowItem {
             FlowItem::Overnight(_) => None,
         }
     }
+
+    fn relation_to(&self, lit: &FlowItem) -> Option<Relation> {
+        self.flow()?.relation_to(lit.flow()?)
+    }
 }
 
 #[must_use]
@@ -1670,11 +1857,14 @@ pub fn sorted_flow_items(
 ) -> Vec<FlowItem> {
     let mut items: Vec<FlowItem> = sorted_flows(flows, wall)
         .into_iter()
-        .map(FlowItem::Flow)
+        .map(|flow| FlowItem::Flow(Box::new(flow)))
         .collect();
     let done_at = items
         .iter()
-        .position(|item| item.group() == FlowGroup::Done)
+        .position(|item| {
+            item.flow()
+                .is_some_and(|flow| flow.standing() == FlowGroup::Done)
+        })
         .unwrap_or(items.len());
     let overnight_items = overnight.into_iter().map(FlowItem::Overnight);
     items.splice(done_at..done_at, overnight_items);
@@ -1686,8 +1876,18 @@ pub fn sorted_flow_items(
 pub fn sorted_flows(mut flows: Vec<FlowEntry>, wall: SystemTime) -> Vec<FlowEntry> {
     flows.retain(|flow| !flow.done_long_ago(wall));
     flows.sort_by(|a, b| {
-        a.group()
-            .cmp(&b.group())
+        a.standing()
+            .cmp(&b.standing())
+            .then_with(|| match (a.standing(), a.on.cmp(&b.on)) {
+                (FlowGroup::Queued, machines) => machines,
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| match (a.up_next, b.up_next) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
             .then_with(|| match (a.since, b.since) {
                 (Some(a), Some(b)) => a.cmp(&b),
                 (Some(_), None) => std::cmp::Ordering::Less,
@@ -1701,16 +1901,105 @@ pub fn sorted_flows(mut flows: Vec<FlowEntry>, wall: SystemTime) -> Vec<FlowEntr
     flows
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewGroup {
+    NeedsPass,
+    Findings,
+    ReadyToPost,
+    Posted,
+    Acked,
+    Hidden,
+}
+
+impl ReviewGroup {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ReviewGroup::NeedsPass => "Needs another pass",
+            ReviewGroup::Findings => ReviewStage::Findings.name(),
+            ReviewGroup::ReadyToPost => ReviewStage::ReadyToPost.name(),
+            ReviewGroup::Posted => ReviewStage::Posted.name(),
+            ReviewGroup::Acked => ReviewStage::Acked.name(),
+            ReviewGroup::Hidden => "Hidden",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewWatchInfo {
+    pub state: WatchedReviewRowState,
+    pub hidden: bool,
+}
+
+impl ReviewWatchInfo {
+    #[must_use]
+    pub fn ready_step(&self) -> Option<CycleStepReady> {
+        match &self.state {
+            WatchedReviewRowState::Ready { step, .. } => Some(*step),
+            WatchedReviewRowState::Quiet
+            | WatchedReviewRowState::Debouncing
+            | WatchedReviewRowState::Running => None,
+        }
+    }
+}
+
+#[must_use]
+pub fn review_headers(
+    hidden_count: usize,
+    show_hidden: bool,
+    shortcuts: SingleKeyShortcuts,
+) -> Vec<String> {
+    if hidden_count == 0 && !show_hidden {
+        return Vec::new();
+    }
+    let toggle = match shortcuts {
+        SingleKeyShortcuts::Enabled | SingleKeyShortcuts::Alt => crate::menu::single_key_label(
+            crate::menu::Label::char(TOGGLE_HIDDEN_REVIEWS),
+            shortcuts,
+        ),
+        SingleKeyShortcuts::Disabled => {
+            crate::menu::space_keys(crate::actions::Action::ToggleHiddenReviews)
+        }
+    };
+    let line = if show_hidden {
+        if hidden_count == 0 {
+            format!("showing hidden (none) · {toggle} hide hidden")
+        } else {
+            format!("showing {hidden_count} hidden · {toggle} hide hidden")
+        }
+    } else {
+        format!("{hidden_count} hidden · {toggle} show hidden")
+    };
+    vec![line]
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewEntry {
     pub saved: Arc<SavedReview>,
     pub worktree: Option<(Machine, WorktreeId)>,
+    pub watch: Option<ReviewWatchInfo>,
 }
 
 impl ReviewEntry {
     #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.watch.as_ref().is_some_and(|watch| watch.hidden)
+    }
+
+    #[must_use]
+    pub fn ready_step(&self) -> Option<CycleStepReady> {
+        self.watch
+            .as_ref()
+            .filter(|watch| !watch.hidden)
+            .and_then(ReviewWatchInfo::ready_step)
+    }
+
+    #[must_use]
     pub fn waits(&self) -> bool {
-        self.saved.stage.needs_you()
+        if self.is_hidden() {
+            return false;
+        }
+        self.ready_step().is_some() || self.saved.stage.needs_you()
     }
 
     fn named(&self) -> String {
@@ -1721,42 +2010,102 @@ impl ReviewEntry {
 
 impl Entry for ReviewEntry {
     type Key = String;
-    type Group = ReviewStage;
+    type Group = ReviewGroup;
 
     fn key(&self) -> String {
         self.saved.pr.url().to_owned()
     }
 
-    fn group(&self) -> ReviewStage {
-        self.saved.stage
+    fn group(&self) -> ReviewGroup {
+        if self.is_hidden() {
+            return ReviewGroup::Hidden;
+        }
+        if self.ready_step().is_some() {
+            return ReviewGroup::NeedsPass;
+        }
+        match self.saved.stage {
+            ReviewStage::Findings => ReviewGroup::Findings,
+            ReviewStage::ReadyToPost => ReviewGroup::ReadyToPost,
+            ReviewStage::Posted => ReviewGroup::Posted,
+            ReviewStage::Acked => ReviewGroup::Acked,
+        }
     }
 
-    fn heading(group: ReviewStage) -> Option<&'static str> {
-        Some(group.name())
+    fn heading(group: &ReviewGroup) -> Option<String> {
+        Some(group.name().to_owned())
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
-        let (glyph, hue) = match self.saved.stage {
-            ReviewStage::Findings => ("● ", moonlight::YELLOW),
-            ReviewStage::ReadyToPost => ("⇡ ", moonlight::ACCENT),
-            ReviewStage::Posted => ("✓ ", moonlight::GREEN),
-            ReviewStage::Acked => ("✓ ", moonlight::BLUE),
+        let group = self.group();
+        let (glyph, glyph_style, name_style) = match group {
+            ReviewGroup::NeedsPass => (
+                format!("{} ", indicators::WAITING_GLYPH),
+                Style::new()
+                    .fg(moonlight::GREEN)
+                    .add_modifier(Modifier::BOLD),
+                Style::new()
+                    .fg(moonlight::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ReviewGroup::Findings => (
+                "● ".to_owned(),
+                Style::new()
+                    .fg(moonlight::YELLOW)
+                    .add_modifier(Modifier::BOLD),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::ReadyToPost => (
+                "⇡ ".to_owned(),
+                Style::new()
+                    .fg(moonlight::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::Posted => (
+                "✓ ".to_owned(),
+                Style::new().fg(moonlight::GREEN),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::Acked => (
+                "✓ ".to_owned(),
+                Style::new().fg(moonlight::BLUE),
+                Style::new().fg(moonlight::TEXT),
+            ),
+            ReviewGroup::Hidden => (
+                format!("{} ", indicators::ENDED_GLYPH),
+                Style::new().fg(moonlight::MUTE),
+                Style::new().fg(moonlight::MUTE),
+            ),
         };
-        let bold = if self.waits() {
-            Modifier::BOLD
-        } else {
-            Modifier::empty()
-        };
-        let glyph = Span::styled(glyph, Style::new().fg(hue).add_modifier(bold));
-        let name = Style::new().fg(moonlight::TEXT);
-        let mut lines = named_lines(&glyph, &self.named(), name, width);
+        let glyph = Span::styled(glyph, glyph_style);
+        let mut lines = named_lines(&glyph, &self.named(), name_style, width);
         let mute = Style::new().fg(moonlight::MUTE);
         let counts = self.saved.counts;
         let found = match counts.total {
             1 => "1 finding".to_owned(),
             total => format!("{total} findings"),
         };
-        let mut pieces = vec![Piece::kept(found, mute)];
+        let mut pieces = Vec::new();
+        if let Some(step) = self.ready_step() {
+            pieces.push(Piece::kept(
+                step.sidebar_badge(),
+                Style::new()
+                    .fg(moonlight::GREEN)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            pieces.push(Piece::shed(found, mute));
+        } else if self.is_hidden() {
+            pieces.push(Piece::kept("hidden".to_owned(), mute));
+            pieces.push(Piece::shed(found, mute));
+        } else {
+            pieces.push(Piece::kept(found, mute));
+            if matches!(
+                self.watch.as_ref().map(|watch| &watch.state),
+                Some(WatchedReviewRowState::Debouncing | WatchedReviewRowState::Running)
+            ) {
+                pieces.push(Piece::shed("updating".to_owned(), mute));
+            }
+        }
         if counts.posted > 0 {
             pieces.push(Piece::shed(format!("{} posted", counts.posted), mute));
         }
@@ -1826,6 +2175,7 @@ mod tests {
             at,
             project: "lune".to_owned(),
             name: name.to_owned(),
+            title: None,
             step: "2/3".to_owned(),
             stage: "review".to_owned(),
             badge: "2/3 review".to_owned(),
@@ -1834,6 +2184,11 @@ mod tests {
             status,
             landing: false,
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(since)),
+            up_next: None,
+            order_of: None,
+            start_after: None,
+            land_after: None,
+            waited_on_by: 0,
         }
     }
 
@@ -1888,13 +2243,13 @@ mod tests {
         let mut actionable = flow(4, "needs-action", paused(), 130);
         actionable.detail = Some("paused by user".to_owned());
 
-        assert_eq!(quota.group(), FlowGroup::Waiting);
+        assert_eq!(quota.standing(), FlowGroup::Waiting);
         assert!(!quota.waits());
-        assert_eq!(github.group(), FlowGroup::Waiting);
+        assert_eq!(github.standing(), FlowGroup::Waiting);
         assert!(!github.waits());
-        assert_eq!(dismissed.group(), FlowGroup::Paused);
+        assert_eq!(dismissed.standing(), FlowGroup::Paused);
         assert!(!dismissed.waits());
-        assert_eq!(actionable.group(), FlowGroup::NeedsYou);
+        assert_eq!(actionable.standing(), FlowGroup::NeedsYou);
         assert!(actionable.waits());
 
         let quota_text = text(&quota.lines(80, wall)).join("\n");
@@ -1914,6 +2269,287 @@ mod tests {
         );
         let dismissed_text = text(&dismissed.lines(80, wall)).join("\n");
         assert!(!dismissed_text.contains("step failed"), "{dismissed_text}");
+    }
+
+    #[test]
+    fn a_held_flow_waits_on_you_until_its_notice_is_dismissed() {
+        let held = |notice_dismissed: bool| {
+            let mut held = flow(1, "issue-9", FlowStatus::Held { notice_dismissed }, 100);
+            held.badge = "held".to_owned();
+            held.detail = Some("waiting for the deploy".to_owned());
+            held
+        };
+        let shown = held(false);
+        assert_eq!(shown.standing(), FlowGroup::NeedsYou);
+        assert!(shown.waits());
+        let lines = text(&shown.lines(80, SystemTime::UNIX_EPOCH)).join("\n");
+        assert!(lines.contains("waiting for the deploy"), "{lines}");
+
+        let dismissed = held(true);
+        assert_eq!(dismissed.standing(), FlowGroup::Paused);
+        assert!(!dismissed.waits());
+        let lines = text(&dismissed.lines(80, SystemTime::UNIX_EPOCH)).join("\n");
+        assert!(!lines.contains("waiting for the deploy"), "{lines}");
+    }
+
+    fn titled(name: &str, title: &str) -> FlowEntry {
+        let mut titled = flow(1, name, FlowStatus::Running, 60);
+        titled.title = Some(FlowTitle::folded(title).expect("a title that shows something"));
+        titled
+    }
+
+    #[test]
+    fn a_flow_leads_with_its_title_and_sheds_its_worktree_first() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_mins(42);
+        let entry = titled("issue-1602", "Show what each ship flow is doing");
+        let wide = text(&entry.lines(60, wall));
+        assert_eq!(wide.len(), 2, "{wide:?}");
+        assert!(
+            wide[0].ends_with("Show what each ship flow is doing"),
+            "{wide:?}"
+        );
+        assert!(
+            wide[1].ends_with("2/3 review · 41m · lune · issue-1602"),
+            "{wide:?}"
+        );
+
+        let narrow = text(&entry.lines(28, wall)).join("\n");
+        assert!(narrow.contains("2/3 review · 41m · lune"), "{narrow}");
+        assert!(!narrow.contains("issue-1602"), "{narrow}");
+    }
+
+    #[test]
+    fn a_title_that_is_the_worktree_name_shows_once() {
+        let named = titled("issue-1602", "issue-1602");
+        let untitled = flow(1, "issue-1602", FlowStatus::Running, 60);
+        for entry in [named, untitled] {
+            let lines = text(&entry.lines(80, SystemTime::UNIX_EPOCH)).join("\n");
+            assert_eq!(lines.matches("issue-1602").count(), 1, "{lines}");
+        }
+    }
+
+    #[test]
+    fn a_title_of_any_text_wraps_whole_within_a_narrow_row() {
+        let long = "word ".repeat(200);
+        let unbroken = "x".repeat(400);
+        for said in [
+            "Fix\u{1b}[31m the\r\n\tprompt\u{7}\u{202e}",
+            "修复 会话 标题 在 窄 终端 里 的 显示 问题",
+            "修复会话标题在窄终端里的显示问题",
+            "Ship 🚀 the 👩‍💻 row",
+            long.as_str(),
+            unbroken.as_str(),
+        ] {
+            let entry = titled("issue-9", said);
+            let title = entry.headline().to_owned();
+            assert!(!title.chars().any(char::is_control), "{title:?}");
+            for width in [12, 13, 20, 33, 46] {
+                let lines = entry.lines(width, SystemTime::UNIX_EPOCH);
+                for line in &lines {
+                    assert!(line.width() <= width, "{width}: {line:?}");
+                }
+                let shown: String = text(&lines).concat();
+                let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+                assert!(
+                    squeezed(&shown).contains(&squeezed(&title)),
+                    "{width}: {title:?} is whole in {shown:?}"
+                );
+            }
+        }
+    }
+
+    fn up_next(worktree: u64, number: u32, title: &str, detail: &str) -> FlowEntry {
+        let name = format!("issue-{worktree}");
+        let mut entry = flow(worktree, &name, FlowStatus::Queued, 60);
+        entry.title = Some(FlowTitle::folded(title).unwrap());
+        entry.up_next = NonZeroU32::new(number);
+        entry.badge = "queued".to_owned();
+        entry.detail = Some(detail.to_owned());
+        entry
+    }
+
+    fn after(worktree: u64, target: &str) -> DependencySummary {
+        DependencySummary {
+            target: target.to_owned(),
+            worktree: WorktreeId::of(worktree),
+        }
+    }
+
+    fn issue_s_list() -> Vec<FlowEntry> {
+        let mut running = titled("issue-1602", "Lead ship flow rows with what they are doing");
+        running.waited_on_by = 1;
+        let mut dependent = up_next(
+            2,
+            1,
+            "Order ship flows and show what waits on what",
+            "starts after #1602 lands",
+        );
+        dependent.start_after = Some(after(1, "#1602"));
+        let full = "waits for a lune slot, 4 of 4 running";
+        let mut free = up_next(4, 3, "Cache proofs between runs", "starts next in garimpo");
+        free.project = "garimpo".to_owned();
+        vec![
+            free,
+            up_next(3, 2, "Split the tests check", full),
+            running,
+            dependent,
+        ]
+    }
+
+    fn sheet_of(flows: Vec<FlowEntry>) -> Sheet<FlowItem> {
+        let mut sheet = Sheet::default();
+        sheet.set(sorted_flow_items(
+            flows,
+            Vec::new(),
+            SystemTime::UNIX_EPOCH + Duration::from_mins(42),
+        ));
+        sheet
+    }
+
+    fn drawn(sheet: &Sheet<FlowItem>, width: usize) -> Vec<String> {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_mins(42);
+        let laid = text(&sheet.laid(width, wall, "none").lines);
+        let shown = sheet.render_viewport(width, laid.len(), wall, "none");
+        assert_eq!(text(&shown.lines), laid, "both ways of drawing agree");
+        laid
+    }
+
+    #[test]
+    fn waiting_flows_are_numbered_and_each_says_what_it_waits_for() {
+        let shown = drawn(&sheet_of(issue_s_list()), 60);
+        let pi = icons::harness(Harness::Pi);
+        let glyph = indicators::flow_status_glyph(FlowStatus::Running.kind()).0;
+        assert_eq!(
+            shown,
+            [
+                " Running 1".to_owned(),
+                format!(" {glyph} Lead ship flow rows with what they are doing"),
+                format!(" {pi} 2/3 review · 41m · lune · issue-1602"),
+                "   1 flow waits on this".to_owned(),
+                String::new(),
+                " Up next 3".to_owned(),
+                "↓1 Order ship flows and show what waits on what".to_owned(),
+                format!(" {pi} starts after #1602 lands · lune"),
+                " 2 Split the tests check".to_owned(),
+                format!(" {pi} waits for a lune slot, 4 of 4 running"),
+                " 3 Cache proofs between runs".to_owned(),
+                format!(" {pi} starts next in garimpo"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_selected_flow_marks_what_it_waits_for_and_what_waits_on_it() {
+        let marks = |sheet: &Sheet<FlowItem>| -> Vec<char> {
+            let shown = drawn(sheet, 60);
+            let firsts = shown.iter().filter_map(|line| line.chars().next());
+            firsts.filter(|first| *first != ' ').collect()
+        };
+        let mut sheet = sheet_of(issue_s_list());
+        sheet.light(0);
+        assert_eq!(marks(&sheet), ['↓'], "the second flow waits on the first");
+        sheet.light(1);
+        assert_eq!(marks(&sheet), ['↑'], "the first flow is awaited");
+        sheet.light(2);
+        assert_eq!(marks(&sheet), Vec::<char>::new());
+
+        let mut elsewhere = issue_s_list();
+        for flow in &mut elsewhere {
+            if flow.up_next.is_none() {
+                flow.on = Machine::Remote("box".parse().unwrap());
+            }
+        }
+        let mut sheet = sheet_of(elsewhere);
+        sheet.light(0);
+        assert_eq!(
+            marks(&sheet),
+            Vec::<char>::new(),
+            "ids of another machine name other worktrees"
+        );
+    }
+
+    #[test]
+    fn a_narrow_list_keeps_every_title_and_reason_whole() {
+        let sheet = sheet_of(issue_s_list());
+        for width in [12, 16, 20, 28] {
+            let shown = drawn(&sheet, width);
+            assert!(shown.iter().all(|line| cells(line) <= width), "{shown:?}");
+            let squeezed: String = shown.concat().split_whitespace().collect();
+            for said in [
+                "Up next",
+                "Order ship flows and show what waits on what",
+                "starts after #1602 lands",
+                "waits for a lune slot, 4 of 4 running",
+                "starts next in garimpo",
+                "1 flow waits on this",
+            ] {
+                let said: String = said.split_whitespace().collect();
+                assert!(squeezed.contains(&said), "{width}: {said} in {squeezed}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_machine_numbers_its_own_list_under_its_name() {
+        let on = |machine: Machine, name: &str, mut entry: FlowEntry| {
+            entry.machine = machine.destination().map(ToString::to_string);
+            entry.on = machine;
+            entry.order_of = Some(name.to_owned());
+            entry
+        };
+        let far = || Machine::Remote("box".parse().unwrap());
+        let next = "starts next in lune";
+        let full = "waits for a lune slot, 1 of 1 running";
+        let sheet = sheet_of(vec![
+            on(far(), "box", up_next(2, 2, "Far second", full)),
+            on(Machine::Local, "mac", up_next(2, 2, "Near second", full)),
+            on(far(), "box", up_next(1, 1, "Far first", next)),
+            on(Machine::Local, "mac", up_next(1, 1, "Near first", next)),
+        ]);
+        let shown = drawn(&sheet, 60);
+        let titles: Vec<&str> = shown
+            .iter()
+            .filter(|line| line.starts_with(" U") || line.contains("Near") || line.contains("Far"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                " Up next on mac 2",
+                " 1 Near first",
+                " 2 Near second",
+                " Up next on box 2",
+                " 1 Far first",
+                " 2 Far second",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_queued_flow_of_an_older_luned_shows_unnumbered_with_its_reason() {
+        let mut old = flow(1, "issue-9", FlowStatus::Queued, 60);
+        old.badge = "queued".to_owned();
+        old.detail = Some("#1 in the queue: this machine runs 1 flow".to_owned());
+        let newer = up_next(2, 1, "Numbered", "starts next in lune");
+        let shown = drawn(&sheet_of(vec![old, newer]), 60);
+        assert_eq!(shown[0], " Up next 2");
+        assert_eq!(shown[1], " 1 Numbered");
+        let glyph = indicators::flow_status_glyph(FlowStatus::Queued.kind()).0;
+        assert_eq!(shown[3], format!(" {glyph} issue-9"));
+        assert!(shown[4].contains("queued · 41m"), "{shown:?}");
+        assert!(shown[5].contains("#1 in the queue"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_waiting_flow_that_also_lands_later_says_both() {
+        let mut both = up_next(2, 1, "Stacked", "starts after #7 lands");
+        both.start_after = Some(after(7, "#7"));
+        both.land_after = Some(after(8, "#8"));
+        let shown = text(&both.lines(60, SystemTime::UNIX_EPOCH)).join("\n");
+        assert!(
+            shown.contains("starts after #7 lands · lands after #8 · lune"),
+            "{shown}"
+        );
     }
 
     fn review(number: u64, stage: ReviewStage, modified: u64) -> SavedReview {
@@ -2023,7 +2659,7 @@ mod tests {
             "Needs you 2",
             "Running 1",
             "Landing 1",
-            "Queued 2",
+            "Up next 2",
             "Done today 1",
         ] {
             assert!(shown.contains(heading), "{shown}");
@@ -2161,6 +2797,7 @@ mod tests {
             .map(|saved| ReviewEntry {
                 saved,
                 worktree: None,
+                watch: None,
             })
             .collect();
         let listed: Vec<(u64, ReviewStage)> = entries
@@ -2186,6 +2823,66 @@ mod tests {
         }
         assert!(shown.contains("o/r #10"), "{shown}");
         assert!(shown.contains("3 findings"), "{shown}");
+    }
+
+    #[test]
+    fn review_entries_group_needs_pass_first_and_hidden_last_and_format_headers() {
+        let sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let ready = ReviewEntry {
+            saved: Arc::new(review(11, ReviewStage::Posted, 50)),
+            worktree: None,
+            watch: Some(ReviewWatchInfo {
+                state: WatchedReviewRowState::Ready {
+                    head_sha: sha,
+                    step: CycleStepReady::reply(2, 0).unwrap(),
+                },
+                hidden: false,
+            }),
+        };
+        let hidden = ReviewEntry {
+            saved: Arc::new(review(12, ReviewStage::Findings, 90)),
+            worktree: None,
+            watch: Some(ReviewWatchInfo {
+                state: WatchedReviewRowState::Quiet,
+                hidden: true,
+            }),
+        };
+        assert_eq!(ready.group(), ReviewGroup::NeedsPass);
+        assert!(ready.waits());
+        assert_eq!(hidden.group(), ReviewGroup::Hidden);
+        assert!(!hidden.waits());
+        assert!(ReviewGroup::NeedsPass < ReviewGroup::Findings);
+        assert!(ReviewGroup::Acked < ReviewGroup::Hidden);
+
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let mut sheet = Sheet::default();
+        sheet.set(vec![ready, hidden]);
+        let shown = text(&sheet.laid(40, wall, "").lines).join("\n");
+        assert!(shown.contains("Needs another pass 1"), "{shown}");
+        assert!(shown.contains("2 replies"), "{shown}");
+        assert!(shown.contains("Hidden 1"), "{shown}");
+        assert!(shown.contains("hidden"), "{shown}");
+
+        assert_eq!(
+            review_headers(0, false, SingleKeyShortcuts::Enabled),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            review_headers(2, false, SingleKeyShortcuts::Enabled),
+            vec!["2 hidden · H show hidden"]
+        );
+        assert_eq!(
+            review_headers(2, false, SingleKeyShortcuts::Alt),
+            vec!["2 hidden · Alt H show hidden"]
+        );
+        assert_eq!(
+            review_headers(2, false, SingleKeyShortcuts::Disabled),
+            vec!["2 hidden · Space r v show hidden"]
+        );
+        assert_eq!(
+            review_headers(1, true, SingleKeyShortcuts::Enabled),
+            vec!["showing 1 hidden · H hide hidden"]
+        );
     }
 
     #[test]
@@ -2587,6 +3284,7 @@ mod tests {
             .map(|saved| ReviewEntry {
                 saved,
                 worktree: None,
+                watch: None,
             })
             .collect(),
         );
@@ -2635,11 +3333,12 @@ mod tests {
             self.group
         }
 
-        fn heading(group: u8) -> Option<&'static str> {
-            Some(match group {
+        fn heading(group: &u8) -> Option<String> {
+            let name = match group {
                 0 => "First",
                 _ => "Second",
-            })
+            };
+            Some(name.to_owned())
         }
 
         fn lines(&self, _width: usize, _wall: SystemTime) -> Vec<Line<'static>> {

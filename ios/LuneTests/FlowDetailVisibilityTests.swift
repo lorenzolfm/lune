@@ -10,6 +10,7 @@ struct FlowDetailVisibilityTests {
             harness: .claudeCode,
             harnessNext: nil,
             flowName: "pr",
+            title: nil,
             progress: "1/3",
             activeView: nil,
             since: nil,
@@ -22,7 +23,34 @@ struct FlowDetailVisibilityTests {
             interactive: false,
             overnight: false,
             pendingLandHold: nil,
-            landHoldEditable: false)
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil)
+    }
+
+    @Test func aFlowLeadsWithItsTitleAndStillShowsItsWorktree() {
+        let titled = sampleFlowEntry(title: "Show what each ship flow is doing")
+        #expect(titled.headline == "Show what each ship flow is doing")
+        #expect(titled.placeLine == "lune · feature · mac")
+
+        let untitled = sampleFlowEntry()
+        #expect(untitled.headline == "feature")
+        #expect(untitled.placeLine == "lune · mac")
+
+        let same = sampleFlowEntry(title: "feature")
+        #expect(same.placeLine == "lune · mac")
+    }
+
+    @Test func anInboxRowLeadsWithTheTitleOfTheFlowItsAgentWorksFor() {
+        let title = "Show what each ship flow is doing"
+        let working = sampleAgent(name: "claude", flowTitle: title)
+        #expect(working.headline == title)
+        #expect(sampleAgent(name: "claude").headline == "claude")
+
+        let model = { (agent: Agent) in
+            Model(machines: [], inbox: [agent], flows: [], needs: [], subscriptions: [])
+        }
+        #expect(!sameModel(model(working), model(sampleAgent(name: "claude"))))
     }
 
     @Test func dismissedHeldAndPausedNoticesHideDetail() {
@@ -56,7 +84,7 @@ struct FlowDetailVisibilityTests {
             (.waitingForAgentQuota, .waiting),
             (.running, .running),
             (.landing, .landing),
-            (.queued, .queued),
+            (.queued, .upNext),
             (.merged, .done),
             (.readyToMerge, .done),
             (.reviewed, .done),

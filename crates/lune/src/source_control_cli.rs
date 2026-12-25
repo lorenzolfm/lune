@@ -8,8 +8,9 @@ use luned::source_control::{
 };
 
 use crate::agreed;
+use crate::daemon;
 use crate::machines::Machine;
-use crate::reach::{self, Luned};
+use crate::reach::Luned;
 use crate::review_findings::short_sha;
 use crate::start::UNFINISHED;
 
@@ -66,7 +67,7 @@ pub fn commit(
         Err(why) => return failed(&why),
     };
     let machine = machine_of(on);
-    let mut luned = match Luned::at(folder, &machine, reach::ANSWER) {
+    let mut luned = match Luned::at(folder, &machine, daemon::ASKING) {
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };
@@ -80,7 +81,7 @@ pub fn commit(
             println!("{} {}", short_sha(&committed.oid), committed.summary);
             ExitCode::SUCCESS
         }
-        Err(why) => failed(&why),
+        Err(why) => failed(&why.to_string()),
     }
 }
 
@@ -95,7 +96,7 @@ pub fn push(
         Err(why) => return failed(&why),
     };
     let machine = machine_of(on);
-    let mut luned = match Luned::at(folder, &machine, reach::ANSWER) {
+    let mut luned = match Luned::at(folder, &machine, daemon::ASKING) {
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };
@@ -149,7 +150,7 @@ pub fn create_pr(
         Err(why) => return failed(&why),
     };
     let machine = machine_of(on);
-    let mut luned = match Luned::at(folder, &machine, reach::ANSWER) {
+    let mut luned = match Luned::at(folder, &machine, daemon::ASKING) {
         Ok(luned) => luned,
         Err(why) => return failed(&why),
     };
@@ -169,5 +170,47 @@ pub fn create_pr(
             eprintln!("lune: pull request status is in doubt: {why}");
             ExitCode::from(UNFINISHED)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use luned::Destination;
+
+    use super::resolve_dir;
+
+    #[test]
+    fn resolve_dir_requires_dir_when_on_is_set() {
+        let remote: Destination = "devbox".parse().unwrap();
+        let error = resolve_dir(None, Some(&remote)).unwrap_err();
+        assert_eq!(error, "--dir is required when using --on");
+    }
+
+    #[test]
+    fn resolve_dir_accepts_remote_dir() {
+        let remote: Destination = "devbox".parse().unwrap();
+        let dir = resolve_dir(Some(Path::new("/repo")), Some(&remote)).unwrap();
+        assert_eq!(dir.as_str(), "/repo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dir_rejects_non_utf8_remote_dir() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let remote: Destination = "devbox".parse().unwrap();
+        let path = Path::new(OsStr::from_bytes(&[0xff]));
+        let error = resolve_dir(Some(path), Some(&remote)).unwrap_err();
+        assert_eq!(error, "dir must be valid UTF-8");
+    }
+
+    #[test]
+    fn resolve_dir_defaults_to_current_directory_locally() {
+        let dir = resolve_dir(None, None).unwrap();
+        let expected = std::env::current_dir().unwrap();
+        assert_eq!(Path::new(dir.as_str()), expected.as_path());
     }
 }

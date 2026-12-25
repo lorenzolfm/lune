@@ -166,13 +166,11 @@ impl mux_server::Mux for Service {
 
     async fn tag_terminal(
         &self,
-        request: Request<api::TagTerminalRequest>,
+        _: Request<api::TagTerminalRequest>,
     ) -> Answer<api::TagTerminalResponse> {
-        let request = request.into_inner();
-        let key = TerminalKey::parse("terminal", request.terminal)?;
-        self.mux
-            .tag_terminal(key, asked::tag_heard("tag", request.tag)?)?;
-        Ok(Response::new(api::TagTerminalResponse {}))
+        Err(Status::unimplemented(
+            "TagTerminal is retired; set the tag in NewTerminal instead",
+        ))
     }
 
     type ShowStream = Viewed;

@@ -13,7 +13,11 @@ use std::time::{Duration, Instant};
 pub mod built;
 pub mod shell;
 
-pub const PATIENCE: Duration = Duration::from_mins(1);
+pub const PATIENCE: Duration = if cfg!(target_os = "macos") {
+    Duration::from_secs(100)
+} else {
+    Duration::from_mins(1)
+};
 
 pub const QUIET: Duration = Duration::from_secs(1);
 

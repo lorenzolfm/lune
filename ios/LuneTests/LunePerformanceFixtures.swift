@@ -86,6 +86,7 @@ nonisolated func sampleFlowEntry(
     machine: String = "mac",
     projectID: UInt64 = 1,
     worktree: UInt64 = 10,
+    title: String? = nil,
     state: FlowState = .waitingInteractive,
     detail: String? = "step 1",
     since: Date? = Date(timeIntervalSince1970: 100),
@@ -101,6 +102,7 @@ nonisolated func sampleFlowEntry(
             harness: .claudeCode,
             harnessNext: nil,
             flowName: "pr",
+            title: title,
             progress: "1/3",
             activeView: nil,
             since: since,
@@ -113,7 +115,9 @@ nonisolated func sampleFlowEntry(
             interactive: false,
             overnight: false,
             pendingLandHold: nil,
-            landHoldEditable: false),
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil),
         terminal: terminal.map { FlowTerminal(key: $0, title: terminalTitle) })
 }
 
@@ -136,6 +140,7 @@ nonisolated func sampleAgent(
     sessionCostMicroUsd: UInt64? = nil,
     terminal: TerminalKey? = nil,
     name: String = "claude",
+    flowTitle: String? = nil,
     placed: Placed? = samplePlaced(),
     status: Status = .waiting(why: .permission, message: "Approve?"),
     mark: Mark = .waiting,
@@ -150,6 +155,7 @@ nonisolated func sampleAgent(
         sessionCostMicroUsd: sessionCostMicroUsd,
         terminal: terminal,
         name: name,
+        flowTitle: flowTitle,
         placed: placed,
         status: status,
         mark: mark,
@@ -157,7 +163,40 @@ nonisolated func sampleAgent(
         seated: seated)
 }
 
-nonisolated func sampleWorktree(id: UInt64, name: String) -> Worktree {
+nonisolated func sampleView(
+    id: UInt64 = 1,
+    found: Found = .lost,
+    name: String? = "claude"
+) -> LuneView {
+    LuneView(
+        id: id,
+        found: found,
+        name: name,
+        topic: "topic",
+        command: "claude",
+        folder: "/tmp/view-\(id)",
+        stamp: nil,
+        orchestrator: nil,
+        shipLog: false)
+}
+
+nonisolated func samplePinnedOrchestrator(
+    projectID: UInt64 = 1,
+    worktree: UInt64 = 10,
+    view: LuneView
+) -> PinnedOrchestrator {
+    PinnedOrchestrator(
+        project: sampleProjectTag(id: projectID),
+        worktree: worktree,
+        worktreeName: "main",
+        view: view)
+}
+
+nonisolated func sampleWorktree(
+    id: UInt64,
+    name: String,
+    views: [LuneView] = []
+) -> Worktree {
     Worktree(
         id: id,
         name: name,
@@ -165,27 +204,38 @@ nonisolated func sampleWorktree(id: UInt64, name: String) -> Worktree {
         folder: "/tmp/\(name)",
         checkout: nil,
         seen: .working,
-        views: [],
+        views: views,
         flow: .none,
         tally: Tally(waiting: 0, dots: 0, busy: 0))
 }
 
-nonisolated func sampleProject(id: UInt64, name: String, worktrees: [Worktree]) -> Project {
+nonisolated func sampleProject(
+    id: UInt64,
+    name: String,
+    worktrees: [Worktree],
+    orchestrator: PinnedOrchestrator? = nil,
+    folderWorktree: Worktree? = nil
+) -> Project {
     Project(
         tag: sampleProjectTag(id: id, name: name),
         dir: "/tmp/\(name)",
         missing: false,
-        orchestrator: nil,
-        holds: .clone(worktrees: worktrees, unopened: .listed(subfolders: [])),
+        orchestrator: orchestrator,
+        holds: folderWorktree.map { .folder(worktree: $0) }
+            ?? .clone(worktrees: worktrees, unopened: .listed(subfolders: [])),
         tally: Tally(waiting: 0, dots: 0, busy: 0))
 }
 
-nonisolated func sampleMachine(name: String, projects: [Project]) -> Machine {
+nonisolated func sampleMachine(
+    name: String,
+    projects: [Project],
+    mainOrchestrator: PinnedOrchestrator? = nil
+) -> Machine {
     Machine(
         name: name,
         at: At(via: name, on: nil),
         reached: .reached,
-        mainOrchestrator: nil,
+        mainOrchestrator: mainOrchestrator,
         held: .kept(projects: projects),
         tally: Tally(waiting: 0, dots: 0, busy: 0))
 }
@@ -249,7 +299,56 @@ nonisolated func makeLookupParityFixture() -> LookupParityFixture {
 nonisolated struct MultiWorktreeFixture: Sendable {
     let model: Model
     let terminals: [FakeTerminalKey]
+    let orchestratorTerminals: [FakeTerminalKey]
     let worktreeTargets: [(machine: String, id: UInt64)]
+}
+
+nonisolated private struct BuiltMultiWorktreeProject {
+    let project: Project
+    let inbox: [Agent]
+    let terminals: [FakeTerminalKey]
+    let orchestrator: FakeTerminalKey
+    let targets: [(machine: String, id: UInt64)]
+}
+
+nonisolated private func makeMultiWorktreeProject(
+    machineName: String,
+    projectIndex: Int,
+    worktreesPerProject: Int,
+    nextID: inout UInt64
+) -> BuiltMultiWorktreeProject {
+    var worktrees: [Worktree] = []
+    var inbox: [Agent] = []
+    var terminals: [FakeTerminalKey] = []
+    var targets: [(machine: String, id: UInt64)] = []
+    for worktreeIndex in 0..<worktreesPerProject {
+        let worktreeID = nextID
+        nextID += 1
+        let terminal = FakeTerminalKey(machine: machineName, visitKey: "\(worktreeID)-1000")
+        terminals.append(terminal)
+        targets.append((machineName, worktreeID))
+        let view = sampleView(id: worktreeID, found: .key(key: terminal))
+        worktrees.append(
+            sampleWorktree(
+                id: worktreeID, name: "wt-\(projectIndex)-\(worktreeIndex)", views: [view]))
+        inbox.append(
+            sampleAgent(
+                machine: machineName, pid: UInt32(worktreeID), terminal: terminal,
+                name: "agent-\(worktreeID)"))
+    }
+    let orchKey = FakeTerminalKey(machine: machineName, visitKey: "po-\(projectIndex)")
+    let projectOrch = samplePinnedOrchestrator(
+        projectID: UInt64(projectIndex + 1),
+        worktree: UInt64(projectIndex + 1),
+        view: sampleView(id: 5000 + UInt64(projectIndex), found: .key(key: orchKey)))
+    let project = sampleProject(
+        id: UInt64(projectIndex + 1),
+        name: "proj-\(projectIndex)",
+        worktrees: worktrees,
+        orchestrator: projectOrch)
+    return BuiltMultiWorktreeProject(
+        project: project, inbox: inbox, terminals: terminals, orchestrator: orchKey,
+        targets: targets)
 }
 
 nonisolated func makeMultiWorktreeFixture(
@@ -260,6 +359,7 @@ nonisolated func makeMultiWorktreeFixture(
     var machines: [Machine] = []
     var inbox: [Agent] = []
     var terminals: [FakeTerminalKey] = []
+    var orchestratorTerminals: [FakeTerminalKey] = []
     var worktreeTargets: [(machine: String, id: UInt64)] = []
     var nextID: UInt64 = 1
 
@@ -267,33 +367,31 @@ nonisolated func makeMultiWorktreeFixture(
         let machineName = "host-\(machineIndex)"
         var projects: [Project] = []
         for projectIndex in 0..<projectsPerMachine {
-            var worktrees: [Worktree] = []
-            for worktreeIndex in 0..<worktreesPerProject {
-                let worktreeID = nextID
-                nextID += 1
-                let terminal = FakeTerminalKey(
-                    machine: machineName, visitKey: "\(worktreeID)-1000")
-                terminals.append(terminal)
-                worktreeTargets.append((machineName, worktreeID))
-                worktrees.append(
-                    sampleWorktree(id: worktreeID, name: "wt-\(projectIndex)-\(worktreeIndex)"))
-                inbox.append(
-                    sampleAgent(
-                        machine: machineName,
-                        pid: UInt32(worktreeID),
-                        terminal: terminal,
-                        name: "agent-\(worktreeID)"))
-            }
-            projects.append(
-                sampleProject(
-                    id: UInt64(projectIndex + 1),
-                    name: "proj-\(projectIndex)",
-                    worktrees: worktrees))
+            let built = makeMultiWorktreeProject(
+                machineName: machineName,
+                projectIndex: projectIndex,
+                worktreesPerProject: worktreesPerProject,
+                nextID: &nextID)
+            projects.append(built.project)
+            inbox.append(contentsOf: built.inbox)
+            terminals.append(contentsOf: built.terminals)
+            orchestratorTerminals.append(built.orchestrator)
+            worktreeTargets.append(contentsOf: built.targets)
         }
-        machines.append(sampleMachine(name: machineName, projects: projects))
+        let mainOrchKey = FakeTerminalKey(machine: machineName, visitKey: "mo-\(machineIndex)")
+        orchestratorTerminals.append(mainOrchKey)
+        let mainOrch = samplePinnedOrchestrator(
+            projectID: 1,
+            worktree: 1,
+            view: sampleView(id: 9000 + UInt64(machineIndex), found: .key(key: mainOrchKey)))
+        machines.append(
+            sampleMachine(name: machineName, projects: projects, mainOrchestrator: mainOrch))
     }
 
     let model = Model(machines: machines, inbox: inbox, flows: [], needs: [], subscriptions: [])
     return MultiWorktreeFixture(
-        model: model, terminals: terminals, worktreeTargets: worktreeTargets)
+        model: model,
+        terminals: terminals,
+        orchestratorTerminals: orchestratorTerminals,
+        worktreeTargets: worktreeTargets)
 }

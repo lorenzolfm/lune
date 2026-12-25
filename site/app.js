@@ -1,376 +1,171 @@
-(function () {
-  "use strict";
+"use strict";
+{
+  const $ = (q) => document.querySelector(q), $$ = (q) => [...document.querySelectorAll(q)];
+  const root = document.documentElement;
+  const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+  const mix = (a, b, k) => a + (b - a) * k;
+  const span = (x, a, b) => clamp((x - a) / (b - a));
+  const ease = (k) => k * k * (3 - 2 * k);
 
-  const COPY_RESET_DELAY_MS = 1800;
-  const MODE_TAB_COUNT = 4;
-  const STORY_CHAPTER_COUNT = 4;
-
-  const COPY_STATES = Object.freeze({
-    idle: Object.freeze({
-      label: "Copy",
-      ariaLabel: "Copy Nix install command",
-      announcement: ""
-    }),
-    copied: Object.freeze({
-      label: "Copied",
-      ariaLabel: "Copied Nix install command",
-      announcement: "Copied install command to clipboard."
-    }),
-    failed: Object.freeze({
-      label: "Failed",
-      ariaLabel: "Failed to copy Nix install command",
-      announcement: "Select and copy the command manually."
-    })
-  });
-
-  function assert(condition, message) {
-    if (!condition) {
-      throw new Error("lune site: " + message);
-    }
-  }
-
-  function requireElementById(elementId) {
-    assert(typeof elementId === "string", "elementId must be a string");
-    assert(elementId.length > 0, "elementId must be non-empty");
-    const element = document.getElementById(elementId);
-    assert(element !== null, "missing required element #" + elementId);
-    return element;
-  }
-
-  function applyCopyState(control, stateName) {
-    assert(control !== null, "copy control must be non-null");
-    assert(typeof control === "object", "copy control must be an object");
-    assert(Object.prototype.hasOwnProperty.call(COPY_STATES, stateName), "unknown copy state: " + stateName);
-
-    const state = COPY_STATES[stateName];
-    if (control.resetTimerId !== null) {
-      window.clearTimeout(control.resetTimerId);
-      control.resetTimerId = null;
-    }
-
-    control.button.textContent = state.label;
-    control.button.setAttribute("aria-label", state.ariaLabel);
-    control.status.textContent = state.announcement;
-    assert(control.button.textContent === state.label, "copy button label mismatch");
-    assert(control.button.getAttribute("aria-label") === state.ariaLabel, "copy button aria-label mismatch");
-    assert(control.button.getAttribute("aria-label").startsWith(state.label), "copy button aria-label must start with visible label");
-
-    if (stateName === "idle") {
-      assert(control.resetTimerId === null, "idle copy state must not hold a timer");
-    } else {
-      control.resetTimerId = window.setTimeout(function () {
-        control.resetTimerId = null;
-        applyCopyState(control, "idle");
-      }, COPY_RESET_DELAY_MS);
-      assert(control.resetTimerId !== null, "non-idle copy state must hold a timer");
-    }
-  }
-
-  function copyWithFallback(text) {
-    assert(typeof text === "string", "copy text must be a string");
-    assert(text.length > 0, "copy text must be non-empty");
-    assert(document.body !== null, "document.body must exist");
-
-    const previousFocus = document.activeElement;
-
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "");
-    textarea.setAttribute("aria-hidden", "true");
-    textarea.style.position = "fixed";
-    textarea.style.top = "0";
-    textarea.style.left = "0";
-    textarea.style.width = "1px";
-    textarea.style.height = "1px";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-
+  const status = $("#status");
+  let restore = null, timer = 0;
+  const copySelected = (code) => {
+    const selection = getSelection();
+    selection.selectAllChildren(code);
     let copied = false;
-    try {
-      textarea.focus({ preventScroll: true });
-      textarea.select();
-      textarea.setSelectionRange(0, text.length);
-      copied = document.execCommand("copy") === true;
-    } catch (_error) {
-      copied = false;
-    } finally {
-      document.body.removeChild(textarea);
-      if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === "function") {
-        previousFocus.focus({ preventScroll: true });
-      }
-    }
-
+    try { copied = document.execCommand("copy"); } catch { copied = false; }
+    if (copied) selection.removeAllRanges();
     return copied;
-  }
+  };
+  const copy = async (button) => {
+    let copied = true;
+    try { await navigator.clipboard.writeText(button.dataset.copy); }
+    catch { copied = copySelected(button.parentElement.querySelector("code")); }
+    if (restore) { clearTimeout(timer); restore(); }
+    button.textContent = copied ? "Copied" : "Selected";
+    status.textContent = copied ? "Command copied." : "Command selected. Copy it with your keyboard.";
+    restore = () => { button.textContent = "Copy"; status.textContent = ""; restore = null; };
+    timer = setTimeout(() => restore?.(), 2000);
+  };
+  for (const button of $$("[data-copy]")) button.addEventListener("click", () => { copy(button); });
 
-  function copyInstallCommand(control) {
-    assert(control !== null, "copy control must be non-null");
-    assert(typeof control === "object", "copy control must be an object");
-    const commandText = control.command.textContent.trim();
-    assert(commandText.length > 0, "install command must be non-empty");
+  const LAND = {
+    "--sky":   ["#0c2c49", "#04101e", "#0b2944", "#7fb0bb", "#5fa3b3"],
+    "--far":   ["#2f6780", "#143c56", "#2c5a72", "#88a3a8", "#d98f79"],
+    "--snow":  ["#8fb9bf", "#3d6c84", "#7f9fae", "#f6d8c0", "#ffe3bd"],
+    "--mid":   ["#1d4d68", "#0d2f48", "#1b4560", "#567f8d", "#a86a68"],
+    "--shore": ["#123a53", "#08233a", "#123750", "#3a6373", "#6b4a58"],
+    "--house": ["#0f3249", "#071d31", "#0e2e47", "#335667", "#583f50"],
+    "--roof":  ["#0a2438", "#04131f", "#081f33", "#22435a", "#3f3044"],
+    "--water": ["#2a6880", "#0d3049", "#2b5870", "#dcae98", "#ffa97a"],
+    "--water2":["#1b4f69", "#09263d", "#1a445c", "#a8a09c", "#e88a6c"],
+    "--near":  ["#081c2d", "#030d18", "#071a2b", "#152f44", "#20283b"],
+    "--earth": ["#164868", "#0b2c45", "#1f4d66", "#1f4d66", "#1f4d66"],
+    "--wall":  ["#1b4058", "#0b2438", "#133650", "#426475", "#7a5360"],
+  };
+  const AT = [1384, 1560, 1745, 1790, 1868];
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const [sky, ...land] = Object.entries(LAND).map(([name, list]) => [name, list.map(rgb)]);
+  const between = (t) => {
+    let i = 0;
+    while (i < AT.length - 2 && t > AT[i + 1]) i++;
+    return [i, span(t, AT[i], AT[i + 1])];
+  };
+  const wide = [[1384, 71, 39, 1, .2, -28], [1410, 80, 30, .5, .2, -26], [1446, 73, 33, .55, .2, -20], [1500, 72, 40, .86, .16, -18],
+    [1575, 72, 38, .9, .3, -12], [1650, 72, 38, .9, .62, -6], [1712, 72, 38, .94, 1, 0], [1742, 72, 38, .94, 1, 0], [1792, 40, 88, .7, 1, 10], [1890, 8, 120, .5, 1, 12]];
+  const slim = [[1384, 82, 16, .42, .2, -28], [1410, 86, 15, .3, .2, -26], [1446, 50, 45, .5, .2, -20], [1500, 62, 45, .74, .16, -18],
+    [1575, 62, 45, .74, .3, -12], [1650, 62, 45, .74, .62, -6], [1712, 62, 45, .76, 1, 0], [1742, 62, 45, .76, 1, 0], [1792, 30, 88, .6, 1, 10], [1890, 8, 120, .5, 1, 12]];
 
-    const handleFallback = function () {
-      const copied = copyWithFallback(commandText);
-      applyCopyState(control, copied ? "copied" : "failed");
+  const scene = $(".scene"), skies = $$(".sky"), moon = $(".moon"), phase = $("#phase"), header = $("header"), stars = $(".stars"), sun = $(".sun");
+  const windows = $$(".w").map((el) => ({ el, on: +el.dataset.on, off: +(el.dataset.off ?? Infinity), again: +(el.dataset.again ?? Infinity) }));
+  const lights = (t) => { for (const w of windows) w.el.classList.toggle("on", (t >= w.on && t < w.off) || t >= w.again); };
+  const lit = (f) => {
+    const r = 96, b = r * (1 - 2 * f);
+    phase.setAttribute("d", `M0 ${-r}A${r} ${r} 0 0 1 0 ${r}A${Math.abs(b).toFixed(1)} ${r} 0 0 ${b > 0 ? 0 : 1} 0 ${-r}Z`);
+  };
+  lights(1384); lit(.2);
+
+  const still = matchMedia("(prefers-reduced-motion: reduce), (orientation: landscape) and (max-height: 559px)");
+  still.addEventListener("change", () => location.reload());
+  if (!still.matches) {
+    root.classList.add("live");
+    const sections = $$("[data-from]").map((el) => ({ el, from: +el.dataset.from, to: +el.dataset.to }));
+    const [tree, term, crop, pan] = ["#tree", "#term", "#rows b", "#pan"].map($);
+    const panImage = pan.querySelector("img"), typed = $("#typed"), command = typed.textContent;
+    const steps = $$("#steps li"), caps = $$("#caps li"), leave = $(".window .copy"), pane = $("#homepane"), clock = $("#clock"), install = $("#install");
+    let points = [], veils = [], bar = 0, floors = [0, 0], tall = 0, disc = 0, arrival = 0, view = 0, narrow = false, home = null, queued = false, tint = -1, veil = "";
+
+    const measure = () => {
+      view = innerHeight; narrow = innerWidth <= 800; bar = header.offsetHeight;
+      points = []; veils = [];
+      for (const s of sections) {
+        s.top = s.el.getBoundingClientRect().top + scrollY;
+        s.end = s.top + Math.max(1, s.el.offsetHeight - view);
+        points.push([s.top, s.from], [s.end, s.to]);
+        const box = s.el.querySelector(".stage") ?? s.el, inset = parseFloat(getComputedStyle(box).paddingTop) || 0;
+        veils.push([s.end + Math.max(8, inset - bar - 8), s.end + view]);
+      }
+      const bottom = (el) => {
+        let reach = el.offsetHeight;
+        for (; el && !el.classList.contains("stage"); el = el.offsetParent) reach += el.offsetTop;
+        return reach;
+      };
+      floors = narrow ? [bottom(leave), Math.max(...steps.map((el) => bottom(el.querySelector("p"))))] : [0, 0];
+      const p = pane.getBoundingClientRect(), base = scene.getBoundingClientRect();
+      tall = base.height; disc = moon.clientHeight * 96 / 260;
+      arrival = install.getBoundingClientRect().top + scrollY - 60;
+      home = { x: p.left - base.left, y: p.top - base.top, w: p.width };
+      tint = -1; draw();
     };
-
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(commandText).then(function () {
-        applyCopyState(control, "copied");
-      }, handleFallback);
-    } else {
-      handleFallback();
-    }
-  }
-
-  function bindCopyControl() {
-    const control = {
-      button: requireElementById("copy-btn"),
-      command: requireElementById("install-cmd"),
-      status: requireElementById("copy-status"),
-      resetTimerId: null
+    const timeAt = (y) => {
+      for (let i = 1; i < points.length; i++) if (y < points[i][0]) return mix(points[i - 1][1], points[i][1], span(y, points[i - 1][0], points[i][0]));
+      return points.at(-1)[1];
     };
+    const only = (list, index) => list.forEach((el, i) => el.classList.toggle("on", i === index));
 
-    assert(control.command.textContent.trim().length > 0, "install command text must be non-empty");
-    assert(control.button.textContent === COPY_STATES.idle.label, "copy button must start in idle state");
-    assert(control.button.getAttribute("aria-label") === COPY_STATES.idle.ariaLabel, "copy button aria-label must start in idle state");
-
-    control.button.addEventListener("click", function () {
-      copyInstallCommand(control);
-    });
-  }
-
-  function resolveModeEntries() {
-    const tabs = Array.prototype.slice.call(document.querySelectorAll(".mode-tab"));
-    assert(tabs.length === MODE_TAB_COUNT, "expected " + MODE_TAB_COUNT + " mode tabs");
-
-    const seenTabIds = new Set();
-    const seenPanelIds = new Set();
-    const entries = [];
-    let selectedCount = 0;
-
-    for (let index = 0; index < MODE_TAB_COUNT; index += 1) {
-      const tab = tabs[index];
-      const tabId = tab.id;
-      const panelId = tab.getAttribute("aria-controls");
-      assert(tabId.length > 0, "mode tab must have a non-empty id");
-      assert(!seenTabIds.has(tabId), "duplicate mode tab id: " + tabId);
-      seenTabIds.add(tabId);
-
-      assert(panelId !== null, "mode tab must set aria-controls");
-      assert(panelId.length > 0, "mode tab aria-controls must be non-empty");
-      assert(!seenPanelIds.has(panelId), "duplicate mode panel id: " + panelId);
-      seenPanelIds.add(panelId);
-
-      const panel = requireElementById(panelId);
-      assert(panel.getAttribute("role") === "tabpanel", "controlled element must have role=tabpanel");
-      assert(panel.getAttribute("aria-labelledby") === tabId, "panel aria-labelledby must match tab id");
-
-      const isSelected = tab.getAttribute("aria-selected") === "true";
-      assert(panel.hidden !== isSelected, "initial panel visibility must match tab aria-selected");
-      if (isSelected) {
-        selectedCount += 1;
+    const draw = () => {
+      queued = false;
+      const y = scrollY, t = timeAt(y), at = (i) => span(y, sections[i].top, sections[i].end);
+      const [k, part] = between(t);
+      skies.forEach((el, i) => { el.style.opacity = i <= k ? 1 : i === k + 1 ? part : 0; });
+      const step = Math.round((k + part) * 60);
+      if (step !== tint) {
+        tint = step;
+        const from = Math.min(AT.length - 2, Math.floor(step / 60)), shade = step / 60 - from;
+        const tone = (list) => `rgb(${list[from].map((c, i) => Math.round(mix(c, list[from + 1][i], shade)))})`;
+        for (const [name, list] of land) scene.style.setProperty(name, tone(list));
+        veil = tone(sky[1]);
       }
+      stars.style.opacity = mix(.55, 1, span(t, 1390, 1500)) * (1 - span(t, 1745, 1778));
+      sun.style.transform = `translateY(${mix(92, 44, ease(span(t, 1866, 1869)))}vh) scale(${1 + 6 * ease(span(t, 1868.6, 1871.4)) ** 2})`;
+      const path = narrow ? slim : wide;
+      let i = 0; while (i < path.length - 2 && t > path[i + 1][0]) i++;
+      const q = ease(span(t, path[i][0], path[i + 1][0])), m = path[i].map((v, n) => mix(v, path[i + 1][n], q));
+      const floor = mix(floors[0], floors[1], span(t, 1446, 1500)) * span(t, 1424, 1434) * (1 - span(t, 1742, 1765));
+      const height = Math.max(m[2] * tall / 100, floor && floor + m[3] * disc + 10);
+      moon.style.transform = `translate(${m[1]}vw,${height}px) rotate(${m[5]}deg) scale(${m[3]})`;
+      moon.style.opacity = 1 - span(t, 1778, 1796);
+      lit(m[4]); lights(t);
+      const minutes = Math.floor(t) % 1440;
+      clock.textContent = `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+      const landed = y >= arrival, day = y > sections.at(-1).top - bar;
+      root.classList.toggle("lightsky", t > 1768 && !landed);
+      root.classList.toggle("under", day || veils.some(([from, to]) => y > from && y < to));
+      header.style.setProperty("--sky", landed ? "var(--ink)" : day ? "var(--sun)" : veil);
 
-      entries.push(Object.freeze({ tab: tab, panel: panel }));
-    }
+      const a = at(1);
+      typed.textContent = command.slice(0, Math.round(command.length * span(a, .04, .42)));
+      tree.style.clipPath = `inset(0 0 ${100 - 100 * Math.ceil(span(a, .44, .8) * 9) / 9}% 0)`;
 
-    assert(selectedCount === 1, "exactly one mode tab must start selected");
-    assert(entries.length === MODE_TAB_COUNT, "resolved mode entries count mismatch");
-    return Object.freeze(entries);
+      const b = at(2), go = ease(span(b, .22, .56));
+      const full = term.offsetWidth, x0 = innerWidth / 2 - full / 2, y0 = view / 2 - full / 1.842 / 2;
+      const size = Math.exp(mix(0, Math.log(home.w / full), go));
+      const travel = (1 - size) / (1 - home.w / full);
+      term.style.transform = `translate(${mix(x0, home.x, travel) - innerWidth / 2}px,${mix(y0, home.y, travel) - view / 2}px) scale(${size})`;
+      term.style.opacity = 1 - span(b, .55, .57);
+      root.classList.toggle("dark", b > .62 && t < 1785);
+      const c = ease(span(b, .58, .7));
+      leave.style.opacity = c; leave.style.transform = `translateY(${mix(24, 0, c)}px)`;
+
+      const f = at(3), s = f < .36 ? 0 : f < .68 ? 1 : 2;
+      only(steps, s);
+      crop.style.transform = `translateY(${[320, 120, 220][s]}%)`;
+
+      const d = at(4), stop = d < .24 ? 0 : d < .47 ? 1 : d < .7 ? 2 : 3;
+      only(caps, stop);
+      const W = panImage.offsetWidth, H = panImage.offsetHeight, bw = pan.clientWidth, bh = pan.clientHeight;
+      const fit = Math.min(bw / W, 1), zoom = narrow ? 1.05 : 1.75;
+      const spots = [[0, 0, zoom], [0, .15, zoom], [.58, .345, narrow ? 1.05 : 2.35], [0, 0, narrow ? zoom : fit]];
+      const marks = [[.16, .3], [.4, .53], [.62, .78]];
+      let v = spots[0]; marks.forEach(([from, to], n) => { const e = ease(span(d, from, to)); v = v.map((value, j) => mix(value, spots[n + 1][j], e)); });
+      const px = Math.min(v[0] * W * v[2], Math.max(0, W * v[2] - bw)), py = Math.min(v[1] * H * v[2], Math.max(0, H * v[2] - bh));
+      panImage.style.transform = `translate(${-px}px,${-py}px) scale(${v[2]})`;
+    };
+    const ask = () => { if (!queued) { queued = true; requestAnimationFrame(draw); } };
+    addEventListener("scroll", ask, { passive: true });
+    addEventListener("resize", measure);
+    addEventListener("load", measure);
+    document.fonts?.ready.then(measure);
+    measure();
   }
-
-  function activateModeTab(entries, targetIndex, shouldFocus) {
-    assert(entries.length === MODE_TAB_COUNT, "mode entries length must equal MODE_TAB_COUNT");
-    assert(Number.isInteger(targetIndex), "targetIndex must be an integer");
-    assert(targetIndex >= 0, "targetIndex must be non-negative");
-    assert(targetIndex < MODE_TAB_COUNT, "targetIndex must be below MODE_TAB_COUNT");
-    assert(typeof shouldFocus === "boolean", "shouldFocus must be a boolean");
-
-    let activeCount = 0;
-    for (let index = 0; index < MODE_TAB_COUNT; index += 1) {
-      const entry = entries[index];
-      const isSelected = index === targetIndex;
-      entry.tab.setAttribute("aria-selected", isSelected ? "true" : "false");
-      entry.tab.setAttribute("tabindex", isSelected ? "0" : "-1");
-      entry.panel.hidden = !isSelected;
-      if (isSelected) {
-        activeCount += 1;
-      }
-    }
-
-    assert(activeCount === 1, "exactly one mode tab must be active after transition");
-
-    if (shouldFocus) {
-      entries[targetIndex].tab.focus();
-    }
-  }
-
-  function nextModeIndex(currentIndex, key) {
-    assert(Number.isInteger(currentIndex), "currentIndex must be an integer");
-    assert(currentIndex >= 0, "currentIndex must be non-negative");
-    assert(currentIndex < MODE_TAB_COUNT, "currentIndex must be below MODE_TAB_COUNT");
-    assert(typeof key === "string", "key must be a string");
-
-    if (key === "ArrowRight") {
-      return (currentIndex + 1) % MODE_TAB_COUNT;
-    }
-    if (key === "ArrowLeft") {
-      return (currentIndex - 1 + MODE_TAB_COUNT) % MODE_TAB_COUNT;
-    }
-    if (key === "Home") {
-      return 0;
-    }
-    if (key === "End") {
-      return MODE_TAB_COUNT - 1;
-    }
-    return null;
-  }
-
-  function bindModeTabs() {
-    const entries = resolveModeEntries();
-    assert(entries.length === MODE_TAB_COUNT, "bound mode entries must equal MODE_TAB_COUNT");
-
-    for (let index = 0; index < MODE_TAB_COUNT; index += 1) {
-      const entry = entries[index];
-      entry.tab.addEventListener("click", function () {
-        activateModeTab(entries, index, false);
-      });
-
-      entry.tab.addEventListener("keydown", function (event) {
-        const targetIndex = nextModeIndex(index, event.key);
-        if (targetIndex !== null) {
-          event.preventDefault();
-          activateModeTab(entries, targetIndex, true);
-        }
-      });
-    }
-  }
-
-  function supportsCssScrollTimelines() {
-    return Boolean(
-      window.CSS &&
-      typeof window.CSS.supports === "function" &&
-      window.CSS.supports("animation-timeline", "view()")
-    );
-  }
-
-  function resolveStoryChapters() {
-    const chapters = Array.prototype.slice.call(document.querySelectorAll(".story-chapter"));
-    const navLinks = Array.prototype.slice.call(document.querySelectorAll(".chapter-nav-link"));
-    assert(chapters.length === STORY_CHAPTER_COUNT, "expected " + STORY_CHAPTER_COUNT + " story chapters");
-    assert(navLinks.length === STORY_CHAPTER_COUNT, "expected " + STORY_CHAPTER_COUNT + " chapter nav links");
-
-    const chapterIds = new Set();
-    for (let index = 0; index < STORY_CHAPTER_COUNT; index += 1) {
-      const chapter = chapters[index];
-      assert(chapter.id.length > 0, "story chapter must have a non-empty id");
-      assert(!chapterIds.has(chapter.id), "duplicate story chapter id: " + chapter.id);
-      chapterIds.add(chapter.id);
-    }
-
-    const linkedChapterIds = new Set();
-    for (let index = 0; index < STORY_CHAPTER_COUNT; index += 1) {
-      const link = navLinks[index];
-      const targetId = link.getAttribute("data-chapter");
-      assert(targetId !== null && chapterIds.has(targetId), "chapter nav link must target an existing chapter");
-      assert(!linkedChapterIds.has(targetId), "duplicate chapter nav link target: " + targetId);
-      linkedChapterIds.add(targetId);
-    }
-
-    return Object.freeze({
-      chapters: Object.freeze(chapters),
-      navLinks: Object.freeze(navLinks)
-    });
-  }
-
-  function setActiveChapter(navLinks, targetId) {
-    assert(typeof targetId === "string" && targetId.length > 0, "targetId must be a non-empty string");
-    let activeCount = 0;
-    for (let index = 0; index < navLinks.length; index += 1) {
-      const link = navLinks[index];
-      const isCurrent = link.getAttribute("data-chapter") === targetId;
-      if (isCurrent) {
-        link.setAttribute("aria-current", "true");
-        activeCount += 1;
-      } else {
-        link.setAttribute("aria-current", "false");
-      }
-    }
-    assert(activeCount === 1, "exactly one chapter nav link must be active");
-  }
-
-  function revealChapters(chapters) {
-    const observer = new window.IntersectionObserver(function (entries) {
-      for (let index = 0; index < entries.length; index += 1) {
-        const entry = entries[index];
-        if (entry.isIntersecting) {
-          entry.target.setAttribute("data-visible", "true");
-          observer.unobserve(entry.target);
-        }
-      }
-    }, {
-      rootMargin: "0px 0px -12% 0px",
-      threshold: 0
-    });
-
-    for (let index = 0; index < chapters.length; index += 1) {
-      observer.observe(chapters[index]);
-    }
-  }
-
-  function trackActiveChapter(story) {
-    const chaptersAtCenter = new Set();
-    const observer = new window.IntersectionObserver(function (entries) {
-      for (let index = 0; index < entries.length; index += 1) {
-        const entry = entries[index];
-        if (entry.isIntersecting) {
-          chaptersAtCenter.add(entry.target);
-        } else {
-          chaptersAtCenter.delete(entry.target);
-        }
-      }
-
-      for (let index = story.chapters.length - 1; index >= 0; index -= 1) {
-        const chapter = story.chapters[index];
-        if (chaptersAtCenter.has(chapter)) {
-          setActiveChapter(story.navLinks, chapter.id);
-          break;
-        }
-      }
-    }, {
-      rootMargin: "-50% 0px -50% 0px",
-      threshold: 0
-    });
-
-    for (let index = 0; index < story.chapters.length; index += 1) {
-      observer.observe(story.chapters[index]);
-    }
-  }
-
-  function bindScrollChapters() {
-    const story = resolveStoryChapters();
-
-    for (let index = 0; index < story.navLinks.length; index += 1) {
-      const link = story.navLinks[index];
-      const targetId = link.getAttribute("data-chapter");
-      link.addEventListener("click", function () {
-        setActiveChapter(story.navLinks, targetId);
-      });
-    }
-
-    if (typeof window.IntersectionObserver !== "function") {
-      return;
-    }
-
-    trackActiveChapter(story);
-    if (!supportsCssScrollTimelines()) {
-      document.body.setAttribute("data-scroll-fallback", "true");
-      revealChapters(story.chapters);
-    }
-  }
-
-  bindCopyControl();
-  bindModeTabs();
-  bindScrollChapters();
-})();
+}

@@ -13,8 +13,9 @@ use lune_mux::screen::{Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size, View}
 use lune_waits::{Began, QUIET, Span, eventually, eventually_or_stalled, seen_within};
 use luned::api;
 use luned::api::projects::Held;
-use luned::api::terminal::Found;
+use luned::api::terminal::State;
 use luned::folder;
+use luned::program;
 use luned::program::alone;
 use luned::shells;
 use rustix::fs::{Mode, OFlags};
@@ -326,6 +327,14 @@ impl Window {
     }
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("lune shows:\n{}", self.screen().join("\n"));
+        }
+    }
+}
+
 pub fn mode(label: &str) -> String {
     format!("☾ \u{e0b6}{label}\u{e0b4}")
 }
@@ -420,6 +429,15 @@ pub fn grouped(worktree: &api::Worktree) -> Option<Grouped> {
     Grouped::of_tabs(worktree.tabs.iter().map(|tab| tab.views.len()))
 }
 
+pub fn key_of(terminal: &api::Terminal) -> Option<api::TerminalKey> {
+    match terminal.state.as_ref()? {
+        State::Running(running) => running.key,
+        State::Ended(ended) => ended.key,
+        State::Unlisted(key) => Some(*key),
+        State::StateLost(()) | State::StateLooking(()) | State::Sleeping(_) => None,
+    }
+}
+
 pub fn shown(owned: &Owned, folder: &Path) -> Option<api::Worktree> {
     let folder = real(folder);
     let projects = projects_of(owned);
@@ -427,8 +445,7 @@ pub fn shown(owned: &Owned, folder: &Path) -> Option<api::Worktree> {
         .iter()
         .flat_map(|project| project.worktrees().unwrap());
     let mut held = worktrees.filter(|worktree| worktree.folder == folder);
-    let found = |terminal: &api::Terminal| matches!(terminal.found, Some(Found::Key(_)));
-    held.find(|worktree| worktree.terminals.iter().any(found))
+    held.find(|worktree| worktree.terminals.iter().any(|it| key_of(it).is_some()))
         .cloned()
 }
 
@@ -705,10 +722,7 @@ fn a_named_lune_in_a_folder_project_says_the_folder_is_its_one_worktree() {
     let owned = Owned::new();
     let vault = directory("Vault");
     project(&owned.host, Path::new(&real(&vault.path)), None);
-    let output = lune(owned.host.vars(), &vault.path)
-        .arg(" foo ")
-        .output()
-        .unwrap();
+    let output = program::output(lune(owned.host.vars(), &vault.path).arg(" foo ")).unwrap();
     assert_eq!(output.status.code(), Some(1));
     let refusal = String::from_utf8(output.stderr).unwrap();
     let said = ": foo names no project, and Vault is a folder, and its own is its one worktree";
@@ -722,7 +736,7 @@ fn a_lune_whose_terminal_variables_name_no_terminal_opens_nothing() {
     let owned = Owned::new();
     let main = work_in(&owned, "named");
     let mut lune = lune(owned.host.vars(), &main.path);
-    let output = lune.env("LUNE_MUX_TERMINAL", "7").output().unwrap();
+    let output = program::output(lune.env("LUNE_MUX_TERMINAL", "7")).unwrap();
     assert_eq!(output.status.code(), Some(1));
     let refusal = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -749,10 +763,7 @@ fn a_named_lune_says_why_luned_keeps_no_more_projects_rather_than_go_to_another(
         project(&owned.host, Path::new(&real(&dir)), None);
     }
     let dir = directory("new");
-    let output = lune(owned.host.vars(), &dir.path)
-        .arg("new")
-        .output()
-        .unwrap();
+    let output = program::output(lune(owned.host.vars(), &dir.path).arg("new")).unwrap();
     assert_eq!(output.status.code(), Some(1));
     let refusal = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -1036,12 +1047,13 @@ fn said(programs: &[&str], args: &[&str]) -> String {
     let mut failed = Vec::new();
     for program in programs {
         let mut out = tempfile::tempfile().unwrap();
-        let spawned = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(out.try_clone().unwrap())
-            .stderr(out.try_clone().unwrap())
-            .spawn();
+        let spawned = program::spawn(
+            Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(out.try_clone().unwrap())
+                .stderr(out.try_clone().unwrap()),
+        );
         match spawned {
             Ok(mut child) => {
                 let ended = ended_within(program, &mut child);
@@ -1084,7 +1096,7 @@ fn super_shift_t_in_lune_revives_a_closed_view() {
     let first = eventually("lune opens the worktree's first view", || {
         let worktree = shown(&owned, &dir.path)?;
         let terminal = worktree.terminals.first()?;
-        matches!(terminal.found, Some(Found::Key(_))).then_some((worktree.id, terminal.id))
+        key_of(terminal).map(|_| (worktree.id, terminal.id))
     });
     window.seated("revive/main");
     eventually("the view has the keys", || {

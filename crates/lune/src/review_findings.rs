@@ -26,6 +26,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget as _;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
+use crate::actions::Action;
 use crate::brief::{self, BoxRoom};
 use crate::machines::Machine;
 use crate::menu::{self, Hint, PaneKey};
@@ -207,6 +208,13 @@ pub enum LoadOutcome {
     Absent,
     Loaded(Box<LoadedFindings>),
     Failed { error: String },
+}
+
+impl LoadOutcome {
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        matches!(self, LoadOutcome::Failed { .. })
+    }
 }
 
 #[must_use]
@@ -1145,6 +1153,19 @@ impl FindingsUnavailableReason {
     }
 
     #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            FindingsUnavailableReason::Unreachable { .. }
+            | FindingsUnavailableReason::DaemonTooOld { .. }
+            | FindingsUnavailableReason::Failed(_) => true,
+            FindingsUnavailableReason::Loading
+            | FindingsUnavailableReason::NoReviewYet
+            | FindingsUnavailableReason::PrUnknown
+            | FindingsUnavailableReason::HeadMoved { .. } => false,
+        }
+    }
+
+    #[must_use]
     pub fn diff_banner(&self) -> Option<String> {
         match self {
             FindingsUnavailableReason::Loading => Some("Loading review findings…".to_owned()),
@@ -1176,7 +1197,7 @@ impl FindingsUnavailableReason {
     }
 
     #[must_use]
-    pub fn pane_lines(&self) -> (&'static str, String) {
+    pub fn pane_lines(&self, shortcuts: SingleKeyShortcuts) -> (&'static str, String) {
         match self {
             FindingsUnavailableReason::Loading => (
                 "Loading review findings…",
@@ -1204,29 +1225,39 @@ impl FindingsUnavailableReason {
                     short_sha(diff_head)
                 ),
             ),
-            FindingsUnavailableReason::Unreachable { machine } => (
-                "Remote machine unreachable",
-                format!(
-                    "Could not reach {} to load review findings. Retry once the machine is back \
-                     online.",
-                    sanitize_display(machine)
-                ),
-            ),
-            FindingsUnavailableReason::DaemonTooOld { machine } => (
-                "Remote Lune is too old to serve findings",
-                format!(
-                    "{} is running an older version of Lune that does not support reading review \
-                     findings. Update Lune on that machine.",
-                    sanitize_display(machine)
-                ),
-            ),
-            FindingsUnavailableReason::Failed(error) => (
-                "Could not load review findings",
-                format!(
-                    "{}. Press Space r h to open another saved review.",
-                    sanitize_display(error)
-                ),
-            ),
+            FindingsUnavailableReason::Unreachable { machine } => {
+                let retry = reload_key_label(shortcuts);
+                (
+                    "Remote machine unreachable",
+                    format!(
+                        "Could not reach {} to load review findings. Press {retry} to retry once \
+                         the machine is back online.",
+                        sanitize_display(machine)
+                    ),
+                )
+            }
+            FindingsUnavailableReason::DaemonTooOld { machine } => {
+                let retry = reload_key_label(shortcuts);
+                (
+                    "Remote Lune is too old to serve findings",
+                    format!(
+                        "{} is running an older version of Lune that does not support reading \
+                         review findings. Update Lune on that machine, then press {retry} to \
+                         retry.",
+                        sanitize_display(machine)
+                    ),
+                )
+            }
+            FindingsUnavailableReason::Failed(error) => {
+                let retry = reload_key_label(shortcuts);
+                (
+                    "Could not load review findings",
+                    format!(
+                        "{}. Press {retry} to retry, or Space r h to open another saved review.",
+                        sanitize_display(error)
+                    ),
+                )
+            }
         }
     }
 }
@@ -1246,6 +1277,7 @@ pub enum FindingsSyncTarget {
 pub enum FindingsAction {
     None,
     Redraw,
+    Reload,
     Mutate(Box<ReviewMutation>),
     Notice(String),
     JumpToDiff {
@@ -1602,15 +1634,11 @@ impl FindingsPane {
             }
             return false;
         }
+        if self.is_capturing_keys() {
+            return false;
+        }
         match target {
-            FindingsSyncTarget::Unavailable(reason) => {
-                let changed = !matches!(
-                    &self.state,
-                    FindingsPaneState::Unavailable(current) if *current == reason
-                );
-                self.state = FindingsPaneState::Unavailable(reason);
-                changed
-            }
+            FindingsSyncTarget::Unavailable(reason) => self.set_unavailable(reason),
             FindingsSyncTarget::Available {
                 pr,
                 source,
@@ -1624,17 +1652,15 @@ impl FindingsPane {
                             && view.loaded.source == source
                             && *view.loaded.report.head_sha() == head_sha
                 );
-                if same_source && let FindingsPaneState::Loaded(view) = &mut self.state {
-                    if view.editor.is_some() {
-                        return false;
+                if same_source
+                    && !force
+                    && let FindingsPaneState::Loaded(view) = &mut self.state
+                {
+                    if view.worktree_head != worktree_head {
+                        view.worktree_head = worktree_head;
+                        return true;
                     }
-                    if !force {
-                        if view.worktree_head != worktree_head {
-                            view.worktree_head = worktree_head;
-                            return true;
-                        }
-                        return false;
-                    }
+                    return false;
                 }
                 let Some(outcome) = outcome else {
                     return false;
@@ -1837,7 +1863,11 @@ impl FindingsPane {
         if key.kind == KeyEventKind::Release {
             return FindingsAction::None;
         }
+        let pane_key = PaneKey::of(key, shortcuts);
         let FindingsPaneState::Loaded(view) = &mut self.state else {
+            if pane_key == PaneKey::Shortcut('r') {
+                return FindingsAction::Reload;
+            }
             return FindingsAction::None;
         };
         if let Some(mut editor) = view.editor.take() {
@@ -1886,10 +1916,13 @@ impl FindingsPane {
             }
         }
 
-        self.browse_key(PaneKey::of(key, shortcuts), shortcuts)
+        self.browse_key(pane_key, shortcuts)
     }
 
     fn browse_key(&mut self, pane_key: PaneKey, shortcuts: SingleKeyShortcuts) -> FindingsAction {
+        if pane_key == PaneKey::Shortcut('r') {
+            return FindingsAction::Reload;
+        }
         let FindingsPaneState::Loaded(view) = &mut self.state else {
             return FindingsAction::None;
         };
@@ -2257,6 +2290,7 @@ impl FindingsPane {
             crate::review::ReviewCommand::TogglePick => 'x',
             crate::review::ReviewCommand::ActOnPicked => 'a',
             crate::review::ReviewCommand::FileFollowUp => 'f',
+            crate::review::ReviewCommand::ReloadFindings => 'r',
         };
         self.browse_key(PaneKey::Shortcut(shortcut), shortcuts)
     }
@@ -2281,7 +2315,7 @@ impl FindingsPane {
         }
         match &mut self.state {
             FindingsPaneState::Unavailable(reason) => {
-                draw_unavailable_pane(buffer, area, reason);
+                draw_unavailable_pane(buffer, area, reason, shortcuts);
                 crate::cursor::navigation_on_row(buffer, area, area.y)
             }
             FindingsPaneState::Loaded(view) => {
@@ -2308,8 +2342,18 @@ fn selected_item_key(view: &LoadedFindingsView) -> Option<SelectedKey> {
     }
 }
 
-fn draw_unavailable_pane(buffer: &mut Buffer, area: Rect, reason: &FindingsUnavailableReason) {
-    let (title, detail) = reason.pane_lines();
+fn reload_key_label(shortcuts: SingleKeyShortcuts) -> String {
+    menu::pane_key_label('r', shortcuts)
+        .unwrap_or_else(|| menu::space_keys(Action::ReviewReloadFindings))
+}
+
+fn draw_unavailable_pane(
+    buffer: &mut Buffer,
+    area: Rect,
+    reason: &FindingsUnavailableReason,
+    shortcuts: SingleKeyShortcuts,
+) {
+    let (title, detail) = reason.pane_lines(shortcuts);
     let width = usize::from(area.width).saturating_sub(4).max(1);
     let mut lines = vec![
         Line::default(),
@@ -2331,6 +2375,7 @@ fn draw_unavailable_pane(buffer: &mut Buffer, area: Rect, reason: &FindingsUnava
         spans.extend(line.spans);
         lines.push(Line::from(spans));
     }
+    let line_count = lines.len();
     for (row_idx, line) in lines.into_iter().enumerate() {
         let Ok(offset) = u16::try_from(row_idx) else {
             break;
@@ -2339,6 +2384,14 @@ fn draw_unavailable_pane(buffer: &mut Buffer, area: Rect, reason: &FindingsUnava
             break;
         }
         line.render(Rect::new(area.x, area.y + offset, area.width, 1), buffer);
+    }
+    if reason.is_retryable()
+        && line_count < usize::from(area.height)
+        && let Some(hint) = menu::pane_hint('r', shortcuts)
+    {
+        let footer = menu::keys_line(usize::from(area.width), &[(hint, "Retry")]);
+        let footer_y = area.bottom().saturating_sub(1);
+        footer.render(Rect::new(area.x, footer_y, area.width, 1), buffer);
     }
 }
 
@@ -3839,7 +3892,7 @@ mod tests {
             },
             FindingsUnavailableReason::Failed("boom".to_owned()),
         ] {
-            let (title, body) = reason.pane_lines();
+            let (title, body) = reason.pane_lines(SingleKeyShortcuts::Enabled);
             assert_eq!(lune_protocol::copy::has_banned_term(title), None, "{title}");
             assert_eq!(lune_protocol::copy::has_banned_term(&body), None, "{body}");
             assert!(!body.contains("Open the PR on the machine"), "{body}");
@@ -3864,7 +3917,7 @@ mod tests {
             },
             FindingsUnavailableReason::Failed("boom".to_owned()),
         ] {
-            let (_, body) = reason.pane_lines();
+            let (_, body) = reason.pane_lines(SingleKeyShortcuts::Enabled);
             assert!(body.contains("Space r h"), "{body}");
         }
 
@@ -4343,5 +4396,221 @@ mod tests {
             "transient disconnect must not overwrite an active draft editor"
         );
         assert!(pane.is_capturing_keys());
+    }
+
+    #[test]
+    fn a_sync_that_answers_late_keeps_an_open_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let save = |name: &str, head: &GitOid| {
+            let raw = format!(
+                r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Summary","findings":[
+                    {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}
+                ]}}"#
+            );
+            let review = dir.path().join(name);
+            let report = ReviewReport::parse(&raw).unwrap();
+            review_store::save_review_dir(&review, &report, Some("Summary")).unwrap();
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                source: ReviewSource::Local(review),
+                head_sha: head.clone(),
+                worktree_head: None,
+            }
+        };
+        let reviewed = save("reviewed", &GitOid::parse(&"a".repeat(40)).unwrap());
+        let newer = save("newer", &GitOid::parse(&"b".repeat(40)).unwrap());
+
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(&mut pane, reviewed, false));
+        let _ = pane.key(
+            &KeyEvent::from(KeyCode::Char('e')),
+            SingleKeyShortcuts::Enabled,
+        );
+        assert!(pane.paste(" unsaved draft"));
+
+        let unreachable = FindingsUnavailableReason::Unreachable {
+            machine: "far".to_owned(),
+        };
+        assert!(!pane.apply_sync(FindingsSyncTarget::Unavailable(unreachable), None, true));
+        assert!(pane.is_capturing_keys(), "an unreachable machine");
+
+        let failed = LoadOutcome::Failed {
+            error: "boom".to_owned(),
+        };
+        assert!(!pane.apply_sync(newer.clone(), Some(failed), true));
+        assert!(pane.is_capturing_keys(), "a review that cannot be read");
+
+        assert!(!sync_from_disk(&mut pane, newer, true));
+        assert!(pane.is_capturing_keys(), "a newer review");
+    }
+
+    #[test]
+    fn findings_pane_reload_shortcut_and_command_work_across_states_and_respect_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
+
+        let bare_r = KeyEvent::from(KeyCode::Char('r'));
+        let alt_r = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::ALT);
+
+        for reason in [
+            FindingsUnavailableReason::Unreachable {
+                machine: "far".to_owned(),
+            },
+            FindingsUnavailableReason::Failed("boom".to_owned()),
+            FindingsUnavailableReason::DaemonTooOld {
+                machine: "far".to_owned(),
+            },
+        ] {
+            let mut pane = FindingsPane::empty();
+            let _ = pane.set_unavailable(reason);
+            assert_eq!(
+                pane.key(&bare_r, SingleKeyShortcuts::Enabled),
+                FindingsAction::Reload
+            );
+            assert_eq!(
+                pane.key(&alt_r, SingleKeyShortcuts::Alt),
+                FindingsAction::Reload
+            );
+            assert_eq!(
+                pane.key(&bare_r, SingleKeyShortcuts::Alt),
+                FindingsAction::None
+            );
+            assert_eq!(
+                pane.key(&bare_r, SingleKeyShortcuts::Disabled),
+                FindingsAction::None
+            );
+            assert_eq!(
+                pane.run_command(
+                    crate::review::ReviewCommand::ReloadFindings,
+                    SingleKeyShortcuts::Disabled
+                ),
+                FindingsAction::Reload
+            );
+        }
+
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(
+            &mut pane,
+            FindingsSyncTarget::Available {
+                pr,
+                source: ReviewSource::Local(dir.path().to_path_buf()),
+                head_sha: head,
+                worktree_head: None,
+            },
+            false,
+        ));
+        assert_eq!(
+            pane.key(&bare_r, SingleKeyShortcuts::Enabled),
+            FindingsAction::Reload
+        );
+        assert_eq!(
+            pane.key(&alt_r, SingleKeyShortcuts::Alt),
+            FindingsAction::Reload
+        );
+        assert_eq!(
+            pane.key(&bare_r, SingleKeyShortcuts::Disabled),
+            FindingsAction::None
+        );
+        assert_eq!(
+            pane.run_command(
+                crate::review::ReviewCommand::ReloadFindings,
+                SingleKeyShortcuts::Disabled
+            ),
+            FindingsAction::Reload
+        );
+
+        assert_eq!(
+            pane.key(
+                &KeyEvent::from(KeyCode::Char('e')),
+                SingleKeyShortcuts::Enabled
+            ),
+            FindingsAction::Redraw
+        );
+        assert!(pane.is_capturing_keys());
+        assert_eq!(
+            pane.key(&bare_r, SingleKeyShortcuts::Enabled),
+            FindingsAction::Redraw
+        );
+        assert_eq!(
+            pane.key(&alt_r, SingleKeyShortcuts::Alt),
+            FindingsAction::Redraw
+        );
+        assert_eq!(
+            pane.run_command(
+                crate::review::ReviewCommand::ReloadFindings,
+                SingleKeyShortcuts::Disabled
+            ),
+            FindingsAction::None
+        );
+    }
+
+    #[test]
+    fn draw_unavailable_pane_renders_retry_hints_respecting_single_key_shortcuts() {
+        let area = Rect::new(0, 0, 100, 10);
+        let render_text = |pane: &mut FindingsPane, shortcuts: SingleKeyShortcuts| -> String {
+            let mut buf = Buffer::empty(area);
+            let _ = pane.draw(&mut buf, area, shortcuts);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for reason in [
+            FindingsUnavailableReason::Unreachable {
+                machine: "far".to_owned(),
+            },
+            FindingsUnavailableReason::Failed("boom".to_owned()),
+            FindingsUnavailableReason::DaemonTooOld {
+                machine: "far".to_owned(),
+            },
+        ] {
+            let mut pane = FindingsPane::empty();
+            let _ = pane.set_unavailable(reason);
+
+            let enabled_text = render_text(&mut pane, SingleKeyShortcuts::Enabled);
+            assert!(
+                enabled_text.to_lowercase().contains("press r to retry"),
+                "Enabled mode must show r retry hint:\n{enabled_text}"
+            );
+            assert!(
+                enabled_text.contains("Retry"),
+                "Enabled mode must render footer retry hint:\n{enabled_text}"
+            );
+
+            let alt_text = render_text(&mut pane, SingleKeyShortcuts::Alt);
+            assert!(
+                alt_text.to_lowercase().contains("press alt r to retry"),
+                "Alt mode must show Alt R retry hint:\n{alt_text}"
+            );
+
+            let disabled_text = render_text(&mut pane, SingleKeyShortcuts::Disabled);
+            assert!(
+                disabled_text
+                    .to_lowercase()
+                    .contains("press space r r to retry"),
+                "Disabled mode must direct users to Space r r:\n{disabled_text}"
+            );
+            assert!(
+                !disabled_text.to_lowercase().contains("press r to retry"),
+                "Disabled mode must omit bare r hint:\n{disabled_text}"
+            );
+            assert!(
+                !disabled_text.contains("<r>"),
+                "Disabled mode must omit bare r footer hint:\n{disabled_text}"
+            );
+        }
     }
 }

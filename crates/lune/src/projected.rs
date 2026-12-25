@@ -324,17 +324,28 @@ mod tests {
         ProjectId::of(7).unwrap()
     }
 
-    fn terminal(id: u64, found: terminal::Found, topic: Option<&str>) -> api::Terminal {
-        let keyed = matches!(found, terminal::Found::Key(_));
+    fn running_terminal(id: u64, key: api::TerminalKey, topic: Option<&str>) -> api::Terminal {
         let titled = topic.map(|topic| api::Titled {
             topic: Some(topic.to_owned()),
         });
         api::Terminal {
             id,
-            found: Some(found),
             folder: "/w/a".to_owned(),
-            command: keyed.then(|| "sleep 600".to_owned()),
-            titled,
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key),
+                command: Some("sleep 600".to_owned()),
+                titled,
+                shell: None,
+            })),
+            ..api::Terminal::default()
+        }
+    }
+
+    fn lost_terminal(id: u64) -> api::Terminal {
+        api::Terminal {
+            id,
+            folder: "/w/a".to_owned(),
+            state: Some(terminal::State::StateLost(())),
             ..api::Terminal::default()
         }
     }
@@ -352,13 +363,13 @@ mod tests {
     fn host() -> Host {
         let first = api::Worktree {
             terminals: vec![
-                terminal(21, terminal::Found::Key(key(4)), Some("Fixing")),
-                terminal(22, terminal::Found::Lost(()), None),
+                running_terminal(21, key(4), Some("Fixing")),
+                lost_terminal(22),
             ],
             ..row(11, "main")
         };
         let second = api::Worktree {
-            terminals: vec![terminal(23, terminal::Found::Key(key(5)), None)],
+            terminals: vec![running_terminal(23, key(5), None)],
             ..row(12, "docs")
         };
         let worktrees = vec![first, second];
@@ -494,12 +505,7 @@ mod tests {
         let mut looking = host();
         for worktree in rows(kept(&mut looking)) {
             for terminal in &mut worktree.terminals {
-                terminal.found = Some(terminal::Found::Looking(()));
-                terminal.command = None;
-                terminal.titled = None;
-                terminal.shell = None;
-                terminal.held = false;
-                terminal.state = None;
+                terminal.state = Some(terminal::State::StateLooking(()));
             }
         }
         let looking = Projected::adapted(&looking).unwrap();

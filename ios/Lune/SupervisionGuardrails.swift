@@ -135,6 +135,21 @@ struct DestructiveConfirmation {
         )
     }
 
+    static func closingTurn(
+        busy: Bool,
+        cancel: @escaping () -> Void,
+        dismiss: @escaping () -> Void
+    ) -> Self? {
+        guard busy else {
+            dismiss()
+            return nil
+        }
+        return cancelActiveTurn {
+            cancel()
+            dismiss()
+        }
+    }
+
     static func removeOvernightOrder(
         _ label: String, on machine: String, action: @escaping () -> Void
     ) -> Self {

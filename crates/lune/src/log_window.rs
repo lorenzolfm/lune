@@ -200,20 +200,13 @@ impl LogWindow {
             (self.above, self.below) = (skipped, hidden - skipped);
             self.top = Some(shown[at].mark());
             cadence.age(shown[at].at().system, wall);
-            let lines: Vec<Line<'static>> = under
-                .into_iter()
-                .skip(skipped)
-                .take(room)
-                .enumerate()
-                .map(|(offset, line)| {
-                    let state = if offset == 0 {
-                        moonlight::SelectionState::Focused
-                    } else {
-                        moonlight::SelectionState::None
-                    };
-                    moonlight::selection_line(line, state, menu::BOX_HIGHLIGHT)
-                })
-                .collect();
+            let state = moonlight::SelectionState::Focused;
+            let lines: Vec<Line<'static>> = moonlight::selection_lines(
+                under.into_iter().skip(skipped).take(room),
+                state,
+                state.box_ground(),
+            )
+            .collect();
             assert_eq!(lines.len(), room, "a tall entry fills the window");
             return (lines, 0);
         }
@@ -251,24 +244,8 @@ impl LogWindow {
             if index == at {
                 active_row = lines.len();
             }
-            for (offset, line) in entry.into_iter().enumerate() {
-                let (state, ground) = if index == at {
-                    (
-                        if offset == 0 {
-                            moonlight::SelectionState::Focused
-                        } else {
-                            moonlight::SelectionState::None
-                        },
-                        menu::BOX_HIGHLIGHT,
-                    )
-                } else {
-                    (
-                        moonlight::SelectionState::None,
-                        ratatui::style::Color::Reset,
-                    )
-                };
-                lines.push(moonlight::selection_line(line, state, ground));
-            }
+            let state = moonlight::SelectionState::focused_if(index == at);
+            lines.extend(moonlight::selection_lines(entry, state, state.box_ground()));
         }
         for notice in shown.iter().skip(at + 1) {
             let below = entry(notice, entry_width, wall);
@@ -276,13 +253,8 @@ impl LogWindow {
                 break;
             }
             cadence.age(notice.at().system, wall);
-            lines.extend(below.into_iter().map(|line| {
-                moonlight::selection_line(
-                    line,
-                    moonlight::SelectionState::None,
-                    ratatui::style::Color::Reset,
-                )
-            }));
+            let state = moonlight::SelectionState::None;
+            lines.extend(moonlight::selection_lines(below, state, state.box_ground()));
         }
         assert!(lines.len() <= room, "the page fits the window's room");
         (lines, active_row)

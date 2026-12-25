@@ -469,8 +469,12 @@ impl PullPage {
 
     #[must_use]
     pub fn repository_key(&self) -> String {
-        format!("{}/{}", unprefixed(&self.host), self.repository).to_ascii_lowercase()
+        repository_key(&self.host, &self.repository)
     }
+}
+
+fn repository_key(host: &str, repository: &NameWithOwner) -> String {
+    format!("{}/{repository}", unprefixed(host)).to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug)]
@@ -773,6 +777,11 @@ impl GitHubIssuePage {
     pub fn is_on_github(&self) -> bool {
         same_host(&self.host, GITHUB)
     }
+
+    #[must_use]
+    pub fn repository_key(&self) -> String {
+        repository_key(&self.host, &self.repository)
+    }
 }
 
 impl PartialEq for GitHubIssuePage {
@@ -915,10 +924,7 @@ impl Issue {
 
     #[must_use]
     pub fn label(&self) -> String {
-        match &self.kind {
-            IssueKind::GitHub { page, .. } => page.number().to_string(),
-            IssueKind::Linear(page) => page.key().to_string(),
-        }
+        self.page().label()
     }
 
     #[must_use]

@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
@@ -236,33 +236,50 @@ pub const AGY_HISTORY_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const _: () = assert!(AGY_HISTORY_BYTES_MAX > 0);
 
 #[derive(Debug, Default)]
-pub struct AgyWorkspaces {
+struct AgyWorkspacesState {
     read_at: Option<(u64, SystemTime)>,
     by_session: HashMap<SessionId, Dir>,
 }
 
-impl AgyWorkspaces {
+#[derive(Debug)]
+pub struct AgyWorkspacesSnapshot(Arc<AgyWorkspacesState>);
+
+impl AgyWorkspacesSnapshot {
     #[must_use]
     pub fn of(&self, session: &SessionId) -> Option<&Dir> {
-        self.by_session.get(session)
+        self.0.by_session.get(session)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AgyWorkspaces {
+    state: RwLock<Arc<AgyWorkspacesState>>,
+}
+
+impl AgyWorkspaces {
+    fn snapshot(&self) -> AgyWorkspacesSnapshot {
+        AgyWorkspacesSnapshot(Arc::clone(
+            &self.state.read().unwrap_or_else(PoisonError::into_inner),
+        ))
     }
 
-    pub fn refresh(&mut self, folders: &Folders) {
+    pub fn refresh(&self, folders: &Folders) -> AgyWorkspacesSnapshot {
         let Some(agy) = folders.folder(TranscriptHarness::Antigravity) else {
-            return;
+            return self.snapshot();
         };
         let path = agy.join("history.jsonl");
         let Ok(meta) = fs::metadata(&path) else {
-            return;
+            return self.snapshot();
         };
         let read_at = Some((meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)));
-        if self.read_at == read_at {
-            return;
+        let current = self.snapshot();
+        if current.0.read_at == read_at {
+            return current;
         }
         let Ok(history) = agy_history(&path) else {
-            return;
+            return current;
         };
-        self.by_session = history
+        let by_session = history
             .lines()
             .filter_map(|line| {
                 let record: Value = serde_json::from_str(line).ok()?;
@@ -270,7 +287,12 @@ impl AgyWorkspaces {
                 Some((session, said_cwd(&record["workspace"])?))
             })
             .collect();
-        self.read_at = read_at;
+        let next = Arc::new(AgyWorkspacesState {
+            read_at,
+            by_session,
+        });
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        AgyWorkspacesSnapshot(next)
     }
 }
 
@@ -604,6 +626,48 @@ fn enumerate_harness_sessions(
     hit_cap
 }
 
+fn scan_dir_entries(
+    dir: &Path,
+    max_len: usize,
+    deadline: Instant,
+    out: &mut Vec<SessionFile>,
+    mut visit: impl FnMut(&fs::DirEntry, &str, &mut Vec<SessionFile>),
+) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for (index, entry) in entries.flatten().enumerate() {
+        if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
+            return true;
+        }
+        if out.len() >= max_len {
+            return true;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        visit(&entry, name, out);
+    }
+    false
+}
+
+fn scan_session_files(
+    dir: &Path,
+    harness: TranscriptHarness,
+    max_len: usize,
+    deadline: Instant,
+    out: &mut Vec<SessionFile>,
+    mut parse_id: impl FnMut(&str) -> Option<SessionId>,
+) -> bool {
+    scan_dir_entries(dir, max_len, deadline, out, |entry, name, out| {
+        let Some(id) = parse_id(name) else {
+            return;
+        };
+        push_session_entry(harness, id, entry, out);
+    })
+}
+
 fn enumerate_claude_sessions(
     root: &Path,
     max_len: usize,
@@ -615,27 +679,15 @@ fn enumerate_claude_sessions(
         if deadline_reached(deadline) {
             return true;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for (index, entry) in entries.flatten().enumerate() {
-            if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
-                return true;
-            }
-            if out.len() >= max_len {
-                return true;
-            }
-            let file_name = entry.file_name();
-            let Some(stem) = file_name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".jsonl"))
-            else {
-                continue;
-            };
-            let Some(id) = SessionId::parse(stem) else {
-                continue;
-            };
-            push_session_entry(TranscriptHarness::Claude, id, &entry, out);
+        if scan_session_files(
+            &dir,
+            TranscriptHarness::Claude,
+            max_len,
+            deadline,
+            out,
+            |name| name.strip_suffix(".jsonl").and_then(SessionId::parse),
+        ) {
+            return true;
         }
     }
     false
@@ -647,30 +699,22 @@ fn enumerate_agy_sessions(
     deadline: Instant,
     out: &mut Vec<SessionFile>,
 ) -> bool {
-    let Ok(entries) = fs::read_dir(root.join("brain")) else {
-        return false;
-    };
-    for (index, entry) in entries.flatten().enumerate() {
-        if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
-            return true;
-        }
-        if out.len() >= max_len {
-            return true;
-        }
-        if !entry_is_dir(&entry) {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        let Some(id) = SessionId::parse(name) else {
-            continue;
-        };
-        let transcript = entry.path().join(".system_generated/logs/transcript.jsonl");
-        push_session_file(TranscriptHarness::Antigravity, id, transcript, out);
-    }
-    false
+    scan_dir_entries(
+        &root.join("brain"),
+        max_len,
+        deadline,
+        out,
+        |entry, name, out| {
+            if !entry_is_dir(entry) {
+                return;
+            }
+            let Some(id) = SessionId::parse(name) else {
+                return;
+            };
+            let transcript = entry.path().join(".system_generated/logs/transcript.jsonl");
+            push_session_file(TranscriptHarness::Antigravity, id, transcript, out);
+        },
+    )
 }
 
 fn enumerate_pi_sessions(
@@ -689,26 +733,15 @@ fn enumerate_pi_sessions(
         if !entry_is_dir(&folder) {
             continue;
         }
-        let folder_path = folder.path();
-        let Ok(entries) = fs::read_dir(&folder_path) else {
-            continue;
-        };
-        for (index, entry) in entries.flatten().enumerate() {
-            if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
-                return true;
-            }
-            if out.len() >= max_len {
-                return true;
-            }
-            let file_name = entry.file_name();
-            let Some(id) = file_name
-                .to_str()
-                .and_then(pi_session_id_from_name)
-                .and_then(SessionId::parse)
-            else {
-                continue;
-            };
-            push_session_entry(TranscriptHarness::Pi, id, &entry, out);
+        if scan_session_files(
+            &folder.path(),
+            TranscriptHarness::Pi,
+            max_len,
+            deadline,
+            out,
+            |name| pi_session_id_from_name(name).and_then(SessionId::parse),
+        ) {
+            return true;
         }
     }
     false
@@ -756,21 +789,15 @@ fn enumerate_codex_sessions(
                 if deadline_reached(deadline) {
                     return true;
                 }
-                let Ok(entries) = fs::read_dir(&day) else {
-                    continue;
-                };
-                for (index, entry) in entries.flatten().enumerate() {
-                    if index.is_multiple_of(DEADLINE_CHECK_ENTRIES) && deadline_reached(deadline) {
-                        return true;
-                    }
-                    if out.len() >= max_len {
-                        return true;
-                    }
-                    let file_name = entry.file_name();
-                    let Some(id) = file_name.to_str().and_then(codex_rollout_session_id) else {
-                        continue;
-                    };
-                    push_session_entry(TranscriptHarness::Codex, id, &entry, out);
+                if scan_session_files(
+                    &day,
+                    TranscriptHarness::Codex,
+                    max_len,
+                    deadline,
+                    out,
+                    codex_rollout_session_id,
+                ) {
+                    return true;
                 }
             }
         }
@@ -4782,5 +4809,162 @@ mod tests {
         let (stopped, deadline_truncated) = folders.enumerate_sessions(None, 32, Instant::now());
         assert!(deadline_truncated);
         assert_eq!(stopped, []);
+    }
+
+    #[test]
+    fn scan_session_files_distinguishes_exact_fit_overflow_and_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let far = Instant::now() + std::time::Duration::from_secs(3600);
+
+        let mut missing_out = Vec::new();
+        assert!(!scan_session_files(
+            &dir.path().join("missing"),
+            TranscriptHarness::Claude,
+            2,
+            far,
+            &mut missing_out,
+            |name| name.strip_suffix(".jsonl").and_then(SessionId::parse),
+        ));
+        assert_eq!(missing_out, []);
+
+        let first = dir
+            .path()
+            .join("11111111-1111-4111-8111-111111111111.jsonl");
+        let second = dir
+            .path()
+            .join("22222222-2222-4222-8222-222222222222.jsonl");
+        fs::write(&first, "{}\n").unwrap();
+        fs::write(&second, "{}\n").unwrap();
+
+        let mut exact_out = Vec::new();
+        assert!(!scan_session_files(
+            dir.path(),
+            TranscriptHarness::Claude,
+            2,
+            far,
+            &mut exact_out,
+            |name| name.strip_suffix(".jsonl").and_then(SessionId::parse),
+        ));
+        assert_eq!(exact_out.len(), 2);
+
+        let mut overflow_out = Vec::new();
+        assert!(scan_session_files(
+            dir.path(),
+            TranscriptHarness::Claude,
+            1,
+            far,
+            &mut overflow_out,
+            |name| name.strip_suffix(".jsonl").and_then(SessionId::parse),
+        ));
+        assert_eq!(overflow_out.len(), 1);
+    }
+
+    #[test]
+    fn enumerate_harnesses_respect_max_len_exact_fit_and_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let far = Instant::now() + std::time::Duration::from_secs(3600);
+
+        let claude = dir.path().join("claude");
+        fs::create_dir_all(claude.join("projects/p1")).unwrap();
+        fs::create_dir_all(claude.join("projects/p2")).unwrap();
+        fs::write(
+            claude.join("projects/p1/11111111-1111-4111-8111-111111111111.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        fs::write(
+            claude.join("projects/p2/22222222-2222-4222-8222-222222222222.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+
+        let mut claude_exact = Vec::new();
+        assert!(!enumerate_claude_sessions(
+            &claude,
+            2,
+            far,
+            &mut claude_exact
+        ));
+        assert_eq!(claude_exact.len(), 2);
+
+        let mut claude_overflow = Vec::new();
+        assert!(enumerate_claude_sessions(
+            &claude,
+            1,
+            far,
+            &mut claude_overflow
+        ));
+        assert_eq!(claude_overflow.len(), 1);
+
+        let agy = dir.path().join("agy");
+        let agy_a = agy.join(
+            "brain/33333333-3333-4333-8333-333333333333/.system_generated/logs/transcript.jsonl",
+        );
+        let agy_b = agy.join(
+            "brain/44444444-4444-4444-8444-444444444444/.system_generated/logs/transcript.jsonl",
+        );
+        fs::create_dir_all(agy_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(agy_b.parent().unwrap()).unwrap();
+        fs::write(&agy_a, "{}\n").unwrap();
+        fs::write(&agy_b, "{}\n").unwrap();
+
+        let mut agy_exact = Vec::new();
+        assert!(!enumerate_agy_sessions(&agy, 2, far, &mut agy_exact));
+        assert_eq!(agy_exact.len(), 2);
+
+        let mut agy_overflow = Vec::new();
+        assert!(enumerate_agy_sessions(&agy, 1, far, &mut agy_overflow));
+        assert_eq!(agy_overflow.len(), 1);
+
+        let pi = dir.path().join("pi");
+        fs::create_dir_all(pi.join("sessions/p")).unwrap();
+        fs::write(
+            pi.join("sessions/p/20261220_55555555-5555-4555-8555-555555555555.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        fs::write(
+            pi.join("sessions/p/20261220_66666666-6666-4666-8666-666666666666.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+
+        let mut pi_exact = Vec::new();
+        assert!(!enumerate_pi_sessions(&pi, 2, far, &mut pi_exact));
+        assert_eq!(pi_exact.len(), 2);
+
+        let mut pi_overflow = Vec::new();
+        assert!(enumerate_pi_sessions(&pi, 1, far, &mut pi_overflow));
+        assert_eq!(pi_overflow.len(), 1);
+
+        let codex = dir.path().join("codex");
+        fs::create_dir_all(codex.join("sessions/2026/12/20")).unwrap();
+        fs::write(
+            codex.join(
+                "sessions/2026/12/20/rollout-2026-12-20-019a0000-0000-7000-8000-000000000001.jsonl",
+            ),
+            "{}\n",
+        )
+        .unwrap();
+        fs::write(
+            codex.join(
+                "sessions/2026/12/20/rollout-2026-12-20-019a0000-0000-7000-8000-000000000002.jsonl",
+            ),
+            "{}\n",
+        )
+        .unwrap();
+
+        let mut codex_exact = Vec::new();
+        assert!(!enumerate_codex_sessions(&codex, 2, far, &mut codex_exact));
+        assert_eq!(codex_exact.len(), 2);
+
+        let mut codex_overflow = Vec::new();
+        assert!(enumerate_codex_sessions(
+            &codex,
+            1,
+            far,
+            &mut codex_overflow
+        ));
+        assert_eq!(codex_overflow.len(), 1);
     }
 }

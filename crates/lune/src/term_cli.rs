@@ -321,7 +321,7 @@ async fn execute(daemon: &Shared, action: &Action) -> Result<(), String> {
 
 async fn snapshot_for(daemon: &Shared, on: Option<&Destination>) -> Result<Snapshot, String> {
     let host = daemon
-        .snapshot(luned::ANSWER, LocalWatch::Client)
+        .snapshot(daemon::ASKING, LocalWatch::Client)
         .await
         .map_err(|error| error.said(None))?
         .into_host();
@@ -628,9 +628,10 @@ async fn run_open(
         },
         opens: Some(opens.to_api()),
         name: name.map(str::to_owned),
+        ask: None,
     };
     let response = daemon
-        .open_terminal(luned::ANSWER, request)
+        .open_terminal(daemon::ASKING, request)
         .await
         .map_err(|error| error.said(None))?;
     let terminal = response
@@ -658,7 +659,7 @@ async fn run_close(
         })),
     };
     daemon
-        .change_projects(luned::ANSWER, request)
+        .change_projects(daemon::ASKING, request)
         .await
         .map_err(|error| error.said(None))?;
     Ok(())
@@ -686,7 +687,7 @@ async fn run_rename(
         })),
     };
     daemon
-        .change_projects(luned::ANSWER, request)
+        .change_projects(daemon::ASKING, request)
         .await
         .map_err(|error| error.said(None))?;
     Ok(())
@@ -705,7 +706,7 @@ async fn run_focus(
         terminal: Some(resolved.key.into()),
     };
     daemon
-        .focus_view(luned::ANSWER, request)
+        .focus_view(daemon::ASKING, request)
         .await
         .map_err(|error| error.said(None))?;
     Ok(())
@@ -734,7 +735,7 @@ async fn run_send(
         pressed,
     };
     daemon
-        .send_input(luned::ANSWER, request)
+        .send_input(daemon::ASKING, request)
         .await
         .map_err(|error| error.said(None))?;
     Ok(())
@@ -760,7 +761,7 @@ async fn run_read(
         dumped: dumped.into(),
     };
     let response = daemon
-        .dump_terminal(luned::ANSWER, request)
+        .dump_terminal(daemon::ASKING, request)
         .await
         .map_err(|error| error.said(None))?;
     let mut stdout = io::stdout().lock();
@@ -975,6 +976,7 @@ mod tests {
             folder: dir.clone(),
             tab: 0,
             views: vec![rows::View::Terminal(Box::new(Terminal {
+                ship_log: false,
                 id: ViewId::of(20).expect("non-zero view"),
                 name: None,
                 cwd: dir.clone(),
@@ -985,6 +987,7 @@ mod tests {
                     told: Told::Unhooked,
                 },
                 orchestrator: None,
+                ask: None,
             }))],
             used: None,
             seen: Seen::Missing,

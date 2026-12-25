@@ -4,7 +4,7 @@ import Observation
 
 @Observable
 @MainActor
-final class Luned {
+final class Luned: OvernightQueueFetching {
     private static let hostsKey = "hosts"
     private static let hostKey = "host"
     private static let reachedKey = "reached"

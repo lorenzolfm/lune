@@ -385,11 +385,6 @@ impl RowsRead {
         self.epoch
     }
 
-    #[must_use]
-    pub fn into_lines(self) -> Vec<Line> {
-        self.lines
-    }
-
     pub fn heard(response: api::ReadRowsResponse) -> Result<RowsRead, String> {
         let size = size_heard("read rows", response.size)?;
         let max = usize::try_from(lune_protocol::MUX_READ_ROWS_MAX)

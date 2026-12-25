@@ -4,7 +4,7 @@ import Foundation
 final class ModelGatherer<Input: Sendable, Output: Sendable> {
     private let window: Duration
     private let compute: @Sendable (Input) -> Output
-    private let isEqual: (Output, Output) -> Bool
+    private let isEqual: @Sendable (Output, Output) -> Bool
     private let current: () -> Output
     private let apply: (Output) -> Void
     private var generation: UInt64 = 0
@@ -14,7 +14,7 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
     init(
         window: Duration = .milliseconds(75),
         compute: @escaping @Sendable (Input) -> Output,
-        isEqual: @escaping (Output, Output) -> Bool,
+        isEqual: @escaping @Sendable (Output, Output) -> Bool,
         current: @escaping () -> Output,
         apply: @escaping (Output) -> Void
     ) {
@@ -69,16 +69,19 @@ final class ModelGatherer<Input: Sendable, Output: Sendable> {
         generation += 1
         let targetGeneration = generation
         let work = compute
+        let compare = isEqual
+        let baseline = current()
         inFlight?.cancel()
         inFlight = Task { @MainActor [weak self] in
             let detached = Task.detached(priority: .userInitiated) {
-                work(snapshot)
+                let output = work(snapshot)
+                return (output, compare(baseline, output))
             }
-            let output = await detached.value
+            let (output, unchanged) = await detached.value
             guard let self else { return }
             guard targetGeneration == self.generation else { return }
             self.inFlight = nil
-            if !self.isEqual(self.current(), output) {
+            if !unchanged {
                 self.apply(output)
             }
         }

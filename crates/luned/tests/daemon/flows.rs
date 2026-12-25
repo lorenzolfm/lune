@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use lune_waits::{eventually, eventually_or_stalled, eventually_showing};
+use luned::program;
 use serde_json::json;
 
 use crate::host::{Host, LUNE, script};
-use crate::journal::journal;
+use crate::journal::{journal, origin_on_github};
 use crate::own::Owned;
 use crate::worktree::{cloned_as_wt, git};
 
@@ -17,7 +18,7 @@ pub fn lune(host: &Host, from: &Path, args: &[&str]) -> Output {
     let mut lune = host.vars().command(&LUNE);
     luned::local_git(&mut lune);
     lune.current_dir(from).args(args);
-    lune.output().unwrap()
+    program::output(&mut lune).unwrap()
 }
 
 pub fn said(output: &Output) -> String {
@@ -146,7 +147,7 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(
         listed
             .lines()
-            .any(|line| line.starts_with(&format!("{dir}  default"))),
+            .any(|line| line.starts_with(&format!("  {dir}  default"))),
         "{listed}"
     );
 
@@ -158,7 +159,7 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(
         after_list
             .lines()
-            .any(|line| line.starts_with(&format!("{dir}  default"))),
+            .any(|line| line.starts_with(&format!("  {dir}  default"))),
         "{after_list}"
     );
     let after_status = said(&lune(&owned.host, &feat, &["flow", "status"]));
@@ -553,7 +554,7 @@ pub fn head_oid(dir: &Path) -> String {
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"]);
-    let output = command.output().unwrap();
+    let output = program::output(&mut command).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -636,7 +637,7 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     assert!(queued.contains("harness: claude\n"), "{queued}");
     assert!(queued.contains("status: queued\n"), "{queued}");
     assert!(
-        queued.contains("detail: #1 in the queue: this machine runs 1 flow, at its limit of 1\n"),
+        queued.contains("detail: waits for a machine slot, 1 of 1 running\n"),
         "{queued}"
     );
     assert!(queued.contains("controls: abort\n"), "{queued}");
@@ -831,11 +832,12 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
     });
     eventually("the local feature branch is deleted", || {
         let mut branches = Command::new("git");
-        let listed = luned::local_git(&mut branches)
-            .current_dir(&main)
-            .args(["branch", "--list", "feat"])
-            .output()
-            .unwrap();
+        let listed = program::output(
+            luned::local_git(&mut branches)
+                .current_dir(&main)
+                .args(["branch", "--list", "feat"]),
+        )
+        .unwrap();
         said(&listed).is_empty().then_some(())
     });
     git(&up, &["rev-parse", "--verify", "refs/heads/feat"]);
@@ -1511,11 +1513,12 @@ esac
     );
     assert!(context_md.contains("<untrusted-pr-data>"), "{context_md}");
 
-    let git_status = Command::new("git")
-        .current_dir(&worktree)
-        .args(["status", "--porcelain"])
-        .output()
-        .unwrap();
+    let git_status = program::output(
+        Command::new("git")
+            .current_dir(&worktree)
+            .args(["status", "--porcelain"]),
+    )
+    .unwrap();
     assert!(
         git_status.stdout.is_empty(),
         "worktree must remain clean: {}",
@@ -1788,12 +1791,13 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     let stage1_stamp = fs::read_to_string(&stamp_file).unwrap();
     let mut paused_report = owned.host.vars().command(&LUNE);
     luned::local_git(&mut paused_report);
-    let refused_paused = paused_report
-        .current_dir(&feat)
-        .env(lune_domain::flows::STEP_STAMP_ENV, &stage1_stamp)
-        .args(["flow", "report", "too late"])
-        .output()
-        .unwrap();
+    let refused_paused = program::output(
+        paused_report
+            .current_dir(&feat)
+            .env(lune_domain::flows::STEP_STAMP_ENV, &stage1_stamp)
+            .args(["flow", "report", "too late"]),
+    )
+    .unwrap();
     assert!(
         !refused_paused.status.success(),
         "reporting on a paused flow with its prior stamp must be refused"
@@ -1825,56 +1829,25 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
 }
 
-#[test]
-fn ship_picked_skills_replace_review_stage_skip_when_empty_and_survive_luned_restart() {
-    let mut owned = Owned::new();
-    owned.spawn_mux(|_| {});
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (up, clone) = (scratch.join("up"), scratch.join("n"));
-    cloned_as_wt(&scratch, &up, &clone);
-    let bare = clone.join(".bare");
-    let origin_url = "git@github.com:owner/repo.git";
-    git(&bare, &["config", "remote.origin.url", origin_url]);
-    git(
-        &bare,
-        &[
-            "config",
-            "--add",
-            &format!("url.{}.insteadOf", up.display()),
-            origin_url,
-        ],
-    );
-    git(
-        &bare,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ],
-    );
-    for (key, value) in [
-        ("user.name", "t"),
-        ("user.email", "t@t"),
-        ("commit.gpgsign", "false"),
-        ("core.hooksPath", "/dev/null"),
-    ] {
-        git(&bare, &["config", key, value]);
-    }
-    git(&bare, &["fetch", "-q", "origin"]);
-    git(
-        &bare,
-        &[
-            "symbolic-ref",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/origin/main",
-        ],
-    );
-    let main = clone.join("main");
+struct ShipClone {
+    owned: Owned,
+    _scratch: tempfile::TempDir,
+    clone: PathBuf,
+    calls: PathBuf,
+}
 
-    let calls = scratch.join("ship-calls.log");
-    let claude_script = format!(
-        r#"prompt=""
+impl ShipClone {
+    fn new() -> ShipClone {
+        let mut owned = Owned::new();
+        owned.spawn_mux(|_| {});
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let (up, clone) = (root.join("up"), root.join("n"));
+        cloned_as_wt(&root, &up, &clone);
+        origin_on_github(&up, &clone);
+        let calls = root.join("ship-calls.log");
+        let claude_script = format!(
+            r#"prompt=""
 prev=""
 for arg in "$@"; do
   if [ "$prev" = "--" ]; then
@@ -1888,21 +1861,38 @@ printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-ship"}}'
 printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
 printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
 "#,
-        calls = calls.display(),
-    );
-    script(&owned.host.bin().join("claude"), &claude_script);
+            calls = calls.display(),
+        );
+        script(&owned.host.bin().join("claude"), &claude_script);
+        ShipClone {
+            owned,
+            _scratch: scratch,
+            clone,
+            calls,
+        }
+    }
 
-    let open_draft_pr = |host: &Host, wt: &Path, name: &str, pr_num: u32| {
-        let head = head_oid(wt);
-        host.gh.open(
+    fn branch(&self, name: &str) -> PathBuf {
+        let main = self.clone.join("main");
+        said(&lune(&self.owned.host, &main, &["start", name]));
+        let wt = self.clone.join(name);
+        fs::write(wt.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+        git(&wt, &["add", &format!("{name}.txt")]);
+        git(&wt, &["commit", "-q", "-m", name]);
+        git(&wt, &["push", "-q", "-u", "origin", name]);
+        wt
+    }
+
+    fn open_draft(&self, wt: &Path, name: &str, number: u32) {
+        self.owned.host.gh.open(
             name,
             &json!({
                 "state": "OPEN",
                 "isDraft": true,
-                "url": format!("https://github.com/owner/repo/pull/{pr_num}"),
+                "url": format!("https://github.com/owner/repo/pull/{number}"),
                 "baseRefName": "main",
                 "headRefName": name,
-                "headRefOid": head,
+                "headRefOid": head_oid(wt),
                 "mergeable": "MERGEABLE",
                 "mergeStateStatus": "CLEAN",
                 "statusCheckRollup": [
@@ -1915,169 +1905,73 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 ]
             }),
         );
-    };
+    }
 
-    let make_branch = |host: &Host, name: &str| {
-        said(&lune(host, &main, &["start", name]));
-        let wt = clone.join(name);
-        fs::write(wt.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
-        git(&wt, &["add", &format!("{name}.txt")]);
-        git(&wt, &["commit", "-q", "-m", name]);
-        git(&wt, &["push", "-q", "-u", "origin", name]);
-        wt
-    };
+    fn ship(&self, wt: &Path, prompt: &str, skills: &[&str]) {
+        let mut args = vec!["flow", "start", "--harness", "claude", "--prompt", prompt];
+        args.extend(skills);
+        said(&lune(&self.owned.host, wt, &args));
+    }
 
-    let one = make_branch(&owned.host, "ship-one");
-    said(&lune(
-        &owned.host,
-        &one,
-        &[
-            "flow",
-            "start",
-            "--harness",
-            "claude",
-            "--prompt",
-            "implement one",
-            "--skills",
-            "tigerstyle",
-        ],
-    ));
+    fn status(&self, wt: &Path) -> String {
+        said(&lune(&self.owned.host, wt, &["flow", "status"]))
+    }
+
+    fn reaches_land(&self, what: &str, wt: &Path, stage: &str) {
+        eventually(what, || {
+            let out = self.status(wt);
+            (out.contains(stage) && out.contains("status: pull request is a draft")).then_some(())
+        });
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(&self.calls).unwrap()
+    }
+}
+
+const NO_PULL_NUDGE: &str = "Your run ended without an open pull request.";
+
+#[test]
+fn a_picked_skill_replaces_the_review_stage_and_survives_a_luned_restart() {
+    let mut ship = ShipClone::new();
+    let one = ship.branch("ship-one");
+    ship.ship(&one, "implement one", &["--skills", "tigerstyle"]);
     let paused_one = eventually("ship-one pauses after implement with no PR yet", || {
-        let out = said(&lune(&owned.host, &one, &["flow", "status"]));
+        let out = ship.status(&one);
         (out.contains("status: no pull request") && offers_control(&out, "skip")).then_some(out)
     });
     assert!(paused_one.contains("stage: 1/3 implement"), "{paused_one}");
 
-    owned.stop_daemon();
-    owned.start_daemon();
+    ship.owned.stop_daemon();
+    ship.owned.start_daemon();
     eventually("ship-one is ready to skip after restart", || {
-        let out = said(&lune(&owned.host, &one, &["flow", "status"]));
-        offers_control(&out, "skip").then_some(out)
+        offers_control(&ship.status(&one), "skip").then_some(())
     });
-    open_draft_pr(&owned.host, &one, "ship-one", 101);
-    said(&lune(&owned.host, &one, &["flow", "skip"]));
-    let landed_one = eventually("ship-one runs 1-skill review and reaches land", || {
-        let out = said(&lune(&owned.host, &one, &["flow", "status"]));
-        (out.contains("stage: 3/3 land") && out.contains("status: pull request is a draft"))
-            .then_some(out)
-    });
-    assert!(landed_one.contains("stage: 3/3 land"), "{landed_one}");
-    let one_log = logged(&owned.host);
+    ship.open_draft(&one, "ship-one", 101);
+    said(&lune(&ship.owned.host, &one, &["flow", "skip"]));
+    ship.reaches_land(
+        "ship-one runs 1-skill review and reaches land",
+        &one,
+        "stage: 3/3 land",
+    );
+    let one_log = logged(&ship.owned.host);
     assert!(
         one_log.contains("stage 2/3 tigerstyle (skill tigerstyle)"),
         "single picked skill must survive restart and run in review stage:\n{one_log}"
     );
-    said(&lune(&owned.host, &one, &["flow", "abort"]));
 
-    let three = make_branch(&owned.host, "ship-three");
-    open_draft_pr(&owned.host, &three, "ship-three", 102);
-    said(&lune(
-        &owned.host,
-        &three,
-        &[
-            "flow",
-            "start",
-            "--harness",
-            "claude",
-            "--prompt",
-            "implement three",
-            "--skills",
-            "security-audit,tigerstyle,code-review",
-        ],
-    ));
-    let landed_three = eventually(
-        "ship-three finishes 3-skill review and reaches land",
-        || {
-            let out = said(&lune(&owned.host, &three, &["flow", "status"]));
-            (out.contains("stage: 3/3 land") && out.contains("status: pull request is a draft"))
-                .then_some(out)
-        },
-    );
-    assert!(landed_three.contains("stage: 3/3 land"), "{landed_three}");
-    let three_log = logged(&owned.host);
-    assert!(
-        three_log.contains("stage 2/3 review (skills security-audit, tigerstyle, code-review)"),
-        "all three picked skills must appear in stage log:\n{three_log}"
-    );
-    said(&lune(&owned.host, &three, &["flow", "abort"]));
-
-    let zero = make_branch(&owned.host, "ship-zero");
-    open_draft_pr(&owned.host, &zero, "ship-zero", 103);
-    said(&lune(
-        &owned.host,
-        &zero,
-        &[
-            "flow",
-            "start",
-            "--harness",
-            "claude",
-            "--prompt",
-            "implement zero",
-            "--skills",
-            "",
-        ],
-    ));
-    let zero_status = eventually("ship-zero skips review and reaches 2/2 land", || {
-        let out = said(&lune(&owned.host, &zero, &["flow", "status"]));
-        (out.contains("stage: 2/2 land") && out.contains("status: pull request is a draft"))
-            .then_some(out)
-    });
-    assert!(
-        zero_status.contains("stage: 2/2 land"),
-        "0 picked skills must drop review stage:\n{zero_status}"
-    );
-    said(&lune(&owned.host, &zero, &["flow", "abort"]));
-
-    let def = make_branch(&owned.host, "ship-default");
-    open_draft_pr(&owned.host, &def, "ship-default", 104);
-    said(&lune(
-        &owned.host,
-        &def,
-        &[
-            "flow",
-            "start",
-            "--harness",
-            "claude",
-            "--prompt",
-            "implement default",
-        ],
-    ));
-    eventually(
-        "ship-default finishes default review and reaches land",
-        || {
-            let out = said(&lune(&owned.host, &def, &["flow", "status"]));
-            (out.contains("stage: 3/3 land") && out.contains("status: pull request is a draft"))
-                .then_some(out)
-        },
-    );
-    let def_log = logged(&owned.host);
-    assert!(
-        def_log.contains("stage 2/3 review (skills correctness-review, state-invariants-review)"),
-        "default config review skills must stay intact:\n{def_log}"
-    );
-    said(&lune(&owned.host, &def, &["flow", "abort"]));
-
-    let log = fs::read_to_string(&calls).unwrap();
-    let nudge = "Your run ended without an open pull request.";
+    let log = ship.calls();
     let one_implement = log
         .lines()
-        .find(|line| line.contains("ship-one") && line.contains("implement one"))
+        .find(|line| line.contains("implement one"))
         .unwrap_or_else(|| panic!("missing implement call for ship-one:\n{log}"));
     assert!(
         one_implement.contains("`gh pr create --draft`"),
         "a branch without a pull request opens it as a draft:\n{one_implement}"
     );
-    let three_implement = log
-        .lines()
-        .find(|line| line.contains("ship-three") && line.contains("implement three"))
-        .unwrap_or_else(|| panic!("missing implement call for ship-three:\n{log}"));
-    assert!(
-        three_implement.contains("`gh pr create`") && !three_implement.contains("--draft"),
-        "a branch that already has a draft does not claim it:\n{three_implement}"
-    );
     let one_nudged = log
         .lines()
-        .filter(|line| line.contains("ship-one") && line.contains(nudge))
+        .filter(|line| line.contains(NO_PULL_NUDGE))
         .count();
     assert_eq!(
         one_nudged, 1,
@@ -2085,9 +1979,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     );
     let one_review = log
         .lines()
-        .find(|line| {
-            line.contains("ship-one") && !line.contains("implement one") && !line.contains(nudge)
-        })
+        .find(|line| !line.contains("implement one") && !line.contains(NO_PULL_NUDGE))
         .unwrap_or_else(|| panic!("missing review call for ship-one:\n{log}"));
     assert!(one_review.contains("tigerstyle"), "{one_review}");
     assert!(
@@ -2095,10 +1987,41 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             && !one_review.contains("Audit the diff for state and invariant flaws:"),
         "ship-one review must only ask for tigerstyle:\n{one_review}"
     );
+}
 
+#[test]
+fn three_picked_skills_run_together_in_the_review_stage() {
+    let ship = ShipClone::new();
+    let three = ship.branch("ship-three");
+    ship.open_draft(&three, "ship-three", 102);
+    ship.ship(
+        &three,
+        "implement three",
+        &["--skills", "security-audit,tigerstyle,code-review"],
+    );
+    ship.reaches_land(
+        "ship-three finishes 3-skill review and reaches land",
+        &three,
+        "stage: 3/3 land",
+    );
+    let three_log = logged(&ship.owned.host);
+    assert!(
+        three_log.contains("stage 2/3 review (skills security-audit, tigerstyle, code-review)"),
+        "all three picked skills must appear in stage log:\n{three_log}"
+    );
+
+    let log = ship.calls();
+    let three_implement = log
+        .lines()
+        .find(|line| line.contains("implement three"))
+        .unwrap_or_else(|| panic!("missing implement call for ship-three:\n{log}"));
+    assert!(
+        three_implement.contains("`gh pr create`") && !three_implement.contains("--draft"),
+        "a branch that already has a draft does not claim it:\n{three_implement}"
+    );
     let three_review = log
         .lines()
-        .find(|line| line.contains("ship-three") && !line.contains("implement three"))
+        .find(|line| !line.contains("implement three"))
         .unwrap_or_else(|| panic!("missing review call for ship-three:\n{log}"));
     for skill in ["security-audit", "tigerstyle", "code-review"] {
         assert!(
@@ -2110,15 +2033,42 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         !three_review.contains("Audit the diff for correctness bugs:"),
         "ship-three review must replace defaults:\n{three_review}"
     );
+}
 
-    let zero_calls: Vec<&str> = log
-        .lines()
-        .filter(|line| line.contains("ship-zero"))
-        .collect();
+#[test]
+fn a_ship_with_no_skill_picked_has_no_review_stage() {
+    let ship = ShipClone::new();
+    let zero = ship.branch("ship-zero");
+    ship.open_draft(&zero, "ship-zero", 103);
+    ship.ship(&zero, "implement zero", &["--skills", ""]);
+    ship.reaches_land(
+        "ship-zero skips review and reaches 2/2 land",
+        &zero,
+        "stage: 2/2 land",
+    );
+    let log = ship.calls();
     assert_eq!(
-        zero_calls.len(),
+        log.lines().count(),
         1,
         "ship-zero must run only implement and never a review stage:\n{log}"
+    );
+}
+
+#[test]
+fn a_ship_that_picks_no_skills_runs_the_default_review() {
+    let ship = ShipClone::new();
+    let default = ship.branch("ship-default");
+    ship.open_draft(&default, "ship-default", 104);
+    ship.ship(&default, "implement default", &[]);
+    ship.reaches_land(
+        "ship-default finishes default review and reaches land",
+        &default,
+        "stage: 3/3 land",
+    );
+    let log = logged(&ship.owned.host);
+    assert!(
+        log.contains("stage 2/3 review (skills correctness-review, state-invariants-review)"),
+        "default config review skills must stay intact:\n{log}"
     );
 }
 
@@ -2786,11 +2736,12 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     assert!(final_md.contains(&fix_head[..7]), "{final_md}");
     assert!(final_md.contains("needs wider refactor"), "{final_md}");
 
-    let up_pr_head = Command::new("git")
-        .current_dir(&up)
-        .args(["rev-parse", "refs/heads/pr-42"])
-        .output()
-        .unwrap();
+    let up_pr_head = program::output(
+        Command::new("git")
+            .current_dir(&up)
+            .args(["rev-parse", "refs/heads/pr-42"]),
+    )
+    .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&up_pr_head.stdout).trim(),
         head1,
@@ -3029,16 +2980,17 @@ fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
             format!("pub fn answer() -> u32 {{ {answer} }}\n"),
         )
         .unwrap();
-        let out = Command::new("cargo")
-            .args(["check", "--offline", "--quiet"])
-            .current_dir(dir)
-            .env("CARGO_HOME", &cargo_home)
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_BUILD_RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .output()
-            .unwrap();
+        let out = program::output(
+            Command::new("cargo")
+                .args(["check", "--offline", "--quiet"])
+                .current_dir(dir)
+                .env("CARGO_HOME", &cargo_home)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_BUILD_RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS"),
+        )
+        .unwrap();
         assert!(
             out.status.success(),
             "cargo check failed: {}",
@@ -3148,11 +3100,12 @@ fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
     });
     eventually("the built worktree's local branch is deleted", || {
         let mut branches = Command::new("git");
-        let listed = luned::local_git(&mut branches)
-            .current_dir(&main)
-            .args(["branch", "--list", "built"])
-            .output()
-            .unwrap();
+        let listed = program::output(
+            luned::local_git(&mut branches)
+                .current_dir(&main)
+                .args(["branch", "--list", "built"]),
+        )
+        .unwrap();
         said(&listed).is_empty().then_some(())
     });
     git(&up, &["rev-parse", "--verify", "refs/heads/built"]);
@@ -3195,253 +3148,284 @@ fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
     git(&main, &["rev-parse", "--verify", "refs/heads/secret"]);
 }
 
-#[test]
-fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_and_without_mux() {
-    let mut owned = Owned::new();
-    owned.spawn_mux(|_| {});
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (up, clone) = (scratch.join("up"), scratch.join("n"));
-    cloned_as_wt(&scratch, &up, &clone);
-    crate::journal::origin_on_github(&up, &clone);
-    let main = clone.join("main");
+struct ShipsInEveryStage {
+    owned: Owned,
+    _scratch: tempfile::TempDir,
+    calls: PathBuf,
+    imp: PathBuf,
+    rev: PathBuf,
+    fix: PathBuf,
+    land: PathBuf,
+    paused: PathBuf,
+}
 
-    let make_wt = |name: &str| {
-        said(&lune(&owned.host, &main, &["start", name]));
-        let wt = clone.join(name);
-        fs::write(wt.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
-        git(&wt, &["add", "."]);
-        git(&wt, &["commit", "-m", name]);
-        git(&wt, &["push", "-u", "origin", name]);
-        wt
-    };
+impl ShipsInEveryStage {
+    fn started() -> ShipsInEveryStage {
+        let mut owned = Owned::new();
+        owned.spawn_mux(|_| {});
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let (up, clone) = (root.join("up"), root.join("n"));
+        cloned_as_wt(&root, &up, &clone);
+        origin_on_github(&up, &clone);
+        let main = clone.join("main");
 
-    let imp = make_wt("imp");
-    let rev = make_wt("rev");
-    let fix = make_wt("fix");
-    let land = make_wt("land");
-    let paused = make_wt("paused");
+        let make_wt = |name: &str| {
+            said(&lune(&owned.host, &main, &["start", name]));
+            let wt = clone.join(name);
+            fs::write(wt.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+            git(&wt, &["add", "."]);
+            git(&wt, &["commit", "-m", name]);
+            git(&wt, &["push", "-u", "origin", name]);
+            wt
+        };
 
-    let head_of = |dir: &Path| {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-    let rev_head = head_of(&rev);
-    let fix_head = head_of(&fix);
-    let land_head = head_of(&land);
+        let imp = make_wt("imp");
+        let rev = make_wt("rev");
+        let fix = make_wt("fix");
+        let land = make_wt("land");
+        let paused = make_wt("paused");
 
-    let failed_job_url = "https://github.com/owner/repo/actions/runs/99/job/77";
-    let failed_rollup = json!([{
-        "__typename": "CheckRun",
-        "name": "test",
-        "workflowName": "ci",
-        "status": "COMPLETED",
-        "conclusion": "FAILURE",
-        "detailsUrl": failed_job_url,
-    }]);
-    let pending_rollup = json!([{
-        "__typename": "CheckRun",
-        "name": "ci",
-        "workflowName": "ci",
-        "status": "IN_PROGRESS",
-        "conclusion": "",
-    }]);
+        let rev_head = head_oid(&rev);
+        let fix_head = head_oid(&fix);
+        let land_head = head_oid(&land);
 
-    owned.host.gh.open(
-        "rev",
-        &json!({
-            "state": "OPEN",
-            "isDraft": false,
-            "url": "https://github.com/owner/repo/pull/11",
-            "baseRefName": "main",
-            "headRefName": "rev",
-            "headRefOid": rev_head,
-            "mergeable": "MERGEABLE",
-            "mergeStateStatus": "CLEAN",
-            "statusCheckRollup": [],
-        }),
-    );
-    owned.host.gh.open(
-        "fix",
-        &json!({
-            "state": "OPEN",
-            "isDraft": false,
-            "url": "https://github.com/owner/repo/pull/12",
-            "baseRefName": "main",
-            "headRefName": "fix",
-            "headRefOid": fix_head,
-            "mergeable": "MERGEABLE",
-            "mergeStateStatus": "CLEAN",
-            "statusCheckRollup": failed_rollup,
-        }),
-    );
-    owned.host.gh.checks(12, "OPEN", &fix_head, &failed_rollup);
-    owned
-        .host
-        .gh
-        .log(77, "test\tRun\terror[E0308]: mismatched types\n");
-    owned.host.gh.open(
-        "land",
-        &json!({
-            "state": "OPEN",
-            "isDraft": false,
-            "url": "https://github.com/owner/repo/pull/13",
-            "baseRefName": "main",
-            "headRefName": "land",
-            "headRefOid": land_head,
-            "mergeable": "MERGEABLE",
-            "mergeStateStatus": "CLEAN",
-            "statusCheckRollup": pending_rollup,
-        }),
-    );
+        let failed_job_url = "https://github.com/owner/repo/actions/runs/99/job/77";
+        let failed_rollup = json!([{
+            "__typename": "CheckRun",
+            "name": "test",
+            "workflowName": "ci",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": failed_job_url,
+        }]);
+        let pending_rollup = json!([{
+            "__typename": "CheckRun",
+            "name": "ci",
+            "workflowName": "ci",
+            "status": "IN_PROGRESS",
+            "conclusion": "",
+        }]);
 
-    let config_dir = owned.host.home.path().join(".config/lune");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.toml"),
-        "[flows.land]\nstages = [{ kind = 'land', effort = 'low' }]\n",
-    )
-    .unwrap();
-
-    let calls_log = scratch.join("claude_calls.log");
-    let fake_script = format!(
-        "wt=$(basename \"$PWD\")\n\
-         printf '%s|%s\\n' \"$wt\" \"$*\" >> '{calls}'\n\
-         printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-%s\"}}\\n' \"$wt\"\n\
-         trap 'exit 0' TERM HUP INT\n\
-         exec tail -f /dev/null\n",
-        calls = calls_log.display(),
-    );
-    script(&owned.host.bin().join("claude"), &fake_script);
-
-    said(&lune(
-        &owned.host,
-        &imp,
-        &[
-            "flow",
-            "start",
-            "--harness",
-            "claude",
-            "--prompt",
-            "build imp",
-        ],
-    ));
-    said(&lune(
-        &owned.host,
-        &rev,
-        &["flow", "start", "--harness", "claude"],
-    ));
-    said(&lune(
-        &owned.host,
-        &fix,
-        &[
-            "flow",
-            "start",
-            "--flow",
+        owned.host.gh.open(
+            "rev",
+            &json!({
+                "state": "OPEN",
+                "isDraft": false,
+                "url": "https://github.com/owner/repo/pull/11",
+                "baseRefName": "main",
+                "headRefName": "rev",
+                "headRefOid": rev_head,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [],
+            }),
+        );
+        owned.host.gh.open(
+            "fix",
+            &json!({
+                "state": "OPEN",
+                "isDraft": false,
+                "url": "https://github.com/owner/repo/pull/12",
+                "baseRefName": "main",
+                "headRefName": "fix",
+                "headRefOid": fix_head,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": failed_rollup,
+            }),
+        );
+        owned.host.gh.checks(12, "OPEN", &fix_head, &failed_rollup);
+        owned
+            .host
+            .gh
+            .log(77, "test\tRun\terror[E0308]: mismatched types\n");
+        owned.host.gh.open(
             "land",
-            "--harness",
-            "claude",
-            "--effort",
-            "high",
-        ],
-    ));
-    said(&lune(
-        &owned.host,
-        &land,
-        &["flow", "start", "--flow", "land", "--harness", "claude"],
-    ));
-    said(&lune(
-        &owned.host,
-        &paused,
-        &[
-            "flow",
-            "start",
-            "--harness",
-            "claude",
-            "--prompt",
-            "paused task",
-        ],
-    ));
+            &json!({
+                "state": "OPEN",
+                "isDraft": false,
+                "url": "https://github.com/owner/repo/pull/13",
+                "baseRefName": "main",
+                "headRefName": "land",
+                "headRefOid": land_head,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": pending_rollup,
+            }),
+        );
 
-    let calls_for = |wt: &str| -> Vec<String> {
-        fs::read_to_string(&calls_log)
+        let config_dir = owned.host.home.path().join(".config/lune");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join("config.toml"),
+            "[flows.land]\nstages = [{ kind = 'land', effort = 'low' }]\n",
+        )
+        .unwrap();
+
+        let calls_log = root.join("claude_calls.log");
+        let fake_script = format!(
+            "wt=$(basename \"$PWD\")\n\
+             printf '%s|%s\\n' \"$wt\" \"$*\" >> '{calls}'\n\
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-%s\"}}\\n' \"$wt\"\n\
+             trap 'exit 0' TERM HUP INT\n\
+             exec tail -f /dev/null\n",
+            calls = calls_log.display(),
+        );
+        script(&owned.host.bin().join("claude"), &fake_script);
+
+        said(&lune(
+            &owned.host,
+            &imp,
+            &[
+                "flow",
+                "start",
+                "--harness",
+                "claude",
+                "--prompt",
+                "build imp",
+            ],
+        ));
+        said(&lune(
+            &owned.host,
+            &rev,
+            &["flow", "start", "--harness", "claude"],
+        ));
+        said(&lune(
+            &owned.host,
+            &fix,
+            &[
+                "flow",
+                "start",
+                "--flow",
+                "land",
+                "--harness",
+                "claude",
+                "--effort",
+                "high",
+            ],
+        ));
+        said(&lune(
+            &owned.host,
+            &land,
+            &["flow", "start", "--flow", "land", "--harness", "claude"],
+        ));
+        said(&lune(
+            &owned.host,
+            &paused,
+            &[
+                "flow",
+                "start",
+                "--harness",
+                "claude",
+                "--prompt",
+                "paused task",
+            ],
+        ));
+
+        let flows = ShipsInEveryStage {
+            owned,
+            _scratch: scratch,
+            calls: calls_log,
+            imp,
+            rev,
+            fix,
+            land,
+            paused,
+        };
+        eventually_showing(
+            "all four active flows reach their target steps and capture sessions",
+            || {
+                let imp_st = flows.status(&flows.imp);
+                let rev_st = flows.status(&flows.rev);
+                let fix_st = flows.status(&flows.fix);
+                let land_st = flows.status(&flows.land);
+                let imp_ok =
+                    imp_st.contains("stage: 1/3 implement") && imp_st.contains("session: sess-imp");
+                let rev_ok = rev_st.contains("review") && rev_st.contains("session: sess-rev");
+                let fix_ok = fix_st.contains("fix CI") && fix_st.contains("session: sess-fix");
+                let land_ok =
+                    land_st.contains("stage: 1/1 land") && land_st.contains("status: 1/1 CI");
+                if imp_ok && rev_ok && fix_ok && land_ok {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "imp:\n{imp_st}\nrev:\n{rev_st}\nfix:\n{fix_st}\nland:\n{land_st}"
+                    ))
+                }
+            },
+        );
+
+        eventually("paused flow opens its step before user pauses it", || {
+            (!flows.calls_for("paused").is_empty()).then_some(())
+        });
+        assert!(flows.status(&flows.land).contains("effort: low"));
+        assert!(flows.status(&flows.fix).contains("effort: high"));
+        said(&lune(&flows.owned.host, &flows.paused, &["flow", "pause"]));
+        eventually("user-paused flow settles in paused state", || {
+            let st = flows.status(&flows.paused);
+            st.contains("pause: paused").then_some(())
+        });
+        flows
+    }
+
+    fn status(&self, wt: &Path) -> String {
+        said(&lune(&self.owned.host, wt, &["flow", "status"]))
+    }
+
+    fn calls_for(&self, wt: &str) -> Vec<String> {
+        fs::read_to_string(&self.calls)
             .unwrap_or_default()
             .lines()
             .filter(|line| line.starts_with(&format!("{wt}|")))
             .map(str::to_owned)
             .collect()
-    };
+    }
 
-    eventually_showing(
-        "all four active flows reach their target steps and capture sessions",
-        || {
-            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
-            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
-            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
-            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
-            let imp_ok =
-                imp_st.contains("stage: 1/3 implement") && imp_st.contains("session: sess-imp");
-            let rev_ok = rev_st.contains("review") && rev_st.contains("session: sess-rev");
-            let fix_ok = fix_st.contains("fix CI") && fix_st.contains("session: sess-fix");
-            let land_ok = land_st.contains("stage: 1/1 land") && land_st.contains("status: 1/1 CI");
-            if imp_ok && rev_ok && fix_ok && land_ok {
-                Ok(())
-            } else {
-                Err(format!(
-                    "imp:\n{imp_st}\nrev:\n{rev_st}\nfix:\n{fix_st}\nland:\n{land_st}"
-                ))
-            }
-        },
-    );
-
-    eventually("paused flow opens its step before user pauses it", || {
-        (!calls_for("paused").is_empty()).then_some(())
-    });
-    assert!(said(&lune(&owned.host, &land, &["flow", "status"])).contains("effort: low"));
-    assert!(said(&lune(&owned.host, &fix, &["flow", "status"])).contains("effort: high"));
-    said(&lune(&owned.host, &paused, &["flow", "pause"]));
-    eventually("user-paused flow settles in paused state", || {
-        let st = said(&lune(&owned.host, &paused, &["flow", "status"]));
-        st.contains("pause: paused").then_some(())
-    });
-
-    owned.stop_daemon();
-    owned.start_daemon();
-
-    let notice_after_luned_only = eventually(
-        "all four flows auto-resume after luned-only restart and report summary",
-        || {
-            let notice = owned.host.host().restart_notice?;
-            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
-            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
-            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
-            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
-            let all_running = !imp_st.contains("pause:")
-                && !rev_st.contains("pause:")
-                && !fix_st.contains("pause:")
-                && !land_st.contains("pause:")
-                && fix_st.contains("fix CI")
-                && land_st.contains("status: 1/1 CI");
-            (all_running
-                && notice
-                    .text
-                    .contains("Resumed 4 flows and 0 agents after restart"))
+    fn told_all_resumed(&self) -> Option<luned::api::RestartNotice> {
+        let notice = self.owned.host.host().restart_notice?;
+        notice
+            .text
+            .contains("Resumed 4 flows and 0 agents after restart")
             .then_some(notice)
-        },
-    );
-    assert!(!notice_after_luned_only.warn, "{notice_after_luned_only:?}");
-    assert!(
-        said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
-        "user-paused flow must stay paused after luned restart"
-    );
+    }
+
+    fn all_resume(&self, what: &str) {
+        let notice = eventually(what, || {
+            let notice = self.told_all_resumed()?;
+            let running = [&self.imp, &self.rev]
+                .into_iter()
+                .all(|wt| !self.status(wt).contains("pause:"));
+            let (fix, land) = (self.status(&self.fix), self.status(&self.land));
+            let staged = !fix.contains("pause:")
+                && !land.contains("pause:")
+                && fix.contains("fix CI")
+                && land.contains("status: 1/1 CI");
+            (running && staged).then_some(notice)
+        });
+        assert!(!notice.warn, "{notice:?}");
+        self.paused_stays();
+    }
+
+    fn paused_stays(&self) {
+        let status = self.status(&self.paused);
+        assert!(
+            status.contains("pause: paused"),
+            "a flow the user paused stays paused:\n{status}"
+        );
+    }
+}
+
+#[test]
+fn ships_in_every_stage_resume_their_sessions_after_a_luned_restart() {
+    let mut flows = ShipsInEveryStage::started();
+    flows.owned.stop_daemon();
+    flows.owned.start_daemon();
+    flows.all_resume("all four flows auto-resume after luned-only restart and report summary");
+
     eventually_showing("each resumed step reuses its session", || {
         for wt in ["imp", "rev", "fix"] {
-            let calls = calls_for(wt);
+            let calls = flows.calls_for(wt);
             let resume = format!("--resume sess-{wt}");
             if !calls.iter().any(|line| line.contains(&resume)) {
                 return Err(format!("expected {resume} in {calls:?}"));
@@ -3449,102 +3433,69 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
         }
         Ok(())
     });
-    let fix_calls = calls_for("fix");
+    let fix_calls = flows.calls_for("fix");
     assert_eq!(fix_calls.len(), 2, "{fix_calls:?}");
     for call in fix_calls {
         assert!(call.contains("--effort high "), "{call}");
     }
-    let resumed_events = journal(owned.host.vars(), &["--kind", "flow_resumed"]);
+    let vars = flows.owned.host.vars();
+    let resumed_events = journal(vars, &["--kind", "flow_resumed"]);
     assert!(
         resumed_events.len() >= 4,
         "expected flow_resumed journal entries: {resumed_events:?}"
     );
-    let summary_events = journal(owned.host.vars(), &["--kind", "restart_resumed"]);
+    let summary_events = journal(vars, &["--kind", "restart_resumed"]);
     assert!(
         !summary_events.is_empty(),
         "expected restart_resumed journal entry"
     );
+}
 
-    owned.stop_daemon();
-    owned.mux.kill();
-    owned.spawn_mux(|_| {});
-    owned.start_daemon();
+#[test]
+fn ships_in_every_stage_resume_after_luned_and_lune_mux_restart() {
+    let mut flows = ShipsInEveryStage::started();
+    flows.owned.stop_daemon();
+    flows.owned.mux.kill();
+    flows.owned.spawn_mux(|_| {});
+    flows.owned.start_daemon();
+    flows.all_resume("all four flows auto-resume after luned + lune-mux restart");
+}
 
-    let notice_after_both = eventually(
-        "all four flows auto-resume after luned + lune-mux restart",
-        || {
-            let notice = owned.host.host().restart_notice?;
-            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
-            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
-            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
-            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
-            let all_running = !imp_st.contains("pause:")
-                && !rev_st.contains("pause:")
-                && !fix_st.contains("pause:")
-                && !land_st.contains("pause:")
-                && fix_st.contains("fix CI")
-                && land_st.contains("status: 1/1 CI");
-            (all_running
-                && notice
-                    .text
-                    .contains("Resumed 4 flows and 0 agents after restart"))
-            .then_some(notice)
-        },
-    );
-    assert!(!notice_after_both.warn, "{notice_after_both:?}");
-    assert!(
-        said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
-        "user-paused flow must stay paused after luned + mux restart"
-    );
+#[test]
+fn the_fourth_restart_in_a_row_pauses_the_ships_of_every_stage() {
+    let mut flows = ShipsInEveryStage::started();
+    for restart in 1..=3 {
+        flows.owned.stop_daemon();
+        flows.owned.start_daemon();
+        eventually(
+            &format!("restart {restart} in a row still resumes all four flows"),
+            || flows.told_all_resumed(),
+        );
+    }
 
-    owned.stop_daemon();
-    owned.start_daemon();
-    eventually(
-        "third consecutive restart still auto-resumes all four flows",
-        || {
-            let notice = owned.host.host().restart_notice?;
-            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
-            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
-            (!imp_st.contains("pause:")
-                && !land_st.contains("pause:")
-                && notice
-                    .text
-                    .contains("Resumed 4 flows and 0 agents after restart"))
-            .then_some(())
-        },
-    );
-
-    owned.stop_daemon();
-    owned.start_daemon();
-    let capped_notice = eventually(
+    flows.owned.stop_daemon();
+    flows.owned.start_daemon();
+    let capped = eventually(
         "fourth consecutive restart reaches limit and pauses with clear reason",
         || {
-            let notice = owned.host.host().restart_notice?;
-            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
-            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
-            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
-            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
-            let all_capped = imp_st.contains("pause: restart limit reached")
-                && rev_st.contains("pause: restart limit reached")
-                && fix_st.contains("pause: restart limit reached")
-                && land_st.contains("pause: restart limit reached");
+            let notice = flows.owned.host.host().restart_notice?;
+            let all_capped = [&flows.imp, &flows.rev, &flows.fix, &flows.land]
+                .into_iter()
+                .all(|wt| flows.status(wt).contains("pause: restart limit reached"));
             (all_capped && notice.warn).then_some(notice)
         },
     );
     assert!(
-        capped_notice
+        capped
             .text
             .contains("Resumed 0 flows and 0 agents after restart; not resumed:"),
-        "{capped_notice:?}"
+        "{capped:?}"
     );
     assert!(
-        capped_notice.text.contains("imp (restart limit reached)"),
-        "{capped_notice:?}"
+        capped.text.contains("imp (restart limit reached)"),
+        "{capped:?}"
     );
-    assert!(
-        said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
-        "user-paused flow remains user-paused"
-    );
+    flows.paused_stays();
 }
 
 #[test]
@@ -3743,6 +3694,115 @@ fn hold_stops_before_land_and_advance_lands_in_one_flow() {
 }
 
 #[test]
+fn a_flow_goes_by_its_worktree_then_its_issue_then_its_pull_request_across_a_restart() {
+    const ISSUE: &str = "https://github.com/owner/repo/issues/662";
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    fake_claude(owned.host.bin());
+    owned.host.gh.hang_issue_title(662);
+
+    said(&lune(&owned.host, &main, &["start", "issue-662"]));
+    let shipping = clone.join("issue-662");
+    let prompt = format!("Tackle {ISSUE}\n\nKeep it small.");
+    let started = said(&lune(
+        &owned.host,
+        &shipping,
+        &["flow", "start", "--harness", "claude", "--prompt", &prompt],
+    ));
+    assert!(started.contains("title: issue-662\n"), "{started}");
+    said(&lune(&owned.host, &main, &["start", "typed"]));
+    let typed = clone.join("typed");
+    let started = said(&lune(
+        &owned.host,
+        &typed,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "\n  Cache proofs   between runs\nand measure it",
+        ],
+    ));
+    assert!(
+        started.contains("title: Cache proofs between runs\n"),
+        "{started}"
+    );
+
+    let goes_by = |host: &Host, title: &str| {
+        eventually_showing(&format!("the flow goes by {title:?}"), || {
+            let stands = said(&lune(host, &shipping, &["flow", "status"]));
+            let found = stands.contains(&format!("title: {title}\n"));
+            found.then_some(()).ok_or(stands)
+        });
+    };
+    eventually("gh is asked for the issue's title", || {
+        (owned.host.gh.issue_titles_asked() == [ISSUE]).then_some(())
+    });
+    owned
+        .host
+        .gh
+        .answer_issue_title(662, "Cache the proofs of a run");
+    goes_by(&owned.host, "Cache the proofs of a run");
+
+    fs::write(shipping.join("cache.txt"), "cache\n").unwrap();
+    git(&shipping, &["add", "cache.txt"]);
+    git(&shipping, &["commit", "-q", "-m", "cache"]);
+    let head = head_oid(&shipping);
+    let pull = |title: &str| {
+        json!({
+            "state": "OPEN",
+            "isDraft": true,
+            "url": "https://github.com/owner/repo/pull/700",
+            "title": title,
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "statusCheckRollup": [
+                { "__typename": "StatusContext", "context": "ci", "state": "PENDING" }
+            ]
+        })
+    };
+    git(&shipping, &["push", "-q", "-u", "origin", "issue-662"]);
+    owned.host.gh.hang("issue-662");
+    owned.stop_daemon();
+    owned.start_daemon();
+    goes_by(&owned.host, "Cache the proofs of a run");
+    owned.host.gh.open("issue-662", &pull("Cache proofs"));
+    owned.host.gh.answer("issue-662");
+    goes_by(&owned.host, "Cache proofs");
+    owned
+        .host
+        .gh
+        .open("issue-662", &pull("Cache proofs between two runs"));
+    goes_by(&owned.host, "Cache proofs between two runs");
+
+    owned.host.gh.fail("issue-662");
+    owned.stop_daemon();
+    owned.start_daemon();
+    goes_by(&owned.host, "Cache proofs between two runs");
+    let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
+    let mut lines = listed.lines();
+    assert!(
+        lines.any(|line| line == "Cache proofs between two runs"),
+        "{listed}"
+    );
+    let state = lines.next().unwrap_or_default();
+    assert!(
+        state.contains(&shipping.display().to_string()),
+        "the folder stands under the title: {listed}"
+    );
+    assert_eq!(
+        owned.host.gh.issue_titles_asked(),
+        [ISSUE],
+        "a title once read is not read again"
+    );
+}
+
+#[test]
 fn held_flow_survives_daemon_restart_and_legacy_flows_json_loads() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
@@ -3922,10 +3982,7 @@ fn land_after_pr_releases_on_merge_and_pauses_on_close() {
         ],
     ));
     assert!(started1.contains("status: held"), "{started1}");
-    assert!(
-        started1.contains("waiting for https://github.com/owner/repo/pull/10 to merge"),
-        "{started1}"
-    );
+    assert!(started1.contains("waits for #10 to land"), "{started1}");
     assert_eq!(owned.host.gh.merges(), 0);
 
     owned
@@ -3974,10 +4031,7 @@ fn land_after_pr_releases_on_merge_and_pauses_on_close() {
         ],
     ));
     assert!(started2.contains("status: held"), "{started2}");
-    assert!(
-        started2.contains("waiting for https://github.com/owner/repo/pull/11 to merge"),
-        "{started2}"
-    );
+    assert!(started2.contains("waits for #11 to land"), "{started2}");
 
     owned
         .host
@@ -4071,7 +4125,7 @@ fn land_after_worktree_releases_on_land_and_pauses_on_abort() {
     ));
     assert!(started_child1.contains("status: held"), "{started_child1}");
     assert!(
-        started_child1.contains("waiting for dep1 to land"),
+        started_child1.contains("waits for dep1 to land"),
         "{started_child1}"
     );
 
@@ -4117,7 +4171,7 @@ fn land_after_worktree_releases_on_land_and_pauses_on_abort() {
     ));
     assert!(started_child2.contains("status: held"), "{started_child2}");
     assert!(
-        started_child2.contains("waiting for dep2 to land"),
+        started_child2.contains("waits for dep2 to land"),
         "{started_child2}"
     );
 
@@ -4126,4 +4180,279 @@ fn land_after_worktree_releases_on_land_and_pauses_on_abort() {
         "advancing dep2 lands dep2 and then automatically releases and lands child2",
         || (owned.host.gh.merges() == 2).then_some(()),
     );
+}
+
+fn pull_in_state(number: u32, head: &str, state: &str) -> serde_json::Value {
+    json!({
+        "state": state,
+        "isDraft": false,
+        "url": format!("https://github.com/owner/repo/pull/{number}"),
+        "headRefOid": head,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [{
+            "__typename": "CheckRun",
+            "name": "ci",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS"
+        }]
+    })
+}
+
+fn step_opens(host: &Host, dir: &Path) -> bool {
+    logged(host).contains(&format!("flow {}: step implement opens", dir.display()))
+}
+
+#[test]
+fn a_flow_that_starts_after_a_pull_request_waits_through_a_restart_and_starts_on_the_new_base() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone, main) = github_clone(&scratch);
+    fake_claude(owned.host.bin());
+    said(&lune(&owned.host, &main, &["start", "late"]));
+    let late = clone.join("late");
+    let cut_at = head_oid(&late);
+    let target = |state: &str| {
+        owned.host.gh.open_in(
+            "github.com/owner/repo",
+            "10",
+            &pull_in_state(10, &cut_at, state),
+        );
+    };
+    target("OPEN");
+
+    let started = said(&lune(
+        &owned.host,
+        &late,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "build on it",
+            "--start-after",
+            "https://github.com/owner/repo/pull/10",
+        ],
+    ));
+    let waits = |status: &str| {
+        status.contains("status: queued\n") && status.contains("detail: starts after #10 lands\n")
+    };
+    assert!(waits(&started), "{started}");
+
+    let merged_as = cut_at.clone();
+    owned.stop_daemon();
+    owned.start_daemon();
+    eventually("the flow still waits after a restart", || {
+        let status = lune(&owned.host, &late, &["flow", "status"]);
+        waits(&String::from_utf8_lossy(&status.stdout)).then_some(())
+    });
+    assert!(!step_opens(&owned.host, &late), "{}", logged(&owned.host));
+    assert_eq!(head_oid(&late), cut_at);
+
+    fs::write(up.join("landed.txt"), "landed\n").unwrap();
+    git(&up, &["add", "landed.txt"]);
+    git(&up, &["commit", "-q", "-m", "landed"]);
+    let landed = head_oid(&up);
+    owned.host.gh.open_in(
+        "github.com/owner/repo",
+        "10",
+        &pull_in_state(10, &merged_as, "MERGED"),
+    );
+    eventually_or_stalled(
+        "the flow starts once the pull request merges",
+        || step_opens(&owned.host, &late).then_some(()),
+        || flow_stood(&owned.host, &late),
+    );
+    assert_eq!(head_oid(&late), landed, "{}", logged(&owned.host));
+    assert!(late.join("landed.txt").exists());
+    let log = logged(&owned.host);
+    let caught_up = log
+        .find("moves up to its base")
+        .unwrap_or_else(|| panic!("{log}"));
+    let opened = log.find("step implement opens").unwrap();
+    assert!(caught_up < opened, "{log}");
+}
+
+#[test]
+fn a_flow_whose_target_closes_or_is_aborted_pauses_without_a_start_and_says_why() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    fake_claude(owned.host.bin());
+    for name in ["ahead", "orphan", "child"] {
+        said(&lune(&owned.host, &main, &["start", name]));
+    }
+    let [ahead, orphan, child] = ["ahead", "orphan", "child"].map(|name| clone.join(name));
+    let head = head_oid(&main);
+    let target = |state: &str| pull_in_state(11, &head, state);
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "11", &target("OPEN"));
+    let starts = |dir: &Path, after: &str| {
+        lune(
+            &owned.host,
+            dir,
+            &[
+                "flow",
+                "start",
+                "--harness",
+                "claude",
+                "--prompt",
+                "go on",
+                "--start-after",
+                after,
+            ],
+        )
+    };
+    let ahead_waits = said(&starts(&ahead, "#11"));
+    assert!(
+        ahead_waits.contains("detail: starts after #11 lands\n"),
+        "{ahead_waits}"
+    );
+    let child_waits = said(&starts(&child, &ahead.display().to_string()));
+    assert!(
+        child_waits.contains("detail: starts after ahead lands\n"),
+        "{child_waits}"
+    );
+    let looped = lune(
+        &owned.host,
+        &ahead,
+        &[
+            "flow",
+            "hold",
+            "--start-after",
+            &child.display().to_string(),
+        ],
+    );
+    let refused = String::from_utf8_lossy(&looped.stderr);
+    assert!(!looped.status.success(), "a cycle is refused");
+    assert!(
+        refused.contains("--start-after would form a cycle"),
+        "{refused}"
+    );
+    said(&starts(&orphan, "#11"));
+
+    let paused = |dir: &Path, why: &str| {
+        eventually_or_stalled(
+            "the flow pauses without a start",
+            || {
+                let status = said(&lune(&owned.host, dir, &["flow", "status"]));
+                (status.contains("pause: not started") && status.contains(why)).then_some(())
+            },
+            || flow_stood(&owned.host, dir),
+        );
+        assert!(!step_opens(&owned.host, dir), "{}", logged(&owned.host));
+    };
+    said(&lune(&owned.host, &ahead, &["flow", "abort"]));
+    paused(&child, "ahead was aborted");
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "11", &target("CLOSED"));
+    paused(&orphan, "was closed without merging");
+}
+
+#[test]
+fn waiting_flows_start_in_the_order_they_are_moved_to() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, clone, main) = github_clone(&scratch);
+    land_only(&owned.host);
+    fs::write(
+        owned.host.home.path().join(".config/lune/config.toml"),
+        "[running_flows]\nproject_max = 1\n\n[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+    fake_claude(owned.host.bin());
+    let names = ["one", "two", "three", "four"];
+    for (number, name) in (1..).zip(names) {
+        said(&lune(&owned.host, &main, &["start", name]));
+        let dir = clone.join(name);
+        fs::write(dir.join(format!("{name}.txt")), "changed\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", name]);
+        git(&dir, &["push", "-q", "-u", "origin", name]);
+        let pull = pull_in_state(number, &head_oid(&dir), "OPEN");
+        owned.host.gh.open(name, &pull);
+    }
+    let [one, two, three, four] = names.map(|name| clone.join(name));
+    let start = |host: &Host, dir: &Path, more: &[&str]| {
+        let args = ["flow", "start", "--flow", "land", "--harness", "claude"];
+        let args: Vec<&str> = args.iter().chain(more).copied().collect();
+        said(&lune(host, dir, &args))
+    };
+    let ready = |host: &Host, dir: &Path| {
+        eventually_or_stalled(
+            "the flow has the slot",
+            || {
+                let status = lune(host, dir, &["flow", "status"]);
+                let status = String::from_utf8_lossy(&status.stdout);
+                status.contains("ready to merge").then_some(())
+            },
+            || flow_stood(host, dir),
+        );
+    };
+    let waiting = |host: &Host| {
+        let listed = said(&lune(host, &main, &["flow", "list"]));
+        let numbered = listed.lines().filter(|line| line.contains(" queued"));
+        let order: Vec<String> = numbered
+            .map(|line| {
+                let name = names
+                    .into_iter()
+                    .find(|name| line.contains(&clone.join(name).display().to_string()));
+                name.unwrap_or_else(|| panic!("{line}")).to_owned()
+            })
+            .collect();
+        (order, listed)
+    };
+
+    start(&owned.host, &one, &["--interactive"]);
+    ready(&owned.host, &one);
+    start(&owned.host, &two, &["--interactive"]);
+    start(&owned.host, &three, &["--interactive"]);
+    start(&owned.host, &four, &["--interactive", "--first"]);
+    let (order, listed) = waiting(&owned.host);
+    assert_eq!(order, ["four", "two", "three"], "{listed}");
+    assert!(
+        listed.contains("waits for a n slot, 1 of 1 running"),
+        "{listed}"
+    );
+
+    said(&lune(
+        &owned.host,
+        &three,
+        &["flow", "move", "--before", &two.display().to_string()],
+    ));
+    said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "flow",
+            "move",
+            "--dir",
+            &four.display().to_string(),
+            "--last",
+        ],
+    ));
+    let (order, listed) = waiting(&owned.host);
+    assert_eq!(order, ["three", "two", "four"], "{listed}");
+
+    owned.stop_daemon();
+    owned.start_daemon();
+    ready(&owned.host, &one);
+    let (order, listed) = waiting(&owned.host);
+    assert_eq!(order, ["three", "two", "four"], "{listed}");
+    for (ends, starts) in [(&one, &three), (&three, &two), (&two, &four)] {
+        said(&lune(&owned.host, ends, &["flow", "abort"]));
+        ready(&owned.host, starts);
+    }
+    said(&lune(&owned.host, &four, &["flow", "abort"]));
 }

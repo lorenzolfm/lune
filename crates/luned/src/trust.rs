@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_domain::agent::{FlowHarness, Harness};
+use lune_domain::agent::Harness;
 use lune_domain::projects::{Dir, PROJECTS_MAX, WORKTREES_MAX};
 use lune_protocol::github::GitHubOwner;
 use serde_json::{Map, Value};
@@ -113,15 +113,6 @@ impl TrustHarness {
             Harness::Antigravity => Some(TrustHarness::Antigravity),
             Harness::ClaudeCode => Some(TrustHarness::ClaudeCode),
             Harness::Pi | Harness::Codex => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn of_flow_harness(harness: FlowHarness) -> Option<TrustHarness> {
-        match harness {
-            FlowHarness::Antigravity => Some(TrustHarness::Antigravity),
-            FlowHarness::ClaudeCode => Some(TrustHarness::ClaudeCode),
-            FlowHarness::Pi | FlowHarness::Codex => None,
         }
     }
 

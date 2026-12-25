@@ -14,11 +14,12 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
-use lune_domain::projects::{Argv, Arranged, BARE, GIT, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
-    Ask, Change, CloneTarget, CloseTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name,
-    Placed, ReviveWorktree, Role, Spot, Subfolder,
+    ASK_BY_BYTES_MAX, ASK_WHY_BYTES_MAX, Ask, AskOutcome, AskState, AskView, Change, CloneTarget,
+    CloseTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed, ReviveWorktree, Role,
+    Spot, Subfolder,
 };
+use lune_domain::projects::{Argv, Arranged, BARE, GIT, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{Holds, ProjectName, Tab, WorktreeRef};
 use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
 use lune_domain::projects::{
@@ -65,8 +66,8 @@ use crate::watch::Troubles;
 use crate::{claude, log, shells};
 
 use calls::{
-    Answer, Calls, CloseCall, Closed, MakeCall, ReapCall, RunsOwned, Shut, ShutCall, SleepCall,
-    TagsCall, Unclosed,
+    Answer, Calls, CloseCall, Closed, MadeTerminal, MakeCall, ReapCall, RunsOwned, Shut, ShutCall,
+    SleepCall, TagsCall, Unclosed,
 };
 use errands::{Errands, Unrun};
 use homes::{Homes, LookTimeout};
@@ -76,6 +77,13 @@ mod errands;
 mod homes;
 
 pub const CLIENTS_MAX: usize = 64;
+
+pub const ASK_CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+const ASK_PROMPT_INPUT_WINDOW: Duration = Duration::from_secs(2);
+
+const _: () = assert!(!ASK_CLOSE_GRACE.is_zero());
+const _: () = assert!(!ASK_PROMPT_INPUT_WINDOW.is_zero());
 
 pub const ANSWERS_MAX: usize = 64;
 
@@ -109,11 +117,13 @@ const CONTINUE_POLL: Duration = Duration::from_millis(200);
 
 const CONTINUE_WAIT_MAX: Duration = Duration::from_secs(30);
 
-const CONTINUE_SHELL_GRACE: Duration = Duration::from_secs(3);
+const CONTINUE_SHELL_GRACE: Duration = Duration::from_secs(15);
 
 const CONTINUE_WORKERS_MAX: usize = 8;
 
-const FOLDER_LOOK: LookTimeout = LookTimeout::of(Duration::from_secs(1));
+const FOLDER_LOOK: Duration = Duration::from_secs(4);
+
+const HOME_LOOK: LookTimeout = LookTimeout::of(projects::SPOT_ASKED);
 
 const UNSHOWN_SIZE: Size = Size {
     columns: Side::new(80).expect("80 is a side"),
@@ -137,6 +147,7 @@ const _: () = assert!(TYPING_WAIT.as_nanos() < TYPING_WAIT_MAX.as_nanos());
 const _: () = assert!(CONTINUE_POLL.as_millis() > 0);
 const _: () = assert!(CONTINUE_SHELL_GRACE.as_secs() < CONTINUE_WAIT_MAX.as_secs());
 const _: () = assert!(CONTINUE_WORKERS_MAX > 0);
+const _: () = assert!(FOLDER_LOOK.as_nanos() < crate::client::ANSWER.waits().as_nanos());
 
 pub type Out = answers::Sender<Result<api::ShowResponse, ShowEnded>>;
 
@@ -283,7 +294,16 @@ pub enum Command {
         placement: TerminalPlacement,
         opens: Opens,
         name: Option<Name>,
+        ask: Option<AskOpen>,
         answer: oneshot::Sender<Result<OpenedTerminal, String>>,
+    },
+    UpdateAskView {
+        key: TerminalKey,
+        action: AskAction,
+        answer: oneshot::Sender<Result<AskUpdated, String>>,
+    },
+    NoteUserInput {
+        key: TerminalKey,
     },
     MuxLooked {
         answer: oneshot::Sender<bool>,
@@ -296,6 +316,93 @@ pub enum Command {
         key: TerminalKey,
         outcome: Result<(), crate::answers::ContinueSkip>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskOpen {
+    pub caller: Option<TerminalKey>,
+    pub why: String,
+    pub keep: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskAction {
+    StartTurn { keep: bool, why: Option<String> },
+    PromptSent,
+    FinishTurn(AskOutcome),
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskUpdated {
+    NotAnAsk,
+    Closed,
+    Closing { ask: AskView, close_in_secs: u32 },
+    Updated(AskView),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AskInputBaseline {
+    AwaitingPrompt {
+        seen_input_at: Option<SystemTime>,
+    },
+    Watching {
+        ignore_input_until: Option<SystemTime>,
+        seen_input_at: Option<SystemTime>,
+    },
+}
+
+impl AskInputBaseline {
+    fn awaiting(seen_input_at: Option<SystemTime>) -> Self {
+        Self::AwaitingPrompt { seen_input_at }
+    }
+
+    fn watching(ignore_input_until: Option<SystemTime>, seen_input_at: Option<SystemTime>) -> Self {
+        Self::Watching {
+            ignore_input_until,
+            seen_input_at,
+        }
+    }
+
+    fn note_input(&mut self, input_at: SystemTime) -> bool {
+        match self {
+            Self::AwaitingPrompt { seen_input_at } => {
+                *seen_input_at = Some(match *seen_input_at {
+                    Some(seen) => seen.max(input_at),
+                    None => input_at,
+                });
+                false
+            }
+            Self::Watching {
+                ignore_input_until,
+                seen_input_at,
+            } => {
+                if ignore_input_until.is_some_and(|until| input_at <= until) {
+                    *seen_input_at = Some(match *seen_input_at {
+                        Some(seen) => seen.max(input_at),
+                        None => input_at,
+                    });
+                    return false;
+                }
+                seen_input_at.is_none_or(|seen| input_at > seen)
+            }
+        }
+    }
+
+    fn is_user_input(self, input_at: SystemTime) -> bool {
+        match self {
+            Self::AwaitingPrompt { .. } => false,
+            Self::Watching {
+                ignore_input_until,
+                seen_input_at,
+            } => {
+                if ignore_input_until.is_some_and(|until| input_at <= until) {
+                    return false;
+                }
+                seen_input_at.is_none_or(|seen| input_at > seen)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -371,6 +478,7 @@ pub struct Rooted {
 pub struct Home {
     pub dir: Dir,
     pub project: ProjectId,
+    pub project_name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -775,7 +883,7 @@ pub fn start(
     if let Some(why) = sleep_store_warning {
         log::say(&format!("sleep records: {why}"));
     }
-    let mut homes = Homes::start(FOLDER_LOOK)?;
+    let mut homes = Homes::start(HOME_LOOK)?;
     log_ships(&mut store, saved_steps);
     let trust = if store.projects().is_some() {
         crate::trust::TrustStore::system()
@@ -871,6 +979,8 @@ pub fn start(
         continue_workers: Arc::new(AtomicUsize::new(0)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
         ship_logs_wanted: BTreeSet::new(),
+        closing_asks: BTreeMap::new(),
+        ask_input_baselines: BTreeMap::new(),
         trust,
         mcp_runtime: McpRuntime::System,
         mcp_artifacts: BTreeMap::new(),
@@ -923,20 +1033,11 @@ struct Layouts {
     continue_workers: Arc<AtomicUsize>,
     closed_views: VecDeque<ClosedView>,
     ship_logs_wanted: BTreeSet<WorktreeId>,
+    closing_asks: BTreeMap<ViewId, Instant>,
+    ask_input_baselines: BTreeMap<ViewId, AskInputBaseline>,
     trust: crate::trust::TrustStore,
     mcp_runtime: McpRuntime,
-    mcp_artifacts: BTreeMap<TerminalViewId, std::path::PathBuf>,
-}
-
-impl Drop for Layouts {
-    fn drop(&mut self) {
-        let paths: Vec<std::path::PathBuf> = std::mem::take(&mut self.mcp_artifacts)
-            .into_values()
-            .collect();
-        for path in paths {
-            crate::mcp::remove_ephemeral_file(&path);
-        }
-    }
+    mcp_artifacts: BTreeMap<TerminalViewId, crate::mcp::EphemeralFile>,
 }
 
 #[derive(Default)]
@@ -1429,6 +1530,8 @@ enum Asker {
     Client(ClientId),
     Change(Answering),
     Flow,
+    AskAutoClose,
+    AskClose(oneshot::Sender<Result<AskUpdated, String>>),
     Replaced {
         opened: Result<ViewId, String>,
         answer: oneshot::Sender<Result<ViewId, String>>,
@@ -1738,13 +1841,17 @@ fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
             "each call out to lune-mux is awaited once"
         );
         let restoring = !layouts.restore_round.is_empty() && layouts.restore_room();
-        let wait = if restoring {
+        let now = Instant::now();
+        let mut wait = if restoring {
             Duration::ZERO
         } else if !layouts.pending_continues.is_empty() {
             sweep.saturating_sub(swept.elapsed()).min(CONTINUE_POLL)
         } else {
             sweep.saturating_sub(swept.elapsed())
         };
+        if let Some(ask_due) = layouts.closing_asks.values().min().copied() {
+            wait = wait.min(ask_due.saturating_duration_since(now));
+        }
         match commands.recv_timeout(wait) {
             Ok(command) => layouts.heard(command),
             Err(RecvTimeoutError::Timeout) => {}
@@ -1756,6 +1863,9 @@ fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
         }
         layouts.answered();
         layouts.rehome_spotted();
+        let now = Instant::now();
+        layouts.reconcile_closing_asks(now);
+        layouts.close_due_asks(now);
         if swept.elapsed() >= sweep {
             layouts.sweep_runs_and_sleep();
             layouts.reconcile_ship_logs();
@@ -2034,8 +2144,9 @@ impl Layouts {
                 placement,
                 opens,
                 name,
+                ask,
                 answer,
-            } => match self.open_terminal(worktree, placement, &opens, name) {
+            } => match self.open_terminal(worktree, placement, &opens, name, ask.as_ref()) {
                 Ok(opening) => {
                     let opener = Opener::Terminal { answer };
                     self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
@@ -2044,6 +2155,16 @@ impl Layouts {
                     let _ = answer.send(Err(why));
                 }
             },
+            Command::UpdateAskView {
+                key,
+                action,
+                answer,
+            } => self.update_ask_view(key, action, answer, Instant::now(), SystemTime::now()),
+            Command::NoteUserInput { key } => {
+                if let Ok(terminal) = self.terminal_by_key(key) {
+                    self.note_ask_takeover(terminal.view());
+                }
+            }
             Command::Rooted { root, listed } => {
                 let rooted = Change::Rooted {
                     root: root.clone(),
@@ -2156,20 +2277,41 @@ impl Layouts {
             Answer::Made {
                 call,
                 terminal,
-                key,
+                made,
                 at,
+                mcp_warnings,
             } => {
+                for warning in mcp_warnings.launch {
+                    self.warn_of_launch(terminal, warning);
+                }
+                for trouble in mcp_warnings.troubles {
+                    self.troubles.say(trouble);
+                }
                 let making = self.awaiting.making.remove(&terminal);
                 let making = making.expect("lune-mux makes a terminal that is being made");
                 assert_eq!(
                     making.call, call,
                     "terminal {terminal} is made by the call that asked for it"
                 );
+                let (key, artifact) = match made {
+                    Ok(MadeTerminal { key, mcp_artifact }) => {
+                        (Ok(key), mcp_artifact.map(|file| (key, file)))
+                    }
+                    Err(why) => (Err(why), None),
+                };
                 match making.then {
                     OnMade::Open(opening, opener) => self.opened(opening, opener, key, at),
                     OnMade::Restore(restoring, remaker) => {
                         self.restored(restoring, remaker, key, at);
                     }
+                }
+                if let Some((key, file)) = artifact
+                    && self
+                        .known
+                        .get(&terminal)
+                        .is_some_and(|known| known.key == key)
+                {
+                    self.mcp_artifacts.insert(terminal, file);
                 }
             }
             Answer::Closed(call, closed) => {
@@ -2548,6 +2690,19 @@ impl Layouts {
                     self.troubles.say(unclosed(failed));
                 }
             }
+            Asker::AskAutoClose => {
+                if let Err(failed) = closed {
+                    self.troubles
+                        .say(format!("ask view {view} did not close: {}", failed.said()));
+                }
+            }
+            Asker::AskClose(answer) => {
+                let reply = match closed {
+                    Ok(()) => Ok(AskUpdated::Closed),
+                    Err(failed) => Err(failed.said()),
+                };
+                let _ = answer.send(reply);
+            }
             Asker::Replaced { opened, answer } => {
                 if let Err(failed) = closed {
                     self.troubles.say(unclosed(failed));
@@ -2592,6 +2747,7 @@ impl Layouts {
         } else {
             self.wake_sleeping(pane);
         }
+        self.note_ask_takeover(pane);
         Ok(())
     }
 
@@ -2638,6 +2794,9 @@ impl Layouts {
             self.went(worktree);
         }
         self.wake_visible_in(worktree, focus);
+        if let Some(view) = focus {
+            self.note_ask_takeover(view);
+        }
         Ok(id)
     }
 
@@ -2743,13 +2902,7 @@ impl Layouts {
             .projects()
             .is_some_and(|projects| projects.holding_terminal(terminal.view()).is_some());
         if !still_held {
-            self.cleanup_mcp_artifact(terminal);
-        }
-    }
-
-    fn cleanup_mcp_artifact(&mut self, terminal: TerminalViewId) {
-        if let Some(path) = self.mcp_artifacts.remove(&terminal) {
-            crate::mcp::remove_ephemeral_file(&path);
+            self.mcp_artifacts.remove(&terminal);
         }
     }
 
@@ -2828,6 +2981,7 @@ impl Layouts {
             self.active_size_holds() <= SIZE_HOLDS_MAX,
             "no more than {SIZE_HOLDS_MAX} terminals are held at once"
         );
+        self.note_ask_takeover(view.view());
         Ok(id)
     }
 
@@ -2895,6 +3049,9 @@ impl Layouts {
                 self.client_entered_worktree(client, to);
                 self.went(to);
                 self.wake_visible_in(to, focus);
+                if let Some(view) = focus {
+                    self.note_ask_takeover(view);
+                }
                 return;
             }
             Ok(_) => format!("worktree {left} is gone: go to another"),
@@ -3110,13 +3267,11 @@ impl Layouts {
         &mut self,
         terminal: TerminalViewId,
         cwd: &Dir,
-        mut runs: RunsOwned,
+        runs: RunsOwned,
         inner: Size,
     ) -> Result<Pending<MakeCall, Opening>, String> {
-        if let RunsOwned::Command { program, args, .. } = &mut runs {
-            self.inject_mcp(terminal, program, args);
-        }
-        let Some(call) = self.make(terminal, cwd.clone(), runs, inner) else {
+        let mcp = self.mcp_context_for(terminal, &runs, calls::McpMode::Launch);
+        let Some(call) = self.make(terminal, cwd.clone(), runs, inner, mcp) else {
             self.unopened(terminal);
             return Err(calls::UNCALLED.to_owned());
         };
@@ -3126,110 +3281,32 @@ impl Layouts {
         })
     }
 
-    fn inject_mcp(
-        &mut self,
+    fn mcp_context_for(
+        &self,
         terminal: TerminalViewId,
-        program: &str,
-        args: &mut Vec<String>,
-    ) -> bool {
+        runs: &RunsOwned,
+        mode: calls::McpMode,
+    ) -> calls::McpContext {
         if self.mcp_runtime == McpRuntime::Disabled {
-            return false;
+            return calls::McpContext::Disabled;
         }
-        let Some(harness) = crate::mcp::harness_from_program(program) else {
-            return false;
-        };
-        if crate::mcp::should_skip_injection(harness, args) {
-            return false;
+        match (mode, runs) {
+            (calls::McpMode::Launch, RunsOwned::Command { .. })
+            | (
+                calls::McpMode::Resume,
+                RunsOwned::Command { .. } | RunsOwned::ResumeInShell { .. },
+            ) => calls::McpContext::Enabled {
+                project: self.project_name_for(terminal),
+                mode,
+            },
+            _ => calls::McpContext::Disabled,
         }
-        let project = self.project_name_for(terminal);
-        let prepared = crate::folder::find()
-            .map_err(|error| error.to_string())
-            .and_then(|runtime_dir| {
-                crate::mcp::prepare_for_launch(
-                    harness,
-                    project.as_deref(),
-                    &runtime_dir,
-                    terminal.view().get(),
-                )
-            });
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let program = harness.program();
-                self.warn_of_launch(
-                    terminal,
-                    format!("{program} opens without its MCP servers: {error}"),
-                );
-                return false;
-            }
-        };
-        if let Some(unsupported) = prepared.unsupported {
-            log::say(&unsupported);
-        }
-        if let Some(skipped) = crate::mcp::skipped_warning(harness, &prepared.skipped) {
-            self.warn_of_launch(terminal, skipped);
-        }
-        if prepared.args.is_empty() {
-            assert!(prepared.artifact.is_none());
-            return false;
-        }
-        lune_domain::projects::insert_harness_args(harness, args, &prepared.args);
-        if let Some(artifact) = prepared.artifact
-            && let Some(previous) = self.mcp_artifacts.insert(terminal, artifact)
-        {
-            crate::mcp::remove_ephemeral_file(&previous);
-        }
-        true
     }
 
     fn warn_of_launch(&self, terminal: TerminalViewId, warning: String) {
         log::say(&format!("terminal {terminal}: {warning}"));
         if self.core.send(Core::LaunchWarning(warning)).is_err() {
             log::say("layouts could not tell core of a launch warning");
-        }
-    }
-
-    fn refresh_mcp_for_resume(&mut self, terminal: TerminalViewId, runs: &mut RunsOwned) {
-        if self.mcp_runtime == McpRuntime::Disabled {
-            return;
-        }
-        let runtime_dir = match crate::folder::find() {
-            Ok(dir) => dir,
-            Err(error) => {
-                self.troubles
-                    .say(format!("mcp runtime dir on resume of {terminal}: {error}"));
-                return;
-            }
-        };
-        match runs {
-            RunsOwned::Shell(_) => {}
-            RunsOwned::Command { program, args, .. } => {
-                if let Some(harness) = crate::mcp::harness_from_program(program) {
-                    let _ = crate::mcp::strip_ephemeral_mcp_args(harness, args, &runtime_dir);
-                }
-                self.inject_mcp(terminal, program, args);
-            }
-            RunsOwned::ResumeInShell { argv, .. } => {
-                let program = argv.program().to_owned();
-                let mut args = argv.args().to_vec();
-                let stripped = crate::mcp::harness_from_program(&program).is_some_and(|harness| {
-                    crate::mcp::strip_ephemeral_mcp_args(harness, &mut args, &runtime_dir)
-                });
-                let injected = self.inject_mcp(terminal, &program, &mut args);
-                if stripped || injected {
-                    let mut words = Vec::with_capacity(1 + args.len());
-                    words.push(program);
-                    words.extend(args);
-                    match ResumeArgv::parse(words) {
-                        Ok(updated) => *argv = updated,
-                        Err(error) => {
-                            self.cleanup_mcp_artifact(terminal);
-                            self.troubles
-                                .say(format!("mcp argv on resume of {terminal}: {error}"));
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -3315,6 +3392,7 @@ impl Layouts {
         cwd: Dir,
         runs: RunsOwned,
         size: Size,
+        mcp: calls::McpContext,
     ) -> Option<MakeCall> {
         assert!(
             !self.known.contains_key(&terminal),
@@ -3328,11 +3406,12 @@ impl Layouts {
             return None;
         }
         let codex_worktree = self.trust_runs(terminal, &cwd, &runs);
-        self.calls.make(terminal, cwd, runs, codex_worktree, size)
+        self.calls
+            .make(terminal, cwd, runs, codex_worktree, size, mcp)
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
-        self.cleanup_mcp_artifact(terminal);
+        self.mcp_artifacts.remove(&terminal);
         match self.holding(terminal) {
             Holding::Held => {}
             Holding::Unheld => {
@@ -3363,6 +3442,8 @@ impl Layouts {
                 .say(format!("terminal {terminal} stays lost: {why}"));
             return;
         }
+        self.closing_asks.remove(&view);
+        self.ask_input_baselines.remove(&view);
         self.homes.forget(terminal);
         let mut focus_moved = false;
         for client in self.clients.values_mut() {
@@ -3796,6 +3877,9 @@ impl Layouts {
     fn forget_closed(&mut self, terminals: &[TerminalViewId]) {
         let views: Vec<ViewId> = terminals.iter().map(|it| it.view()).collect();
         for &terminal in terminals {
+            let view = terminal.view();
+            self.closing_asks.remove(&view);
+            self.ask_input_baselines.remove(&view);
             self.remove_known(terminal);
             self.resume_synth.remove(terminal);
             self.idle_tracker.remove(terminal);
@@ -4149,12 +4233,27 @@ impl Layouts {
         target_placement: TerminalPlacement,
         opens: &Opens,
         name: Option<Name>,
+        ask: Option<&AskOpen>,
     ) -> Result<Pending<MakeCall, Opening>, String> {
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
+        let ask_view = ask
+            .map(|ask_open| {
+                let opened_by = self.resolve_ask_opener(ask_open.caller);
+                let why = AskView::sanitize_field(&ask_open.why, ASK_WHY_BYTES_MAX, "ask");
+                AskView::parse(
+                    &opened_by,
+                    &why,
+                    AskState::Running {
+                        keep: ask_open.keep,
+                    },
+                )
+            })
+            .transpose()?;
         let projects = self.kept()?;
         let (project, found) = projects
             .find(worktree)
             .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
+        let previous_focus = found.layout().last_focus();
         let size = self.worktree_size(worktree);
         let (focus, beside) = match target_placement {
             TerminalPlacement::Tab => (arrival(found), BesideLaid::Tab),
@@ -4182,19 +4281,377 @@ impl Layouts {
             .filter(|cwd| home.below(cwd).is_some());
         let folder = listed_cwd.unwrap_or(home);
         let cwd = folder.clone();
-        let made = Terminal::new(terminal, folder, opens.runs()).named(name);
+        let is_ask = ask_view.is_some();
+        let made = Terminal::new(terminal, folder, opens.runs())
+            .named(name)
+            .asked(ask_view);
         self.changed(Change::Open {
             worktree,
             view: View::Terminal(made),
             placed,
             size,
         })?;
-        assert_eq!(
-            self.layout(worktree).map(LayoutRef::last_focus),
-            Ok(Some(view))
-        );
-        self.focus_on(None, view);
+        if is_ask {
+            if let Some(previous) = previous_focus {
+                self.relaid(Relaid::Focus { view: previous })?;
+                assert_eq!(
+                    self.layout(worktree).map(LayoutRef::last_focus),
+                    Ok(Some(previous)),
+                    "ask view {view} opens in the background without stealing focus"
+                );
+            }
+            self.ask_input_baselines
+                .insert(view, AskInputBaseline::awaiting(None));
+        } else {
+            assert_eq!(
+                self.layout(worktree).map(LayoutRef::last_focus),
+                Ok(Some(view))
+            );
+            self.focus_on(None, view);
+        }
         self.spawned(terminal, &cwd, opens, inner)
+    }
+
+    fn resolve_ask_opener(&self, caller: Option<TerminalKey>) -> String {
+        let Some(key) = caller else {
+            return "agent".to_owned();
+        };
+        let fallback = format!("terminal {}", key.id);
+        let Some(projects) = self.store.projects() else {
+            return AskView::sanitize_field(&fallback, ASK_BY_BYTES_MAX, "agent");
+        };
+        let Some(terminal_id) = self
+            .known
+            .iter()
+            .find_map(|(&id, known)| (known.key == key).then_some(id))
+        else {
+            return AskView::sanitize_field(&fallback, ASK_BY_BYTES_MAX, "agent");
+        };
+        let Some((worktree, terminal)) = projects.holding_terminal(terminal_id.view()) else {
+            return AskView::sanitize_field(&fallback, ASK_BY_BYTES_MAX, "agent");
+        };
+        if let Some(role) = terminal.role() {
+            let label = match role {
+                Role::MainOrchestrator => "Main orchestrator".to_owned(),
+                Role::ProjectOrchestrator => projects.find(worktree.id()).map_or_else(
+                    || "orchestrator".to_owned(),
+                    |(project, _)| format!("{} orchestrator", project.name()),
+                ),
+            };
+            return AskView::sanitize_field(&label, ASK_BY_BYTES_MAX, "orchestrator");
+        }
+        if let Some(name) = terminal.name() {
+            return AskView::sanitize_field(name.as_str(), ASK_BY_BYTES_MAX, &fallback);
+        }
+        AskView::sanitize_field(&fallback, ASK_BY_BYTES_MAX, "agent")
+    }
+
+    fn ask_view_of(&self, view: ViewId) -> Option<AskView> {
+        self.store
+            .projects()?
+            .holding_terminal(view)
+            .and_then(|(_, terminal)| terminal.ask().cloned())
+    }
+
+    fn set_ask_view(&mut self, view: ViewId, ask: AskView) -> Result<(), String> {
+        self.changed(Change::SetAsk {
+            terminal: view,
+            ask: Some(ask),
+        })
+    }
+
+    fn note_ask_takeover(&mut self, view: ViewId) {
+        let Some(ask) = self.ask_view_of(view) else {
+            return;
+        };
+        if ask.state().is_taken_over() {
+            return;
+        }
+        self.closing_asks.remove(&view);
+        self.ask_input_baselines.remove(&view);
+        let updated = ask.with_state(ask.state().on_user_takeover());
+        if let Err(why) = self.set_ask_view(view, updated) {
+            self.troubles
+                .say(format!("ask view {view} takeover was not saved: {why}"));
+        }
+        assert!(!self.closing_asks.contains_key(&view));
+    }
+
+    fn ask_actively_used(&self, terminal: TerminalViewId) -> bool {
+        let view = terminal.view();
+        if let Some(projects) = self.store.projects()
+            && self.views_in_view(projects).contains(&view)
+        {
+            return true;
+        }
+        let Some(known) = self.known.get(&terminal) else {
+            return false;
+        };
+        if known.phone_hold().is_some() {
+            return true;
+        }
+        let Some(listed) = self.listed.get(&known.key) else {
+            return false;
+        };
+        let Is::Running {
+            viewers,
+            last_input_at,
+            ..
+        } = &listed.is
+        else {
+            return false;
+        };
+        if *viewers > 0 {
+            return true;
+        }
+        if let Some(input_at) = *last_input_at
+            && let Some(&baseline) = self.ask_input_baselines.get(&view)
+            && baseline.is_user_input(input_at)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn observe_ask_activity(&mut self) {
+        let Some(projects) = self.store.projects() else {
+            return;
+        };
+        let ask_terminals: Vec<TerminalViewId> = projects
+            .terminals()
+            .filter_map(|(_, terminal)| {
+                let ask = terminal.ask()?;
+                (!ask.state().is_taken_over()).then_some(terminal.id())
+            })
+            .collect();
+        let mut taken_over = Vec::new();
+        for terminal in ask_terminals {
+            let view = terminal.view();
+            let last_input_at = self
+                .known
+                .get(&terminal)
+                .and_then(|known| self.listed.get(&known.key))
+                .and_then(|listed| match &listed.is {
+                    Is::Running { last_input_at, .. } => *last_input_at,
+                    Is::Ended { .. } => None,
+                });
+            let user_typed = if let Some(baseline) = self.ask_input_baselines.get_mut(&view) {
+                last_input_at.is_some_and(|at| baseline.note_input(at))
+            } else {
+                self.ask_input_baselines
+                    .insert(view, AskInputBaseline::watching(None, last_input_at));
+                false
+            };
+            if user_typed || self.ask_actively_used(terminal) {
+                taken_over.push(view);
+            }
+        }
+        for view in taken_over {
+            self.note_ask_takeover(view);
+        }
+        assert!(self.ask_input_baselines.len() <= VIEWS_MAX);
+    }
+
+    fn reconcile_closing_asks(&mut self, now: Instant) {
+        let Some(projects) = self.store.projects() else {
+            return;
+        };
+        let mut closing_views = BTreeSet::new();
+        let mut active_ask_views = BTreeSet::new();
+        for (_, terminal) in projects.terminals() {
+            let Some(ask) = terminal.ask() else {
+                continue;
+            };
+            let view = terminal.id().view();
+            if !ask.state().is_taken_over() {
+                active_ask_views.insert(view);
+            }
+            if ask.state().is_closing() && !self.awaiting.closes(terminal.id()) {
+                closing_views.insert(view);
+                self.closing_asks
+                    .entry(view)
+                    .or_insert_with(|| now + ASK_CLOSE_GRACE);
+            }
+        }
+        self.closing_asks
+            .retain(|view, _| closing_views.contains(view));
+        self.ask_input_baselines
+            .retain(|view, _| active_ask_views.contains(view));
+        assert!(self.closing_asks.len() <= VIEWS_MAX);
+        assert!(self.ask_input_baselines.len() <= VIEWS_MAX);
+    }
+
+    fn close_due_asks(&mut self, now: Instant) {
+        let due: Vec<ViewId> = self
+            .closing_asks
+            .iter()
+            .filter_map(|(&view, &deadline)| (now >= deadline).then_some(view))
+            .collect();
+        for view in due {
+            let Some(ask) = self.ask_view_of(view) else {
+                self.closing_asks.remove(&view);
+                continue;
+            };
+            if !ask.state().is_closing() {
+                self.closing_asks.remove(&view);
+                continue;
+            }
+            let terminal = self
+                .store
+                .projects()
+                .and_then(|projects| projects.holding_terminal(view))
+                .map(|(_, terminal)| terminal.id());
+            let Some(terminal) = terminal else {
+                self.closing_asks.remove(&view);
+                continue;
+            };
+            if self.awaiting.closes(terminal) {
+                self.closing_asks.remove(&view);
+                continue;
+            }
+            if self.ask_actively_used(terminal) {
+                self.note_ask_takeover(view);
+                continue;
+            }
+            self.closing_asks.remove(&view);
+            match self.close_as(view, Recall::Forgotten) {
+                Ok(Closes::Later(closing)) => {
+                    self.awaits_closed(closing.call, closing.then, Asker::AskAutoClose);
+                }
+                Ok(Closes::Now) => {}
+                Err(failed) => {
+                    self.troubles
+                        .say(format!("ask view {view} did not close: {}", failed.said()));
+                }
+            }
+        }
+    }
+
+    fn update_ask_view(
+        &mut self,
+        key: TerminalKey,
+        action: AskAction,
+        answer: oneshot::Sender<Result<AskUpdated, String>>,
+        now: Instant,
+        wall: SystemTime,
+    ) {
+        let terminal = match self.terminal_by_key(key) {
+            Ok(terminal) => terminal,
+            Err(failed) => {
+                let _ = answer.send(Err(failed.said()));
+                return;
+            }
+        };
+        let view = terminal.view();
+        if self.ask_actively_used(terminal) {
+            self.note_ask_takeover(view);
+        }
+        let Some(ask) = self.ask_view_of(view) else {
+            let reply = match action {
+                AskAction::Close => Err(format!("terminal {} was not opened by lune ask", key.id)),
+                AskAction::StartTurn { .. } | AskAction::PromptSent | AskAction::FinishTurn(_) => {
+                    Ok(AskUpdated::NotAnAsk)
+                }
+            };
+            let _ = answer.send(reply);
+            return;
+        };
+        let last_input_at = self.listed.get(&key).and_then(|listed| match &listed.is {
+            Is::Running { last_input_at, .. } => *last_input_at,
+            Is::Ended { .. } => None,
+        });
+        match action {
+            AskAction::StartTurn { keep, why } => {
+                let next_state = ask.state().on_turn_started(keep);
+                let typing_prompt = why.is_some();
+                let next_ask = match why {
+                    Some(why) => ask.with_sanitized_why_and_state(&why, next_state),
+                    None => ask.with_state(next_state),
+                };
+                let reply = self.set_ask_view(view, next_ask.clone()).map(|()| {
+                    self.closing_asks.remove(&view);
+                    if next_state.is_taken_over() {
+                        self.ask_input_baselines.remove(&view);
+                    } else if typing_prompt {
+                        self.ask_input_baselines
+                            .insert(view, AskInputBaseline::awaiting(last_input_at));
+                    } else {
+                        self.ask_input_baselines
+                            .insert(view, AskInputBaseline::watching(None, last_input_at));
+                    }
+                    assert!(!self.closing_asks.contains_key(&view));
+                    AskUpdated::Updated(next_ask)
+                });
+                let _ = answer.send(reply);
+            }
+            AskAction::PromptSent => {
+                if !ask.state().is_taken_over() {
+                    let ignore_until = wall.checked_add(ASK_PROMPT_INPUT_WINDOW).unwrap_or(wall);
+                    self.ask_input_baselines.insert(
+                        view,
+                        AskInputBaseline::watching(Some(ignore_until), last_input_at),
+                    );
+                }
+                let _ = answer.send(Ok(AskUpdated::Updated(ask)));
+            }
+            AskAction::FinishTurn(outcome) => {
+                let next_state = ask.state().on_turn_finished(outcome);
+                let next_ask = ask.with_state(next_state);
+                let reply = self.set_ask_view(view, next_ask.clone()).map(|()| {
+                    if next_state.is_taken_over() {
+                        self.closing_asks.remove(&view);
+                        self.ask_input_baselines.remove(&view);
+                        return AskUpdated::Updated(next_ask);
+                    }
+                    match self.ask_input_baselines.get(&view).copied() {
+                        Some(AskInputBaseline::Watching { .. }) => {}
+                        Some(AskInputBaseline::AwaitingPrompt { seen_input_at }) => {
+                            let seen = last_input_at.or(seen_input_at);
+                            self.ask_input_baselines
+                                .insert(view, AskInputBaseline::watching(None, seen));
+                        }
+                        None => {
+                            self.ask_input_baselines
+                                .insert(view, AskInputBaseline::watching(None, last_input_at));
+                        }
+                    }
+                    if next_state.is_closing() {
+                        self.closing_asks.insert(view, now + ASK_CLOSE_GRACE);
+                        let close_in_secs = u32::try_from(ASK_CLOSE_GRACE.as_secs())
+                            .expect("ask close grace fits in u32");
+                        assert!(self.closing_asks.contains_key(&view));
+                        assert!(close_in_secs > 0);
+                        AskUpdated::Closing {
+                            ask: next_ask,
+                            close_in_secs,
+                        }
+                    } else {
+                        self.closing_asks.remove(&view);
+                        assert!(!self.closing_asks.contains_key(&view));
+                        AskUpdated::Updated(next_ask)
+                    }
+                });
+                let _ = answer.send(reply);
+            }
+            AskAction::Close => {
+                if ask.state().is_taken_over() {
+                    let _ = answer.send(Ok(AskUpdated::Updated(ask)));
+                    return;
+                }
+                self.closing_asks.remove(&view);
+                match self.close_as(view, Recall::Forgotten) {
+                    Ok(Closes::Later(closing)) => {
+                        self.awaits_closed(closing.call, closing.then, Asker::AskClose(answer));
+                    }
+                    Ok(Closes::Now) => {
+                        let _ = answer.send(Ok(AskUpdated::Closed));
+                    }
+                    Err(failed) => {
+                        let _ = answer.send(Err(failed.said()));
+                    }
+                }
+            }
+        }
     }
 
     fn is_orchestrator_live(&self, terminal: TerminalViewId, ended: Option<ViewId>) -> bool {
@@ -4538,7 +4995,7 @@ impl Layouts {
         argv: &Argv,
         replaced: Option<ViewId>,
     ) -> Result<OrchestratorOutcome, String> {
-        let spot = crate::projects::spot(folder.as_str())?;
+        let spot = projects::spot_within(folder.as_str(), FOLDER_LOOK)?;
         let made = self
             .store
             .change(Change::AddWorktree {
@@ -4836,6 +5293,9 @@ impl Layouts {
                 }
                 self.went(to);
                 self.wake_visible_in(to, focus);
+                if let Some(view) = focus {
+                    self.note_ask_takeover(view);
+                }
             }
             Asked::Open { beside, opens } => {
                 self.open(client, beside, OpensAt::Focused, &opens)?;
@@ -5002,6 +5462,7 @@ impl Layouts {
         } else {
             self.wake_sleeping(view);
         }
+        self.note_ask_takeover(view);
         Ok(())
     }
 
@@ -5493,8 +5954,9 @@ impl Layouts {
     }
 
     fn restore_some(&mut self) {
+        let until = Instant::now() + FOLDER_LOOK;
         let mut remade = 0;
-        while remade < RESTORES_PER_PASS {
+        while remade < RESTORES_PER_PASS && Instant::now() < until {
             let Some(terminal) = self.restore_round.pop_first() else {
                 break;
             };
@@ -5586,7 +6048,7 @@ impl Layouts {
         inner: Size,
     ) -> Result<Pending<MakeCall, Restoring>, String> {
         let call = self
-            .make(terminal, folder, runs, inner)
+            .make(terminal, folder, runs, inner, calls::McpContext::Disabled)
             .ok_or_else(|| calls::UNCALLED.to_owned())?;
         Ok(Pending {
             call,
@@ -5652,7 +6114,7 @@ impl Layouts {
             ran,
         };
         let call = self
-            .make(terminal, cwd, opened, inner)
+            .make(terminal, cwd, opened, inner, calls::McpContext::Disabled)
             .expect("calls.room() was checked before issuing restore call");
         Ok(Pending {
             call,
@@ -5730,7 +6192,7 @@ impl Layouts {
             }
         };
         let cwd = spawn_folder.clone();
-        let mut opened = match opened {
+        let opened = match opened {
             SavedOpen::Shell => RunsOwned::Shell(self.shell.clone()),
             SavedOpen::Root(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
@@ -5743,7 +6205,7 @@ impl Layouts {
                 argv,
             },
         };
-        self.refresh_mcp_for_resume(terminal, &mut opened);
+        let mcp = self.mcp_context_for(terminal, &opened, calls::McpMode::Resume);
         let forget_home = changed_folder || spawn_folder != *folder;
         let ran = (*runs != Runs::Shell).then_some(AftercareRan::Shell {
             folder: spawn_folder,
@@ -5754,7 +6216,7 @@ impl Layouts {
             ran,
         };
         let call = self
-            .make(terminal, cwd, opened, inner)
+            .make(terminal, cwd, opened, inner, mcp)
             .expect("calls.room() was checked before issuing restore call");
         Ok(Pending {
             call,
@@ -6379,6 +6841,8 @@ impl Layouts {
             self.flush_flow_exits();
         }
         if let Some(terminal) = terminal {
+            self.closing_asks.remove(&view);
+            self.ask_input_baselines.remove(&view);
             self.remove_known(terminal);
             self.resume_synth.remove(terminal);
             self.idle_tracker.remove(terminal);
@@ -7296,6 +7760,7 @@ impl Layouts {
         if runs_changed(&self.known, &before_keys, &before, &self.listed) {
             self.read_runs();
         }
+        self.observe_ask_activity();
     }
 
     fn logs_ended(&mut self, gone: &[TerminalViewId]) {
@@ -9526,7 +9991,7 @@ fn clone_listed_cached(
         clone_cache.insert(project, None);
         return Ok(None);
     }
-    let listed = match projects::subfolders_checked(root, projects::SPOT_LOOK) {
+    let listed = match projects::subfolders_checked(root, FOLDER_LOOK) {
         Ok(listed) => listed,
         Err(projects::Unlisted::Invalid(why)) => {
             log::say(&format!(
@@ -9570,8 +10035,8 @@ fn is_folder_cached(folder: &Dir, cache: &mut BTreeMap<Dir, bool>) -> Result<boo
 fn is_folder(folder: &Dir) -> Result<bool, String> {
     let mut test = process::Command::new("/bin/sh");
     test.args(["-c", r#"test -d "$1""#, "sh", folder.as_str()]);
-    let secs = FOLDER_LOOK.get().as_secs();
-    match program::run(&mut test, FOLDER_LOOK.get()) {
+    let secs = FOLDER_LOOK.as_secs();
+    match program::run(&mut test, FOLDER_LOOK) {
         Ok(Looked::Ended { status, .. }) => Ok(status.success()),
         Ok(Looked::Stuck) => Err(format!("{} did not answer in {secs}s", folder.as_str())),
         Err(error) => Err(format!("{} is not looked at: {error}", folder.as_str())),
@@ -10934,7 +11399,7 @@ mod tests {
             calls: Calls::start(mpsc::sync_channel(COMMANDS_MAX).0).unwrap(),
             awaiting: Awaiting::default(),
             errands: Errands::start(),
-            homes: Homes::start(FOLDER_LOOK).unwrap(),
+            homes: Homes::start(HOME_LOOK).unwrap(),
             clients: BTreeMap::new(),
             worktree_sizing: BTreeMap::new(),
             arrivals: 0,
@@ -10963,6 +11428,8 @@ mod tests {
             continue_workers: Arc::new(AtomicUsize::new(0)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
             ship_logs_wanted: BTreeSet::new(),
+            closing_asks: BTreeMap::new(),
+            ask_input_baselines: BTreeMap::new(),
             trust: crate::trust::TrustStore::disabled(),
             mcp_runtime: McpRuntime::Disabled,
             mcp_artifacts: BTreeMap::new(),
@@ -11104,8 +11571,12 @@ mod tests {
         layouts.heard_answer(Answer::Made {
             call: layouts.awaiting.making[&log].call,
             terminal: log,
-            key: Ok(key),
+            made: Ok(MadeTerminal {
+                key,
+                mcp_artifact: None,
+            }),
             at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
         });
         assert_eq!(layouts.known[&log].key, key);
     }
@@ -11322,8 +11793,9 @@ mod tests {
             layouts.heard_answer(Answer::Made {
                 call: layouts.awaiting.making[&terminal].call,
                 terminal,
-                key: Err("spawn failed".to_owned()),
+                made: Err("spawn failed".to_owned()),
                 at: Instant::now(),
+                mcp_warnings: calls::McpWarnings::default(),
             });
             assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
             assert_eq!(lone_log(&layouts, worktree), log);
@@ -14072,5 +14544,579 @@ mod tests {
         layouts.settle();
         assert!(!layouts.worktree_sizing.contains_key(&to));
         assert_eq!(layouts.known[&terminal].settled, None);
+    }
+
+    #[test]
+    fn ask_view_lifecycle_auto_closes_after_grace_and_stays_open_on_takeover_keep_or_non_answer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+
+        let dir = Dir::parse("/w/lune").unwrap();
+        let Ok(Some(Made::Project(project_id))) = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(dir.clone(), None),
+            name: Some(ProjectName::parse("lune").unwrap()),
+        }) else {
+            panic!("project created");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_id)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let caller_term = layouts.store.fresh_terminal().unwrap();
+        let caller_view = caller_term.view();
+        layouts
+            .store
+            .change(Change::Open {
+                worktree,
+                placed: Placed::Alone,
+                view: View::Terminal(
+                    Terminal::new(caller_term, dir.clone(), Runs::Shell)
+                        .roled(Some(Role::ProjectOrchestrator)),
+                ),
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let caller_key = TerminalKey {
+            id: 10.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        layouts.known.insert(
+            caller_term,
+            Known {
+                key: caller_key,
+                heard: Heard::Seen,
+                settled: None,
+                remade: None,
+                sizing: TerminalSizing::Desktop,
+            },
+        );
+        let (out, _rx) = answers::channel(ANSWERS_MAX);
+        let client = layouts
+            .came(Arrival {
+                worktree,
+                size: UNSHOWN_SIZE,
+                runs_in: None,
+                machine: MachineId::of(1),
+                again: false,
+                asked_number: None,
+                out,
+            })
+            .unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(caller_view)))
+        );
+
+        let add_ask_view = |layouts: &mut Layouts,
+                            id_num: u32,
+                            keep: bool,
+                            why: &str|
+         -> (TerminalViewId, TerminalKey) {
+            let term = layouts.store.fresh_terminal().unwrap();
+            let opened_by = layouts.resolve_ask_opener(Some(caller_key));
+            let ask = AskView::parse(&opened_by, why, AskState::Running { keep }).unwrap();
+            let previous_focus = layouts.layout(worktree).unwrap().last_focus();
+            layouts
+                .changed(Change::Open {
+                    worktree,
+                    view: View::Terminal(
+                        Terminal::new(term, dir.clone(), Runs::Shell).asked(Some(ask)),
+                    ),
+                    placed: Placed::Tab,
+                    size: UNSHOWN_SIZE,
+                })
+                .unwrap();
+            if let Some(prev) = previous_focus {
+                layouts.relaid(Relaid::Focus { view: prev }).unwrap();
+            }
+            let key = TerminalKey {
+                id: id_num.try_into().unwrap(),
+                made: OwnMade::from_nanos(u64::from(id_num)),
+            };
+            layouts.known.insert(
+                term,
+                Known {
+                    key,
+                    heard: Heard::Seen,
+                    settled: None,
+                    remade: None,
+                    sizing: TerminalSizing::Desktop,
+                },
+            );
+            layouts.listed.insert(key, running(None, None));
+            layouts
+                .ask_input_baselines
+                .insert(term.view(), AskInputBaseline::awaiting(None));
+            (term, key)
+        };
+
+        let prompt_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let run_update = |layouts: &mut Layouts,
+                          key: TerminalKey,
+                          action: AskAction,
+                          now: Instant,
+                          wall: SystemTime|
+         -> Result<AskUpdated, String> {
+            let (tx, rx) = oneshot::channel();
+            layouts.update_ask_view(key, action, tx, now, wall);
+            rx.blocking_recv().unwrap()
+        };
+
+        let t0 = Instant::now();
+        let (one_shot_term, one_shot_key) = add_ask_view(&mut layouts, 21, false, "check pricing");
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(caller_view),
+            "ask view opens without stealing worktree focus"
+        );
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(caller_view))),
+            "ask view opens without stealing client focus"
+        );
+        let initial = layouts.ask_view_of(one_shot_term.view()).unwrap();
+        assert_eq!(initial.opened_by(), "lune orchestrator");
+        assert_eq!(initial.why(), "check pricing");
+        assert_eq!(initial.state(), AskState::Running { keep: false });
+
+        if let Some(listed) = layouts.listed.get_mut(&one_shot_key)
+            && let Is::Running { last_input_at, .. } = &mut listed.is
+        {
+            *last_input_at = Some(prompt_time);
+        }
+        layouts.observe_ask_activity();
+        assert_eq!(
+            layouts.ask_view_of(one_shot_term.view()).unwrap().state(),
+            AskState::Running { keep: false },
+            "ask's own prompt typing before PromptSent does not count as user takeover"
+        );
+        let _ = run_update(
+            &mut layouts,
+            one_shot_key,
+            AskAction::PromptSent,
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        if let Some(listed) = layouts.listed.get_mut(&one_shot_key)
+            && let Is::Running { last_input_at, .. } = &mut listed.is
+        {
+            *last_input_at = Some(prompt_time + Duration::from_millis(500));
+        }
+        layouts.observe_ask_activity();
+        assert_eq!(
+            layouts.ask_view_of(one_shot_term.view()).unwrap().state(),
+            AskState::Running { keep: false },
+            "prompt Enter echo inside prompt window does not count as user takeover even if observed late"
+        );
+
+        let finished = run_update(
+            &mut layouts,
+            one_shot_key,
+            AskAction::FinishTurn(AskOutcome::Answered),
+            t0 + Duration::from_secs(3),
+            prompt_time + Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(matches!(
+            finished,
+            AskUpdated::Closing { ref ask, close_in_secs: 5 } if ask.state() == AskState::Closing
+        ));
+        assert!(layouts.closing_asks.contains_key(&one_shot_term.view()));
+
+        layouts.close_due_asks(t0 + Duration::from_secs(7));
+        assert!(
+            layouts.closing_asks.contains_key(&one_shot_term.view()),
+            "grace period keeps view open until deadline"
+        );
+
+        layouts.close_due_asks(t0 + Duration::from_secs(8));
+        assert!(
+            !layouts.closing_asks.contains_key(&one_shot_term.view()),
+            "grace expiry initiates close"
+        );
+        layouts.reconcile_closing_asks(t0 + Duration::from_secs(8));
+        assert!(
+            !layouts.closing_asks.contains_key(&one_shot_term.view()),
+            "reconcile_closing_asks does not re-arm a view whose close is already in flight"
+        );
+
+        let (focused_term, focused_key) = add_ask_view(&mut layouts, 22, false, "watch me");
+        let _ = run_update(
+            &mut layouts,
+            focused_key,
+            AskAction::FinishTurn(AskOutcome::Answered),
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        assert!(layouts.closing_asks.contains_key(&focused_term.view()));
+        layouts.focus(client, focused_term.view()).unwrap();
+        assert_eq!(
+            layouts.ask_view_of(focused_term.view()).unwrap().state(),
+            AskState::TakenOver
+        );
+        assert!(
+            !layouts.closing_asks.contains_key(&focused_term.view()),
+            "focusing during grace cancels auto-close"
+        );
+        assert!(
+            !layouts
+                .ask_input_baselines
+                .contains_key(&focused_term.view()),
+            "taken-over views drop their input baseline"
+        );
+        let close_taken =
+            run_update(&mut layouts, focused_key, AskAction::Close, t0, prompt_time).unwrap();
+        assert!(matches!(
+            close_taken,
+            AskUpdated::Updated(ref ask) if ask.state() == AskState::TakenOver
+        ));
+        layouts.focus(client, caller_view).unwrap();
+
+        let (typed_term, typed_key) = add_ask_view(&mut layouts, 23, false, "user types");
+        let _ = run_update(
+            &mut layouts,
+            typed_key,
+            AskAction::PromptSent,
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        if let Some(listed) = layouts.listed.get_mut(&typed_key)
+            && let Is::Running { last_input_at, .. } = &mut listed.is
+        {
+            *last_input_at = Some(prompt_time + Duration::from_secs(10));
+        }
+        layouts.observe_ask_activity();
+        assert_eq!(
+            layouts.ask_view_of(typed_term.view()).unwrap().state(),
+            AskState::TakenOver,
+            "user typing after prompt window latches takeover"
+        );
+
+        let (kept_term, kept_key) = add_ask_view(&mut layouts, 24, true, "multi-turn session");
+        let kept_done = run_update(
+            &mut layouts,
+            kept_key,
+            AskAction::FinishTurn(AskOutcome::Answered),
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        assert!(matches!(
+            kept_done,
+            AskUpdated::Updated(ref ask) if ask.state() == AskState::Kept
+        ));
+        assert!(!layouts.closing_asks.contains_key(&kept_term.view()));
+
+        let follow_up = run_update(
+            &mut layouts,
+            kept_key,
+            AskAction::StartTurn {
+                keep: false,
+                why: Some("follow-up question".to_owned()),
+            },
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        assert!(matches!(
+            follow_up,
+            AskUpdated::Updated(ref ask)
+                if ask.state() == AskState::Running { keep: true }
+                    && ask.why() == "follow-up question"
+        ));
+        let kept_again = run_update(
+            &mut layouts,
+            kept_key,
+            AskAction::FinishTurn(AskOutcome::Answered),
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        assert!(matches!(
+            kept_again,
+            AskUpdated::Updated(ref ask) if ask.state() == AskState::Kept
+        ));
+
+        let non_ask_close = run_update(&mut layouts, caller_key, AskAction::Close, t0, prompt_time);
+        assert!(
+            non_ask_close
+                .unwrap_err()
+                .contains("was not opened by lune ask")
+        );
+
+        let (waiting_term, waiting_key) = add_ask_view(&mut layouts, 25, false, "needs approval");
+        let waiting = run_update(
+            &mut layouts,
+            waiting_key,
+            AskAction::FinishTurn(AskOutcome::WaitingOnUser),
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        assert!(matches!(
+            waiting,
+            AskUpdated::Updated(ref ask) if ask.state() == AskState::WaitingOnUser { keep: false }
+        ));
+        assert!(!layouts.closing_asks.contains_key(&waiting_term.view()));
+        if let Some(listed) = layouts.listed.get_mut(&waiting_key)
+            && let Is::Running { last_input_at, .. } = &mut listed.is
+        {
+            *last_input_at = Some(prompt_time + Duration::from_secs(1));
+        }
+        layouts.observe_ask_activity();
+        assert_eq!(
+            layouts.ask_view_of(waiting_term.view()).unwrap().state(),
+            AskState::TakenOver,
+            "user input after pre-prompt WaitingOnUser latches takeover"
+        );
+
+        let (failed_term, failed_key) = add_ask_view(&mut layouts, 26, false, "crashed");
+        let failed = run_update(
+            &mut layouts,
+            failed_key,
+            AskAction::FinishTurn(AskOutcome::Failed),
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        assert!(matches!(
+            failed,
+            AskUpdated::Updated(ref ask) if ask.state() == AskState::Failed { keep: false }
+        ));
+        assert!(!layouts.closing_asks.contains_key(&failed_term.view()));
+
+        let (unanswered_term, unanswered_key) = add_ask_view(&mut layouts, 27, false, "timed out");
+        let unanswered = run_update(
+            &mut layouts,
+            unanswered_key,
+            AskAction::FinishTurn(AskOutcome::Unanswered),
+            t0,
+            prompt_time,
+        )
+        .unwrap();
+        assert!(matches!(
+            unanswered,
+            AskUpdated::Updated(ref ask) if ask.state() == AskState::Unanswered { keep: false }
+        ));
+        assert!(!layouts.closing_asks.contains_key(&unanswered_term.view()));
+
+        let (restarted_term, restarted_key) =
+            add_ask_view(&mut layouts, 28, true, "persisted across restart");
+        layouts.ask_input_baselines.remove(&restarted_term.view());
+        if let Some(listed) = layouts.listed.get_mut(&restarted_key)
+            && let Is::Running { last_input_at, .. } = &mut listed.is
+        {
+            *last_input_at = Some(prompt_time);
+        }
+        layouts.observe_ask_activity();
+        assert_eq!(
+            layouts.ask_view_of(restarted_term.view()).unwrap().state(),
+            AskState::Running { keep: true },
+            "existing input timestamp seen on first post-restart observation sets baseline"
+        );
+        if let Some(listed) = layouts.listed.get_mut(&restarted_key)
+            && let Is::Running { last_input_at, .. } = &mut listed.is
+        {
+            *last_input_at = Some(prompt_time + Duration::from_secs(5));
+        }
+        layouts.observe_ask_activity();
+        assert_eq!(
+            layouts.ask_view_of(restarted_term.view()).unwrap().state(),
+            AskState::TakenOver,
+            "new input after post-restart baseline latches takeover"
+        );
+    }
+
+    #[test]
+    fn spawned_runs_and_remade_saved_do_not_write_mcp_files_on_layouts_thread() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home_dir = scratch.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home_canon = std::fs::canonicalize(&home_dir).unwrap();
+        let home = Dir::parse(home_canon.to_str().unwrap()).unwrap();
+
+        let (core, _told) = mpsc::sync_channel(32);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _hold) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.mcp_runtime = McpRuntime::System;
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+
+        let launch_terminal = layouts.store.fresh_terminal().unwrap();
+        let runs = RunsOwned::Command {
+            program: "claude".to_owned(),
+            args: vec!["--model".to_owned(), "opus".to_owned()],
+            env: MuxEnv::new(),
+        };
+        let _ = layouts
+            .spawned_runs(launch_terminal, &home, runs, UNSHOWN_SIZE)
+            .unwrap();
+        assert!(layouts.mcp_artifacts.is_empty());
+
+        layouts.resume_store = ResumeStore::in_memory();
+        layouts.resume_config = resume_config::parse_config_toml(
+            "[resume.trust.claude]\ncommand = [\"claude\", \"--resume\", \"*\"]\n",
+            None,
+            Some(&home_canon),
+        );
+        let uid = rustix::process::getuid().as_raw();
+        let resume_terminal = layouts.store.fresh_terminal().unwrap();
+        let record = OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
+            lune_protocol::program_resume::ProcessPid::new(77).unwrap(),
+            lune_protocol::program_resume::ProcStart::parse("100".to_owned()).unwrap(),
+            uid,
+            lune_protocol::program_resume::ProcessName::from_os("claude"),
+            None,
+            None,
+            lune_protocol::program_resume::ProcessPlacement::Root,
+            ResumeArgv::parse(vec![
+                "claude".to_owned(),
+                "--resume".to_owned(),
+                "sess-1".to_owned(),
+            ])
+            .unwrap(),
+            Some(ResumeCwdSource::Explicit(
+                lune_protocol::program_resume::ResumeCwd::parse(home.as_str()).unwrap(),
+            )),
+            ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        ))
+        .unwrap();
+        layouts
+            .resume_store
+            .upsert(resume_terminal.view(), RecordSource::Osc7577, record)
+            .unwrap();
+        let stored = layouts
+            .resume_store
+            .get(resume_terminal.view())
+            .unwrap()
+            .clone();
+        let _ = layouts
+            .remade_saved(
+                resume_terminal,
+                &home,
+                false,
+                &Runs::Shell,
+                UNSHOWN_SIZE,
+                &stored,
+            )
+            .unwrap();
+        assert!(layouts.mcp_artifacts.is_empty());
+    }
+
+    fn written_mcp_config(runtime_dir: &Path) -> crate::mcp::EphemeralFile {
+        let config = crate::mcp::parse("[mcp.servers.demo]\ncommand = \"demo-mcp\"\n");
+        crate::mcp::prepare_from_registry(
+            &config.registry,
+            lune_domain::agent::Harness::ClaudeCode,
+            None,
+            runtime_dir,
+            1,
+            &|_: &str| None,
+        )
+        .unwrap()
+        .artifact
+        .unwrap()
+    }
+
+    #[test]
+    fn heard_answer_keeps_a_known_terminals_mcp_config_until_it_goes_and_forwards_warnings() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (core, told) = mpsc::sync_channel(16);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _hold) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+
+        let home_dir = scratch.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home_canon = std::fs::canonicalize(&home_dir).unwrap();
+        let home = Dir::parse(home_canon.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(home.clone(), None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("adding folder makes a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+
+        let (terminal, _result) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
+        let runtime_dir = scratch.path().join("runtime");
+        let tracked = written_mcp_config(&runtime_dir);
+        let tracked_path = tracked.path().to_path_buf();
+        let call = layouts.awaiting.making[&terminal].call;
+        layouts.heard_answer(Answer::Made {
+            call,
+            terminal,
+            made: Ok(MadeTerminal {
+                key: mux_key(1),
+                mcp_artifact: Some(tracked),
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings {
+                launch: vec!["claude opens without MCP server bad: missing var".to_owned()],
+                troubles: vec!["mcp argv on resume: bad".to_owned()],
+            },
+        });
+
+        assert!(layouts.mcp_artifacts.contains_key(&terminal));
+        let mut saw_launch_warning = false;
+        while let Ok(msg) = told.try_recv() {
+            if matches!(msg, Core::LaunchWarning(ref text) if text.contains("bad")) {
+                saw_launch_warning = true;
+            }
+        }
+        assert!(saw_launch_warning);
+        assert!(tracked_path.exists());
+
+        layouts.unopened(terminal);
+        assert!(!layouts.mcp_artifacts.contains_key(&terminal));
+        assert!(!tracked_path.exists());
+
+        let (closed, mut closed_result) =
+            open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
+        layouts
+            .store
+            .change(Change::Unopen { terminal: closed })
+            .unwrap();
+        let orphan = written_mcp_config(&runtime_dir);
+        let orphan_path = orphan.path().to_path_buf();
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&closed].call,
+            terminal: closed,
+            made: Ok(MadeTerminal {
+                key: mux_key(2),
+                mcp_artifact: Some(orphan),
+            }),
+            at: Instant::now(),
+            mcp_warnings: calls::McpWarnings::default(),
+        });
+        assert!(closed_result.try_recv().unwrap().is_err());
+        assert!(!layouts.mcp_artifacts.contains_key(&closed));
+        assert!(!orphan_path.exists());
     }
 }

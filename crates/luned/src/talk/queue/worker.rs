@@ -1134,8 +1134,13 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("duplicate"));
         assert!(!file.exists());
-        super::super::write_private_atomic(&file, &serde_json::to_vec(&duplicate).unwrap())
-            .unwrap();
+        crate::state::write_private_in_standard_dir(
+            &file,
+            &serde_json::to_vec(&duplicate).unwrap(),
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
+        )
+        .unwrap();
         assert_eq!(read(root.path()).unwrap_err(), error);
 
         let mut saved = serde_json::to_value(first).unwrap();
@@ -1412,9 +1417,11 @@ mod tests {
         )
         .await;
 
-        super::super::write_private_atomic(
+        crate::state::write_private_in_standard_dir(
             &config_file,
             b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
         )
         .unwrap();
         lune_waits::eventually_async("config update wakes worker", async || {
@@ -1589,9 +1596,11 @@ mod tests {
         )
         .await;
 
-        super::super::write_private_atomic(
+        crate::state::write_private_in_standard_dir(
             &config_file,
             b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
         )
         .unwrap();
         lune_waits::eventually_async("config edit wakes held worker immediately", async || {
@@ -1661,25 +1670,35 @@ mod tests {
         task.abort();
     }
 
+    fn symlinked_config(config_dir: &Path, target_dir: &Path) -> PathBuf {
+        let target = target_dir.join("real-config.toml");
+        fs::write(&target, "[talk]\nqueue_from='20:00'\nqueue_until='08:00'\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = config_dir.join(CONFIG_FILE);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        link
+    }
+
+    #[test]
+    fn a_watch_covers_the_queue_but_no_symlinked_config() {
+        let base = tempfile::tempdir().unwrap();
+        let queue_dir = crate::watch::told_folder(base.path());
+        let config_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let config_link = symlinked_config(config_dir.path(), target_dir.path());
+
+        let mut watches = QueueWatches::new();
+        watches.sync(Some(&queue_dir), Some(&config_link));
+        assert!(watches.queue_covered(&queue_dir));
+        assert!(!watches.config_covered(Some(&config_link)));
+    }
+
     #[tokio::test]
     async fn symlinked_config_falls_back_to_polling_for_target_edits() {
         let root = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let target_dir = tempfile::tempdir().unwrap();
-        let target_file = target_dir.path().join("real-config.toml");
-        fs::write(
-            &target_file,
-            "[talk]\nqueue_from='20:00'\nqueue_until='08:00'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let config_link = config_dir.path().join(CONFIG_FILE);
-        std::os::unix::fs::symlink(&target_file, &config_link).unwrap();
-
-        let mut watches = QueueWatches::new();
-        watches.sync(Some(root.path()), Some(&config_link));
-        assert!(watches.queue_covered(root.path()));
-        assert!(!watches.config_covered(Some(&config_link)));
+        let config_link = symlinked_config(config_dir.path(), target_dir.path());
 
         edit(root.path(), |orders| {
             orders.push(order(1, State::Queued));
@@ -1751,9 +1770,11 @@ mod tests {
         .await;
         let baseline = steps.load(Ordering::Acquire);
 
-        super::super::write_private_atomic(
+        crate::state::write_private_in_standard_dir(
             &config_file,
             b"[talk]\nqueue_from='21:00'\nqueue_until='07:00'\n",
+            super::super::QUEUE_FILE_SPEC,
+            crate::state::WriteDurability::Durable,
         )
         .unwrap();
         lune_waits::through_async(

@@ -12,6 +12,7 @@ use lune_protocol::forwards::Port;
 use super::AgentPid;
 use std::ptr;
 use std::sync::{LazyLock, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
@@ -348,16 +349,40 @@ fn unparsed(why: &str) -> Unread {
     Unread::Failed(why.to_owned())
 }
 
+const REPLACED_WITHIN: Duration = Duration::from_secs(5);
+
+const REPLACED_LOOK: Duration = Duration::from_millis(5);
+
+const _: () = assert!(REPLACED_LOOK.as_millis() < REPLACED_WITHIN.as_millis());
+
 fn procargs(pid: u32) -> Result<Vec<u8>, Unread> {
     let Ok(native) = libc::pid_t::try_from(pid) else {
         return Err(Unread::Failed(format!("pid {pid} does not fit a c_int")));
     };
-    lune_macos_proc::procargs(native, EXEC_STRINGS_BYTES_MAX).map_err(|error| match error {
-        lune_macos_proc::ProcargsError::Io(io) => unread(pid, &io),
-        lune_macos_proc::ProcargsError::TooLarge { size, limit } => Unread::Failed(format!(
-            "KERN_PROCARGS2 of {size} bytes runs past the {limit} exec lays out"
-        )),
-    })
+    let until = Instant::now() + REPLACED_WITHIN;
+    loop {
+        let error = match lune_macos_proc::procargs(native, EXEC_STRINGS_BYTES_MAX) {
+            Ok(bytes) => return Ok(bytes),
+            Err(lune_macos_proc::ProcargsError::Io(error)) => error,
+            Err(lune_macos_proc::ProcargsError::TooLarge { size, limit }) => {
+                return Err(Unread::Failed(format!(
+                    "KERN_PROCARGS2 of {size} bytes runs past the {limit} exec lays out"
+                )));
+            }
+        };
+        let may_answer_yet = exec_may_replace(pid, &error) && Instant::now() < until;
+        let why = unread(pid, &error);
+        if !may_answer_yet || matches!(why, Unread::Gone) {
+            return Err(why);
+        }
+        thread::sleep(REPLACED_LOOK);
+    }
+}
+
+fn exec_may_replace(pid: u32, error: &io::Error) -> bool {
+    let without_memory = matches!(Errno::from_io_error(error), Some(Errno::INVAL | Errno::IO));
+    let mine = rustix::process::geteuid().as_raw();
+    without_memory && bsd_info(pid).is_some_and(|bsd| bsd.pbi_uid == mine)
 }
 
 const PROC_FLAG_INEXIT: u32 = 0x4;
@@ -375,7 +400,7 @@ fn exiting(pid: u32) -> bool {
 
 fn unread(pid: u32, error: &io::Error) -> Unread {
     let errno = Errno::from_io_error(error);
-    let ended = errno == Some(Errno::INVAL) && exiting(pid);
+    let ended = matches!(errno, Some(Errno::INVAL | Errno::IO)) && exiting(pid);
     if ended || errno == Some(Errno::SRCH) {
         Unread::Gone
     } else {
@@ -391,8 +416,7 @@ pub(super) fn listed<P: Copy>(programs: &[(P, &str)]) -> Mine<P> {
     let mut candidates = Vec::new();
     {
         let mut system = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
-        let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+        refresh_all(&mut system);
         for (pid, process) in system.processes() {
             let name = process
                 .exe()
@@ -437,6 +461,22 @@ pub(super) fn listed<P: Copy>(programs: &[(P, &str)]) -> Mine<P> {
         });
     }
     seen
+}
+
+const LISTINGS_MAX: usize = 100;
+
+const _: () = assert!(LISTINGS_MAX > 1);
+
+fn refresh_all(system: &mut System) {
+    let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+    for _ in 0..LISTINGS_MAX {
+        if system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh) > 0 {
+            return;
+        }
+    }
+    crate::log::say(&format!(
+        "macOS did not list its processes in {LISTINGS_MAX} tries, as new ones kept starting"
+    ));
 }
 
 const PROC_FLAG_EXEC: u32 = 0x4000;
@@ -1053,6 +1093,26 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert_eq!(shell, cat);
         assert_eq!(start(pid), None);
+    }
+
+    #[test]
+    fn a_program_read_while_exec_replaces_it_is_read_or_gone() {
+        use std::process::Command;
+
+        const PROGRAMS: usize = 200;
+        for _ in 0..PROGRAMS {
+            let mut execs = Command::new("/bin/sh");
+            execs.args(["-c", "exec /bin/sh -c 'exec /usr/bin/true'"]);
+            let mut child = crate::program::spawn(&mut execs).unwrap();
+            loop {
+                match procargs(child.id()) {
+                    Ok(_) => {}
+                    Err(Unread::Gone) => break,
+                    Err(Unread::Failed(why)) => panic!("{why}"),
+                }
+            }
+            assert!(child.wait().unwrap().success());
+        }
     }
 
     #[test]

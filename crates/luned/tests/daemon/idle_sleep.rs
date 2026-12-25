@@ -20,7 +20,9 @@ use crate::agents::file_of_pid;
 use crate::host::{Host, PATIENT, folder_in};
 use crate::own::Owned;
 use crate::projects::asked;
-use crate::starts::{NORMAL, UNSHOWN, Window, in_sidebar, mode, projects_of, shown, work_in};
+use crate::starts::{
+    NORMAL, UNSHOWN, Window, in_sidebar, key_of, mode, projects_of, shown, work_in,
+};
 
 pub const CLAUDE_UUID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
 const AGY_UUID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
@@ -693,9 +695,7 @@ fn close_sleeping_worktree(from: CloseFrom) {
     let [terminal] = work.terminals.as_slice() else {
         panic!("the worktree starts with a single terminal");
     };
-    let Some(terminal::Found::Key(key)) = terminal.found else {
-        panic!("the first terminal is live");
-    };
+    let key = key_of(terminal).expect("the first terminal is live");
     window.send("codex --model o3\r");
     wait_for_codex_resume(&owned, key);
     let sidebar = matches!(from, CloseFrom::FoldedWorktree | CloseFrom::SidebarView);

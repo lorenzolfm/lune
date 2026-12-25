@@ -6,7 +6,7 @@ enum FlowGroup: String, CaseIterable {
     case running = "Running"
     case landing = "Landing"
     case waiting = "Waiting"
-    case queued = "Queued"
+    case upNext = "Up next"
     case paused = "Paused"
     case done = "Done today"
 }
@@ -22,22 +22,22 @@ extension FlowState {
             .waiting
         case .running: .running
         case .landing: .landing
-        case .queued: .queued
+        case .queued: .upNext
         case .merged, .readyToMerge, .reviewed: .done
         }
     }
 }
 
-func staleOfflineFooter(hasStaleFlows: Bool, hasStaleOvernight: Bool) -> String? {
-    switch (hasStaleFlows, hasStaleOvernight) {
-    case (true, true):
-        "Flows and overnight queues from offline machines may be out of date until they reconnect."
-    case (true, false):
-        "Flows from offline machines may be out of date until they reconnect."
-    case (false, true):
-        "Overnight queues from offline machines may be out of date until they reconnect."
-    case (false, false):
-        nil
+enum OvernightQueueRefresh: Equatable {
+    case idle
+    case load([String])
+
+    init(visible: Bool, active: Bool, reached: [String]) {
+        guard visible, active, !reached.isEmpty else {
+            self = .idle
+            return
+        }
+        self = .load(reached)
     }
 }
 
@@ -45,6 +45,7 @@ struct FlowsView: View {
     let model: Model
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
+    @Environment(\.scenePhase) private var scenePhase
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var overnightCoordinator = OvernightQueueCoordinator()
     @State private var confirmation: DestructiveConfirmation?
@@ -72,7 +73,7 @@ struct FlowsView: View {
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
-                    staleFooter: staleOfflineFooter(
+                    staleFooter: MachineReachability.flowsStaleFooter(
                         hasStaleFlows: hasStaleFlows,
                         hasStaleOvernight: hasStaleOvernight)
                 )
@@ -109,7 +110,8 @@ struct FlowsView: View {
                                             on: FlowControlTarget(entry: entry),
                                             in: luned,
                                             feedback: flowFeedback(
-                                                failureTitle: "Couldn’t update flow")
+                                                failureTitle: FlowControlFeedback
+                                                    .updateFailureTitle)
                                         )
                                     },
                                     onEditHold: {
@@ -121,7 +123,8 @@ struct FlowsView: View {
                                             of: FlowControlTarget(entry: entry),
                                             in: luned,
                                             feedback: flowFeedback(
-                                                failureTitle: "Couldn’t update flow")
+                                                failureTitle: FlowControlFeedback
+                                                    .updateFailureTitle)
                                         )
                                     }
                                 )
@@ -136,12 +139,17 @@ struct FlowsView: View {
                 OvernightQueueSection(
                     entries: overnight,
                     failures: overnightFailures,
+                    reachedMachines: Set(reachedMachines),
                     loadingMachines: overnightCoordinator.loading,
                     busyOrders: overnightCoordinator.busyOrders,
                     pruningMachines: overnightCoordinator.pruningMachines,
                     onRemove: { machine, order in
                         let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
-                        guard order.canRemove, !overnightCoordinator.busyOrders.contains(key) else {
+                        guard order.canRemove,
+                            MachineReachability.canMutate(
+                                reached: luned.isMachineReached(machine),
+                                busy: overnightCoordinator.busyOrders.contains(key))
+                        else {
                             return
                         }
                         confirmation = .removeOvernightOrder(
@@ -158,7 +166,10 @@ struct FlowsView: View {
                         }
                     },
                     onPrune: { machine, count in
-                        guard count > 0, !overnightCoordinator.pruningMachines.contains(machine)
+                        guard count > 0,
+                            MachineReachability.canMutate(
+                                reached: luned.isMachineReached(machine),
+                                busy: overnightCoordinator.pruningMachines.contains(machine))
                         else { return }
                         confirmation = .clearOvernightOrders(count: count, on: machine) {
                             overnightCoordinator.prune(
@@ -174,8 +185,7 @@ struct FlowsView: View {
                             await overnightCoordinator.load(
                                 on: machine,
                                 in: luned,
-                                announcements: announcements,
-                                force: true
+                                announcements: announcements
                             )
                         }
                     }
@@ -183,13 +193,14 @@ struct FlowsView: View {
             }
             .refreshable {
                 await luned.refresh()
-                await loadOvernightQueues()
+                await loadOvernightQueues(on: reachedMachines)
             }
         }
         .onAppear { overnightCoordinator.isVisible = true }
         .onDisappear { overnightCoordinator.isVisible = false }
-        .task(id: reachedMachines) {
-            await loadOvernightQueues()
+        .task(id: overnightRefresh) { [overnightRefresh] in
+            guard case .load(let machines) = overnightRefresh else { return }
+            await loadOvernightQueues(on: machines)
         }
         .onChange(of: knownMachines) {
             overnightCoordinator.pruneRemoved(keeping: knownMachines)
@@ -197,7 +208,7 @@ struct FlowsView: View {
         .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
-            feedback: flowFeedback(failureTitle: "Couldn’t abort flow")
+            feedback: flowFeedback(failureTitle: FlowControlFeedback.updateFailureTitle)
         )
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
@@ -220,9 +231,17 @@ struct FlowsView: View {
         model.machines.filter(\.reached.isReached).map(\.name)
     }
 
-    private func loadOvernightQueues() async {
+    private var overnightRefresh: OvernightQueueRefresh {
+        OvernightQueueRefresh(
+            visible: overnightCoordinator.isVisible,
+            active: scenePhase == .active,
+            reached: reachedMachines
+        )
+    }
+
+    private func loadOvernightQueues(on machines: [String]) async {
         await overnightCoordinator.loadAll(
-            on: reachedMachines,
+            on: machines,
             keeping: knownMachines,
             in: luned,
             announcements: announcements
@@ -240,6 +259,8 @@ private struct FlowRow: View {
     @Environment(Luned.self) private var luned
 
     var body: some View {
+        let actionsDisabled = !MachineReachability.canMutate(
+            reached: luned.isMachineReached(entry.machine), busy: busy)
         HStack {
             Group {
                 if let target = entry.terminal {
@@ -267,8 +288,8 @@ private struct FlowRow: View {
             if entry.flow.hasMenuActions {
                 FlowControlMenu(
                     flow: entry.flow,
-                    label: "Flow actions for \(entry.worktreeName)",
-                    disabled: busy,
+                    label: "Flow actions for \(entry.headline)",
+                    disabled: actionsDisabled,
                     perform: perform,
                     onEditHold: onEditHold,
                     onClearHold: onClearHold
@@ -282,13 +303,13 @@ private struct FlowRow: View {
                     systemImage: control.systemImage(for: entry.flow.state)
                 ) { perform(control, nil) }
                 .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
-                .disabled(busy)
+                .disabled(actionsDisabled)
             }
         }
         .contextMenu {
             FlowControlButtons(
                 flow: entry.flow,
-                disabled: busy,
+                disabled: actionsDisabled,
                 perform: perform,
                 onEditHold: onEditHold,
                 onClearHold: onClearHold
@@ -300,8 +321,17 @@ private struct FlowRow: View {
         let flow = entry.flow
         return VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
-                Label(entry.worktreeName, systemImage: "arrow.triangle.branch")
-                    .font(Palette.Typography.rowTitle)
+                Label {
+                    Text(entry.headline)
+                } icon: {
+                    if let number = flow.upNext {
+                        Text("\(number)").monospacedDigit()
+                    } else {
+                        Image(systemName: "arrow.triangle.branch")
+                    }
+                }
+                .font(Palette.Typography.rowTitle)
+                .accessibilityLabel(entry.spokenHeadline)
             } trailing: {
                 if busy {
                     InlineBusyLabel("Updating…", announces: false)
@@ -345,7 +375,7 @@ private struct FlowRow: View {
             if let waiting = flow.awaitingIdleText {
                 InlineBusyLabel(waiting, announces: false)
             }
-            Text("\(entry.project.name) · \(entry.machine)")
+            Text(entry.placeLine)
                 .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)
         }

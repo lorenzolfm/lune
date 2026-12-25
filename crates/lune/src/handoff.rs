@@ -11,12 +11,19 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 use lune_domain::flows::{STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX};
 use lune_domain::mux::{OwnMade, TerminalKey};
-use lune_domain::projects::{Argv, Opens, ViewId, WorktreeId};
+use lune_domain::projects::{
+    ASK_WHY_BYTES_MAX, Argv, AskOutcome, AskState, AskView, Opens, ViewId, WorktreeId,
+};
 use lune_domain::rows::{self, Project};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::status::RefusalScope;
+use luned::api::open_terminal_request::{AskOpen, Placement};
 use luned::api::projects::Held;
-use luned::api::{self, AnswerRequest, WaitingRequest, answer_request, waiting_response};
+use luned::api::update_ask_view_request::{self, FinishTurn, StartTurn};
+use luned::api::{
+    self, AnswerRequest, OpenTerminalRequest, UpdateAskViewRequest, WaitingRequest, answer_request,
+    waiting_response,
+};
 use luned::mux::own::terminal_here;
 use luned::transcripts::{self, LastTurn, SessionId};
 use luned::{LocalWatch, Shared, Unasked};
@@ -24,7 +31,6 @@ use tokio::time::timeout_at;
 use tonic::Code;
 
 use crate::daemon;
-use crate::worktrees;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -207,14 +213,30 @@ pub struct Args {
     pub to: Option<Named>,
     pub chrome: bool,
     pub wait: bool,
+    pub keep: bool,
+    pub close: Option<Named>,
     pub timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ask {
-    New { target: NewHarness, brief: Brief },
-    More { to: Named, brief: Brief },
-    Wait { to: Named },
+    New {
+        target: NewHarness,
+        brief: Brief,
+        keep: bool,
+    },
+    More {
+        to: Named,
+        brief: Brief,
+        keep: bool,
+    },
+    Wait {
+        to: Named,
+        keep: bool,
+    },
+    Close {
+        to: Named,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,10 +268,25 @@ impl Brief {
     fn bare(&self) -> Typing {
         Typing(self.0.clone())
     }
+
+    fn summary(&self) -> String {
+        AskView::sanitize_field(&self.0, ASK_WHY_BYTES_MAX, "ask")
+    }
 }
 
 impl Ask {
     fn read(args: &Args, stdin: impl FnOnce() -> Result<String, String>) -> Result<Ask, String> {
+        if let Some(close) = args.close {
+            if !args.words.is_empty() {
+                return Err("--close takes no brief or harness".to_owned());
+            }
+            if args.to.is_some() || args.chrome || args.wait || args.keep {
+                return Err(
+                    "--close cannot be combined with --to, --chrome, --wait, or --keep".to_owned(),
+                );
+            }
+            return Ok(Ask::Close { to: close });
+        }
         let brief = |word: Option<&String>| match word {
             Some(word) => Brief::parse(word.clone()),
             None => Brief::parse(stdin()?),
@@ -265,19 +302,28 @@ impl Ask {
                     [said] => brief(Some(said))?,
                     _ => return Err("quote the brief as one word".to_owned()),
                 };
-                Ok(Ask::New { target, brief })
+                Ok(Ask::New {
+                    target,
+                    brief,
+                    keep: args.keep,
+                })
             }
-            (Some(to), []) if args.wait => Ok(Ask::Wait { to }),
+            (Some(to), []) if args.wait => Ok(Ask::Wait {
+                to,
+                keep: args.keep,
+            }),
             (Some(_), [_, ..]) if args.wait => {
                 Err("--wait sends nothing: give it no brief".to_owned())
             }
             (Some(to), []) => Ok(Ask::More {
                 to,
                 brief: brief(None)?,
+                keep: args.keep,
             }),
             (Some(to), [said]) => Ok(Ask::More {
                 to,
                 brief: brief(Some(said))?,
+                keep: args.keep,
             }),
             (Some(_), _) => Err("with --to, give the brief alone, quoted as one word".to_owned()),
         }
@@ -431,9 +477,20 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         }
     };
     let asked = match ask {
-        Ask::New { target, brief } => asked_anew(folder, &daemon, target, &brief, until),
-        Ask::More { to, brief } => tasks.block_on(asked_more(&daemon, to, &brief.bare())),
-        Ask::Wait { to } => tasks.block_on(waited_on(&daemon, to)),
+        Ask::New {
+            target,
+            brief,
+            keep,
+        } => asked_anew(&daemon, target, &brief, keep, until),
+        Ask::More { to, brief, keep } => tasks.block_on(asked_more(
+            &daemon,
+            to,
+            &brief.bare(),
+            brief.summary(),
+            keep,
+        )),
+        Ask::Wait { to, keep } => tasks.block_on(waited_on(&daemon, to, keep)),
+        Ask::Close { to } => return tasks.block_on(closed_ask(&daemon, to)),
     };
     let (asked, turn) = match asked {
         Ok(asked) => asked,
@@ -470,10 +527,10 @@ fn refused(why: &str) -> ExitCode {
 }
 
 fn asked_anew(
-    folder: &Path,
     daemon: &Shared,
     target: NewHarness,
     brief: &Brief,
+    keep: bool,
     until: Instant,
 ) -> Result<(Asked, Turn), Untyped> {
     let harness = target.harness();
@@ -484,20 +541,104 @@ fn asked_anew(
     let projects = tasks.block_on(projects_of(daemon))?;
     let worktree = worktree_of(&projects, here)?;
     let argv = target.argv()?;
-    let view = worktrees::opened_in_tab(folder, worktree, Opens::Command(argv))
-        .map_err(|why| format!("no view opened for {}: {why}", harness.program()))?;
+    let request = OpenTerminalRequest {
+        on: None,
+        worktree: worktree.get(),
+        placement: Placement::Tab.into(),
+        beside_terminal: None,
+        opens: Some(Opens::Command(argv).to_api()),
+        name: None,
+        ask: Some(AskOpen {
+            caller: Some(here.into()),
+            why: brief.summary(),
+            keep,
+        }),
+    };
+    let opened = tasks
+        .block_on(daemon.open_terminal(daemon::ASKING, request))
+        .map_err(|error| {
+            format!(
+                "no view opened for {}: {}",
+                harness.program(),
+                error.said(None)
+            )
+        })?;
+    let view = ViewId::of(opened.view).ok_or_else(|| {
+        format!(
+            "no view opened for {}: luned returned view 0",
+            harness.program()
+        )
+    })?;
+    let opened_key = opened
+        .terminal
+        .as_ref()
+        .ok_or_else(|| {
+            format!(
+                "no view opened for {}: luned returned no terminal key",
+                harness.program()
+            )
+        })
+        .and_then(|key| {
+            TerminalKey::of(key)
+                .map_err(|why| format!("no view opened for {}: {why}", harness.program()))
+        })?;
     let within = READY.min(until.saturating_duration_since(Instant::now()));
-    let (agent, key) = tasks.block_on(ready_in(daemon, worktree, view, harness, within))?;
-    eprintln!(
-        "lune: {} opened in terminal {}, beside this one; `--to {}` asks it again",
-        harness.program(),
-        key.id,
-        KeySaid(key)
-    );
-    tasks.block_on(typed(daemon, &agent, harness, key, &brief.told()))
+    let (agent, key) = match tasks.block_on(ready_in(
+        daemon,
+        worktree,
+        view,
+        Some(opened_key),
+        harness,
+        within,
+    )) {
+        Ok(ready) => ready,
+        Err(error @ Untyped::WaitsOnYou(_)) => {
+            let _ = tasks.block_on(finish_ask(daemon, opened_key, AskOutcome::WaitingOnUser));
+            return Err(error);
+        }
+        Err(error @ Untyped::Refused(_)) => {
+            let _ = tasks.block_on(finish_ask(daemon, opened_key, AskOutcome::Failed));
+            return Err(error);
+        }
+    };
+    if keep {
+        eprintln!(
+            "lune: {} opened in terminal {}, kept for follow-ups; `--to {}` asks it again, \
+             `--close {}` closes it",
+            harness.program(),
+            key.id,
+            KeySaid(key),
+            KeySaid(key)
+        );
+    } else {
+        eprintln!(
+            "lune: {} opened in terminal {} (`--to {}`); closes once answered unless kept or \
+             focused",
+            harness.program(),
+            key.id,
+            KeySaid(key)
+        );
+    }
+    match tasks.block_on(typed(daemon, &agent, harness, key, &brief.told())) {
+        Ok(sent) => Ok(sent),
+        Err(error @ Untyped::WaitsOnYou(_)) => {
+            let _ = tasks.block_on(finish_ask(daemon, key, AskOutcome::WaitingOnUser));
+            Err(error)
+        }
+        Err(error @ Untyped::Refused(_)) => {
+            let _ = tasks.block_on(finish_ask(daemon, key, AskOutcome::Failed));
+            Err(error)
+        }
+    }
 }
 
-async fn asked_more(daemon: &Shared, to: Named, typing: &Typing) -> Result<(Asked, Turn), Untyped> {
+async fn asked_more(
+    daemon: &Shared,
+    to: Named,
+    typing: &Typing,
+    why: String,
+    keep: bool,
+) -> Result<(Asked, Turn), Untyped> {
     let (agent, key) = agent_in(daemon, to).await?;
     let harness = harness_of(&agent, key)?;
     if AgentStatus::of_api(&agent) == AgentStatus::Working {
@@ -507,19 +648,188 @@ async fn asked_more(daemon: &Shared, to: Named, typing: &Typing) -> Result<(Aske
             KeySaid(key)
         )));
     }
-    typed(daemon, &agent, harness, key, typing).await
+    start_ask_turn(daemon, key, keep, Some(why)).await;
+    match typed(daemon, &agent, harness, key, typing).await {
+        Ok(sent) => Ok(sent),
+        Err(error @ Untyped::WaitsOnYou(_)) => {
+            let _ = finish_ask(daemon, key, AskOutcome::WaitingOnUser).await;
+            Err(error)
+        }
+        Err(error @ Untyped::Refused(_)) => {
+            let _ = finish_ask(daemon, key, AskOutcome::Failed).await;
+            Err(error)
+        }
+    }
 }
 
-async fn waited_on(daemon: &Shared, to: Named) -> Result<(Asked, Turn), Untyped> {
+async fn waited_on(daemon: &Shared, to: Named, keep: bool) -> Result<(Asked, Turn), Untyped> {
     let (agent, key) = agent_in(daemon, to).await?;
     let harness = harness_of(&agent, key)?;
     let since = since_of(harness, session_of(&agent))?;
+    start_ask_turn(daemon, key, keep, None).await;
     let asked = Asked {
         harness,
         key,
         since,
     };
     Ok((asked, Turn::Waited))
+}
+
+async fn closed_ask(daemon: &Shared, to: Named) -> ExitCode {
+    let projects = match projects_of(daemon).await {
+        Ok(projects) => projects,
+        Err(why) => return refused(&why),
+    };
+    let key = match terminal_in(&projects, to) {
+        Ok(key) => key,
+        Err(why) => return refused(&why),
+    };
+    let request = UpdateAskViewRequest {
+        on: None,
+        terminal: Some(key.into()),
+        action: Some(update_ask_view_request::Action::Close(())),
+    };
+    match daemon.update_ask_view(daemon::ASKING, request).await {
+        Ok(response) => {
+            if response.closed {
+                eprintln!("lune: closed ask view in terminal {}", key.id);
+            } else {
+                eprintln!(
+                    "lune: terminal {} was taken over by the user, so it stays open",
+                    key.id
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {
+            refused("luned is older than `lune ask --close`; run `lune update`")
+        }
+        Err(error) => refused(&error.said(None)),
+    }
+}
+
+fn terminal_in(projects: &[Project], to: Named) -> Result<TerminalKey, String> {
+    let mut same_id = false;
+    for key in projects
+        .iter()
+        .flat_map(Project::worktrees)
+        .flat_map(rows::Worktree::terminals)
+        .filter_map(rows::Terminal::key)
+    {
+        if to.names(key) {
+            return Ok(key);
+        }
+        same_id |= key.id == to.id();
+    }
+    let id = to.id();
+    Err(if same_id {
+        format!("terminal {id} was made again since that ask, so lune does not close it")
+    } else {
+        format!("terminal {id} is not open")
+    })
+}
+
+async fn start_ask_turn(daemon: &Shared, key: TerminalKey, keep: bool, why: Option<String>) {
+    let request = UpdateAskViewRequest {
+        on: None,
+        terminal: Some(key.into()),
+        action: Some(update_ask_view_request::Action::StartTurn(StartTurn {
+            keep,
+            why,
+        })),
+    };
+    match daemon.update_ask_view(daemon::ASKING, request).await {
+        Ok(_) => {}
+        Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {}
+        Err(error) => {
+            eprintln!(
+                "lune: could not update ask view state for terminal {}: {}",
+                key.id,
+                error.said(None)
+            );
+        }
+    }
+}
+
+async fn mark_prompt_sent(daemon: &Shared, key: TerminalKey) {
+    let request = UpdateAskViewRequest {
+        on: None,
+        terminal: Some(key.into()),
+        action: Some(update_ask_view_request::Action::PromptSent(())),
+    };
+    match daemon.update_ask_view(daemon::ASKING, request).await {
+        Ok(_) => {}
+        Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {}
+        Err(error) => {
+            eprintln!(
+                "lune: could not record ask prompt for terminal {}: {}",
+                key.id,
+                error.said(None)
+            );
+        }
+    }
+}
+
+enum AskFinish {
+    Closing { secs: u32 },
+    Kept,
+    TakenOver,
+    Other,
+    NotAnAsk,
+    Unsupported,
+}
+
+async fn finish_ask(daemon: &Shared, key: TerminalKey, outcome: AskOutcome) -> AskFinish {
+    let request = UpdateAskViewRequest {
+        on: None,
+        terminal: Some(key.into()),
+        action: Some(update_ask_view_request::Action::FinishTurn(FinishTurn {
+            outcome: outcome.to_api().into(),
+        })),
+    };
+    let response = match daemon.update_ask_view(daemon::ASKING, request).await {
+        Ok(response) => response,
+        Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {
+            return AskFinish::Unsupported;
+        }
+        Err(Unasked::Asked(status))
+            if status.code() == Code::FailedPrecondition && outcome != AskOutcome::Answered =>
+        {
+            return AskFinish::Other;
+        }
+        Err(error) => {
+            eprintln!(
+                "lune: could not update ask view state for terminal {}: {}",
+                key.id,
+                error.said(None)
+            );
+            return AskFinish::Other;
+        }
+    };
+    let Some(info) = response.ask else {
+        return AskFinish::NotAnAsk;
+    };
+    let ask = match AskView::of_api(&info) {
+        Ok(ask) => ask,
+        Err(why) => {
+            eprintln!(
+                "lune: luned returned invalid ask view state for terminal {}: {why}",
+                key.id
+            );
+            return AskFinish::Other;
+        }
+    };
+    match ask.state() {
+        AskState::Closing => AskFinish::Closing {
+            secs: response.close_in_secs.unwrap_or(5),
+        },
+        AskState::Kept => AskFinish::Kept,
+        AskState::TakenOver => AskFinish::TakenOver,
+        AskState::Running { .. }
+        | AskState::WaitingOnUser { .. }
+        | AskState::Failed { .. }
+        | AskState::Unanswered { .. } => AskFinish::Other,
+    }
 }
 
 fn since_of(harness: AskHarness, session: Option<SessionId>) -> Result<Since, String> {
@@ -550,7 +860,7 @@ fn harness_of(agent: &api::Agent, key: TerminalKey) -> Result<AskHarness, String
 
 async fn agent_in(daemon: &Shared, to: Named) -> Result<(api::Agent, TerminalKey), Untyped> {
     let listed = daemon
-        .list_agents(luned::ANSWER)
+        .list_agents(daemon::ASKING)
         .await
         .map_err(|error| error.said(None))?;
     let mut same_id = false;
@@ -576,7 +886,7 @@ async fn agent_in(daemon: &Shared, to: Named) -> Result<(api::Agent, TerminalKey
 
 async fn projects_of(daemon: &Shared) -> Result<Vec<Project>, String> {
     let host = daemon
-        .snapshot(luned::ANSWER, LocalWatch::Client)
+        .snapshot(daemon::ASKING, LocalWatch::Client)
         .await
         .map_err(|error| error.said(None))?
         .into_host();
@@ -622,15 +932,16 @@ async fn ready_in(
     daemon: &Shared,
     worktree: WorktreeId,
     view: ViewId,
+    initial_key: Option<TerminalKey>,
     harness: AskHarness,
     within: Duration,
 ) -> Result<(api::Agent, TerminalKey), Untyped> {
     let program = harness.program();
     let until = Instant::now() + within;
     let mut watching = daemon
-        .watching(luned::ANSWER, LocalWatch::Client)
+        .watching(daemon::ASKING, LocalWatch::Client)
         .map_err(|unsent| unsent.to_string())?;
-    let mut seated: Option<TerminalKey> = None;
+    let mut seated: Option<TerminalKey> = initial_key;
     for _ in 0..WATCHES_MAX {
         let Ok(watched) = timeout_at(until.into(), watching.next()).await else {
             let secs = within.as_secs();
@@ -721,7 +1032,7 @@ async fn typed(
     for _ in 0..TYPINGS_MAX {
         let terminal = Some(api::TerminalKey::from(key));
         let waiting = daemon
-            .waiting(luned::ANSWER, WaitingRequest { on: None, terminal })
+            .waiting(daemon::ASKING, WaitingRequest { on: None, terminal })
             .await
             .map_err(|error| error.said(None))?;
         match waiting.asks {
@@ -746,8 +1057,9 @@ async fn typed(
             shown: Some(waiting.shown),
             answer: Some(answer_request::Answer::Text(typing.0.clone())),
         };
-        match daemon.answer(luned::ANSWER, request).await {
+        match daemon.answer(daemon::ASKING, request).await {
             Ok(()) => {
+                mark_prompt_sent(daemon, key).await;
                 let asked = Asked {
                     harness,
                     key,
@@ -792,7 +1104,7 @@ async fn turn_end(daemon: &Shared, asked: &Asked, mut turn: Turn, until: Instant
     let began = Instant::now();
     let starting = began + STARTING;
     let mut found = Found::default();
-    let mut watching = match daemon.watching(luned::ANSWER, LocalWatch::Client) {
+    let mut watching = match daemon.watching(daemon::ASKING, LocalWatch::Client) {
         Ok(watching) => watching,
         Err(unsent) => return lost(unsent.to_string()),
     };
@@ -971,7 +1283,7 @@ impl Transcript {
 
 fn transcript_now(daemon: &Shared, asked: &Asked) -> Option<Transcript> {
     let tasks = luned::tasks::shared();
-    let listed = match tasks.block_on(daemon.list_agents(luned::ANSWER)) {
+    let listed = match tasks.block_on(daemon.list_agents(daemon::ASKING)) {
         Ok(listed) => Some(listed),
         Err(error) => {
             eprintln!(
@@ -1053,6 +1365,7 @@ fn said_back(daemon: &Shared, asked: &Asked, ended: Ended, limit: Duration) -> E
     let program = asked.harness.program();
     let id = asked.key.id;
     let to = KeySaid(asked.key);
+    let tasks = luned::tasks::shared();
     let transcript = match &ended {
         Ended::Verdict(_) => transcript_now(daemon, asked),
         Ended::Unanswered(_) => None,
@@ -1064,6 +1377,7 @@ fn said_back(daemon: &Shared, asked: &Asked, ended: Ended, limit: Duration) -> E
     let verdict = match ended {
         Ended::Verdict(verdict) => verdict,
         Ended::Unanswered(unanswered) => {
+            let _ = tasks.block_on(finish_ask(daemon, asked.key, AskOutcome::Unanswered));
             let why = match unanswered {
                 Unanswered::Limit => format!(
                     "no answer within {}s, and {program} still works in terminal {id}",
@@ -1091,13 +1405,39 @@ fn said_back(daemon: &Shared, asked: &Asked, ended: Ended, limit: Duration) -> E
             if said.is_none() {
                 eprintln!("lune: {program} in terminal {id} ended its turn, and said nothing");
             }
-            eprintln!(
-                "lune: {program} answered in terminal {id}; `lune ask --to {to} \"…\"` asks it \
-                 more"
-            );
+            let finished = tasks.block_on(finish_ask(daemon, asked.key, AskOutcome::Answered));
+            match finished {
+                AskFinish::Closing { secs } => {
+                    let trace = transcript.as_ref().map_or_else(String::new, |t| {
+                        format!("; transcript stays at {}", t.path.display())
+                    });
+                    eprintln!(
+                        "lune: {program} answered in terminal {id}; closing view in {secs}s{trace}"
+                    );
+                }
+                AskFinish::Kept => {
+                    eprintln!(
+                        "lune: {program} answered in terminal {id} (kept); `lune ask --to {to} \
+                         \"…\"` asks it more, `lune ask --close {to}` closes it"
+                    );
+                }
+                AskFinish::TakenOver => {
+                    eprintln!(
+                        "lune: {program} answered in terminal {id}; view stays open because the \
+                         user took it over"
+                    );
+                }
+                AskFinish::Other | AskFinish::NotAnAsk | AskFinish::Unsupported => {
+                    eprintln!(
+                        "lune: {program} answered in terminal {id}; `lune ask --to {to} \"…\"` \
+                         asks it more"
+                    );
+                }
+            }
             ExitCode::SUCCESS
         }
         Verdict::WaitsOnYou(message) => {
+            let _ = tasks.block_on(finish_ask(daemon, asked.key, AskOutcome::WaitingOnUser));
             let message = message.map_or_else(String::new, |it| format!(": {it}"));
             eprintln!(
                 "lune: {program} in terminal {id} waits on the user{message}; once they are \
@@ -1106,6 +1446,7 @@ fn said_back(daemon: &Shared, asked: &Asked, ended: Ended, limit: Duration) -> E
             Exit::WaitsOnYou.into()
         }
         Verdict::Failed(why) => {
+            let _ = tasks.block_on(finish_ask(daemon, asked.key, AskOutcome::Failed));
             eprintln!("lune: {program} in terminal {id} failed: {why}");
             Exit::Failed.into()
         }
@@ -1122,6 +1463,8 @@ mod tests {
             to: to.and_then(NonZeroU32::new).map(Named::Id),
             chrome: false,
             wait,
+            keep: false,
+            close: None,
             timeout_secs: TIMEOUT_SECS_DEFAULT,
         }
     }
@@ -1136,31 +1479,37 @@ mod tests {
 
     #[test]
     fn an_ask_names_its_harness_and_takes_its_brief_from_a_word_or_stdin() {
-        let new = |target: NewHarness, text: &str| Ask::New {
+        let new = |target: NewHarness, text: &str, keep: bool| Ask::New {
             target,
             brief: brief(text),
+            keep,
         };
         assert_eq!(
             read(&["claude", "look"], None, false),
-            Ok(new(NewHarness::Claude { chrome: false }, "look"))
+            Ok(new(NewHarness::Claude { chrome: false }, "look", false))
         );
         assert_eq!(
             read(&["codex", "look"], None, false),
-            Ok(new(NewHarness::Codex, "look"))
+            Ok(new(NewHarness::Codex, "look", false))
         );
         assert_eq!(
             read(&["claude"], None, false),
-            Ok(new(NewHarness::Claude { chrome: false }, "from stdin"))
+            Ok(new(
+                NewHarness::Claude { chrome: false },
+                "from stdin",
+                false
+            ))
         );
         assert_eq!(
             read(&["codex"], None, false),
-            Ok(new(NewHarness::Codex, "from stdin"))
+            Ok(new(NewHarness::Codex, "from stdin", false))
         );
         let mut claude_chrome = args(&["claude", "look"], None, false);
         claude_chrome.chrome = true;
+        claude_chrome.keep = true;
         assert_eq!(
             Ask::read(&claude_chrome, || Ok("from stdin".to_owned())),
-            Ok(new(NewHarness::Claude { chrome: true }, "look"))
+            Ok(new(NewHarness::Claude { chrome: true }, "look", true))
         );
         let mut codex_chrome = args(&["codex", "look"], None, false);
         codex_chrome.chrome = true;
@@ -1184,19 +1533,57 @@ mod tests {
             read(&["more"], Some(7), false),
             Ok(Ask::More {
                 to,
-                brief: brief("more")
+                brief: brief("more"),
+                keep: false,
             })
         );
         assert_eq!(
             read(&[], Some(7), false),
             Ok(Ask::More {
                 to,
-                brief: brief("from stdin")
+                brief: brief("from stdin"),
+                keep: false,
             })
         );
-        assert_eq!(read(&[], Some(7), true), Ok(Ask::Wait { to }));
+        assert_eq!(read(&[], Some(7), true), Ok(Ask::Wait { to, keep: false }));
+        let mut wait_keep = args(&[], Some(7), true);
+        wait_keep.keep = true;
+        assert_eq!(
+            Ask::read(&wait_keep, || Ok("from stdin".to_owned())),
+            Ok(Ask::Wait { to, keep: true })
+        );
         assert!(read(&["more"], Some(7), true).is_err());
         assert!(read(&["claude", "more"], Some(7), false).is_err());
+    }
+
+    #[test]
+    fn close_takes_only_a_terminal_key_and_refuses_other_flags_or_words() {
+        let to = Named::Id(NonZeroU32::new(9).unwrap());
+        let mut close_args = args(&[], None, false);
+        close_args.close = Some(to);
+        assert_eq!(
+            Ask::read(&close_args, || Ok("ignored".to_owned())),
+            Ok(Ask::Close { to })
+        );
+        let mut with_words = args(&["claude"], None, false);
+        with_words.close = Some(to);
+        assert!(Ask::read(&with_words, || Ok("ignored".to_owned())).is_err());
+        let mut with_keep = args(&[], None, false);
+        with_keep.close = Some(to);
+        with_keep.keep = true;
+        assert!(Ask::read(&with_keep, || Ok("ignored".to_owned())).is_err());
+        let mut with_to = args(&[], Some(9), false);
+        with_to.close = Some(to);
+        assert!(Ask::read(&with_to, || Ok("ignored".to_owned())).is_err());
+    }
+
+    #[test]
+    fn brief_summary_takes_the_first_non_empty_line_and_bounds_it() {
+        let multi = Brief("\n  Open pricing page  \nSecond line".to_owned());
+        assert_eq!(multi.summary(), "Open pricing page");
+        let long = Brief("x".repeat(ASK_WHY_BYTES_MAX + 40));
+        assert!(long.summary().len() <= ASK_WHY_BYTES_MAX);
+        assert!(long.summary().ends_with('…'));
     }
 
     #[test]

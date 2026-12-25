@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
@@ -41,7 +41,9 @@ use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
 use crate::restart::{RestartTracker, SideOutcome};
 use crate::sayings::{Sayings, ToSay};
-use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, Statuses, Subagent};
+use crate::statuses::{
+    ActiveStatus, Proof, Report, ReportedAgent, SOURCE_AGENTS_MAX, Statuses, Subagent,
+};
 use crate::titles::{self, Titled};
 use crate::topics::TopicKey;
 use crate::transcripts::{SessionId, TranscriptHarness};
@@ -744,6 +746,8 @@ const COMMANDS_MAX: usize = 64;
 
 const WAITING_MAX: usize = 256;
 
+const LEFT_AGENTS_MAX: usize = SOURCE_AGENTS_MAX;
+
 pub fn ask<T>(
     core: &SyncSender<Command>,
     question: impl FnOnce(oneshot::Sender<T>) -> Command,
@@ -1078,6 +1082,7 @@ struct Known {
     agent_presence: watch::Sender<bool>,
     terminals: BTreeMap<ViewId, Located>,
     statuses: BTreeMap<Dir, GitStatus>,
+    swept_unheard: BTreeSet<Dir>,
     on_github: BTreeMap<Dir, Found>,
     topics: [HashMap<SessionId, Said>; TranscriptHarness::ALL.len()],
     remotes: KnownRemotes,
@@ -1099,6 +1104,24 @@ struct Known {
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
     orchestrators: BTreeMap<ViewId, PublicStatus>,
+    left: LeftAgents,
+}
+
+struct LeftAgents {
+    agents: Vec<api::Agent>,
+    looked: Instant,
+}
+
+impl LeftAgents {
+    fn due(&self) -> Option<Instant> {
+        (!self.agents.is_empty()).then(|| self.looked + crate::SWEEP)
+    }
+
+    fn keep(&mut self, agents: Vec<api::Agent>, now: Instant) {
+        assert!(agents.len() <= LEFT_AGENTS_MAX);
+        self.agents = agents;
+        self.looked = now;
+    }
 }
 
 impl Known {
@@ -1144,6 +1167,7 @@ impl Known {
             agent_presence: watch::Sender::default(),
             terminals: BTreeMap::new(),
             statuses: BTreeMap::new(),
+            swept_unheard: BTreeSet::new(),
             on_github: BTreeMap::new(),
             topics: std::array::from_fn(|_| HashMap::new()),
             remotes: KnownRemotes::new(),
@@ -1165,15 +1189,37 @@ impl Known {
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
+            left: LeftAgents {
+                agents: Vec::new(),
+                looked: Instant::now(),
+            },
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
     }
 }
 
+fn next_command(commands: &Receiver<Command>, known: &mut Known) -> Option<Command> {
+    loop {
+        let Some(due) = known.left.due() else {
+            return commands.recv().ok();
+        };
+        let now = Instant::now();
+        if due <= now {
+            known.look_for_ends(now);
+            continue;
+        }
+        match commands.recv_timeout(due.duration_since(now)) {
+            Ok(command) => return Some(command),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     let mut known = Known::new();
-    for command in commands {
+    while let Some(command) = next_command(commands, &mut known) {
         match command {
             Command::Agents(now) if now == known.found => known.retry_flows_if_owed(),
             Command::Agents(now) => {
@@ -1290,21 +1336,29 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 }
                 if known.statuses.get(&dir) == Some(&status) {
                     known.retry_flows_if_owed();
+                    let heard_late =
+                        why == Some(git::Why::Heard) && known.swept_unheard.remove(&dir);
                     let _ = answer.send(GitStatusStored::Published {
                         version: known.versions.local(),
-                        log: None,
+                        log: heard_late.then(|| git::heard_late(&dir)),
                     });
                     continue;
                 }
                 let was_absent = !known.statuses.contains_key(&dir);
                 let before = known.branch(&dir).map(str::to_owned);
                 known.statuses.insert(dir.clone(), status);
+                if !was_absent && why == Some(git::Why::Swept) {
+                    known.swept_unheard.insert(dir.clone());
+                } else {
+                    known.swept_unheard.remove(&dir);
+                }
                 let after = known.branch(&dir);
                 let branch_changed = before.as_deref() != after;
                 let notify_github = after.is_some_and(|now| before.as_deref() != Some(now));
                 known.update_git_status(was_absent, branch_changed);
                 assert!(known.statuses.contains_key(&dir));
                 assert!(known.statuses.len() <= FOLLOW_DIRS_MAX);
+                assert!(known.swept_unheard.len() <= known.statuses.len());
                 let log = why.filter(|_| !was_absent).map(|why| why.said(&dir));
                 let _ = answer.send(GitStatusStored::Published {
                     version: known.versions.local(),
@@ -1629,6 +1683,7 @@ impl Known {
         let dirs = self.dirs();
         let before = self.statuses.len();
         self.statuses.retain(|dir, _| dirs.contains(dir));
+        self.swept_unheard.retain(|dir| dirs.contains(dir));
         if before == self.statuses.len() {
             return false;
         }
@@ -2502,10 +2557,10 @@ impl Known {
     }
 
     fn built_terminal(&self, terminal: &Terminal) -> api::Terminal {
-        use api::terminal::{Ended, Found as Told, Running, State};
+        use api::terminal::{Ended, Running, State};
         let id = terminal.id().view();
         let found = self.terminals.get(&id).unwrap_or(&Located::Looking);
-        let (told, state, folder, command, titled, shell, held) = match found {
+        let (state, folder) = match found {
             Located::Shown(Shown::Listed {
                 key,
                 cwd,
@@ -2518,7 +2573,7 @@ impl Known {
                     .and_then(Cwd::folder)
                     .unwrap_or_else(|| terminal.folder());
                 let titled = titled.as_ref().map(Titled::to_api);
-                match program {
+                let state = match program {
                     Program::Running { command, doing } => {
                         let command = if terminal.is_ship_log() {
                             terminal.name().map(|name| name.as_str().to_owned())
@@ -2526,75 +2581,34 @@ impl Known {
                             command.as_ref().map(|it| it.as_str().to_owned())
                         };
                         let shell = doing.as_ref().map(Doing::to_api);
-                        let state = State::Running(Running {
+                        State::Running(Running {
                             key: Some(api_key),
-                            command: command.clone(),
-                            titled: titled.clone(),
-                            shell: shell.clone(),
-                        });
-                        (
-                            Told::Key(api_key),
-                            state,
-                            folder,
                             command,
                             titled,
                             shell,
-                            false,
-                        )
+                        })
                     }
-                    Program::Ended => {
-                        let state = State::Ended(Ended {
-                            key: Some(api_key),
-                            titled: titled.clone(),
-                        });
-                        (Told::Key(api_key), state, folder, None, titled, None, true)
-                    }
-                }
+                    Program::Ended => State::Ended(Ended {
+                        key: Some(api_key),
+                        titled,
+                    }),
+                };
+                (state, folder)
             }
             Located::Shown(Shown::Unlisted(key)) => {
                 let api_key: api::TerminalKey = (*key).into();
-                let state = State::Unlisted(api_key);
-                (
-                    Told::Key(api_key),
-                    state,
-                    terminal.folder(),
-                    None,
-                    None,
-                    None,
-                    false,
-                )
+                (State::Unlisted(api_key), terminal.folder())
             }
             Located::Sleeping(asleep) => (
-                Told::Lost(()),
                 State::Sleeping(api::terminal::Sleeping {
                     harness: asleep.harness.to_api().into(),
                     topic: asleep.topic.as_ref().map(|topic| topic.as_str().to_owned()),
                     since: Some(asleep.since.to_timestamp()),
                 }),
                 terminal.folder(),
-                None,
-                None,
-                None,
-                false,
             ),
-            Located::Lost { .. } => (
-                Told::Lost(()),
-                State::StateLost(()),
-                terminal.folder(),
-                None,
-                None,
-                None,
-                false,
-            ),
-            Located::Looking => (
-                Told::Looking(()),
-                State::StateLooking(()),
-                terminal.folder(),
-                None,
-                None,
-                None,
-                false,
-            ),
+            Located::Lost { .. } => (State::StateLost(()), terminal.folder()),
+            Located::Looking => (State::StateLooking(()), terminal.folder()),
         };
         let role = terminal.role();
         let orchestrator = role.map(|_| {
@@ -2613,26 +2627,37 @@ impl Known {
                     .map(prost_types::Timestamp::from),
             }
         });
+        #[expect(
+            deprecated,
+            reason = "state alone says what a terminal does, so its legacy fields stay unset"
+        )]
         let built = api::Terminal {
             id: id.get(),
-            found: Some(told),
+            found: None,
             folder: folder.as_str().to_owned(),
-            command,
-            titled,
-            shell,
-            held,
+            command: None,
+            titled: None,
+            shell: None,
+            held: false,
             name: terminal.name().map(|name| name.as_str().to_owned()),
             state: Some(state),
             role: role.map(|role| role.to_api().into()),
             orchestrator,
             ship_log: Some(terminal.is_ship_log()),
+            ask: terminal.ask().map(lune_domain::projects::AskView::to_api),
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
-        assert_eq!(
-            built.held,
-            matches!(built.state, Some(State::Ended(_))),
-            "legacy held flag matches ended state"
-        );
+        if built.ask.is_some() {
+            assert!(
+                built.role.is_none(),
+                "an ask view cannot carry an orchestrator role"
+            );
+            assert_eq!(
+                built.ship_log,
+                Some(false),
+                "an ask view cannot be a ship's log"
+            );
+        }
         built
     }
 
@@ -2806,6 +2831,7 @@ impl Known {
                 let home = crate::layouts::Home {
                     dir,
                     project: project.id(),
+                    project_name: project.name().as_str().to_owned(),
                 };
                 dirs.insert(worktree.id(), home);
             }
@@ -2900,15 +2926,33 @@ impl Known {
             assert_eq!(previous, !self.local.agents.is_empty());
         }
         if !Arc::ptr_eq(&self.local.agents, &local.agents) {
-            for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
-                journal::say(&said, noted);
-            }
+            self.note_agent_changes(&local.agents, Instant::now());
         }
         self.versions.bump_local();
         self.local = Arc::new(local);
         let all = self.all_snapshot();
         let only_local = self.local_snapshot();
         self.waiters.wake_both(&all, &only_local);
+    }
+
+    fn note_agent_changes(&mut self, agents: &[api::Agent], now: Instant) {
+        let was: Vec<&api::Agent> = self.local.agents.iter().chain(&self.left.agents).collect();
+        let changes = agent_changes(&was, agents, still_runs);
+        self.journal_agent_changes(changes, now);
+    }
+
+    fn look_for_ends(&mut self, now: Instant) {
+        let left: Vec<&api::Agent> = self.left.agents.iter().collect();
+        let changes = agent_changes(&left, &[], still_runs);
+        self.journal_agent_changes(changes, now);
+    }
+
+    fn journal_agent_changes(&mut self, changes: AgentChanges, now: Instant) {
+        let AgentChanges { said, left } = changes;
+        for (line, noted) in said {
+            journal::say(&line, noted);
+        }
+        self.left.keep(left, now);
     }
 
     fn publish_remotes(&mut self) {
@@ -3307,32 +3351,39 @@ fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
     (line, noted)
 }
 
+struct AgentChanges {
+    said: Vec<(String, Noted)>,
+    left: Vec<api::Agent>,
+}
+
 fn agent_changes(
-    was: &[api::Agent],
+    was: &[&api::Agent],
     now: &[api::Agent],
     runs: impl Fn(u32) -> bool,
-) -> Vec<(String, Noted)> {
+) -> AgentChanges {
     let now_by_pid: HashMap<u32, &api::Agent> =
         now.iter().map(|agent| (agent.pid, agent)).collect();
-    let mut changes = Vec::new();
-    for agent in was {
+    let mut said = Vec::new();
+    let mut left = Vec::new();
+    for &agent in was {
         match now_by_pid.get(&agent.pid) {
             Some(after) => match (AgentStatus::of_api(agent), AgentStatus::of_api(after)) {
                 (AgentStatus::Blocked { .. }, AgentStatus::Blocked { .. }) => {}
                 (_, AgentStatus::Blocked { reason, .. }) => {
-                    changes.push(agent_change(after, AgentChange::Waits(reason)));
+                    said.push(agent_change(after, AgentChange::Waits(reason)));
                 }
                 (AgentStatus::Blocked { .. }, _) => {
-                    changes.push(agent_change(after, AgentChange::StopsWaiting));
+                    said.push(agent_change(after, AgentChange::StopsWaiting));
                 }
                 _ => {}
             },
-            None if runs(agent.pid) => {}
-            None => changes.push(agent_change(agent, AgentChange::Ends)),
+            None if !runs(agent.pid) => said.push(agent_change(agent, AgentChange::Ends)),
+            None if left.len() < LEFT_AGENTS_MAX => left.push(agent.clone()),
+            None => {}
         }
     }
-    assert!(changes.len() <= was.len());
-    changes
+    assert!(said.len() + left.len() <= was.len());
+    AgentChanges { said, left }
 }
 
 #[cfg(test)]
@@ -3488,7 +3539,13 @@ mod tests {
             agent(6, waiting(None)),
         ];
         let runs = |pid| pid == 4;
-        let changes = agent_changes(&was, &now, runs);
+        let was: Vec<&api::Agent> = was.iter().collect();
+        let AgentChanges {
+            said: changes,
+            left,
+        } = agent_changes(&was, &now, runs);
+        let left: Vec<u32> = left.iter().map(|agent| agent.pid).collect();
+        assert_eq!(left, [4], "it left the list and still runs");
         let told: Vec<(Kind, Option<&str>, Option<&str>)> = changes
             .iter()
             .map(|(_, noted)| (noted.kind, noted.agent.as_deref(), noted.detail.as_deref()))
@@ -3513,7 +3570,8 @@ mod tests {
             assert!(!format!("{noted:?}").contains("session-"), "{noted:?}");
         }
         assert_eq!(noted.worktree.as_deref(), Some("/w/1"));
-        assert_eq!(agent_changes(&[], &now, runs), Vec::new());
+        let nothing = agent_changes(&[], &now, runs);
+        assert!(nothing.said.is_empty() && nothing.left.is_empty());
     }
 
     fn key(id: u32) -> TerminalKey {
@@ -4692,9 +4750,17 @@ osc_7501_app = "opencode"
             terminal.state,
             Some(api::terminal::State::Unlisted(term_key.into()))
         );
-        assert_eq!(terminal.command, None);
-        assert_eq!(terminal.shell, None);
-        assert!(!terminal.held);
+        #[expect(
+            deprecated,
+            reason = "verify emitted snapshots leave deprecated terminal fields unset"
+        )]
+        {
+            assert_eq!(terminal.found, None);
+            assert_eq!(terminal.command, None);
+            assert_eq!(terminal.titled, None);
+            assert_eq!(terminal.shell, None);
+            assert!(!terminal.held);
+        }
 
         core.send(Command::Terminals(BTreeMap::from([(
             view,
@@ -4707,13 +4773,17 @@ osc_7501_app = "opencode"
         };
         let terminal = &kept.projects[0].worktrees().unwrap()[0].terminals[0];
         assert_eq!(terminal.folder, "/w/lune/main/src");
-        assert_eq!(terminal.command.as_deref(), Some("claude --resume"));
-        assert_eq!(
-            terminal.titled.as_ref().and_then(|it| it.topic.as_deref()),
-            Some("Fixing the tests")
-        );
-        assert_eq!(terminal.shell, Some(Doing::Ready.to_api()));
-        assert!(!terminal.held);
+        #[expect(
+            deprecated,
+            reason = "verify emitted snapshots leave deprecated terminal fields unset"
+        )]
+        {
+            assert_eq!(terminal.found, None);
+            assert_eq!(terminal.command, None);
+            assert_eq!(terminal.titled, None);
+            assert_eq!(terminal.shell, None);
+            assert!(!terminal.held);
+        }
         assert!(matches!(
             &terminal.state,
             Some(api::terminal::State::Running(api::terminal::Running {
@@ -4753,13 +4823,17 @@ osc_7501_app = "opencode"
             panic!("projects kept");
         };
         let terminal = &kept.projects[0].worktrees().unwrap()[0].terminals[0];
-        assert_eq!(terminal.command, None);
-        assert_eq!(terminal.shell, None);
-        assert!(terminal.held);
-        assert_eq!(
-            terminal.titled.as_ref().and_then(|it| it.topic.as_deref()),
-            Some("Fixing the tests")
-        );
+        #[expect(
+            deprecated,
+            reason = "verify emitted snapshots leave deprecated terminal fields unset"
+        )]
+        {
+            assert_eq!(terminal.found, None);
+            assert_eq!(terminal.command, None);
+            assert_eq!(terminal.titled, None);
+            assert_eq!(terminal.shell, None);
+            assert!(!terminal.held);
+        }
         assert!(matches!(
             &terminal.state,
             Some(api::terminal::State::Ended(api::terminal::Ended {
@@ -5422,7 +5496,28 @@ osc_7501_app = "opencode"
         else {
             panic!("changed git status must publish: {modified:?}");
         };
-        assert!(modified_log.is_some());
+        assert_eq!(modified_log, Some(git::Why::Swept.said(&dir)));
+        let log_of_same = |why| {
+            let same = ask(&core, |answer| Command::GitStatus {
+                dir: dir.clone(),
+                status: checkout(2),
+                why: Some(why),
+                answer,
+            })
+            .unwrap();
+            let GitStatusStored::Published { version, log } = same else {
+                panic!("the same git status must publish: {same:?}");
+            };
+            assert_eq!(version, after_modified_version);
+            log
+        };
+        assert_eq!(log_of_same(git::Why::Swept), None);
+        assert_eq!(
+            log_of_same(git::Why::Heard),
+            Some(git::heard_late(&dir)),
+            "a change the sweep found first is said once the watch hears it"
+        );
+        assert_eq!(log_of_same(git::Why::Heard), None);
         assert!(after_modified_version.seq() > after_first_version.seq());
         let after_modified = ask(&core, Command::HostLocal).unwrap();
         assert!(!Arc::ptr_eq(

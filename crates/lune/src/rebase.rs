@@ -8,11 +8,12 @@ use luned::rebases::{self, Came, Rebased, Stopped, Unrebased};
 
 use crate::agents::Kept;
 use crate::agreed;
+use crate::daemon;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
 use crate::menu::MenuId;
-use crate::reach::{self, Luned};
+use crate::reach::Luned;
 use crate::start::UNFINISHED;
 use crate::state;
 use crate::worktrees::{self, Landed, Opening};
@@ -24,7 +25,7 @@ pub fn run(dir: Option<&Path>, path: &Path) -> ExitCode {
         Ok(dir) => dir,
         Err(why) => return failed(&why),
     };
-    let rebased = Luned::at(path, &Machine::Local, reach::ANSWER).map_err(Unrebased::Refused);
+    let rebased = Luned::at(path, &Machine::Local, daemon::ASKING).map_err(Unrebased::Refused);
     let rebased = match rebased.and_then(|mut luned| luned.rebase(&dir, None)) {
         Ok(rebased) => rebased,
         Err(Unrebased::Refused(why)) => return failed(&format!("no rebase: {why}")),
@@ -94,7 +95,7 @@ pub fn start(
 }
 
 fn rebased(luned: &Path, on: &Machine, dir: &Dir, branch: &Said) -> Result<Rebased, Unrebased> {
-    let mut luned = Luned::at(luned, on, reach::ANSWER).map_err(Unrebased::Refused)?;
+    let mut luned = Luned::at(luned, on, daemon::ASKING).map_err(Unrebased::Refused)?;
     luned.rebase(dir, Some(branch))
 }
 

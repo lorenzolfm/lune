@@ -7,18 +7,6 @@ struct TerminalPlace: Hashable {
     let title: String
 }
 
-private struct Viewing: Equatable {
-    let opens: UInt64
-    let active: Bool
-}
-
-private struct SizeHolding: Equatable {
-    let opens: UInt64
-    let active: Bool
-    let wanted: Bool
-    let ready: Bool
-}
-
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
@@ -49,6 +37,15 @@ struct TerminalContent: View {
     @State private var failed: String?
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
+
+    private var lifecycle: TerminalLifecycle {
+        TerminalLifecycle(isActive: isActive, isSceneActive: phase == .active, opens: opens)
+    }
+
+    private var sizeHolding: TerminalRun {
+        lifecycle.sizeHolding(
+            sizeMode: sizeMode, isShown: isShown, hasViewport: viewport != nil)
+    }
 
     private var font: TerminalFont {
         TerminalFont(dynamicTypeSize: dynamicTypeSize)
@@ -98,12 +95,8 @@ struct TerminalContent: View {
                     retry()
                 }
             }
-            .task(id: Viewing(opens: opens, active: phase == .active)) { await show() }
-            .task(
-                id: SizeHolding(
-                    opens: opens, active: phase == .active, wanted: sizeMode.wantsPhone,
-                    ready: isShown && viewport != nil)
-            ) { await holdSize() }
+            .task(id: lifecycle.viewing) { await show() }
+            .task(id: sizeHolding) { await holdSize() }
     }
 
     @ViewBuilder
@@ -175,8 +168,7 @@ extension TerminalContent {
     }
 
     private func holdSize() async {
-        guard phase == .active, sizeMode.wantsPhone, isShown, let cells = viewport
-        else { return }
+        guard case .running = sizeHolding, let cells = viewport else { return }
         guard let hold = openSizeHold(cells) else { return }
         sizeMode = .opening(hold)
         defer {
@@ -242,7 +234,7 @@ extension TerminalContent {
     }
 
     private func show() async {
-        guard phase == .active else { return }
+        guard case .running = lifecycle.viewing else { return }
         if case .closed = seeing { return }
         let view: TerminalView
         do {

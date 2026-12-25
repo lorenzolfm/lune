@@ -34,7 +34,7 @@ use crate::api::paste_response;
 use crate::api::{On, PasteRequest, PasteResponse};
 use crate::git::{self, Common, Git, NamedBranch, Symbolic, directory_gone, one_line};
 use crate::program::{self, Ran};
-use crate::projects::{self, SPOT_LOOK};
+use crate::projects::{self, SPOT_ASKED};
 use crate::tools::{self, Tool};
 use crate::{Destination, github, log, remote, zoxide};
 
@@ -47,12 +47,14 @@ const GITHUB: &str = "github.com";
 
 const MAKING: Duration = Duration::from_mins(3);
 
-const ANSWER: Duration = Duration::from_secs(5);
+const ANSWER: Duration = SPOT_ASKED;
 
 const READ_BY_WORKTREES: &str = "lune reads a bare repository only through its worktrees, as \
                                  a clone can hold one committed as plain files";
 
 const ASKING: Duration = Duration::from_secs(30);
+
+const _: () = assert!(ANSWER.as_millis() < ASKING.as_millis());
 
 pub const PATIENCE: Duration =
     Duration::from_secs(BASING_MOST.as_secs() + MAKING.as_secs() + ASKING.as_secs() + 60);
@@ -1592,7 +1594,7 @@ fn lands(root: &Dir, holders: &Holders) -> Result<(), String> {
     if let Some(held) = holders.plain.iter().find(|it| it.dir.below(root).is_some()) {
         return Err(format!("nothing made: {}", held_by_folder(root, held)));
     }
-    projects::subfolders(root, SPOT_LOOK).map_err(|why| format!("nothing made: {why}"))?;
+    projects::subfolders(root, SPOT_ASKED).map_err(|why| format!("nothing made: {why}"))?;
     if holders.clones.contains(root) {
         return Ok(());
     }

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lune_protocol::said::Said;
 use luned::folder;
-use notify::RecommendedWatcher;
 
+use crate::folder_watch::Watch;
 use crate::host::{Event, ToLoop};
 use crate::ledger::{self, Key, Ledger, Mark, Marks, Session};
 use crate::live::{Lists, Missing};
@@ -540,7 +540,7 @@ impl Targets {
     }
 }
 
-pub fn watch(news: &News, events: ToLoop) -> notify::Result<RecommendedWatcher> {
+pub fn watch(news: &News, events: ToLoop) -> notify::Result<Watch> {
     let dirs = news.dirs();
     let targets = news.targets();
     state::watch(&dirs, events, move |changes| {

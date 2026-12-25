@@ -361,12 +361,6 @@ impl Mux {
         self.change_terminal_by_key(key, |model| model.size_terminal(key, size))
     }
 
-    pub fn tag_terminal(&self, key: TerminalKey, tag: Tag) -> Result<(), Status> {
-        self.change_terminal_by_key(key, |model| {
-            model.mutate_meta_by_key(key, |meta| meta.set_tag(tag))
-        })
-    }
-
     fn change_terminal_by_key(
         &self,
         key: TerminalKey,
@@ -928,14 +922,6 @@ mod model {
     }
 
     impl MetaMut<'_> {
-        pub(super) fn set_tag(&mut self, tag: Tag) {
-            if self.terminal.tag != tag {
-                self.terminal.tag = tag;
-                self.terminal.said.tag = self.terminal.tag.said();
-                self.modified = true;
-            }
-        }
-
         pub(super) fn set_title(&mut self, title: String) {
             if matches!(self.terminal.program, Program::Runs { .. }) && self.terminal.title != title
             {
@@ -1213,17 +1199,6 @@ mod model {
             } else {
                 Ok(false)
             }
-        }
-
-        pub(super) fn mutate_meta_by_key(
-            &mut self,
-            key: TerminalKey,
-            change: impl FnOnce(&mut MetaMut<'_>),
-        ) -> Result<bool, Status> {
-            let Model::Holds(holding) = self else {
-                return Err(unmade(key));
-            };
-            holding.terminals.mutate_meta_by_key(key, change)
         }
 
         pub(super) fn mutate_meta_by_id(
@@ -1558,26 +1533,6 @@ mod model {
                 .expect("total resumes bytes tracks placed terminals")
                 .checked_add(new_resumes)
                 .expect("total resumes bytes fits usize");
-        }
-
-        fn mutate_meta_by_key(
-            &mut self,
-            key: TerminalKey,
-            change: impl FnOnce(&mut MetaMut<'_>),
-        ) -> Result<bool, Status> {
-            let found = self
-                .placed_mut(key.id)
-                .filter(|found| found.key == key)
-                .ok_or_else(|| unmade(key))?;
-            let old_children = found.children_bytes;
-            let old_resumes = found.resumes_bytes;
-            let modified = mutate_meta(found, change);
-            if modified {
-                let new_children = found.children_bytes;
-                let new_resumes = found.resumes_bytes;
-                self.adjust_totals(old_children, new_children, old_resumes, new_resumes);
-            }
-            Ok(modified)
         }
 
         fn mutate_meta_by_id(

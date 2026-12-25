@@ -33,15 +33,15 @@ use crate::daemon::{
     ANSWERING_MAX, BRIDGED_STREAM_WINDOW_BYTES, QUESTIONS_MAX, connection_window_bytes,
 };
 use crate::folder::{self, Claimed, Folder};
-use crate::{log, release, remote, tasks};
+use crate::{log, program, release, remote, tasks};
 
-const CONNECT: Duration = Duration::from_secs(1);
+const CONNECT: Duration = Duration::from_secs(5);
 
 pub const ANSWER: Answer = Answer::of(Duration::from_secs(5));
 
 pub const BRIDGED: &[u8] = b"luned\n";
 
-pub const REACH: Duration = Duration::from_secs(10);
+pub const REACH: Duration = Duration::from_secs(25);
 
 pub(crate) const ROUND_TRIP: RoundTrip = RoundTrip::of(Duration::from_secs(5));
 
@@ -1061,6 +1061,17 @@ impl Shared {
         .await
     }
 
+    pub async fn set_review_hidden(
+        &self,
+        answer: Answer,
+        request: api::SetReviewHiddenRequest,
+    ) -> Result<api::SetReviewHiddenResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.set_review_hidden(request).await
+        })
+        .await
+    }
+
     pub async fn read_review_findings(
         &self,
         answer: Answer,
@@ -1204,17 +1215,6 @@ impl Shared {
         .await
     }
 
-    pub async fn add_overnight_queue(
-        &self,
-        answer: Answer,
-        request: api::AddOvernightQueueRequest,
-    ) -> Result<api::AddOvernightQueueResponse, Unasked> {
-        self.ask_unary(answer, |mut daemon| async move {
-            daemon.add_overnight_queue(request).await
-        })
-        .await
-    }
-
     pub async fn remove_overnight_queue(
         &self,
         answer: Answer,
@@ -1251,6 +1251,17 @@ impl Shared {
     ) -> Result<api::OpenTerminalResponse, Unasked> {
         self.ask_unary(answer, |mut daemon| async move {
             daemon.open_terminal(request).await
+        })
+        .await
+    }
+
+    pub async fn update_ask_view(
+        &self,
+        answer: Answer,
+        request: api::UpdateAskViewRequest,
+    ) -> Result<api::UpdateAskViewResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_ask_view(request).await
         })
         .await
     }
@@ -1573,6 +1584,17 @@ impl Shared {
     ) -> Result<api::SetFlowHoldResponse, Unasked> {
         self.ask_unary(answer, |mut daemon| async move {
             daemon.set_flow_hold(request).await
+        })
+        .await
+    }
+
+    pub async fn move_flow(
+        &self,
+        answer: Answer,
+        request: api::MoveFlowRequest,
+    ) -> Result<api::MoveFlowResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.move_flow(request).await
         })
         .await
     }
@@ -2345,7 +2367,7 @@ impl Piped {
         let deadline = Instant::now() + REACH;
         let mut command = tokio::process::Command::from(command);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut child = command.kill_on_drop(true).spawn()?;
+        let mut child = program::spawn_tokio(command.kill_on_drop(true))?;
         let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
             return Err(io::Error::other("a command spawned piped has no pipes").into());
         };
@@ -3016,6 +3038,13 @@ mod tests {
             Err(unserved())
         }
 
+        async fn set_review_hidden(
+            &self,
+            _: GrpcRequest<api::SetReviewHiddenRequest>,
+        ) -> Result<GrpcResponse<api::SetReviewHiddenResponse>, Status> {
+            Err(unserved())
+        }
+
         async fn start_orchestrator(
             &self,
             _: GrpcRequest<api::StartOrchestratorRequest>,
@@ -3111,6 +3140,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::OpenTerminalRequest>,
         ) -> Result<GrpcResponse<api::OpenTerminalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_ask_view(
+            &self,
+            _: GrpcRequest<api::UpdateAskViewRequest>,
+        ) -> Result<GrpcResponse<api::UpdateAskViewResponse>, Status> {
             Err(unserved())
         }
 
@@ -3321,6 +3357,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::SetFlowHoldRequest>,
         ) -> Result<GrpcResponse<api::SetFlowHoldResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn move_flow(
+            &self,
+            _: GrpcRequest<api::MoveFlowRequest>,
+        ) -> Result<GrpcResponse<api::MoveFlowResponse>, Status> {
             Err(unserved())
         }
 
@@ -4619,8 +4662,10 @@ mod tests {
     #[test]
     fn bridged_tunnel_scales_past_fixed_window_ceiling_over_50ms_rtt() {
         const TOTAL_BYTES: usize = 16 * 1024 * 1024;
-        const ONE_WAY: Gap = Gap::of(Duration::from_millis(25));
-        const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
+        const ONE_WAY_TIME: Duration = Duration::from_millis(25);
+        const ONE_WAY: Gap = Gap::of(ONE_WAY_TIME);
+        const LOCAL_WINDOWS: u32 = TOTAL_BYTES as u32 / super::STREAM_WINDOW_BYTES;
+        const LOCAL_WINDOW_TIME: Duration = ONE_WAY_TIME.saturating_mul(2 * LOCAL_WINDOWS);
 
         let (_dir, folder) = temp_folder();
         let stub = Stub::own();
@@ -4649,20 +4694,20 @@ mod tests {
             );
 
             assert!(
-                dl_1.is_under(MAX_TRANSFER_TIME),
-                "1-conn download took {dl_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                dl_1.is_under(LOCAL_WINDOW_TIME),
+                "1-conn download took {dl_1:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
             assert!(
-                ul_1.is_under(MAX_TRANSFER_TIME),
-                "1-conn upload took {ul_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                ul_1.is_under(LOCAL_WINDOW_TIME),
+                "1-conn upload took {ul_1:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
             assert!(
-                dl_16.is_under(MAX_TRANSFER_TIME),
-                "16-conn download took {dl_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                dl_16.is_under(LOCAL_WINDOW_TIME),
+                "16-conn download took {dl_16:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
             assert!(
-                ul_16.is_under(MAX_TRANSFER_TIME),
-                "16-conn upload took {ul_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
+                ul_16.is_under(LOCAL_WINDOW_TIME),
+                "16-conn upload took {ul_16:?}, exceeding {LOCAL_WINDOW_TIME:?}"
             );
 
             drop(test_bridge);

@@ -1,4 +1,5 @@
 import Accessibility
+import Foundation
 import LunePhone
 import Testing
 
@@ -17,6 +18,7 @@ struct FlowControlsTests {
             harness: harness,
             harnessNext: harnessNext,
             flowName: "pr",
+            title: nil,
             progress: "1/3",
             activeView: nil,
             since: nil,
@@ -29,7 +31,9 @@ struct FlowControlsTests {
             interactive: false,
             overnight: overnight,
             pendingLandHold: nil,
-            landHoldEditable: false)
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil)
     }
 
     private func pausedFlow(
@@ -42,6 +46,7 @@ struct FlowControlsTests {
             harness: .claudeCode,
             harnessNext: nil,
             flowName: "pr",
+            title: nil,
             progress: "1/3",
             activeView: nil,
             since: nil,
@@ -54,7 +59,9 @@ struct FlowControlsTests {
             interactive: false,
             overnight: false,
             pendingLandHold: nil,
-            landHoldEditable: false)
+            landHoldEditable: false,
+            upNext: nil,
+            landAfter: nil)
     }
 
     @Test func activeNonDoneFlowsAllowHarnessSwitchingWithoutPausedControls() {
@@ -197,5 +204,62 @@ struct FlowControlsTests {
         #expect(settled.awaitingIdleText == nil)
         #expect(settled.awaitingIdleMenuText == nil)
         #expect(!settled.hasMenuActions)
+    }
+}
+
+extension FlowControlsTests {
+    private func recordingFeedback(_ failures: LockedBox<[String]>) -> FlowControlFeedback {
+        FlowControlFeedback(
+            announcements: AnnouncementBus(),
+            onSensory: { _ in },
+            onFailure: { failure in failures.withLock { $0.append(failure) } }
+        )
+    }
+
+    @Test func coordinatorRejectsEveryMutationUnlessTheMachineIsReached() async throws {
+        let entry = FlowEntry(
+            machine: "mac",
+            project: ProjectTag(id: 1, name: "lune", colour: .blue),
+            worktree: 7,
+            worktreeName: "feat",
+            flow: flow(state: .running, controls: [.pause, .abort]),
+            terminal: nil
+        )
+        let target = FlowControlTarget(entry: entry)
+        let away: [(machines: [Machine], reason: String)] = [
+            (
+                [emptyMachine("mac", reached: .unreached(why: Explained("lost"), since: nil))],
+                "mac is offline. Try again when it reconnects."
+            ),
+            (
+                [emptyMachine("mac", reached: .reaching)],
+                "Still reaching mac. Try again when it connects."
+            ),
+            ([], "The phone no longer shows mac."),
+        ]
+        for (machines, reason) in away {
+            try await withLuned(watching: "mac", machines: machines, flows: [entry]) { luned in
+                let coordinator = FlowControlCoordinator()
+                let failures = LockedBox<[String]>([])
+                let feedback = recordingFeedback(failures)
+
+                coordinator.request(.pause, on: target, in: luned, feedback: feedback)
+                coordinator.request(.abort, on: target, in: luned, feedback: feedback)
+                coordinator.confirmAbort(of: target, in: luned, feedback: feedback)
+                coordinator.submitHoldEdit(
+                    of: target, reason: "wait", in: luned, feedback: feedback)
+                coordinator.clearHold(of: target, in: luned, feedback: feedback)
+
+                #expect(failures.withLock { $0 } == Array(repeating: reason, count: 5))
+                #expect(coordinator.pendingAbort == nil)
+                #expect(!coordinator.isBusy(target.seat))
+
+                luned.remove("mac")
+                #expect(luned.model == nil)
+                coordinator.request(.abort, on: target, in: luned, feedback: feedback)
+                #expect(failures.withLock { $0.last } == "The phone no longer shows mac.")
+                #expect(coordinator.pendingAbort == nil)
+            }
+        }
     }
 }

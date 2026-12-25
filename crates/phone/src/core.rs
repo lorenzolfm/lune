@@ -137,7 +137,19 @@ impl Rpc {
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
-        match timeout(self.patience.get(), ask(self.daemon.clone())).await {
+        self.unary_within(self.patience, refusals, ask).await
+    }
+
+    async fn unary_within<T, F>(
+        &self,
+        within: NonZeroDuration,
+        refusals: Refusals,
+        ask: impl FnOnce(Daemon) -> F,
+    ) -> Result<T, Unanswered>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        match timeout(within.get(), ask(self.daemon.clone())).await {
             Ok(Ok(answer)) => {
                 self.wake.signal();
                 Ok(answer.into_inner())
@@ -148,7 +160,7 @@ impl Rpc {
                 }
                 Err(Unanswered::of(&status, refusals))
             }
-            Err(_) => Err(Unanswered::late(self.patience.get())),
+            Err(_) => Err(Unanswered::late(within.get())),
         }
     }
 
@@ -531,8 +543,9 @@ impl Core {
             on,
             change: Some(change),
         };
+        let within = rpc.patience().max(positive::CHANGING_WAIT);
         self.on_runtime(async move {
-            rpc.unary(Refusals::Changes, |mut daemon| async move {
+            rpc.unary_within(within, Refusals::Changes, |mut daemon| async move {
                 daemon.change_projects(request).await
             })
             .await

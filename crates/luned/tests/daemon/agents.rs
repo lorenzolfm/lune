@@ -20,6 +20,7 @@ use luned::api::{
     Status, UnreadFile, WaitingFor,
 };
 use luned::mux::OwnMade;
+use luned::program;
 use luned::{SETTLE, SWEEP, TORN};
 use serde_json::json;
 use tempfile::TempDir;
@@ -82,6 +83,10 @@ impl Host {
         fs::write(self.file_of(pid), file.to_string()).unwrap();
     }
 
+    pub fn forget(&self, pid: u32) {
+        fs::remove_file(self.file_of(pid)).unwrap();
+    }
+
     pub fn list(&self) -> ListAgentsResponse {
         let folder =
             crate::host::folder_in(self.runtime.path()).expect("no daemon has made its folder");
@@ -134,11 +139,12 @@ pub fn hidden() -> Hidden {
     let found = std::env::split_paths(&path)
         .map(|dir| dir.join("sh"))
         .find(|it| it.is_file());
-    let installed = Command::new("install")
-        .arg("-m111")
-        .arg(found.unwrap())
-        .arg(&sh)
-        .status();
+    let installed = program::status(
+        Command::new("install")
+            .arg("-m111")
+            .arg(found.unwrap())
+            .arg(&sh),
+    );
     assert!(installed.unwrap().success());
     let mut waits = Command::new(&sh);
     waits
@@ -156,10 +162,7 @@ pub fn hidden() -> Hidden {
 
 #[cfg(target_os = "macos")]
 pub fn hidden() -> Hidden {
-    let listed = Command::new("ps")
-        .args(["-axo", "pid=,uid="])
-        .output()
-        .unwrap();
+    let listed = program::output(Command::new("ps").args(["-axo", "pid=,uid="])).unwrap();
     let listed = String::from_utf8(listed.stdout).unwrap();
     let root_s = listed.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
@@ -181,13 +184,14 @@ fn started(pid: u32) -> String {
 
 #[cfg(target_os = "macos")]
 fn started(pid: u32) -> String {
-    let output = Command::new("ps")
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .args(["-o", "lstart=", "-p"])
-        .arg(pid.to_string())
-        .output()
-        .unwrap();
+    let output = program::output(
+        Command::new("ps")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .args(["-o", "lstart=", "-p"])
+            .arg(pid.to_string()),
+    )
+    .unwrap();
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
@@ -559,7 +563,7 @@ fn a_file_the_daemon_cannot_read_is_counted_and_not_kept() {
     });
     assert!(unread.agents.is_empty(), "{:?}", unread.agents);
 
-    let output = host.vars().command(&LUNE).arg("agents").output().unwrap();
+    let output = program::output(host.vars().command(&LUNE).arg("agents")).unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(
         said.contains("cannot read 10 of Claude Code's session files"),

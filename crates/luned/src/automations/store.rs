@@ -1,17 +1,15 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::{Harness, LaunchOptions};
-use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::api;
-use crate::state;
+use crate::state::{self, PrivateFileSpec, WriteDurability};
 use crate::tz;
 
 use super::schedule::{MISSED_RUN_GRACE_MINUTES_MAX, Schedule};
@@ -68,7 +66,10 @@ pub const PRECHECK_TIMEOUT_SECS_MAX: u32 = 300;
 const STORE_VERSION: u32 = 1;
 const RUN_EVICTIONS_MAX: usize = JOBS_MAX * RUNS_PER_JOB_MAX;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const JOBS_FILE_SPEC: PrivateFileSpec =
+    PrivateFileSpec::new("automations store", ".automations", JOBS_BYTES_MAX);
+const RUNS_FILE_SPEC: PrivateFileSpec =
+    PrivateFileSpec::new("automation runs store", ".automation_runs", RUNS_BYTES_MAX);
 
 const _: () = assert!(JOBS_MAX > 0);
 const _: () = assert!(RUNS_PER_JOB_MAX > 0);
@@ -452,19 +453,50 @@ struct JobsDiskFile {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RunsDiskFile {
+struct RunsDiskFile<'a> {
     version: u32,
-    runs: BTreeMap<String, VecDeque<StoredRun>>,
+    runs: Cow<'a, BTreeMap<String, VecDeque<StoredRun>>>,
 }
 
 enum StoreBacking {
     #[cfg(test)]
     Memory,
     Disk {
-        jobs_path: PathBuf,
-        runs_path: PathBuf,
+        jobs: StoreFile,
+        runs: StoreFile,
     },
     Unopened,
+}
+
+enum StoreFile {
+    Loaded(PathBuf),
+    Unread { path: PathBuf, why: String },
+}
+
+impl StoreFile {
+    fn load<T: Default>(path: PathBuf, load: impl FnOnce(&Path) -> Result<T, String>) -> (Self, T) {
+        match load(&path) {
+            Ok(found) => (Self::Loaded(path), found),
+            Err(why) => (Self::Unread { path, why }, T::default()),
+        }
+    }
+
+    fn unread(&self) -> Option<&str> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::Unread { why, .. } => Some(why),
+        }
+    }
+
+    fn writable(&self) -> Result<&Path, String> {
+        match self {
+            Self::Loaded(path) => Ok(path),
+            Self::Unread { path, why } => Err(format!(
+                "{} did not load, and so it is left as it is: {why}",
+                path.display()
+            )),
+        }
+    }
 }
 
 pub struct AutomationStore {
@@ -517,34 +549,21 @@ impl AutomationStore {
 
     #[must_use]
     pub fn open_at(jobs_path: PathBuf, runs_path: PathBuf) -> (Self, Option<String>) {
-        let mut warnings = Vec::new();
-        let jobs = match load_jobs(&jobs_path) {
-            Ok(jobs) => jobs,
-            Err(why) => {
-                warnings.push(why);
-                BTreeMap::new()
-            }
-        };
-        let mut runs = match load_runs(&runs_path) {
-            Ok(runs) => runs,
-            Err(why) => {
-                warnings.push(why);
-                BTreeMap::new()
-            }
-        };
+        let (jobs_file, jobs) = StoreFile::load(jobs_path, load_jobs);
+        let (runs_file, mut runs) = StoreFile::load(runs_path, load_runs);
         runs.retain(|job_id, queue| jobs.contains_key(job_id) && !queue.is_empty());
         assert!(jobs.len() <= JOBS_MAX);
         assert!(runs.len() <= JOBS_MAX);
-        let warning = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
-        };
+        let warnings: Vec<&str> = [&jobs_file, &runs_file]
+            .into_iter()
+            .filter_map(StoreFile::unread)
+            .collect();
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         (
             Self {
                 backing: StoreBacking::Disk {
-                    jobs_path,
-                    runs_path,
+                    jobs: jobs_file,
+                    runs: runs_file,
                 },
                 jobs,
                 runs,
@@ -604,9 +623,10 @@ impl AutomationStore {
             assert_eq!(key, &job.id);
             assert_eq!(job.validate_invariants(), Ok(()));
         }
-        let StoreBacking::Disk { jobs_path, .. } = &self.backing else {
+        let StoreBacking::Disk { jobs, .. } = &self.backing else {
             return Ok(());
         };
+        let jobs_path = jobs.writable()?;
         let file = JobsDiskFile {
             version: STORE_VERSION,
             jobs: self.jobs.clone(),
@@ -616,10 +636,23 @@ impl AutomationStore {
         if bytes.len() > JOBS_BYTES_MAX {
             return Err(format!("automations store exceeds {JOBS_BYTES_MAX} bytes"));
         }
-        write_atomic(jobs_path, &bytes)
+        state::write_private_in_standard_dir(
+            jobs_path,
+            &bytes,
+            JOBS_FILE_SPEC,
+            WriteDurability::Durable,
+        )
+        .map_err(|error| format!("could not write {}: {error}", jobs_path.display()))
     }
 
     pub fn save_runs(&mut self) -> Result<(), String> {
+        self.save_runs_with(Self::serialize_runs)
+    }
+
+    fn save_runs_with(
+        &mut self,
+        mut serialize: impl FnMut(&Self) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
         assert!(self.runs.len() <= JOBS_MAX);
         for (key, queue) in &self.runs {
             assert!(queue.len() <= RUNS_PER_JOB_MAX);
@@ -628,59 +661,147 @@ impl AutomationStore {
                 assert_eq!(run.validate_invariants(), Ok(()));
             }
         }
-        let StoreBacking::Disk { runs_path, .. } = &self.backing else {
+        let StoreBacking::Disk { runs, .. } = &self.backing else {
             return Ok(());
         };
-        let runs_path = runs_path.clone();
-        let mut bytes = self.serialize_runs()?;
-        if bytes.len() > RUNS_BYTES_MAX {
-            for _ in 0..RUN_EVICTIONS_MAX {
-                if !self.evict_oldest_run() {
-                    break;
-                }
-                bytes = self.serialize_runs()?;
-                if bytes.len() <= RUNS_BYTES_MAX {
-                    break;
-                }
+        let runs_path = runs.writable()?.to_owned();
+        let mut bytes = serialize(self)?;
+        let mut remaining_budget = RUN_EVICTIONS_MAX;
+        while bytes.len() > RUNS_BYTES_MAX && remaining_budget > 0 {
+            let overflow = bytes.len() - RUNS_BYTES_MAX;
+            let evicted = self.evict_runs_for_bytes(overflow, remaining_budget)?;
+            if evicted == 0 {
+                break;
             }
+            remaining_budget = remaining_budget.saturating_sub(evicted);
+            bytes = serialize(self)?;
         }
         if bytes.len() > RUNS_BYTES_MAX {
             return Err(format!(
                 "automations run history exceeds {RUNS_BYTES_MAX} bytes"
             ));
         }
-        write_atomic(&runs_path, &bytes)
+        state::write_private_in_standard_dir(
+            &runs_path,
+            &bytes,
+            RUNS_FILE_SPEC,
+            WriteDurability::Durable,
+        )
+        .map_err(|error| format!("could not write {}: {error}", runs_path.display()))
     }
 
     fn serialize_runs(&self) -> Result<Vec<u8>, String> {
         let file = RunsDiskFile {
             version: STORE_VERSION,
-            runs: self.runs.clone(),
+            runs: Cow::Borrowed(&self.runs),
         };
         let mut bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
         bytes.push(b'\n');
         Ok(bytes)
     }
 
-    fn evict_oldest_run(&mut self) -> bool {
-        let oldest_key = self
+    fn evict_runs_for_bytes(
+        &mut self,
+        target_bytes: usize,
+        budget: usize,
+    ) -> Result<usize, String> {
+        let mut heap: BinaryHeap<Reverse<(u64, String)>> = self
             .runs
             .iter()
-            .filter_map(|(key, queue)| queue.back().map(|run| (run.started_at_millis, key.clone())))
-            .min_by(|(a_ts, a_key), (b_ts, b_key)| a_ts.cmp(b_ts).then_with(|| a_key.cmp(b_key)))
-            .map(|(_, key)| key);
-        let Some(key) = oldest_key else {
-            return false;
-        };
-        if let Some(queue) = self.runs.get_mut(&key) {
-            let _ = queue.pop_back();
-            if queue.is_empty() {
-                self.runs.remove(&key);
+            .filter_map(|(key, queue)| {
+                queue
+                    .back()
+                    .map(|run| Reverse((run.started_at_millis, key.clone())))
+            })
+            .collect();
+        let mut freed = 0usize;
+        let mut evicted = 0usize;
+        while freed < target_bytes && evicted < budget {
+            let Some(Reverse((_, job_id))) = heap.pop() else {
+                break;
+            };
+            let (run, next_ts) = {
+                let Some(queue) = self.runs.get_mut(&job_id) else {
+                    continue;
+                };
+                let Some(run) = queue.pop_back() else {
+                    self.runs.remove(&job_id);
+                    continue;
+                };
+                let next_ts = queue.back().map(|next| next.started_at_millis);
+                (run, next_ts)
+            };
+            let emptied = if next_ts.is_some() {
+                Emptied::Nothing
+            } else {
+                self.runs.remove(&job_id);
+                if self.runs.is_empty() {
+                    Emptied::Store
+                } else {
+                    Emptied::Bucket
+                }
+            };
+            let delta = evicted_run_bytes(&job_id, &run, emptied)?;
+            freed = freed.saturating_add(delta);
+            evicted += 1;
+            if let Some(ts) = next_ts {
+                heap.push(Reverse((ts, job_id)));
             }
-            return true;
         }
-        false
+        Ok(evicted)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Emptied {
+    Nothing,
+    Bucket,
+    Store,
+}
+
+struct PrettyMeasure {
+    bytes: usize,
+    newlines: usize,
+}
+
+impl io::Write for PrettyMeasure {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        for &byte in buf {
+            if byte == b'\n' {
+                self.newlines = self.newlines.saturating_add(1);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn evicted_run_bytes(job_id: &str, run: &StoredRun, emptied: Emptied) -> Result<usize, String> {
+    let mut run_measure = PrettyMeasure {
+        bytes: 0,
+        newlines: 0,
+    };
+    serde_json::to_writer_pretty(&mut run_measure, run).map_err(|error| error.to_string())?;
+    let indented_run = run_measure
+        .bytes
+        .saturating_add(6usize.saturating_mul(run_measure.newlines.saturating_add(1)));
+    let wrapper = match emptied {
+        Emptied::Nothing => return Ok(indented_run.saturating_add(2)),
+        Emptied::Bucket => 16,
+        Emptied::Store => 18,
+    };
+    let mut key_measure = PrettyMeasure {
+        bytes: 0,
+        newlines: 0,
+    };
+    serde_json::to_writer(&mut key_measure, job_id).map_err(|error| error.to_string())?;
+    Ok(indented_run
+        .saturating_add(key_measure.bytes)
+        .saturating_add(wrapper))
 }
 
 #[must_use]
@@ -711,7 +832,7 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 fn load_jobs(path: &Path) -> Result<BTreeMap<String, StoredJob>, String> {
-    let Some(bytes) = read_private_file(path, JOBS_BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(path, JOBS_FILE_SPEC)? else {
         return Ok(BTreeMap::new());
     };
     let parsed: JobsDiskFile = serde_json::from_slice(&bytes)
@@ -752,10 +873,10 @@ fn load_jobs(path: &Path) -> Result<BTreeMap<String, StoredJob>, String> {
 }
 
 fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, String> {
-    let Some(bytes) = read_private_file(path, RUNS_BYTES_MAX)? else {
+    let Some(bytes) = state::read_private_in_standard_dir(path, RUNS_FILE_SPEC)? else {
         return Ok(BTreeMap::new());
     };
-    let mut parsed: RunsDiskFile = serde_json::from_slice(&bytes)
+    let parsed: RunsDiskFile<'_> = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid automation runs store {}: {error}", path.display()))?;
     if parsed.version != STORE_VERSION {
         return Err(format!(
@@ -764,13 +885,14 @@ fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, Strin
             path.display()
         ));
     }
-    if parsed.runs.len() > JOBS_MAX {
+    let mut runs = parsed.runs.into_owned();
+    if runs.len() > JOBS_MAX {
         return Err(format!(
             "automation runs store {} exceeds {JOBS_MAX} job buckets",
             path.display()
         ));
     }
-    for (key, queue) in &mut parsed.runs {
+    for (key, queue) in &mut runs {
         while queue.len() > RUNS_PER_JOB_MAX {
             let _ = queue.pop_back();
         }
@@ -785,75 +907,13 @@ fn load_runs(path: &Path) -> Result<BTreeMap<String, VecDeque<StoredRun>>, Strin
             run.validate_invariants()?;
         }
     }
-    Ok(parsed.runs)
-}
-
-fn read_private_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, String> {
-    assert!(limit > 0);
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => {
-            return Err(format!("could not open {}: {error}", path.display()));
-        }
-    };
-    let stat = rustix::fs::fstat(&fd)
-        .map_err(|error| format!("could not stat {}: {error}", path.display()))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let limit_u64 = u64::try_from(limit).expect("limit fits u64");
-    let mut file = File::from(fd);
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(limit_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    if bytes.len() > limit {
-        return Err(format!("{} exceeds {limit} bytes", path.display()));
-    }
-    Ok(Some(bytes))
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    assert_ne!(bytes, b"");
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("automations.json");
-    let temp = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|error| format!("could not create {}: {error}", temp.display()))?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("could not write {}: {error}", temp.display()));
-    }
-    drop(file);
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("could not replace {}: {error}", path.display()));
-    }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    Ok(runs)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
     use crate::automations::schedule::Preset;
@@ -948,9 +1008,329 @@ mod tests {
             }
         });
         fs::write(&jobs_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        fs::set_permissions(&jobs_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let (reloaded, warning) = AutomationStore::open_at(jobs_path, runs_path);
         assert!(reloaded.jobs().is_empty());
-        assert!(warning.is_some());
+        let warning = warning.expect("expected invariant rejection warning");
+        assert!(
+            warning.contains("paused automation `auto-1` must not have next_run_at_millis"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn load_rejects_symlinks_fifos_and_world_readable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+
+        let wide_jobs = dir.path().join("wide.json");
+        let payload = serde_json::json!({
+            "version": 1,
+            "jobs": {},
+        });
+        fs::write(&wide_jobs, serde_json::to_vec(&payload).unwrap()).unwrap();
+        fs::set_permissions(&wide_jobs, fs::Permissions::from_mode(0o644)).unwrap();
+        let (reloaded, warning) = AutomationStore::open_at(wide_jobs.clone(), runs_path.clone());
+        assert!(reloaded.jobs().is_empty());
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|why| why.contains("accessible to other users")),
+            "{warning:?}"
+        );
+
+        fs::set_permissions(&wide_jobs, fs::Permissions::from_mode(0o600)).unwrap();
+        let link_jobs = dir.path().join("link.json");
+        symlink(&wide_jobs, &link_jobs).unwrap();
+        let (reloaded, warning) = AutomationStore::open_at(link_jobs, runs_path.clone());
+        assert!(reloaded.jobs().is_empty());
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|why| why.contains("is not a regular file")),
+            "{warning:?}"
+        );
+
+        let fifo_jobs = dir.path().join("fifo.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_jobs)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (reloaded, warning) = AutomationStore::open_at(fifo_jobs, runs_path);
+        assert!(reloaded.jobs().is_empty());
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|why| why.contains("is not a regular file")),
+            "{warning:?}"
+        );
+    }
+
+    #[test]
+    fn a_store_that_does_not_load_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_path = dir.path().join(JOBS_FILE_NAME);
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+        let job = sample_job("auto-1", "morning-triage");
+        let (mut store, _) = AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+        store.jobs_mut().insert(job.id.clone(), job.clone());
+        store.save_jobs().unwrap();
+        store.save_runs().unwrap();
+
+        for path in [&jobs_path, &runs_path] {
+            let kept = fs::read(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (mut store, warning) =
+                AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+            assert!(warning.is_some());
+            store.jobs_mut().insert(job.id.clone(), job.clone());
+
+            let (refused, saved) = if path == &jobs_path {
+                (store.save_jobs(), store.save_runs())
+            } else {
+                (store.save_runs(), store.save_jobs())
+            };
+            let why = refused.unwrap_err();
+            assert!(why.contains("accessible to other users"), "{why}");
+            assert!(why.contains("left as it is"), "{why}");
+            assert_eq!(saved, Ok(()));
+            assert_eq!(fs::read(path).unwrap(), kept);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (reloaded, warning) = AutomationStore::open_at(jobs_path, runs_path);
+        assert_eq!(warning, None);
+        assert_eq!(reloaded.jobs().get("auto-1"), Some(&job));
+    }
+
+    fn sample_run(
+        id: &str,
+        job_id: &str,
+        job_name: &str,
+        started_at_millis: u64,
+        summary: Option<String>,
+        error: Option<String>,
+    ) -> StoredRun {
+        StoredRun {
+            id: id.to_owned(),
+            job_id: job_id.to_owned(),
+            job_name: job_name.to_owned(),
+            trigger: RunTrigger::Scheduled,
+            status: RunStatus::Succeeded,
+            started_at_millis,
+            finished_at_millis: Some(started_at_millis + 100),
+            summary,
+            error,
+            precheck_exit_code: None,
+        }
+    }
+
+    #[test]
+    fn evicted_run_bytes_matches_pretty_json_diff_across_bucket_states() {
+        let mut store = AutomationStore::in_memory();
+        let job_a = sample_job("job-\"a\"\\1", "job-a");
+        let job_b = sample_job("job-b", "job-b");
+        store.jobs_mut().insert(job_a.id.clone(), job_a.clone());
+        store.jobs_mut().insert(job_b.id.clone(), job_b.clone());
+
+        store.push_run(sample_run(
+            "run-1",
+            &job_a.id,
+            &job_a.name,
+            1_700_000_001_000,
+            Some("line1\n\"quoted\"\t\\slash".to_owned()),
+            None,
+        ));
+        store.push_run(sample_run(
+            "run-2",
+            &job_a.id,
+            &job_a.name,
+            1_700_000_002_000,
+            Some("second".to_owned()),
+            None,
+        ));
+        store.push_run(sample_run(
+            "run-3",
+            &job_b.id,
+            &job_b.name,
+            1_700_000_003_000,
+            Some("other bucket".to_owned()),
+            None,
+        ));
+
+        let before = store.serialize_runs().unwrap().len();
+        let popped = store.runs.get_mut(&job_a.id).unwrap().pop_back().unwrap();
+        let delta = evicted_run_bytes(&job_a.id, &popped, Emptied::Nothing).unwrap();
+        let after = store.serialize_runs().unwrap().len();
+        assert_eq!(before - after, delta);
+
+        let before = after;
+        let popped = store.runs.get_mut(&job_a.id).unwrap().pop_back().unwrap();
+        store.runs.remove(&job_a.id);
+        let delta = evicted_run_bytes(&job_a.id, &popped, Emptied::Bucket).unwrap();
+        let after = store.serialize_runs().unwrap().len();
+        assert_eq!(before - after, delta);
+
+        let before = after;
+        let popped = store.runs.get_mut(&job_b.id).unwrap().pop_back().unwrap();
+        store.runs.remove(&job_b.id);
+        let delta = evicted_run_bytes(&job_b.id, &popped, Emptied::Store).unwrap();
+        let after = store.serialize_runs().unwrap().len();
+        assert_eq!(before - after, delta);
+    }
+
+    #[test]
+    fn overflow_evicts_oldest_runs_in_batch_with_minimal_reserialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_path = dir.path().join(JOBS_FILE_NAME);
+        let runs_path = dir.path().join(RUNS_FILE_NAME);
+        let (mut store, warning) = AutomationStore::open_at(jobs_path.clone(), runs_path.clone());
+        assert_eq!(warning, None);
+
+        let bucket_ids: Vec<String> = (0..8).map(|idx| format!("job-{idx:02}")).collect();
+        for (idx, job_id) in bucket_ids.iter().enumerate() {
+            let job = sample_job(job_id, &format!("job-name-{idx:02}"));
+            store.jobs_mut().insert(job.id.clone(), job);
+        }
+        let solo_job = sample_job("job-solo", "job-solo");
+        store
+            .jobs_mut()
+            .insert(solo_job.id.clone(), solo_job.clone());
+        store.save_jobs().unwrap();
+
+        let mut expected_order: Vec<(u64, String, String)> = Vec::new();
+        let solo_ts = 1_700_000_000_000;
+        store.push_run(sample_run(
+            "old-solo",
+            &solo_job.id,
+            &solo_job.name,
+            solo_ts,
+            Some("s".to_owned()),
+            None,
+        ));
+        expected_order.push((solo_ts, solo_job.id.clone(), "old-solo".to_owned()));
+
+        for idx in 0..24usize {
+            let job_idx = idx % bucket_ids.len();
+            let job_id = &bucket_ids[job_idx];
+            let ts = 1_700_000_001_000 + u64::try_from(idx / 4).unwrap() * 1000;
+            let run_id = format!("old-{idx:04}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{job_idx:02}"),
+                ts,
+                Some("ok".to_owned()),
+                None,
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+        }
+
+        let big_summary = "x".repeat(SUMMARY_BYTES_MAX);
+        let mut fill_idx = 0usize;
+        let fill_probe_run = sample_run(
+            "fill-0000",
+            &bucket_ids[0],
+            "job-name-00",
+            1_700_100_000_000,
+            Some(big_summary.clone()),
+            None,
+        );
+        let per_fill_bytes = evicted_run_bytes(&bucket_ids[0], &fill_probe_run, Emptied::Nothing)
+            .unwrap()
+            .max(1);
+        let base_bytes = store.serialize_runs().unwrap().len();
+        let target_fill_runs = (RUNS_BYTES_MAX.saturating_sub(base_bytes + 8_192)) / per_fill_bytes;
+        for _ in 0..target_fill_runs {
+            let job_idx = fill_idx % bucket_ids.len();
+            let job_id = &bucket_ids[job_idx];
+            let ts = 1_700_100_000_000 + u64::try_from(fill_idx).unwrap() * 1000;
+            let run_id = format!("fill-{fill_idx:04}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{job_idx:02}"),
+                ts,
+                Some(big_summary.clone()),
+                None,
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+            fill_idx += 1;
+        }
+        while store.serialize_runs().unwrap().len() + 6_500 <= RUNS_BYTES_MAX {
+            let job_idx = fill_idx % bucket_ids.len();
+            let job_id = &bucket_ids[job_idx];
+            let ts = 1_700_100_000_000 + u64::try_from(fill_idx).unwrap() * 1000;
+            let run_id = format!("fill-{fill_idx:04}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{job_idx:02}"),
+                ts,
+                Some(big_summary.clone()),
+                None,
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+            fill_idx += 1;
+        }
+
+        for (extra, job_id) in bucket_ids.iter().enumerate().take(2) {
+            let ts = 1_700_999_000_000 + u64::try_from(extra).unwrap() * 1000;
+            let run_id = format!("trigger-big-{extra}");
+            store.push_run(sample_run(
+                &run_id,
+                job_id,
+                &format!("job-name-{extra:02}"),
+                ts,
+                Some(big_summary.clone()),
+                Some("e".repeat(ERROR_BYTES_MAX)),
+            ));
+            expected_order.push((ts, job_id.clone(), run_id));
+        }
+
+        assert!(store.serialize_runs().unwrap().len() > RUNS_BYTES_MAX);
+        let total_before = expected_order.len();
+        expected_order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut serialize_calls = 0usize;
+        store
+            .save_runs_with(|this| {
+                serialize_calls += 1;
+                this.serialize_runs()
+            })
+            .unwrap();
+
+        let total_after: usize = store.all_runs().values().map(VecDeque::len).sum();
+        let evicted = total_before - total_after;
+        assert!(evicted >= 20, "expected >=20 evictions, got {evicted}");
+        assert_eq!(serialize_calls, 2);
+        assert!(store.runs_for(&solo_job.id).is_none());
+
+        let remaining_ids: HashSet<String> = store
+            .all_runs()
+            .values()
+            .flat_map(|queue| queue.iter().map(|run| run.id.clone()))
+            .collect();
+        for (_, _, evicted_id) in &expected_order[..evicted] {
+            assert!(
+                !remaining_ids.contains(evicted_id),
+                "expected {evicted_id} to be evicted"
+            );
+        }
+        for (_, _, kept_id) in &expected_order[evicted..] {
+            assert!(
+                remaining_ids.contains(kept_id),
+                "expected {kept_id} to remain"
+            );
+        }
+
+        let file_len = usize::try_from(fs::metadata(&runs_path).unwrap().len()).unwrap();
+        assert!(file_len <= RUNS_BYTES_MAX);
+
+        let (reloaded, reload_warning) = AutomationStore::open_at(jobs_path, runs_path);
+        assert_eq!(reload_warning, None);
+        assert_eq!(reloaded.all_runs(), store.all_runs());
     }
 }

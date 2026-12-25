@@ -530,8 +530,7 @@ mod tests {
         let written = folder.path().join("written");
         let pty = opened();
         changed(&pty, |modes| modes.local_modes.set(LocalModes::ECHO, false));
-        let script =
-            "trap 'printf T; sleep 1000' INT; printf %0500d 0; : > \"$0\"; sleep 1000 & wait";
+        let script = "trap 'printf T; sleep 1000' INT; printf %0500d 0; : > \"$0\"; while :; do sleep 1 & wait; done";
         let spec = SpawnSpec {
             cwd: crate::asked::AbsoluteCwd::of_path("/".to_owned()).unwrap(),
             program: "/bin/sh".to_owned(),

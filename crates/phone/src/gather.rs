@@ -335,6 +335,7 @@ mod tests {
             harness: None,
             session_cost_micro_usd: None,
             name: name.to_owned(),
+            flow_title: None,
             placed: None,
             status: Status::Busy,
             mark: Mark::Busy,

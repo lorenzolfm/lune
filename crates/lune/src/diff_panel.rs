@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::ErrorKind;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::thread;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
@@ -15,7 +17,7 @@ use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::said::Said;
 use luned::keys::SingleKeyShortcuts;
 use luned::log;
-use notify::{EventKind, RecursiveMode, Watcher as _};
+use notify::{EventKind, PathsMut, RecursiveMode, Watcher};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -24,6 +26,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::actions::DIFF_PANEL;
+use crate::folder_watch::{self, Poll};
 use crate::host::{Event, ToLoop};
 use crate::menu::{self, PaneKey};
 use crate::moonlight;
@@ -39,7 +42,7 @@ use crate::source_control_drawer::{DrawerAction, SourceControlAsk, SourceControl
 pub const PANEL_WIDTH_MAX: u16 = 96;
 
 const WATCH_DIRECTORIES_MAX: usize = 512;
-const WATCH_ENTRIES_PER_DIRECTORY_MAX: usize = 4096;
+const WATCH_ENTRIES_PER_DIRECTORY_MAX: usize = folder_watch::ENTRIES_MAX;
 const WATCH_QUEUE_MAX: usize = 64;
 
 const SKIP_DIRECTORIES: [&str; 9] = [
@@ -673,6 +676,33 @@ mod populated {
                 file_index_target < files_count,
                 "target file index stays within files_count"
             );
+            self.jump_to_header(patch, comments, file_index_target, body);
+        }
+
+        pub(super) fn jump_to_path(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentCache,
+            selected: &str,
+            body: Rect,
+        ) {
+            let selected_folder = selected.ends_with('/');
+            let shown = patch.files.iter().position(|file| {
+                file.path() == selected
+                    || (selected_folder && file.path().as_str().starts_with(selected))
+            });
+            if let Some(file_index) = shown {
+                self.jump_to_header(patch, comments, file_index, body);
+            }
+        }
+
+        fn jump_to_header(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentCache,
+            file_index_target: usize,
+            body: Rect,
+        ) {
             self.cursor = self
                 .entries
                 .iter()
@@ -988,6 +1018,30 @@ enum PanelState {
     Loaded(LoadedState),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffStep {
+    NextFile,
+    PreviousFile,
+    PageDown,
+    PageUp,
+    HalfPageDown,
+    HalfPageUp,
+}
+
+impl DiffStep {
+    const fn of(key: PaneKey) -> Option<DiffStep> {
+        match key {
+            PaneKey::Shortcut('n') => Some(DiffStep::NextFile),
+            PaneKey::Shortcut('N') => Some(DiffStep::PreviousFile),
+            PaneKey::Bare(KeyCode::PageDown) => Some(DiffStep::PageDown),
+            PaneKey::Bare(KeyCode::PageUp) => Some(DiffStep::PageUp),
+            PaneKey::Ctrl('d') => Some(DiffStep::HalfPageDown),
+            PaneKey::Ctrl('u') => Some(DiffStep::HalfPageUp),
+            PaneKey::Shortcut(_) | PaneKey::Ctrl(_) | PaneKey::Bare(_) | PaneKey::Other => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DiffPanel {
     label: Said,
@@ -1125,10 +1179,16 @@ impl DiffPanel {
         if self.editor.is_some() {
             return self.modal_key(key, has_capacity, shortcuts);
         }
-        if self.source_control.is_open() {
-            return self.source_control.key(key, shortcuts).into();
-        }
         let pane_key = PaneKey::of(key, shortcuts);
+        if !self.source_control.has_modal()
+            && let Some(step) = DiffStep::of(pane_key)
+        {
+            self.step(step);
+            return DiffPanelAction::None;
+        }
+        if self.source_control.is_open() {
+            return self.drawer_key(key, shortcuts);
+        }
         if pane_key == PaneKey::Shortcut('s') && key.kind == KeyEventKind::Press {
             return self.source_control.open().into();
         }
@@ -1156,12 +1216,6 @@ impl DiffPanel {
             return self.send_comments();
         }
         let body = self.content_body();
-        let page_rows = usize::from(body.height).max(1);
-        let half_rows = page_rows.div_ceil(2);
-        let page = isize::try_from(page_rows).expect("u16 body height fits in isize");
-        let half = isize::try_from(half_rows).expect("u16 half height fits in isize");
-        assert!(half >= 1, "half-page jump moves at least one row");
-        assert!(half <= page, "half-page jump never exceeds full page");
         if !matches!(
             self.state,
             PanelState::Loaded(LoadedState {
@@ -1200,48 +1254,6 @@ impl DiffPanel {
                     .as_ref()
                     .expect("comment cache initialized");
                 rows.toggle_fold_at_cursor(patch, comments, body);
-            }
-            PaneKey::Shortcut('n') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.jump_file(patch, comments, true, body);
-            }
-            PaneKey::Shortcut('N') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.jump_file(patch, comments, false, body);
-            }
-            PaneKey::Bare(KeyCode::PageDown) => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, page, body);
-            }
-            PaneKey::Bare(KeyCode::PageUp) => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, -page, body);
-            }
-            PaneKey::Ctrl('d') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, half, body);
-            }
-            PaneKey::Ctrl('u') => {
-                let comments = self
-                    .comment_cache
-                    .as_ref()
-                    .expect("comment cache initialized");
-                rows.move_by(patch, comments, -half, body);
             }
             PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
                 let comments = self
@@ -1435,6 +1447,7 @@ impl DiffPanel {
         buffer: &mut Buffer,
         area: Rect,
         shortcuts: SingleKeyShortcuts,
+        has_free_agent: bool,
     ) -> Option<crate::cursor::CursorPlacement> {
         self.last_area = area;
         if area.is_empty() {
@@ -1541,7 +1554,9 @@ impl DiffPanel {
             }
         };
         if !drawer_area.is_empty() {
-            let drawer_cursor = self.source_control.draw_drawer(buffer, drawer_area);
+            let drawer_cursor = self
+                .source_control
+                .draw_drawer(buffer, drawer_area, shortcuts);
             active_cursor = drawer_cursor.or(active_cursor);
         }
         if has_footer {
@@ -1556,7 +1571,9 @@ impl DiffPanel {
             return panel_editor.draw(buffer, inner);
         }
         if self.source_control.has_modal() {
-            return self.source_control.draw_modal(buffer, inner);
+            return self
+                .source_control
+                .draw_modal(buffer, inner, has_free_agent);
         }
         active_cursor.or_else(|| crate::cursor::navigation_on_row(buffer, inner, header.y))
     }
@@ -1569,6 +1586,62 @@ impl DiffPanel {
             PanelState::Loading | PanelState::Failed { .. } => None,
         };
         split_stale_banner(body, stale).1
+    }
+
+    fn drawer_key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> DiffPanelAction {
+        let before = self.source_control.selected_path().map(str::to_owned);
+        let action = self.source_control.key(key, shortcuts);
+        let after = self.source_control.selected_path().map(str::to_owned);
+        if after != before
+            && let Some(selected) = after
+        {
+            self.with_rows(|rows, patch, comments, body| {
+                rows.jump_to_path(patch, comments, &selected, body);
+            });
+        }
+        action.into()
+    }
+
+    fn step(&mut self, step: DiffStep) {
+        self.with_rows(|rows, patch, comments, body| {
+            let page_rows = usize::from(body.height).max(1);
+            let half_rows = page_rows.div_ceil(2);
+            let page = isize::try_from(page_rows).expect("u16 body height fits in isize");
+            let half = isize::try_from(half_rows).expect("u16 half height fits in isize");
+            assert!(half >= 1, "half-page jump moves at least one row");
+            assert!(half <= page, "half-page jump never exceeds full page");
+            match step {
+                DiffStep::NextFile => rows.jump_file(patch, comments, true, body),
+                DiffStep::PreviousFile => rows.jump_file(patch, comments, false, body),
+                DiffStep::PageDown => rows.move_by(patch, comments, page, body),
+                DiffStep::PageUp => rows.move_by(patch, comments, -page, body),
+                DiffStep::HalfPageDown => rows.move_by(patch, comments, half, body),
+                DiffStep::HalfPageUp => rows.move_by(patch, comments, -half, body),
+            }
+        });
+    }
+
+    fn with_rows(&mut self, act: impl FnOnce(&mut populated::Rows, &Patch, &CommentCache, Rect)) {
+        let body = self.content_body();
+        if !matches!(
+            self.state,
+            PanelState::Loaded(LoadedState {
+                content: LoadedContent::Populated(_),
+                ..
+            })
+        ) {
+            return;
+        }
+        self.ensure_comment_cache(usize::from(body.width));
+        if let PanelState::Loaded(loaded) = &mut self.state
+            && let LoadedContent::Populated(rows) = &mut loaded.content
+        {
+            let comments = self
+                .comment_cache
+                .as_ref()
+                .expect("comment cache initialized");
+            act(rows, loaded.diff.patch(), comments, body);
+        }
     }
 
     fn ensure_comment_cache(&mut self, body_width: usize) {
@@ -2511,7 +2584,8 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
         ),
         FooterMode::Failed => (
             &[
-                " r retry · D/Esc close",
+                " s git · r retry · D/Esc close",
+                " s git · r retry · Esc",
                 " r retry · Esc",
                 " r · Esc",
                 " Esc",
@@ -2520,17 +2594,22 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
         ),
         FooterMode::SourceControl => (
             &[
+                " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · r retry · Esc close",
                 " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · s/Esc close",
+                " Enter stage · c commit · p push · P PR · r retry · s/Esc close",
                 " Enter stage · c commit · p push · P PR · s/Esc close",
+                " c commit · p push · P PR · r retry · Esc",
                 " c commit · p push · P PR · Esc",
+                " r retry · Esc",
                 " Esc close",
             ],
             moonlight::MUTE,
         ),
         FooterMode::Stale { has_comments: true } => (
             &[
-                " j/k move · v sel · c note · C list · S send · r retry · Esc close",
-                " v sel · c note · C list · S send · r retry · Esc",
+                " j/k move · v sel · c note · C list · S send · s git · r retry · Esc close",
+                " v sel · c note · C list · S send · s git · r retry · Esc",
+                " C list · S send · s git · r retry · Esc",
                 " C list · S send · r retry · Esc",
                 " r retry · Esc",
                 " r · Esc",
@@ -2542,8 +2621,9 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
             has_comments: false,
         } => (
             &[
-                " j/k move · v sel · c note · Enter fold · n/N file · r retry · D/Esc close",
-                " j/k · Enter fold · n/N · r retry · Esc",
+                " j/k move · v sel · c note · Enter fold · n/N file · s git · r retry · D/Esc close",
+                " j/k · Enter fold · n/N · s git · r retry · Esc",
+                " j/k · s git · r retry · Esc",
                 " j/k · r retry · Esc",
                 " r · Esc",
                 " Esc",
@@ -2552,8 +2632,9 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
         ),
         FooterMode::Normal { has_comments: true } => (
             &[
-                " j/k move · v sel · c note · i edit · d del · C list · S send · r reload · Esc close",
-                " v sel · c note · i/d · C list · S send · r reload · Esc",
+                " j/k move · v sel · c note · i edit · d del · C list · S send · s git · r reload · Esc close",
+                " v sel · c note · i/d · C list · S send · s git · r reload · Esc",
+                " C list · S send · s git · r reload · Esc",
                 " C list · S send · r reload · Esc",
                 " C list · S send · Esc",
                 " Esc",
@@ -2564,9 +2645,10 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
             has_comments: false,
         } => (
             &[
-                " j/k move · v sel · c note · Enter fold · n/N file · r reload · D/Esc close",
-                " j/k · v sel · c note · n/N · r reload · Esc",
-                " j/k · c note · r reload · Esc",
+                " j/k move · v sel · c note · Enter fold · n/N file · s git · r reload · D/Esc close",
+                " j/k · v sel · c note · n/N · s git · r reload · Esc",
+                " j/k · c note · s git · r reload · Esc",
+                " j/k · s git · r reload · Esc",
                 " j/k · r reload · Esc",
                 " r · Esc",
                 " Esc",
@@ -3426,49 +3508,28 @@ impl WorktreeWatch {
         worktree: WorktreeId,
         events: ToLoop,
     ) -> Result<WorktreeWatch, String> {
+        WorktreeWatch::on(root, worktree, events, |heard| {
+            notify::recommended_watcher(heard).map(TreeStream::of)
+        })
+    }
+
+    fn on(
+        root: &Dir,
+        worktree: WorktreeId,
+        events: ToLoop,
+        stream: impl FnOnce(HeardBy) -> notify::Result<TreeStream>,
+    ) -> Result<WorktreeWatch, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel::<WatchMessage>(WATCH_QUEUE_MAX);
-        let callback_sender = sender.clone();
-        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            let event = match result {
-                Ok(event) => event,
-                Err(error) => {
-                    log::say(&format!("diff panel watch error: {error}"));
-                    match callback_sender.try_send(WatchMessage::Changed(WatchEvent::Plain)) {
-                        Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-                    }
-                    return;
-                }
-            };
-            if is_ignored_event(&event) {
-                return;
-            }
-            let watch_event = match event.kind {
-                EventKind::Create(_) => event
-                    .paths
-                    .iter()
-                    .find(|path| !should_skip_directory(path) && is_real_directory(path))
-                    .cloned()
-                    .map_or(WatchEvent::Plain, WatchEvent::Created),
-                EventKind::Remove(_) => event
-                    .paths
-                    .first()
-                    .cloned()
-                    .map_or(WatchEvent::Plain, WatchEvent::Removed),
-                _ => WatchEvent::Plain,
-            };
-            match callback_sender.try_send(WatchMessage::Changed(watch_event)) {
-                Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-            }
-        })
-        .map_err(|error| format!("diff panel watch could not start: {error}"))?;
+        let stream = stream(HeardBy(sender.clone()))
+            .map_err(|error| format!("diff panel watch could not start: {error}"))?;
         let root_path = PathBuf::from(root.as_str());
         let worker_stop = Arc::clone(&stopped);
         thread::Builder::new()
             .name("diff-watch".to_owned())
             .spawn(move || {
                 run_watch(
-                    watcher,
+                    stream,
                     &root_path,
                     worktree,
                     &events,
@@ -3478,6 +3539,46 @@ impl WorktreeWatch {
             })
             .map_err(|error| format!("diff panel watch did not start: {error}"))?;
         Ok(WorktreeWatch { stopped, sender })
+    }
+}
+
+struct HeardBy(mpsc::SyncSender<WatchMessage>);
+
+impl HeardBy {
+    fn tell(&self, event: WatchEvent) {
+        match self.0.try_send(WatchMessage::Changed(event)) {
+            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+impl notify::EventHandler for HeardBy {
+    fn handle_event(&mut self, event: notify::Result<notify::Event>) {
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => {
+                log::say(&format!("diff panel watch error: {error}"));
+                self.tell(WatchEvent::Plain);
+                return;
+            }
+        };
+        if is_ignored_event(&event) {
+            return;
+        }
+        self.tell(match event.kind {
+            EventKind::Create(_) => event
+                .paths
+                .iter()
+                .find(|path| !should_skip_directory(path) && is_real_directory(path))
+                .cloned()
+                .map_or(WatchEvent::Plain, WatchEvent::Created),
+            EventKind::Remove(_) => event
+                .paths
+                .first()
+                .cloned()
+                .map_or(WatchEvent::Plain, WatchEvent::Removed),
+            _ => WatchEvent::Plain,
+        });
     }
 }
 
@@ -3508,20 +3609,55 @@ fn is_ignored_event(event: &notify::Event) -> bool {
     if event.kind.is_access() {
         return true;
     }
-    !event.paths.is_empty()
-        && event.paths.iter().all(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("lock"))
-        })
+    !event.paths.is_empty() && !event.paths.iter().any(|path| is_heard(path))
+}
+
+fn is_heard(path: &Path) -> bool {
+    path.extension()
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("lock"))
+}
+
+struct TreeStream {
+    watcher: Box<dyn Watcher + Send>,
+    refused: bool,
+}
+
+impl TreeStream {
+    fn of(watcher: impl Watcher + Send + 'static) -> TreeStream {
+        TreeStream {
+            watcher: Box::new(watcher),
+            refused: false,
+        }
+    }
+
+    fn edit(&mut self, edit: impl FnOnce(&mut dyn PathsMut)) {
+        let mut paths = self.watcher.paths_mut();
+        edit(&mut *paths);
+        match paths.commit() {
+            Ok(()) if self.refused => {
+                log::say("the diff panel's worktree is watched again");
+                self.refused = false;
+            }
+            Ok(()) => {}
+            Err(error) => {
+                if !self.refused {
+                    log::say(&format!(
+                        "the diff panel's worktree is polled, as no watch starts: {error}"
+                    ));
+                }
+                self.refused = true;
+            }
+        }
+    }
 }
 
 fn evict_watched_paths(
-    watcher: &mut notify::RecommendedWatcher,
+    stream: &mut TreeStream,
     roots: &[PathBuf],
     seen: &mut HashSet<PathBuf>,
-) {
+) -> bool {
     if roots.is_empty() || seen.is_empty() {
-        return;
+        return false;
     }
     let evicted: Vec<PathBuf> = seen
         .iter()
@@ -3529,18 +3665,17 @@ fn evict_watched_paths(
         .cloned()
         .collect();
     if evicted.is_empty() {
-        return;
+        return false;
     }
     for path in &evicted {
         seen.remove(path);
     }
-    let mut paths = watcher.paths_mut();
-    for path in &evicted {
-        let _ = paths.remove(path);
-    }
-    if let Err(error) = paths.commit() {
-        log::say(&format!("diff panel unwatch commit failed: {error}"));
-    }
+    stream.edit(|paths| {
+        for path in &evicted {
+            let _ = paths.remove(path);
+        }
+    });
+    true
 }
 
 fn collect_watch_directories(
@@ -3560,15 +3695,18 @@ fn collect_watch_directories(
         if stopped.load(Ordering::Acquire) {
             return Vec::new();
         }
-        if seen.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
+        if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
             break;
         }
         if !is_real_directory(start) {
             continue;
         }
         let path = start.to_path_buf();
-        if seen.contains(&path) || !planned.insert(path.clone()) {
+        if !planned.insert(path.clone()) {
             continue;
+        }
+        if !seen.contains(&path) {
+            pending.push(path.clone());
         }
         queue.push_back(path);
     }
@@ -3579,11 +3717,10 @@ fn collect_watch_directories(
         if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
             break;
         }
-        pending.push(directory.clone());
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) => {
-                if !logged_error {
+                if !logged_error && error.kind() != ErrorKind::NotFound {
                     log::say(&format!(
                         "diff panel read_dir failed for {}: {error}",
                         directory.display()
@@ -3602,7 +3739,7 @@ fn collect_watch_directories(
                 break;
             }
             entries_scanned += 1;
-            if seen.len() + pending.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
+            if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
                 break;
             }
             let entry = match entry {
@@ -3629,11 +3766,11 @@ fn collect_watch_directories(
                 continue;
             }
             let child = entry.path();
-            if should_skip_directory(&child)
-                || seen.contains(&child)
-                || !planned.insert(child.clone())
-            {
+            if should_skip_directory(&child) || !planned.insert(child.clone()) {
                 continue;
+            }
+            if !seen.contains(&child) {
+                pending.push(child.clone());
             }
             queue.push_back(child);
         }
@@ -3650,53 +3787,79 @@ fn collect_watch_directories(
 }
 
 fn watch_trees(
-    watcher: &mut notify::RecommendedWatcher,
+    stream: &mut TreeStream,
     starts: &[&Path],
     seen: &mut HashSet<PathBuf>,
     stopped: &AtomicBool,
-) {
+) -> bool {
     assert!(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "watch table enters watch_trees within WATCH_DIRECTORIES_MAX"
     );
     let pending = collect_watch_directories(starts, seen, stopped);
     if pending.is_empty() || stopped.load(Ordering::Acquire) {
-        return;
+        return false;
     }
+    let watched_before = seen.len();
     let mut logged_error = false;
-    let mut paths = watcher.paths_mut();
-    for directory in pending {
-        match paths.add(&directory, RecursiveMode::NonRecursive) {
-            Ok(()) => {
-                seen.insert(directory);
-            }
-            Err(error) => {
-                if !logged_error {
-                    log::say(&format!(
-                        "diff panel watch failed for {}: {error}",
-                        directory.display()
-                    ));
-                    logged_error = true;
+    stream.edit(|paths| {
+        for directory in pending {
+            match paths.add(&directory, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    seen.insert(directory);
+                }
+                Err(error) => {
+                    if !logged_error {
+                        log::say(&format!(
+                            "diff panel watch failed for {}: {error}",
+                            directory.display()
+                        ));
+                        logged_error = true;
+                    }
                 }
             }
         }
-    }
-    if let Err(error) = paths.commit() {
-        log::say(&format!("diff panel watch commit failed: {error}"));
-    }
+    });
     assert!(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "diff panel watches stay within WATCH_DIRECTORIES_MAX"
     );
+    seen.len() > watched_before
 }
 
-fn watch_tree(
-    watcher: &mut notify::RecommendedWatcher,
-    start: &Path,
+fn watch_unwatched(
+    stream: &mut TreeStream,
+    root: &Path,
     seen: &mut HashSet<PathBuf>,
     stopped: &AtomicBool,
 ) {
-    watch_trees(watcher, &[start], seen, stopped);
+    while watch_trees(stream, &[root], seen, stopped) {}
+}
+
+fn follow_directories(
+    stream: &mut TreeStream,
+    root: &Path,
+    removed_paths: Vec<PathBuf>,
+    created_directories: &[PathBuf],
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) {
+    let mut evict_roots = removed_paths;
+    for directory in created_directories {
+        if seen.contains(directory) {
+            evict_roots.push(directory.clone());
+        }
+    }
+    let evicted = evict_watched_paths(stream, &evict_roots, seen);
+    let starts: Vec<&Path> = created_directories
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|directory| !should_skip_directory(directory))
+        .collect();
+    let added = watch_trees(stream, &starts, seen, stopped);
+    if evicted || added {
+        watch_unwatched(stream, root, seen, stopped);
+    }
 }
 
 fn record_watch_event(
@@ -3719,8 +3882,77 @@ fn record_watch_event(
     }
 }
 
+fn look_again(
+    stream: &mut TreeStream,
+    root: &Path,
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+    poll: &mut Poll,
+) -> bool {
+    assert!(stream.refused, "a worktree that is watched is not polled");
+    let began = Instant::now();
+    let gone: Vec<PathBuf> = seen
+        .iter()
+        .filter(|directory| !is_real_directory(directory))
+        .cloned()
+        .collect();
+    evict_watched_paths(stream, &gone, seen);
+    watch_unwatched(stream, root, seen, stopped);
+    if stream.refused {
+        stream.edit(|_| {});
+    }
+    poll.changed(began, seen.iter().map(PathBuf::as_path), &is_heard)
+}
+
+enum Drained {
+    Changed,
+    Stopped,
+}
+
+fn follow_events(
+    first: WatchEvent,
+    stream: &mut TreeStream,
+    root: &Path,
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+    receiver: &mpsc::Receiver<WatchMessage>,
+) -> Drained {
+    let mut removed_paths = Vec::new();
+    let mut created_directories = Vec::new();
+    record_watch_event(first, &mut removed_paths, &mut created_directories);
+    for _ in 0..WATCH_QUEUE_MAX {
+        match receiver.try_recv() {
+            Ok(WatchMessage::Stop) | Err(TryRecvError::Disconnected) => return Drained::Stopped,
+            Ok(WatchMessage::Changed(event)) => {
+                record_watch_event(event, &mut removed_paths, &mut created_directories);
+            }
+            Err(TryRecvError::Empty) => break,
+        }
+    }
+    if stopped.load(Ordering::Acquire) {
+        return Drained::Stopped;
+    }
+    assert!(
+        removed_paths.len() <= WATCH_QUEUE_MAX,
+        "batched removed watch paths stay within WATCH_QUEUE_MAX"
+    );
+    assert!(
+        created_directories.len() <= WATCH_QUEUE_MAX,
+        "batched watch directories stay within WATCH_QUEUE_MAX"
+    );
+    follow_directories(
+        stream,
+        root,
+        removed_paths,
+        &created_directories,
+        seen,
+        stopped,
+    );
+    Drained::Changed
+}
+
 fn run_watch(
-    mut watcher: notify::RecommendedWatcher,
+    mut stream: TreeStream,
     root: &Path,
     worktree: WorktreeId,
     events: &ToLoop,
@@ -3728,63 +3960,54 @@ fn run_watch(
     receiver: &mpsc::Receiver<WatchMessage>,
 ) {
     let mut seen = HashSet::new();
-    watch_tree(&mut watcher, root, &mut seen, stopped);
+    watch_unwatched(&mut stream, root, &mut seen, stopped);
+    let mut polled = polled_while_refused(&stream, &seen, None);
+    let tell = || {
+        !stopped.load(Ordering::Acquire)
+            && events.send(Event::DiffPanelChanged { worktree }).is_ok()
+    };
     while !stopped.load(Ordering::Acquire) {
         assert!(
             seen.len() <= WATCH_DIRECTORIES_MAX,
             "watcher event loop keeps watched directories bounded"
         );
-        let first = match receiver.recv() {
-            Ok(WatchMessage::Stop) | Err(_) => break,
-            Ok(WatchMessage::Changed(event)) => event,
+        let heard = match &mut polled {
+            None => receiver.recv().ok(),
+            Some(poll) => match receiver.recv_timeout(poll.rest()) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Disconnected) => None,
+                Err(RecvTimeoutError::Timeout) => {
+                    let changed = look_again(&mut stream, root, &mut seen, stopped, poll);
+                    polled = polled_while_refused(&stream, &seen, polled);
+                    if changed && !tell() {
+                        break;
+                    }
+                    continue;
+                }
+            },
         };
-        let mut removed_paths = Vec::new();
-        let mut created_directories = Vec::new();
-        record_watch_event(first, &mut removed_paths, &mut created_directories);
-        let mut should_stop = stopped.load(Ordering::Acquire);
-        for _ in 0..WATCH_QUEUE_MAX {
-            match receiver.try_recv() {
-                Ok(WatchMessage::Stop) | Err(TryRecvError::Disconnected) => {
-                    should_stop = true;
-                    break;
-                }
-                Ok(WatchMessage::Changed(event)) => {
-                    record_watch_event(event, &mut removed_paths, &mut created_directories);
-                }
-                Err(TryRecvError::Empty) => break,
-            }
-        }
-        if should_stop {
+        let Some(WatchMessage::Changed(first)) = heard else {
             break;
+        };
+        match follow_events(first, &mut stream, root, &mut seen, stopped, receiver) {
+            Drained::Changed => {}
+            Drained::Stopped => break,
         }
-        assert!(
-            removed_paths.len() <= WATCH_QUEUE_MAX,
-            "batched removed watch paths stay within WATCH_QUEUE_MAX"
-        );
-        assert!(
-            created_directories.len() <= WATCH_QUEUE_MAX,
-            "batched watch directories stay within WATCH_QUEUE_MAX"
-        );
-        let mut evict_roots = removed_paths;
-        for directory in &created_directories {
-            if seen.contains(directory) {
-                evict_roots.push(directory.clone());
-            }
-        }
-        evict_watched_paths(&mut watcher, &evict_roots, &mut seen);
-        let starts: Vec<&Path> = created_directories
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|directory| !should_skip_directory(directory))
-            .collect();
-        watch_trees(&mut watcher, &starts, &mut seen, stopped);
-        if stopped.load(Ordering::Acquire) {
-            break;
-        }
-        if events.send(Event::DiffPanelChanged { worktree }).is_err() {
+        polled = polled_while_refused(&stream, &seen, polled);
+        if !tell() {
             break;
         }
     }
+}
+
+fn polled_while_refused(
+    stream: &TreeStream,
+    seen: &HashSet<PathBuf>,
+    polled: Option<Poll>,
+) -> Option<Poll> {
+    stream.refused.then(|| {
+        polled.unwrap_or_else(|| Poll::begun(seen.iter().map(PathBuf::as_path), &is_heard))
+    })
 }
 
 #[cfg(test)]
@@ -3839,7 +4062,7 @@ index 3333333..4444444 100644
     fn render_lines(panel: &mut DiffPanel, width: u16, height: u16) -> (Buffer, Vec<String>) {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
         let mut lines = Vec::new();
         for y in 0..height {
             let mut row = String::new();
@@ -4134,7 +4357,7 @@ index 3333333..5555555 100644
 
     #[cfg(unix)]
     #[test]
-    fn watch_tree_ignores_directory_symlinks() {
+    fn watch_unwatched_ignores_directory_symlinks() {
         use std::os::unix::fs::symlink;
 
         let root = tempfile::tempdir().unwrap();
@@ -4147,20 +4370,23 @@ index 3333333..5555555 100644
         assert!(is_real_directory(&real_dir));
         assert!(!is_real_directory(&linked));
 
-        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
-        watch_tree(&mut watcher, &linked, &mut seen, &running);
-        assert!(seen.is_empty(), "watch_tree never watches a symlink root");
-
-        let cancelled = AtomicBool::new(true);
-        watch_tree(&mut watcher, root.path(), &mut seen, &cancelled);
+        watch_unwatched(&mut watcher, &linked, &mut seen, &running);
         assert!(
             seen.is_empty(),
-            "watch_tree aborts immediately when stop flag is already set"
+            "watch_unwatched never watches a symlink root"
         );
 
-        watch_tree(&mut watcher, root.path(), &mut seen, &running);
+        let cancelled = AtomicBool::new(true);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &cancelled);
+        assert!(
+            seen.is_empty(),
+            "watch_unwatched aborts immediately when stop flag is already set"
+        );
+
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
         assert!(seen.contains(root.path()));
         assert!(seen.contains(&real_dir));
         assert!(!seen.contains(&linked));
@@ -4175,10 +4401,10 @@ index 3333333..5555555 100644
         fs::create_dir_all(&nested_dir).unwrap();
         fs::create_dir_all(&sibling_dir).unwrap();
 
-        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
         let mut seen = HashSet::new();
         let running = AtomicBool::new(false);
-        watch_tree(&mut watcher, root.path(), &mut seen, &running);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
         assert!(seen.contains(&removed_dir));
         assert!(seen.contains(&nested_dir));
         assert!(seen.contains(&sibling_dir));
@@ -4190,9 +4416,61 @@ index 3333333..5555555 100644
         assert!(seen.contains(&sibling_dir));
 
         fs::create_dir_all(&nested_dir).unwrap();
-        watch_tree(&mut watcher, &removed_dir, &mut seen, &running);
+        watch_unwatched(&mut watcher, &removed_dir, &mut seen, &running);
         assert!(seen.contains(&removed_dir));
         assert!(seen.contains(&nested_dir));
+    }
+
+    #[test]
+    fn a_directory_recreated_before_its_removal_is_handled_stays_watched() {
+        let root = tempfile::tempdir().unwrap();
+        let recreated = root.path().join("module");
+        let nested = recreated.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
+        let mut seen = HashSet::new();
+        let running = AtomicBool::new(false);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
+        assert!(seen.contains(&nested));
+
+        fs::remove_dir_all(&recreated).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        follow_directories(
+            &mut watcher,
+            root.path(),
+            vec![recreated.clone()],
+            &[],
+            &mut seen,
+            &running,
+        );
+        assert!(seen.contains(root.path()));
+        assert!(seen.contains(&recreated));
+        assert!(seen.contains(&nested));
+    }
+
+    #[test]
+    fn a_directory_whose_creation_went_unheard_is_watched_with_the_next_one() {
+        let root = tempfile::tempdir().unwrap();
+        let mut watcher = TreeStream::of(notify::recommended_watcher(|_| {}).unwrap());
+        let mut seen = HashSet::new();
+        let running = AtomicBool::new(false);
+        watch_unwatched(&mut watcher, root.path(), &mut seen, &running);
+
+        let unheard = root.path().join("unheard");
+        let heard = root.path().join("heard");
+        fs::create_dir(&unheard).unwrap();
+        fs::create_dir(&heard).unwrap();
+        follow_directories(
+            &mut watcher,
+            root.path(),
+            Vec::new(),
+            std::slice::from_ref(&heard),
+            &mut seen,
+            &running,
+        );
+        assert!(seen.contains(&heard));
+        assert!(seen.contains(&unheard));
     }
 
     #[test]
@@ -4248,6 +4526,162 @@ index 3333333..5555555 100644
             }
             None
         });
+        drop(watch);
+    }
+
+    #[derive(Default)]
+    struct System {
+        full: AtomicBool,
+        started: AtomicBool,
+    }
+
+    struct RefusedWhileFull {
+        native: Box<dyn Watcher + Send>,
+        system: Arc<System>,
+    }
+
+    impl RefusedWhileFull {
+        fn on(mut heard: HeardBy, system: &Arc<System>) -> notify::Result<TreeStream> {
+            let hearing = Arc::clone(system);
+            let native = notify::recommended_watcher(move |event| {
+                if hearing.started.load(Ordering::SeqCst) {
+                    notify::EventHandler::handle_event(&mut heard, event);
+                }
+            })?;
+            Ok(TreeStream::of(RefusedWhileFull {
+                native: Box::new(native),
+                system: Arc::clone(system),
+            }))
+        }
+    }
+
+    impl Watcher for RefusedWhileFull {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!("made with the system it asks")
+        }
+
+        fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+            unreachable!("paths are watched a batch at a time")
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            unreachable!("paths are let go a batch at a time")
+        }
+
+        fn paths_mut<'me>(&'me mut self) -> Box<dyn PathsMut + 'me> {
+            Box::new(RefusedEdits {
+                native: self.native.paths_mut(),
+                system: &self.system,
+            })
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    struct RefusedEdits<'a> {
+        native: Box<dyn PathsMut + 'a>,
+        system: &'a System,
+    }
+
+    impl PathsMut for RefusedEdits<'_> {
+        fn add(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            self.native.add(path, mode)
+        }
+
+        fn remove(&mut self, path: &Path) -> notify::Result<()> {
+            self.native.remove(path)
+        }
+
+        fn commit(self: Box<Self>) -> notify::Result<()> {
+            let full = self.system.full.load(Ordering::SeqCst);
+            self.system.started.store(!full, Ordering::SeqCst);
+            if full {
+                return Err(notify::Error::generic("unable to start FSEvent stream"));
+            }
+            self.native.commit()
+        }
+    }
+
+    #[test]
+    fn a_worktree_the_system_refuses_to_watch_is_polled_until_it_has_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(11).unwrap();
+        let system = Arc::new(System::default());
+        system.full.store(true, Ordering::SeqCst);
+        let watch = WorktreeWatch::on(&watch_dir, worktree, events.to_loop(), |told| {
+            RefusedWhileFull::on(told, &system)
+        })
+        .unwrap();
+        let changed = || {
+            std::iter::from_fn(|| heard.try_recv().ok()).any(
+                |event| matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree),
+            )
+        };
+        let mut seq = 0u32;
+        let mut told_of_writes_to = |file: &Path, what: &str| {
+            changed();
+            lune_waits::eventually(what, || {
+                seq += 1;
+                fs::write(file, format!("const N: u32 = {seq};\n")).unwrap();
+                changed().then_some(())
+            });
+        };
+
+        told_of_writes_to(&dir.path().join("agent.rs"), "a write is polled");
+        let module = dir.path().join("module");
+        fs::create_dir(&module).unwrap();
+        lune_waits::eventually("a new folder is polled", || changed().then_some(()));
+        told_of_writes_to(&module.join("lib.rs"), "a write in a new folder is polled");
+        assert!(!system.started.load(Ordering::SeqCst));
+
+        system.full.store(false, Ordering::SeqCst);
+        lune_waits::eventually("the worktree is watched once there is room", || {
+            system.started.load(Ordering::SeqCst).then_some(())
+        });
+        told_of_writes_to(&module.join("lib.rs"), "a write is heard");
+        drop(watch);
+    }
+
+    #[test]
+    fn a_write_right_after_the_watch_is_refused_is_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in 0..32 {
+            let folder = dir.path().join(format!("folder-{folder}"));
+            fs::create_dir(&folder).unwrap();
+            for file in 0..256 {
+                fs::write(folder.join(format!("{file}.rs")), "").unwrap();
+            }
+        }
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(12).unwrap();
+        let system = Arc::new(System::default());
+        let watch = WorktreeWatch::on(&watch_dir, worktree, events.to_loop(), |told| {
+            RefusedWhileFull::on(told, &system)
+        })
+        .unwrap();
+        let changed =
+            || matches!(heard.try_recv(), Ok(Event::DiffPanelChanged { .. })).then_some(());
+        lune_waits::eventually("the worktree is watched", || {
+            system.started.load(Ordering::SeqCst).then_some(())
+        });
+        lune_waits::eventually("a write is heard", || {
+            fs::write(dir.path().join("agent.rs"), "").unwrap();
+            changed()
+        });
+        lune_waits::goes_quiet("the writes are all told of", changed);
+
+        system.full.store(true, Ordering::SeqCst);
+        fs::create_dir(dir.path().join("module")).unwrap();
+        let told = heard.wait("the new folder is heard");
+        assert!(matches!(told, Event::DiffPanelChanged { .. }));
+        fs::write(dir.path().join("folder-0/0.rs"), "written").unwrap();
+        assert!(!system.started.load(Ordering::SeqCst));
+        lune_waits::eventually("a write right after the refusal is polled", changed);
         drop(watch);
     }
 
@@ -4866,7 +5300,7 @@ new mode 100755\n";
         assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
         let mut buffer = Buffer::empty(area);
         let cursor = panel
-            .draw(&mut buffer, area, SingleKeyShortcuts::Enabled)
+            .draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false)
             .expect("a row is active");
         let y = cursor.position.y;
         let row_at =
@@ -4908,7 +5342,7 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 16);
         let mut active_buf = Buffer::empty(area);
-        panel.draw(&mut active_buf, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut active_buf, area, SingleKeyShortcuts::Enabled, false);
         moonlight::Look::Colourless.recolour(&mut active_buf);
         let active_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -4935,7 +5369,7 @@ new mode 100755\n";
 
         assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
         let mut inactive_buf = Buffer::empty(area);
-        panel.draw(&mut inactive_buf, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut inactive_buf, area, SingleKeyShortcuts::Enabled, false);
         moonlight::Look::Colourless.recolour(&mut inactive_buf);
         let inactive_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -4957,7 +5391,7 @@ new mode 100755\n";
         assert_eq!(panel.key(&key(KeyCode::Char('v'))), DiffPanelAction::None);
         assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
         let mut selected_buf = Buffer::empty(area);
-        panel.draw(&mut selected_buf, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut selected_buf, area, SingleKeyShortcuts::Enabled, false);
         moonlight::Look::Colourless.recolour(&mut selected_buf);
         let selected_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -5375,11 +5809,11 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 30);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
         let rebuilds_after_first = panel.comment_cache_rebuilds;
 
         for _ in 0..100 {
-            panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+            panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
         }
 
         assert_eq!(
@@ -5409,7 +5843,7 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 30);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
     }
 
     #[test]
@@ -5532,6 +5966,270 @@ new mode 100755\n";
         assert_eq!(
             panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Disabled),
             DiffPanelAction::Close
+        );
+    }
+
+    #[test]
+    fn footer_hints_surface_source_control_and_retry_across_widths() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+        let rev3 = NonZeroU64::new(3).unwrap();
+
+        assert!(panel.loaded(Err("git failed".to_owned()), rev1));
+        let (_, failed_wide) = render_lines(&mut panel, 60, 12);
+        assert!(failed_wide[11].contains("s git"), "{}", failed_wide[11]);
+        assert!(failed_wide[11].contains("r retry"), "{}", failed_wide[11]);
+        let (_, failed_narrow) = render_lines(&mut panel, 6, 12);
+        assert!(failed_narrow[11].contains("Esc"), "{}", failed_narrow[11]);
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev2));
+        let (_, normal_wide) = render_lines(&mut panel, 96, 12);
+        assert!(normal_wide[11].contains("s git"), "{}", normal_wide[11]);
+        let (_, normal_medium) = render_lines(&mut panel, 32, 12);
+        assert!(normal_medium[11].contains("s git"), "{}", normal_medium[11]);
+        let (_, normal_narrow) = render_lines(&mut panel, 6, 12);
+        assert!(normal_narrow[11].contains("Esc"), "{}", normal_narrow[11]);
+
+        assert!(panel.loaded(Err("refresh timed out".to_owned()), rev3));
+        let (_, stale_wide) = render_lines(&mut panel, 96, 12);
+        assert!(stale_wide[11].contains("s git"), "{}", stale_wide[11]);
+        assert!(stale_wide[11].contains("r retry"), "{}", stale_wide[11]);
+        let (_, stale_narrow) = render_lines(&mut panel, 6, 12);
+        assert!(stale_narrow[11].contains("Esc"), "{}", stale_narrow[11]);
+
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('s'))),
+            DiffPanelAction::SourceControl(SourceControlAsk::Status)
+        );
+        let (_, drawer_wide) = render_lines(&mut panel, PANEL_WIDTH_MAX, 16);
+        for hint in ["a all", "U unstage all", "A amend", "r retry", "Esc close"] {
+            assert!(drawer_wide[15].contains(hint), "{}", drawer_wide[15]);
+        }
+        for (width, hint) in [(90, "A amend"), (56, "Enter stage"), (34, "c commit")] {
+            let (_, drawer) = render_lines(&mut panel, width, 16);
+            assert!(drawer[15].contains(hint), "{width}: {}", drawer[15]);
+        }
+        let (_, drawer_medium) = render_lines(&mut panel, 50, 16);
+        assert!(
+            drawer_medium[15].contains("r retry"),
+            "{}",
+            drawer_medium[15]
+        );
+        let (_, drawer_compact) = render_lines(&mut panel, 18, 16);
+        assert!(
+            drawer_compact[15].contains("r retry"),
+            "{}",
+            drawer_compact[15]
+        );
+        let (_, drawer_narrow) = render_lines(&mut panel, 12, 16);
+        assert!(
+            drawer_narrow[15].contains("Esc close"),
+            "{}",
+            drawer_narrow[15]
+        );
+    }
+
+    #[test]
+    fn drawer_open_forwards_diff_scroll_keys_and_isolates_modals() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('s'))),
+            DiffPanelAction::SourceControl(SourceControlAsk::Status)
+        );
+        assert!(panel.source_control().is_open());
+        assert!(!panel.source_control().has_modal());
+
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+        assert_eq!(panel.key(&key(KeyCode::Char('n'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/beta/src/second.rs".to_owned(), None, None))
+        );
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('N'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(panel.key(&ctrl_d), DiffPanelAction::None);
+        let after_ctrl_d = panel.cursor_location();
+        assert_ne!(
+            after_ctrl_d,
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+        assert_eq!(panel.key(&ctrl_u), DiffPanelAction::None);
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::PageDown)), DiffPanelAction::None);
+        let after_page_down = panel.cursor_location();
+        assert_ne!(
+            after_page_down,
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+        assert_eq!(panel.key(&key(KeyCode::PageUp)), DiffPanelAction::None);
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('c'))), DiffPanelAction::None);
+        assert!(panel.source_control().has_modal());
+        let before_modal = panel.cursor_location();
+        for ev in [
+            key(KeyCode::Char('n')),
+            shift_key(KeyCode::Char('N')),
+            ctrl_d,
+            ctrl_u,
+            key(KeyCode::PageDown),
+            key(KeyCode::PageUp),
+        ] {
+            assert_eq!(panel.key(&ev), DiffPanelAction::None);
+            assert_eq!(panel.cursor_location(), before_modal);
+        }
+    }
+
+    #[test]
+    fn an_untracked_folder_selected_in_the_drawer_shows_its_first_file() {
+        use crate::source_control_drawer::SourceControlAnswer;
+        use luned::source_control::{FileState, WorktreeFile, WorktreeStatus};
+
+        let files = ["crates/be", "crates/beta/", "crates/alph/", "crates/"];
+        let status = WorktreeStatus {
+            branch: Some("feat".to_owned()),
+            base_branch: Some("main".to_owned()),
+            upstream: None,
+            files: files
+                .map(|path| WorktreeFile {
+                    path: path.to_owned(),
+                    state: FileState::Untracked,
+                })
+                .to_vec(),
+            in_progress: None,
+        };
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        let _ = panel.key(&key(KeyCode::Char('s')));
+        let _ = panel
+            .source_control_mut()
+            .answered(SourceControlAnswer::Status(Ok(status)));
+
+        let first = "crates/alpha/src/first.rs";
+        let second = "crates/beta/src/second.rs";
+        for (step, selected, shown) in [
+            ('j', "crates/beta/", second),
+            ('j', "crates/alph/", second),
+            ('j', "crates/", first),
+            ('k', "crates/alph/", first),
+            ('k', "crates/beta/", second),
+            ('k', "crates/be", second),
+        ] {
+            assert_eq!(panel.key(&key(KeyCode::Char(step))), DiffPanelAction::None);
+            assert_eq!(panel.source_control().selected_path(), Some(selected));
+            assert_eq!(
+                panel.cursor_location(),
+                Some((shown.to_owned(), None, None)),
+                "{selected}"
+            );
+        }
+    }
+
+    #[test]
+    fn drawer_selection_syncs_diff_cursor_and_ignores_missing_or_unloaded() {
+        use crate::source_control_drawer::SourceControlAnswer;
+        use luned::source_control::{FileState, WorktreeFile, WorktreeStatus};
+
+        let status = WorktreeStatus {
+            branch: Some("feat".to_owned()),
+            base_branch: Some("main".to_owned()),
+            upstream: None,
+            files: vec![
+                WorktreeFile {
+                    path: "crates/alpha/src/first.rs".to_owned(),
+                    state: FileState::Unstaged,
+                },
+                WorktreeFile {
+                    path: "untracked.rs".to_owned(),
+                    state: FileState::Untracked,
+                },
+                WorktreeFile {
+                    path: "crates/beta/src/second.rs".to_owned(),
+                    state: FileState::Staged,
+                },
+            ],
+            in_progress: None,
+        };
+
+        let mut loading_panel = DiffPanel::loading(said("feat"));
+        loading_panel.resize(Rect::new(0, 0, 72, 24));
+        let _ = loading_panel.key(&key(KeyCode::Char('s')));
+        let _ = loading_panel
+            .source_control_mut()
+            .answered(SourceControlAnswer::Status(Ok(status.clone())));
+        assert_eq!(
+            loading_panel.key(&key(KeyCode::Char('j'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(loading_panel.cursor_location(), None);
+
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        let _ = panel.key(&key(KeyCode::Char('s')));
+        let _ = panel
+            .source_control_mut()
+            .answered(SourceControlAnswer::Status(Ok(status)));
+
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.source_control().selected_path(), Some("untracked.rs"));
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Down)), DiffPanelAction::None);
+        assert_eq!(
+            panel.source_control().selected_path(),
+            Some("crates/beta/src/second.rs")
+        );
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/beta/src/second.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
+        assert_eq!(panel.source_control().selected_path(), Some("untracked.rs"));
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/beta/src/second.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Up)), DiffPanelAction::None);
+        assert_eq!(
+            panel.source_control().selected_path(),
+            Some("crates/alpha/src/first.rs")
+        );
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
         );
     }
 }

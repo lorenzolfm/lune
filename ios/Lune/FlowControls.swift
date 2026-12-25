@@ -11,6 +11,19 @@ extension FlowEntry {
     var seat: WorktreeSeat {
         WorktreeSeat(machine: machine, worktree: worktree)
     }
+
+    var headline: String { flow.title ?? worktreeName }
+
+    var spokenHeadline: String {
+        guard let number = flow.upNext else { return headline }
+        return "\(number), \(headline)"
+    }
+
+    var placeLine: String {
+        headline == worktreeName
+            ? "\(project.name) · \(machine)"
+            : "\(project.name) · \(worktreeName) · \(machine)"
+    }
 }
 
 struct HarnessOption: Equatable {
@@ -173,9 +186,18 @@ struct FlowControlTarget: Equatable {
 }
 
 struct FlowControlFeedback {
+    static let updateFailureTitle = "Couldn’t update flow"
+
     let announcements: AnnouncementBus
     let onSensory: (SensoryFeedback) -> Void
     let onFailure: (String) -> Void
+
+    func confirmReached(_ machine: String, in luned: Luned) -> Bool {
+        guard let blocked = luned.blockedReason(on: machine) else { return true }
+        onFailure(blocked)
+        onSensory(.error)
+        return false
+    }
 }
 
 @Observable
@@ -200,6 +222,7 @@ final class FlowControlCoordinator {
             harness == nil || control.supportsHarnessSwitch,
             "only resume and retryStep accept a harness override")
         guard !busy.contains(target.seat) else { return }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         feedback.onSensory(.impact(weight: .light))
         if control == .abort {
             pendingAbort = target
@@ -251,6 +274,7 @@ final class FlowControlCoordinator {
         feedback: FlowControlFeedback
     ) {
         pendingHoldEdit = nil
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         runBusy(
             on: target.seat,
             sensory: .impact(weight: .light),
@@ -272,6 +296,7 @@ final class FlowControlCoordinator {
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         runBusy(
             on: target.seat,
             sensory: .impact(weight: .light),
@@ -302,6 +327,7 @@ final class FlowControlCoordinator {
         } else {
             precondition(target.flow.controls.contains(control))
         }
+        guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
         guard busy.insert(target.seat).inserted else { return }
         if control.isDestructive {
             feedback.onSensory(.warning)

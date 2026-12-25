@@ -70,20 +70,21 @@ use crate::api::{
     ListListeningPortsResponse, ListOrchestratorsRequest, ListOrchestratorsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
     ListSessionsRequest, ListSessionsResponse, ListSkillsRequest, ListSkillsResponse,
-    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse,
-    NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
+    ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, MoveFlowRequest,
+    MoveFlowResponse, NewProjectRequest, NewProjectResponse, NoteInputRequest, OpenForwardRequest,
     OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse,
     PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
     PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
     RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
     SearchSessionsResponse, SendInputRequest, SetFlowHoldRequest, SetFlowHoldResponse,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest,
-    StartOrchestratorRequest, StartOrchestratorResponse, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest,
-    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    SetFlowLimitsRequest, SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse,
+    ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateAskViewRequest, UpdateAskViewResponse,
+    UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -105,7 +106,7 @@ use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
 use crate::sayings::ToSay;
 use crate::source_control::{
-    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncreated,
+    self, DraftKind, ManualPush, PushOutcome, StageChange, StageTarget, Uncommitted, Uncreated,
 };
 use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
@@ -118,6 +119,7 @@ use crate::{
     work,
 };
 
+mod flow_terms;
 mod over_tailnet;
 pub(crate) mod status;
 mod watching;
@@ -861,7 +863,7 @@ struct Host {
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
     ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
-    sessions: Arc<Mutex<sessions::SessionIndex>>,
+    sessions: Arc<sessions::SessionIndex>,
 }
 
 const ACK_POSTS_MAX: usize = 64;
@@ -1674,7 +1676,7 @@ impl Daemon for Host {
         let git_refresher = self.git_refresher.clone();
         let files = blocking(move || {
             let files = source_control::stage_at(&dir, &target, change)?;
-            let _ = git_refresher.refresh(&dir);
+            git_refresher.nudge(&dir);
             Ok::<_, String>(files)
         })
         .await?
@@ -1704,10 +1706,9 @@ impl Daemon for Host {
         }
         let git_refresher = self.git_refresher.clone();
         let answer = late(move || {
-            let committed =
-                git::commit_changes(&dir, &message, amend).map_err(PreconditionFailed::new)?;
-            let _ = git_refresher.refresh(&dir);
-            Ok::<_, PreconditionFailed>(committed.into_api())
+            let committed = git::commit_changes(&dir, &message, amend)?;
+            git_refresher.nudge(&dir);
+            Ok::<_, Uncommitted>(committed.into_api())
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1733,7 +1734,7 @@ impl Daemon for Host {
             let outcome = git::push_manually(&dir, &push)
                 .map_err(|rejection| PreconditionFailed::new(rejection.to_string()))?;
             if matches!(outcome, PushOutcome::Pushed { .. }) {
-                let _ = git_refresher.refresh(&dir);
+                git_refresher.nudge(&dir);
                 source_control::forget_pulls(&dir);
             }
             Ok::<_, PreconditionFailed>(outcome.into_api())
@@ -1774,7 +1775,7 @@ impl Daemon for Host {
                 base.as_deref(),
                 draft,
             )?;
-            let _ = git_refresher.refresh(&dir);
+            git_refresher.nudge(&dir);
             source_control::forget_pulls(&dir);
             Ok::<_, Uncreated>(created.to_api())
         });
@@ -2035,6 +2036,39 @@ impl Daemon for Host {
         Ok(Response::new(UnwatchReviewResponse { removed }))
     }
 
+    async fn set_review_hidden(
+        &self,
+        request: Request<SetReviewHiddenRequest>,
+    ) -> Result<Response<SetReviewHiddenResponse>, Status> {
+        let SetReviewHiddenRequest { on, url, hidden } = request.into_inner();
+        let pr = lune_protocol::github::GitHubPullPage::parse(&url)
+            .map_err(|why| InvalidRequest::new(format!("url: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .set_review_hidden(SetReviewHiddenRequest {
+                    on: None,
+                    url,
+                    hidden,
+                })
+                .await;
+        }
+        let review_watch = self.review_watch.clone();
+        let outcome = blocking(
+            move || -> Result<lune_domain::review_watch::SetHiddenOutcome, DaemonError> {
+                review_watch::ask(&review_watch, |answer| review_watch::Command::SetHidden {
+                    pr,
+                    hidden,
+                    answer,
+                })
+                .map_err(|why| PreconditionFailed::new(why).into())
+            },
+        )
+        .await??;
+        Ok(Response::new(SetReviewHiddenResponse {
+            outcome: outcome.to_api().into(),
+        }))
+    }
+
     async fn start_orchestrator(
         &self,
         request: Request<StartOrchestratorRequest>,
@@ -2283,44 +2317,11 @@ impl Daemon for Host {
 
     async fn add_overnight_queue(
         &self,
-        request: Request<api::AddOvernightQueueRequest>,
+        _: Request<api::AddOvernightQueueRequest>,
     ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
-        let api::AddOvernightQueueRequest { on, repo, issues } = request.into_inner();
-        if let Some(mut daemon) = self.bridged(on).await? {
-            return daemon
-                .add_overnight_queue(api::AddOvernightQueueRequest {
-                    on: None,
-                    repo,
-                    issues,
-                })
-                .await;
-        }
-        let mut numbers = Vec::with_capacity(issues.len());
-        for raw in issues {
-            let number = std::num::NonZeroU32::new(raw)
-                .ok_or_else(|| Status::invalid_argument("issue numbers must be positive"))?;
-            numbers.push(number);
-        }
-        let (outcome, snapshot) = blocking(move || {
-            let outcome = talk::queue::add_orders(&repo, &numbers)?;
-            let snapshot = talk::queue::snapshot()?;
-            Ok::<_, String>((outcome, snapshot))
-        })
-        .await?
-        .map_err(PreconditionFailed::new)?;
-        Ok(Response::new(api::AddOvernightQueueResponse {
-            added: outcome
-                .added
-                .into_iter()
-                .map(|issue| issue.url().to_owned())
-                .collect(),
-            skipped: outcome
-                .skipped
-                .into_iter()
-                .map(|issue| issue.url().to_owned())
-                .collect(),
-            queue: Some(overnight_queue_to_api(snapshot)),
-        }))
+        Err(Status::unimplemented(
+            "AddOvernightQueue is retired; use `lune talk queue add` on the machine instead",
+        ))
     }
 
     async fn remove_overnight_queue(
@@ -2391,6 +2392,7 @@ impl Daemon for Host {
             beside_terminal,
             opens,
             name,
+            ask,
         } = request.into_inner();
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
@@ -2401,6 +2403,7 @@ impl Daemon for Host {
                     beside_terminal,
                     opens,
                     name,
+                    ask,
                 })
                 .await;
         }
@@ -2447,6 +2450,34 @@ impl Daemon for Host {
         let name = name
             .map(|raw| Name::parse(&raw).map_err(|why| InvalidRequest::new(format!("name: {why}"))))
             .transpose()?;
+        let ask = ask
+            .map(|ask| -> Result<layouts::AskOpen, DaemonError> {
+                if !matches!(placement, layouts::TerminalPlacement::Tab) {
+                    return Err(InvalidRequest::new(
+                        "ask: an ask view opens in a background tab, not a split",
+                    )
+                    .into());
+                }
+                if ask.why.len() > lune_domain::projects::ASK_WHY_RAW_BYTES_MAX {
+                    return Err(InvalidRequest::new(format!(
+                        "ask.why: exceeds {} bytes",
+                        lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                    ))
+                    .into());
+                }
+                let caller = ask
+                    .caller
+                    .as_ref()
+                    .map(TerminalKey::of)
+                    .transpose()
+                    .map_err(|why| InvalidRequest::new(format!("ask.caller: {why}")))?;
+                Ok(layouts::AskOpen {
+                    caller,
+                    why: ask.why,
+                    keep: ask.keep,
+                })
+            })
+            .transpose()?;
         let layouts = self.layouts.clone();
         let opened = blocking(move || -> Result<_, DaemonError> {
             let opened = ask_layouts(&layouts, |answer| layouts::Command::OpenTerminal {
@@ -2454,6 +2485,7 @@ impl Daemon for Host {
                 placement,
                 opens,
                 name,
+                ask,
                 answer,
             })?;
             opened.map_err(|why| PreconditionFailed::new(why).into())
@@ -2462,6 +2494,77 @@ impl Daemon for Host {
         Ok(Response::new(OpenTerminalResponse {
             view: opened.view.get(),
             terminal: Some(opened.key.into()),
+        }))
+    }
+
+    async fn update_ask_view(
+        &self,
+        request: Request<UpdateAskViewRequest>,
+    ) -> Result<Response<UpdateAskViewResponse>, Status> {
+        let UpdateAskViewRequest {
+            on,
+            terminal,
+            action,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .update_ask_view(UpdateAskViewRequest {
+                    on: None,
+                    terminal,
+                    action,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let action = match action {
+            Some(api::update_ask_view_request::Action::StartTurn(start)) => {
+                if let Some(why) = &start.why
+                    && why.len() > lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                {
+                    return Err(InvalidRequest::new(format!(
+                        "action.start_turn.why: exceeds {} bytes",
+                        lune_domain::projects::ASK_WHY_RAW_BYTES_MAX
+                    ))
+                    .into());
+                }
+                layouts::AskAction::StartTurn {
+                    keep: start.keep,
+                    why: start.why,
+                }
+            }
+            Some(api::update_ask_view_request::Action::PromptSent(())) => {
+                layouts::AskAction::PromptSent
+            }
+            Some(api::update_ask_view_request::Action::FinishTurn(finish)) => {
+                let outcome = lune_domain::projects::AskOutcome::of_api(finish.outcome)
+                    .map_err(InvalidRequest::new)?;
+                layouts::AskAction::FinishTurn(outcome)
+            }
+            Some(api::update_ask_view_request::Action::Close(())) => layouts::AskAction::Close,
+            None => return Err(InvalidRequest::new("action: missing ask action").into()),
+        };
+        let layouts = self.layouts.clone();
+        let updated = blocking(move || -> Result<_, DaemonError> {
+            let updated = ask_layouts(&layouts, |answer| layouts::Command::UpdateAskView {
+                key,
+                action,
+                answer,
+            })?;
+            updated.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        let (ask, closed, close_in_secs) = match updated {
+            layouts::AskUpdated::NotAnAsk => (None, false, None),
+            layouts::AskUpdated::Closed => (None, true, None),
+            layouts::AskUpdated::Closing { ask, close_in_secs } => {
+                (Some(ask.to_api()), false, Some(close_in_secs))
+            }
+            layouts::AskUpdated::Updated(ask) => (Some(ask.to_api()), false, None),
+        };
+        Ok(Response::new(UpdateAskViewResponse {
+            ask,
+            closed,
+            close_in_secs,
         }))
     }
 
@@ -2502,7 +2605,18 @@ impl Daemon for Host {
         }
         let (key, _) = terminal_named(terminal)?;
         let input = answers::SendInput::parse(pressed).map_err(InvalidRequest::new)?;
-        blocking(move || input.send(key)).await??;
+        let layouts = self.layouts.clone();
+        blocking(move || -> Result<(), DaemonError> {
+            input.send(key)?;
+            if layouts
+                .send(layouts::Command::NoteUserInput { key })
+                .is_err()
+            {
+                log::say("luned: layouts stopped before noting user input on terminal");
+            }
+            Ok(())
+        })
+        .await??;
         Ok(Response::new(()))
     }
 
@@ -2694,21 +2808,11 @@ impl Daemon for Host {
             launch_options: parsed_launch,
             extra_agent_args: req.extra_agent_args,
         };
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::CreateAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Create {
-                        spec: Box::new(spec),
-                        answer,
-                    }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Create {
+            spec: Box::new(spec),
+            answer,
+        })
+        .await
     }
 
     async fn list_automations(
@@ -2721,18 +2825,8 @@ impl Daemon for Host {
                 .list_automations(api::ListAutomationsRequest { on: None })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::ListAutomationsResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::List { answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(|answer| crate::automations::Command::List { answer })
+            .await
     }
 
     async fn show_automation(
@@ -2745,18 +2839,8 @@ impl Daemon for Host {
                 .show_automation(api::ShowAutomationRequest { on: None, target })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::ShowAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Show { target, answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Show { target, answer })
+            .await
     }
 
     async fn update_automation(
@@ -2838,21 +2922,11 @@ impl Daemon for Host {
             launch_options: parsed_launch,
             extra_agent_args: extra_agent_args_patch,
         };
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::UpdateAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Update {
-                        spec: Box::new(spec),
-                        answer,
-                    }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Update {
+            spec: Box::new(spec),
+            answer,
+        })
+        .await
     }
 
     async fn remove_automation(
@@ -2865,18 +2939,8 @@ impl Daemon for Host {
                 .remove_automation(api::RemoveAutomationRequest { on: None, target })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::RemoveAutomationResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::Remove { target, answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::Remove { target, answer })
+            .await
     }
 
     async fn run_automation_now(
@@ -2889,18 +2953,8 @@ impl Daemon for Host {
                 .run_automation_now(api::RunAutomationNowRequest { on: None, target })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::RunAutomationNowResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::RunNow { target, answer }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::RunNow { target, answer })
+            .await
     }
 
     async fn list_automation_runs(
@@ -2917,22 +2971,12 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let automations = self.automations.clone();
-        let response = blocking(
-            move || -> Result<api::ListAutomationRunsResponse, DaemonError> {
-                let reply = crate::automations::ask(&automations, |answer| {
-                    crate::automations::Command::ListRuns {
-                        target,
-                        limit,
-                        answer,
-                    }
-                })
-                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
-                reply.map_err(automation_daemon_error)
-            },
-        )
-        .await??;
-        Ok(Response::new(response))
+        self.ask_automations(move |answer| crate::automations::Command::ListRuns {
+            target,
+            limit,
+            answer,
+        })
+        .await
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -3482,9 +3526,6 @@ impl Daemon for Host {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
-        use api::start_flow_request::{Entry, held_start};
-        use lune_domain::flows::{HoldReason, StartLandHold};
-        use lune_protocol::github::PullPage;
         let StartFlowRequest {
             on,
             worktree,
@@ -3512,62 +3553,11 @@ impl Daemon for Host {
             }
         };
         let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
-        let (prompt, effort, parsed_hold) = match &entry {
-            Some(Entry::ImplementPrompt(prompt)) => (Some(prompt.as_str()), None, None),
-            Some(Entry::PullRequest(())) => (None, None, None),
-            Some(Entry::ImplementWithEffort(implementation)) => (
-                Some(implementation.prompt.as_str()),
-                Some(implementation.effort.as_str()),
-                None,
-            ),
-            Some(Entry::PullRequestWithEffort(level)) => (None, Some(level.as_str()), None),
-            Some(Entry::HeldStart(held)) => {
-                let start_hold = match &held.hold {
-                    Some(held_start::Hold::Manual(manual)) => {
-                        let reason = manual
-                            .reason
-                            .as_deref()
-                            .map(HoldReason::parse)
-                            .transpose()
-                            .map_err(|why| InvalidRequest::new(format!("hold: {why}")))?;
-                        StartLandHold::Manual(reason)
-                    }
-                    Some(held_start::Hold::AfterPrUrl(url)) => {
-                        let pr = PullPage::parse(url)
-                            .map_err(|why| InvalidRequest::new(format!("after_pr_url: {why}")))?;
-                        StartLandHold::AfterPr(pr)
-                    }
-                    Some(held_start::Hold::AfterPrNumber(number)) => {
-                        let number = std::num::NonZeroU32::new(*number).ok_or_else(|| {
-                            InvalidRequest::new("after_pr_number: pull request number must be > 0")
-                        })?;
-                        StartLandHold::AfterPrNumber(number)
-                    }
-                    Some(held_start::Hold::AfterWorktree(raw)) => {
-                        let after_wt = layouts::id("after_worktree", *raw)
-                            .map(WorktreeId::new)
-                            .map_err(InvalidRequest::new)?;
-                        StartLandHold::AfterWorktree(after_wt)
-                    }
-                    None => {
-                        return Err(
-                            InvalidRequest::new("held_start: specify how to hold land").into()
-                        );
-                    }
-                };
-                (
-                    held.implement_prompt.as_deref(),
-                    held.effort.as_deref(),
-                    Some(start_hold),
-                )
-            }
-            None => {
-                return Err(InvalidRequest::new(
-                    "entry: say whether the flow implements a prompt or starts from the pull request",
-                )
-                .into());
-            }
-        };
+        let flow_terms::AskedStart {
+            prompt,
+            effort,
+            terms: asked_terms,
+        } = flow_terms::asked_start(entry.as_ref())?;
         let parsed_effort = effort
             .map(str::parse::<lune_domain::flows::Effort>)
             .transpose()
@@ -3616,14 +3606,14 @@ impl Daemon for Host {
                     return Err(PreconditionFailed::new(why).into());
                 }
             };
-            let own_pr = match parsed_entry {
-                FlowEntry::PullRequest => OwnPr::Read,
-                FlowEntry::Implement { .. } => OwnPr::NotOpened,
-            };
-            let land_hold = parsed_hold
-                .map(|hold| resolve_land_hold(&layouts, &flows, worktree_id, &folder, own_pr, hold))
-                .transpose()?
-                .flatten();
+            let terms = flow_terms::Resolver {
+                layouts: &layouts,
+                flows: &flows,
+                worktree: worktree_id,
+                folder: &folder,
+                own_pr: flow_terms::OwnPr::of_entry(&parsed_entry),
+            }
+            .terms(asked_terms)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -3633,7 +3623,7 @@ impl Daemon for Host {
                 entry: parsed_entry,
                 review_skills: parsed_review_skills,
                 effort: parsed_effort,
-                land_hold,
+                terms,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -3898,42 +3888,11 @@ impl Daemon for Host {
         &self,
         request: Request<SetFlowHoldRequest>,
     ) -> Result<Response<SetFlowHoldResponse>, Status> {
-        use lune_domain::flows::{HoldReason, StartLandHold};
-        use lune_protocol::github::PullPage;
         let SetFlowHoldRequest { on, worktree, hold } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
-        let parsed_hold = match hold.as_ref() {
-            Some(api::set_flow_hold_request::Hold::Clear(())) => None,
-            Some(api::set_flow_hold_request::Hold::Manual(manual)) => {
-                let reason = manual
-                    .reason
-                    .as_deref()
-                    .map(HoldReason::parse)
-                    .transpose()
-                    .map_err(InvalidRequest::new)?;
-                Some(StartLandHold::Manual(reason))
-            }
-            Some(api::set_flow_hold_request::Hold::AfterPrUrl(url)) => {
-                let pr = PullPage::parse(url).map_err(InvalidRequest::new)?;
-                Some(StartLandHold::AfterPr(pr))
-            }
-            Some(api::set_flow_hold_request::Hold::AfterPrNumber(raw)) => {
-                let number = std::num::NonZeroU32::new(*raw)
-                    .ok_or_else(|| InvalidRequest::new("pull request number must be positive"))?;
-                Some(StartLandHold::AfterPrNumber(number))
-            }
-            Some(api::set_flow_hold_request::Hold::AfterWorktree(raw)) => {
-                let after = layouts::id("worktree", *raw)
-                    .map(WorktreeId::new)
-                    .map_err(InvalidRequest::new)?;
-                Some(StartLandHold::AfterWorktree(after))
-            }
-            None => {
-                return Err(InvalidRequest::new("set flow hold request is missing hold").into());
-            }
-        };
+        let asked = flow_terms::asked_hold(hold.as_ref())?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .set_flow_hold(SetFlowHoldRequest {
@@ -3947,24 +3906,73 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let updated = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            let land_hold = parsed_hold
-                .map(|hold| {
-                    resolve_land_hold(&layouts, &flows, worktree_id, &folder, OwnPr::Read, hold)
-                })
-                .transpose()?
-                .flatten();
-            let result = flows::ask(&flows, |answer| flows::Command::SetHold {
+            let resolver = flow_terms::Resolver {
+                layouts: &layouts,
+                flows: &flows,
                 worktree: worktree_id,
-                folder,
-                hold: land_hold,
-                answer,
-            })?;
+                folder: &folder,
+                own_pr: flow_terms::OwnPr::Read,
+            };
+            let result = match asked {
+                flow_terms::AskedHold::Land(hold) => {
+                    let hold = resolver.land_hold(hold)?;
+                    flows::ask(&flows, |answer| flows::Command::SetHold {
+                        worktree: worktree_id,
+                        folder: folder.clone(),
+                        hold,
+                        answer,
+                    })?
+                }
+                flow_terms::AskedHold::Start(after) => {
+                    let gate = resolver.start_gate(after)?;
+                    flows::ask(&flows, |answer| flows::Command::SetStartAfter {
+                        worktree: worktree_id,
+                        folder: folder.clone(),
+                        gate,
+                        answer,
+                    })?
+                }
+            };
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
         Ok(Response::new(SetFlowHoldResponse {
             flow: Some(updated),
         }))
+    }
+
+    async fn move_flow(
+        &self,
+        request: Request<MoveFlowRequest>,
+    ) -> Result<Response<MoveFlowResponse>, Status> {
+        let MoveFlowRequest { on, worktree, to } = request.into_inner();
+        let worktree_id = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let asked = flow_terms::asked_move(to.as_ref())?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .move_flow(MoveFlowRequest {
+                    on: None,
+                    worktree,
+                    to,
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let moved = blocking(move || -> Result<_, DaemonError> {
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            let result = flows::ask(&flows, |answer| flows::Command::Move {
+                worktree: worktree_id,
+                folder,
+                to: asked,
+                answer,
+            })?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(MoveFlowResponse { flow: Some(moved) }))
     }
 
     async fn report_flow_step(
@@ -4738,143 +4746,6 @@ fn clone_target(
     target.map_err(|why| PreconditionFailed::new(why).into())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OwnPr {
-    Read,
-    NotOpened,
-}
-
-fn resolve_land_hold(
-    layouts: &SyncSender<layouts::Command>,
-    flows: &SyncSender<flows::Command>,
-    worktree_id: WorktreeId,
-    folder: &Rooted,
-    own_pr: OwnPr,
-    hold: lune_domain::flows::StartLandHold,
-) -> Result<Option<lune_domain::flows::LandHold>, DaemonError> {
-    use lune_domain::flows::{
-        FlowLabel, LandAfter, LandHold, NAME_BYTES_MAX, PrState, StartLandHold,
-    };
-    use lune_protocol::github::PullPage;
-    let reject_if_own_pr = |pr: &PullPage| -> Result<(), DaemonError> {
-        if own_pr == OwnPr::Read
-            && let Ok(flows::ops::PrPoll::Found(own)) = flows::ops::poll_pr_checked(
-                &folder.dir,
-                "flows::land_after",
-                Some(github::client().pr_cache_ttl()),
-            )
-            && own.url.same_repository(pr)
-            && own.url.number() == pr.number()
-        {
-            return Err(
-                PreconditionFailed::new("a flow cannot land after its own pull request").into(),
-            );
-        }
-        Ok(())
-    };
-    Ok(match hold {
-        StartLandHold::Manual(reason) => Some(LandHold::Manual { reason }),
-        StartLandHold::AfterPr(pr) => {
-            reject_if_own_pr(&pr)?;
-            Some(LandHold::After(LandAfter::PullRequest { pr }))
-        }
-        StartLandHold::AfterPrNumber(number) => {
-            let pr = github::pull_page_of_number(&folder.dir, number)
-                .map_err(PreconditionFailed::new)?;
-            reject_if_own_pr(&pr)?;
-            Some(LandHold::After(LandAfter::PullRequest { pr }))
-        }
-        StartLandHold::AfterWorktree(after_wt) => {
-            if after_wt == worktree_id {
-                return Err(PreconditionFailed::new("a flow cannot land after itself").into());
-            }
-            let after_folder = worktree_folder(layouts, after_wt)?;
-            let state = flows::ask(flows, |answer| flows::Command::LandAfterWorktree {
-                worktree: after_wt,
-                answer,
-            })?;
-            match state {
-                flows::LandAfterWorktreeState::Merged => None,
-                flows::LandAfterWorktreeState::ActiveNonLanding => {
-                    return Err(PreconditionFailed::new(format!(
-                        "worktree {} runs a flow that does not land",
-                        after_folder.dir
-                    ))
-                    .into());
-                }
-                flows::LandAfterWorktreeState::ActiveLanding => {
-                    let raw_name = after_folder
-                        .dir
-                        .as_path()
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or_else(|| after_folder.dir.as_str())
-                        .trim();
-                    let cleaned: String = raw_name.chars().filter(|c| !c.is_control()).collect();
-                    let end = cleaned.floor_char_boundary(cleaned.len().min(NAME_BYTES_MAX));
-                    let label_text = cleaned[..end].trim();
-                    let label = FlowLabel::parse(
-                        "worktree",
-                        if label_text.is_empty() {
-                            "worktree"
-                        } else {
-                            label_text
-                        },
-                    )
-                    .map_err(PreconditionFailed::new)?;
-                    Some(LandHold::After(LandAfter::Worktree {
-                        worktree: after_wt,
-                        label,
-                    }))
-                }
-                flows::LandAfterWorktreeState::NoActiveFlow => {
-                    match flows::ops::poll_pr_checked(&after_folder.dir, "flows::land_after", None)
-                    {
-                        Ok(flows::ops::PrPoll::Found(pr)) => match pr.state {
-                            PrState::Merged => None,
-                            PrState::Closed => {
-                                return Err(PreconditionFailed::new(format!(
-                                    "{} is already closed without merging",
-                                    pr.url.url()
-                                ))
-                                .into());
-                            }
-                            PrState::Open | PrState::Draft => {
-                                reject_if_own_pr(&pr.url)?;
-                                Some(LandHold::After(LandAfter::PullRequest { pr: pr.url }))
-                            }
-                        },
-                        Ok(flows::ops::PrPoll::NoPullRequest | flows::ops::PrPoll::Detached) => {
-                            return Err(PreconditionFailed::new(format!(
-                                "worktree {} has no active flow or pull request to land after",
-                                after_folder.dir
-                            ))
-                            .into());
-                        }
-                        Ok(
-                            flows::ops::PrPoll::Moved
-                            | flows::ops::PrPoll::UnreadableSelector { .. },
-                        ) => {
-                            return Err(PreconditionFailed::new(format!(
-                                "cannot read pull request for worktree {}",
-                                after_folder.dir
-                            ))
-                            .into());
-                        }
-                        Err(why) => {
-                            return Err(PreconditionFailed::new(format!(
-                                "cannot check pull request on {}: {why}",
-                                after_folder.dir
-                            ))
-                            .into());
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
-
 fn worktree_folder(
     layouts: &SyncSender<layouts::Command>,
     worktree: WorktreeId,
@@ -4963,7 +4834,7 @@ impl Host {
     async fn indexed(
         &self,
         read: impl FnOnce(
-            &mut sessions::SessionIndex,
+            &sessions::SessionIndex,
             &transcripts::Folders,
             &sessions::ProjectContext,
         ) -> sessions::SessionsPage
@@ -4973,11 +4844,7 @@ impl Host {
         let context = self.session_context().await?;
         let folders = self.folders.clone();
         let index = Arc::clone(&self.sessions);
-        let page = blocking(move || {
-            let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
-            read(&mut index, &folders, &context)
-        })
-        .await?;
+        let page = blocking(move || read(&index, &folders, &context)).await?;
         Ok(page)
     }
 
@@ -5279,6 +5146,24 @@ impl Host {
     ) -> Result<T, CoreError> {
         let answered = self.send_question(question)?;
         answered.await.map_err(|_| CoreError::Stopped)
+    }
+
+    async fn ask_automations<T: Send + 'static>(
+        &self,
+        question: impl FnOnce(
+            oneshot::Sender<Result<T, crate::automations::AutomationError>>,
+        ) -> crate::automations::Command
+        + Send
+        + 'static,
+    ) -> Result<Response<T>, Status> {
+        let automations = self.automations.clone();
+        let response = blocking(move || -> Result<T, DaemonError> {
+            let reply = crate::automations::ask(&automations, question)
+                .ok_or_else(|| PreconditionFailed::new("automations actor stopped"))?;
+            reply.map_err(automation_daemon_error)
+        })
+        .await??;
+        Ok(Response::new(response))
     }
 
     async fn trust_ask(&self, target: Option<crate::asks::AskTrustTarget>) {
@@ -5631,43 +5516,46 @@ mod tests {
         );
     }
 
+    fn host_with(
+        core: mpsc::SyncSender<super::Command>,
+        automations: mpsc::SyncSender<crate::automations::Command>,
+    ) -> Host {
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let (flows, _flows_rx) = mpsc::sync_channel(1);
+        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
+        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
+        let bridges = Arc::default();
+        let forwards = Arc::new(crate::forwards::Forwards::new(
+            Arc::clone(&bridges),
+            core.clone(),
+            Arc::default(),
+        ));
+        Host {
+            started: SystemTime::now(),
+            machine: None,
+            folders: crate::transcripts::Folders::default(),
+            core,
+            watchers: Arc::default(),
+            bridges,
+            layouts,
+            flows,
+            review_watch,
+            orchestrators,
+            automations,
+            talk: crate::talk::TalkHandle::disconnected(),
+            listings: Arc::default(),
+            git_refresher: crate::git::Refresher::disconnected(),
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            hardware: Arc::default(),
+            cloning: Arc::default(),
+            ack_posts: Arc::default(),
+            forwards,
+            sessions: Arc::default(),
+        }
+    }
+
     #[test]
     fn a_watch_timeout_answers_unchanged_only_after_the_core_parked_it() {
-        let host_with = |core: std::sync::mpsc::SyncSender<super::Command>| {
-            let (layouts, _laid) = mpsc::sync_channel(1);
-            let (flows, _flows) = mpsc::sync_channel(1);
-            let (review_watch, _review_watch) = mpsc::sync_channel(1);
-            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
-            let git_refresher = crate::git::Refresher::disconnected();
-            let bridges = Arc::default();
-            let forwards = Arc::new(crate::forwards::Forwards::new(
-                Arc::clone(&bridges),
-                core.clone(),
-                Arc::default(),
-            ));
-            Host {
-                started: SystemTime::now(),
-                machine: None,
-                folders: crate::transcripts::Folders::default(),
-                core,
-                watchers: Arc::default(),
-                bridges,
-                layouts,
-                flows,
-                review_watch,
-                orchestrators,
-                automations: mpsc::sync_channel(1).0,
-                talk: crate::talk::TalkHandle::disconnected(),
-                listings: Arc::default(),
-                git_refresher,
-                ask_sessions: Arc::new(SessionModes::in_memory()),
-                hardware: Arc::default(),
-                cloning: Arc::default(),
-                ack_posts: Arc::default(),
-                forwards,
-                sessions: Arc::default(),
-            }
-        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5681,6 +5569,7 @@ mod tests {
                     projects: wake(),
                 })
                 .unwrap(),
+                mpsc::sync_channel(1).0,
             );
             let first = host
                 .watch_changes(Request::new(WatchChangesRequest {
@@ -5735,7 +5624,7 @@ mod tests {
             assert_eq!(unspecified_standing.code(), Code::InvalidArgument);
 
             let (wedged_tx, _wedged_rx) = mpsc::sync_channel(3);
-            let wedged = host_with(wedged_tx);
+            let wedged = host_with(wedged_tx, mpsc::sync_channel(1).0);
             let asked = Version { pid: 1, seq: 0 };
             let asked_local = LocalVersion { pid: 1, seq: 0 };
 
@@ -5790,6 +5679,17 @@ mod tests {
                     && retired_file_issue.message().contains("CreateIssue"),
                 "unexpected message: {}",
                 retired_file_issue.message()
+            );
+
+            let retired_add = host
+                .add_overnight_queue(Request::new(api::AddOvernightQueueRequest {}))
+                .await
+                .unwrap_err();
+            assert_eq!(retired_add.code(), Code::Unimplemented);
+            assert!(
+                retired_add.message().contains("lune talk queue add"),
+                "unexpected message: {}",
+                retired_add.message()
             );
         });
     }
@@ -5988,7 +5888,10 @@ mod tests {
     #[test]
     fn older_daemons_see_no_start_entry_when_they_cannot_honor_the_effort() {
         use lune_domain::agent::FlowHarness;
-        use lune_domain::flows::{FlowMode, ShipReviewSkills, start_request};
+        use lune_domain::flows::{
+            AskedDependency, AskedTerms, FlowMode, HoldReason, ShipReviewSkills, StartLandHold,
+            start_request,
+        };
         use lune_domain::projects::WorktreeId;
         use prost::Message as _;
 
@@ -6010,7 +5913,7 @@ mod tests {
                     prompt.clone(),
                     &ShipReviewSkills::Default,
                     effort,
-                    None,
+                    &AskedTerms::default(),
                 );
                 let bytes = request.encode_to_vec();
                 assert_eq!(
@@ -6025,19 +5928,37 @@ mod tests {
                     assert_eq!(legacy.pull_request.is_some(), prompt.is_none());
                 }
             }
-            for hold in [
-                lune_domain::flows::StartLandHold::Manual(None),
-                lune_domain::flows::StartLandHold::Manual(Some(
-                    lune_domain::flows::HoldReason::parse("waiting for deploy").unwrap(),
-                )),
-                lune_domain::flows::StartLandHold::AfterPr(
-                    lune_protocol::github::PullPage::parse("https://github.com/acme/repo/pull/7")
-                        .unwrap(),
-                ),
-                lune_domain::flows::StartLandHold::AfterPrNumber(
-                    std::num::NonZeroU32::new(7).unwrap(),
-                ),
-                lune_domain::flows::StartLandHold::AfterWorktree(WorktreeId::of(2).unwrap()),
+            let on_pull = AskedDependency::Pr(
+                lune_protocol::github::PullPage::parse("https://github.com/acme/repo/pull/7")
+                    .unwrap(),
+            );
+            let on_number = AskedDependency::PrNumber(std::num::NonZeroU32::new(7).unwrap());
+            let on_worktree = AskedDependency::Worktree(WorktreeId::of(2).unwrap());
+            let held = |hold: StartLandHold| AskedTerms {
+                land_hold: Some(hold),
+                ..AskedTerms::default()
+            };
+            let reason = HoldReason::parse("waiting for deploy").unwrap();
+            for terms in [
+                held(StartLandHold::Manual(None)),
+                held(StartLandHold::Manual(Some(reason.clone()))),
+                held(StartLandHold::After(on_pull.clone())),
+                held(StartLandHold::After(on_number.clone())),
+                held(StartLandHold::After(on_worktree.clone())),
+                AskedTerms {
+                    first: true,
+                    ..AskedTerms::default()
+                },
+                AskedTerms {
+                    land_hold: Some(StartLandHold::Manual(Some(reason))),
+                    start_after: Some(on_number),
+                    first: false,
+                },
+                AskedTerms {
+                    land_hold: Some(StartLandHold::After(on_pull)),
+                    start_after: Some(on_worktree),
+                    first: true,
+                },
             ] {
                 let held = start_request(
                     WorktreeId::of(1).unwrap(),
@@ -6047,7 +5968,7 @@ mod tests {
                     prompt.clone(),
                     &ShipReviewSkills::Default,
                     Some("high".parse().unwrap()),
-                    Some(&hold),
+                    &terms,
                 );
                 let bytes = held.encode_to_vec();
                 assert_eq!(
@@ -6057,8 +5978,12 @@ mod tests {
                 assert_eq!(
                     LegacyStart::decode(bytes.as_slice()).unwrap(),
                     LegacyStart::default(),
-                    "older daemon must refuse held starts instead of landing without holding"
+                    "an older daemon refuses a start whose terms it cannot keep"
                 );
+                let asked = super::flow_terms::asked_start(held.entry.as_ref()).unwrap();
+                assert_eq!(asked.terms, terms);
+                assert_eq!(asked.prompt, prompt.as_deref());
+                assert_eq!(asked.effort, Some("high"));
             }
         }
     }
@@ -6072,41 +5997,8 @@ mod tests {
             self, AnswerRequest, CloneRepositoryRequest, ControlFlowRequest, ListFlowsRequest,
             MakeWorktreeRequest, On, PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
         };
-        use crate::asks::SessionModes;
 
-        let (core, _core_rx) = mpsc::sync_channel(1);
-        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
-        let (flows, _flows_rx) = mpsc::sync_channel(1);
-        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
-        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
-        let bridges = Arc::default();
-        let forwards = Arc::new(crate::forwards::Forwards::new(
-            Arc::clone(&bridges),
-            core.clone(),
-            Arc::default(),
-        ));
-        let host = Host {
-            started: SystemTime::now(),
-            machine: None,
-            folders: crate::transcripts::Folders::default(),
-            core,
-            watchers: Arc::default(),
-            bridges,
-            layouts,
-            flows,
-            review_watch,
-            orchestrators,
-            automations: mpsc::sync_channel(1).0,
-            talk: crate::talk::TalkHandle::disconnected(),
-            listings: Arc::default(),
-            git_refresher: crate::git::Refresher::disconnected(),
-            ask_sessions: Arc::new(SessionModes::in_memory()),
-            hardware: Arc::default(),
-            cloning: Arc::default(),
-            ack_posts: Arc::default(),
-            forwards,
-            sessions: Arc::default(),
-        };
+        let host = host_with(mpsc::sync_channel(1).0, mpsc::sync_channel(1).0);
         let far = || {
             Some(On {
                 destination: "far".to_owned(),
@@ -6250,5 +6142,177 @@ mod tests {
 
         drop(guard);
         assert!(PostingAckGuard::try_acquire(&active, key).is_ok());
+    }
+
+    #[test]
+    fn ask_automations_returns_actor_reply() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let responder = std::thread::spawn(move || {
+            let command = rx.recv().unwrap();
+            match command {
+                crate::automations::Command::List { answer } => {
+                    let _ = answer.send(Ok(api::ListAutomationsResponse { jobs: Vec::new() }));
+                }
+                _ => panic!("expected List command"),
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let response = runtime
+            .block_on(host.ask_automations(|answer| crate::automations::Command::List { answer }))
+            .unwrap();
+        assert_eq!(
+            response.into_inner(),
+            api::ListAutomationsResponse { jobs: Vec::new() }
+        );
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn ask_automations_reports_stopped_actor_as_failed_precondition() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let status = runtime
+            .block_on(host.ask_automations(|answer| crate::automations::Command::List { answer }))
+            .unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), "automations actor stopped");
+    }
+
+    #[test]
+    fn ask_automations_maps_domain_errors_to_tonic_statuses() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let responder = std::thread::spawn(move || {
+            match rx.recv().unwrap() {
+                crate::automations::Command::Remove { target, answer } => {
+                    assert_eq!(target, "bad");
+                    let _ = answer.send(Err(crate::automations::AutomationError::Invalid(
+                        "invalid target".to_owned(),
+                    )));
+                }
+                _ => panic!("expected Remove command"),
+            }
+            match rx.recv().unwrap() {
+                crate::automations::Command::RunNow { target, answer } => {
+                    assert_eq!(target, "missing");
+                    let _ = answer.send(Err(crate::automations::AutomationError::Precondition(
+                        "automation not found".to_owned(),
+                    )));
+                }
+                _ => panic!("expected RunNow command"),
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let invalid = host
+                .ask_automations(|answer| crate::automations::Command::Remove {
+                    target: "bad".to_owned(),
+                    answer,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(invalid.code(), Code::InvalidArgument);
+            assert_eq!(invalid.message(), "invalid target");
+
+            let precondition = host
+                .ask_automations(|answer| crate::automations::Command::RunNow {
+                    target: "missing".to_owned(),
+                    answer,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(precondition.code(), Code::FailedPrecondition);
+            assert_eq!(precondition.message(), "automation not found");
+        });
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn git_stage_and_git_commit_return_before_delayed_watcher_finishes() {
+        use std::fs;
+        use std::time::Duration;
+
+        use lune_domain::projects::Dir;
+        use tokio_stream::StreamExt as _;
+
+        use crate::source_control::{self, StageChange, StageTarget};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fs::canonicalize(temp.path()).unwrap();
+        let run_git = |command: &'static str, flags: &[&'static str], names: &[&str]| {
+            let mut cmd = crate::git::Git::at(&repo, command);
+            cmd.args(flags.iter().copied());
+            let ran = if names.is_empty() {
+                cmd.run(Duration::from_secs(10))
+            } else {
+                cmd.named(names.iter().copied())
+                    .run(Duration::from_secs(10))
+            }
+            .expect("git runs");
+            ran.answer()
+                .unwrap_or_else(|why| panic!("git {command} {flags:?} {names:?} failed: {why}"));
+        };
+        run_git("init", &["-q", "-b", "main"], &[]);
+        run_git("config", &["user.name"], &["Lune"]);
+        run_git("config", &["user.email"], &["lune@example.com"]);
+        fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        run_git("add", &[], &["seed.txt"]);
+        run_git("commit", &["-q", "-m", "init"], &[]);
+
+        let core = core::start(Wakes {
+            git: mpsc::sync_channel(1).0,
+            github: mpsc::sync_channel(1).0,
+            projects: mpsc::sync_channel(1).0,
+        })
+        .unwrap();
+        let (git_refresher, pending) = crate::git::Refresher::stalled();
+        let host = Host {
+            git_refresher,
+            ..host_with(core, mpsc::sync_channel(1).0)
+        };
+
+        let dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            fs::write(repo.join("fast.txt"), "one\n").unwrap();
+            let staged = host
+                .git_stage(Request::new(source_control::stage_request(
+                    None,
+                    &dir,
+                    StageTarget::All,
+                    StageChange::Stage,
+                )))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(staged.files.len(), 1);
+            assert_eq!(pending.recv_nudge(), dir);
+
+            let mut commit_stream = host
+                .git_commit(Request::new(source_control::commit_request(
+                    None,
+                    &dir,
+                    "nudge commit".to_owned(),
+                    false,
+                )))
+                .await
+                .unwrap()
+                .into_inner();
+            let committed = commit_stream.next().await.unwrap().unwrap();
+            assert_ne!(committed.oid, "");
+            assert_eq!(pending.recv_nudge(), dir);
+        });
     }
 }

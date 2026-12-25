@@ -181,6 +181,43 @@ struct OfflineRecoveryTests {
         #expect(!OfflineHostBanner(away: unreached, switchAction: switchAction) { _ in }.showsRetry)
     }
 
+    @Test func offlineHostBannerSuppressesEmbeddedReachWordsRetryForDirectHosts() {
+        let directUnreached = AwayMachine(name: "mac", via: "mac", status: offlineAway)
+        let directReaching = AwayMachine(name: "mac", via: "mac", status: .reaching)
+        let switchAction = HostSwitchAction(target: "linux") {}
+
+        let retryOnly = OfflineHostBanner(away: directUnreached, switchAction: nil) { _ in }
+        #expect(retryOnly.showsRetry)
+        #expect(!retryOnly.reachWords.showsInlineRetry(directReach: offline))
+
+        let switchOnly = OfflineHostBanner(
+            away: directUnreached, switchAction: switchAction
+        ) { _ in }
+        #expect(!switchOnly.showsRetry)
+        #expect(!switchOnly.reachWords.showsInlineRetry(directReach: offline))
+
+        let reaching = OfflineHostBanner(away: directReaching, switchAction: nil) { _ in }
+        #expect(!reaching.showsRetry)
+        #expect(!reaching.reachWords.showsInlineRetry(directReach: .reaching))
+    }
+
+    @Test func reachWordsInlineRetryDefaultsToDirectUnreachedHostsOnly() {
+        let defaultWords = ReachWords(reached: offline, via: "mac")
+        #expect(defaultWords.showsInlineRetry(directReach: offline))
+        #expect(!defaultWords.showsInlineRetry(directReach: .reached))
+        #expect(!defaultWords.showsInlineRetry(directReach: .reaching))
+        #expect(!defaultWords.showsInlineRetry(directReach: nil))
+
+        let suppressed = ReachWords(reached: offline, via: "mac", showsRetry: false)
+        #expect(!suppressed.showsInlineRetry(directReach: offline))
+
+        let reaching = ReachWords(reached: .reaching, via: "mac")
+        #expect(!reaching.showsInlineRetry(directReach: offline))
+
+        let reached = ReachWords(reached: .reached, via: "mac")
+        #expect(!reached.showsInlineRetry(directReach: offline))
+    }
+
     @Test func machineReachPickerTitleAndSymbolMatchReachabilityStates() {
         let online = reach("mac", reached: .reached)
         #expect(online.pickerTitle == "mac · Online")
@@ -193,5 +230,41 @@ struct OfflineRecoveryTests {
         let unreached = reach("box", reached: offline)
         #expect(unreached.pickerTitle == "box · Offline")
         #expect(unreached.reached.pickerSymbol == "wifi.exclamationmark")
+    }
+
+    @Test func anIdleComposerOnlyDraftsUntilItsMachineIsReached() {
+        for away in [reach("mac", reached: .reaching), reach("mac", reached: offline), nil] {
+            #expect(ComposerAccess(busy: false, reach: away) == .draftOnly)
+        }
+        #expect(ComposerAccess(busy: false, reach: reach("mac")) == .full)
+    }
+
+    @Test func aBusyComposerIsLockedWhateverItsMachineReach() {
+        let reaches = [
+            reach("mac"), reach("mac", reached: .reaching), reach("mac", reached: offline), nil,
+        ]
+        for reach in reaches {
+            #expect(ComposerAccess(busy: true, reach: reach) == .locked)
+        }
+    }
+
+    @Test func draftingKeepsDictationButNotSending() {
+        #expect(ComposerAccess.full.canSend && ComposerAccess.full.canDictate)
+        #expect(!ComposerAccess.draftOnly.canSend && ComposerAccess.draftOnly.canDictate)
+        #expect(!ComposerAccess.locked.canSend && !ComposerAccess.locked.canDictate)
+    }
+
+    @Test func aChatDoesNotSendToAMachineThatIsNotReached() async throws {
+        let away = emptyMachine("mac", reached: offline)
+        try await withLuned(watching: "mac", machines: [away]) { luned in
+            let thread = ChatThread(machine: "mac", harness: .claudeCode)
+            thread.outbox.typed = "ship the fix"
+
+            thread.send(using: luned, announcements: AnnouncementBus(deliver: { _ in }))
+
+            #expect(!thread.busy)
+            #expect(thread.outbox.typed == "ship the fix")
+            #expect(thread.outbox.outgoing == .typing)
+        }
     }
 }

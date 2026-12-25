@@ -58,10 +58,8 @@ struct AskView: View {
                     TalkHostMenu(machines: machines, current: current) { selectedHost = $0 }
                 }
             }
-            if !place.isTalk || opening != nil || onDismissSheet != nil {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { requestDismiss() }
-                }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { requestDismiss() }
             }
         }
         .interactiveDismissDisabled(busy)
@@ -77,7 +75,7 @@ struct AskView: View {
                 outbox: outbox,
                 dictation: dictation,
                 prompt: conversation?.resumes() == true ? "Answer" : "Ask",
-                enabled: !busy,
+                access: access,
                 typing: $typing,
                 send: send,
                 toggleDictation: toggleDictation,
@@ -139,9 +137,7 @@ extension AskView {
         return machines.first { $0.name == name }
     }
 
-    private var activeMachineIsReached: Bool {
-        activeMachineReach?.isReached ?? false
-    }
+    private var activeMachineIsReached: Bool { activeMachineReach?.isReached ?? false }
 
     private var talkSwitchAction: HostSwitchAction? {
         guard place.isTalk, let name = activeMachine,
@@ -151,6 +147,10 @@ extension AskView {
     }
 
     private var busy: Bool { asking != nil || resending || outbox.locked }
+
+    private var access: ComposerAccess {
+        ComposerAccess(busy: busy, reach: activeMachineReach)
+    }
 
     private var showEmptyHint: Bool { turns.isEmpty && (!place.isTalk || briefStatus.isEmpty) }
 
@@ -213,14 +213,11 @@ extension AskView {
     }
 
     private func requestDismiss() {
-        if busy {
-            confirmation = DestructiveConfirmation.cancelActiveTurn {
-                listener.cancelAll()
-                performDismiss()
-            }
-        } else {
-            performDismiss()
-        }
+        confirmation = DestructiveConfirmation.closingTurn(
+            busy: busy,
+            cancel: { listener.cancelAll() },
+            dismiss: { performDismiss() }
+        )
     }
 
     private func performDismiss() {
@@ -240,7 +237,7 @@ extension AskView {
     }
 
     private func retrying(_ turn: AskTurn) -> (() -> Void)? {
-        busy ? nil : { retry(turn) }
+        access.canSend ? { retry(turn) } : nil
     }
 
     private func editing(_ turn: AskTurn) -> (() -> Void)? {
@@ -251,11 +248,7 @@ extension AskView {
         guard !busy else { return }
         dictation.stop()
         dictation.clearNotice()
-        if outbox.loadDraft(words) {
-            typing = true
-        } else {
-            pendingEdit = words
-        }
+        if outbox.loadDraft(words) { typing = true } else { pendingEdit = words }
     }
 
     private func loadBrief(_ request: BriefRequest = .fetch) async {
@@ -313,7 +306,7 @@ extension AskView {
     }
 
     private func send() {
-        guard !busy, listener.sending == nil else { return }
+        guard access.canSend, listener.sending == nil else { return }
         dictation.stop()
         dictation.clearNotice()
         let keyboard = GCKeyboard.coalesced != nil
@@ -340,7 +333,8 @@ extension AskView {
     }
 
     private func retry(_ turn: AskTurn) {
-        guard !busy, listener.sending == nil, let index = turns.restart(turn) else { return }
+        guard access.canSend, listener.sending == nil, let index = turns.restart(turn)
+        else { return }
         dictation.stop()
         dictation.clearNotice()
         if GCKeyboard.coalesced == nil { typing = false }

@@ -223,11 +223,30 @@ struct TalkHostMenu: View {
     }
 }
 
+enum ComposerAccess: Equatable {
+    case locked
+    case draftOnly
+    case full
+
+    init(busy: Bool, reach: MachineReach?) {
+        if busy {
+            self = .locked
+        } else if let reach, reach.isReached {
+            self = .full
+        } else {
+            self = .draftOnly
+        }
+    }
+
+    var canSend: Bool { self == .full }
+    var canDictate: Bool { self != .locked }
+}
+
 struct AskComposer: View {
     @Bindable var outbox: Outbox
     let dictation: VoiceDictation
     let prompt: String
-    let enabled: Bool
+    let access: ComposerAccess
     let typing: FocusState<Bool>.Binding
     let send: () -> Void
     let toggleDictation: () -> Void
@@ -235,7 +254,7 @@ struct AskComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            OutboxNote(outbox: outbox, enabled: enabled, retry: send)
+            OutboxNote(outbox: outbox, enabled: access.canSend, retry: send)
             DictationStatus(dictation: dictation)
             HStack(alignment: .bottom, spacing: 8) {
                 if typing.wrappedValue {
@@ -261,7 +280,11 @@ struct AskComposer: View {
                 .padding(.vertical, 10)
                 .typed(into: outbox)
                 DictationButton(
-                    dictation: dictation, outbox: outbox, enabled: enabled, start: toggleDictation)
+                    dictation: dictation,
+                    outbox: outbox,
+                    enabled: access.canDictate,
+                    start: toggleDictation
+                )
                 if let stop {
                     Button(action: stop) {
                         Label("Stop", systemImage: "stop.circle.fill")
@@ -273,7 +296,7 @@ struct AskComposer: View {
                 } else {
                     SendButton(
                         title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                        enabled: enabled, touchTarget: true, action: send
+                        enabled: access.canSend, touchTarget: true, action: send
                     )
                     .labelStyle(.iconOnly)
                     .font(.title)

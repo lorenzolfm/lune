@@ -55,7 +55,7 @@ enum InboxTerminalDestination: Hashable {
             return .session(terminal)
         }
         if let terminal = agent.terminal {
-            return .terminal(TerminalPlace(terminal: terminal, title: agent.name))
+            return .terminal(TerminalPlace(terminal: terminal, title: agent.headline))
         }
         return nil
     }
@@ -94,14 +94,19 @@ struct NeedRow: View {
                 resolve()
             }
             .tint(Palette.fillAccent)
-            .disabled(resolution != .open)
+            .disabled(!canResolve)
         }
         .contextMenu {
             Button("Mark done", systemImage: "checkmark.circle") {
                 resolve()
             }
-            .disabled(resolution != .open)
+            .disabled(!canResolve)
         }
+    }
+
+    private var canResolve: Bool {
+        MachineReachability.canMutate(
+            reached: luned.isMachineReached(need.machine), busy: resolution != .open)
     }
 
     private var title: String {
@@ -141,10 +146,11 @@ struct NeedRow: View {
             Button(action: resolve) {
                 Label("Mark done", systemImage: "checkmark.circle")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Palette.accent)
+                    .foregroundStyle(canResolve ? Palette.accent : Palette.mute)
                     .touchTarget()
             }
             .buttonStyle(.borderless)
+            .disabled(!canResolve)
             .accessibilityLabel("Mark done: \(need.what)")
         case .marking:
             InlineBusyLabel("Marking done…", announces: false)
@@ -157,6 +163,11 @@ struct NeedRow: View {
 
     private func resolve() {
         guard resolution == .open else { return }
+        if let blocked = luned.blockedReason(on: need.machine) {
+            failed = ActionFailure("Couldn’t mark done", detail: blocked)
+            sensory.fire(.error)
+            return
+        }
         resolution = .marking
         let pending = announcements.post(
             Spoken.markingNeedDone, settles: AnnouncementBus.busySettle)
@@ -250,7 +261,7 @@ struct AgentRow: View {
         VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
                 Label(
-                    agent.name,
+                    agent.headline,
                     systemImage: agent.waits
                         ? "bubble.left.and.exclamationmark.bubble.right" : "bubble.left"
                 )

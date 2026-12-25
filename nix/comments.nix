@@ -34,6 +34,7 @@ let
     "*.png"
     "*.svg"
     "*.webp"
+    "*.woff2"
   ];
   suppression = "ast-grep" + "-ignore";
   runBlock = {

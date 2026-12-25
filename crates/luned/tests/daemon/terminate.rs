@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use lune_waits::eventually;
 use luned::api::projects::Held;
 use luned::mux::own::api::terminal::Program;
+use luned::program;
 use rustix::process::{Pid, test_kill_process};
 
 use crate::host::{Host, LUNE, LUNED, Running, Vars, answered, start};
@@ -12,6 +13,7 @@ use crate::own::Owned;
 use crate::projects::{kept, project, worktree};
 use crate::remote::{FakeSsh, hosts};
 
+#[derive(Debug)]
 struct Said {
     code: Option<i32>,
     lines: Vec<String>,
@@ -81,7 +83,7 @@ fn lune_terminate_ends_luned_the_mux_its_terminals_and_lunes_and_forgets_the_pro
     let mut untouched = start(elsewhere.vars()).unwrap();
 
     let planned = terminate(owned.host.vars(), None);
-    assert_eq!(planned.code, Some(3), "{}", planned.stderr);
+    assert_eq!(planned.code, Some(3), "{planned:?}");
     let says = "ends 1 lune command, luned and lune-mux; forgets 1 project and 1 worktree";
     assert_eq!(
         planned
@@ -95,7 +97,7 @@ fn lune_terminate_ends_luned_the_mux_its_terminals_and_lunes_and_forgets_the_pro
     assert!(kept(&owned.host).exists());
 
     let ended = terminate(owned.host.vars(), Some(&plan_in(&planned)));
-    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(ended.code, Some(0), "{ended:?}");
     let says = "ended 1 lune command, luned and lune-mux; forgot 1 project and 1 worktree";
     assert_eq!(
         ended
@@ -119,7 +121,7 @@ fn lune_terminate_ends_luned_the_mux_its_terminals_and_lunes_and_forgets_the_pro
     );
 
     let again = terminate(owned.host.vars(), None);
-    assert_eq!(again.code, Some(3), "{}", again.stderr);
+    assert_eq!(again.code, Some(3), "{again:?}");
     let says = "nothing of lune runs; keeps no project to forget";
     assert_eq!(
         again
@@ -153,7 +155,7 @@ fn lune_terminate_ends_the_luned_that_keeps_the_projects_and_its_mux_from_anothe
     };
 
     let planned = terminate(there, None);
-    assert_eq!(planned.code, Some(3), "{}", planned.stderr);
+    assert_eq!(planned.code, Some(3), "{planned:?}");
     let says = "ends luned and lune-mux; forgets 1 project and 1 worktree";
     assert_eq!(
         planned
@@ -165,7 +167,7 @@ fn lune_terminate_ends_the_luned_that_keeps_the_projects_and_its_mux_from_anothe
     );
 
     let ended = terminate(there, Some(&plan_in(&planned)));
-    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(ended.code, Some(0), "{ended:?}");
     let says = "ended luned and lune-mux; forgot 1 project and 1 worktree";
     assert_eq!(
         ended
@@ -193,7 +195,7 @@ fn lune_terminate_ends_lune_on_each_machine_ssh_reaches_and_skips_the_others() {
     project(&far, &notes, None);
 
     let planned = terminate(here_host.vars(), None);
-    assert_eq!(planned.code, Some(3), "{}", planned.stderr);
+    assert_eq!(planned.code, Some(3), "{planned:?}");
     let [local, far_line, gone_line] = &planned.lines[..] else {
         panic!("a line for each machine: {:?}", planned.lines);
     };
@@ -211,7 +213,7 @@ fn lune_terminate_ends_lune_on_each_machine_ssh_reaches_and_skips_the_others() {
     assert!(far_daemon.exit_status().is_none(), "a plan ends nothing");
 
     let ended = terminate(here_host.vars(), Some(&plan_in(&planned)));
-    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(ended.code, Some(0), "{ended:?}");
     let [local, far_line, gone_again] = &ended.lines[..] else {
         panic!("a line for each machine: {:?}", ended.lines);
     };
@@ -230,10 +232,7 @@ fn lune_terminate_ends_lune_on_each_machine_ssh_reaches_and_skips_the_others() {
 }
 
 fn named_bash(name: &str, at: &Path) -> std::path::PathBuf {
-    let found = Command::new("sh")
-        .args(["-c", "command -v bash"])
-        .output()
-        .unwrap();
+    let found = program::output(Command::new("sh").args(["-c", "command -v bash"])).unwrap();
     let bash = String::from_utf8(found.stdout).unwrap();
     let named = at.join(name);
     fs::copy(bash.trim(), &named).unwrap();
@@ -269,7 +268,7 @@ fn lune_terminate_forgets_again_what_a_luned_started_meanwhile_kept() {
     eventually("the writer is up", || up.exists().then_some(()));
 
     let planned = terminate(host.vars(), None);
-    assert_eq!(planned.code, Some(3), "{}", planned.stderr);
+    assert_eq!(planned.code, Some(3), "{planned:?}");
     let says = "ends luned and lune-mux; forgets 1 project and 1 worktree";
     assert_eq!(
         planned
@@ -281,7 +280,7 @@ fn lune_terminate_forgets_again_what_a_luned_started_meanwhile_kept() {
     );
 
     let ended = terminate(host.vars(), Some(&plan_in(&planned)));
-    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(ended.code, Some(0), "{ended:?}");
     let says = "ended 2 luneds and lune-mux; forgot 1 project and 1 worktree";
     assert_eq!(
         ended
@@ -308,7 +307,7 @@ fn lune_terminate_says_each_line_of_the_hosts_file_that_names_no_machine() {
     let host = Host::new();
     hosts(&host, "two words\n");
     let planned = terminate(host.vars(), None);
-    assert_eq!(planned.code, Some(3), "{}", planned.stderr);
+    assert_eq!(planned.code, Some(3), "{planned:?}");
     let [local, unread] = &planned.lines[..] else {
         panic!(
             "a line for this machine and one for the line: {:?}",
@@ -326,7 +325,7 @@ fn lune_terminate_says_each_line_of_the_hosts_file_that_names_no_machine() {
 
     hosts(&host, "three more words\n");
     let refused = terminate(host.vars(), Some(&plan_in(&planned)));
-    assert_eq!(refused.code, Some(3), "{}", refused.stderr);
+    assert_eq!(refused.code, Some(3), "{refused:?}");
     assert!(
         refused
             .stderr
@@ -336,7 +335,7 @@ fn lune_terminate_says_each_line_of_the_hosts_file_that_names_no_machine() {
     );
 
     let ended = terminate(host.vars(), Some(&plan_in(&refused)));
-    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(ended.code, Some(0), "{ended:?}");
     let [_, unread] = &ended.lines[..] else {
         panic!(
             "a line for this machine and one for the line: {:?}",
@@ -363,7 +362,7 @@ fn lune_terminate_skips_a_hosts_line_that_names_this_machine_and_runs_no_ssh_to_
     let skipped = [skipped(&named), skipped("localhost")];
 
     let planned = terminate(host.vars(), None);
-    assert_eq!(planned.code, Some(3), "{}", planned.stderr);
+    assert_eq!(planned.code, Some(3), "{planned:?}");
     assert_eq!(
         here(&planned.lines[0]),
         "nothing of lune runs; keeps no project to forget"
@@ -371,7 +370,7 @@ fn lune_terminate_skips_a_hosts_line_that_names_this_machine_and_runs_no_ssh_to_
     assert_eq!(planned.lines[1..], skipped, "{:?}", planned.lines);
 
     let ended = terminate(host.vars(), Some(&plan_in(&planned)));
-    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(ended.code, Some(0), "{ended:?}");
     assert_eq!(ended.lines[1..], skipped, "{:?}", ended.lines);
     for line in [named.as_str(), "localhost"] {
         assert_eq!(ssh.runs(line), 0, "no ssh runs to {line}");
@@ -420,12 +419,12 @@ fn lune_terminate_here_ends_nothing_in_lune_s_terminal_or_on_a_key_that_changed(
         assert!(refused.lines.is_empty(), "{:?}", refused.lines);
     }
     let unnamed = here_ending(host.vars(), &key, &[("LUNE_MUX_TERMINAL", "7")]);
-    assert_eq!(unnamed.code, Some(1), "{}", unnamed.stderr);
+    assert_eq!(unnamed.code, Some(1), "{unnamed:?}");
     let why = "name no terminal: LUNE_MUX_TERMINAL_MADE is unset";
     assert!(unnamed.stderr.contains(why), "{}", unnamed.stderr);
     assert!(unnamed.lines.is_empty(), "{:?}", unnamed.lines);
     let stale = here_ending(host.vars(), "0000000000000000", &[]);
-    assert_eq!(stale.code, Some(1), "{}", stale.stderr);
+    assert_eq!(stale.code, Some(1), "{stale:?}");
     assert!(
         stale.stderr.contains("changed since: ends luned"),
         "{}",
@@ -434,7 +433,7 @@ fn lune_terminate_here_ends_nothing_in_lune_s_terminal_or_on_a_key_that_changed(
     daemon.runs_on("a refused plan ends luned");
 
     let ended = here_ending(host.vars(), &key, &[]);
-    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(ended.code, Some(0), "{ended:?}");
     assert_eq!(ended.lines, ["ended luned; kept no project to forget"]);
     daemon.ended("luned ends");
 }
@@ -444,12 +443,12 @@ fn lune_terminate_ends_nothing_on_a_plan_that_changed_since_it_was_said() {
     let host = Host::new();
     let mut daemon = start(host.vars()).unwrap();
     let planned = terminate(host.vars(), None);
-    assert_eq!(planned.code, Some(3), "{}", planned.stderr);
+    assert_eq!(planned.code, Some(3), "{planned:?}");
     let plan = plan_in(&planned);
     kept_in_home(&host);
 
     let refused = terminate(host.vars(), Some(&plan));
-    assert_eq!(refused.code, Some(3), "{}", refused.stderr);
+    assert_eq!(refused.code, Some(3), "{refused:?}");
     let says = "ends luned; forgets 1 project and 1 worktree";
     assert_eq!(
         refused

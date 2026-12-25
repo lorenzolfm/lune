@@ -26,10 +26,11 @@ use crate::api::{
     PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
     ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SearchSessionsRequest,
     SearchSessionsResponse, SetFlowHoldRequest, SetFlowHoldResponse, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest, UnwatchReviewResponse,
-    WaitingRequest, WaitingResponse, WatchReviewRequest,
+    SetFlowLimitsResponse, SetReviewHiddenRequest, SetReviewHiddenResponse, ShowRequest,
+    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest,
+    TalkBriefResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
@@ -231,6 +232,10 @@ impl Daemon for OverTailnet {
         mut request: Request<AskRequest>,
     ) -> Result<Response<Self::AskStream>, Status> {
         let req = request.get_mut();
+        #[expect(
+            deprecated,
+            reason = "preserves tailnet refusal for retired PROTOCOL = 1 review_only flag"
+        )]
         if req.review_only {
             return Err(unserved("Ask review_only").into());
         }
@@ -330,6 +335,13 @@ impl Daemon for OverTailnet {
         Err(unserved("UnwatchReview").into())
     }
 
+    async fn set_review_hidden(
+        &self,
+        _: Request<SetReviewHiddenRequest>,
+    ) -> Result<Response<SetReviewHiddenResponse>, Status> {
+        Err(unserved("SetReviewHidden").into())
+    }
+
     async fn start_orchestrator(
         &self,
         _: Request<api::StartOrchestratorRequest>,
@@ -395,9 +407,9 @@ impl Daemon for OverTailnet {
 
     async fn add_overnight_queue(
         &self,
-        _: Request<api::AddOvernightQueueRequest>,
+        request: Request<api::AddOvernightQueueRequest>,
     ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
-        Err(unserved("AddOvernightQueue").into())
+        Daemon::add_overnight_queue(&*self.0, request).await
     }
 
     async fn remove_overnight_queue(
@@ -423,6 +435,13 @@ impl Daemon for OverTailnet {
         _: Request<api::OpenTerminalRequest>,
     ) -> Result<Response<api::OpenTerminalResponse>, Status> {
         Err(unserved("OpenTerminal").into())
+    }
+
+    async fn update_ask_view(
+        &self,
+        _: Request<api::UpdateAskViewRequest>,
+    ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
+        Err(unserved("UpdateAskView").into())
     }
 
     async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
@@ -836,6 +855,13 @@ impl Daemon for OverTailnet {
         Daemon::set_flow_hold(&*self.0, request).await
     }
 
+    async fn move_flow(
+        &self,
+        request: Request<api::MoveFlowRequest>,
+    ) -> Result<Response<api::MoveFlowResponse>, Status> {
+        Daemon::move_flow(&*self.0, request).await
+    }
+
     async fn report_flow_step(
         &self,
         _: Request<ReportFlowStepRequest>,
@@ -1227,6 +1253,13 @@ mod tests {
                             .map(drop),
                     ),
                     (
+                        "UpdateAskView",
+                        device
+                            .update_ask_view(api::UpdateAskViewRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
                         "FocusView",
                         device
                             .focus_view(api::FocusViewRequest::default())
@@ -1415,6 +1448,13 @@ mod tests {
                             .map(drop),
                     ),
                     (
+                        "SetReviewHidden",
+                        device
+                            .set_review_hidden(api::SetReviewHiddenRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
                         "ReadReviewFindings",
                         device
                             .read_review_findings(api::ReadReviewFindingsRequest::default())
@@ -1453,6 +1493,10 @@ mod tests {
                     ),
                     (
                         "Ask review_only",
+                        #[expect(
+                            deprecated,
+                            reason = "tests tailnet refusal for retired PROTOCOL = 1 review_only flag"
+                        )]
                         device
                             .ask(api::AskRequest {
                                 review_only: true,
@@ -1694,6 +1738,17 @@ mod tests {
                     filed.message()
                 );
             }
+            #[expect(deprecated, reason = "tests the retired AddOvernightQueue RPC")]
+            let added = device
+                .add_overnight_queue(api::AddOvernightQueueRequest {})
+                .await
+                .unwrap_err();
+            assert_eq!(added.code(), Code::Unimplemented);
+            assert!(
+                added.message().contains("lune talk queue add"),
+                "unexpected message: {}",
+                added.message()
+            );
             let watched_changes = device
                 .watch_changes(api::WatchChangesRequest {
                     after: None,
@@ -1898,6 +1953,12 @@ mod tests {
             ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn set_review_hidden(
+                &self,
+                _: Request<api::SetReviewHiddenRequest>,
+            ) -> Result<Response<api::SetReviewHiddenResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn start_orchestrator(
                 &self,
                 _: Request<api::StartOrchestratorRequest>,
@@ -1967,6 +2028,12 @@ mod tests {
                 &self,
                 _: Request<api::OpenTerminalRequest>,
             ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_ask_view(
+                &self,
+                _: Request<api::UpdateAskViewRequest>,
+            ) -> Result<Response<api::UpdateAskViewResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn focus_view(
@@ -2324,6 +2391,12 @@ mod tests {
                 &self,
                 _: Request<SetFlowHoldRequest>,
             ) -> Result<Response<SetFlowHoldResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn move_flow(
+                &self,
+                _: Request<api::MoveFlowRequest>,
+            ) -> Result<Response<api::MoveFlowResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn report_flow_step(

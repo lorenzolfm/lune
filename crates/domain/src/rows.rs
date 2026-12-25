@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::time::SystemTime;
 
 use lune_protocol::program_resume::ReportedAt;
@@ -9,14 +10,17 @@ use lune_protocol::v1::{self as api, terminal};
 use crate::agent::{FlowHarness, Harness};
 
 use crate::flows::{
-    BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, ReviewSkills,
-    SessionId, StepAt, StepLimits,
+    BADGE_BYTES_MAX, DependencySummary, FlowControl, FlowLabel, FlowMode, FlowStatus, FlowTitle,
+    REASON_BYTES_MAX, ReviewSkills, SessionId, StepAt, StepLimits,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
+    AskView, Dir, Grouped, ProjectId, ProjectName, Role, SHIP_LOG_NAME, Seen, Subfolder, Used,
+    ViewId,
+};
+use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
-use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolder, Used, ViewId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
@@ -41,9 +45,18 @@ pub struct FlowRow {
     pub pending_land_hold: Option<String>,
     pub land_hold_editable: bool,
     pub since: Option<SystemTime>,
+    pub title: Option<FlowTitle>,
+    pub up_next: Option<NonZeroU32>,
+    pub start_after: Option<DependencySummary>,
+    pub land_after: Option<DependencySummary>,
 }
 
 impl FlowRow {
+    #[must_use]
+    pub fn title_or<'a>(&'a self, worktree: &'a str) -> &'a str {
+        self.title.as_ref().map_or(worktree, FlowTitle::as_str)
+    }
+
     pub fn of_api(said: &api::FlowSummary) -> Result<FlowRow, String> {
         let flow_name = FlowLabel::parse("flow name", &said.flow_name)?;
         let stage_label = FlowLabel::parse("stage label", &said.stage_label)?;
@@ -129,6 +142,23 @@ impl FlowRow {
                     .ok_or_else(|| format!("flow since {secs}s is past what a clock reads"))?,
             ),
         };
+        let up_next = said
+            .up_next
+            .map(|number| {
+                NonZeroU32::new(number).ok_or_else(|| "a flow is number 0 in the order".to_owned())
+            })
+            .transpose()?;
+        if up_next.is_some() && status != FlowStatus::Queued {
+            return Err("only a queued flow has a number in the order".to_owned());
+        }
+        let after = |said: &Option<api::FlowDependency>| {
+            let said = said.as_ref();
+            said.map(DependencySummary::of_api).transpose()
+        };
+        let start_after = after(&said.start_after)?;
+        if start_after.is_some() && status != FlowStatus::Queued {
+            return Err("only a queued flow waits to start after another".to_owned());
+        }
         let limit_resets_at = match paused.and_then(|paused| paused.limit_resets_at_secs) {
             Some(secs) => {
                 if !status.waits_for_limit() {
@@ -178,6 +208,10 @@ impl FlowRow {
                 .map(str::to_owned),
             land_hold_editable: said.land_hold_editable,
             since,
+            title: said.title.as_deref().and_then(FlowTitle::folded),
+            up_next,
+            start_after,
+            land_after: after(&said.land_after)?,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         assert!(row.limit_resets_at.is_none() || row.status.waits_for_limit());
@@ -188,6 +222,11 @@ impl FlowRow {
     #[must_use]
     pub fn is_held(&self) -> bool {
         matches!(self.status, FlowStatus::Held { .. })
+    }
+
+    pub fn waits_for(&self) -> impl Iterator<Item = WorktreeId> {
+        let after = [self.start_after.as_ref(), self.land_after.as_ref()];
+        after.into_iter().flatten().filter_map(|it| it.worktree)
     }
 
     #[must_use]
@@ -455,6 +494,8 @@ pub struct Terminal {
     pub cwd: Dir,
     pub found: Found,
     pub orchestrator: Option<OrchestratorTerminal>,
+    pub ask: Option<AskView>,
+    pub ship_log: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +539,15 @@ pub struct Project {
 }
 
 impl Terminal {
+    #[must_use]
+    pub fn shows_ship_title(&self) -> bool {
+        let renamed = self
+            .name
+            .as_ref()
+            .is_some_and(|name| name.as_str() != SHIP_LOG_NAME);
+        self.ship_log && !renamed
+    }
+
     #[must_use]
     pub fn key(&self) -> Option<TerminalKey> {
         match &self.found {
@@ -678,94 +728,54 @@ fn command_of(command: Option<&String>) -> Result<Option<Said>, String> {
 }
 
 fn found_of(terminal: &api::Terminal) -> Result<Found, String> {
-    if let Some(state) = &terminal.state {
-        return match state {
-            terminal::State::Running(running) => {
-                let key = running.key.as_ref().ok_or("running terminal has no key")?;
-                let key = TerminalKey::of(key)?;
-                let command = command_of(running.command.as_ref())?;
-                let titled = running.titled.as_ref().map(Titled::of_api).transpose()?;
-                let told = Told::of(running.shell.as_ref());
-                Ok(Found::Running {
-                    key,
-                    command,
-                    titled,
-                    told,
-                })
-            }
-            terminal::State::Ended(ended) => {
-                let key = ended.key.as_ref().ok_or("ended terminal has no key")?;
-                let key = TerminalKey::of(key)?;
-                let titled = ended.titled.as_ref().map(Titled::of_api).transpose()?;
-                Ok(Found::Ended { key, titled })
-            }
-            terminal::State::Unlisted(key) => Ok(Found::Unlisted(TerminalKey::of(key)?)),
-            terminal::State::StateLost(()) => Ok(Found::Lost),
-            terminal::State::StateLooking(()) => Ok(Found::Looking),
-            terminal::State::Sleeping(sleeping) => {
-                let harness = Harness::said(Some(sleeping.harness))?;
-                let topic = match &sleeping.topic {
-                    None => None,
-                    Some(topic) => {
-                        if topic.trim().is_empty() {
-                            return Err("sleeping: an empty topic".to_owned());
-                        }
-                        let topic = Said::new(topic.clone()).ok_or("sleeping: an empty topic")?;
-                        Some(topic)
-                    }
-                };
-                let since = sleeping.since.ok_or("sleeping: missing timestamp")?;
-                let since = ReportedAt::of_timestamp(since)
-                    .map_err(|_| "sleeping: bad timestamp")?
-                    .system_time();
-                Ok(Found::Sleeping {
-                    harness,
-                    topic,
-                    since,
-                })
-            }
-        };
-    }
-    let reject_unfound_fields = |what: &str| {
-        if terminal.held
-            || terminal.command.is_some()
-            || terminal.titled.is_some()
-            || terminal.shell.is_some()
-        {
-            Err(format!("a {what} terminal carries live fields"))
-        } else {
-            Ok(())
-        }
-    };
-    match &terminal.found {
-        Some(terminal::Found::Key(key)) => {
+    let state = terminal
+        .said_state()?
+        .ok_or("says not whether it is found")?;
+    match &*state {
+        terminal::State::Running(running) => {
+            let key = running.key.as_ref().ok_or("running terminal has no key")?;
             let key = TerminalKey::of(key)?;
-            let titled = terminal.titled.as_ref().map(Titled::of_api).transpose()?;
-            if terminal.held {
-                if terminal.command.is_some() || terminal.shell.is_some() {
-                    return Err("an ended terminal carries a command or shell".to_owned());
+            let command = command_of(running.command.as_ref())?;
+            let titled = running.titled.as_ref().map(Titled::of_api).transpose()?;
+            let told = Told::of(running.shell.as_ref());
+            Ok(Found::Running {
+                key,
+                command,
+                titled,
+                told,
+            })
+        }
+        terminal::State::Ended(ended) => {
+            let key = ended.key.as_ref().ok_or("ended terminal has no key")?;
+            let key = TerminalKey::of(key)?;
+            let titled = ended.titled.as_ref().map(Titled::of_api).transpose()?;
+            Ok(Found::Ended { key, titled })
+        }
+        terminal::State::Unlisted(key) => Ok(Found::Unlisted(TerminalKey::of(key)?)),
+        terminal::State::StateLost(()) => Ok(Found::Lost),
+        terminal::State::StateLooking(()) => Ok(Found::Looking),
+        terminal::State::Sleeping(sleeping) => {
+            let harness = Harness::said(Some(sleeping.harness))?;
+            let topic = match &sleeping.topic {
+                None => None,
+                Some(topic) => {
+                    if topic.trim().is_empty() {
+                        return Err("sleeping: an empty topic".to_owned());
+                    }
+                    let topic = Said::new(topic.clone()).ok_or("sleeping: an empty topic")?;
+                    Some(topic)
                 }
-                Ok(Found::Ended { key, titled })
-            } else {
-                let command = command_of(terminal.command.as_ref())?;
-                let told = Told::of(terminal.shell.as_ref());
-                Ok(Found::Running {
-                    key,
-                    command,
-                    titled,
-                    told,
-                })
-            }
+            };
+            let since = sleeping.since.ok_or("sleeping: missing timestamp")?;
+            let since = ReportedAt::of_timestamp(since)
+                .map_err(|_| "sleeping: bad timestamp")?
+                .system_time();
+            Ok(Found::Sleeping {
+                harness,
+                topic,
+                since,
+            })
         }
-        Some(terminal::Found::Lost(())) => {
-            reject_unfound_fields("lost")?;
-            Ok(Found::Lost)
-        }
-        Some(terminal::Found::Looking(())) => {
-            reject_unfound_fields("looking")?;
-            Ok(Found::Looking)
-        }
-        None => Err("says not whether it is found".to_owned()),
     }
 }
 
@@ -797,12 +807,30 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
         }
         (Some(role), status) => Some(OrchestratorTerminal { role, status }),
     };
+    let ask = terminal
+        .ask
+        .as_ref()
+        .map(AskView::of_api)
+        .transpose()
+        .map_err(|why| format!("terminal {id}: {why}"))?;
+    if ask.is_some() && orchestrator.is_some() {
+        return Err(format!(
+            "terminal {id}: orchestrator terminal cannot also carry ask view metadata"
+        ));
+    }
+    if ask.is_some() && terminal.ship_log == Some(true) {
+        return Err(format!(
+            "terminal {id}: ship's log cannot also carry ask view metadata"
+        ));
+    }
     Ok(Terminal {
         id,
         name: terminal.name.clone().and_then(Said::new),
         cwd,
         found,
         orchestrator,
+        ask,
+        ship_log: terminal.ship_log == Some(true),
     })
 }
 
@@ -1022,17 +1050,28 @@ mod tests {
         TerminalKey::of(&key(id)).unwrap()
     }
 
-    fn terminal(id: u64, found: terminal::Found, topic: Option<&str>) -> api::Terminal {
-        let keyed = matches!(found, terminal::Found::Key(_));
+    fn running_terminal(id: u64, key: api::TerminalKey, topic: Option<&str>) -> api::Terminal {
         let titled = topic.map(|topic| api::Titled {
             topic: Some(topic.to_owned()),
         });
         api::Terminal {
             id,
-            found: Some(found),
             folder: "/w/a".to_owned(),
-            command: keyed.then(|| "sleep 600".to_owned()),
-            titled,
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key),
+                command: Some("sleep 600".to_owned()),
+                titled,
+                shell: None,
+            })),
+            ..api::Terminal::default()
+        }
+    }
+
+    fn lost_terminal(id: u64) -> api::Terminal {
+        api::Terminal {
+            id,
+            folder: "/w/a".to_owned(),
+            state: Some(terminal::State::StateLost(())),
             ..api::Terminal::default()
         }
     }
@@ -1071,13 +1110,13 @@ mod tests {
     fn kept() -> api::Project {
         let first = api::Worktree {
             terminals: vec![
-                terminal(21, terminal::Found::Key(key(4)), Some("Fixing")),
-                terminal(22, terminal::Found::Lost(()), None),
+                running_terminal(21, key(4), Some("Fixing")),
+                lost_terminal(22),
             ],
             ..row(11, "main")
         };
         let second = api::Worktree {
-            terminals: vec![terminal(23, terminal::Found::Key(key(5)), None)],
+            terminals: vec![running_terminal(23, key(5), None)],
             ..row(12, "docs")
         };
         api::Project {
@@ -1132,7 +1171,7 @@ mod tests {
         let remade = api::TerminalKey { id: 5, made_at };
         rows(&mut kept)[1]
             .terminals
-            .push(terminal(25, terminal::Found::Key(remade), None));
+            .push(running_terminal(25, remade, None));
         let project = read(&kept).unwrap();
         let view = |id| Some((worktree(12), ViewId::of(id).unwrap()));
         assert_eq!(project.view_of(keyed(5)), view(23));
@@ -1144,7 +1183,7 @@ mod tests {
         let mut kept = kept();
         rows(&mut kept)[1]
             .terminals
-            .push(terminal(24, terminal::Found::Key(key(4)), None));
+            .push(running_terminal(24, key(4), None));
         assert_eq!(read(&kept), Err("two views hold terminal 4".to_owned()));
     }
 
@@ -1160,7 +1199,7 @@ mod tests {
         let mut duplicate_view = kept();
         rows(&mut duplicate_view)[0]
             .terminals
-            .push(terminal(21, terminal::Found::Lost(()), None));
+            .push(lost_terminal(21));
         assert_eq!(
             read(&duplicate_view),
             Err("worktree main has two views with id 0000000000000015".to_owned())
@@ -1185,7 +1224,10 @@ mod tests {
             id: 4,
             made_at: None,
         };
-        rows(&mut kept)[0].terminals[0].found = Some(terminal::Found::Key(unmade));
+        rows(&mut kept)[0].terminals[0].state = Some(terminal::State::Running(terminal::Running {
+            key: Some(unmade),
+            ..terminal::Running::default()
+        }));
         let refused = read(&kept).unwrap_err();
         assert!(refused.starts_with("terminal "), "{refused}");
     }
@@ -1224,7 +1266,7 @@ mod tests {
                     .map(|_| {
                         let id = next_id;
                         next_id += 1;
-                        terminal(id, terminal::Found::Lost(()), None)
+                        lost_terminal(id)
                     })
                     .collect();
                 worktrees.push(entry);
@@ -1309,48 +1351,109 @@ mod tests {
         assert_eq!(terminals[3].found, Found::Lost);
         assert_eq!(terminals[4].found, Found::Looking);
 
-        let refused = [
-            api::Terminal {
-                id: 40,
-                folder: "/w/a".to_owned(),
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Lost(())),
-                folder: "/w/a".to_owned(),
-                command: Some("sleep 600".to_owned()),
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Key(key(11))),
-                folder: "/w/a".to_owned(),
-                command: Some("sleep 600".to_owned()),
-                held: true,
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Key(key(11))),
-                folder: "/w/a".to_owned(),
-                command: Some(String::new()),
-                ..api::Terminal::default()
-            },
-            api::Terminal {
-                id: 40,
-                found: Some(terminal::Found::Key(key(11))),
-                folder: "/w/a".to_owned(),
-                titled: Some(api::Titled {
-                    topic: Some(String::new()),
-                }),
-                ..api::Terminal::default()
-            },
-        ];
-        for bad in refused {
-            let mut project = kept();
-            rows(&mut project)[0].terminals = vec![bad.clone()];
-            assert!(read(&project).is_err(), "{bad:?}");
+        #[expect(
+            deprecated,
+            reason = "verify legacy terminal fallback decoding and validation for older peers"
+        )]
+        {
+            let mut legacy = kept();
+            rows(&mut legacy)[0].terminals = vec![
+                api::Terminal {
+                    id: 50,
+                    found: Some(terminal::Found::Key(key(12))),
+                    folder: "/w/a".to_owned(),
+                    command: Some("claude".to_owned()),
+                    titled: Some(api::Titled {
+                        topic: Some("Legacy".to_owned()),
+                    }),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 51,
+                    found: Some(terminal::Found::Key(key(13))),
+                    folder: "/w/a".to_owned(),
+                    titled: Some(api::Titled {
+                        topic: Some("Held".to_owned()),
+                    }),
+                    held: true,
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 52,
+                    found: Some(terminal::Found::Lost(())),
+                    folder: "/w/a".to_owned(),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 53,
+                    found: Some(terminal::Found::Looking(())),
+                    folder: "/w/a".to_owned(),
+                    ..api::Terminal::default()
+                },
+            ];
+            let legacy_project = read(&legacy).unwrap();
+            let legacy_terminals: Vec<&Terminal> =
+                legacy_project.worktrees()[0].terminals().collect();
+            assert!(matches!(
+                &legacy_terminals[0].found,
+                Found::Running {
+                    key,
+                    command: Some(cmd),
+                    titled: Some(Titled { topic: Some(topic) }),
+                    ..
+                } if *key == keyed(12) && cmd.as_str() == "claude" && topic.as_str() == "Legacy"
+            ));
+            assert!(matches!(
+                &legacy_terminals[1].found,
+                Found::Ended { key, titled: Some(Titled { topic: Some(topic) }) }
+                    if *key == keyed(13) && topic.as_str() == "Held"
+            ));
+            assert_eq!(legacy_terminals[2].found, Found::Lost);
+            assert_eq!(legacy_terminals[3].found, Found::Looking);
+
+            let refused = [
+                api::Terminal {
+                    id: 40,
+                    folder: "/w/a".to_owned(),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Lost(())),
+                    folder: "/w/a".to_owned(),
+                    command: Some("sleep 600".to_owned()),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Key(key(11))),
+                    folder: "/w/a".to_owned(),
+                    command: Some("sleep 600".to_owned()),
+                    held: true,
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Key(key(11))),
+                    folder: "/w/a".to_owned(),
+                    command: Some(String::new()),
+                    ..api::Terminal::default()
+                },
+                api::Terminal {
+                    id: 40,
+                    found: Some(terminal::Found::Key(key(11))),
+                    folder: "/w/a".to_owned(),
+                    titled: Some(api::Titled {
+                        topic: Some(String::new()),
+                    }),
+                    ..api::Terminal::default()
+                },
+            ];
+            for bad in refused {
+                let mut project = kept();
+                rows(&mut project)[0].terminals = vec![bad.clone()];
+                assert!(read(&project).is_err(), "{bad:?}");
+            }
         }
     }
 
@@ -1494,6 +1597,54 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_row_reads_its_number_and_what_it_waits_for() {
+        let said = |status, up_next, start_after: Option<(&str, Option<u64>)>| {
+            FlowRow::of_api(&api::FlowSummary {
+                worktree: 11,
+                flow_name: "ship".to_owned(),
+                mode: api::FlowMode::Unattended.into(),
+                harness: api::Harness::ClaudeCode.into(),
+                step_number: 1,
+                step_total: 3,
+                stage_label: "implement".to_owned(),
+                badge: "queued".to_owned(),
+                status: Some(status),
+                up_next,
+                start_after: start_after.map(|(target, worktree)| api::FlowDependency {
+                    target: target.to_owned(),
+                    worktree,
+                }),
+                land_after: Some(api::FlowDependency {
+                    target: "#7".to_owned(),
+                    worktree: Some(13),
+                }),
+                ..api::FlowSummary::default()
+            })
+        };
+        let queued = || api::flow_summary::Status::Queued(());
+        let running = || api::flow_summary::Status::Running(());
+
+        let row = said(queued(), Some(2), Some(("#1602", Some(12)))).unwrap();
+        assert_eq!(row.up_next, NonZeroU32::new(2));
+        assert_eq!(row.start_after.as_ref().unwrap().target, "#1602");
+        let waits_for: Vec<u64> = row.waits_for().map(WorktreeId::get).collect();
+        assert_eq!(waits_for, [12, 13]);
+
+        let unordered = said(queued(), None, None).unwrap();
+        assert_eq!(unordered.status, FlowStatus::Queued);
+        assert_eq!(unordered.up_next, None);
+        assert_eq!(said(running(), None, None).unwrap().waits_for().count(), 1);
+
+        assert!(said(queued(), Some(0), None).is_err());
+        assert!(said(running(), Some(1), None).is_err());
+        assert!(said(running(), None, Some(("#1602", None))).is_err());
+        assert!(said(queued(), None, Some((" ", None))).is_err());
+        assert!(said(queued(), None, Some(("#1602", Some(0)))).is_err());
+        let long = "x".repeat(REASON_BYTES_MAX + 1);
+        assert!(said(queued(), None, Some((&long, None))).is_err());
+    }
+
+    #[test]
     fn flow_row_accepts_valid_summary_and_rejects_illegal_wire_values() {
         let valid = || api::FlowSummary {
             worktree: 11,
@@ -1522,9 +1673,25 @@ mod tests {
             pending_land_hold: None,
             land_hold_editable: false,
             since_secs: None,
+            title: None,
+            up_next: None,
+            start_after: None,
+            land_after: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
+        assert_eq!(row.title, None);
+        assert_eq!(row.title_or("issue-7"), "issue-7");
+        for (said, shown) in [
+            ("Cache proofs between runs", "Cache proofs between runs"),
+            (" two\nlines\u{1b}\u{202e} ", "two lines"),
+            ("\u{7}\n", "issue-7"),
+        ] {
+            let mut titled = valid();
+            titled.title = Some(said.to_owned());
+            let row = FlowRow::of_api(&titled).unwrap();
+            assert_eq!(row.title_or("issue-7"), shown, "{said:?}");
+        }
         assert_eq!(
             row.stage_skills
                 .as_ref()
@@ -1875,7 +2042,7 @@ mod tests {
             name: "other".to_owned(),
             dir: "/w/other".to_owned(),
             holds: Some(api::project::Holds::Folder(api::Worktree {
-                terminals: vec![terminal(23, terminal::Found::Lost(()), None)],
+                terminals: vec![lost_terminal(23)],
                 ..row(99, "other")
             })),
             ..api::Project::default()
@@ -1895,7 +2062,7 @@ mod tests {
         let mut over_layout = kept();
         let over_per_layout = u64::try_from(LAYOUT_VIEWS_MAX + 1).unwrap();
         rows(&mut over_layout)[0].terminals = (1..=over_per_layout)
-            .map(|id| terminal(100 + id, terminal::Found::Lost(()), None))
+            .map(|id| lost_terminal(100 + id))
             .collect();
         assert!(
             read(&over_layout)
@@ -1922,13 +2089,12 @@ mod tests {
     fn sleeping_terminal_requires_timestamp_valid_harness_and_non_blank_topic() {
         let sleeping_row = |sleeping: terminal::Sleeping| {
             let mut project = kept();
-            let mut term = api::Terminal {
+            let term = api::Terminal {
                 id: 21,
                 folder: "/w/lune".to_owned(),
                 state: Some(terminal::State::Sleeping(sleeping)),
                 ..api::Terminal::default()
             };
-            term.found = Some(terminal::Found::Lost(()));
             rows(&mut project)[0].terminals = vec![term];
             project
         };
@@ -2095,7 +2261,10 @@ mod tests {
     fn duplicate_orchestrators_are_rejected_at_the_wire_boundary() {
         let orch = |id, key_id, role: api::TerminalRole| api::Terminal {
             id,
-            found: Some(api::terminal::Found::Key(key(key_id))),
+            state: Some(terminal::State::Running(terminal::Running {
+                key: Some(key(key_id)),
+                ..terminal::Running::default()
+            })),
             folder: "/w/p".to_owned(),
             role: Some(role.into()),
             ..api::Terminal::default()
@@ -2245,5 +2414,120 @@ mod tests {
             assert!(paused.is_paused());
             assert!(!paused.can_switch_active_harness());
         }
+    }
+
+    #[test]
+    fn ask_view_state_machine_and_api_roundtrip() {
+        use crate::projects::{AskOutcome, AskState, AskView};
+
+        let one_shot = AskState::Running { keep: false };
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::Answered),
+            AskState::Closing
+        );
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::WaitingOnUser),
+            AskState::WaitingOnUser { keep: false }
+        );
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::Failed),
+            AskState::Failed { keep: false }
+        );
+        assert_eq!(
+            one_shot.on_turn_finished(AskOutcome::Unanswered),
+            AskState::Unanswered { keep: false }
+        );
+        assert_eq!(
+            AskState::WaitingOnUser { keep: false }
+                .on_turn_started(false)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::Closing
+        );
+        assert_eq!(
+            AskState::WaitingOnUser { keep: false }
+                .on_turn_started(true)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::Kept
+        );
+
+        let kept = AskState::Running { keep: true };
+        assert_eq!(kept.on_turn_finished(AskOutcome::Answered), AskState::Kept);
+        assert_eq!(
+            AskState::Kept
+                .on_turn_started(false)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::Kept
+        );
+
+        let taken = one_shot.on_user_takeover();
+        assert_eq!(taken, AskState::TakenOver);
+        assert_eq!(
+            taken
+                .on_turn_started(true)
+                .on_turn_finished(AskOutcome::Answered),
+            AskState::TakenOver
+        );
+
+        for state in [
+            AskState::Running { keep: false },
+            AskState::Running { keep: true },
+            AskState::Closing,
+            AskState::Kept,
+            AskState::WaitingOnUser { keep: false },
+            AskState::WaitingOnUser { keep: true },
+            AskState::Failed { keep: false },
+            AskState::Failed { keep: true },
+            AskState::Unanswered { keep: false },
+            AskState::Unanswered { keep: true },
+            AskState::TakenOver,
+        ] {
+            let ask = AskView::parse("lune orchestrator", "check pricing", state).unwrap();
+            let roundtrip = AskView::of_api(&ask.to_api()).unwrap();
+            assert_eq!(roundtrip, ask);
+        }
+
+        assert!(AskState::of_api(api::AskViewState::Closing.into(), true).is_err());
+        assert!(AskState::of_api(api::AskViewState::Kept.into(), false).is_err());
+        assert!(AskState::of_api(api::AskViewState::TakenOver.into(), true).is_err());
+        assert!(AskState::of_api(api::AskViewState::Unspecified.into(), false).is_err());
+
+        assert_eq!(
+            AskView::sanitize_field("0123456789\x00", 10, "ask"),
+            "0123456789"
+        );
+        let sanitized = AskView::parse("agent", "first", AskState::Kept)
+            .unwrap()
+            .with_sanitized_why_and_state("bad\x00input\nsecond line", AskState::Kept);
+        assert_eq!(sanitized.why(), "bad input");
+
+        let mut roled_ask = api::Terminal {
+            id: 5,
+            folder: "/w/lune".to_owned(),
+            role: Some(api::TerminalRole::ProjectOrchestrator.into()),
+            ask: Some(sanitized.to_api()),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey {
+                    id: 5,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(
+            parse_terminal(&roled_ask, "lune")
+                .unwrap_err()
+                .contains("orchestrator terminal cannot also carry ask view metadata")
+        );
+        roled_ask.role = None;
+        roled_ask.ship_log = Some(true);
+        assert!(
+            parse_terminal(&roled_ask, "lune")
+                .unwrap_err()
+                .contains("ship's log cannot also carry ask view metadata")
+        );
     }
 }

@@ -122,10 +122,11 @@ jobs:
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
 
-      - name: Deploy through a homelab pull request
+      - name: Deploy to homelab
         working-directory: homelab
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          HOMELAB_DEPLOY_KEY: ${{ secrets.HOMELAB_DEPLOY_KEY }}
           SHA: ${{ github.sha }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: >-

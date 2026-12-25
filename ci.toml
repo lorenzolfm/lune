@@ -12,10 +12,17 @@ exec nix run .#dev.commands.lint -- --breaking "$GARIMPO_BASE_SHA"
 ''']
 
 [[steps]]
-name = "package-linux"
+name = "package-linux-deps"
 when.event = ["push"]
 when.branch = ["main"]
-command = ["nix", "build", "-L", "--no-link", ".#packages.x86_64-linux.luned"]
+command = ["nix", "build", "-L", "--no-link", ".#packages.x86_64-linux.luned-deps"]
+
+[[steps]]
+name = "package-linux"
+needs = ["package-linux-deps"]
+when.event = ["push"]
+when.branch = ["main"]
+command = ["nix", "build", "-L", "--no-link", ".#packages.x86_64-linux.luned", ".#packages.x86_64-linux.luned.compiled"]
 
 [[steps]]
 name = "macos"
@@ -24,7 +31,17 @@ when.branch = ["main"]
 arch = "aarch64-darwin"
 labels = ["aarch64-darwin"]
 timeout_secs = 3600
-command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.tests", ".#packages.aarch64-darwin.luned"]
+command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.tests"]
+
+[[steps]]
+name = "package-macos"
+needs = ["macos"]
+when.event = ["push"]
+when.branch = ["main"]
+arch = "aarch64-darwin"
+labels = ["aarch64-darwin"]
+timeout_secs = 3600
+command = ["nix", "build", "-L", "--no-link", ".#packages.aarch64-darwin.luned"]
 
 [[steps]]
 name = "ios"
