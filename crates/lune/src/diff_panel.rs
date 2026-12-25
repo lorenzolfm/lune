@@ -684,7 +684,11 @@ mod populated {
             selected: &str,
             body: Rect,
         ) {
-            let shown = patch.files.iter().position(|file| file.path() == selected);
+            let selected_folder = selected.ends_with('/');
+            let shown = patch.files.iter().position(|file| {
+                file.path() == selected
+                    || (selected_folder && file.path().as_str().starts_with(selected))
+            });
             if let Some(file_index) = shown {
                 self.jump_to_header(patch, comments, file_index, body);
             }
@@ -5822,6 +5826,52 @@ new mode 100755\n";
         ] {
             assert_eq!(panel.key(&ev), DiffPanelAction::None);
             assert_eq!(panel.cursor_location(), before_modal);
+        }
+    }
+
+    #[test]
+    fn an_untracked_folder_selected_in_the_drawer_shows_its_first_file() {
+        use crate::source_control_drawer::SourceControlAnswer;
+        use luned::source_control::{FileState, WorktreeFile, WorktreeStatus};
+
+        let files = ["crates/be", "crates/beta/", "crates/alph/", "crates/"];
+        let status = WorktreeStatus {
+            branch: Some("feat".to_owned()),
+            base_branch: Some("main".to_owned()),
+            upstream: None,
+            files: files
+                .map(|path| WorktreeFile {
+                    path: path.to_owned(),
+                    state: FileState::Untracked,
+                })
+                .to_vec(),
+            in_progress: None,
+        };
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        let _ = panel.key(&key(KeyCode::Char('s')));
+        let _ = panel
+            .source_control_mut()
+            .answered(SourceControlAnswer::Status(Ok(status)));
+
+        let first = "crates/alpha/src/first.rs";
+        let second = "crates/beta/src/second.rs";
+        for (step, selected, shown) in [
+            ('j', "crates/beta/", second),
+            ('j', "crates/alph/", second),
+            ('j', "crates/", first),
+            ('k', "crates/alph/", first),
+            ('k', "crates/beta/", second),
+            ('k', "crates/be", second),
+        ] {
+            assert_eq!(panel.key(&key(KeyCode::Char(step))), DiffPanelAction::None);
+            assert_eq!(panel.source_control().selected_path(), Some(selected));
+            assert_eq!(
+                panel.cursor_location(),
+                Some((shown.to_owned(), None, None)),
+                "{selected}"
+            );
         }
     }
 
