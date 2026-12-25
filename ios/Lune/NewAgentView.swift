@@ -18,6 +18,7 @@ struct NewAgentView: View {
     @State private var model = ""
     @State private var effort = ""
     @State private var permissionMode: PermissionMode?
+    @State private var launchOptionCache = NewAgentLaunchOptionCache()
     @State private var branch = ""
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
@@ -26,19 +27,22 @@ struct NewAgentView: View {
     @FocusState private var focusedField: Field?
 
     var body: some View {
+        let targetReach = self.targetReach
+        let reach = NewAgentReach(targetReach)
+        let launchState = self.launchState(for: reach)
         MoonList {
-            if let targetMachine {
-                OfflineMachinesSection(machines: [targetMachine])
+            if let targetReach {
+                OfflineMachinesSection(reaches: [targetReach])
             }
             if let landed {
-                confirmationSections(for: landed)
+                confirmationSections(for: landed, reach: reach)
             } else {
-                formSections
+                formSections(launchState: launchState)
             }
         }
         .refreshable { await luned.refresh() }
         .announce(landed.map { Spoken($0.words) })
-        .announceReachability(of: targetMachine.map(MachineReach.init))
+        .announceReachability(of: targetReach)
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)
@@ -48,7 +52,7 @@ struct NewAgentView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            bottomBar
+            bottomBar(launchState: launchState, reach: reach)
         }
         .onDisappear {
             focusedField = nil
@@ -100,7 +104,7 @@ struct NewAgentView: View {
     }
 
     @ViewBuilder
-    private var formSections: some View {
+    private func formSections(launchState: NewAgentLaunchState) -> some View {
         Group {
             Section {
                 HarnessPicker(selection: $harness)
@@ -130,9 +134,13 @@ struct NewAgentView: View {
         .disabled(outbox.locked)
         .onChange(of: harness) { _, nextHarness in
             model = ""
-            if !effort.isEmpty && !effortLevels(harness: nextHarness).contains(effort) {
+            launchOptionCache.update(harness: nextHarness, permissionMode: permissionMode)
+            if !effort.isEmpty && !launchOptionCache.effortLevels.contains(effort) {
                 effort = ""
             }
+        }
+        .onChange(of: permissionMode) { _, nextPermissionMode in
+            launchOptionCache.update(harness: harness, permissionMode: nextPermissionMode)
         }
     }
 
@@ -144,7 +152,7 @@ struct NewAgentView: View {
                 .focused($focusedField, equals: .model)
             Picker("Reasoning effort", selection: $effort) {
                 Text("Default").tag("")
-                ForEach(effortLevels(harness: harness), id: \.self) { level in
+                ForEach(launchOptionCache.effortLevels, id: \.self) { level in
                     Text(level).tag(level)
                 }
             }
@@ -155,9 +163,7 @@ struct NewAgentView: View {
                 Text("Auto").tag(PermissionMode?.some(.auto))
                 Text("Full access").tag(PermissionMode?.some(.fullAccess))
             }
-            if let permissionMode,
-                let notice = permissionNotice(harness: harness, mode: permissionMode)
-            {
+            if let notice = launchOptionCache.permissionNotice {
                 Text(notice)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -166,7 +172,7 @@ struct NewAgentView: View {
     }
 
     @ViewBuilder
-    private func confirmationSections(for landed: Landed) -> some View {
+    private func confirmationSections(for landed: Landed, reach: NewAgentReach) -> some View {
         Section {
             Label {
                 VStack(alignment: .leading, spacing: 4) {
@@ -202,7 +208,7 @@ struct NewAgentView: View {
             }
         }
         NewAgentHandoffSection(
-            handoff: handoffStatus(for: landed),
+            handoff: handoffStatus(for: landed, reach: reach),
             isRefreshing: refreshTask != nil,
             onRefresh: refreshHandoff
         )
@@ -211,72 +217,79 @@ struct NewAgentView: View {
 
 extension NewAgentView {
     @ViewBuilder
-    private var bottomBar: some View {
+    private func bottomBar(launchState: NewAgentLaunchState, reach: NewAgentReach) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let landed {
-                if let destination = handoffStatus(for: landed).destination {
-                    Button {
-                        onOpen(destination)
-                    } label: {
-                        Label(destination.buttonTitle, systemImage: destination.systemImage)
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .touchTarget()
-                    }
-                    .prominentAction()
-                }
-                Button {
-                    dismiss()
-                } label: {
-                    Text("Done")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .touchTarget()
-                }
-                .buttonStyle(.bordered)
+                confirmationBottomBar(for: landed, reach: reach)
             } else {
-                if let hint = launchState.bottomBarHint {
-                    Text(hint)
-                        .font(.caption)
-                        .foregroundStyle(Palette.mute)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack(spacing: 8) {
-                    if focusedField != nil {
-                        Button {
-                            focusedField = nil
-                        } label: {
-                            Label(
-                                "Hide the keyboard",
-                                systemImage: "keyboard.chevron.compact.down"
-                            )
-                            .labelStyle(.iconOnly)
-                            .font(.title3)
-                            .touchTarget()
-                        }
-                    }
-                    Button(action: start) {
-                        Group {
-                            if outbox.locked {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                    Text("Starting…")
-                                }
-                            } else {
-                                Label("Start", systemImage: "play.fill")
-                            }
-                        }
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .touchTarget()
-                    }
-                    .prominentAction()
-                    .disabled(!launchState.canStart)
-                }
+                formBottomBar(launchState: launchState)
             }
         }
         .padding()
         .background(Palette.surface)
+    }
+
+    @ViewBuilder
+    private func confirmationBottomBar(for landed: Landed, reach: NewAgentReach) -> some View {
+        if let destination = handoffStatus(for: landed, reach: reach).destination {
+            Button {
+                onOpen(destination)
+            } label: {
+                Label(destination.buttonTitle, systemImage: destination.systemImage)
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .touchTarget()
+            }
+            .prominentAction()
+        }
+        Button {
+            dismiss()
+        } label: {
+            Text("Done")
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .touchTarget()
+        }
+        .buttonStyle(.bordered)
+    }
+
+    @ViewBuilder
+    private func formBottomBar(launchState: NewAgentLaunchState) -> some View {
+        if let hint = launchState.bottomBarHint {
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        HStack(spacing: 8) {
+            if focusedField != nil {
+                Button {
+                    focusedField = nil
+                } label: {
+                    Label("Hide the keyboard", systemImage: "keyboard.chevron.compact.down")
+                        .labelStyle(.iconOnly)
+                        .font(.title3)
+                        .touchTarget()
+                }
+            }
+            Button(action: start) {
+                Group {
+                    if outbox.locked {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Starting…")
+                        }
+                    } else {
+                        Label("Start", systemImage: "play.fill")
+                    }
+                }
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .touchTarget()
+            }
+            .prominentAction()
+            .disabled(!launchState.canStart)
+        }
     }
 
     private var dismissTitle: String {
@@ -284,15 +297,11 @@ extension NewAgentView {
         return outbox.locked ? "Close" : "Cancel"
     }
 
-    private var targetMachine: Machine? {
-        luned.model?.machines.first { $0.name == machine }
+    private var targetReach: MachineReach? {
+        luned.machineReaches.first { $0.name == machine }
     }
 
-    private var reach: NewAgentReach {
-        NewAgentReach(targetMachine)
-    }
-
-    private var launchState: NewAgentLaunchState {
+    private func launchState(for reach: NewAgentReach) -> NewAgentLaunchState {
         NewAgentLaunchState(
             machine: machine,
             reach: reach,
@@ -311,7 +320,7 @@ extension NewAgentView {
         if case .sent(let words) = outbox.outgoing { words } else { nil }
     }
 
-    private func handoffStatus(for landed: Landed) -> NewAgentHandoffStatus {
+    private func handoffStatus(for landed: Landed, reach: NewAgentReach) -> NewAgentHandoffStatus {
         NewAgentHandoffStatus(
             destination: handoffDestination(for: landed),
             machine: machine,
@@ -348,7 +357,7 @@ extension NewAgentView {
     }
 
     private func startDictation() {
-        guard launchState.canDictate else { return }
+        guard launchState(for: NewAgentReach(targetReach)).canDictate else { return }
         focusedField = nil
         dictation.toggle(into: outbox)
     }
@@ -368,7 +377,7 @@ extension NewAgentView {
     }
 
     private func start() {
-        guard launchState.canStart else { return }
+        guard launchState(for: NewAgentReach(targetReach)).canStart else { return }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil

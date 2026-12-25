@@ -1,5 +1,6 @@
 import Foundation
 import LunePhone
+import Observation
 import Testing
 
 @testable import Lune
@@ -26,7 +27,21 @@ struct NewAgentStateTests {
         #expect(NewAgentReach(targetMachineState(reached: .reached)) == .reached)
         #expect(NewAgentReach(targetMachineState(reached: .reaching)) == .reaching)
         #expect(NewAgentReach(offline) == .offline)
-        #expect(NewAgentReach(nil) == .offline)
+        #expect(NewAgentReach(Machine?.none) == .offline)
+    }
+
+    @Test func reachFromMachineReachMatchesReachFromMachine() {
+        let cases: [Machine?] = [
+            targetMachineState(reached: .reached),
+            targetMachineState(reached: .reaching),
+            targetMachineState(reached: .unreached(why: Explained("offline"), since: nil)),
+            nil,
+        ]
+
+        for machine in cases {
+            let reach = machine.map(MachineReach.init)
+            #expect(NewAgentReach(reach) == NewAgentReach(machine))
+        }
     }
 
     @Test func launchStateBlocksStartRetryAndDictationWhileReachingOrOffline() {
@@ -208,5 +223,110 @@ struct NewAgentStateTests {
         }
         #expect(!readyWhileOffline.showsProgress)
         #expect(readyWhileOffline.statusMessage == nil)
+    }
+}
+
+@MainActor
+struct NewAgentLaunchOptionAndObservationTests {
+    @Test func launchOptionCacheRefreshesOnlyWhenHarnessOrPermissionModeChanges() {
+        var effortCalls: [Harness] = []
+        var noticeCalls: [(Harness, PermissionMode)] = []
+        var cache = NewAgentLaunchOptionCache(
+            harness: .claudeCode,
+            permissionMode: nil,
+            loadEffortLevels: { harness in
+                effortCalls.append(harness)
+                return harness == .claudeCode ? ["low", "high"] : ["minimal", "medium"]
+            },
+            loadPermissionNotice: { harness, mode in
+                noticeCalls.append((harness, mode))
+                return "\(harness)-\(mode)"
+            }
+        )
+
+        #expect(effortCalls == [.claudeCode])
+        #expect(noticeCalls.isEmpty)
+        #expect(cache.effortLevels == ["low", "high"])
+        #expect(cache.permissionNotice == nil)
+
+        cache.update(harness: .claudeCode, permissionMode: nil)
+        #expect(effortCalls == [.claudeCode])
+        #expect(noticeCalls.isEmpty)
+
+        cache.update(harness: .claudeCode, permissionMode: .auto)
+        #expect(effortCalls == [.claudeCode])
+        #expect(noticeCalls.count == 1)
+        #expect(noticeCalls[0].0 == .claudeCode)
+        #expect(noticeCalls[0].1 == .auto)
+        #expect(cache.permissionNotice == "\(Harness.claudeCode)-\(PermissionMode.auto)")
+
+        cache.update(harness: .claudeCode, permissionMode: .auto)
+        #expect(effortCalls == [.claudeCode])
+        #expect(noticeCalls.count == 1)
+
+        cache.update(harness: .codex, permissionMode: .auto)
+        #expect(effortCalls == [.claudeCode, .codex])
+        #expect(noticeCalls.count == 2)
+        #expect(noticeCalls[1].0 == .codex)
+        #expect(noticeCalls[1].1 == .auto)
+        #expect(cache.effortLevels == ["minimal", "medium"])
+        #expect(cache.permissionNotice == "\(Harness.codex)-\(PermissionMode.auto)")
+
+        cache.update(harness: .codex, permissionMode: nil)
+        #expect(effortCalls == [.claudeCode, .codex])
+        #expect(noticeCalls.count == 2)
+        #expect(cache.permissionNotice == nil)
+    }
+
+    @Test func machineReachesDoesNotWakeOnUnrelatedModelUpdates() async throws {
+        let suiteName = "lune-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let terminal = FakeTerminalKey(machine: "vps", visitKey: "4-999")
+        let reachState = LockedBox<Reached>(.reached)
+        let luned = Luned(
+            defaults: defaults,
+            visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
+            gatherWindow: .milliseconds(20),
+            initialVisits: FakeVisits(),
+            gatherCompute: { input in
+                let seen = !input.visits.listed().isEmpty
+                let agent = sampleAgent(
+                    machine: "vps",
+                    sessionCostMicroUsd: seen ? 500 : 100,
+                    terminal: terminal,
+                    status: .waiting(why: .permission, message: "Run?"),
+                    mark: seen ? .idle : .finished,
+                    since: Date(timeIntervalSince1970: 100))
+                let reached = reachState.withLock { $0 }
+                return Model(
+                    machines: [targetMachineState(name: "vps", reached: reached)],
+                    inbox: [agent],
+                    flows: [],
+                    needs: [],
+                    subscriptions: [])
+            })
+
+        try luned.add("vps")
+        await luned.waitForGather()
+
+        let wakes = LockedBox<Int>(0)
+        withObservationTracking {
+            #expect(luned.machineReaches.first { $0.name == "vps" }?.isReached == true)
+        } onChange: {
+            wakes.withLock { $0 += 1 }
+        }
+
+        luned.saw(terminal)
+        await luned.waitForGather()
+        #expect(luned.agent(at: terminal)?.mark == .idle)
+        #expect(wakes.withLock { $0 } == 0)
+
+        reachState.withLock { $0 = .unreached(why: Explained("offline"), since: nil) }
+        luned.saw(FakeTerminalKey(machine: "vps", visitKey: "4-1000"))
+        await luned.waitForGather()
+        #expect(wakes.withLock { $0 } == 1)
+        #expect(luned.machineReaches.first { $0.name == "vps" }?.isReached == false)
     }
 }
