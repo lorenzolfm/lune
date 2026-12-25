@@ -546,6 +546,11 @@ impl TerminalPlace {
     }
 
     #[must_use]
+    pub fn worktree(&self) -> WorktreeId {
+        self.worktree.worktree
+    }
+
+    #[must_use]
     pub fn into_parts(self) -> (WorktreePlace, TerminalKey) {
         (self.worktree, self.terminal)
     }
@@ -3159,6 +3164,7 @@ pub enum Asked {
         worktree: Option<WorktreeId>,
     },
     ToggleMotion,
+    ToggleMute,
     Talk(crate::talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -5404,6 +5410,11 @@ impl Sidebar {
 
     pub fn whereabouts(&self) -> Option<Here> {
         self.state().whereabouts()
+    }
+
+    #[must_use]
+    pub fn mute_target(&self) -> Option<(crate::alerts::OwnedMuteTarget, String)> {
+        self.state().mute_target()
     }
 
     pub fn far_agent(&self) -> Option<&Destination> {
@@ -9662,6 +9673,48 @@ impl SidebarState {
         }
     }
 
+    fn mute_target(&self) -> Option<(crate::alerts::OwnedMuteTarget, String)> {
+        let spot = self.lit_spot()?;
+        let machine = spot.machine();
+        match self.folding_of(spot) {
+            Folding::Machine => {
+                let label = match &machine {
+                    Machine::Local => self.this.clone(),
+                    Machine::Remote(destination) => destination.to_string(),
+                };
+                Some((crate::alerts::OwnedMuteTarget::Machine(machine), label))
+            }
+            Folding::Project(project) => {
+                let label = spot.place().map_or_else(
+                    || format!("project {}", project.get()),
+                    |place| place.listed().name.as_str().to_owned(),
+                );
+                Some((
+                    crate::alerts::OwnedMuteTarget::Project(machine, project),
+                    label,
+                ))
+            }
+            Folding::Worktree(worktree) => {
+                let label = self
+                    .seen(&machine)
+                    .and_then(|seen| {
+                        seen.projects.iter().find_map(|known| {
+                            known
+                                .worktrees()
+                                .iter()
+                                .find(|wt| wt.place.worktree == worktree)
+                                .map(|wt| wt.name.as_str().to_owned())
+                        })
+                    })
+                    .unwrap_or_else(|| format!("worktree {}", worktree.get()));
+                Some((
+                    crate::alerts::OwnedMuteTarget::Worktree(machine, worktree),
+                    label,
+                ))
+            }
+        }
+    }
+
     fn toggle(&mut self, now: SystemTime) {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
@@ -11808,6 +11861,7 @@ impl SidebarState {
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
             Done::Board { on, worktree } => Asked::Board { on, worktree },
             Done::ToggleMotion => Asked::ToggleMotion,
+            Done::ToggleMute => Asked::ToggleMute,
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,

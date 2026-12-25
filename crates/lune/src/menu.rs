@@ -2358,6 +2358,7 @@ impl Chain {
             | Offer::Board(_)
             | Offer::Section(_)
             | Offer::ToggleMotion
+            | Offer::ToggleMute
             | Offer::Talk(_)
             | Offer::TalkSpeaks
             | Offer::TalkHandsFree
@@ -2800,6 +2801,7 @@ enum Offer<'t> {
     Board(Option<WorktreeId>),
     Section(Showing),
     ToggleMotion,
+    ToggleMute,
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -3949,6 +3951,7 @@ impl Context {
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::PauseToasts => Offer::Log(LogCommand::TogglePause),
+            Action::ToggleMute => Offer::ToggleMute,
             Action::LogOpen => Offer::Log(LogCommand::Open),
             Action::LogClose => Offer::Log(LogCommand::Close),
             Action::LogYank => Offer::Log(LogCommand::Yank),
@@ -4598,6 +4601,7 @@ pub enum Done {
         worktree: Option<WorktreeId>,
     },
     ToggleMotion,
+    ToggleMute,
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -5754,6 +5758,7 @@ impl InteractiveMenu {
             }),
             Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::ToggleMotion => InteractiveDid::Closed(Done::ToggleMotion),
+            Offer::ToggleMute => InteractiveDid::Closed(Done::ToggleMute),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::TalkHandsFree => InteractiveDid::Closed(Done::TalkHandsFree),

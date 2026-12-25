@@ -542,6 +542,7 @@ actions! {
     LogYank,
     Dismiss,
     PauseToasts,
+    ToggleMute,
     PastedWorktree,
     PastedReview,
     PastedTackle,
@@ -1789,6 +1790,14 @@ impl Action {
                     "timer",
                     "accessibility",
                     "toggle",
+                ],
+            ),
+            Action::ToggleMute => sub(
+                Domain::Log,
+                'm',
+                "Mute notifications",
+                &[
+                    "unmute", "alerts", "silent", "quiet", "machine", "project", "worktree",
                 ],
             ),
             Action::LogOpen => sub(

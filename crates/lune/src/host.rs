@@ -514,6 +514,7 @@ pub enum Event {
         control: Control,
     },
     Folds(folds::Update),
+    Mutes(alerts::MuteUpdate),
     News(Box<news::Update>),
     Agent,
     Work {
@@ -3805,6 +3806,8 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
                 | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
             execute!(io::stdout(), PushKeyboardEnhancementFlags(flags))?;
         }
+        let notifications = luned::notifications::load();
+        let desktop = Desktop::start(&events, luned.clone(), notifications.config.clone());
         let arriving = Arriving {
             start,
             runs_in,
@@ -3814,9 +3817,10 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             theme: luned::theme::load(),
             accessibility: luned::accessibility::load(),
             keys: luned::keys::load(),
+            notifications,
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
-            desktop: Desktop::start(&events, luned.clone()),
+            desktop,
         };
         run_in(
             &mut terminal,
@@ -4019,6 +4023,7 @@ struct Arriving {
     theme: luned::theme::Setting,
     accessibility: luned::accessibility::Setting,
     keys: luned::keys::Setting,
+    notifications: luned::notifications::LoadedNotificationsConfig,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -5576,7 +5581,9 @@ impl Runner {
             }
             Effect::ReadAlert(due) => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
-                if let Some(read) = alerts::read(due, luned, &self.events) {
+                if let Some(read) =
+                    alerts::read_with_config(due, luned, &self.events, app.alerts.config())
+                {
                     app.apply_at(Event::Alerted(read), now);
                 }
             }
@@ -6717,6 +6724,7 @@ impl App {
             theme,
             accessibility,
             keys,
+            notifications,
             releases,
             graphics,
             desktop,
@@ -6725,6 +6733,10 @@ impl App {
         let folds = Folds::shared(state_folder);
         let folds_watched = (!folds.dirs().is_empty())
             .then(|| folds::watch(&folds, events.to_loop()))
+            .transpose();
+        let mutes = alerts::Mutes::shared(state_folder);
+        let mutes_watched = (!mutes.dirs().is_empty())
+            .then(|| alerts::watch_mutes(&mutes, events.to_loop()))
             .transpose();
         let news_watched = news::watch(&news, events.to_loop());
         let (agent, agent_unread) = Kept::shared(state_folder);
@@ -6773,11 +6785,29 @@ impl App {
         if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
+        let mutes_lost = mutes.lost().map(str::to_owned);
+        app.alerts = Alerts::with_config(app.focused, notifications.config, mutes);
+        for why in notifications.warnings {
+            app.sidebar.notify(Level::Warn, why);
+        }
+        if let Some(why) = mutes_lost {
+            app.sidebar.notify(
+                Level::Warn,
+                format!("notification mutes stay only for this run: {why}"),
+            );
+        }
         let mut watching = Vec::new();
         match folds_watched {
             Ok(watcher) => watching.extend(watcher),
             Err(error) => {
                 let why = format!("folds made elsewhere show from lune's next start: {error}");
+                app.sidebar.notify(Level::Warn, why);
+            }
+        }
+        match mutes_watched {
+            Ok(watcher) => watching.extend(watcher),
+            Err(error) => {
+                let why = format!("mutes made elsewhere apply from lune's next start: {error}");
                 app.sidebar.notify(Level::Warn, why);
             }
         }
@@ -6938,7 +6968,8 @@ impl App {
                 log::say(&format!("lune dropped a queued effect: {why}"));
             }
             Effect::ReadAlert(due) => {
-                self.apply_at(Event::Alerted(alerts::unread(&due, &why)), now);
+                let read = alerts::unread_with_config(&due, &why, self.alerts.config());
+                self.apply_at(Event::Alerted(read), now);
             }
             Effect::Pull { menu, .. } => self.apply_at(
                 Event::Pulled {
@@ -8240,6 +8271,11 @@ impl App {
             Event::ImageSlow(on) => self.sidebar.image_going(Some(on)),
             Event::Folds(update) => {
                 self.sidebar.refold(update, now.system) && self.sidebar_changed()
+            }
+            Event::Mutes(update) => {
+                let acts = self.alerts.apply_mutes(update);
+                self.alert(acts);
+                false
             }
             Event::Alerted(read) => {
                 if self.alerts.read(&read) {
@@ -12625,6 +12661,26 @@ impl App {
                     "reduced motion: off"
                 };
                 self.sidebar.notify(Level::Info, text.to_owned());
+            }
+            Asked::ToggleMute => {
+                if let Some((target, label)) = self.sidebar.mute_target() {
+                    let (muted, outcome, acts) = self.alerts.toggle_mute(target.as_target());
+                    self.alert(acts);
+                    let text = if muted {
+                        format!("muted notifications: {label}")
+                    } else {
+                        format!("unmuted notifications: {label}")
+                    };
+                    self.sidebar.notify(Level::Info, text);
+                    if outcome == alerts::MuteSet::SharingLost
+                        && let Some(why) = self.alerts.mutes().lost()
+                    {
+                        self.sidebar.notify(
+                            Level::Warn,
+                            format!("notification mutes stay only for this run: {why}"),
+                        );
+                    }
+                }
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
             Asked::TalkHandsFree => self.toggle_hands_free(now),
@@ -18391,6 +18447,7 @@ mod tests {
                 luned::accessibility::AccessibilityConfig::default(),
             ),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
+            notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -38736,6 +38793,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 luned::accessibility::AccessibilityConfig::default(),
             ),
             keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
+            notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -38795,6 +38853,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 luned::accessibility::AccessibilityConfig::default(),
             ),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
+            notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
