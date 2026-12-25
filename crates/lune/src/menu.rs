@@ -1965,9 +1965,11 @@ impl Prompt {
         match type_key(key, &mut self.typed) {
             Typed::Close => Prompted::Close,
             Typed::Back => Prompted::Back,
-            Typed::Typing => {
-                self.wrong = None;
-                self.retyped();
+            Typed::Typing { changed } => {
+                if changed {
+                    self.wrong = None;
+                    self.retyped();
+                }
                 Prompted::Typing(self)
             }
             Typed::Enter => {
@@ -1987,7 +1989,7 @@ impl Prompt {
     }
 
     pub fn paste(&mut self, text: &str) {
-        let _ = self.typed.push_str(text);
+        let _ = self.typed.insert_str(text);
         self.wrong = None;
         self.retyped();
     }
@@ -2038,6 +2040,11 @@ impl Prompt {
     #[must_use]
     pub fn typed(&self) -> &str {
         self.typed.as_str()
+    }
+
+    #[must_use]
+    pub fn typed_line(&self) -> &SingleLine<TYPED_BYTES_MAX> {
+        &self.typed
     }
 
     #[must_use]
@@ -2340,37 +2347,37 @@ const _: () = assert!(
 );
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProjectQuery(String);
+pub struct ProjectQuery(SingleLine<PROJECT_QUERY_BYTES_MAX>);
 
 impl ProjectQuery {
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     #[must_use]
     pub fn edit(&mut self, key: &KeyEvent) -> QueryKey {
-        let before = self.0.len();
-        let result = match type_key_bounded(key, &mut self.0, PROJECT_QUERY_BYTES_MAX) {
+        let result = match type_key(key, &mut self.0) {
             Typed::Close => QueryKey::Close,
             Typed::Back => QueryKey::Back,
-            Typed::Typing | Typed::Enter => {
-                if self.0.len() == before {
-                    QueryKey::Unchanged
-                } else {
+            Typed::Typing { changed } => {
+                if changed {
                     QueryKey::Changed
+                } else {
+                    QueryKey::Unchanged
                 }
             }
+            Typed::Enter => QueryKey::Unchanged,
         };
         assert!(
-            self.0.len() <= PROJECT_QUERY_BYTES_MAX,
+            self.0.as_str().len() <= PROJECT_QUERY_BYTES_MAX,
             "edited project query stays within PROJECT_QUERY_BYTES_MAX"
         );
         result
     }
 
     pub fn paste(&mut self, text: &str) {
-        push_bounded(&mut self.0, text, PROJECT_QUERY_BYTES_MAX);
+        let _ = self.0.insert_str(text);
     }
 }
 
@@ -2382,21 +2389,8 @@ pub enum QueryKey {
     Close,
 }
 
-fn push_bounded(into: &mut String, text: &str, max_bytes: usize) {
-    for c in text.chars().filter(|c| !c.is_control()) {
-        if into.len() + c.len_utf8() > max_bytes {
-            break;
-        }
-        into.push(c);
-    }
-    assert!(
-        into.len() <= max_bytes,
-        "pasted input stays within its byte bound"
-    );
-}
-
 enum Typed {
-    Typing,
+    Typing { changed: bool },
     Enter,
     Back,
     Close,
@@ -2410,51 +2404,62 @@ fn moves(key: &KeyEvent) -> Option<isize> {
     }
 }
 
-fn type_key(key: &KeyEvent, typed: &mut SingleLine<TYPED_BYTES_MAX>) -> Typed {
-    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+fn type_key<const BYTES_MAX: usize>(key: &KeyEvent, typed: &mut SingleLine<BYTES_MAX>) -> Typed {
+    let ctrl = key.modifiers == KeyModifiers::CONTROL;
+    if key.code == KeyCode::Char('c') && ctrl {
         return Typed::Close;
     }
-    if !bare(key) {
-        return Typed::Typing;
-    }
-    match key.code {
-        KeyCode::Esc => Typed::Back,
-        KeyCode::Backspace if typed.is_empty() => Typed::Back,
-        KeyCode::Backspace => {
-            typed.pop();
-            Typed::Typing
-        }
-        KeyCode::Enter => Typed::Enter,
-        KeyCode::Char(c) => {
-            let _ = typed.push(c);
-            Typed::Typing
-        }
-        _ => Typed::Typing,
-    }
-}
-
-fn type_key_bounded(key: &KeyEvent, typed: &mut String, max_bytes: usize) -> Typed {
-    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-        return Typed::Close;
-    }
-    if !bare(key) {
-        return Typed::Typing;
-    }
-    match key.code {
-        KeyCode::Esc => Typed::Back,
-        KeyCode::Backspace if typed.is_empty() => Typed::Back,
-        KeyCode::Backspace => {
-            typed.pop();
-            Typed::Typing
-        }
-        KeyCode::Enter => Typed::Enter,
-        KeyCode::Char(c) if !c.is_control() => {
-            if typed.len().saturating_add(c.len_utf8()) <= max_bytes {
-                typed.push(c);
+    if ctrl {
+        let changed = match key.code {
+            KeyCode::Backspace => typed.backspace(),
+            KeyCode::Char('a') => {
+                let _ = typed.move_home();
+                false
             }
-            Typed::Typing
+            KeyCode::Char('e') => {
+                let _ = typed.move_end();
+                false
+            }
+            KeyCode::Char('u') => typed.delete_to_start(),
+            KeyCode::Char('k') => typed.delete_to_end(),
+            KeyCode::Char('w') => typed.delete_word_backward(),
+            _ => false,
+        };
+        return Typed::Typing { changed };
+    }
+    if !bare(key) {
+        return Typed::Typing { changed: false };
+    }
+    match key.code {
+        KeyCode::Esc => Typed::Back,
+        KeyCode::Enter => Typed::Enter,
+        KeyCode::Backspace if typed.is_empty() => Typed::Back,
+        KeyCode::Backspace => Typed::Typing {
+            changed: typed.backspace(),
+        },
+        KeyCode::Delete => Typed::Typing {
+            changed: typed.delete(),
+        },
+        KeyCode::Left => {
+            let _ = typed.move_left();
+            Typed::Typing { changed: false }
         }
-        _ => Typed::Typing,
+        KeyCode::Right => {
+            let _ = typed.move_right();
+            Typed::Typing { changed: false }
+        }
+        KeyCode::Home => {
+            let _ = typed.move_home();
+            Typed::Typing { changed: false }
+        }
+        KeyCode::End => {
+            let _ = typed.move_end();
+            Typed::Typing { changed: false }
+        }
+        KeyCode::Char(c) => Typed::Typing {
+            changed: typed.insert(c),
+        },
+        _ => Typed::Typing { changed: false },
     }
 }
 
@@ -5737,6 +5742,16 @@ impl InteractiveMenu {
                 },
             },
             InteractiveStage::Typing { mut keys, prompt } => {
+                if key.code == KeyCode::Backspace
+                    && (bare(key) || key.modifiers == KeyModifiers::CONTROL)
+                    && prompt.typed().is_empty()
+                {
+                    return stays(
+                        InteractiveStage::Typing { keys, prompt },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    );
+                }
                 match prompt.key(key, context.machine(), &mut keys.agent) {
                     Prompted::Close => InteractiveDid::Closed(Done::Nothing),
                     Prompted::Back => stays(
@@ -6213,7 +6228,12 @@ impl InteractiveMenu {
                 )
             }
             InteractiveStage::Typing { keys, prompt } => {
-                let (query_line, col) = sidebar::query(prompt.typed(), width);
+                let viewport = prompt.typed_line().viewport(width.saturating_sub(1));
+                let col = 1u16.saturating_add(viewport.cursor_col);
+                let query_line = Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(viewport.text.to_owned(), Style::new().fg(ACCENT)),
+                ]);
                 text_cursor = Some((0, col));
                 let mut body = vec![query_line];
                 let harness_error = prompt.harness_error(keys.agent.harness());
@@ -10200,6 +10220,8 @@ mod tests {
         let (menu, _) = stays(opened(view_row(), Some('m')));
         let (menu, _) = stays(menu.key(&char('a')));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        assert!(matches!(menu.stage, InteractiveStage::Typing { .. }));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
         assert_eq!(
             title(match &menu.stage {
                 InteractiveStage::Choosing(keys) => keys,
@@ -14542,5 +14564,84 @@ mod tests {
                 } if intent == expected
             ));
         }
+    }
+
+    #[test]
+    fn prompt_and_project_query_support_mid_line_cursor_editing_and_keep_empty_backspace_open() {
+        let left = KeyEvent::from(KeyCode::Left);
+        let right = KeyEvent::from(KeyCode::Right);
+        let home = KeyEvent::from(KeyCode::Home);
+        let end = KeyEvent::from(KeyCode::End);
+        let delete = KeyEvent::from(KeyCode::Delete);
+        let bs = KeyEvent::from(KeyCode::Backspace);
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let ctrl_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+
+        let mut query = ProjectQuery::default();
+        query.paste("fix typo");
+        assert_eq!(query.as_str(), "fix typo");
+        assert_eq!(query.edit(&ctrl_w), QueryKey::Changed);
+        assert_eq!(query.as_str(), "fix ");
+        assert_eq!(query.edit(&ctrl_a), QueryKey::Unchanged);
+        assert_eq!(query.edit(&bs), QueryKey::Unchanged);
+        assert_eq!(query.edit(&delete), QueryKey::Changed);
+        assert_eq!(query.as_str(), "ix ");
+        assert_eq!(query.edit(&char('f')), QueryKey::Changed);
+        assert_eq!(query.as_str(), "fix ");
+        assert_eq!(query.edit(&ctrl_e), QueryKey::Unchanged);
+        query.paste("now");
+        assert_eq!(query.as_str(), "fix now");
+        assert_eq!(query.edit(&left), QueryKey::Unchanged);
+        assert_eq!(query.edit(&left), QueryKey::Unchanged);
+        assert_eq!(query.edit(&ctrl_k), QueryKey::Changed);
+        assert_eq!(query.as_str(), "fix n");
+        assert_eq!(query.edit(&ctrl_u), QueryKey::Changed);
+        assert_eq!(query.as_str(), "");
+
+        let project = ProjectRow::new("alpha", 7);
+        let mut prompt = Prompt::branch(project);
+        let mut agent = Picked::ByYou(CLAUDE);
+        let step = |prompt: Prompt, key: &KeyEvent, agent: &mut Picked| match prompt.key(
+            key,
+            &Machine::Local,
+            agent,
+        ) {
+            Prompted::Typing(next) => next,
+            other => panic!("expected Prompted::Typing, got {other:?}"),
+        };
+
+        prompt.paste("feat/brnch");
+        prompt = step(prompt, &left, &mut agent);
+        prompt = step(prompt, &left, &mut agent);
+        prompt = step(prompt, &left, &mut agent);
+        prompt = step(prompt, &char('a'), &mut agent);
+        assert_eq!(prompt.typed(), "feat/branch");
+        assert_eq!(prompt.typed_line().cursor(), 8);
+
+        prompt = step(prompt, &home, &mut agent);
+        assert_eq!(prompt.typed_line().cursor(), 0);
+        prompt = step(prompt, &bs, &mut agent);
+        assert_eq!(prompt.typed(), "feat/branch");
+        prompt = step(prompt, &right, &mut agent);
+        assert_eq!(prompt.typed_line().cursor(), 1);
+        prompt = step(prompt, &end, &mut agent);
+        assert_eq!(prompt.typed_line().cursor(), 11);
+
+        let (menu, _) = stays(opened(view_row(), Some('m')));
+        let (menu, _) = stays(menu.key(&char('a')));
+        let (mut menu, _) = stays(menu.key(&bs));
+        assert!(matches!(menu.stage, InteractiveStage::Typing { .. }));
+        assert!(menu.paste("abcdefghijkl"));
+        let (lines_end, _, _, cursor_end) = menu.lines(10, 6, SpinnerFrame::REST);
+        assert_eq!(text(&lines_end)[1], " efghijkl");
+        assert_eq!(cursor_end, Some((1, 9)));
+
+        let (menu, _) = stays(menu.key(&home));
+        let (lines_home, _, _, cursor_home) = menu.lines(10, 6, SpinnerFrame::REST);
+        assert_eq!(text(&lines_home)[1], " abcdefghi");
+        assert_eq!(cursor_home, Some((1, 1)));
     }
 }

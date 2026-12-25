@@ -19,9 +19,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
 
 use crate::cadence::Cadence;
+use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
@@ -231,7 +231,7 @@ pub struct ForwardsModal {
     ports: PortsState,
     next_fetch: u64,
     active: Vec<ForwardEntry>,
-    input: String,
+    input: SingleLine<INPUT_BYTES_MAX>,
     cursor: usize,
 }
 
@@ -293,7 +293,7 @@ impl ForwardsModal {
                 ports: PortsState::Loading(token),
                 next_fetch,
                 active,
-                input: String::new(),
+                input: SingleLine::new(),
                 cursor: 0,
             },
             token,
@@ -415,22 +415,64 @@ impl ForwardsModal {
                     token,
                 };
             }
-            KeyCode::Backspace => {
-                self.input.pop();
-                self.cursor = 0;
+            KeyCode::Left if plain => {
+                let _ = self.input.move_left();
+                return Keyed::Nothing;
+            }
+            KeyCode::Right if plain => {
+                let _ = self.input.move_right();
+                return Keyed::Nothing;
+            }
+            KeyCode::Home if plain => {
+                let _ = self.input.move_home();
+                return Keyed::Nothing;
+            }
+            KeyCode::End if plain => {
+                let _ = self.input.move_end();
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('a') if ctrl => {
+                let _ = self.input.move_home();
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('e') if ctrl => {
+                let _ = self.input.move_end();
+                return Keyed::Nothing;
+            }
+            KeyCode::Backspace if plain || ctrl => {
+                if self.input.backspace() {
+                    self.cursor = 0;
+                }
+                return Keyed::Nothing;
+            }
+            KeyCode::Delete if plain => {
+                if self.input.delete() {
+                    self.cursor = 0;
+                }
                 return Keyed::Nothing;
             }
             KeyCode::Char('u') if ctrl => {
-                self.input.clear();
-                self.cursor = 0;
+                if self.input.delete_to_start() {
+                    self.cursor = 0;
+                }
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('k') if ctrl => {
+                if self.input.delete_to_end() {
+                    self.cursor = 0;
+                }
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('w') if ctrl => {
+                if self.input.delete_word_backward() {
+                    self.cursor = 0;
+                }
                 return Keyed::Nothing;
             }
             KeyCode::Char(ch) if plain && !ch.is_control() => {
-                if self.input.len() + ch.len_utf8() <= INPUT_BYTES_MAX {
-                    self.input.push(ch);
+                if self.input.insert(ch) {
                     self.cursor = 0;
                 }
-                assert!(self.input.len() <= INPUT_BYTES_MAX);
                 return Keyed::Nothing;
             }
             _ => {}
@@ -568,7 +610,7 @@ impl ForwardsModal {
     fn rows(&self) -> Vec<Row> {
         assert!(self.active.len() <= FORWARDS_MAX);
         let destination = self.destination();
-        let query = self.input.trim().to_ascii_lowercase();
+        let query = self.input.as_str().trim().to_ascii_lowercase();
         let mut rows = Vec::new();
 
         let detected = match &self.ports {
@@ -662,7 +704,7 @@ impl ForwardsModal {
         }
 
         if !query.is_empty()
-            && let Ok(spec) = ForwardSpec::parse(&self.input)
+            && let Ok(spec) = ForwardSpec::parse(self.input.as_str())
         {
             let already_visible = active_rows.iter().any(|row| {
                 matches!(
@@ -756,6 +798,9 @@ impl ForwardsModal {
         );
 
         let input_y = box_rect.y + 1;
+        let field_width = inner_width_usize.saturating_sub(2);
+        let viewport = self.input.viewport(field_width);
+        let viewport_cursor_col = viewport.cursor_col;
         let prompt = if self.input.is_empty() {
             Line::from(vec![
                 Span::styled("> ", moonlight::on(ACCENT, moonlight::LIFTED)),
@@ -768,7 +813,7 @@ impl ForwardsModal {
             Line::from(vec![
                 Span::styled("> ", moonlight::on(ACCENT, moonlight::LIFTED)),
                 Span::styled(
-                    self.input.as_str(),
+                    viewport.text,
                     moonlight::on(moonlight::TEXT, moonlight::LIFTED),
                 ),
             ])
@@ -883,7 +928,7 @@ impl ForwardsModal {
             .expect("footer width <= inner_width <= WIDTH_MAX");
         buffer.set_line(inner_x, footer_y, &footer, footer_width);
         let input_area = Rect::new(inner_x, input_y, inner_width, 1);
-        let input_col = u16::try_from(2 + self.input.width()).unwrap_or(u16::MAX);
+        let input_col = 2u16.saturating_add(viewport_cursor_col);
         let cursor = crate::cursor::CursorPlacement::text_input(
             ratatui::layout::Position::new(inner_x.saturating_add(input_col), input_y),
             input_area,
@@ -1486,12 +1531,12 @@ mod tests {
                     "plain '{ch}' in {word:?} must filter"
                 );
             }
-            assert_eq!(modal.input, word);
+            assert_eq!(modal.input.as_str(), word);
             assert_eq!(
                 modal.key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
                 Keyed::Nothing
             );
-            assert_eq!(modal.input, "");
+            assert_eq!(modal.input.as_str(), "");
         }
 
         assert_eq!(
@@ -1502,7 +1547,7 @@ mod tests {
             modal.key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::SUPER)),
             Keyed::Nothing
         );
-        assert_eq!(modal.input, "");
+        assert_eq!(modal.input.as_str(), "");
 
         assert_eq!(
             modal.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
@@ -1842,5 +1887,123 @@ mod tests {
             joined.contains("! port scan failed: permission denied"),
             "expected compact port scan error notice alongside active forwards:\n{joined}"
         );
+    }
+
+    #[test]
+    fn modal_supports_mid_line_editing_horizontal_scroll_and_keeps_ctrl_d_and_row_selection() {
+        let (mut modal, _token) = ForwardsModal::open(
+            vec![destination("vps")],
+            Some(&destination("vps")),
+            None,
+            None,
+            vec![
+                ForwardEntry {
+                    id: ForwardId::new(1).unwrap(),
+                    destination: destination("vps"),
+                    bind_address: BindAddress::localhost(),
+                    local_port: Port::new(3000).unwrap(),
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(3000).unwrap(),
+                    process_name: SafeLabel::clean("alpha-service"),
+                    terminal: None,
+                    health: ForwardHealth::Healthy,
+                },
+                ForwardEntry {
+                    id: ForwardId::new(2).unwrap(),
+                    destination: destination("vps"),
+                    bind_address: BindAddress::localhost(),
+                    local_port: Port::new(3001).unwrap(),
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(3001).unwrap(),
+                    process_name: SafeLabel::clean("beta-service"),
+                    terminal: None,
+                    health: ForwardHealth::Healthy,
+                },
+            ],
+        )
+        .unwrap();
+
+        let type_str = |modal: &mut ForwardsModal, text: &str| {
+            for ch in text.chars() {
+                assert_eq!(
+                    modal.key(&KeyEvent::from(KeyCode::Char(ch))),
+                    Keyed::Nothing
+                );
+            }
+        };
+
+        type_str(&mut modal, "service");
+        assert_eq!(modal.key(&KeyEvent::from(KeyCode::Down)), Keyed::Nothing);
+        assert_eq!(modal.cursor, 1);
+
+        assert_eq!(modal.key(&KeyEvent::from(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(modal.key(&KeyEvent::from(KeyCode::Home)), Keyed::Nothing);
+        assert_eq!(modal.key(&KeyEvent::from(KeyCode::End)), Keyed::Nothing);
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.cursor, 1);
+
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Keyed::CloseForward {
+                destination: destination("vps"),
+                id: ForwardId::new(2).unwrap(),
+            }
+        );
+
+        assert_eq!(modal.key(&KeyEvent::from(KeyCode::Home)), Keyed::Nothing);
+        type_str(&mut modal, "beta ");
+        assert_eq!(modal.input.as_str(), "beta service");
+        assert_eq!(modal.cursor, 0);
+
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.input.as_str(), "beta ");
+
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.input.as_str(), "");
+
+        let long_input = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        type_str(&mut modal, long_input);
+        let area = Rect::new(0, 0, WIDTH_MIN, HEIGHT_MAX);
+        let mut buffer = Buffer::empty(area);
+        let (_, cursor_end) = modal.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        let lines_end = buffer_lines(&buffer, area);
+        let input_row_end = &lines_end[2];
+        assert!(
+            input_row_end.contains("XYZ"),
+            "expected tail of long input to be visible: {input_row_end:?}"
+        );
+        assert!(
+            !input_row_end.contains("0123"),
+            "expected head of long input to scroll off left: {input_row_end:?}"
+        );
+        let cursor_end = cursor_end.expect("expected text input cursor at end");
+        assert_eq!(cursor_end.role, crate::cursor::CursorRole::TextInput);
+        assert!(cursor_end.position.x < area.right() - 2);
+
+        assert_eq!(modal.key(&KeyEvent::from(KeyCode::Home)), Keyed::Nothing);
+        let mut buffer_home = Buffer::empty(area);
+        let (_, cursor_home) = modal.draw(&mut buffer_home, area, SystemTime::UNIX_EPOCH);
+        let lines_home = buffer_lines(&buffer_home, area);
+        let input_row_home = &lines_home[2];
+        assert!(
+            input_row_home.contains("> 0123456789"),
+            "expected start of long input to be visible after Home: {input_row_home:?}"
+        );
+        let cursor_home = cursor_home.expect("expected text input cursor at home");
+        assert_eq!(cursor_home.role, crate::cursor::CursorRole::TextInput);
+        assert_eq!(cursor_home.position.x, area.x + 1 + 2 + 2);
     }
 }
