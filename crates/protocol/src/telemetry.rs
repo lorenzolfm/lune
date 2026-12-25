@@ -77,16 +77,6 @@ impl UsedPermille {
     }
 
     #[must_use]
-    pub const fn whole_percent_rounded(self) -> u8 {
-        ((self.0 + 5) / 10) as u8
-    }
-
-    #[must_use]
-    pub const fn whole_percent_floor(self) -> u8 {
-        (self.0 / 10) as u8
-    }
-
-    #[must_use]
     pub const fn tenths(self) -> u8 {
         (self.0 % 10) as u8
     }
@@ -593,15 +583,6 @@ mod tests {
 
         assert_eq!(UsedPermille::of_api(1000), Some(UsedPermille::FULL));
         assert_eq!(UsedPermille::of_api(1001), None);
-        assert_eq!(
-            UsedPermille::try_new(246).unwrap().whole_percent_rounded(),
-            25
-        );
-        assert_eq!(
-            UsedPermille::try_new(244).unwrap().whole_percent_rounded(),
-            24
-        );
-        assert_eq!(UsedPermille::try_new(19).unwrap().whole_percent_floor(), 1);
         assert_eq!(UsedPermille::try_new(19).unwrap().tenths(), 9);
     }
 

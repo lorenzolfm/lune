@@ -62,11 +62,6 @@ impl ForwardId {
         }
     }
 
-    #[must_use]
-    pub const fn from_non_zero(id: NonZeroU64) -> Self {
-        Self(id)
-    }
-
     pub fn of_api(raw: u64) -> Result<Self, String> {
         Self::new(raw).ok_or_else(|| "forward id cannot be 0".to_owned())
     }

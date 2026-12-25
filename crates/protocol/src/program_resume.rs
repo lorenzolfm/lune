@@ -673,11 +673,6 @@ impl ResumeCwdSource {
     }
 
     #[must_use]
-    pub const fn is_explicit(&self) -> bool {
-        matches!(self, ResumeCwdSource::Explicit(_))
-    }
-
-    #[must_use]
     pub fn to_daemon(&self) -> v1::resume_record_info::Cwd {
         match self {
             ResumeCwdSource::Explicit(dir) => {

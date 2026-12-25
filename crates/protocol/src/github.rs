@@ -166,11 +166,6 @@ pub enum Mergeability {
 
 impl Mergeability {
     #[must_use]
-    pub fn is_conflicting(self) -> bool {
-        matches!(self, Mergeability::Conflicting)
-    }
-
-    #[must_use]
     pub fn to_api(self) -> v1::Mergeability {
         match self {
             Mergeability::Mergeable => v1::Mergeability::Mergeable,
