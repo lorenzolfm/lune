@@ -57,8 +57,8 @@ use crate::machines::Machine;
 use crate::menu::{self, PaneKey};
 use crate::moonlight;
 use crate::review::{
-    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewFindingsContext, ReviewPane,
-    RibbonOverlay,
+    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewDiffContext,
+    ReviewFindingsContext, ReviewPane, RibbonOverlay,
 };
 use crate::review_findings::{
     self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome,
@@ -250,6 +250,27 @@ pub enum VisualSync {
     Active,
     ActiveUnderOverlay,
     Inactive(VisualExit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbackCommand {
+    Search,
+    NextMatch,
+    PrevMatch,
+    SelectChar,
+    SelectLine,
+    Yank,
+    Top,
+    Bottom,
+    NextWord,
+    PrevWord,
+    TextFlash,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollbackContext {
+    pub selecting: bool,
+    pub has_search: bool,
 }
 
 pub enum VisualKeyed {
@@ -3693,9 +3714,85 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn review_diff_context(&self) -> Option<ReviewDiffContext> {
+        let view = self.layout.focused()?;
+        self.layout
+            .reviews
+            .get(&view)
+            .and_then(ReviewPane::diff_context)
+    }
+
+    #[must_use]
+    pub fn dashboard_can_resolve(&self) -> bool {
+        self.layout
+            .focused()
+            .and_then(|view| self.layout.dashboards.get(&view))
+            .is_some_and(DashboardPane::can_resolve_need)
+    }
+
+    #[must_use]
+    pub fn resolve_dashboard_need(&self) -> ReviewAction {
+        let action = self
+            .layout
+            .focused()
+            .and_then(|view| self.layout.dashboards.get(&view))
+            .map_or(DashboardAction::None, DashboardPane::resolve_need);
+        match action {
+            DashboardAction::ResolveNeed(target) => ReviewAction::ResolveNeed(target),
+            DashboardAction::None | DashboardAction::Redraw | DashboardAction::Jump(_) => {
+                ReviewAction::None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn scrollback_context(&self) -> Option<ScrollbackContext> {
+        let key = self.layout.focused_key()?;
+        if !self.layout.screens.contains_key(&key) || self.layout.visual_typing() {
+            return None;
+        }
+        let (selecting, has_search) = match self.layout.active_visual() {
+            Some(session) => (
+                session.is_selecting(),
+                session.cursor.search_query().is_some(),
+            ),
+            None => (false, false),
+        };
+        Some(ScrollbackContext {
+            selecting,
+            has_search,
+        })
+    }
+
+    #[must_use]
+    pub fn scrollback_command(&mut self, command: ScrollbackCommand) -> VisualKeyed {
+        self.layout.go_prefix = GoPrefix::Idle;
+        let mux_socket = self
+            .watcher
+            .as_ref()
+            .and_then(|watcher| watcher.mux_socket.as_deref());
+        let Some((session, screen)) = self.layout.ensure_active_visual() else {
+            return VisualKeyed::Ignored;
+        };
+        let mut active = ActiveVisual {
+            number: self.number,
+            events: &self.events,
+            session,
+            screen,
+            mux_socket,
+        };
+        let (keyed, scroll) = active.run_command(command);
+        if let Some((terminal, scroll)) = scroll {
+            self.type_in(terminal, typed::Event::Scroll(scroll));
+        }
+        keyed
+    }
+
+    #[must_use]
     pub fn review_command(
         &mut self,
         command: ReviewCommand,
+        has_capacity: bool,
         shortcuts: SingleKeyShortcuts,
     ) -> ReviewAction {
         let Some(view) = self.layout.focused() else {
@@ -3744,7 +3841,7 @@ impl Viewed {
             .reviews
             .get_mut(&view)
             .map_or(ReviewAction::None, |pane| {
-                pane.run_command(command, shortcuts)
+                pane.run_command(command, has_capacity, shortcuts)
             })
     }
 
@@ -4922,23 +5019,11 @@ impl Viewed {
             return match key.code {
                 KeyCode::Char('t') if bare => VisualKeyed::Tab(Order::Next),
                 KeyCode::Char('T') if bare_or_shift => VisualKeyed::Tab(Order::Previous),
-                KeyCode::Char('g') if bare => {
-                    let Some((session, screen)) = self.layout.ensure_active_visual() else {
-                        return VisualKeyed::Changed;
-                    };
-                    let mut active = ActiveVisual {
-                        number: self.number,
-                        events: &self.events,
-                        session,
-                        screen,
-                        mux_socket,
-                    };
-                    let (keyed, scroll) = active.motion(Motion::Top);
-                    if let Some((terminal, scroll)) = scroll {
-                        self.type_in(terminal, typed::Event::Scroll(scroll));
-                    }
-                    keyed
-                }
+                KeyCode::Char('g') if bare => match self.scrollback_command(ScrollbackCommand::Top)
+                {
+                    VisualKeyed::Ignored => VisualKeyed::Changed,
+                    keyed => keyed,
+                },
                 _ => VisualKeyed::Changed,
             };
         }
@@ -5080,6 +5165,42 @@ impl<'a> ActiveVisual<'a> {
         }
     }
 
+    fn run_command(
+        &mut self,
+        command: ScrollbackCommand,
+    ) -> (VisualKeyed, Option<(TerminalKey, api::Scroll)>) {
+        match command {
+            ScrollbackCommand::Search => {
+                let _ = self.session.cancel_pending_read();
+                self.session.input = VisualInput::Searching(SingleLine::new());
+                (VisualKeyed::Changed, None)
+            }
+            ScrollbackCommand::NextMatch => self.search_step(true),
+            ScrollbackCommand::PrevMatch => self.search_step(false),
+            ScrollbackCommand::SelectChar => {
+                let _ = self.session.cancel_pending_read();
+                self.session.cursor.toggle_selection(SelectionKind::Char);
+                (VisualKeyed::Changed, None)
+            }
+            ScrollbackCommand::SelectLine => {
+                let _ = self.session.cancel_pending_read();
+                self.session.cursor.toggle_selection(SelectionKind::Line);
+                (VisualKeyed::Changed, None)
+            }
+            ScrollbackCommand::Yank => self.yank(),
+            ScrollbackCommand::Top => self.motion(Motion::Top),
+            ScrollbackCommand::Bottom => self.motion(Motion::Bottom),
+            ScrollbackCommand::NextWord => self.motion(Motion::WordNext),
+            ScrollbackCommand::PrevWord => self.motion(Motion::WordPrev),
+            ScrollbackCommand::TextFlash => {
+                let _ = self.session.cancel_pending_read();
+                let flash = TextFlash::from_screen(self.screen, self.session.cursor.screen_pos());
+                self.session.input = VisualInput::Flashing(flash);
+                (VisualKeyed::Changed, None)
+            }
+        }
+    }
+
     fn idle_key(
         &mut self,
         key: &KeyEvent,
@@ -5092,34 +5213,19 @@ impl<'a> ActiveVisual<'a> {
             PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => self.motion(Motion::Down),
             PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => self.motion(Motion::Up),
             PaneKey::Bare(KeyCode::Right) | PaneKey::Shortcut('l') => self.motion(Motion::Right),
-            PaneKey::Shortcut('w') => self.motion(Motion::WordNext),
-            PaneKey::Shortcut('b') => self.motion(Motion::WordPrev),
+            PaneKey::Shortcut('w') => self.run_command(ScrollbackCommand::NextWord),
+            PaneKey::Shortcut('b') => self.run_command(ScrollbackCommand::PrevWord),
             PaneKey::Ctrl('u') => self.motion(Motion::HalfPageUp),
             PaneKey::Ctrl('d') => self.motion(Motion::HalfPageDown),
-            PaneKey::Shortcut('G') if pressed => self.motion(Motion::Bottom),
-            PaneKey::Shortcut('n') => self.search_step(true),
-            PaneKey::Shortcut('N') => self.search_step(false),
-            PaneKey::Shortcut('/') if pressed => {
-                let _ = self.session.cancel_pending_read();
-                self.session.input = VisualInput::Searching(SingleLine::new());
-                (VisualKeyed::Changed, None)
-            }
-            PaneKey::Shortcut('v') if pressed => {
-                let _ = self.session.cancel_pending_read();
-                self.session.cursor.toggle_selection(SelectionKind::Char);
-                (VisualKeyed::Changed, None)
-            }
-            PaneKey::Shortcut('V') if pressed => {
-                let _ = self.session.cancel_pending_read();
-                self.session.cursor.toggle_selection(SelectionKind::Line);
-                (VisualKeyed::Changed, None)
-            }
-            PaneKey::Shortcut('y') if pressed => self.yank(),
+            PaneKey::Shortcut('G') if pressed => self.run_command(ScrollbackCommand::Bottom),
+            PaneKey::Shortcut('n') => self.run_command(ScrollbackCommand::NextMatch),
+            PaneKey::Shortcut('N') => self.run_command(ScrollbackCommand::PrevMatch),
+            PaneKey::Shortcut('/') if pressed => self.run_command(ScrollbackCommand::Search),
+            PaneKey::Shortcut('v') if pressed => self.run_command(ScrollbackCommand::SelectChar),
+            PaneKey::Shortcut('V') if pressed => self.run_command(ScrollbackCommand::SelectLine),
+            PaneKey::Shortcut('y') if pressed => self.run_command(ScrollbackCommand::Yank),
             PaneKey::Shortcut(TEXT_FLASH_KEY) if pressed => {
-                let _ = self.session.cancel_pending_read();
-                let flash = TextFlash::from_screen(self.screen, self.session.cursor.screen_pos());
-                self.session.input = VisualInput::Flashing(flash);
-                (VisualKeyed::Changed, None)
+                self.run_command(ScrollbackCommand::TextFlash)
             }
             PaneKey::Bare(KeyCode::Esc) if pressed => {
                 let cancelled_read = self.session.cancel_pending_read();
@@ -10569,5 +10675,112 @@ diff --git a/src/lib.rs b/src/lib.rs
             tabbed.tab_under(tab_crop.to_layout(Position::new(0, 0))),
             Some(ViewId::of(21).unwrap())
         );
+    }
+
+    #[test]
+    fn disabled_mode_scrollback_commands_drive_visual_workflows() {
+        use luned::mux::own::frames::Scrollback;
+
+        let scrollback = 0u32;
+        let screen_rows = ["alpha beta gamma", "delta alpha end ", "omega line three"];
+        let mock =
+            DelayedMockMux::start(None, 16, 3, scrollback, true, Arc::new(|_| String::new()));
+        let (mut viewed, _inbox, _dir) = viewed_with_scrollback_terminal(
+            mock.socket.clone(),
+            &screen_rows,
+            Scrollback::new(scrollback, 0).unwrap(),
+        );
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        let initial = viewed
+            .scrollback_context()
+            .expect("terminal has scrollback context");
+        assert!(!initial.selecting);
+        assert!(!initial.has_search);
+
+        assert!(matches!(
+            viewed.visual_key(
+                &press(KeyCode::Char('v'), KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled,
+            ),
+            VisualKeyed::Ignored
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::SelectChar),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.scrollback_context().expect("selecting").selecting);
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::NextWord),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::PrevWord),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Yank),
+            VisualKeyed::Copied(_)
+        ));
+        assert!(!viewed.scrollback_context().expect("after yank").selecting);
+
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::SelectLine),
+            VisualKeyed::Changed
+        ));
+        assert!(
+            viewed
+                .scrollback_context()
+                .expect("line selecting")
+                .selecting
+        );
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Top),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Bottom),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Yank),
+            VisualKeyed::Copied(_)
+        ));
+
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::Search),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.scrollback_context().is_none());
+        for ch in "alpha".chars() {
+            let _ = viewed.visual_key(
+                &press(KeyCode::Char(ch), KeyModifiers::NONE),
+                SingleKeyShortcuts::Disabled,
+            );
+        }
+        let _ = viewed.visual_key(
+            &press(KeyCode::Enter, KeyModifiers::NONE),
+            SingleKeyShortcuts::Disabled,
+        );
+        assert!(
+            viewed
+                .scrollback_context()
+                .expect("after search")
+                .has_search
+        );
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::NextMatch),
+            VisualKeyed::Changed
+        ));
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::PrevMatch),
+            VisualKeyed::Changed
+        ));
+
+        assert!(matches!(
+            viewed.scrollback_command(ScrollbackCommand::TextFlash),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.scrollback_context().is_none());
     }
 }

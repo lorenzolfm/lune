@@ -2738,7 +2738,7 @@ fn dashboard_respects_single_key_shortcuts_modes() {
         ),
         (
             SingleKeyShortcuts::Disabled,
-            "Tab next section · Shift-Tab back · Enter open  ",
+            "Tab next section · Shift-Tab back · Enter open · Space l R resolve",
         ),
     ] {
         let mut buffer = Buffer::empty(area);
@@ -2961,4 +2961,44 @@ fn step_tracker_renders_distinct_stage_glyphs_under_colourless() {
         .flat_map(|tracker| tracker.chars())
         .collect();
     assert_eq!(stage_symbols.len(), 6, "{stage_symbols:?}");
+}
+
+#[test]
+fn dashboard_resolve_need_command_works_in_disabled_mode() {
+    let mut fixture = mock_fixture();
+    let target_jump = Jump::View {
+        on: Machine::Local,
+        worktree: WorktreeId::of(70).unwrap(),
+        view: ViewId::of(71).unwrap(),
+    };
+    fixture.machines[0].0.asks.push(AskLine {
+        id: NonZeroU32::new(9).unwrap(),
+        project: "elo".to_owned(),
+        what: "token expired".to_owned(),
+        action: "gh auth login".to_owned(),
+        since: Some(wall() - Duration::from_secs(3600)),
+        jump: target_jump,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(fixture));
+    let _ = screen(&mut pane, 120, 40);
+
+    assert!(pane.can_resolve_need());
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('r')), SingleKeyShortcuts::Disabled),
+        DashboardAction::None
+    );
+    assert_eq!(
+        pane.resolve_need(),
+        DashboardAction::ResolveNeed(NeedTarget {
+            on: Machine::Local,
+            id: NonZeroU32::new(9).unwrap(),
+        })
+    );
+
+    let empty = board_single(Vec::new(), Vec::new(), Vec::new());
+    let mut empty_pane = DashboardPane::default();
+    empty_pane.show(Arc::new(empty));
+    assert!(!empty_pane.can_resolve_need());
+    assert_eq!(empty_pane.resolve_need(), DashboardAction::None);
 }

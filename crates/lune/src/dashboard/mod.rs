@@ -425,20 +425,26 @@ impl Nav {
                     Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
             }
-            PaneKey::Shortcut('r') if kind == KeyEventKind::Press => {
-                let Some(target) = &self.visible_need else {
-                    return DashboardAction::None;
-                };
-                match &self.chosen {
-                    Some(Chosen {
-                        selection: Selection::Need(chosen),
-                        ..
-                    }) if chosen == target => DashboardAction::ResolveNeed(target.clone()),
-                    _ => DashboardAction::None,
-                }
-            }
+            PaneKey::Shortcut('r') if kind == KeyEventKind::Press => self.resolve_need(),
             _ => DashboardAction::None,
         }
+    }
+
+    fn resolve_need(&self) -> DashboardAction {
+        let Some(target) = &self.visible_need else {
+            return DashboardAction::None;
+        };
+        match &self.chosen {
+            Some(Chosen {
+                selection: Selection::Need(chosen),
+                ..
+            }) if chosen == target => DashboardAction::ResolveNeed(target.clone()),
+            _ => DashboardAction::None,
+        }
+    }
+
+    fn can_resolve_need(&self) -> bool {
+        matches!(self.resolve_need(), DashboardAction::ResolveNeed(_))
     }
 }
 
@@ -535,6 +541,19 @@ impl DashboardPane {
         let at = Position::new(area.x + local.x, area.y + local.y);
         let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
         self.nav.wheeled(plan, area, notch, at);
+    }
+
+    #[must_use]
+    pub fn can_resolve_need(&self) -> bool {
+        self.loaded.is_some() && self.nav.can_resolve_need()
+    }
+
+    #[must_use]
+    pub fn resolve_need(&self) -> DashboardAction {
+        if self.loaded.is_none() {
+            return DashboardAction::None;
+        }
+        self.nav.resolve_need()
     }
 
     #[must_use]

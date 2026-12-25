@@ -104,6 +104,32 @@ pub fn split_right(right: Rect, open: bool) -> (Rect, Rect) {
     (views, panel)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffPanelCommand {
+    Reload,
+    NextFile,
+    PrevFile,
+    ToggleSelect,
+    AddComment,
+    EditComment,
+    BrowseComments,
+    SendComments,
+    UndoDeleteComment,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "context snapshot tracks independent diff panel action preconditions"
+)]
+pub struct DiffPanelContext {
+    pub populated: bool,
+    pub selecting: bool,
+    pub has_comments: bool,
+    pub has_comment_at_cursor: bool,
+    pub can_undo_comment: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffPanelAction {
     None,
@@ -1076,6 +1102,117 @@ impl DiffPanel {
         self.editor.is_some() || self.source_control.has_modal()
     }
 
+    #[must_use]
+    pub fn context(&self) -> Option<DiffPanelContext> {
+        if self.is_capturing_keys() || self.source_control.is_open() {
+            return None;
+        }
+        let (populated, selecting) = match &self.state {
+            PanelState::Loaded(LoadedState {
+                content: LoadedContent::Populated(rows),
+                ..
+            }) => (true, rows.is_selecting()),
+            PanelState::Loading
+            | PanelState::Failed { .. }
+            | PanelState::Loaded(LoadedState {
+                content: LoadedContent::Empty,
+                ..
+            }) => (false, false),
+        };
+        Some(DiffPanelContext {
+            populated,
+            selecting,
+            has_comments: !self.comments.is_empty(),
+            has_comment_at_cursor: self.has_comment_at_cursor(),
+            can_undo_comment: self.comments.can_undo(),
+        })
+    }
+
+    fn has_comment_at_cursor(&self) -> bool {
+        if self.comments.is_empty() {
+            return false;
+        }
+        let PanelState::Loaded(loaded) = &self.state else {
+            return false;
+        };
+        let LoadedContent::Populated(rows) = &loaded.content else {
+            return false;
+        };
+        let row = rows.current_row();
+        let patch = loaded.diff.patch();
+        if let Some(cache) = &self.comment_cache
+            && cache.key.comment_revision == self.comments.revision()
+        {
+            return cache.for_row(row, patch).next().is_some();
+        }
+        let PanelRow::File(file_row) = row else {
+            return false;
+        };
+        let Some(file) = patch.files.get(file_row.file_index()) else {
+            return false;
+        };
+        let file_path = file.path();
+        let matches = |side: CommentSide, line: u32| {
+            self.comments.comments().iter().any(|comment| {
+                let anchor = comment.anchor();
+                anchor.path() == file_path && anchor.side() == side && anchor.lines().end() == line
+            })
+        };
+        match file_row {
+            FileRow::Added(address) => matches(CommentSide::Right, address.get(file).line),
+            FileRow::Deleted(address) => matches(CommentSide::Left, address.get(file).line),
+            FileRow::Context(address) => {
+                let line = address.get(file);
+                matches(CommentSide::Left, line.old_line)
+                    || matches(CommentSide::Right, line.new_line)
+            }
+            FileRow::FileHeader { .. } | FileRow::HunkHeader { .. } | FileRow::Notice { .. } => {
+                false
+            }
+        }
+    }
+
+    pub fn run_command(
+        &mut self,
+        command: DiffPanelCommand,
+        has_capacity: bool,
+        shortcuts: SingleKeyShortcuts,
+    ) -> DiffPanelAction {
+        if self.is_capturing_keys() || self.source_control.is_open() {
+            return DiffPanelAction::None;
+        }
+        match command {
+            DiffPanelCommand::Reload => DiffPanelAction::Reload,
+            DiffPanelCommand::BrowseComments => {
+                self.editor = CommentDialog::browse(&self.comments);
+                DiffPanelAction::None
+            }
+            DiffPanelCommand::SendComments => self.send_comments(),
+            DiffPanelCommand::NextFile => {
+                self.step(DiffStep::NextFile);
+                DiffPanelAction::None
+            }
+            DiffPanelCommand::PrevFile => {
+                self.step(DiffStep::PreviousFile);
+                DiffPanelAction::None
+            }
+            DiffPanelCommand::ToggleSelect => {
+                if let PanelState::Loaded(loaded) = &mut self.state
+                    && let LoadedContent::Populated(rows) = &mut loaded.content
+                {
+                    rows.toggle_select();
+                }
+                DiffPanelAction::None
+            }
+            DiffPanelCommand::AddComment => self.open_new_comment_editor(shortcuts),
+            DiffPanelCommand::EditComment => {
+                self.open_edit_comment_at_cursor();
+                DiffPanelAction::None
+            }
+            DiffPanelCommand::UndoDeleteComment => self.undo_delete_comment(has_capacity),
+        }
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn source_control(&self) -> &SourceControlDrawer {
@@ -1206,14 +1343,13 @@ impl DiffPanel {
             return DiffPanelAction::Close;
         }
         if pane_key == PaneKey::Shortcut('r') && key.kind == KeyEventKind::Press {
-            return DiffPanelAction::Reload;
+            return self.run_command(DiffPanelCommand::Reload, has_capacity, shortcuts);
         }
         if pane_key == PaneKey::Shortcut('C') {
-            self.editor = CommentDialog::browse(&self.comments);
-            return DiffPanelAction::None;
+            return self.run_command(DiffPanelCommand::BrowseComments, has_capacity, shortcuts);
         }
         if pane_key == PaneKey::Shortcut('S') && key.kind == KeyEventKind::Press {
-            return self.send_comments();
+            return self.run_command(DiffPanelCommand::SendComments, has_capacity, shortcuts);
         }
         let body = self.content_body();
         if !matches!(
@@ -1269,10 +1405,14 @@ impl DiffPanel {
                     .expect("comment cache initialized");
                 rows.jump_end(patch, comments, body);
             }
-            PaneKey::Shortcut('v') => rows.toggle_select(),
-            PaneKey::Shortcut('c') => return self.open_new_comment_editor(shortcuts),
+            PaneKey::Shortcut('v') => {
+                return self.run_command(DiffPanelCommand::ToggleSelect, has_capacity, shortcuts);
+            }
+            PaneKey::Shortcut('c') => {
+                return self.run_command(DiffPanelCommand::AddComment, has_capacity, shortcuts);
+            }
             PaneKey::Shortcut('i') => {
-                self.open_edit_comment_at_cursor();
+                return self.run_command(DiffPanelCommand::EditComment, has_capacity, shortcuts);
             }
             PaneKey::Bare(KeyCode::Delete | KeyCode::Backspace) | PaneKey::Shortcut('d')
                 if key.kind == KeyEventKind::Press =>
@@ -1280,7 +1420,11 @@ impl DiffPanel {
                 return self.delete_comment_at_cursor(shortcuts);
             }
             PaneKey::Shortcut('u') if key.kind == KeyEventKind::Press => {
-                return self.undo_delete_comment(has_capacity);
+                return self.run_command(
+                    DiffPanelCommand::UndoDeleteComment,
+                    has_capacity,
+                    shortcuts,
+                );
             }
             _ => {}
         }
@@ -6231,5 +6375,143 @@ new mode 100755\n";
             panel.cursor_location(),
             Some(("crates/alpha/src/first.rs".to_owned(), None, None))
         );
+    }
+
+    #[test]
+    fn disabled_mode_menu_commands_drive_stranded_diff_panel_workflows() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 24));
+        let loading_ctx = panel.context().expect("loading panel exposes context");
+        assert!(!loading_ctx.populated);
+        assert_eq!(
+            panel.run_command(DiffPanelCommand::Reload, true, SingleKeyShortcuts::Disabled,),
+            DiffPanelAction::Reload
+        );
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        let loaded_ctx = panel.context().expect("loaded panel exposes context");
+        assert!(loaded_ctx.populated);
+        assert!(!loaded_ctx.selecting);
+
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Char('r')), true, SingleKeyShortcuts::Disabled),
+            DiffPanelAction::None
+        );
+
+        let before = panel.cursor_location();
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::NextFile,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::None
+        );
+        assert_ne!(panel.cursor_location(), before);
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::PrevFile,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::None
+        );
+        assert_eq!(panel.cursor_location(), before);
+
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Down), true, SingleKeyShortcuts::Disabled),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.key_with_capacity(&key(KeyCode::Down), true, SingleKeyShortcuts::Disabled),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::ToggleSelect,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::None
+        );
+        assert!(panel.context().expect("selecting").selecting);
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::AddComment,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::None
+        );
+        assert!(panel.is_capturing_keys());
+        assert!(panel.context().is_none());
+        for ch in "check this".chars() {
+            let _ = panel.key_with_capacity(
+                &key(KeyCode::Char(ch)),
+                true,
+                SingleKeyShortcuts::Disabled,
+            );
+        }
+        let _ = panel.key_with_capacity(
+            &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            true,
+            SingleKeyShortcuts::Disabled,
+        );
+        assert!(!panel.is_capturing_keys());
+        let with_comment = panel.context().expect("comment saved");
+        assert!(with_comment.has_comments);
+        assert!(with_comment.has_comment_at_cursor);
+
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::EditComment,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::None
+        );
+        assert!(panel.is_capturing_keys());
+        let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Disabled);
+
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::BrowseComments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::None
+        );
+        assert!(panel.is_capturing_keys());
+        let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Disabled);
+
+        assert!(matches!(
+            panel.run_command(
+                DiffPanelCommand::SendComments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::SendComments(_)
+        ));
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::BrowseComments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::None
+        );
+        let _ =
+            panel.key_with_capacity(&key(KeyCode::Char('d')), true, SingleKeyShortcuts::Disabled);
+        let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Disabled);
+        assert!(panel.context().expect("undo available").can_undo_comment);
+        assert_eq!(
+            panel.run_command(
+                DiffPanelCommand::UndoDeleteComment,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            DiffPanelAction::Info("comment restored")
+        );
+        assert!(panel.context().expect("restored").has_comments);
     }
 }

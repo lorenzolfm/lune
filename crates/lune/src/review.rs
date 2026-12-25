@@ -139,6 +139,41 @@ pub enum ReviewCommand {
     ActOnPicked,
     FileFollowUp,
     ReloadFindings,
+    ReloadDiff,
+    AddLocalComment,
+    EditLocalComment,
+    BrowseLocalComments,
+    SendLocalComments,
+    UndoDeleteLocalComment,
+    NextHunk,
+    PrevHunk,
+    NextFile,
+    PrevFile,
+    ToggleLayout,
+    ToggleFileTree,
+    MarkFileViewed,
+    ToggleSelect,
+    SearchDiff,
+    NextMatch,
+    PrevMatch,
+    ExplainSelection,
+    AskSelection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "context snapshot tracks independent review diff action preconditions"
+)]
+pub struct ReviewDiffContext {
+    pub loaded: bool,
+    pub in_diff: bool,
+    pub selecting: bool,
+    pub has_selection: bool,
+    pub has_search: bool,
+    pub has_local_comments: bool,
+    pub has_local_comment_at_cursor: bool,
+    pub can_undo_local_comment: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -802,6 +837,35 @@ impl ReviewPane {
     }
 
     #[must_use]
+    pub fn diff_context(&self) -> Option<ReviewDiffContext> {
+        if self.has_modal() || self.is_searching() {
+            return None;
+        }
+        let (loaded, in_diff, selecting, has_selection, has_search) = match &self.state {
+            PaneState::Loaded { viewer, .. } => (
+                true,
+                !viewer.is_tree_focused(),
+                viewer.is_selecting(),
+                viewer.selected_excerpt().is_some(),
+                viewer.committed_search().is_some(),
+            ),
+            PaneState::Loading | PaneState::Failed { .. } => (false, false, false, false, false),
+        };
+        let has_local_comment_at_cursor =
+            in_diff && !selecting && self.current_local_comment_id().is_some();
+        Some(ReviewDiffContext {
+            loaded,
+            in_diff,
+            selecting,
+            has_selection,
+            has_search,
+            has_local_comments: !self.local_comments.is_empty(),
+            has_local_comment_at_cursor,
+            can_undo_local_comment: in_diff && !selecting && self.local_comments.can_undo(),
+        })
+    }
+
+    #[must_use]
     pub fn tab_label(&self) -> String {
         match &self.state {
             PaneState::Loaded { viewer, .. }
@@ -858,14 +922,22 @@ impl ReviewPane {
     pub fn run_command(
         &mut self,
         command: ReviewCommand,
+        has_capacity: bool,
         shortcuts: SingleKeyShortcuts,
     ) -> ReviewAction {
+        if self.has_modal() || self.is_searching() {
+            return ReviewAction::None;
+        }
         let (_, body, _) = if self.last_area.is_empty() {
             (Rect::default(), Rect::default(), false)
         } else {
             self.sync_geometry(self.last_area)
         };
-        match command {
+        let viewport = usize::from(body.height).max(1);
+        let last_area = self.last_area;
+        let mut geometry_changed = false;
+        let mut cursor_moved = false;
+        let action = match command {
             ReviewCommand::NextFinding => {
                 self.step_finding(StepDirection::Next, body);
                 ReviewAction::None
@@ -878,8 +950,148 @@ impl ReviewPane {
             ReviewCommand::TogglePick => self.toggle_pick_for_current(),
             ReviewCommand::ActOnPicked => self.act_on_picked(shortcuts),
             ReviewCommand::FileFollowUp => self.file_followup_for_current(),
-            ReviewCommand::ReloadFindings => ReviewAction::Reload,
+            ReviewCommand::ReloadFindings | ReviewCommand::ReloadDiff => ReviewAction::Reload,
+            ReviewCommand::BrowseLocalComments => {
+                self.local_editor = CommentDialog::browse(&self.local_comments);
+                ReviewAction::None
+            }
+            ReviewCommand::AddLocalComment => {
+                let can_comment = matches!(
+                    &self.state,
+                    PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused()
+                );
+                if can_comment {
+                    self.open_new_local_comment_editor(shortcuts)
+                } else {
+                    ReviewAction::None
+                }
+            }
+            ReviewCommand::EditLocalComment => {
+                let in_diff = matches!(
+                    &self.state,
+                    PaneState::Loaded { viewer, .. }
+                        if !viewer.is_tree_focused() && !viewer.is_selecting()
+                );
+                if in_diff {
+                    let _ = self.open_edit_local_comment_at_cursor();
+                }
+                ReviewAction::None
+            }
+            ReviewCommand::SendLocalComments => {
+                let can_comment = matches!(
+                    &self.state,
+                    PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused()
+                );
+                if can_comment {
+                    self.send_local_comments()
+                } else {
+                    ReviewAction::None
+                }
+            }
+            ReviewCommand::UndoDeleteLocalComment => {
+                let in_diff = matches!(
+                    &self.state,
+                    PaneState::Loaded { viewer, .. }
+                        if !viewer.is_tree_focused() && !viewer.is_selecting()
+                );
+                if in_diff {
+                    self.undo_delete_local_comment(body, has_capacity)
+                } else {
+                    ReviewAction::None
+                }
+            }
+            ReviewCommand::ToggleFileTree => {
+                if let PaneState::Loaded { viewer, .. } = &mut self.state {
+                    viewer.toggle_sidebar();
+                    geometry_changed = true;
+                }
+                ReviewAction::None
+            }
+            ReviewCommand::MarkFileViewed => {
+                if let PaneState::Loaded { viewer, .. } = &mut self.state {
+                    viewer.toggle_viewed();
+                }
+                ReviewAction::None
+            }
+            ReviewCommand::NextHunk
+            | ReviewCommand::PrevHunk
+            | ReviewCommand::NextFile
+            | ReviewCommand::PrevFile
+            | ReviewCommand::ToggleLayout
+            | ReviewCommand::ToggleSelect
+            | ReviewCommand::SearchDiff
+            | ReviewCommand::NextMatch
+            | ReviewCommand::PrevMatch
+            | ReviewCommand::ExplainSelection
+            | ReviewCommand::AskSelection => {
+                let PaneState::Loaded { viewer, .. } = &mut self.state else {
+                    return ReviewAction::None;
+                };
+                if viewer.is_tree_focused() {
+                    return ReviewAction::None;
+                }
+                match command {
+                    ReviewCommand::NextHunk => {
+                        viewer.next_hunk(viewport);
+                        cursor_moved = true;
+                        ReviewAction::None
+                    }
+                    ReviewCommand::PrevHunk => {
+                        viewer.prev_hunk(viewport);
+                        cursor_moved = true;
+                        ReviewAction::None
+                    }
+                    ReviewCommand::NextFile => {
+                        viewer.next_file(viewport);
+                        cursor_moved = true;
+                        ReviewAction::None
+                    }
+                    ReviewCommand::PrevFile => {
+                        viewer.prev_file(viewport);
+                        cursor_moved = true;
+                        ReviewAction::None
+                    }
+                    ReviewCommand::ToggleLayout => {
+                        viewer.toggle_layout(body.width);
+                        cursor_moved = true;
+                        ReviewAction::None
+                    }
+                    ReviewCommand::ToggleSelect => {
+                        viewer.toggle_select();
+                        ReviewAction::None
+                    }
+                    ReviewCommand::SearchDiff => {
+                        viewer.start_search();
+                        ReviewAction::None
+                    }
+                    ReviewCommand::NextMatch => {
+                        viewer.search_next(viewport);
+                        cursor_moved = true;
+                        ReviewAction::None
+                    }
+                    ReviewCommand::PrevMatch => {
+                        viewer.search_prev(viewport);
+                        cursor_moved = true;
+                        ReviewAction::None
+                    }
+                    ReviewCommand::ExplainSelection => viewer
+                        .selected_excerpt()
+                        .map_or(ReviewAction::None, ReviewAction::Explain),
+                    ReviewCommand::AskSelection => viewer
+                        .selected_excerpt()
+                        .map_or(ReviewAction::None, ReviewAction::Ask),
+                    _ => unreachable!("matched diff-only review commands above"),
+                }
+            }
+        };
+        if geometry_changed && !last_area.is_empty() {
+            let (_, diff_area, _) = self.sync_geometry(last_area);
+            self.keep_display_visible(diff_area, None);
         }
+        if cursor_moved {
+            self.sync_selection_from_cursor(body);
+        }
+        action
     }
 
     #[cfg(test)]
@@ -909,15 +1121,14 @@ impl ReviewPane {
         }
         let pane_key = PaneKey::of(key, shortcuts);
         if pane_key == PaneKey::Shortcut('r') {
-            return ReviewAction::Reload;
+            return self.run_command(ReviewCommand::ReloadDiff, has_capacity, shortcuts);
         }
         let viewport = usize::from(body.height).max(1);
         let half_page = viewport.div_ceil(2);
         let last_area = self.last_area;
 
         if pane_key == PaneKey::Shortcut('C') {
-            self.local_editor = CommentDialog::browse(&self.local_comments);
-            return ReviewAction::None;
+            return self.run_command(ReviewCommand::BrowseLocalComments, has_capacity, shortcuts);
         }
         let in_diff = matches!(
             &self.state,
@@ -953,7 +1164,11 @@ impl ReviewPane {
                     return self.delete_local_comment_at_cursor(body, shortcuts);
                 }
                 PaneKey::Shortcut('u') if key.kind == KeyEventKind::Press => {
-                    return self.undo_delete_local_comment(body, has_capacity);
+                    return self.run_command(
+                        ReviewCommand::UndoDeleteLocalComment,
+                        has_capacity,
+                        shortcuts,
+                    );
                 }
                 PaneKey::Shortcut('x') => {
                     return self.toggle_pick_for_current();
@@ -972,10 +1187,18 @@ impl ReviewPane {
         if can_comment {
             match pane_key {
                 PaneKey::Shortcut('c') => {
-                    return self.open_new_local_comment_editor(shortcuts);
+                    return self.run_command(
+                        ReviewCommand::AddLocalComment,
+                        has_capacity,
+                        shortcuts,
+                    );
                 }
                 PaneKey::Shortcut('S') if key.kind == KeyEventKind::Press => {
-                    return self.send_local_comments();
+                    return self.run_command(
+                        ReviewCommand::SendLocalComments,
+                        has_capacity,
+                        shortcuts,
+                    );
                 }
                 _ => {}
             }
@@ -999,14 +1222,23 @@ impl ReviewPane {
                 PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => viewer.top(viewport),
                 PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => viewer.bottom(viewport),
                 PaneKey::Shortcut('f') => {
-                    viewer.toggle_sidebar();
-                    geometry_changed = true;
+                    return self.run_command(
+                        ReviewCommand::ToggleFileTree,
+                        has_capacity,
+                        shortcuts,
+                    );
                 }
                 PaneKey::Bare(KeyCode::Tab) => {
                     viewer.toggle_focus(can_show_tree);
                     geometry_changed = true;
                 }
-                PaneKey::Shortcut('m') => viewer.toggle_viewed(),
+                PaneKey::Shortcut('m') => {
+                    return self.run_command(
+                        ReviewCommand::MarkFileViewed,
+                        has_capacity,
+                        shortcuts,
+                    );
+                }
                 PaneKey::Bare(KeyCode::Enter) => {
                     viewer.activate_tree_entry(viewport);
                     cursor_moved = true;
@@ -1048,43 +1280,49 @@ impl ReviewPane {
                     cursor_moved = true;
                 }
                 PaneKey::Shortcut(']') => {
-                    viewer.next_hunk(viewport);
-                    cursor_moved = true;
+                    return self.run_command(ReviewCommand::NextHunk, has_capacity, shortcuts);
                 }
                 PaneKey::Shortcut('[') => {
-                    viewer.prev_hunk(viewport);
-                    cursor_moved = true;
+                    return self.run_command(ReviewCommand::PrevHunk, has_capacity, shortcuts);
                 }
                 PaneKey::Shortcut('}') => {
-                    viewer.next_file(viewport);
-                    cursor_moved = true;
+                    return self.run_command(ReviewCommand::NextFile, has_capacity, shortcuts);
                 }
                 PaneKey::Shortcut('{') => {
-                    viewer.prev_file(viewport);
-                    cursor_moved = true;
+                    return self.run_command(ReviewCommand::PrevFile, has_capacity, shortcuts);
                 }
                 PaneKey::Shortcut('s') => {
-                    viewer.toggle_layout(body.width);
-                    cursor_moved = true;
+                    return self.run_command(ReviewCommand::ToggleLayout, has_capacity, shortcuts);
                 }
                 PaneKey::Shortcut('f') => {
-                    viewer.toggle_sidebar();
-                    geometry_changed = true;
+                    return self.run_command(
+                        ReviewCommand::ToggleFileTree,
+                        has_capacity,
+                        shortcuts,
+                    );
                 }
                 PaneKey::Bare(KeyCode::Tab) => {
                     viewer.toggle_focus(can_show_tree);
                     geometry_changed = true;
                 }
-                PaneKey::Shortcut('m') => viewer.toggle_viewed(),
-                PaneKey::Shortcut('v') => viewer.toggle_select(),
-                PaneKey::Shortcut('/') => viewer.start_search(),
+                PaneKey::Shortcut('m') => {
+                    return self.run_command(
+                        ReviewCommand::MarkFileViewed,
+                        has_capacity,
+                        shortcuts,
+                    );
+                }
+                PaneKey::Shortcut('v') => {
+                    return self.run_command(ReviewCommand::ToggleSelect, has_capacity, shortcuts);
+                }
+                PaneKey::Shortcut('/') => {
+                    return self.run_command(ReviewCommand::SearchDiff, has_capacity, shortcuts);
+                }
                 PaneKey::Shortcut('n') => {
-                    viewer.search_next(viewport);
-                    cursor_moved = true;
+                    return self.run_command(ReviewCommand::NextMatch, has_capacity, shortcuts);
                 }
                 PaneKey::Shortcut('N') => {
-                    viewer.search_prev(viewport);
-                    cursor_moved = true;
+                    return self.run_command(ReviewCommand::PrevMatch, has_capacity, shortcuts);
                 }
                 PaneKey::Bare(KeyCode::Esc) => {
                     if viewer.is_selecting() {
@@ -1096,14 +1334,14 @@ impl ReviewPane {
                     }
                 }
                 PaneKey::Shortcut('e') => {
-                    if let Some(excerpt) = viewer.selected_excerpt() {
-                        return ReviewAction::Explain(excerpt);
-                    }
+                    return self.run_command(
+                        ReviewCommand::ExplainSelection,
+                        has_capacity,
+                        shortcuts,
+                    );
                 }
                 PaneKey::Shortcut('?') => {
-                    if let Some(excerpt) = viewer.selected_excerpt() {
-                        return ReviewAction::Ask(excerpt);
-                    }
+                    return self.run_command(ReviewCommand::AskSelection, has_capacity, shortcuts);
                 }
                 _ => {}
             },
@@ -6945,5 +7183,223 @@ diff --git a/src/sample.rs b/src/sample.rs
         assert_eq!(exact_text.trim(), format!("╰─{hint}─╯"));
         assert_eq!(exact_buf[(3, 0)].fg, moonlight::MUTE);
         assert_eq!(exact_buf[(3, 0)].bg, moonlight::SURFACE);
+    }
+
+    #[test]
+    fn disabled_mode_menu_commands_drive_stranded_review_diff_workflows() {
+        let mut pane = ReviewPane::loading();
+        let loading_ctx = pane.diff_context().expect("loading diff context");
+        assert!(!loading_ctx.loaded);
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::ReloadDiff,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::Reload
+        );
+
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        let area = Rect::new(0, 0, 140, 24);
+        pane.draw(&mut Buffer::empty(area), area, true, None);
+        let ctx = pane.diff_context().expect("loaded diff context");
+        assert!(ctx.loaded);
+        assert!(ctx.in_diff);
+        assert!(!ctx.has_search);
+
+        assert_eq!(
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Char('r')),
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::ToggleLayout,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::ToggleFileTree,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::MarkFileViewed,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.run_command(ReviewCommand::NextFile, true, SingleKeyShortcuts::Disabled,),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.run_command(ReviewCommand::PrevFile, true, SingleKeyShortcuts::Disabled,),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.run_command(ReviewCommand::NextHunk, true, SingleKeyShortcuts::Disabled,),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.run_command(ReviewCommand::PrevHunk, true, SingleKeyShortcuts::Disabled,),
+            ReviewAction::None
+        );
+
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::SearchDiff,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        assert!(pane.diff_context().is_none());
+        for ch in "let".chars() {
+            let _ = pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Char(ch)),
+                true,
+                SingleKeyShortcuts::Disabled,
+            );
+        }
+        let _ = pane.key_with_capacity(
+            &KeyEvent::from(KeyCode::Enter),
+            true,
+            SingleKeyShortcuts::Disabled,
+        );
+        assert!(pane.diff_context().expect("after search").has_search);
+        assert_eq!(
+            pane.run_command(ReviewCommand::NextMatch, true, SingleKeyShortcuts::Disabled,),
+            ReviewAction::None
+        );
+        assert_eq!(
+            pane.run_command(ReviewCommand::PrevMatch, true, SingleKeyShortcuts::Disabled,),
+            ReviewAction::None
+        );
+
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::ToggleSelect,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        assert!(pane.diff_context().expect("selecting").selecting);
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::AddLocalComment,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        assert!(pane.diff_context().is_none());
+        for ch in "nit".chars() {
+            let _ = pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Char(ch)),
+                true,
+                SingleKeyShortcuts::Disabled,
+            );
+        }
+        let _ = pane.key_with_capacity(
+            &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            true,
+            SingleKeyShortcuts::Disabled,
+        );
+        let with_comment = pane.diff_context().expect("saved local comment");
+        assert!(with_comment.has_local_comments);
+        assert!(with_comment.has_local_comment_at_cursor);
+
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::EditLocalComment,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        let _ = pane.key_with_capacity(
+            &KeyEvent::from(KeyCode::Esc),
+            true,
+            SingleKeyShortcuts::Disabled,
+        );
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::BrowseLocalComments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        let _ = pane.key_with_capacity(
+            &KeyEvent::from(KeyCode::Esc),
+            true,
+            SingleKeyShortcuts::Disabled,
+        );
+        assert!(matches!(
+            pane.run_command(
+                ReviewCommand::SendLocalComments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::SendComments(_)
+        ));
+        assert_eq!(
+            pane.run_command(
+                ReviewCommand::BrowseLocalComments,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None
+        );
+        let _ = pane.key_with_capacity(
+            &KeyEvent::from(KeyCode::Char('d')),
+            true,
+            SingleKeyShortcuts::Disabled,
+        );
+        let _ = pane.key_with_capacity(
+            &KeyEvent::from(KeyCode::Esc),
+            true,
+            SingleKeyShortcuts::Disabled,
+        );
+        assert!(pane.diff_context().expect("undo").can_undo_local_comment);
+        assert!(matches!(
+            pane.run_command(
+                ReviewCommand::UndoDeleteLocalComment,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::None | ReviewAction::Info(_)
+        ));
+        assert!(pane.diff_context().expect("restored").has_local_comments);
+
+        assert!(matches!(
+            pane.run_command(
+                ReviewCommand::ExplainSelection,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::Explain(_)
+        ));
+        assert!(matches!(
+            pane.run_command(
+                ReviewCommand::AskSelection,
+                true,
+                SingleKeyShortcuts::Disabled,
+            ),
+            ReviewAction::Ask(_)
+        ));
     }
 }

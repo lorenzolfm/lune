@@ -10040,28 +10040,7 @@ impl App {
                 if let Some(comments) = changed {
                     self.store_worktree_comments(&on, worktree, &comments);
                 }
-                match action {
-                    DiffPanelAction::None => {}
-                    DiffPanelAction::Close => self.close_diff_panel(now.system),
-                    DiffPanelAction::Reload => {
-                        let _ = self.fetch_diff_panel();
-                    }
-                    DiffPanelAction::Info(message) => {
-                        self.sidebar.notify(Level::Info, message.to_owned());
-                    }
-                    DiffPanelAction::Notice(message) => {
-                        self.sidebar.notify(Level::Warn, message);
-                    }
-                    DiffPanelAction::SendComments(batch) => {
-                        self.send_diff_comments(on, worktree, batch, now.system);
-                    }
-                    DiffPanelAction::SourceControl(ask) => {
-                        self.ask_source_control(&on, worktree, ask, now);
-                    }
-                    DiffPanelAction::FixCommitWithAgent(why) => {
-                        self.fix_commit_with_agent(&on, worktree, &why, now);
-                    }
-                }
+                self.handle_diff_panel_action(on, worktree, action, now);
                 true
             }
             OpenHolder::Terminal(_) => {
@@ -10473,27 +10452,78 @@ impl App {
     }
 
     fn context(&self) -> menu::Context {
-        let context = match self.pane.side() {
-            SplitSide::Sidebar(_) => self.sidebar.row_context(),
-            SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
-                Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
-                Some(Right::Worktree(viewed)) => {
-                    if viewed.reviews() || viewed.showing_findings() {
-                        self.sidebar
-                            .worktree_context()
-                            .with_review_findings(viewed.review_findings_context())
-                    } else if viewed.welcomes() || viewed.showing_dashboard() {
-                        self.sidebar.worktree_context()
-                    } else if let Some(view) = viewed.focused_sleeping() {
-                        self.sidebar.sleeping_context(view)
-                    } else {
-                        self.sidebar.view_context()
+        let context = match self.overlay() {
+            PanelOverlay::DiffPanel => {
+                let base = match self.pane.side() {
+                    SplitSide::Sidebar(_) => self.sidebar.row_context(),
+                    SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
+                        Some(Right::Home(shown)) => {
+                            self.sidebar.home_context(&shown.on, shown.project)
+                        }
+                        Some(Right::Worktree(_)) => self.sidebar.worktree_context(),
+                        Some(Right::Making(shown)) => {
+                            menu::Context::of_machine(shown.on.clone(), Origin::Views)
+                        }
+                        None => menu::Context::of_machine(Machine::Local, Origin::Views),
+                    },
+                };
+                base.with_diff_panel(
+                    self.diff_panel
+                        .as_ref()
+                        .and_then(|open| open.panel.context()),
+                )
+                .with_overnight_waiting_orders(false)
+            }
+            PanelOverlay::Log => match self.pane.side() {
+                SplitSide::Sidebar(_) => self
+                    .sidebar
+                    .row_context()
+                    .with_overnight_waiting_orders(false),
+                SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
+                    Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
+                    Some(Right::Worktree(_)) => self.sidebar.worktree_context(),
+                    Some(Right::Making(shown)) => {
+                        menu::Context::of_machine(shown.on.clone(), Origin::Views)
                     }
-                }
-                Some(Right::Making(shown)) => {
-                    menu::Context::of_machine(shown.on.clone(), Origin::Views)
-                }
-                None => menu::Context::of_machine(Machine::Local, Origin::Views),
+                    None => menu::Context::of_machine(Machine::Local, Origin::Views),
+                },
+            },
+            PanelOverlay::None => match self.pane.side() {
+                SplitSide::Sidebar(_) => self.sidebar.row_context(),
+                SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
+                    Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
+                    Some(Right::Worktree(viewed)) => {
+                        if viewed.reviews() {
+                            self.sidebar
+                                .worktree_context()
+                                .with_review_findings(viewed.review_findings_context())
+                                .with_review_diff(viewed.review_diff_context())
+                        } else if viewed.showing_findings() {
+                            self.sidebar
+                                .worktree_context()
+                                .with_review_findings(viewed.review_findings_context())
+                        } else if viewed.showing_dashboard() {
+                            self.sidebar
+                                .worktree_context()
+                                .with_dashboard_can_resolve(viewed.dashboard_can_resolve())
+                        } else if viewed.welcomes() {
+                            self.sidebar.worktree_context()
+                        } else if let Some(view) = viewed.focused_sleeping() {
+                            self.sidebar.sleeping_context(view)
+                        } else {
+                            let context = self.sidebar.view_context();
+                            if self.pane.side().is_insert() {
+                                context
+                            } else {
+                                context.with_scrollback(viewed.scrollback_context())
+                            }
+                        }
+                    }
+                    Some(Right::Making(shown)) => {
+                        menu::Context::of_machine(shown.on.clone(), Origin::Views)
+                    }
+                    None => menu::Context::of_machine(Machine::Local, Origin::Views),
+                },
             },
         };
         let pane_layout = self
@@ -10504,6 +10534,37 @@ impl App {
             .with_dictation_target(self.has_session_dictation_target())
             .with_pane_layout(pane_layout)
             .with_aloud_active(self.aloud_active())
+    }
+
+    fn handle_diff_panel_action(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        action: DiffPanelAction,
+        now: Moment,
+    ) {
+        match action {
+            DiffPanelAction::None => {}
+            DiffPanelAction::Close => self.close_diff_panel(now.system),
+            DiffPanelAction::Reload => {
+                let _ = self.fetch_diff_panel();
+            }
+            DiffPanelAction::Info(message) => {
+                self.sidebar.notify(Level::Info, message.to_owned());
+            }
+            DiffPanelAction::Notice(message) => {
+                self.sidebar.notify(Level::Warn, message);
+            }
+            DiffPanelAction::SendComments(batch) => {
+                self.send_diff_comments(on, worktree, batch, now.system);
+            }
+            DiffPanelAction::SourceControl(ask) => {
+                self.ask_source_control(&on, worktree, ask, now);
+            }
+            DiffPanelAction::FixCommitWithAgent(why) => {
+                self.fix_commit_with_agent(&on, worktree, &why, now);
+            }
+        }
     }
 
     fn palette(&self) -> Palette {
@@ -12035,11 +12096,67 @@ impl App {
             }
             Asked::ReviewCommand(command) => {
                 let shortcuts = self.sidebar.single_key_shortcuts();
+                let mut changed_comments = None;
                 let action = self
                     .pane
-                    .with_viewed_mut(|viewed| viewed.review_command(command, shortcuts))
+                    .with_viewed_mut(|viewed| {
+                        let before = viewed.review_comments().map(CommentBuffer::revision);
+                        let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                            || self
+                                .worktree_comments
+                                .contains_key(&(viewed.machine().clone(), viewed.worktree()));
+                        let action = viewed.review_command(command, has_capacity, shortcuts);
+                        if let Some(comments) = viewed.review_comments()
+                            && before != Some(comments.revision())
+                        {
+                            changed_comments = Some((
+                                viewed.machine().clone(),
+                                viewed.worktree(),
+                                comments.clone(),
+                            ));
+                        }
+                        action
+                    })
                     .unwrap_or(ReviewAction::None);
+                if let Some((on, worktree, comments)) = changed_comments {
+                    self.store_worktree_comments(&on, worktree, &comments);
+                }
                 let _ = self.handle_review_action(action, wall);
+            }
+            Asked::DiffPanelCommand(command) => {
+                let result = self.diff_panel.as_mut().map(|open| {
+                    let before = open.panel.comments().revision();
+                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                        || self
+                            .worktree_comments
+                            .contains_key(&(open.source.machine(), open.worktree));
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    let action = open.panel.run_command(command, has_capacity, shortcuts);
+                    let changed = (open.panel.comments().revision() != before)
+                        .then(|| open.panel.comments().clone());
+                    (open.source.machine(), open.worktree, action, changed)
+                });
+                if let Some((on, worktree, action, changed)) = result {
+                    if let Some(comments) = changed {
+                        self.store_worktree_comments(&on, worktree, &comments);
+                    }
+                    self.handle_diff_panel_action(on, worktree, action, now);
+                }
+            }
+            Asked::DashboardResolveNeed => {
+                let action = self
+                    .viewed()
+                    .map_or(ReviewAction::None, Viewed::resolve_dashboard_need);
+                let _ = self.handle_review_action(action, wall);
+            }
+            Asked::ScrollbackCommand(command) => {
+                if !self.pane.side().is_insert()
+                    && let Some(keyed) = self
+                        .pane
+                        .with_viewed_mut(|viewed| viewed.scrollback_command(command))
+                {
+                    let _ = self.apply_visual_keyed(keyed);
+                }
             }
             Asked::DiffPanel { on, worktree } => {
                 self.toggle_diff_panel(on, worktree, wall);

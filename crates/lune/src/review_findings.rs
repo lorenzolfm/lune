@@ -2291,6 +2291,25 @@ impl FindingsPane {
             crate::review::ReviewCommand::ActOnPicked => 'a',
             crate::review::ReviewCommand::FileFollowUp => 'f',
             crate::review::ReviewCommand::ReloadFindings => 'r',
+            crate::review::ReviewCommand::ReloadDiff
+            | crate::review::ReviewCommand::AddLocalComment
+            | crate::review::ReviewCommand::EditLocalComment
+            | crate::review::ReviewCommand::BrowseLocalComments
+            | crate::review::ReviewCommand::SendLocalComments
+            | crate::review::ReviewCommand::UndoDeleteLocalComment
+            | crate::review::ReviewCommand::NextHunk
+            | crate::review::ReviewCommand::PrevHunk
+            | crate::review::ReviewCommand::NextFile
+            | crate::review::ReviewCommand::PrevFile
+            | crate::review::ReviewCommand::ToggleLayout
+            | crate::review::ReviewCommand::ToggleFileTree
+            | crate::review::ReviewCommand::MarkFileViewed
+            | crate::review::ReviewCommand::ToggleSelect
+            | crate::review::ReviewCommand::SearchDiff
+            | crate::review::ReviewCommand::NextMatch
+            | crate::review::ReviewCommand::PrevMatch
+            | crate::review::ReviewCommand::ExplainSelection
+            | crate::review::ReviewCommand::AskSelection => return FindingsAction::None,
         };
         self.browse_key(PaneKey::Shortcut(shortcut), shortcuts)
     }
