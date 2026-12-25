@@ -60,6 +60,14 @@ extension OvernightOrder {
         return url
     }
 
+    func isRemoveEnabled(reached: Bool, busy: Bool = false) -> Bool {
+        canRemove && MachineReachability.canMutate(reached: reached, busy: busy)
+    }
+
+    func hasEnabledMenuActions(reached: Bool, busy: Bool = false) -> Bool {
+        issueURL != nil || isRemoveEnabled(reached: reached, busy: busy)
+    }
+
     fileprivate var status: OvernightOrderStatus {
         switch state {
         case .queued: OvernightOrderStatus(label: "Queued", tint: Palette.blue)
@@ -191,6 +199,14 @@ private struct OvernightOrderRow: View {
 
     private var hasActions: Bool { issueURL != nil || order.canRemove }
 
+    private var removeEnabled: Bool {
+        order.isRemoveEnabled(reached: reached, busy: busy)
+    }
+
+    private var hasEnabledMenuActions: Bool {
+        order.hasEnabledMenuActions(reached: reached, busy: busy)
+    }
+
     var body: some View {
         HStack {
             if let url = issueURL {
@@ -218,10 +234,19 @@ private struct OvernightOrderRow: View {
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
+                .disabled(!hasEnabledMenuActions)
             }
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) { remove }
-        .contextMenu { actions }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if removeEnabled {
+                remove
+            }
+        }
+        .contextMenu {
+            if hasEnabledMenuActions {
+                actions
+            }
+        }
     }
 
     @ViewBuilder private var actions: some View {
@@ -236,7 +261,7 @@ private struct OvernightOrderRow: View {
     @ViewBuilder private var remove: some View {
         if order.canRemove {
             Button("Remove", systemImage: "trash", role: .destructive, action: onRemove)
-                .disabled(!MachineReachability.canMutate(reached: reached, busy: busy))
+                .disabled(!removeEnabled)
         }
     }
 

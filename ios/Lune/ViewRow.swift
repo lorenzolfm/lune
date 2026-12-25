@@ -38,23 +38,22 @@ struct ViewRow: View {
                         .touchTarget()
                 }
                 .buttonStyle(.borderless)
+                .disabled(!canClose(terminal))
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if let terminal = view.key {
+            if let terminal = view.key, canClose(terminal) {
                 Button("Close", systemImage: "xmark") {
                     confirmClose(terminal)
                 }
                 .tint(Palette.fillRed)
-                .disabled(!canClose(terminal))
             }
         }
         .contextMenu {
-            if let terminal = view.key {
+            if let terminal = view.key, canClose(terminal) {
                 Button("Close", systemImage: "xmark", role: .destructive) {
                     confirmClose(terminal)
                 }
-                .disabled(!canClose(terminal))
             }
         }
         .destructiveConfirmation($confirmation)

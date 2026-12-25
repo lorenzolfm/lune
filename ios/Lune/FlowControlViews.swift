@@ -103,6 +103,7 @@ struct FlowControlMenu: View {
                 .touchTarget()
         }
         .buttonStyle(.borderless)
+        .disabled(disabled)
     }
 }
 

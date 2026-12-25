@@ -83,6 +83,67 @@ struct OvernightQueueTests {
         #expect(httpOnly.issueURL == nil)
     }
 
+    @Test func overnightOrderGatesMenuAndSwipeActionsByIssueURLStateReachabilityAndBusy() {
+        let withURLAndRemovable = OvernightOrder(
+            issueUrl: "https://github.com/o/r/issues/7",
+            repository: "o/r",
+            issueNumber: 7,
+            night: "2026-06-01",
+            state: .queued
+        )
+        #expect(withURLAndRemovable.isRemoveEnabled(reached: true))
+        #expect(withURLAndRemovable.isRemoveEnabled(reached: true, busy: false))
+        #expect(!withURLAndRemovable.isRemoveEnabled(reached: true, busy: true))
+        #expect(!withURLAndRemovable.isRemoveEnabled(reached: false, busy: false))
+        #expect(!withURLAndRemovable.isRemoveEnabled(reached: false, busy: true))
+        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: true, busy: false))
+        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: true, busy: true))
+        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: false, busy: false))
+        #expect(withURLAndRemovable.hasEnabledMenuActions(reached: false, busy: true))
+
+        let removeOnly = OvernightOrder(
+            issueUrl: "http://github.com/o/r/issues/9",
+            repository: "o/r",
+            issueNumber: 9,
+            night: "2026-06-01",
+            state: .held(why: "disk")
+        )
+        #expect(removeOnly.isRemoveEnabled(reached: true, busy: false))
+        #expect(!removeOnly.isRemoveEnabled(reached: true, busy: true))
+        #expect(!removeOnly.isRemoveEnabled(reached: false, busy: false))
+        #expect(!removeOnly.isRemoveEnabled(reached: false, busy: true))
+        #expect(removeOnly.hasEnabledMenuActions(reached: true))
+        #expect(removeOnly.hasEnabledMenuActions(reached: true, busy: false))
+        #expect(!removeOnly.hasEnabledMenuActions(reached: true, busy: true))
+        #expect(!removeOnly.hasEnabledMenuActions(reached: false, busy: false))
+        #expect(!removeOnly.hasEnabledMenuActions(reached: false, busy: true))
+
+        let startingWithURL = OvernightOrder(
+            issueUrl: "https://github.com/o/r/issues/10",
+            repository: "o/r",
+            issueNumber: 10,
+            night: "2026-06-01",
+            state: .starting
+        )
+        #expect(!startingWithURL.isRemoveEnabled(reached: true, busy: false))
+        #expect(!startingWithURL.isRemoveEnabled(reached: false, busy: false))
+        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: false))
+        #expect(startingWithURL.hasEnabledMenuActions(reached: true, busy: true))
+        #expect(startingWithURL.hasEnabledMenuActions(reached: false, busy: false))
+
+        let startingWithoutURL = OvernightOrder(
+            issueUrl: "javascript:alert(1)",
+            repository: "o/r",
+            issueNumber: 11,
+            night: "2026-06-01",
+            state: .starting
+        )
+        #expect(!startingWithoutURL.isRemoveEnabled(reached: true, busy: false))
+        #expect(!startingWithoutURL.isRemoveEnabled(reached: false, busy: false))
+        #expect(!startingWithoutURL.hasEnabledMenuActions(reached: true, busy: false))
+        #expect(!startingWithoutURL.hasEnabledMenuActions(reached: false, busy: false))
+    }
+
     @Test func coordinatorRejectsRemoveAndPruneWhenHostIsOffline() async throws {
         let offline = Reached.unreached(why: Explained("offline"), since: nil)
         try await withLuned(

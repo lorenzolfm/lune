@@ -278,6 +278,7 @@ extension MachineReachabilityTests {
         #expect(MachineReachability.canMutate(reached: true))
         #expect(MachineReachability.canMutate(reached: true, busy: false))
         #expect(!MachineReachability.canMutate(reached: true, busy: true))
+        #expect(!MachineReachability.canMutate(reached: false))
         #expect(!MachineReachability.canMutate(reached: false, busy: false))
         #expect(!MachineReachability.canMutate(reached: false, busy: true))
     }
