@@ -2413,37 +2413,115 @@ pub enum StageChange {
     Unstage,
 }
 
-fn parse_porcelain_z(raw: &[u8]) -> Result<Vec<WorktreeFile>, String> {
-    let mut files = Vec::new();
-    for record in raw.split(|&byte| byte == 0) {
-        if record.is_empty() {
-            continue;
-        }
-        let [index, worktree, b' ', path @ ..] = record else {
-            return Err(format!(
-                "{:?} is no status record",
-                String::from_utf8_lossy(record)
-            ));
-        };
-        if path.is_empty() {
-            return Err("a status record names no path".to_owned());
-        }
-        let state = match (index, worktree) {
-            (b'?', b'?') => FileState::Untracked,
-            (b' ', _) => FileState::Unstaged,
-            (_, b' ') => FileState::Staged,
-            _ => FileState::PartlyStaged,
-        };
-        files.push(WorktreeFile {
-            path: String::from_utf8_lossy(path).into_owned(),
-            state,
-        });
+const HEADS_WITH_NO_BRANCH: [&[u8]; 3] = [b"(detached)", b"(unknown)", b"(null)"];
+
+#[derive(Debug, PartialEq, Eq)]
+struct BranchStatus {
+    name: String,
+    upstream: Option<Divergence>,
+}
+
+fn status_records(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    raw.split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+}
+
+fn unread_record(record: &[u8]) -> String {
+    format!("{:?} is no status record", String::from_utf8_lossy(record))
+}
+
+fn parse_changed_record(record: &[u8]) -> Option<(FileState, &[u8])> {
+    let (fields_before_path, changed) = match record {
+        [b'1', b' ', changed @ ..] => (6, changed),
+        [b'u', b' ', changed @ ..] => (8, changed),
+        _ => return None,
+    };
+    let [index, worktree, b' ', rest @ ..] = changed else {
+        return None;
+    };
+    let state = match (index, worktree) {
+        (b'.', b'.') => return None,
+        (b'.', _) => FileState::Unstaged,
+        (_, b'.') => FileState::Staged,
+        _ => FileState::PartlyStaged,
+    };
+    let path = rest
+        .splitn(fields_before_path + 1, |&byte| byte == b' ')
+        .nth(fields_before_path)?;
+    Some((state, path))
+}
+
+fn parse_file_record(record: &[u8]) -> Result<WorktreeFile, String> {
+    let (state, path) = match record.strip_prefix(b"? ") {
+        Some(path) => (FileState::Untracked, path),
+        None => parse_changed_record(record).ok_or_else(|| unread_record(record))?,
+    };
+    if path.is_empty() {
+        return Err("a status record names no path".to_owned());
     }
+    Ok(WorktreeFile {
+        path: String::from_utf8_lossy(path).into_owned(),
+        state,
+    })
+}
+
+fn parse_files(raw: &[u8]) -> Result<Vec<WorktreeFile>, String> {
+    let mut files = status_records(raw)
+        .filter(|record| !record.starts_with(b"# "))
+        .map(parse_file_record)
+        .collect::<Result<Vec<_>, _>>()?;
+    let untracked = |file: &WorktreeFile| file.state == FileState::Untracked;
+    files.sort_by(|a, b| (untracked(a), &a.path).cmp(&(untracked(b), &b.path)));
     Ok(files)
 }
 
+fn parse_divergence(ab: &[u8]) -> Option<Divergence> {
+    let (ahead, behind) = std::str::from_utf8(ab).ok()?.split_once(' ')?;
+    Some(Divergence {
+        ahead: ahead.strip_prefix('+')?.parse().ok()?,
+        behind: behind.strip_prefix('-')?.parse().ok()?,
+    })
+}
+
+fn parse_branch(raw: &[u8]) -> Result<Option<BranchStatus>, String> {
+    let header = |name: &[u8]| status_records(raw).find_map(|record| record.strip_prefix(name));
+    let head = header(b"# branch.head ")
+        .filter(|head| !head.is_empty())
+        .ok_or_else(|| "it named no branch head".to_owned())?;
+    if HEADS_WITH_NO_BRANCH.contains(&head) {
+        return Ok(None);
+    }
+    let upstream = header(b"# branch.ab ")
+        .map(|ab| parse_divergence(ab).ok_or_else(|| unread_record(ab)))
+        .transpose()?;
+    Ok(Some(BranchStatus {
+        name: String::from_utf8_lossy(head).into_owned(),
+        upstream,
+    }))
+}
+
+fn parse_branch_and_files(raw: &[u8]) -> Result<(Option<BranchStatus>, Vec<WorktreeFile>), String> {
+    Ok((parse_branch(raw)?, parse_files(raw)?))
+}
+
+fn read_status<T>(
+    dir: &Dir,
+    words: &[&'static str],
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut git = Git::at(dir, "status");
+    git.args(["--porcelain=v2", "-z", "--no-renames"])
+        .args(words.iter().copied());
+    let ran = git
+        .run(LIMIT)
+        .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
+    ran.answer()
+        .and_then(|stdout| parse(&stdout))
+        .map_err(|why| format!("git status in {dir}: {why}"))
+}
+
 pub fn worktree_files(dir: &Dir) -> Result<Vec<WorktreeFile>, String> {
-    status_files(dir, "-uall")
+    status_files(dir, "-unormal")
 }
 
 fn has_staged(dir: &Dir) -> Result<bool, String> {
@@ -2452,49 +2530,22 @@ fn has_staged(dir: &Dir) -> Result<bool, String> {
 }
 
 fn status_files(dir: &Dir, untracked: &'static str) -> Result<Vec<WorktreeFile>, String> {
-    let mut git = Git::at(dir, "status");
-    git.args(["--porcelain=v1", "-z", untracked, "--no-renames"]);
-    let ran = git
-        .run(LIMIT)
-        .map_err(|error| format!("git status in {dir} could not be run: {error}"))?;
-    ran.answer()
-        .and_then(|stdout| parse_porcelain_z(&stdout))
-        .map_err(|why| format!("git status in {dir}: {why}"))
-}
-
-fn upstream_divergence(dir: &Dir) -> Result<Option<Divergence>, String> {
-    let mut git = Git::at(dir, "rev-list");
-    git.args(["--left-right", "--count", "HEAD...@{upstream}"]);
-    let ran = git
-        .run(LIMIT)
-        .map_err(|error| format!("git rev-list in {dir} could not be run: {error}"))?;
-    match ran {
-        Ran::Ended { status, stdout, .. } if status.success() => {
-            let text = String::from_utf8_lossy(&stdout);
-            let counts = text
-                .trim()
-                .split_once('\t')
-                .and_then(|(ahead, behind)| Some((ahead.parse().ok()?, behind.parse().ok()?)));
-            let Some((ahead, behind)) = counts else {
-                return Err(format!(
-                    "git rev-list in {dir} said {text:?}, no two counts"
-                ));
-            };
-            Ok(Some(Divergence { ahead, behind }))
-        }
-        Ran::Ended { .. } => Ok(None),
-        Ran::Stuck => Err(format!("git rev-list in {dir}: it did not answer in time")),
-    }
+    read_status(dir, &[untracked], parse_files)
 }
 
 pub fn worktree_status(dir: &Dir) -> Result<WorktreeStatus, String> {
+    let (checked_out, files) = read_status(dir, &["--branch", "-unormal"], parse_branch_and_files)?;
+    let (branch, upstream) = match checked_out {
+        Some(BranchStatus { name, upstream }) => (Some(name), upstream),
+        None => (None, None),
+    };
     Ok(WorktreeStatus {
-        branch: branch(dir)?.map(|name| name.to_string()),
+        branch,
         base_branch: default_branch(dir, LIMIT)
             .ok()
             .map(|base| base.branch().to_owned()),
-        upstream: upstream_divergence(dir)?,
-        files: worktree_files(dir)?,
+        upstream,
+        files,
         in_progress: in_progress_operation(dir)?,
     })
 }
@@ -14376,5 +14427,253 @@ mod tests {
             matches!(stale, Err(super::PushRejection::Stale { .. })),
             "retried push must keep original lease and reject diverged remote: {stale:?}"
         );
+    }
+
+    fn status_file(path: &str, state: super::FileState) -> super::WorktreeFile {
+        super::WorktreeFile {
+            path: path.to_owned(),
+            state,
+        }
+    }
+
+    #[test]
+    fn a_status_reads_its_branch_and_each_file_in_path_order() {
+        use super::FileState::{PartlyStaged, Staged, Unstaged, Untracked};
+
+        let old = "1".repeat(40);
+        let new = "2".repeat(40);
+        let mut raw = Vec::new();
+        for record in [
+            format!("# branch.oid {old}"),
+            "# branch.head feat/porcelain".to_owned(),
+            "# branch.upstream origin/feat/porcelain".to_owned(),
+            "# branch.ab +3 -2".to_owned(),
+            "# stash 1".to_owned(),
+            format!("1 A. N... 000000 100644 100644 {old} {new} added.rs"),
+            format!("1 .D N... 100644 100644 000000 {old} {old} deleted.rs"),
+            format!("1 .M N... 100644 100644 100644 {old} {old} dir with spaces/caf\u{e9}.rs"),
+            format!("1 MM N... 100644 100644 100644 {old} {new} partly.rs"),
+            format!("1 M. N... 100644 100644 100644 {old} {new} staged.rs"),
+            format!("u UU N... 100644 100644 100644 100644 {old} {new} {new} a conflict.txt"),
+            "? new dir/".to_owned(),
+            "? new file.txt".to_owned(),
+        ] {
+            raw.extend_from_slice(record.as_bytes());
+            raw.push(0);
+        }
+        raw.extend_from_slice(b"? raw/\xffbytes.txt\0");
+
+        let (branch, files) = super::parse_branch_and_files(&raw).unwrap();
+        assert_eq!(
+            branch,
+            Some(super::BranchStatus {
+                name: "feat/porcelain".to_owned(),
+                upstream: Some(super::Divergence {
+                    ahead: 3,
+                    behind: 2
+                }),
+            })
+        );
+        assert_eq!(
+            files,
+            [
+                status_file("a conflict.txt", PartlyStaged),
+                status_file("added.rs", Staged),
+                status_file("deleted.rs", Unstaged),
+                status_file("dir with spaces/caf\u{e9}.rs", Unstaged),
+                status_file("partly.rs", PartlyStaged),
+                status_file("staged.rs", Staged),
+                status_file("new dir/", Untracked),
+                status_file("new file.txt", Untracked),
+                status_file("raw/\u{fffd}bytes.txt", Untracked),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_status_that_does_not_read_is_refused() {
+        for unread in [
+            "",
+            "? new\0",
+            "# branch.head \0",
+            "# branch.head main\0# branch.ab +1\0",
+            "# branch.head main\0# branch.ab +? -?\0",
+            "# branch.head main\0? \0",
+            "# branch.head main\0! ignored\0",
+            "# branch.head main\x001 .. N... 100644 100644 100644 1111 2222 a.rs\0",
+            "# branch.head main\x001 M. N... 100644 100644 100644 1111 2222 \0",
+            "# branch.head main\x001 M. N... 100644 100644 100644 1111 a.rs\0",
+            "# branch.head main\x002 R. N... 100644 100644 100644 1111 2222 R100 b.rs\0a.rs\0",
+        ] {
+            assert!(
+                super::parse_branch_and_files(unread.as_bytes()).is_err(),
+                "{unread:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_status_and_files_collapse_nested_untracked_dir_and_stage_it() {
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        scratch(&root, &["init", "-q", "-b", "main"]).unwrap();
+        let dir = Dir::parse(root.to_str().unwrap()).unwrap();
+
+        fs::write(root.join("README.md"), "init\n").unwrap();
+        scratch(&root, &["add", "README.md"]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "initial"]).unwrap();
+
+        let nested = root.join("bulk_untracked");
+        for group in 0..10 {
+            let sub = nested.join(format!("sub_{group:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for item in 0..20 {
+                fs::write(sub.join(format!("file_{item:02}.txt")), "payload\n").unwrap();
+            }
+        }
+
+        let expected = [status_file("bulk_untracked/", super::FileState::Untracked)];
+        let status = super::worktree_status(&dir).unwrap();
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.files, expected);
+        assert_eq!(super::worktree_files(&dir).unwrap(), expected);
+
+        let target = super::StageTarget::Paths(
+            super::StagePaths::parse(vec!["bulk_untracked/".to_owned()]).unwrap(),
+        );
+        super::change_stage(&dir, &target, super::StageChange::Stage).unwrap();
+
+        let staged_files = super::worktree_files(&dir).unwrap();
+        assert_eq!(staged_files.len(), 200);
+        assert!(
+            staged_files
+                .iter()
+                .all(|file| file.state == super::FileState::Staged
+                    && file.path.starts_with("bulk_untracked/"))
+        );
+    }
+
+    #[test]
+    fn worktree_status_reads_unborn_detached_and_diverged_branches() {
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        let origin = root.join("origin.git");
+        let work = root.join("work");
+        let other = root.join("other");
+        fs::create_dir(&origin).unwrap();
+        scratch(&origin, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+
+        let unborn_path = root.join("unborn");
+        fs::create_dir(&unborn_path).unwrap();
+        scratch(&unborn_path, &["init", "-q", "-b", "fresh"]).unwrap();
+        let unborn_dir = Dir::parse(unborn_path.to_str().unwrap()).unwrap();
+        let unborn_status = super::worktree_status(&unborn_dir).unwrap();
+        assert_eq!(unborn_status.branch.as_deref(), Some("fresh"));
+        assert_eq!(unborn_status.upstream, None);
+
+        let origin_str = origin.to_str().unwrap();
+        scratch(&root, &["clone", "-q", origin_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = Dir::parse(work.to_str().unwrap()).unwrap();
+        fs::write(work.join("base.txt"), "v1\n").unwrap();
+        scratch(&work, &["add", "base.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "base"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        scratch(&root, &["clone", "-q", origin_str, other.to_str().unwrap()]).unwrap();
+        fs::write(other.join("remote.txt"), "r1\n").unwrap();
+        scratch(&other, &["add", "remote.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "remote commit"]).unwrap();
+        scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+
+        fs::write(work.join("local.txt"), "l1\n").unwrap();
+        scratch(&work, &["add", "local.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "local commit"]).unwrap();
+        scratch(&work, &["fetch", "-q", "origin"]).unwrap();
+
+        let diverged = super::worktree_status(&work_dir).unwrap();
+        assert_eq!(diverged.branch.as_deref(), Some("main"));
+        assert_eq!(
+            diverged.upstream,
+            Some(super::Divergence {
+                ahead: 1,
+                behind: 1
+            })
+        );
+
+        scratch(&work, &["tag", "main"]).unwrap();
+        for away in [
+            ["checkout", "-q", "--detach", "refs/heads/main"].as_slice(),
+            &["checkout", "-q", "--detach", "tags/main"],
+            &["symbolic-ref", "HEAD", "refs/remotes/origin/main"],
+        ] {
+            scratch(&work, away).unwrap();
+            let status = super::worktree_status(&work_dir).unwrap();
+            assert_eq!((status.branch, status.upstream), (None, None), "{away:?}");
+        }
+    }
+
+    #[test]
+    fn a_status_set_to_show_stashes_lists_its_files_alone() {
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        let dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        scratch(&root, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(root.join("a"), "base\n").unwrap();
+        scratch(&root, &["add", "a"]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "base"]).unwrap();
+        fs::write(root.join("a"), "stashed\n").unwrap();
+        scratch(&root, &["stash", "-q"]).unwrap();
+        scratch(&root, &["config", "status.showStash", "true"]).unwrap();
+        fs::write(root.join("a"), "changed\n").unwrap();
+
+        let changed = [status_file("a", super::FileState::Unstaged)];
+        assert_eq!(super::worktree_files(&dir).unwrap(), changed);
+        assert_eq!(super::worktree_status(&dir).unwrap().files, changed);
+        assert!(!super::has_staged(&dir).unwrap());
+    }
+
+    #[test]
+    fn a_file_keeps_its_place_in_the_list_when_a_conflict_is_staged() {
+        use super::FileState::{PartlyStaged, Staged, Untracked};
+
+        let holder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(holder.path()).unwrap();
+        let dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        let write_all = |names: &[&str], text: &str| {
+            for name in names {
+                fs::write(root.join(name), text).unwrap();
+            }
+        };
+        scratch(&root, &["init", "-q", "-b", "main"]).unwrap();
+        write_all(&["a", "b", "c", "d"], "base\n");
+        scratch(&root, &["add", "."]).unwrap();
+        scratch(&root, &["commit", "-q", "-m", "base"]).unwrap();
+        scratch(&root, &["checkout", "-q", "-b", "side"]).unwrap();
+        write_all(&["a", "b", "c", "d"], "side\n");
+        scratch(&root, &["commit", "-q", "-a", "-m", "side"]).unwrap();
+        scratch(&root, &["checkout", "-q", "main"]).unwrap();
+        write_all(&["b", "d"], "main\n");
+        scratch(&root, &["commit", "-q", "-a", "-m", "main"]).unwrap();
+        scratch(&root, &["merge", "-q", "side"]).unwrap_err();
+        write_all(&["0 new"], "new\n");
+
+        let listed = |b| {
+            [
+                status_file("a", Staged),
+                status_file("b", b),
+                status_file("c", Staged),
+                status_file("d", PartlyStaged),
+                status_file("0 new", Untracked),
+            ]
+        };
+        assert_eq!(
+            super::worktree_status(&dir).unwrap().files,
+            listed(PartlyStaged)
+        );
+        let target =
+            super::StageTarget::Paths(super::StagePaths::parse(vec!["b".to_owned()]).unwrap());
+        super::change_stage(&dir, &target, super::StageChange::Stage).unwrap();
+        assert_eq!(super::worktree_files(&dir).unwrap(), listed(Staged));
+        assert_eq!(super::worktree_status(&dir).unwrap().files, listed(Staged));
     }
 }
