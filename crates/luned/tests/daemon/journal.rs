@@ -508,6 +508,26 @@ fn agents_are_journaled_as_they_wait_stop_waiting_and_end() {
 }
 
 #[test]
+fn an_agent_that_leaves_the_list_while_it_runs_is_journaled_as_it_ends() {
+    use crate::agents::{Host, file_for, process};
+
+    let host = Host::new();
+    let agent = process(None);
+    host.write(agent.pid(), &file_for("one", &agent, "busy"));
+    let _daemon = start(host.vars()).unwrap();
+    eventually("the agent is listed", || host.agent("one"));
+    host.forget(agent.pid());
+    eventually("the agent leaves the list", || {
+        host.agents().is_empty().then_some(())
+    });
+    assert_eq!(journal(host.vars(), &[]), Vec::<Value>::new());
+    drop(agent);
+    let events = journaled(host.vars(), "the agent ends", "agent_ended", 1);
+    assert_eq!(kinds(&events), ["agent_ended"]);
+    assert_eq!(events[0]["agent"], "one-name", "{}", events[0]);
+}
+
+#[test]
 fn an_ack_posted_on_another_machine_is_read_there_and_merged_in_here() {
     let here = Host::new();
     let far = Host::new();

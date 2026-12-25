@@ -83,6 +83,10 @@ impl Host {
         fs::write(self.file_of(pid), file.to_string()).unwrap();
     }
 
+    pub fn forget(&self, pid: u32) {
+        fs::remove_file(self.file_of(pid)).unwrap();
+    }
+
     pub fn list(&self) -> ListAgentsResponse {
         let folder =
             crate::host::folder_in(self.runtime.path()).expect("no daemon has made its folder");
